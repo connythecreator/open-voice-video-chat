@@ -1,0 +1,254 @@
+//! Discord-style terminal frontend for ovvc.
+//!
+//! Runs against the same identity and event store as `ovvc-cli`, so the two can
+//! be mixed freely.
+
+mod app;
+mod input;
+mod profile;
+mod ui;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use directories::ProjectDirs;
+use ovvc_client::Multiaddr;
+use ovvc_remote::{ConnectOptions, Frontend, RemoteClient};
+use ratatui::crossterm::event::{self, Event};
+use ratatui::{DefaultTerminal, try_restore};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::app::{Action, App, AppOptions, Notice};
+
+#[derive(Parser)]
+#[command(
+    name = "ovvc-tui",
+    about = "Discord-style terminal client for ovvc",
+    version
+)]
+struct Cli {
+    /// Data directory (defaults to the platform data directory)
+    #[arg(long, env = "OVVC_DATA")]
+    data: Option<PathBuf>,
+
+    /// Guild to open: name, name prefix, or id prefix
+    #[arg(long)]
+    guild: Option<String>,
+
+    /// Address to listen on, e.g. /ip4/0.0.0.0/tcp/0 (repeatable)
+    #[arg(long)]
+    listen: Vec<String>,
+
+    /// Peer to dial, e.g. /ip4/192.168.1.9/tcp/4001 (repeatable)
+    #[arg(long)]
+    dial: Vec<String>,
+
+    /// Circuit-relay address used for NAT traversal
+    #[arg(long)]
+    relay: Option<String>,
+
+    /// Try to map a port with UPnP
+    #[arg(long)]
+    upnp: bool,
+
+    /// Try to map a port with NAT-PMP
+    #[arg(long)]
+    natpmp: bool,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let data_dir = match &cli.data {
+        Some(path) => path.clone(),
+        None => default_data_dir()?,
+    };
+    std::fs::create_dir_all(&data_dir)
+        .with_context(|| format!("creating data directory {}", data_dir.display()))?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the tokio runtime")?;
+
+    runtime.block_on(run(cli, data_dir))
+}
+
+fn default_data_dir() -> Result<PathBuf> {
+    ProjectDirs::from("org", "ovvc", "ovvc")
+        .map(|dirs| dirs.data_dir().to_path_buf())
+        .context("could not determine the platform data directory")
+}
+
+async fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
+    // The daemon owns the store; the TUI only ever talks to it over the
+    // socket. It is started on demand when nothing is listening.
+    let client: Arc<dyn Frontend> = Arc::new(
+        RemoteClient::attach(&data_dir, ConnectOptions::default())
+            .with_context(|| format!("attaching to the daemon for {}", data_dir.display()))?,
+    );
+
+    let options = AppOptions {
+        guild: cli.guild,
+        listen: parse_addresses("listen", &cli.listen)?,
+        dial: parse_addresses("dial", &cli.dial)?,
+        relay: cli
+            .relay
+            .as_deref()
+            .map(|value| parse_address(value, "--relay"))
+            .transpose()?,
+        upnp: cli.upnp,
+        natpmp: cli.natpmp,
+    };
+
+    let (notice_tx, mut notice_rx) = unbounded_channel();
+    let mut app = App::new(client.clone(), data_dir.clone(), options)?;
+
+    let mut events = client.subscribe();
+    let (input_tx, mut input_rx) = unbounded_channel();
+    spawn_input_thread(input_tx);
+
+    // Restore the terminal before a panic message is printed; otherwise a
+    // panic leaves the user's shell in raw mode with a hidden cursor.
+    let panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = try_restore();
+        panic_hook(info);
+    }));
+
+    let mut terminal = ratatui::try_init().context("initializing the terminal")?;
+    let result = event_loop(
+        &mut terminal,
+        &mut app,
+        &mut input_rx,
+        &mut notice_rx,
+        &mut events,
+        client,
+        notice_tx,
+    )
+    .await;
+    try_restore().context("restoring the terminal")?;
+
+    result
+}
+
+async fn event_loop(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    input_rx: &mut UnboundedReceiver<Event>,
+    notice_rx: &mut UnboundedReceiver<Notice>,
+    events: &mut tokio::sync::broadcast::Receiver<ovvc_client::ClientEvent>,
+    client: Arc<dyn Frontend>,
+    notice_tx: UnboundedSender<Notice>,
+) -> Result<()> {
+    loop {
+        // Drain every client event that is already queued before drawing, so a
+        // burst (joining a guild with a long history, or several peers syncing
+        // at once) causes one reload and one redraw instead of one per event.
+        loop {
+            match events.try_recv() {
+                Ok(event) => app.on_client_event_result(Ok(event)),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    app.on_client_event_result(Err(
+                        tokio::sync::broadcast::error::RecvError::Lagged(skipped),
+                    ));
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        app.flush_dirty();
+
+        terminal
+            .draw(|frame| ui::draw(frame, app))
+            .context("drawing the interface")?;
+
+        // A mention rings the bell once. The draw above has flushed the
+        // terminal backend, so writing the byte directly cannot tear a frame.
+        if std::mem::take(&mut app.bell) {
+            use std::io::Write;
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(b"\x07");
+            let _ = stdout.flush();
+        }
+
+        if app.should_quit {
+            break;
+        }
+
+        while let Some(action) = app.take_action() {
+            dispatch(action, client.clone(), notice_tx.clone());
+        }
+
+        tokio::select! {
+            Some(event) = input_rx.recv() => app.on_event(event),
+            Some(notice) = notice_rx.recv() => app.on_notice(notice),
+            result = events.recv() => app.on_client_event_result(result),
+            else => break,
+        }
+    }
+
+    Ok(())
+}
+
+fn dispatch(action: Action, client: Arc<dyn Frontend>, notices: UnboundedSender<Notice>) {
+    match action {
+        Action::Connect(guild_id, options) => {
+            tokio::spawn(async move {
+                if let Err(error) = client.connect(guild_id, options).await {
+                    let _ = notices.send(Notice::Error(format!("connect failed: {error}")));
+                }
+            });
+        }
+        Action::Join(code, options) => {
+            tokio::spawn(async move {
+                let outcome = match app::parse_invite(&code) {
+                    Ok(invite) => client
+                        .join_guild(&invite, options)
+                        .await
+                        .map_err(|error| anyhow::anyhow!("{error}")),
+                    Err(error) => Err(error),
+                };
+
+                let _ = match outcome {
+                    Ok(guild) => notices.send(Notice::Joined(guild)),
+                    Err(error) => notices.send(Notice::Error(format!("join failed: {error}"))),
+                };
+            });
+        }
+    }
+}
+
+fn spawn_input_thread(sender: UnboundedSender<Event>) {
+    std::thread::spawn(move || {
+        loop {
+            match event::poll(Duration::from_millis(250)) {
+                Ok(true) => match event::read() {
+                    Ok(event) => {
+                        if sender.send(event).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn parse_addresses(flag: &str, values: &[String]) -> Result<Vec<Multiaddr>> {
+    values
+        .iter()
+        .map(|value| parse_address(value, flag))
+        .collect()
+}
+
+fn parse_address(value: &str, flag: &str) -> Result<Multiaddr> {
+    value
+        .parse::<Multiaddr>()
+        .map_err(|error| anyhow::anyhow!("invalid --{flag} address {value}: {error}"))
+}

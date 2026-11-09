@@ -1,0 +1,24 @@
+[package]
+name = "ovvc-cli"
+description = "Command-line client for ovvc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ovvc"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+directories.workspace = true
+ovvc-client = { path = "../ovvc-client" }
+ovvc-remote = { path = "../ovvc-remote" }
+time.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "sync", "time"] }
+
+[dev-dependencies]
+ovvc-ipc = { path = "../ovvc-ipc" }
+tempfile.workspace = true

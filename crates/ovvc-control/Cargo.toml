@@ -1,0 +1,17 @@
+[package]
+name = "ovvc-control"
+description = "Ephemeral, signed ovvc-c control protocol and media election"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ovvc-core = { path = "../ovvc-core" }
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

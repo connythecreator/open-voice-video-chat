@@ -1,0 +1,128 @@
+//! `ovvc-gui`: an egui client that attaches to the local daemon.
+
+#[cfg(feature = "desktop")]
+mod main {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result};
+    use clap::Parser;
+    use eframe::egui;
+    use ovvc_gui::app::App;
+    use ovvc_ipc::{default_data_dir, default_socket_path};
+
+    #[derive(Debug, Parser)]
+    #[command(name = "ovvc-gui", about = "Desktop client for ovvc")]
+    struct Args {
+        /// Data directory used by the daemon. The GUI never opens the store.
+        #[arg(long, env = "OVVC_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+
+        /// Daemon socket. Defaults to the per-user runtime path.
+        #[arg(long, env = "OVVC_SOCKET")]
+        socket: Option<PathBuf>,
+
+        /// Do not start `ovvc-daemon` when nothing is listening.
+        #[arg(long)]
+        no_spawn_daemon: bool,
+
+        /// Write one frame of the real window to this PNG, then exit. Useful
+        /// for verifying the rendered UI on compositors that hide window
+        /// pixels from external screen capture.
+        #[arg(long)]
+        screenshot: Option<PathBuf>,
+    }
+
+    pub fn run() -> Result<()> {
+        let args = Args::parse();
+        let data_dir = match args.data_dir {
+            Some(dir) => dir,
+            None => default_data_dir().context("could not determine a per-user data directory")?,
+        };
+        let socket = args
+            .socket
+            .unwrap_or_else(|| default_socket_path(&data_dir));
+
+        if !args.no_spawn_daemon && !wait_for_socket(&socket, Duration::from_millis(600)) {
+            spawn_daemon(&data_dir, &socket);
+        }
+
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("ovvc")
+                .with_inner_size([1180.0, 760.0])
+                .with_min_inner_size([760.0, 480.0]),
+            renderer: eframe::Renderer::Wgpu,
+            ..Default::default()
+        };
+        let socket_for_app = socket.clone();
+        let screenshot = args.screenshot;
+        eframe::run_native(
+            "ovvc",
+            options,
+            Box::new(move |context| {
+                let mut app = App::new(context, socket_for_app);
+                if let Some(path) = screenshot {
+                    app.screenshot_to(path);
+                }
+                Ok(Box::new(app))
+            }),
+        )
+        .map_err(|error| anyhow::anyhow!("eframe: {error}"))
+    }
+
+    fn wait_for_socket(socket: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Start the sibling daemon binary. The GUI stays usable if this fails; it
+    /// simply shows the offline onboarding screen instead.
+    fn spawn_daemon(data_dir: &Path, socket: &Path) {
+        let sibling = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|parent| parent.join("ovvc-daemon")));
+        let binary = match sibling.filter(|path| path.is_file()) {
+            Some(path) => path,
+            None => PathBuf::from("ovvc-daemon"),
+        };
+        match std::process::Command::new(&binary)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("--socket")
+            .arg(socket)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => {
+                let _ = wait_for_socket(socket, Duration::from_secs(3));
+            }
+            Err(error) => {
+                eprintln!(
+                    "ovvc-gui: could not start {}: {error}; start the daemon yourself",
+                    binary.display()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn main() -> anyhow::Result<()> {
+    main::run()
+}
+
+#[cfg(not(feature = "desktop"))]
+fn main() {
+    eprintln!("ovvc-gui was built without the `desktop` feature");
+}

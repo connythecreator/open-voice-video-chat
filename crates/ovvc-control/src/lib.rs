@@ -1,0 +1,33 @@
+//! `ovvc-c`, the ephemeral control plane.
+//!
+//! Durable guild state belongs in the signed event log. Call signalling,
+//! presence, typing, codec negotiation and the media master/backup election do
+//! not: they are latency-sensitive, expire on their own, and would bloat a log
+//! that is replicated to every member forever.
+//!
+//! Every frame here is:
+//!
+//! * **versioned** — an older daemon can detect and refuse a newer frame;
+//! * **signed** by the sender's identity key, so the transport cannot forge it;
+//! * **bounded** in size, and carries a timestamp and a nonce so replay is
+//!   detectable;
+//! * **transport agnostic** — the encoding has no assumption about TCP, QUIC,
+//!   or a store-and-forward medium.
+//!
+//! The crate deliberately contains no networking. The daemon decides how a
+//! frame reaches a peer, and [`session::ControlSession`] decides what it means.
+
+pub mod election;
+pub mod error;
+pub mod frame;
+pub mod replay;
+pub mod session;
+
+pub use election::{Candidate, Election, ElectionConfig, ElectionView, Priority};
+pub use error::{ControlError, Result};
+pub use frame::{
+    CONTROL_VERSION, Capabilities, CodecDecision, ControlFrame, ControlKind, MAX_CONTROL_BYTES,
+    NonceSource, PresenceStatus, Role, RosterMember, SessionId, Topology, now_ms,
+};
+pub use replay::{RateLimiter, ReplayGuard};
+pub use session::{ControlSession, ControlSnapshot, SessionEffect, TypingState};

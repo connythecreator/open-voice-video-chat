@@ -1,0 +1,24 @@
+[package]
+name = "ovvc-tui"
+description = "Discord-style terminal frontend for ovvc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ovvc-tui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+directories.workspace = true
+ovvc-client = { path = "../ovvc-client" }
+ovvc-remote = { path = "../ovvc-remote" }
+ratatui = "0.30"
+time = { workspace = true, features = ["macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true

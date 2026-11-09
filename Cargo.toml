@@ -1,0 +1,62 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ovvc-core",
+    "crates/ovvc-store",
+    "crates/ovvc-net",
+    "crates/ovvc-client",
+    "crates/ovvc-control",
+    "crates/ovvc-ipc",
+    "crates/ovvc-remote",
+    "crates/ovvc-daemon",
+    "crates/ovvc-tui",
+    "crates/ovvc-cli",
+    "crates/ovvc-server",
+    "crates/ovvc-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.90"
+
+# Debug builds spend most of their time in cryptography and compression. Build
+# those dependencies optimised even in dev/test profiles: a 600-event history
+# otherwise takes tens of seconds to verify. Debug info for our own crates (and
+# stepping through them) is unaffected.
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.postcard]
+opt-level = 3
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+blake3 = "1"
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+postcard = { version = "1", features = ["alloc"] }
+rand = "0.8"
+redb = "4.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util", "signal", "process", "fs"] }
+libc = "0.2"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui = "0.37"

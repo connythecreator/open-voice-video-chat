@@ -1,0 +1,14 @@
+[package]
+name = "ovvc-remote"
+description = "Daemon-attached client shared by the ovvc frontends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ovvc-client = { path = "../ovvc-client" }
+ovvc-core = { path = "../ovvc-core" }
+ovvc-ipc = { path = "../ovvc-ipc" }
+tokio = { workspace = true }

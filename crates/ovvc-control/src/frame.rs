@@ -1,0 +1,552 @@
+use std::fmt;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ovvc_core::model::decode_canonical;
+use ovvc_core::{AuthorId, ChannelId, GuildId, Identity};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ControlError, Result};
+
+pub const CONTROL_VERSION: u16 = 1;
+/// Control frames carry a roster, a codec decision or a typing marker, never
+/// media. A frame larger than this is a protocol error, not a big payload.
+pub const MAX_CONTROL_BYTES: usize = 64 * 1024;
+/// Frames older or newer than this window are refused. A correct clock is not
+/// assumed, but a frame cannot be replayed hours later either.
+const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
+const CONTROL_SIGNING_DOMAIN: &[u8] = b"ovvc/control/v1\0";
+pub const MAX_DISPLAY_NAME_BYTES: usize = 100;
+
+/// A media/control session. For guild-wide presence and typing this is derived
+/// from the guild id; a future voice call creates a fresh random one per call.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SessionId(pub [u8; 16]);
+
+impl SessionId {
+    /// The stable session used for guild-wide presence and typing.
+    pub const fn for_guild(guild_id: GuildId) -> Self {
+        let mut out = [0u8; 16];
+        let mut index = 0;
+        while index < 16 {
+            out[index] = guild_id.0[index];
+            index += 1;
+        }
+        Self(out)
+    }
+
+    pub fn to_hex(&self) -> String {
+        hex16(&self.0)
+    }
+}
+
+fn hex16(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.to_hex())
+    }
+}
+
+impl fmt::Debug for SessionId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("SessionId")
+            .field(&self.to_hex())
+            .finish()
+    }
+}
+
+impl FromStr for SessionId {
+    type Err = ControlError;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let value = value.trim();
+        if value.len() != 32 {
+            return Err(ControlError::Invalid(
+                "session id must be 32 hex characters".to_string(),
+            ));
+        }
+        let mut bytes = [0u8; 16];
+        for (index, chunk) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let text = std::str::from_utf8(chunk)
+                .map_err(|_| ControlError::Invalid("invalid session id".to_string()))?;
+            bytes[index] = u8::from_str_radix(text, 16)
+                .map_err(|_| ControlError::Invalid("invalid session id".to_string()))?;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Capabilities {
+    pub audio: bool,
+    pub video: bool,
+    pub screen_share: bool,
+    pub courier: bool,
+    /// The daemon may act as media master or backup for a call.
+    pub media_coordinator: bool,
+}
+
+impl Capabilities {
+    pub const fn voice() -> Self {
+        Self {
+            audio: true,
+            video: false,
+            screen_share: false,
+            courier: false,
+            media_coordinator: true,
+        }
+    }
+
+    pub const fn all() -> Self {
+        Self {
+            audio: true,
+            video: true,
+            screen_share: true,
+            courier: true,
+            media_coordinator: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PresenceStatus {
+    #[default]
+    Online,
+    Away,
+    DoNotDisturb,
+    Offline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    Master,
+    Backup,
+    Member,
+}
+
+impl Role {
+    pub const fn is_coordinator(self) -> bool {
+        matches!(self, Role::Master | Role::Backup)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Topology {
+    #[default]
+    Mesh,
+    Star {
+        center: AuthorId,
+    },
+    ForwardingMesh,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodecDecision {
+    pub audio: String,
+    pub video: Option<String>,
+    pub bitrate_kbps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterMember {
+    pub author: AuthorId,
+    pub display_name: String,
+    pub capabilities: Capabilities,
+    pub joined_at_ms: u64,
+    pub last_seen_ms: u64,
+    pub presence: PresenceStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlKind {
+    Join {
+        display_name: String,
+        capabilities: Capabilities,
+    },
+    Leave,
+    /// Offer to coordinate the session. The election ranks the candidates.
+    Claim {
+        priority: crate::election::Priority,
+    },
+    Heartbeat {
+        role: Role,
+        priority: crate::election::Priority,
+    },
+    /// A coordinator's authoritative view. Peers accept only a higher term.
+    State {
+        master: Option<AuthorId>,
+        backup: Option<AuthorId>,
+        term: u64,
+        topology: Topology,
+        codec: Option<CodecDecision>,
+    },
+    Roster {
+        members: Vec<RosterMember>,
+    },
+    Presence {
+        status: PresenceStatus,
+        until_ms: u64,
+    },
+    Typing {
+        channel_id: ChannelId,
+        until_ms: u64,
+    },
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
+}
+
+/// A signed, ephemeral control message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlFrame {
+    pub version: u16,
+    pub guild_id: GuildId,
+    pub session_id: SessionId,
+    pub term: u64,
+    pub nonce: u64,
+    pub timestamp_ms: u64,
+    pub from: AuthorId,
+    pub kind: ControlKind,
+    pub signature: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UnsignedFrame {
+    version: u16,
+    guild_id: GuildId,
+    session_id: SessionId,
+    term: u64,
+    nonce: u64,
+    timestamp_ms: u64,
+    from: AuthorId,
+    kind: ControlKind,
+}
+
+impl ControlFrame {
+    /// Sign a frame for `guild_id` and `session_id`.
+    ///
+    /// `nonce` must be unique for this author and session. The daemon keeps a
+    /// [`crate::replay::ReplayGuard`] per author, so reuse within the clock
+    /// window is rejected.
+    pub fn sign(
+        identity: &Identity,
+        guild_id: GuildId,
+        session_id: SessionId,
+        term: u64,
+        kind: ControlKind,
+        nonce: u64,
+    ) -> Result<Self> {
+        let timestamp_ms = now_ms();
+        Self::sign_at(
+            identity,
+            guild_id,
+            session_id,
+            term,
+            kind,
+            nonce,
+            timestamp_ms,
+        )
+    }
+
+    pub fn sign_at(
+        identity: &Identity,
+        guild_id: GuildId,
+        session_id: SessionId,
+        term: u64,
+        kind: ControlKind,
+        nonce: u64,
+        timestamp_ms: u64,
+    ) -> Result<Self> {
+        validate_kind(&kind)?;
+        let unsigned = UnsignedFrame {
+            version: CONTROL_VERSION,
+            guild_id,
+            session_id,
+            term,
+            nonce,
+            timestamp_ms,
+            from: identity.author_id(),
+            kind: kind.clone(),
+        };
+        let bytes = signing_bytes(&unsigned)?;
+        let signature = identity.sign_bytes(&bytes);
+        let frame = Self {
+            version: CONTROL_VERSION,
+            guild_id,
+            session_id,
+            term,
+            nonce,
+            timestamp_ms,
+            from: identity.author_id(),
+            kind,
+            signature,
+        };
+        frame.ensure_size()?;
+        Ok(frame)
+    }
+
+    /// Verify the signature and the frame's own invariants (version, size,
+    /// guild/session agreement). Freshness and replay are checked separately so
+    /// callers can choose their own clock and replay window.
+    pub fn verify(&self) -> Result<()> {
+        self.ensure_size()?;
+        if self.version != CONTROL_VERSION {
+            return Err(ControlError::UnsupportedVersion(self.version));
+        }
+        if self.signature.len() != 64 {
+            return Err(ControlError::InvalidSignature);
+        }
+        validate_kind(&self.kind)?;
+        let unsigned = UnsignedFrame {
+            version: self.version,
+            guild_id: self.guild_id,
+            session_id: self.session_id,
+            term: self.term,
+            nonce: self.nonce,
+            timestamp_ms: self.timestamp_ms,
+            from: self.from,
+            kind: self.kind.clone(),
+        };
+        let bytes = signing_bytes(&unsigned)?;
+        if !self.from.verify(&bytes, &self.signature) {
+            return Err(ControlError::InvalidSignature);
+        }
+        Ok(())
+    }
+
+    pub fn check_freshness(&self, now_ms: u64) -> Result<()> {
+        if self.timestamp_ms == 0 {
+            return Err(ControlError::Stale);
+        }
+        let too_old = now_ms.saturating_sub(self.timestamp_ms) > MAX_CLOCK_SKEW_MS;
+        let too_new = self.timestamp_ms.saturating_sub(now_ms) > MAX_CLOCK_SKEW_MS;
+        if too_old || too_new {
+            return Err(ControlError::Stale);
+        }
+        Ok(())
+    }
+
+    pub fn check_session(&self, guild_id: GuildId, session_id: SessionId) -> Result<()> {
+        if self.guild_id != guild_id || self.session_id != session_id {
+            return Err(ControlError::WrongSession);
+        }
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.ensure_size()?;
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_CONTROL_BYTES {
+            return Err(ControlError::TooLarge(bytes.len()));
+        }
+        Ok(decode_canonical(bytes)?)
+    }
+
+    fn ensure_size(&self) -> Result<()> {
+        let size = postcard::to_allocvec(self)?;
+        if size.len() > MAX_CONTROL_BYTES {
+            return Err(ControlError::TooLarge(size.len()));
+        }
+        Ok(())
+    }
+}
+
+fn signing_bytes(unsigned: &UnsignedFrame) -> Result<Vec<u8>> {
+    let body = postcard::to_allocvec(unsigned)?;
+    let mut bytes = Vec::with_capacity(CONTROL_SIGNING_DOMAIN.len() + body.len());
+    bytes.extend_from_slice(CONTROL_SIGNING_DOMAIN);
+    bytes.extend_from_slice(&body);
+    Ok(bytes)
+}
+
+fn validate_kind(kind: &ControlKind) -> Result<()> {
+    match kind {
+        ControlKind::Join { display_name, .. } => {
+            if display_name.trim().is_empty() {
+                return Err(ControlError::Invalid(
+                    "display name cannot be empty".to_string(),
+                ));
+            }
+            if display_name.len() > MAX_DISPLAY_NAME_BYTES {
+                return Err(ControlError::Invalid(
+                    "display name is too long".to_string(),
+                ));
+            }
+            if display_name.chars().any(|c| c.is_control()) {
+                return Err(ControlError::Invalid(
+                    "display name contains control characters".to_string(),
+                ));
+            }
+        }
+        ControlKind::State {
+            topology, codec, ..
+        } => {
+            if let Topology::Star { center } = topology
+                && center.0.iter().all(|byte| *byte == 0)
+            {
+                return Err(ControlError::Invalid(
+                    "star topology has an empty centre".to_string(),
+                ));
+            }
+            if let Some(codec) = codec
+                && (codec.audio.len() > 64
+                    || codec.video.as_ref().is_some_and(|video| video.len() > 64))
+            {
+                return Err(ControlError::Invalid("codec name is too long".to_string()));
+            }
+        }
+        ControlKind::Roster { members } if members.len() > 4096 => {
+            return Err(ControlError::Invalid("roster is too large".to_string()));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Monotonic-enough nonce source. The high bits are the wall clock, the low
+/// bits a per-process counter, so two frames made in the same millisecond do
+/// not collide and a restart starts from a fresh range.
+#[derive(Debug, Default)]
+pub struct NonceSource {
+    counter: AtomicU64,
+}
+
+impl NonceSource {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn next(&self) -> u64 {
+        let counter = self.counter.fetch_add(1, Ordering::Relaxed) & 0x000f_ffff;
+        (now_ms() << 20) | counter
+    }
+}
+
+pub fn now_ms() -> u64 {
+    let nanos = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+    u64::try_from(nanos / 1_000_000).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ovvc_core::GuildId;
+
+    fn guild() -> GuildId {
+        GuildId([7; 32])
+    }
+
+    #[test]
+    fn signed_frame_verifies_and_tamper_fails() {
+        let identity = Identity::generate();
+        let frame = ControlFrame::sign(
+            &identity,
+            guild(),
+            SessionId::for_guild(guild()),
+            0,
+            ControlKind::Join {
+                display_name: "alice".to_string(),
+                capabilities: Capabilities::voice(),
+            },
+            1,
+        )
+        .unwrap();
+        frame.verify().unwrap();
+
+        let mut tampered = frame.clone();
+        tampered.term = 9;
+        assert!(matches!(
+            tampered.verify(),
+            Err(ControlError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn roundtrip_is_canonical() {
+        let identity = Identity::generate();
+        let frame = ControlFrame::sign(
+            &identity,
+            guild(),
+            SessionId::for_guild(guild()),
+            3,
+            ControlKind::Typing {
+                channel_id: ChannelId([2; 16]),
+                until_ms: 42,
+            },
+            7,
+        )
+        .unwrap();
+        let bytes = frame.to_bytes().unwrap();
+        assert_eq!(ControlFrame::from_bytes(&bytes).unwrap(), frame);
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(ControlFrame::from_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn stale_and_future_frames_are_rejected() {
+        let identity = Identity::generate();
+        let now = now_ms();
+        let frame = ControlFrame::sign_at(
+            &identity,
+            guild(),
+            SessionId::for_guild(guild()),
+            0,
+            ControlKind::Leave,
+            1,
+            now,
+        )
+        .unwrap();
+        frame.verify().unwrap();
+        frame.check_freshness(now).unwrap();
+        assert!(matches!(
+            frame.check_freshness(now + MAX_CLOCK_SKEW_MS + 1),
+            Err(ControlError::Stale)
+        ));
+        assert!(matches!(
+            frame.check_freshness(now.saturating_sub(MAX_CLOCK_SKEW_MS + 1)),
+            Err(ControlError::Stale)
+        ));
+    }
+
+    #[test]
+    fn oversized_display_name_is_refused() {
+        let identity = Identity::generate();
+        let result = ControlFrame::sign(
+            &identity,
+            guild(),
+            SessionId::for_guild(guild()),
+            0,
+            ControlKind::Join {
+                display_name: "x".repeat(MAX_DISPLAY_NAME_BYTES + 1),
+                capabilities: Capabilities::default(),
+            },
+            1,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn nonces_increase() {
+        let source = NonceSource::new();
+        let first = source.next();
+        let second = source.next();
+        assert!(second > first);
+    }
+}
