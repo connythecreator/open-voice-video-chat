@@ -9,6 +9,7 @@
 //! direct [`ovvc_client::Client`] implements it too, so the TUI's widget tests
 //! can keep using an in-memory store while the real binary talks to the daemon.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -16,12 +17,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use ovvc_client::{
-    AuthorId, ChannelId, ChannelMeta, Client, ClientError, ClientEvent, EventId, GuildId,
-    GuildMeta, Invite, MemberInfo, Multiaddr, NetworkOptions, PeerId, SignedEvent,
+    Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
+    ChannelView, Client, ClientError, ClientEvent, DirectConversation, EventId, EventPage, GuildId,
+    GuildMeta, Invite, MemberInfo, MemberProfile, Multiaddr, NetworkOptions, PeerId, QuietHours,
+    SignedEvent, SyncCursor,
 };
+use ovvc_control::{PresenceStatus, SessionId};
 use ovvc_core::CoreError;
 use ovvc_ipc::{
-    DaemonClient, DaemonEvent, ErrorKind, Op, Reply, default_socket_path, read_daemon_info,
+    DaemonClient, DaemonEvent, DaemonStatusDto, ErrorKind, NotificationSettings, Op, Reply,
+    default_socket_path, read_daemon_info,
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -35,20 +40,113 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// the daemon-backed implementation runs each request on a private runtime.
 pub trait Frontend: Send + Sync + 'static {
     fn author_id(&self) -> AuthorId;
+    /// The daemon's version and process details, for the status line.
+    fn daemon_status(&self) -> ClientResult<DaemonStatusDto>;
     fn list_guilds(&self) -> ClientResult<Vec<GuildMeta>>;
     fn find_guild(&self, needle: &str) -> ClientResult<GuildMeta>;
     fn create_guild(&self, name: &str) -> ClientResult<GuildMeta>;
+    fn create_channel(&self, guild_id: GuildId, name: &str) -> ClientResult<ChannelMeta>;
+    /// Create a channel with a kind and an optional parent category.
+    fn create_channel_in(
+        &self,
+        guild_id: GuildId,
+        name: &str,
+        kind: ChannelKind,
+        parent: Option<ChannelId>,
+    ) -> ClientResult<ChannelMeta>;
+    fn create_category(&self, guild_id: GuildId, name: &str) -> ClientResult<CategoryMeta>;
+    fn rename_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        name: &str,
+    ) -> ClientResult<()>;
+    fn move_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        parent: Option<ChannelId>,
+    ) -> ClientResult<()>;
+    fn list_categories(&self, guild_id: GuildId) -> ClientResult<Vec<CategoryMeta>>;
+    /// Channels with their kind and category resolved, in sidebar order.
+    fn list_channel_views(&self, guild_id: GuildId) -> ClientResult<Vec<ChannelView>>;
+    /// Full-text search across the guild's messages.
+    fn search(
+        &self,
+        guild_id: GuildId,
+        query: &str,
+        limit: usize,
+    ) -> ClientResult<Vec<ovvc_ipc::SearchHit>>;
+    /// Join the guild's control session, which puts this identity in the
+    /// roster with a display name and starts the presence lease.
+    fn control_join(
+        &self,
+        guild_id: GuildId,
+        session_id: SessionId,
+        display_name: &str,
+    ) -> ClientResult<()>;
+    /// Publish this identity's presence to the guild's control session.
+    fn set_presence(&self, guild_id: GuildId, status: PresenceStatus) -> ClientResult<()>;
+    fn notification_settings(&self) -> ClientResult<NotificationSettings>;
+    /// Change one preference through the daemon, so another frontend's save
+    /// cannot replace the rest of the file with a stale copy.
+    fn set_desktop_notifications(&self, enabled: bool) -> ClientResult<()>;
+    fn set_do_not_disturb(&self, enabled: bool) -> ClientResult<()>;
+    fn set_quiet_hours(&self, quiet_hours: Option<QuietHours>) -> ClientResult<()>;
+    fn set_channel_muted(&self, channel_id: ChannelId, muted: bool) -> ClientResult<()>;
+    fn set_guild_muted(&self, guild_id: GuildId, muted: bool) -> ClientResult<()>;
     fn list_channels(&self, guild_id: GuildId) -> ClientResult<Vec<ChannelMeta>>;
     fn find_channel(&self, guild_id: GuildId, needle: &str) -> ClientResult<ChannelMeta>;
     fn default_channel(&self, guild_id: GuildId) -> ClientResult<ChannelMeta>;
     fn list_members(&self, guild_id: GuildId) -> ClientResult<Vec<MemberInfo>>;
+    /// One channel by id, or `None` when it does not exist in the guild.
+    fn get_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<ChannelMeta>>;
+    /// One roster member by author id, or `None` when they never joined.
+    fn get_member(&self, guild_id: GuildId, author: AuthorId) -> ClientResult<Option<MemberInfo>>;
     fn set_display_name(&self, guild_id: GuildId, display_name: &str) -> ClientResult<()>;
+    /// Publish this identity's profile fields and return the signed event.
+    fn set_profile(
+        &self,
+        guild_id: GuildId,
+        about: &str,
+        pronouns: &str,
+        links: &[String],
+    ) -> ClientResult<SignedEvent>;
+    /// One member's profile plus the counts derived from the guild log.
+    fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> ClientResult<MemberProfile>;
+    /// The other author when `guild_id` is a direct conversation, else `None`.
+    fn direct_peer(&self, guild_id: GuildId) -> ClientResult<Option<AuthorId>>;
+    /// Every direct conversation visible in the local store, newest first.
+    fn list_direct_messages(&self) -> ClientResult<Vec<DirectConversation>>;
+    /// Open or reopen the direct conversation with `peer` from `context`.
+    fn open_direct_message(&self, context: GuildId, peer: AuthorId) -> ClientResult<GuildMeta>;
     fn history(
         &self,
         guild_id: GuildId,
         channel_id: ChannelId,
         limit: usize,
     ) -> ClientResult<Vec<SignedEvent>>;
+    /// Older events of a channel, walking backwards from `cursor`.
+    fn history_before(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    ) -> ClientResult<EventPage>;
+    /// Record that this identity has read `channel_id` up to `event_id`.
+    fn mark_read(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        event_id: EventId,
+    ) -> ClientResult<()>;
+    /// Unread message counts per channel, from the signed read markers.
+    fn unread_counts(&self, guild_id: GuildId) -> ClientResult<HashMap<ChannelId, usize>>;
     fn post_message_full(
         &self,
         guild_id: GuildId,
@@ -57,6 +155,52 @@ pub trait Frontend: Send + Sync + 'static {
         reply_to: Option<EventId>,
         mentions: &[AuthorId],
     ) -> ClientResult<SignedEvent>;
+    /// Post a message with files attached. Every attachment must already be
+    /// in the store, which [`Self::put_blob`] does.
+    fn post_message_rich(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        body: &str,
+        reply_to: Option<EventId>,
+        mentions: &[AuthorId],
+        attachments: &[Attachment],
+    ) -> ClientResult<SignedEvent>;
+    /// Replace the body of a message this identity wrote.
+    fn edit_message(
+        &self,
+        guild_id: GuildId,
+        target: EventId,
+        body: &str,
+    ) -> ClientResult<SignedEvent>;
+    /// Tombstone a message this identity wrote.
+    fn delete_message(&self, guild_id: GuildId, target: EventId) -> ClientResult<SignedEvent>;
+    /// Add this identity's reaction to a message.
+    fn add_reaction(
+        &self,
+        guild_id: GuildId,
+        target: EventId,
+        emoji: &str,
+    ) -> ClientResult<SignedEvent>;
+    /// Remove this identity's own reaction from a message.
+    fn remove_reaction(
+        &self,
+        guild_id: GuildId,
+        target: EventId,
+        emoji: &str,
+    ) -> ClientResult<SignedEvent>;
+    /// Store bytes under the id their hash names and return that id.
+    fn put_blob(&self, bytes: &[u8]) -> ClientResult<AttachmentId>;
+    /// Read a local blob, or `None` when it has not been downloaded.
+    fn get_blob(&self, id: AttachmentId) -> ClientResult<Option<Vec<u8>>>;
+    /// Whether a blob is already local.
+    fn has_blob(&self, id: AttachmentId) -> ClientResult<bool>;
+    /// Fetch a blob from the guild's peers, or return the local copy.
+    ///
+    /// This blocks for the length of the download. A terminal frontend that
+    /// calls it should say so on its status line first, because the loop cannot
+    /// redraw until the bytes are here.
+    fn fetch_blob(&self, guild_id: GuildId, id: AttachmentId) -> ClientResult<Vec<u8>>;
     fn create_invite(
         &self,
         guild_id: GuildId,
@@ -83,6 +227,10 @@ impl Frontend for RemoteClient {
         RemoteClient::author_id(self)
     }
 
+    fn daemon_status(&self) -> ClientResult<DaemonStatusDto> {
+        RemoteClient::daemon_status(self)
+    }
+
     fn list_guilds(&self) -> ClientResult<Vec<GuildMeta>> {
         RemoteClient::list_guilds(self)
     }
@@ -93,6 +241,96 @@ impl Frontend for RemoteClient {
 
     fn create_guild(&self, name: &str) -> ClientResult<GuildMeta> {
         RemoteClient::create_guild(self, name)
+    }
+
+    fn create_channel(&self, guild_id: GuildId, name: &str) -> ClientResult<ChannelMeta> {
+        RemoteClient::create_channel(self, guild_id, name)
+    }
+
+    fn create_channel_in(
+        &self,
+        guild_id: GuildId,
+        name: &str,
+        kind: ChannelKind,
+        parent: Option<ChannelId>,
+    ) -> ClientResult<ChannelMeta> {
+        RemoteClient::create_channel_in(self, guild_id, name, kind, parent)
+    }
+
+    fn create_category(&self, guild_id: GuildId, name: &str) -> ClientResult<CategoryMeta> {
+        RemoteClient::create_category(self, guild_id, name)
+    }
+
+    fn rename_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        name: &str,
+    ) -> ClientResult<()> {
+        RemoteClient::rename_channel(self, guild_id, channel_id, name)
+    }
+
+    fn move_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        parent: Option<ChannelId>,
+    ) -> ClientResult<()> {
+        RemoteClient::move_channel(self, guild_id, channel_id, parent)
+    }
+
+    fn list_categories(&self, guild_id: GuildId) -> ClientResult<Vec<CategoryMeta>> {
+        RemoteClient::list_categories(self, guild_id)
+    }
+
+    fn list_channel_views(&self, guild_id: GuildId) -> ClientResult<Vec<ChannelView>> {
+        RemoteClient::list_channel_views(self, guild_id)
+    }
+
+    fn search(
+        &self,
+        guild_id: GuildId,
+        query: &str,
+        limit: usize,
+    ) -> ClientResult<Vec<ovvc_ipc::SearchHit>> {
+        RemoteClient::search(self, guild_id, query, limit)
+    }
+
+    fn control_join(
+        &self,
+        guild_id: GuildId,
+        session_id: SessionId,
+        display_name: &str,
+    ) -> ClientResult<()> {
+        RemoteClient::control_join(self, guild_id, session_id, display_name)
+    }
+
+    fn set_presence(&self, guild_id: GuildId, status: PresenceStatus) -> ClientResult<()> {
+        RemoteClient::set_presence(self, guild_id, status)
+    }
+
+    fn notification_settings(&self) -> ClientResult<NotificationSettings> {
+        RemoteClient::notification_settings(self)
+    }
+
+    fn set_desktop_notifications(&self, enabled: bool) -> ClientResult<()> {
+        RemoteClient::set_desktop_notifications(self, enabled)
+    }
+
+    fn set_do_not_disturb(&self, enabled: bool) -> ClientResult<()> {
+        RemoteClient::set_do_not_disturb(self, enabled)
+    }
+
+    fn set_quiet_hours(&self, quiet_hours: Option<QuietHours>) -> ClientResult<()> {
+        RemoteClient::set_quiet_hours(self, quiet_hours)
+    }
+
+    fn set_channel_muted(&self, channel_id: ChannelId, muted: bool) -> ClientResult<()> {
+        RemoteClient::set_channel_muted(self, channel_id, muted)
+    }
+
+    fn set_guild_muted(&self, guild_id: GuildId, muted: bool) -> ClientResult<()> {
+        RemoteClient::set_guild_muted(self, guild_id, muted)
     }
 
     fn list_channels(&self, guild_id: GuildId) -> ClientResult<Vec<ChannelMeta>> {
@@ -111,8 +349,46 @@ impl Frontend for RemoteClient {
         RemoteClient::list_members(self, guild_id)
     }
 
+    fn get_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<ChannelMeta>> {
+        RemoteClient::get_channel(self, guild_id, channel_id)
+    }
+
+    fn get_member(&self, guild_id: GuildId, author: AuthorId) -> ClientResult<Option<MemberInfo>> {
+        RemoteClient::get_member(self, guild_id, author)
+    }
+
     fn set_display_name(&self, guild_id: GuildId, display_name: &str) -> ClientResult<()> {
         RemoteClient::set_display_name(self, guild_id, display_name)
+    }
+
+    fn set_profile(
+        &self,
+        guild_id: GuildId,
+        about: &str,
+        pronouns: &str,
+        links: &[String],
+    ) -> ClientResult<SignedEvent> {
+        RemoteClient::set_profile(self, guild_id, about, pronouns, links)
+    }
+
+    fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> ClientResult<MemberProfile> {
+        RemoteClient::member_profile(self, guild_id, author)
+    }
+
+    fn direct_peer(&self, guild_id: GuildId) -> ClientResult<Option<AuthorId>> {
+        RemoteClient::direct_peer(self, guild_id)
+    }
+
+    fn list_direct_messages(&self) -> ClientResult<Vec<DirectConversation>> {
+        RemoteClient::list_direct_messages(self)
+    }
+
+    fn open_direct_message(&self, context: GuildId, peer: AuthorId) -> ClientResult<GuildMeta> {
+        RemoteClient::open_direct_message(self, context, peer)
     }
 
     fn history(
@@ -124,6 +400,29 @@ impl Frontend for RemoteClient {
         RemoteClient::history(self, guild_id, channel_id, limit)
     }
 
+    fn history_before(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    ) -> ClientResult<EventPage> {
+        RemoteClient::history_before(self, guild_id, channel_id, cursor, limit)
+    }
+
+    fn mark_read(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        event_id: EventId,
+    ) -> ClientResult<()> {
+        RemoteClient::mark_read(self, guild_id, channel_id, event_id)
+    }
+
+    fn unread_counts(&self, guild_id: GuildId) -> ClientResult<HashMap<ChannelId, usize>> {
+        RemoteClient::unread_counts(self, guild_id)
+    }
+
     fn post_message_full(
         &self,
         guild_id: GuildId,
@@ -133,6 +432,73 @@ impl Frontend for RemoteClient {
         mentions: &[AuthorId],
     ) -> ClientResult<SignedEvent> {
         RemoteClient::post_message_full(self, guild_id, channel_id, body, reply_to, mentions)
+    }
+
+    fn post_message_rich(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        body: &str,
+        reply_to: Option<EventId>,
+        mentions: &[AuthorId],
+        attachments: &[Attachment],
+    ) -> ClientResult<SignedEvent> {
+        RemoteClient::post_message_rich(
+            self,
+            guild_id,
+            channel_id,
+            body,
+            reply_to,
+            mentions,
+            attachments,
+        )
+    }
+
+    fn edit_message(
+        &self,
+        guild_id: GuildId,
+        target: EventId,
+        body: &str,
+    ) -> ClientResult<SignedEvent> {
+        RemoteClient::edit_message(self, guild_id, target, body)
+    }
+
+    fn delete_message(&self, guild_id: GuildId, target: EventId) -> ClientResult<SignedEvent> {
+        RemoteClient::delete_message(self, guild_id, target)
+    }
+
+    fn add_reaction(
+        &self,
+        guild_id: GuildId,
+        target: EventId,
+        emoji: &str,
+    ) -> ClientResult<SignedEvent> {
+        RemoteClient::add_reaction(self, guild_id, target, emoji)
+    }
+
+    fn remove_reaction(
+        &self,
+        guild_id: GuildId,
+        target: EventId,
+        emoji: &str,
+    ) -> ClientResult<SignedEvent> {
+        RemoteClient::remove_reaction(self, guild_id, target, emoji)
+    }
+
+    fn put_blob(&self, bytes: &[u8]) -> ClientResult<AttachmentId> {
+        RemoteClient::put_blob(self, bytes)
+    }
+
+    fn get_blob(&self, id: AttachmentId) -> ClientResult<Option<Vec<u8>>> {
+        RemoteClient::get_blob(self, id)
+    }
+
+    fn has_blob(&self, id: AttachmentId) -> ClientResult<bool> {
+        RemoteClient::has_blob(self, id)
+    }
+
+    fn fetch_blob(&self, guild_id: GuildId, id: AttachmentId) -> ClientResult<Vec<u8>> {
+        RemoteClient::fetch_blob(self, guild_id, id)
     }
 
     fn create_invite(
@@ -178,6 +544,21 @@ impl Frontend for Client {
         Client::author_id(self)
     }
 
+    fn daemon_status(&self) -> ClientResult<DaemonStatusDto> {
+        // The in-process client has no daemon, but frontends still want a
+        // version to show. Report this process's facade version.
+        Ok(DaemonStatusDto {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            data_dir: String::new(),
+            socket: String::new(),
+            started_at: 0,
+            uptime_secs: 0,
+            author_id: Client::author_id(self),
+            connected_guilds: Vec::new(),
+        })
+    }
+
     fn list_guilds(&self) -> ClientResult<Vec<GuildMeta>> {
         Client::list_guilds(self)
     }
@@ -188,6 +569,124 @@ impl Frontend for Client {
 
     fn create_guild(&self, name: &str) -> ClientResult<GuildMeta> {
         Client::create_guild(self, name)
+    }
+
+    fn create_channel(&self, guild_id: GuildId, name: &str) -> ClientResult<ChannelMeta> {
+        Client::create_channel(self, guild_id, name)
+    }
+
+    fn create_channel_in(
+        &self,
+        guild_id: GuildId,
+        name: &str,
+        kind: ChannelKind,
+        parent: Option<ChannelId>,
+    ) -> ClientResult<ChannelMeta> {
+        Client::create_channel_in(self, guild_id, name, kind, parent)
+    }
+
+    fn create_category(&self, guild_id: GuildId, name: &str) -> ClientResult<CategoryMeta> {
+        Client::create_category(self, guild_id, name)
+    }
+
+    fn rename_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        name: &str,
+    ) -> ClientResult<()> {
+        Client::rename_channel(self, guild_id, channel_id, name)
+    }
+
+    fn move_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        parent: Option<ChannelId>,
+    ) -> ClientResult<()> {
+        Client::move_channel(self, guild_id, channel_id, parent)
+    }
+
+    fn list_categories(&self, guild_id: GuildId) -> ClientResult<Vec<CategoryMeta>> {
+        Client::list_categories(self, guild_id)
+    }
+
+    fn list_channel_views(&self, guild_id: GuildId) -> ClientResult<Vec<ChannelView>> {
+        Client::list_channel_views(self, guild_id)
+    }
+
+    fn search(
+        &self,
+        guild_id: GuildId,
+        query: &str,
+        limit: usize,
+    ) -> ClientResult<Vec<ovvc_ipc::SearchHit>> {
+        Ok(Client::search(self, guild_id, query, limit)?
+            .into_iter()
+            .filter_map(|hit| {
+                let channel_id = hit.event.body.channel_id?;
+                Some(ovvc_ipc::SearchHit {
+                    guild_id,
+                    channel_id,
+                    event: hit.event,
+                    body: hit.body,
+                })
+            })
+            .collect())
+    }
+
+    fn control_join(
+        &self,
+        guild_id: GuildId,
+        session_id: SessionId,
+        display_name: &str,
+    ) -> ClientResult<()> {
+        // The in-process client has no control session: presence is owned by
+        // the daemon's `ControlHub`, and pretending to publish it here would
+        // report a state no peer ever receives.
+        let _ = (guild_id, session_id, display_name);
+        Err(ClientError::Network(anyhow!(
+            "control sessions need a daemon; attach through ovvc-remote"
+        )))
+    }
+
+    fn set_presence(&self, guild_id: GuildId, status: PresenceStatus) -> ClientResult<()> {
+        // The in-process client has no control session: presence is owned by
+        // the daemon's `ControlHub`, and pretending to publish it here would
+        // report a state no peer ever receives.
+        let _ = (guild_id, status);
+        Err(ClientError::Network(anyhow!(
+            "presence needs a daemon control session; attach through ovvc-remote"
+        )))
+    }
+
+    fn notification_settings(&self) -> ClientResult<NotificationSettings> {
+        Ok(Client::notification_settings(self))
+    }
+
+    fn set_desktop_notifications(&self, enabled: bool) -> ClientResult<()> {
+        Client::set_desktop_notifications(self, enabled);
+        Ok(())
+    }
+
+    fn set_do_not_disturb(&self, enabled: bool) -> ClientResult<()> {
+        Client::set_do_not_disturb(self, enabled);
+        Ok(())
+    }
+
+    fn set_quiet_hours(&self, quiet_hours: Option<QuietHours>) -> ClientResult<()> {
+        Client::set_quiet_hours(self, quiet_hours);
+        Ok(())
+    }
+
+    fn set_channel_muted(&self, channel_id: ChannelId, muted: bool) -> ClientResult<()> {
+        Client::set_channel_muted(self, channel_id, muted);
+        Ok(())
+    }
+
+    fn set_guild_muted(&self, guild_id: GuildId, muted: bool) -> ClientResult<()> {
+        Client::set_guild_muted(self, guild_id, muted);
+        Ok(())
     }
 
     fn list_channels(&self, guild_id: GuildId) -> ClientResult<Vec<ChannelMeta>> {
@@ -206,8 +705,55 @@ impl Frontend for Client {
         Client::list_members(self, guild_id)
     }
 
+    fn get_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<ChannelMeta>> {
+        Client::get_channel(self, guild_id, channel_id)
+    }
+
+    fn get_member(&self, guild_id: GuildId, author: AuthorId) -> ClientResult<Option<MemberInfo>> {
+        Client::get_member(self, guild_id, author)
+    }
+
     fn set_display_name(&self, guild_id: GuildId, display_name: &str) -> ClientResult<()> {
         Client::set_display_name(self, guild_id, display_name)
+    }
+
+    fn set_profile(
+        &self,
+        guild_id: GuildId,
+        about: &str,
+        pronouns: &str,
+        links: &[String],
+    ) -> ClientResult<SignedEvent> {
+        Client::set_profile(self, guild_id, about, pronouns, links)
+    }
+
+    fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> ClientResult<MemberProfile> {
+        Client::member_profile(self, guild_id, author)
+    }
+
+    fn direct_peer(&self, guild_id: GuildId) -> ClientResult<Option<AuthorId>> {
+        Client::direct_peer(self, guild_id)
+    }
+
+    fn list_direct_messages(&self) -> ClientResult<Vec<DirectConversation>> {
+        Client::list_direct_messages(self)
+    }
+
+    fn open_direct_message(&self, context: GuildId, peer: AuthorId) -> ClientResult<GuildMeta> {
+        // The direct client only has an async open (it dials the peer). As with
+        // blob fetches, a synchronous frontend has to supply the runtime.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => tokio::task::block_in_place(|| {
+                handle.block_on(Client::open_direct_message(self, context, peer))
+            }),
+            Err(_) => Err(ClientError::Network(anyhow!(
+                "opening a direct message needs an async runtime to drive the local node"
+            ))),
+        }
     }
 
     fn history(
@@ -219,6 +765,29 @@ impl Frontend for Client {
         Client::history(self, guild_id, channel_id, limit)
     }
 
+    fn history_before(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    ) -> ClientResult<EventPage> {
+        Client::history_before(self, guild_id, channel_id, cursor, limit)
+    }
+
+    fn mark_read(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        event_id: EventId,
+    ) -> ClientResult<()> {
+        Client::mark_read(self, guild_id, channel_id, event_id).map(|_| ())
+    }
+
+    fn unread_counts(&self, guild_id: GuildId) -> ClientResult<HashMap<ChannelId, usize>> {
+        Client::unread_counts(self, guild_id)
+    }
+
     fn post_message_full(
         &self,
         guild_id: GuildId,
@@ -228,6 +797,83 @@ impl Frontend for Client {
         mentions: &[AuthorId],
     ) -> ClientResult<SignedEvent> {
         Client::post_message_full(self, guild_id, channel_id, body, reply_to, mentions)
+    }
+
+    fn post_message_rich(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        body: &str,
+        reply_to: Option<EventId>,
+        mentions: &[AuthorId],
+        attachments: &[Attachment],
+    ) -> ClientResult<SignedEvent> {
+        Client::post_message_rich(
+            self,
+            guild_id,
+            channel_id,
+            body,
+            reply_to,
+            mentions,
+            attachments,
+        )
+    }
+
+    fn edit_message(
+        &self,
+        guild_id: GuildId,
+        target: EventId,
+        body: &str,
+    ) -> ClientResult<SignedEvent> {
+        Client::edit_message(self, guild_id, target, body)
+    }
+
+    fn delete_message(&self, guild_id: GuildId, target: EventId) -> ClientResult<SignedEvent> {
+        Client::delete_message(self, guild_id, target)
+    }
+
+    fn add_reaction(
+        &self,
+        guild_id: GuildId,
+        target: EventId,
+        emoji: &str,
+    ) -> ClientResult<SignedEvent> {
+        Client::add_reaction(self, guild_id, target, emoji)
+    }
+
+    fn remove_reaction(
+        &self,
+        guild_id: GuildId,
+        target: EventId,
+        emoji: &str,
+    ) -> ClientResult<SignedEvent> {
+        Client::remove_reaction(self, guild_id, target, emoji)
+    }
+
+    fn put_blob(&self, bytes: &[u8]) -> ClientResult<AttachmentId> {
+        Client::put_blob(self, bytes)
+    }
+
+    fn get_blob(&self, id: AttachmentId) -> ClientResult<Option<Vec<u8>>> {
+        Client::get_blob(self, id)
+    }
+
+    fn has_blob(&self, id: AttachmentId) -> ClientResult<bool> {
+        Client::has_blob(self, id)
+    }
+
+    fn fetch_blob(&self, guild_id: GuildId, id: AttachmentId) -> ClientResult<Vec<u8>> {
+        // The direct client only has an async fetch. A frontend using it from
+        // synchronous code has to provide the runtime to drive it, so the
+        // blocking wrapper is best effort rather than pretending to be free.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => tokio::task::block_in_place(|| {
+                handle.block_on(Client::fetch_blob(self, guild_id, id))
+            }),
+            Err(_) => Err(ClientError::Network(anyhow!(
+                "a blob fetch needs an async runtime to drive the local node"
+            ))),
+        }
     }
 
     fn create_invite(
@@ -273,6 +919,10 @@ impl Frontend for Client {
 pub struct ConnectOptions {
     /// Start `ovvc-daemon` when nothing is listening on the socket.
     pub spawn_daemon: bool,
+    /// Ask a freshly spawned daemon to bring the peer network up (`--online`).
+    /// Interactive frontends set this; a one-shot CLI command leaves it off,
+    /// because `ovvc history` should not start listening for peers.
+    pub online: bool,
     /// Override socket discovery. By default the record in `daemon.json` is
     /// used, falling back to the per-user runtime path.
     pub socket: Option<PathBuf>,
@@ -284,6 +934,7 @@ impl Default for ConnectOptions {
     fn default() -> Self {
         Self {
             spawn_daemon: true,
+            online: false,
             socket: None,
             timeout: Duration::from_secs(10),
         }
@@ -315,7 +966,7 @@ impl RemoteClient {
             .unwrap_or_else(|| resolve_socket(&data_dir));
 
         if options.spawn_daemon && !socket_ready(&socket, Duration::from_millis(600)) {
-            spawn_daemon(&data_dir, &socket);
+            spawn_daemon(&data_dir, &socket, options.online);
         }
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -376,6 +1027,14 @@ impl RemoteClient {
         self.author_id
     }
 
+    /// The daemon's version and process details, for a frontend status line.
+    pub fn daemon_status(&self) -> ClientResult<DaemonStatusDto> {
+        match self.call(Op::Status)? {
+            Reply::Status(status) => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub fn public_key_hex(&self) -> &str {
         &self.public_key_hex
     }
@@ -419,7 +1078,7 @@ impl RemoteClient {
             .into_iter()
             .filter(|guild| guild.name == needle || guild.id.to_hex().starts_with(needle))
             .collect();
-        choose_one(matches, "guild", needle)
+        choose_one(matches, "commune", needle)
     }
 
     pub fn create_guild(&self, name: &str) -> ClientResult<GuildMeta> {
@@ -459,7 +1118,7 @@ impl RemoteClient {
             .or_else(|| channels.first())
             .cloned()
             .ok_or_else(|| {
-                ClientError::Core(CoreError::NotFound(format!("channel in guild {guild_id}")))
+                ClientError::Core(CoreError::NotFound(format!("channel in commune {guild_id}")))
             })
     }
 
@@ -473,11 +1132,192 @@ impl RemoteClient {
         }
     }
 
+    pub fn create_channel_in(
+        &self,
+        guild_id: GuildId,
+        name: &str,
+        kind: ChannelKind,
+        parent: Option<ChannelId>,
+    ) -> ClientResult<ChannelMeta> {
+        match self.call(Op::CreateChannelIn {
+            guild_id,
+            name: name.to_string(),
+            kind,
+            parent,
+        })? {
+            Reply::Channel(channel) => Ok(channel),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn create_category(&self, guild_id: GuildId, name: &str) -> ClientResult<CategoryMeta> {
+        match self.call(Op::CreateCategory {
+            guild_id,
+            name: name.to_string(),
+        })? {
+            Reply::Category(category) => Ok(category),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn rename_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        name: &str,
+    ) -> ClientResult<()> {
+        self.expect_unit(Op::RenameChannel {
+            guild_id,
+            channel_id,
+            name: name.to_string(),
+        })
+    }
+
+    pub fn move_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        parent: Option<ChannelId>,
+    ) -> ClientResult<()> {
+        self.expect_unit(Op::MoveChannel {
+            guild_id,
+            channel_id,
+            parent,
+        })
+    }
+
+    pub fn list_categories(&self, guild_id: GuildId) -> ClientResult<Vec<CategoryMeta>> {
+        match self.call(Op::ChannelTree { guild_id })? {
+            Reply::ChannelTree(tree) => Ok(tree.categories),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn list_channel_views(&self, guild_id: GuildId) -> ClientResult<Vec<ChannelView>> {
+        match self.call(Op::ChannelTree { guild_id })? {
+            Reply::ChannelTree(tree) => Ok(tree.channels),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Categories and channels in one round trip.
+    pub fn channel_tree(
+        &self,
+        guild_id: GuildId,
+    ) -> ClientResult<(Vec<CategoryMeta>, Vec<ChannelView>)> {
+        match self.call(Op::ChannelTree { guild_id })? {
+            Reply::ChannelTree(tree) => Ok((tree.categories, tree.channels)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn search(
+        &self,
+        guild_id: GuildId,
+        query: &str,
+        limit: usize,
+    ) -> ClientResult<Vec<ovvc_ipc::SearchHit>> {
+        match self.call(Op::Search {
+            guild_id,
+            query: query.to_string(),
+            limit,
+        })? {
+            Reply::Search(hits) => Ok(hits),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn control_join(
+        &self,
+        guild_id: GuildId,
+        session_id: SessionId,
+        display_name: &str,
+    ) -> ClientResult<()> {
+        match self.call(Op::ControlJoin {
+            guild_id,
+            session_id,
+            display_name: display_name.to_string(),
+        })? {
+            Reply::Control(_) => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn control_snapshot(
+        &self,
+        guild_id: GuildId,
+        session_id: SessionId,
+    ) -> ClientResult<ovvc_control::ControlSnapshot> {
+        match self.call(Op::ControlSnapshot {
+            guild_id,
+            session_id,
+        })? {
+            Reply::Control(snapshot) => Ok(snapshot),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn set_presence(&self, guild_id: GuildId, status: PresenceStatus) -> ClientResult<()> {
+        self.expect_unit(Op::SetPresence { guild_id, status })
+    }
+
+    pub fn notification_settings(&self) -> ClientResult<NotificationSettings> {
+        match self.call(Op::NotificationSettings)? {
+            Reply::NotificationSettings(settings) => Ok(settings),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn set_desktop_notifications(&self, enabled: bool) -> ClientResult<()> {
+        self.expect_unit(Op::SetDesktopNotifications { enabled })
+    }
+
+    pub fn set_do_not_disturb(&self, enabled: bool) -> ClientResult<()> {
+        self.expect_unit(Op::SetDoNotDisturb { enabled })
+    }
+
+    pub fn set_quiet_hours(&self, quiet_hours: Option<QuietHours>) -> ClientResult<()> {
+        self.expect_unit(Op::SetQuietHours { quiet_hours })
+    }
+
+    pub fn set_channel_muted(&self, channel_id: ChannelId, muted: bool) -> ClientResult<()> {
+        self.expect_unit(Op::SetChannelMuted { channel_id, muted })
+    }
+
+    pub fn set_guild_muted(&self, guild_id: GuildId, muted: bool) -> ClientResult<()> {
+        self.expect_unit(Op::SetGuildMuted { guild_id, muted })
+    }
+
     pub fn list_members(&self, guild_id: GuildId) -> ClientResult<Vec<MemberInfo>> {
         match self.call(Op::ListMembers { guild_id })? {
             Reply::Members(members) => Ok(members),
             other => Err(unexpected(other)),
         }
+    }
+
+    pub fn get_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<ChannelMeta>> {
+        // The daemon has no single-channel op, and a guild's channel list is
+        // small enough that filtering it here costs less than another round
+        // trip shape to keep in sync on both sides.
+        Ok(self
+            .list_channels(guild_id)?
+            .into_iter()
+            .find(|channel| channel.id == channel_id))
+    }
+
+    pub fn get_member(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+    ) -> ClientResult<Option<MemberInfo>> {
+        Ok(self
+            .list_members(guild_id)?
+            .into_iter()
+            .find(|member| member.author == author))
     }
 
     pub fn set_display_name(&self, guild_id: GuildId, display_name: &str) -> ClientResult<()> {
@@ -489,6 +1329,63 @@ impl RemoteClient {
 
     pub fn leave_guild(&self, guild_id: GuildId) -> ClientResult<()> {
         self.expect_unit(Op::LeaveGuild { guild_id })
+    }
+
+    pub fn set_profile(
+        &self,
+        guild_id: GuildId,
+        about: &str,
+        pronouns: &str,
+        links: &[String],
+    ) -> ClientResult<SignedEvent> {
+        match self.call(Op::SetProfile {
+            guild_id,
+            about: about.to_string(),
+            pronouns: pronouns.to_string(),
+            links: links.to_vec(),
+        })? {
+            Reply::Event(event) => Ok(event),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn member_profile(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+    ) -> ClientResult<MemberProfile> {
+        match self.call(Op::GetMember { guild_id, author })? {
+            Reply::Member(profile) => Ok(profile),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn direct_peer(&self, guild_id: GuildId) -> ClientResult<Option<AuthorId>> {
+        // The daemon owns the announcement bookkeeping, so asking it for the
+        // full conversation list is the faithful way to answer this remotely.
+        Ok(self
+            .list_direct_messages()?
+            .into_iter()
+            .find(|conversation| conversation.guild.id == guild_id)
+            .map(|conversation| conversation.peer.author))
+    }
+
+    pub fn list_direct_messages(&self) -> ClientResult<Vec<DirectConversation>> {
+        match self.call(Op::ListDirectMessages)? {
+            Reply::DirectMessages(conversations) => Ok(conversations),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn open_direct_message(
+        &self,
+        context: GuildId,
+        peer: AuthorId,
+    ) -> ClientResult<GuildMeta> {
+        match self.call(Op::OpenDirectMessage { context, peer })? {
+            Reply::GuildCreated(guild) => Ok(guild),
+            other => Err(unexpected(other)),
+        }
     }
 
     pub fn history(
@@ -503,6 +1400,49 @@ impl RemoteClient {
             limit,
         })? {
             Reply::Events(events) => Ok(events),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn history_before(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    ) -> ClientResult<EventPage> {
+        match self.call(Op::HistoryBefore {
+            guild_id,
+            channel_id,
+            cursor,
+            limit,
+        })? {
+            Reply::HistoryPage(page) => Ok(page),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn mark_read(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        event_id: EventId,
+    ) -> ClientResult<()> {
+        match self.call(Op::MarkRead {
+            guild_id,
+            channel_id,
+            event_id,
+        })? {
+            // The daemon replies with the signed marker; the frontend only
+            // needs to know it was accepted.
+            Reply::Event(_) => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn unread_counts(&self, guild_id: GuildId) -> ClientResult<HashMap<ChannelId, usize>> {
+        match self.call(Op::UnreadCounts { guild_id })? {
+            Reply::Unread(counts) => Ok(counts),
             other => Err(unexpected(other)),
         }
     }
@@ -527,6 +1467,63 @@ impl RemoteClient {
         }
     }
 
+    pub fn post_message_rich(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        body: &str,
+        reply_to: Option<EventId>,
+        mentions: &[AuthorId],
+        attachments: &[Attachment],
+    ) -> ClientResult<SignedEvent> {
+        match self.call(Op::PostMessageRich {
+            guild_id,
+            channel_id,
+            body: body.to_string(),
+            reply_to,
+            mentions: mentions.to_vec(),
+            attachments: attachments.to_vec(),
+        })? {
+            Reply::Event(event) => Ok(event),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn put_blob(&self, bytes: &[u8]) -> ClientResult<AttachmentId> {
+        match self.call(Op::PutBlob {
+            bytes: bytes.to_vec(),
+        })? {
+            Reply::BlobId(id) => Ok(id),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn get_blob(&self, id: AttachmentId) -> ClientResult<Option<Vec<u8>>> {
+        match self.call(Op::GetBlob { hash: id })? {
+            Reply::Blob(bytes) => Ok(bytes),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn has_blob(&self, id: AttachmentId) -> ClientResult<bool> {
+        match self.call(Op::HasBlob { hash: id })? {
+            Reply::Bool(present) => Ok(present),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn fetch_blob(&self, guild_id: GuildId, id: AttachmentId) -> ClientResult<Vec<u8>> {
+        // The daemon holds the node, so the download happens there and only the
+        // finished bytes cross the socket. See the trait doc for why this blocks.
+        match self.call(Op::FetchBlob { guild_id, hash: id })? {
+            Reply::Blob(Some(bytes)) => Ok(bytes),
+            Reply::Blob(None) => Err(ClientError::Network(anyhow!(
+                "the daemon returned no bytes for {id}"
+            ))),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub fn edit_message(
         &self,
         guild_id: GuildId,
@@ -545,6 +1542,38 @@ impl RemoteClient {
 
     pub fn delete_message(&self, guild_id: GuildId, target: EventId) -> ClientResult<SignedEvent> {
         match self.call(Op::DeleteMessage { guild_id, target })? {
+            Reply::Event(event) => Ok(event),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn add_reaction(
+        &self,
+        guild_id: GuildId,
+        target: EventId,
+        emoji: &str,
+    ) -> ClientResult<SignedEvent> {
+        match self.call(Op::AddReaction {
+            guild_id,
+            target,
+            emoji: emoji.to_string(),
+        })? {
+            Reply::Event(event) => Ok(event),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn remove_reaction(
+        &self,
+        guild_id: GuildId,
+        target: EventId,
+        emoji: &str,
+    ) -> ClientResult<SignedEvent> {
+        match self.call(Op::RemoveReaction {
+            guild_id,
+            target,
+            emoji: emoji.to_string(),
+        })? {
             Reply::Event(event) => Ok(event),
             other => Err(unexpected(other)),
         }
@@ -747,13 +1776,18 @@ fn socket_ready(socket: &Path, timeout: Duration) -> bool {
 }
 
 /// Start the sibling daemon binary, then wait for its socket.
-fn spawn_daemon(data_dir: &Path, socket: &Path) {
+fn spawn_daemon(data_dir: &Path, socket: &Path, online: bool) {
     let binary = daemon_binary();
-    let _ = std::process::Command::new(&binary)
+    let mut command = std::process::Command::new(&binary);
+    command
         .arg("--data-dir")
         .arg(data_dir)
         .arg("--socket")
-        .arg(socket)
+        .arg(socket);
+    if online {
+        command.arg("--online");
+    }
+    let _ = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -818,12 +1852,45 @@ fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
         DaemonEvent::Control {
             guild_id, frame, ..
         } => ClientEvent::Control { guild_id, frame },
+        // Lease expiry never produces a control frame, so these are the only
+        // way a frontend hears that a member went offline.
+        DaemonEvent::Presence {
+            guild_id,
+            author,
+            status,
+        } => ClientEvent::Presence {
+            guild_id,
+            author,
+            status,
+        },
+        DaemonEvent::Typing {
+            guild_id,
+            channel_id,
+            author,
+            until_ms,
+        } => ClientEvent::Typing {
+            guild_id,
+            channel_id,
+            author,
+            until_ms,
+        },
+        DaemonEvent::TypingEnded {
+            guild_id,
+            channel_id,
+            author,
+        } => ClientEvent::TypingEnded {
+            guild_id,
+            channel_id,
+            author,
+        },
         DaemonEvent::Error { guild_id, message } => ClientEvent::Error { guild_id, message },
         DaemonEvent::Connected { .. }
         | DaemonEvent::Disconnected { .. }
         | DaemonEvent::ControlState { .. }
-        | DaemonEvent::Typing { .. }
-        | DaemonEvent::TypingEnded { .. }
-        | DaemonEvent::Presence { .. } => return None,
+        | DaemonEvent::Notification { .. } => return None,
+        // `DaemonEvent` is non-exhaustive: a frontend ignores variants its
+        // event surface cannot represent, including ones added by a newer
+        // daemon.
+        _ => return None,
     })
 }

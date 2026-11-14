@@ -1,11 +1,14 @@
-//! Discord-style terminal frontend for ovvc.
+//! Terminal frontend for ovvc, styled like the GUI's phosphor terminal.
 //!
-//! Runs against the same identity and event store as `ovvc-cli`, so the two can
-//! be mixed freely.
+//! Runs against the same daemon, identity and event store as the GUI and
+//! `ovvc-cli`, so the three can be mixed freely.
 
 mod app;
+mod attach;
+mod history;
 mod input;
 mod profile;
+mod theme;
 mod ui;
 
 use std::path::PathBuf;
@@ -24,17 +27,13 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::app::{Action, App, AppOptions, Notice};
 
 #[derive(Parser)]
-#[command(
-    name = "ovvc-tui",
-    about = "Discord-style terminal client for ovvc",
-    version
-)]
+#[command(name = "ovvc-tui", about = "Terminal client for ovvc", version)]
 struct Cli {
     /// Data directory (defaults to the platform data directory)
     #[arg(long, env = "OVVC_DATA")]
     data: Option<PathBuf>,
 
-    /// Guild to open: name, name prefix, or id prefix
+    /// Commune to open: name, name prefix, or id prefix
     #[arg(long)]
     guild: Option<String>,
 
@@ -83,11 +82,25 @@ fn default_data_dir() -> Result<PathBuf> {
 }
 
 async fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
+    // The palette is shared with the GUI, so a `theme.toml` or `OVVC_THEME`
+    // restyles both frontends from one file.
+    theme::install(theme::load());
+
     // The daemon owns the store; the TUI only ever talks to it over the
     // socket. It is started on demand when nothing is listening.
+    // The TUI is an interactive frontend, so a daemon it starts comes up with
+    // the peer network on: the guilds that were online last time are resumed,
+    // and the rest are connected on an ephemeral port. Without this, closing
+    // and reopening the client quietly left the machine unreachable.
     let client: Arc<dyn Frontend> = Arc::new(
-        RemoteClient::attach(&data_dir, ConnectOptions::default())
-            .with_context(|| format!("attaching to the daemon for {}", data_dir.display()))?,
+        RemoteClient::attach(
+            &data_dir,
+            ConnectOptions {
+                online: true,
+                ..ConnectOptions::default()
+            },
+        )
+        .with_context(|| format!("attaching to the daemon for {}", data_dir.display()))?,
     );
 
     let options = AppOptions {
@@ -143,6 +156,11 @@ async fn event_loop(
     client: Arc<dyn Frontend>,
     notice_tx: UnboundedSender<Notice>,
 ) -> Result<()> {
+    // Presence is a lease in the daemon's control session, so a guild that
+    // stays online has to re-announce itself even when nothing happens.
+    let mut presence = tokio::time::interval(Duration::from_millis(App::PRESENCE_KEEPALIVE_MS));
+    presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         // Drain every client event that is already queued before drawing, so a
         // burst (joining a guild with a long history, or several peers syncing
@@ -183,6 +201,7 @@ async fn event_loop(
         }
 
         tokio::select! {
+            _ = presence.tick() => app.presence_tick(ovvc_control::now_ms()),
             Some(event) = input_rx.recv() => app.on_event(event),
             Some(notice) = notice_rx.recv() => app.on_notice(notice),
             result = events.recv() => app.on_client_event_result(result),

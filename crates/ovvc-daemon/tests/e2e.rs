@@ -25,7 +25,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_control::{PresenceStatus, SessionId};
-use ovvc_ipc::{DaemonClient, Op, Reply};
+use ovvc_core::SyncCursor;
+use ovvc_ipc::{DaemonClient, NetworkOptionsDto, Op, Reply};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
@@ -187,6 +188,45 @@ async fn daemon_serves_a_full_frontend_session() {
         history
             .iter()
             .any(|event| event.id().unwrap() == message.id().unwrap())
+    );
+
+    let page = expect(
+        client
+            .call(Op::HistoryBefore {
+                guild_id,
+                channel_id,
+                cursor: None,
+                limit: 1,
+            })
+            .await,
+        |reply| match reply {
+            Reply::HistoryPage(page) => Some(page.clone()),
+            _ => None,
+        },
+    );
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].id().unwrap(), message.id().unwrap());
+
+    let empty = expect(
+        client
+            .call(Op::HistoryBefore {
+                guild_id,
+                channel_id,
+                cursor: Some(SyncCursor::at(&message).unwrap()),
+                limit: 1,
+            })
+            .await,
+        |reply| match reply {
+            Reply::HistoryPage(page) => Some(page.clone()),
+            _ => None,
+        },
+    );
+    assert!(empty.events.len() <= 1);
+    assert!(
+        empty
+            .events
+            .iter()
+            .all(|event| event.id().unwrap() != message.id().unwrap())
     );
 
     let reaction = expect(
@@ -444,15 +484,454 @@ async fn durable_state_survives_a_daemon_restart() {
     assert!(status.success());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_daemon_rejoins_the_network_it_was_online_in() {
+    let _guard = serial();
+    let mut daemon = DaemonProcess::start();
+    let socket = daemon.socket().to_path_buf();
+    let data_dir = daemon.data_dir().to_path_buf();
+
+    let first = DaemonClient::new(&socket);
+    first
+        .wait_connected(STARTUP)
+        .await
+        .expect("first handshake");
+    let guild_id = expect(
+        first
+            .call(Op::CreateGuild {
+                name: "rejoin guild".to_string(),
+            })
+            .await,
+        |reply| match reply {
+            Reply::GuildCreated(guild) => Some(guild.id),
+            _ => None,
+        },
+    );
+    expect(
+        first
+            .call(Op::Connect {
+                guild_id,
+                options: NetworkOptionsDto {
+                    listen: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                    ..NetworkOptionsDto::default()
+                },
+            })
+            .await,
+        |reply| matches!(reply, Reply::Unit).then_some(()),
+    );
+    assert!(
+        wait_online(&first, guild_id, STARTUP).await,
+        "the first daemon never listened"
+    );
+    let intent = network_intent(&data_dir);
+    assert!(
+        intent.contains(&guild_id.to_hex()),
+        "the online intent was not recorded: {intent}"
+    );
+    assert!(
+        intent.contains("\"online\": true"),
+        "the online intent was not recorded as online: {intent}"
+    );
+
+    expect(first.call(Op::ShutdownDaemon).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    drop(first);
+    let status = daemon
+        .wait_exit(SHUTDOWN)
+        .await
+        .expect("first daemon exits");
+    assert!(status.success());
+
+    // No frontend asks for anything after this point: the restart itself has
+    // to rejoin, which is exactly what was broken when the two machines went
+    // quiet after a daemon restart.
+    let mut second = DaemonProcess::start_at(&data_dir);
+    let client = DaemonClient::new(second.socket());
+    client
+        .wait_connected(STARTUP)
+        .await
+        .expect("second handshake");
+    assert!(
+        wait_online(&client, guild_id, STARTUP).await,
+        "the restarted daemon did not rejoin the peer network"
+    );
+
+    expect(client.call(Op::ShutdownDaemon).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    let status = second
+        .wait_exit(SHUTDOWN)
+        .await
+        .expect("second daemon exits");
+    assert!(status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_a_guild_clears_its_network_intent() {
+    let _guard = serial();
+    let mut daemon = DaemonProcess::start();
+    let socket = daemon.socket().to_path_buf();
+    let data_dir = daemon.data_dir().to_path_buf();
+
+    let first = DaemonClient::new(&socket);
+    first
+        .wait_connected(STARTUP)
+        .await
+        .expect("first handshake");
+    let guild_id = expect(
+        first
+            .call(Op::CreateGuild {
+                name: "left guild".to_string(),
+            })
+            .await,
+        |reply| match reply {
+            Reply::GuildCreated(guild) => Some(guild.id),
+            _ => None,
+        },
+    );
+    expect(
+        first
+            .call(Op::Connect {
+                guild_id,
+                options: NetworkOptionsDto {
+                    listen: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                    ..NetworkOptionsDto::default()
+                },
+            })
+            .await,
+        |reply| matches!(reply, Reply::Unit).then_some(()),
+    );
+    assert!(wait_online(&first, guild_id, STARTUP).await);
+    expect(first.call(Op::LeaveGuild { guild_id }).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    let intent = network_intent(&data_dir);
+    assert!(
+        !intent.contains(&guild_id.to_hex()),
+        "the left guild is still recorded for the next start: {intent}"
+    );
+
+    expect(first.call(Op::ShutdownDaemon).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    drop(first);
+    let status = daemon
+        .wait_exit(SHUTDOWN)
+        .await
+        .expect("first daemon exits");
+    assert!(status.success());
+
+    let mut second = DaemonProcess::start_at(&data_dir);
+    let client = DaemonClient::new(second.socket());
+    client
+        .wait_connected(STARTUP)
+        .await
+        .expect("second handshake");
+    // The restart runs resume in the background; give it long enough to act
+    // if it were going to, then prove it did not dial the left guild.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(Reply::Connection(state)) = client.call(Op::ConnectionState { guild_id }).await {
+            assert!(
+                !state.connected,
+                "the restarted daemon dialled a guild that was left"
+            );
+            assert!(
+                state.listen_addresses.is_empty(),
+                "the left guild bound an address: {:?}",
+                state.listen_addresses
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    expect(client.call(Op::ShutdownDaemon).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    let status = second
+        .wait_exit(SHUTDOWN)
+        .await
+        .expect("second daemon exits");
+    assert!(status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interactive_daemon_connects_a_guild_with_no_saved_intent() {
+    let _guard = serial();
+    let mut daemon = DaemonProcess::start();
+    let data_dir = daemon.data_dir().to_path_buf();
+
+    let first = DaemonClient::new(daemon.socket());
+    first
+        .wait_connected(STARTUP)
+        .await
+        .expect("first handshake");
+    let guild_id = expect(
+        first
+            .call(Op::CreateGuild {
+                name: "default online guild".to_string(),
+            })
+            .await,
+        |reply| match reply {
+            Reply::GuildCreated(guild) => Some(guild.id),
+            _ => None,
+        },
+    );
+    // Never connect here: the guild has no saved intent at all.
+    expect(first.call(Op::ShutdownDaemon).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    drop(first);
+    let status = daemon
+        .wait_exit(SHUTDOWN)
+        .await
+        .expect("first daemon exits");
+    assert!(status.success());
+    assert!(
+        network_intent(&data_dir).is_empty(),
+        "nothing should have been recorded before ever going online"
+    );
+
+    let mut second = DaemonProcess::start_at_with(&data_dir, true);
+    let client = DaemonClient::new(second.socket());
+    client
+        .wait_connected(STARTUP)
+        .await
+        .expect("second handshake");
+    assert!(
+        wait_online(&client, guild_id, STARTUP).await,
+        "a daemon started with --online left the guild offline"
+    );
+    let intent = network_intent(&data_dir);
+    assert!(
+        intent.contains(&guild_id.to_hex()) && intent.contains("\"online\": true"),
+        "--online did not record the guild as online: {intent}"
+    );
+
+    expect(client.call(Op::ShutdownDaemon).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    let status = second
+        .wait_exit(SHUTDOWN)
+        .await
+        .expect("second daemon exits");
+    assert!(status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disconnect_during_resume_is_not_undone() {
+    let _guard = serial();
+    let mut daemon = DaemonProcess::start();
+    let data_dir = daemon.data_dir().to_path_buf();
+
+    let first = DaemonClient::new(daemon.socket());
+    first
+        .wait_connected(STARTUP)
+        .await
+        .expect("first handshake");
+    // Enough guilds that resume takes long enough for the click below to land
+    // while it is still working through the list.
+    let mut guilds = Vec::new();
+    for index in 0..32 {
+        let guild_id = expect(
+            first
+                .call(Op::CreateGuild {
+                    name: format!("resume race {index}"),
+                })
+                .await,
+            |reply| match reply {
+                Reply::GuildCreated(guild) => Some(guild.id),
+                _ => None,
+            },
+        );
+        expect(
+            first
+                .call(Op::Connect {
+                    guild_id,
+                    options: NetworkOptionsDto {
+                        listen: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                        ..NetworkOptionsDto::default()
+                    },
+                })
+                .await,
+            |reply| matches!(reply, Reply::Unit).then_some(()),
+        );
+        guilds.push(guild_id);
+    }
+    // The last guild is the last one resume reaches, so a click sent straight
+    // after the handshake has a good chance of landing before its connect.
+    let target = *guilds.last().expect("at least one guild");
+
+    expect(first.call(Op::ShutdownDaemon).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    drop(first);
+    daemon
+        .wait_exit(SHUTDOWN)
+        .await
+        .expect("first daemon exits");
+
+    let mut second = DaemonProcess::start_at(&data_dir);
+    let client = DaemonClient::new(second.socket());
+    client
+        .wait_connected(STARTUP)
+        .await
+        .expect("second handshake");
+    expect(
+        client.call(Op::Disconnect { guild_id: target }).await,
+        |reply| matches!(reply, Reply::Unit).then_some(()),
+    );
+
+    // Resume must not bring it back after the click, and the repair pass must
+    // not either, because [ go offline ] is remembered for this session.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(Reply::Connection(state)) =
+            client.call(Op::ConnectionState { guild_id: target }).await
+        {
+            assert!(
+                !state.connected,
+                "resume overrode [ go offline ] for a guild it was still starting"
+            );
+            assert!(
+                state.listen_addresses.is_empty(),
+                "the guild bound an address after [ go offline ]: {:?}",
+                state.listen_addresses
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The intent itself must survive, because the next start rejoins it.
+    assert!(
+        network_intent(&data_dir).contains(&target.to_hex()),
+        "taking a guild offline erased the intent for the next start"
+    );
+
+    expect(client.call(Op::ShutdownDaemon).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    let status = second
+        .wait_exit(SHUTDOWN)
+        .await
+        .expect("second daemon exits");
+    assert!(status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guild_whose_saved_port_is_busy_is_retried_without_a_restart() {
+    let _guard = serial();
+    // Hold a port so the saved intent cannot bind during the restart.
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let port = holder.local_addr().expect("holder address").port();
+
+    let mut daemon = DaemonProcess::start();
+    let data_dir = daemon.data_dir().to_path_buf();
+    let first = DaemonClient::new(daemon.socket());
+    first
+        .wait_connected(STARTUP)
+        .await
+        .expect("first handshake");
+    let guild_id = expect(
+        first
+            .call(Op::CreateGuild {
+                name: "busy port guild".to_string(),
+            })
+            .await,
+        |reply| match reply {
+            Reply::GuildCreated(guild) => Some(guild.id),
+            _ => None,
+        },
+    );
+    expect(
+        first
+            .call(Op::Connect {
+                guild_id,
+                options: NetworkOptionsDto {
+                    listen: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                    ..NetworkOptionsDto::default()
+                },
+            })
+            .await,
+        |reply| matches!(reply, Reply::Unit).then_some(()),
+    );
+    assert!(wait_online(&first, guild_id, STARTUP).await);
+    expect(first.call(Op::ShutdownDaemon).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    drop(first);
+    daemon
+        .wait_exit(SHUTDOWN)
+        .await
+        .expect("first daemon exits");
+
+    // Point the saved listen address at the held port, the way an earlier
+    // session would have saved a fixed one.
+    let path = data_dir.join("network.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read intent")).expect("parse intent");
+    value["guilds"][0]["listen"] = serde_json::json!([format!("/ip4/127.0.0.1/tcp/{port}")]);
+    std::fs::write(&path, serde_json::to_vec_pretty(&value).expect("encode"))
+        .expect("write intent");
+
+    let mut second =
+        DaemonProcess::start_at_with_env(&data_dir, &[("OVVC_NETWORK_REPAIR_SECS", "1")]);
+    let client = DaemonClient::new(second.socket());
+    client
+        .wait_connected(STARTUP)
+        .await
+        .expect("second handshake");
+
+    // While the port is held the rejoin fails; the daemon must stay up.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(Reply::Connection(state)) = client.call(Op::ConnectionState { guild_id }).await {
+            assert!(
+                state.listen_addresses.is_empty(),
+                "a guild bound a port another process owns: {:?}",
+                state.listen_addresses
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    drop(holder);
+    // With the port free, the retry loop must recover the guild on its own.
+    assert!(
+        wait_online(&client, guild_id, Duration::from_secs(10)).await,
+        "the daemon never retried a rejoin that failed because the port was busy"
+    );
+
+    expect(client.call(Op::ShutdownDaemon).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    let status = second
+        .wait_exit(SHUTDOWN)
+        .await
+        .expect("second daemon exits");
+    assert!(status.success());
+}
+
 impl DaemonProcess {
     fn start_at(data_dir: &Path) -> Self {
+        Self::start_at_with(data_dir, false)
+    }
+
+    /// Restart with extra environment variables, for a test that needs to
+    /// shorten a production retry interval.
+    fn start_at_with_env(data_dir: &Path, env: &[(&str, &str)]) -> Self {
         let dir = TempDir::new().expect("temp dir");
         let socket = dir.path().join("daemon.sock");
-        let child = Command::new(BIN)
+        let mut command = Command::new(BIN);
+        command
             .arg("--data-dir")
             .arg(data_dir)
             .arg("--socket")
-            .arg(&socket)
+            .arg(&socket);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -460,4 +939,152 @@ impl DaemonProcess {
             .expect("spawn ovvc-daemon");
         Self { child, dir, socket }
     }
+
+    /// Restart against an existing data directory, optionally as an
+    /// interactive frontend would (`--online`).
+    fn start_at_with(data_dir: &Path, online: bool) -> Self {
+        let dir = TempDir::new().expect("temp dir");
+        let socket = dir.path().join("daemon.sock");
+        let mut command = Command::new(BIN);
+        command
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("--socket")
+            .arg(&socket);
+        if online {
+            command.arg("--online");
+        }
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ovvc-daemon");
+        Self { child, dir, socket }
+    }
+}
+
+/// Poll the daemon until the guild is online with at least one listen address.
+///
+/// The node reports `is_connected` before it has bound a socket, and the point
+/// of these tests is that a restart brings the guild back up on its own, so the
+/// listen address is the proof rather than the flag alone.
+async fn wait_online(
+    client: &DaemonClient,
+    guild_id: ovvc_core::GuildId,
+    budget: Duration,
+) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        if let Ok(Reply::Connection(state)) = client.call(Op::ConnectionState { guild_id }).await
+            && state.connected
+            && !state.listen_addresses.is_empty()
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The intent file is what makes the next start reconnect, so read it as text
+/// rather than trusting the in-memory copy.
+fn network_intent(data_dir: &Path) -> String {
+    std::fs::read_to_string(data_dir.join("network.json")).unwrap_or_default()
+}
+
+/// Profile operations and the direct-message list are plain IPC round trips:
+/// a frontend publishes a profile, resolves it back, and sees an empty DM list
+/// until a conversation is opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_ops_and_the_direct_message_list_roundtrip() {
+    use ovvc_core::EventKind;
+
+    let _guard = serial();
+    let mut daemon = DaemonProcess::start();
+    let client = DaemonClient::new(daemon.socket());
+    let connected = client
+        .wait_connected(STARTUP)
+        .await
+        .expect("daemon handshake");
+    let welcome = connected.daemon.expect("daemon info in the handshake");
+
+    let guild = expect(
+        client
+            .call(Op::CreateGuild {
+                name: "profiles".to_string(),
+            })
+            .await,
+        |reply| match reply {
+            Reply::GuildCreated(guild) => Some(guild.clone()),
+            _ => None,
+        },
+    );
+
+    let event = expect(
+        client
+            .call(Op::SetProfile {
+                guild_id: guild.id,
+                about: "built during the profile e2e".to_string(),
+                pronouns: "they/them".to_string(),
+                links: vec!["https://example.com".to_string()],
+            })
+            .await,
+        |reply| match reply {
+            Reply::Event(event) => Some(event.clone()),
+            _ => None,
+        },
+    );
+    assert_eq!(
+        event.body.kind,
+        EventKind::MemberProfileUpdated {
+            about: "built during the profile e2e".to_string(),
+            pronouns: "they/them".to_string(),
+            links: vec!["https://example.com".to_string()],
+        }
+    );
+
+    let profile = expect(
+        client
+            .call(Op::GetMember {
+                guild_id: guild.id,
+                author: welcome.author_id,
+            })
+            .await,
+        |reply| match reply {
+            Reply::Member(profile) => Some(profile.clone()),
+            _ => None,
+        },
+    );
+    assert_eq!(profile.author, welcome.author_id);
+    assert_eq!(profile.about, "built during the profile e2e");
+    assert_eq!(profile.pronouns, "they/them");
+    assert_eq!(profile.links, ["https://example.com"]);
+
+    let direct = expect(client.call(Op::ListDirectMessages).await, |reply| match reply {
+        Reply::DirectMessages(direct) => Some(direct.clone()),
+        _ => None,
+    });
+    assert!(
+        direct.is_empty(),
+        "a shared guild is not a direct conversation"
+    );
+
+    assert!(
+        client
+            .call(Op::OpenDirectMessage {
+                context: guild.id,
+                peer: welcome.author_id,
+            })
+            .await
+            .is_err(),
+        "a conversation needs another member"
+    );
+
+    expect(client.call(Op::ShutdownDaemon).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    daemon.wait_exit(SHUTDOWN).await.expect("daemon exits");
 }

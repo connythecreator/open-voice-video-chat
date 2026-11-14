@@ -46,25 +46,30 @@
 //! * All peer/traffic notifications arrive on one [`ClientEvent`] stream, so a
 //!   frontend can drive its UI from a single `select!`/`recv` loop.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "store")]
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::Context;
-use ovvc_core::error::CoreError;
+use anyhow::{Context, anyhow};
 use ovvc_core::model::now_unix;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 
 use ovvc_net::node::{NodeConfig, NodeEvent, NodeHandle};
 
+pub use ovvc_core::error::CoreError;
 pub use ovvc_core::{
-    AuthorId, ChannelId, ChannelMeta, EventBody, EventId, EventKind, GuildId, GuildMeta, Identity,
-    Invite, InviteBody, MAX_EMOJI_BYTES, MAX_MENTIONS, MemberInfo, Reaction, ReplyRef, SearchHit,
-    SharedStorage, SignedEvent, Storage, TimelineEntry, has_mention_syntax, parse_mentions,
-    shared_storage, timeline,
+    Attachment, AttachmentId, AuthorId, BLOB_CHUNK_BYTES, CategoryMeta, ChannelId, ChannelKind,
+    ChannelMeta, ChannelView, DirectConversation, EventBody, EventId, EventKind, EventPage,
+    GuildId, GuildMeta, Identity, Invite, InviteBody, MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENT_MIME_BYTES, MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_MESSAGE,
+    MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS,
+    MAX_PROFILE_LINK_BYTES, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile,
+    NotificationSettings, QuietHours, Reaction, ReplyRef, SearchHit, SharedStorage, SignedEvent,
+    Storage, SyncCursor, TimelineEntry, direct_guild_id, has_mention_syntax, hash_bytes,
+    human_size, parse_mentions, shared_storage, timeline,
 };
 pub use ovvc_net::{Multiaddr, PeerId, peer_id_for_author};
 #[cfg(feature = "store")]
@@ -81,7 +86,7 @@ pub enum ClientError {
     Core(#[from] CoreError),
     #[error(transparent)]
     Network(#[from] anyhow::Error),
-    #[error("guild {0} is not connected")]
+    #[error("commune {0} is not connected")]
     NotConnected(GuildId),
     #[error("timed out after {0:?}")]
     Timeout(Duration),
@@ -126,6 +131,7 @@ pub struct ClientConfig {
 /// belongs to. Events are best-effort: a slow subscriber may lag behind, which
 /// it learns from `broadcast::error::RecvError::Lagged`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ClientEvent {
     Listening {
         guild_id: GuildId,
@@ -171,6 +177,30 @@ pub enum ClientEvent {
         guild_id: GuildId,
         frame: ovvc_control::ControlFrame,
     },
+    /// An ephemeral presence change that did not arrive as a control frame.
+    ///
+    /// The daemon emits this when a presence lease expires, and for a frame
+    /// it applied locally on a frontend's behalf. Without it a frontend only
+    /// learns about presence from control frames, so a member whose lease ran
+    /// out would stay painted with their last status forever.
+    Presence {
+        guild_id: GuildId,
+        author: AuthorId,
+        status: ovvc_control::PresenceStatus,
+    },
+    /// A typing marker that changed or expired on the daemon.
+    Typing {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        author: AuthorId,
+        until_ms: u64,
+    },
+    /// A typing marker that expired or was cleared.
+    TypingEnded {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        author: AuthorId,
+    },
     LookingUp {
         guild_id: GuildId,
         author: AuthorId,
@@ -191,7 +221,32 @@ pub enum ClientEvent {
     },
 }
 
+/// A snapshot of one guild's network node.
+///
+/// `connected` is false when the guild has no running node, in which case
+/// every list is empty and `peer_id` is `None`. The address lists are best
+/// first, as the node would dial them.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionState {
+    pub connected: bool,
+    pub peer_id: Option<PeerId>,
+    pub peers: Vec<PeerId>,
+    pub listen_addresses: Vec<Multiaddr>,
+    pub external_addresses: Vec<Multiaddr>,
+    pub dial_addresses: Vec<Multiaddr>,
+}
+
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
+/// Largest page [`Client::events_since`] and [`Client::history_before`] return
+/// from one call, so a typo cannot ask the store for an unbounded walk.
+const MAX_PAGE: usize = 500;
+/// How long a blob download may take before the caller gets a timeout. A
+/// 25 MiB attachment is fetched in 256 KiB chunks, so a slow link can spend
+/// several minutes on one file, but a peer that stops answering must not leave
+/// a UI waiting forever. Each chunk already has its own 30 second request
+/// timeout in the network layer, which is what fails a dead peer quickly, so
+/// this budget only has to be generous enough for throughput, not liveness.
+const BLOB_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long [`Client::join_guild`] waits for the first sign of life (a synced
 /// peer or the first imported event) before it declares the invite unreachable.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -205,6 +260,17 @@ const JOIN_SYNC_TIMEOUT: Duration = Duration::from_secs(180);
 /// `Client` is `Send + Sync`; share it behind an [`Arc`] (or use
 /// [`Client::into_shared`]) if several UI tasks need it.
 pub struct Client {
+    /// The parts the per-guild network event loops need. It is behind an `Arc`
+    /// so an imported `DirectMessageOpened` can be handled from the event loop
+    /// without borrowing the `Client` it belongs to.
+    runtime: Arc<Runtime>,
+    /// In-process notification preferences. A daemon owns the real copy for
+    /// attached frontends; this keeps the facade honest when it is used
+    /// without one, for embedding and widget tests.
+    settings: Mutex<NotificationSettings>,
+}
+
+struct Runtime {
     identity: Identity,
     storage: SharedStorage,
     events: broadcast::Sender<ClientEvent>,
@@ -213,6 +279,23 @@ pub struct Client {
     /// guild can both pass the "already connected" check across the await and
     /// start two nodes that share one peer id.
     connect_lock: tokio::sync::Mutex<()>,
+}
+
+/// A DM mapping recovered from a `DirectMessageOpened` event in some guild
+/// log, read from this identity's point of view.
+///
+/// The announcement exists before the DM guild does, and the recipient may not
+/// have synced the opener's log yet, so this is the only way to name the
+/// conversation while the DM guild has fewer than two members. `opener` is the
+/// announcement author, which is also the founder of the DM guild the opener
+/// creates, and `announced_at` stands in for a creation time until the real
+/// `GuildMeta` syncs.
+struct DirectAnnouncement {
+    dm: GuildId,
+    peer: AuthorId,
+    opener: AuthorId,
+    context: GuildId,
+    announced_at: u64,
 }
 
 impl Client {
@@ -228,11 +311,14 @@ impl Client {
         };
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Ok(Self {
-            identity: config.identity,
-            storage,
-            events,
-            nodes: Mutex::new(HashMap::new()),
-            connect_lock: tokio::sync::Mutex::new(()),
+            runtime: Arc::new(Runtime {
+                identity: config.identity,
+                storage,
+                events,
+                nodes: Mutex::new(HashMap::new()),
+                connect_lock: tokio::sync::Mutex::new(()),
+            }),
+            settings: Mutex::new(NotificationSettings::default()),
         })
     }
 
@@ -272,26 +358,26 @@ impl Client {
     }
 
     pub fn identity(&self) -> &Identity {
-        &self.identity
+        &self.runtime.identity
     }
 
     pub fn author_id(&self) -> AuthorId {
-        self.identity.author_id()
+        self.runtime.identity.author_id()
     }
 
     /// The storage backend, for frontends that need to share it with their own
     /// components.
     pub fn storage(&self) -> SharedStorage {
-        Arc::clone(&self.storage)
+        Arc::clone(&self.runtime.storage)
     }
 
     /// Subscribe to network events. Each call returns an independent receiver.
     pub fn subscribe(&self) -> broadcast::Receiver<ClientEvent> {
-        self.events.subscribe()
+        self.runtime.events.subscribe()
     }
 
     fn store<'a>(&'a self) -> MutexGuard<'a, dyn Storage + 'static> {
-        self.storage.lock().expect("storage mutex poisoned")
+        self.runtime.storage.lock().expect("storage mutex poisoned")
     }
 
     // --- local history ---------------------------------------------------
@@ -309,7 +395,7 @@ impl Client {
     }
 
     pub fn create_guild(&self, name: &str) -> Result<GuildMeta> {
-        Ok(self.store().create_guild(name, &self.identity)?.guild)
+        Ok(self.store().create_guild(name, &self.runtime.identity)?.guild)
     }
 
     pub fn list_channels(&self, guild_id: GuildId) -> Result<Vec<ChannelMeta>> {
@@ -329,15 +415,94 @@ impl Client {
     pub fn create_channel(&self, guild_id: GuildId, name: &str) -> Result<ChannelMeta> {
         let (channel, event) =
             self.store()
-                .create_channel_with_event(guild_id, name, &self.identity)?;
+                .create_channel_with_event(guild_id, name, &self.runtime.identity)?;
         if let Some(event) = event {
-            let _ = self.events.send(ClientEvent::Event {
+            let _ = self.runtime.events.send(ClientEvent::Event {
                 guild_id,
                 event: event.clone(),
             });
             self.broadcast_event(&event);
         }
         Ok(channel)
+    }
+
+    /// Every category in a guild, in creation order.
+    pub fn list_categories(&self, guild_id: GuildId) -> Result<Vec<CategoryMeta>> {
+        Ok(self.store().list_categories(guild_id)?)
+    }
+
+    /// Channels with their kind and parent category resolved, in sidebar order.
+    pub fn list_channel_views(&self, guild_id: GuildId) -> Result<Vec<ChannelView>> {
+        Ok(self.store().list_channel_views(guild_id)?)
+    }
+
+    /// Create a category and broadcast its `CategoryCreated` event.
+    pub fn create_category(&self, guild_id: GuildId, name: &str) -> Result<CategoryMeta> {
+        let (category, event) = self
+            .store()
+            .create_category(guild_id, name, &self.runtime.identity)?;
+        if let Some(event) = event {
+            self.publish(guild_id, event);
+        }
+        Ok(category)
+    }
+
+    /// Create a channel with a kind and optional parent category, and broadcast
+    /// its `ChannelCreatedV2` event.
+    pub fn create_channel_in(
+        &self,
+        guild_id: GuildId,
+        name: &str,
+        kind: ChannelKind,
+        parent: Option<ChannelId>,
+    ) -> Result<ChannelMeta> {
+        let (channel, event) =
+            self.store()
+                .create_channel_in(guild_id, name, kind, parent, &self.runtime.identity)?;
+        if let Some(event) = event {
+            self.publish(guild_id, event);
+        }
+        Ok(channel)
+    }
+
+    /// Rename a channel and broadcast the rename.
+    pub fn rename_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        name: &str,
+    ) -> Result<()> {
+        if let Some(event) =
+            self.store()
+                .rename_channel(guild_id, channel_id, name, &self.runtime.identity)?
+        {
+            self.publish(guild_id, event);
+        }
+        Ok(())
+    }
+
+    /// Move a channel into a category, or to the root with `None`.
+    pub fn move_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        parent: Option<ChannelId>,
+    ) -> Result<()> {
+        if let Some(event) =
+            self.store()
+                .move_channel(guild_id, channel_id, parent, &self.runtime.identity)?
+        {
+            self.publish(guild_id, event);
+        }
+        Ok(())
+    }
+
+    fn publish(&self, guild_id: GuildId, event: SignedEvent) {
+        let _ = self.runtime.events.send(ClientEvent::Event {
+            guild_id,
+            event: event.clone(),
+        });
+        self.broadcast_event(&event);
     }
 
     /// The `#general` channel if present, otherwise the first channel.
@@ -348,11 +513,29 @@ impl Client {
             .find(|channel| channel.name == "general")
             .or_else(|| channels.first())
             .cloned()
-            .ok_or_else(|| CoreError::NotFound(format!("channel in guild {guild_id}")).into())
+            .ok_or_else(|| CoreError::NotFound(format!("channel in commune {guild_id}")).into())
     }
 
     pub fn list_members(&self, guild_id: GuildId) -> Result<Vec<MemberInfo>> {
         Ok(self.store().list_members(guild_id)?)
+    }
+
+    /// One channel by id, or `None` when it is unknown locally.
+    pub fn get_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Result<Option<ChannelMeta>> {
+        Ok(self.store().get_channel(guild_id, channel_id)?)
+    }
+
+    /// One member by author id, or `None` when they are not on the roster.
+    pub fn get_member(&self, guild_id: GuildId, author: AuthorId) -> Result<Option<MemberInfo>> {
+        Ok(self
+            .store()
+            .list_members(guild_id)?
+            .into_iter()
+            .find(|member| member.author == author))
     }
 
     /// Set the display name recorded for this identity in a guild.
@@ -363,7 +546,7 @@ impl Client {
     pub fn set_display_name(&self, guild_id: GuildId, display_name: &str) -> Result<()> {
         let event = self
             .store()
-            .set_display_name(guild_id, display_name, &self.identity)?;
+            .set_display_name(guild_id, display_name, &self.runtime.identity)?;
         if let Some(event) = event {
             self.broadcast_event(&event);
         }
@@ -374,11 +557,430 @@ impl Client {
     /// and its history remain on disk; leaving is a roster change, not a local
     /// delete.
     pub fn leave_guild(&self, guild_id: GuildId) -> Result<()> {
-        let event = self.store().leave_guild(guild_id, &self.identity)?;
+        let event = self.store().leave_guild(guild_id, &self.runtime.identity)?;
         if let Some(event) = event {
             self.broadcast_event(&event);
         }
         Ok(())
+    }
+
+    // --- profiles ---------------------------------------------------------
+
+    /// Publish this identity's profile in a guild and broadcast the event.
+    ///
+    /// The display name is deliberately not part of this call: it stays on
+    /// [`Self::set_display_name`] / `MemberRenamed`, so peers that predate
+    /// profiles still see renames. The local event is echoed on
+    /// [`Client::subscribe`] as well as sent to peers, which is how an attached
+    /// daemon and its frontends learn to refresh the profile.
+    pub fn set_profile(
+        &self,
+        guild_id: GuildId,
+        about: &str,
+        pronouns: &str,
+        links: &[String],
+    ) -> Result<SignedEvent> {
+        let event =
+            self.store()
+                .set_profile(guild_id, &self.runtime.identity, about, pronouns, links)?;
+        let _ = self.runtime.events.send(ClientEvent::Event {
+            guild_id,
+            event: event.clone(),
+        });
+        self.broadcast_event(&event);
+        Ok(event)
+    }
+
+    /// Resolve one member's profile and derived activity.
+    ///
+    /// Returns [`CoreError::NotFound`] when the author is not on the roster.
+    pub fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> Result<MemberProfile> {
+        Ok(self.store().member_profile(guild_id, author)?)
+    }
+
+    // --- direct messages --------------------------------------------------
+
+    /// The other author of `guild_id` when it is a direct conversation with
+    /// this identity.
+    ///
+    /// Returns `Some` when either the guild has exactly two members, this
+    /// identity is one of them, and the id equals [`direct_guild_id`] of the
+    /// pair, or a local `DirectMessageOpened` announcement names this guild as
+    /// the conversation with one other person. The announcement covers the
+    /// window before the recipient has synced the opener's log, when the DM
+    /// guild has fewer than two members or does not exist locally yet. A guild
+    /// with two members but a non-matching id is never a direct conversation,
+    /// even if an unrelated announcement shares its id.
+    pub fn direct_peer(&self, guild_id: GuildId) -> Result<Option<AuthorId>> {
+        let me = self.author_id();
+        let members = self.list_members(guild_id)?;
+        if members.len() >= 2 {
+            if members.len() != 2 {
+                return Ok(None);
+            }
+            let Some(peer) = members.iter().find(|member| member.author != me) else {
+                return Ok(None);
+            };
+            if direct_guild_id(&me, &peer.author) != guild_id {
+                return Ok(None);
+            }
+            return Ok(Some(peer.author));
+        }
+        // Fewer than two members, or no local guild at all. The announcement
+        // carries the complete pair, and `direct_announcements` re-derives the
+        // id before trusting it, so a forged announcement cannot invent a
+        // conversation.
+        Ok(self
+            .direct_announcements()?
+            .into_iter()
+            .find(|announcement| announcement.dm == guild_id)
+            .map(|announcement| announcement.peer))
+    }
+
+    /// Every direct conversation this store knows about.
+    ///
+    /// A conversation is included when its guild has exactly two members and
+    /// its id matches [`direct_guild_id`], or when a local
+    /// `DirectMessageOpened` announcement names it, whichever is available
+    /// first. The announcement matters for the opener between creating the DM
+    /// guild and the recipient joining, and for the recipient between
+    /// importing the announcement and syncing the opener's log: in both cases
+    /// the guild has fewer than two members, so a roster-only view would drop
+    /// the conversation from a sidebar right after it was opened.
+    ///
+    /// When only the announcement exists, the returned [`GuildMeta`] is a
+    /// placeholder built from it, with the peer's display name, the
+    /// announcement author as founder and the announcement timestamp as the
+    /// creation time. It is replaced by the real guild metadata as soon as the
+    /// log syncs. The `id` is always genuine, because it is checked against
+    /// [`direct_guild_id`].
+    pub fn list_direct_messages(&self) -> Result<Vec<DirectConversation>> {
+        let me = self.author_id();
+        let mut conversations = Vec::new();
+        let mut seen = HashSet::new();
+        for guild in self.list_guilds()? {
+            let members = self.list_members(guild.id)?;
+            if members.len() != 2 {
+                continue;
+            }
+            let Some(peer) = members.iter().find(|member| member.author != me) else {
+                continue;
+            };
+            if direct_guild_id(&me, &peer.author) != guild.id {
+                continue;
+            }
+            seen.insert(guild.id);
+            conversations.push(DirectConversation {
+                guild,
+                peer: peer.clone(),
+            });
+        }
+        for announcement in self.direct_announcements()? {
+            if !seen.insert(announcement.dm) {
+                continue;
+            }
+            let guild = match self.get_guild(announcement.dm)? {
+                Some(guild) => guild,
+                None => self.direct_placeholder(
+                    announcement.context,
+                    announcement.dm,
+                    announcement.peer,
+                    announcement.opener,
+                    announcement.announced_at,
+                )?,
+            };
+            let peer = match self.get_member(announcement.dm, announcement.peer)? {
+                Some(member) => member,
+                None => MemberInfo {
+                    guild_id: announcement.dm,
+                    author: announcement.peer,
+                    display_name: self
+                        .direct_display_name(announcement.context, announcement.peer)?,
+                    joined_at: 0,
+                },
+            };
+            conversations.push(DirectConversation { guild, peer });
+        }
+        conversations.sort_by(|a, b| {
+            b.guild
+                .created_at
+                .cmp(&a.guild.created_at)
+                .then_with(|| a.guild.name.cmp(&b.guild.name))
+                .then_with(|| a.guild.id.cmp(&b.guild.id))
+        });
+        Ok(conversations)
+    }
+
+    /// Open (or reopen) the direct conversation with `peer` from `context`.
+    ///
+    /// `peer` must be a member of `context`. Both sides derive the same guild
+    /// id from their keys, so calling this twice, or both people calling it
+    /// independently, converges on one guild and one log. The opener appends a
+    /// `DirectMessageOpened` announcement to the context guild's first text
+    /// channel, broadcasts it to anyone currently online, creates the local DM
+    /// guild with its own `MemberJoined`, and dials the peer with the addresses
+    /// the context node already knows (mDNS remains the fallback).
+    ///
+    /// A recipient that has already imported the peer's announcement does not
+    /// create the guild: doing so would give the deterministic id a second
+    /// founder and a log that cannot be merged. It starts the DM node, joins
+    /// the opener's log once it syncs, and returns a placeholder until then.
+    ///
+    /// See [`direct_guild_id`] for why the id is derivable and what that means
+    /// for confidentiality before the Phase 5 guild key exists.
+    pub async fn open_direct_message(
+        &self,
+        context: GuildId,
+        peer: AuthorId,
+    ) -> Result<GuildMeta> {
+        let me = self.author_id();
+        if peer == me {
+            return Err(CoreError::InvalidInput(
+                "cannot open a direct message with yourself".to_string(),
+            )
+            .into());
+        }
+        let (peer_name, own_name) = {
+            let members = self.list_members(context)?;
+            let peer_member = members
+                .iter()
+                .find(|member| member.author == peer)
+                .ok_or_else(|| CoreError::NotFound(format!("member {peer} in commune {context}")))?;
+            let own_name = members
+                .iter()
+                .find(|member| member.author == me)
+                .map(|member| member.display_name.clone())
+                .unwrap_or_else(|| me.short());
+            (peer_member.display_name.clone(), own_name)
+        };
+
+        let dm_id = direct_guild_id(&me, &peer);
+        // A `DirectMessageOpened` written by the peer means the peer founded
+        // the conversation. Creating the guild here as well would give the
+        // deterministic id two roots signed by two different founders, and a
+        // log with two roots cannot be merged. The recipient joins only the
+        // log the opener sends, so it waits for it and returns the same
+        // placeholder the DM list uses in the meantime.
+        let announcement = self
+            .direct_announcements()?
+            .into_iter()
+            .find(|announcement| announcement.dm == dm_id && announcement.peer == peer);
+        let recipient = announcement
+            .as_ref()
+            .is_some_and(|announcement| announcement.opener == peer);
+        if !recipient || self.get_guild(dm_id)?.is_some() {
+            // The opener creates the log; either side appends its own join to
+            // a log that already exists, which is idempotent.
+            self.runtime.ensure_direct_guild(dm_id, &peer_name, &own_name)?;
+        }
+
+        if !recipient && !self.has_direct_announcement(context, peer, dm_id)? {
+            let channel = self.first_text_channel(context)?;
+            let event = self.store().announce_direct_message(
+                context,
+                channel.id,
+                peer,
+                dm_id,
+                &self.runtime.identity,
+            )?;
+            // Local echo first so an attached daemon's frontends refresh even
+            // when no peer is online to receive the broadcast.
+            let _ = self.runtime.events.send(ClientEvent::Event {
+                guild_id: context,
+                event: event.clone(),
+            });
+            self.runtime.broadcast_event(&event);
+        }
+
+        self.runtime
+            .ensure_direct_connected(dm_id, peer, context)
+            .await?;
+        match self.get_guild(dm_id)? {
+            Some(guild) => Ok(guild),
+            None => {
+                let (opener, created_at) = match &announcement {
+                    Some(announcement) => (announcement.opener, announcement.announced_at),
+                    None => (me, now_unix()),
+                };
+                self.direct_placeholder(context, dm_id, peer, opener, created_at)
+            }
+        }
+    }
+
+    fn first_text_channel(&self, guild_id: GuildId) -> Result<ChannelMeta> {
+        if let Some(view) = self
+            .list_channel_views(guild_id)?
+            .into_iter()
+            .find(|view| view.kind.is_textual())
+            && let Some(channel) = self.get_channel(guild_id, view.id)?
+        {
+            return Ok(channel);
+        }
+        self.default_channel(guild_id)
+    }
+
+    /// Whether this identity already announced a DM with `peer` in `context`.
+    fn has_direct_announcement(
+        &self,
+        context: GuildId,
+        peer: AuthorId,
+        dm: GuildId,
+    ) -> Result<bool> {
+        let me = self.author_id();
+        let mut cursor = None;
+        loop {
+            let page = self.events_since(context, cursor, MAX_PAGE)?;
+            for event in &page.events {
+                if event.body.author == me
+                    && matches!(
+                        &event.body.kind,
+                        EventKind::DirectMessageOpened { peer: announced_peer, dm: announced_dm }
+                            if *announced_peer == peer && *announced_dm == dm
+                    )
+                {
+                    return Ok(true);
+                }
+            }
+            let Some(last) = page.events.last() else {
+                return Ok(false);
+            };
+            if !page.more {
+                return Ok(false);
+            }
+            cursor = Some(SyncCursor::after(last)?);
+        }
+    }
+
+    /// Every DM this identity can learn from a stored announcement.
+    ///
+    /// Each guild log is walked in pages, which is the same traversal sync uses
+    /// and needs no in-memory state, so the result is identical right after a
+    /// restart. The event is accepted from either direction: the opener wrote
+    /// `peer` in the payload and reads it back, while the recipient recognises
+    /// itself in `peer` and takes the author as the other party. The id is
+    /// re-derived from the pair, so an announcement with a mismatched id is
+    /// discarded rather than trusted.
+    fn direct_announcements(&self) -> Result<Vec<DirectAnnouncement>> {
+        let me = self.author_id();
+        let mut found: HashMap<GuildId, DirectAnnouncement> = HashMap::new();
+        for guild in self.list_guilds()? {
+            let mut cursor = None;
+            loop {
+                let page = self.events_since(guild.id, cursor, MAX_PAGE)?;
+                for event in &page.events {
+                    let EventKind::DirectMessageOpened { peer, dm } = &event.body.kind else {
+                        continue;
+                    };
+                    let author = event.body.author;
+                    let (other, opener) = if *peer == me && author != me {
+                        (author, author)
+                    } else if author == me && *peer != me {
+                        (*peer, me)
+                    } else {
+                        continue;
+                    };
+                    if direct_guild_id(&me, &other) != *dm {
+                        continue;
+                    }
+                    found.entry(*dm).or_insert(DirectAnnouncement {
+                        dm: *dm,
+                        peer: other,
+                        opener,
+                        context: guild.id,
+                        announced_at: event.body.timestamp,
+                    });
+                }
+                let Some(last) = page.events.last() else {
+                    break;
+                };
+                if !page.more {
+                    break;
+                }
+                cursor = Some(SyncCursor::after(last)?);
+            }
+        }
+        Ok(found.into_values().collect())
+    }
+
+    /// A peer's display name from `context`, or the short author id when the
+    /// roster has not synced that member yet.
+    fn direct_display_name(&self, context: GuildId, peer: AuthorId) -> Result<String> {
+        Ok(self
+            .list_members(context)?
+            .into_iter()
+            .find(|member| member.author == peer)
+            .map(|member| member.display_name)
+            .unwrap_or_else(|| peer.short()))
+    }
+
+    /// Metadata for a direct conversation whose log has not reached this
+    /// store yet.
+    ///
+    /// Built from a `DirectMessageOpened` announcement: the caller has already
+    /// checked the id against [`direct_guild_id`], so the conversation is
+    /// genuine, and the name comes from the roster of the commune where it was
+    /// opened. The real guild metadata replaces it as soon as the log syncs.
+    fn direct_placeholder(
+        &self,
+        context: GuildId,
+        dm: GuildId,
+        peer: AuthorId,
+        opener: AuthorId,
+        created_at: u64,
+    ) -> Result<GuildMeta> {
+        Ok(GuildMeta {
+            id: dm,
+            name: self.direct_display_name(context, peer)?,
+            founder: opener,
+            created_at,
+        })
+    }
+
+    /// This client's in-process notification preferences.
+    ///
+    /// A daemon-backed frontend gets the daemon's copy instead, which is the
+    /// one that persists and filters notifications.
+    pub fn notification_settings(&self) -> NotificationSettings {
+        self.settings
+            .lock()
+            .expect("settings mutex poisoned")
+            .clone()
+    }
+
+    /// Replace every in-process preference at once.
+    ///
+    /// Daemon-backed frontends use the per-field setters below against the
+    /// daemon's copy, so one window's stale save cannot undo another's change.
+    pub fn set_notification_settings(&self, settings: NotificationSettings) {
+        *self.settings.lock().expect("settings mutex poisoned") = settings;
+    }
+
+    pub fn set_desktop_notifications(&self, enabled: bool) {
+        self.settings
+            .lock()
+            .expect("settings mutex poisoned")
+            .desktop = enabled;
+    }
+
+    pub fn set_do_not_disturb(&self, enabled: bool) {
+        self.settings.lock().expect("settings mutex poisoned").dnd = enabled;
+    }
+
+    pub fn set_quiet_hours(&self, quiet_hours: Option<QuietHours>) {
+        self.settings
+            .lock()
+            .expect("settings mutex poisoned")
+            .quiet_hours = quiet_hours;
+    }
+
+    pub fn set_channel_muted(&self, channel_id: ChannelId, muted: bool) {
+        let mut settings = self.settings.lock().expect("settings mutex poisoned");
+        toggle_id(&mut settings.muted_channels, channel_id, muted);
+    }
+
+    pub fn set_guild_muted(&self, guild_id: GuildId, muted: bool) {
+        let mut settings = self.settings.lock().expect("settings mutex poisoned");
+        toggle_id(&mut settings.muted_guilds, guild_id, muted);
     }
 
     pub fn history(
@@ -390,8 +992,92 @@ impl Client {
         Ok(self.store().history(guild_id, channel_id, limit)?)
     }
 
+    /// Walk a channel's history backwards from `cursor`; `None` starts at the
+    /// newest event. The returned page is ordered oldest first and can be
+    /// prepended directly to a transcript.
+    pub fn history_before(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    ) -> Result<EventPage> {
+        Ok(self
+            .store()
+            .history_before(guild_id, channel_id, cursor, limit.clamp(1, MAX_PAGE))?)
+    }
+
+    /// Walk a guild's whole event stream forwards from `cursor`.
+    ///
+    /// `None` starts at the beginning. Unlike [`Self::history`] this is not
+    /// limited to one channel: channel creation, membership, and message
+    /// events all appear in `(lamport, event_id)` order, which is what a
+    /// frontend needs to rebuild its view from a stored cursor after a
+    /// restart.
+    pub fn events_since(
+        &self,
+        guild_id: GuildId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    ) -> Result<EventPage> {
+        Ok(self.store().events_after(
+            guild_id,
+            cursor.unwrap_or_else(SyncCursor::start),
+            limit.clamp(1, MAX_PAGE),
+            8 * 1024 * 1024,
+        )?)
+    }
+
     pub fn get_event(&self, guild_id: GuildId, event_id: EventId) -> Result<Option<SignedEvent>> {
         Ok(self.store().get_event(guild_id, event_id)?)
+    }
+
+    /// Store bytes as a content-addressed blob and return the id that names
+    /// them.
+    ///
+    /// This is the local half of sharing an attachment. A message that
+    /// announces the returned id is a separate signed write.
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<AttachmentId> {
+        let id = hash_bytes(bytes);
+        self.store().put_blob(id, bytes)?;
+        Ok(id)
+    }
+
+    /// Read a local blob, or `None` when it has not been downloaded.
+    pub fn get_blob(&self, id: AttachmentId) -> Result<Option<Vec<u8>>> {
+        Ok(self.store().get_blob(id)?)
+    }
+
+    /// Whether a blob is already local.
+    pub fn has_blob(&self, id: AttachmentId) -> Result<bool> {
+        Ok(self.store().has_blob(id)?)
+    }
+
+    /// Fetch a blob from a connected peer, or return the local copy.
+    ///
+    /// The bytes are verified against `id` before they are cached or returned,
+    /// so a malicious peer cannot substitute different contents. The guild
+    /// must be connected and at least one peer must have completed Hello.
+    pub async fn fetch_blob(&self, guild_id: GuildId, id: AttachmentId) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.get_blob(id)? {
+            return Ok(bytes);
+        }
+        let receiver = {
+            let nodes = self.runtime.nodes.lock().expect("node map mutex poisoned");
+            let node = nodes
+                .get(&guild_id)
+                .ok_or(ClientError::NotConnected(guild_id))?;
+            node.fetch_blob(id)
+                .ok_or_else(|| ClientError::Network(anyhow!("the network node is not running")))?
+        };
+        match timeout(BLOB_FETCH_TIMEOUT, receiver).await {
+            Ok(Ok(Ok(bytes))) => Ok(bytes),
+            Ok(Ok(Err(message))) => Err(ClientError::Network(anyhow!(message))),
+            Ok(Err(_)) => Err(ClientError::Network(anyhow!(
+                "the network node dropped the blob request"
+            ))),
+            Err(_) => Err(ClientError::Timeout(BLOB_FETCH_TIMEOUT)),
+        }
     }
 
     /// Sign and store a message, then send it to every connected peer in the
@@ -404,11 +1090,11 @@ impl Client {
     ) -> Result<SignedEvent> {
         let event = self
             .store()
-            .post_message(guild_id, channel_id, body, &self.identity)?;
+            .post_message(guild_id, channel_id, body, &self.runtime.identity)?;
         // Local echo: a frontend that renders from the event stream sees its
         // own message without polling storage after every send. Receivers
         // filter on the author when they only want remote messages.
-        let _ = self.events.send(ClientEvent::Event {
+        let _ = self.runtime.events.send(ClientEvent::Event {
             guild_id,
             event: event.clone(),
         });
@@ -436,9 +1122,59 @@ impl Client {
             body,
             reply_to,
             mentions,
-            &self.identity,
+            &self.runtime.identity,
         )?;
-        let _ = self.events.send(ClientEvent::Event {
+        let _ = self.runtime.events.send(ClientEvent::Event {
+            guild_id,
+            event: event.clone(),
+        });
+        self.broadcast_event(&event);
+        Ok(event)
+    }
+
+    /// Sign and store a message that may reply, mention members and carry
+    /// files, then send it to every connected peer in the guild.
+    ///
+    /// Every attachment must already be in the local blob store, with the size
+    /// its metadata claims, because the author is the first source peers ask
+    /// for those bytes and an announcement nobody can serve is worse than an
+    /// error here. Call [`Self::put_blob`] first and build each [`Attachment`]
+    /// from the [`AttachmentId`] it returns.
+    pub fn post_message_rich(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        body: &str,
+        reply_to: Option<EventId>,
+        mentions: &[AuthorId],
+        attachments: &[Attachment],
+    ) -> Result<SignedEvent> {
+        for attachment in attachments {
+            let bytes = self.store().get_blob(attachment.hash)?.ok_or_else(|| {
+                ClientError::Core(CoreError::InvalidInput(format!(
+                    "attachment {} is not in the local blob store; put_blob it first",
+                    attachment.hash
+                )))
+            })?;
+            if bytes.len() as u64 != attachment.size {
+                return Err(ClientError::Core(CoreError::InvalidInput(format!(
+                    "attachment {} is {} bytes locally but its metadata says {}",
+                    attachment.hash,
+                    bytes.len(),
+                    attachment.size
+                ))));
+            }
+        }
+        let event = self.store().post_message_rich(
+            guild_id,
+            channel_id,
+            body,
+            reply_to,
+            mentions,
+            attachments,
+            &self.runtime.identity,
+        )?;
+        let _ = self.runtime.events.send(ClientEvent::Event {
             guild_id,
             event: event.clone(),
         });
@@ -456,8 +1192,8 @@ impl Client {
     ) -> Result<SignedEvent> {
         let event = self
             .store()
-            .edit_message(guild_id, target, body, &self.identity)?;
-        let _ = self.events.send(ClientEvent::Event {
+            .edit_message(guild_id, target, body, &self.runtime.identity)?;
+        let _ = self.runtime.events.send(ClientEvent::Event {
             guild_id,
             event: event.clone(),
         });
@@ -470,8 +1206,8 @@ impl Client {
     pub fn delete_message(&self, guild_id: GuildId, target: EventId) -> Result<SignedEvent> {
         let event = self
             .store()
-            .delete_message(guild_id, target, &self.identity)?;
-        let _ = self.events.send(ClientEvent::Event {
+            .delete_message(guild_id, target, &self.runtime.identity)?;
+        let _ = self.runtime.events.send(ClientEvent::Event {
             guild_id,
             event: event.clone(),
         });
@@ -488,8 +1224,8 @@ impl Client {
     ) -> Result<SignedEvent> {
         let event = self
             .store()
-            .add_reaction(guild_id, target, emoji, &self.identity)?;
-        let _ = self.events.send(ClientEvent::Event {
+            .add_reaction(guild_id, target, emoji, &self.runtime.identity)?;
+        let _ = self.runtime.events.send(ClientEvent::Event {
             guild_id,
             event: event.clone(),
         });
@@ -506,8 +1242,8 @@ impl Client {
     ) -> Result<SignedEvent> {
         let event = self
             .store()
-            .remove_reaction(guild_id, target, emoji, &self.identity)?;
-        let _ = self.events.send(ClientEvent::Event {
+            .remove_reaction(guild_id, target, emoji, &self.runtime.identity)?;
+        let _ = self.runtime.events.send(ClientEvent::Event {
             guild_id,
             event: event.clone(),
         });
@@ -524,8 +1260,8 @@ impl Client {
     ) -> Result<SignedEvent> {
         let event = self
             .store()
-            .mark_read(guild_id, channel_id, event_id, &self.identity)?;
-        let _ = self.events.send(ClientEvent::Event {
+            .mark_read(guild_id, channel_id, event_id, &self.runtime.identity)?;
+        let _ = self.runtime.events.send(ClientEvent::Event {
             guild_id,
             event: event.clone(),
         });
@@ -562,12 +1298,12 @@ impl Client {
         let guild = self
             .store()
             .get_guild(guild_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("guild {guild_id}")))?;
+            .ok_or_else(|| CoreError::NotFound(format!("commune {guild_id}")))?;
         let expires_at = expires_in_secs.map(|seconds| now_unix().saturating_add(seconds));
         Ok(Invite::new(
             guild.id,
             guild.name,
-            &self.identity,
+            &self.runtime.identity,
             peers,
             expires_at,
         )?)
@@ -576,7 +1312,9 @@ impl Client {
     /// Verify an invite, connect to its peers, and wait for the first sync.
     ///
     /// The network node stays connected after the call returns, so incoming
-    /// messages keep arriving on [`Client::subscribe`].
+    /// messages keep arriving on [`Client::subscribe`]. A successful join also
+    /// appends and broadcasts this identity's `MemberJoined`, so the founder
+    /// and every other peer can see and profile the new member immediately.
     pub async fn join_guild(&self, invite: &Invite, options: NetworkOptions) -> Result<GuildMeta> {
         invite.verify()?;
         if invite.body.addresses.is_empty() {
@@ -598,8 +1336,15 @@ impl Client {
         // connection. The invite's addresses are already covered by the
         // running node's want-list.
         let already_connected = self.is_connected(guild_id);
-        if already_connected && let Some(guild) = self.store().get_guild(guild_id)? {
-            return Ok(guild);
+        if already_connected {
+            // Read the guild before taking the storage lock again: a guard
+            // held in an `if` condition would outlive the call inside the
+            // body and deadlock on the non-reentrant mutex.
+            let existing = self.store().get_guild(guild_id)?;
+            if let Some(guild) = existing {
+                self.ensure_joined_membership(guild_id)?;
+                return Ok(guild);
+            }
         }
 
         let mut events = self.subscribe();
@@ -660,9 +1405,37 @@ impl Client {
             return Err(ClientError::Timeout(waited));
         }
 
+        // A joiner owns no roster entry until it authors an event, and a
+        // silent joiner may never do so. Without this, the founder and every
+        // other peer cannot see, profile, or open a direct message with the
+        // new member until that member happens to post. The short author id
+        // is the same placeholder the store gives any unknown author, and a
+        // later rename replaces it.
+        self.ensure_joined_membership(guild_id)?;
+
         self.store()
             .get_guild(guild_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("guild {guild_id} was not synced")).into())
+            .ok_or_else(|| CoreError::NotFound(format!("commune {guild_id} was not synced")).into())
+    }
+
+    /// Append this identity's `MemberJoined` when the roster does not have it.
+    ///
+    /// Idempotent: the store returns `None` when the author is already known.
+    /// The event is echoed locally and broadcast so peers learn about the
+    /// member at join time rather than at their first message.
+    fn ensure_joined_membership(&self, guild_id: GuildId) -> Result<()> {
+        let name = self.author_id().short();
+        let event = self
+            .store()
+            .append_member_joined(guild_id, &name, &self.runtime.identity)?;
+        if let Some(event) = event {
+            let _ = self.runtime.events.send(ClientEvent::Event {
+                guild_id,
+                event: event.clone(),
+            });
+            self.broadcast_event(&event);
+        }
+        Ok(())
     }
 
     // --- networking ------------------------------------------------------
@@ -691,14 +1464,159 @@ impl Client {
     /// # }
     /// ```
     pub async fn connect(&self, guild_id: GuildId, options: NetworkOptions) -> Result<()> {
-        let _guard = self.connect_lock.lock().await;
-        if self
+        self.runtime.connect(guild_id, options).await
+    }
+
+    /// Stop the network node for a guild. Local history stays available.
+    pub fn disconnect(&self, guild_id: GuildId) {
+        self.runtime.nodes
+            .lock()
+            .expect("node map mutex poisoned")
+            .remove(&guild_id);
+    }
+
+    pub fn is_connected(&self, guild_id: GuildId) -> bool {
+        self.runtime.nodes
+            .lock()
+            .expect("node map mutex poisoned")
+            .get(&guild_id)
+            .is_some_and(ovvc_net::node::NodeHandle::is_alive)
+    }
+
+    /// The local peer id, if the guild is connected.
+    pub fn peer_id(&self, guild_id: GuildId) -> Option<PeerId> {
+        self.runtime.nodes
+            .lock()
+            .expect("node map mutex poisoned")
+            .get(&guild_id)
+            .map(|node| node.peer_id)
+    }
+
+    /// The node's current addresses and peer connections.
+    ///
+    /// This is a snapshot, not a live view: the node refreshes it once per
+    /// event-loop turn, so a polling UI sees a value at most one event stale.
+    /// It never fails, which keeps a status bar simple when a guild is not
+    /// connected at all.
+    pub fn connection_state(&self, guild_id: GuildId) -> ConnectionState {
+        let nodes = self.runtime.nodes.lock().expect("node map mutex poisoned");
+        let Some(node) = nodes.get(&guild_id) else {
+            return ConnectionState::default();
+        };
+        let status = node.status();
+        ConnectionState {
+            // A node whose loop has exited no longer hears or sends anything,
+            // so reporting it as connected would leave every frontend showing
+            // "online" for a swarm that is gone.
+            connected: node.is_alive(),
+            peer_id: Some(node.peer_id),
+            peers: status.connected,
+            listen_addresses: status.listening,
+            external_addresses: status.external,
+            dial_addresses: status.dial,
+        }
+    }
+
+    /// Peers this guild's node has a live connection to.
+    pub fn connected_peers(&self, guild_id: GuildId) -> Vec<PeerId> {
+        self.connection_state(guild_id).peers
+    }
+
+    /// Addresses this guild's node is listening on.
+    pub fn listen_addresses(&self, guild_id: GuildId) -> Vec<Multiaddr> {
+        self.connection_state(guild_id).listen_addresses
+    }
+
+    /// Addresses known for guild peers, best first.
+    pub fn dial_addresses(&self, guild_id: GuildId) -> Vec<Multiaddr> {
+        self.connection_state(guild_id).dial_addresses
+    }
+
+    /// Ask the DHT for an author's announced addresses and dial them.
+    pub fn lookup(&self, guild_id: GuildId, author: AuthorId) -> Result<()> {
+        let nodes = self.runtime.nodes.lock().expect("node map mutex poisoned");
+        let node = nodes
+            .get(&guild_id)
+            .ok_or(ClientError::NotConnected(guild_id))?;
+        node.lookup(author);
+        Ok(())
+    }
+
+    /// Send an already-signed event to every connected peer in its guild.
+    pub fn broadcast_event(&self, event: &SignedEvent) {
+        self.runtime.broadcast_event(event);
+    }
+
+    /// Send an ephemeral control frame to every connected peer in its guild.
+    pub fn broadcast_control(&self, frame: &ovvc_control::ControlFrame) {
+        self.runtime.broadcast_control(frame);
+    }
+
+    /// Stop every running node. Local history stays available and each guild
+    /// may be reconnected later.
+    pub fn shutdown(&self) {
+        let mut nodes = self.runtime.nodes.lock().expect("node map mutex poisoned");
+        for (_, node) in nodes.drain() {
+            node.shutdown();
+        }
+    }
+
+    /// Wrap this client in an [`Arc`] for sharing between tasks.
+    pub fn into_shared(self) -> Arc<Self> {
+        Arc::new(self)
+    }
+}
+
+// A frontend stores the client in a shared UI state or spawns tasks against
+// it, so losing either bound is a breaking API change. Assert it here rather
+// than discovering it at a call site.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Client>();
+    assert_send_sync::<ClientEvent>();
+    assert_send_sync::<ConnectionState>();
+};
+
+impl Runtime {
+    fn store(&self) -> MutexGuard<'_, dyn Storage + 'static> {
+        self.storage.lock().expect("storage mutex poisoned")
+    }
+
+    fn broadcast_event(&self, event: &SignedEvent) {
+        if let Some(node) = self
             .nodes
             .lock()
             .expect("node map mutex poisoned")
-            .contains_key(&guild_id)
+            .get(&event.body.guild_id)
         {
-            return Ok(());
+            node.broadcast(event.clone());
+        }
+    }
+
+    fn broadcast_control(&self, frame: &ovvc_control::ControlFrame) {
+        if let Some(node) = self
+            .nodes
+            .lock()
+            .expect("node map mutex poisoned")
+            .get(&frame.guild_id)
+        {
+            node.send_control(frame.clone());
+        }
+    }
+
+    async fn connect(self: &Arc<Self>, guild_id: GuildId, options: NetworkOptions) -> Result<()> {
+        let _guard = self.connect_lock.lock().await;
+        {
+            let mut nodes = self.nodes.lock().expect("node map mutex poisoned");
+            if nodes
+                .get(&guild_id)
+                .is_some_and(ovvc_net::node::NodeHandle::is_alive)
+            {
+                return Ok(());
+            }
+            // A node whose loop has exited is no longer serving the guild, so
+            // it must not make `connect` answer Ok without a replacement.
+            nodes.remove(&guild_id);
         }
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -718,8 +1636,8 @@ impl Client {
         .await
         .context("starting network node")?;
 
-        let events = self.events.clone();
-        tokio::spawn(forward_events(guild_id, event_rx, events));
+        let runtime = Arc::clone(self);
+        tokio::spawn(forward_events(guild_id, event_rx, runtime));
         self.nodes
             .lock()
             .expect("node map mutex poisoned")
@@ -727,77 +1645,198 @@ impl Client {
         Ok(())
     }
 
-    /// Stop the network node for a guild. Local history stays available.
-    pub fn disconnect(&self, guild_id: GuildId) {
-        self.nodes
-            .lock()
-            .expect("node map mutex poisoned")
-            .remove(&guild_id);
-    }
-
-    pub fn is_connected(&self, guild_id: GuildId) -> bool {
-        self.nodes
-            .lock()
-            .expect("node map mutex poisoned")
-            .contains_key(&guild_id)
-    }
-
-    /// The local peer id, if the guild is connected.
-    pub fn peer_id(&self, guild_id: GuildId) -> Option<PeerId> {
-        self.nodes
-            .lock()
-            .expect("node map mutex poisoned")
-            .get(&guild_id)
-            .map(|node| node.peer_id)
-    }
-
-    /// Ask the DHT for an author's announced addresses and dial them.
-    pub fn lookup(&self, guild_id: GuildId, author: AuthorId) -> Result<()> {
-        let nodes = self.nodes.lock().expect("node map mutex poisoned");
-        let node = nodes
-            .get(&guild_id)
-            .ok_or(ClientError::NotConnected(guild_id))?;
-        node.lookup(author);
+    /// Create the local DM guild if it is missing, and make sure this identity
+    /// is on its roster.
+    ///
+    /// Only the side that opens the conversation may create the guild. The
+    /// recipient joins an existing log: two founders for one deterministic id
+    /// conflict in [`Storage::import_event`], which would make the DM log
+    /// unmergeable. When the log already exists, either side may call this,
+    /// because appending the local `MemberJoined` is idempotent. A recipient
+    /// without the log starts the node and waits; see
+    /// [`Runtime::maybe_join_direct_guild`].
+    fn ensure_direct_guild(&self, dm_id: GuildId, peer_name: &str, own_name: &str) -> Result<()> {
+        let events = {
+            let mut store = self.store();
+            if store.get_guild(dm_id)?.is_some() {
+                match store.append_member_joined(dm_id, own_name, &self.identity)? {
+                    Some(event) => vec![event],
+                    None => Vec::new(),
+                }
+            } else {
+                store.create_guild_with_id(dm_id, peer_name, own_name, &self.identity)?;
+                store
+                    .events_after(dm_id, SyncCursor::start(), 64, 1024 * 1024)?
+                    .events
+            }
+        };
+        // A local subscriber (the daemon, a GUI) only learns a guild exists
+        // through events or an explicit reply, so echo the creation and join.
+        // Broadcasting them too covers the case where the peer's node is
+        // already connected and completed its empty sync before the guild
+        // existed here; otherwise it would have to wait for a reconnect.
+        for event in events {
+            let _ = self.events.send(ClientEvent::Event {
+                guild_id: dm_id,
+                event: event.clone(),
+            });
+            self.broadcast_event(&event);
+        }
         Ok(())
     }
 
-    /// Send an already-signed event to every connected peer in its guild.
-    pub fn broadcast_event(&self, event: &SignedEvent) {
-        if let Some(node) = self
-            .nodes
-            .lock()
-            .expect("node map mutex poisoned")
-            .get(&event.body.guild_id)
+    /// Start the DM node if it is not running, dialling addresses already
+    /// known for `peer` on the context node. mDNS remains the fallback when
+    /// the context node never met the peer.
+    async fn ensure_direct_connected(
+        self: &Arc<Self>,
+        dm: GuildId,
+        peer: AuthorId,
+        context: GuildId,
+    ) -> Result<()> {
         {
-            node.broadcast(event.clone());
+            let nodes = self.nodes.lock().expect("node map mutex poisoned");
+            if nodes
+                .get(&dm)
+                .is_some_and(ovvc_net::node::NodeHandle::is_alive)
+            {
+                if let Some(node) = nodes.get(&dm) {
+                    node.lookup(peer);
+                }
+                return Ok(());
+            }
+        }
+
+        let mut options = NetworkOptions::default();
+        if let Some(peer_id) = ovvc_net::peer_id_for_author(peer) {
+            let nodes = self.nodes.lock().expect("node map mutex poisoned");
+            if let Some(node) = nodes.get(&context) {
+                options.dial = node.known_addrs(peer_id);
+            }
+        }
+        self.connect(dm, options).await
+    }
+
+    /// Imported-event hook for the per-guild node loop.
+    ///
+    /// Two things live here that a frontend must not have to know about:
+    /// opening the DM when the announcement arrives, and joining a DM guild
+    /// that the opener created. Both run from the node's event loop, before
+    /// the event is published, so the DM guild exists by the time a daemon or
+    /// UI reacts to the announcement.
+    fn handle_imported_event(self: &Arc<Self>, guild_id: GuildId, event: &SignedEvent) {
+        let me = self.identity.author_id();
+        match &event.body.kind {
+            EventKind::DirectMessageOpened { peer, dm } if *peer == me => {
+                // The sender created the DM guild. Start our node for it so it
+                // can sync the opener's log; our own join waits for the
+                // opening `MemberJoined` (see below). The connect is spawned
+                // rather than awaited so one guild's node loop never waits on
+                // another node starting, and so the announcement reaches
+                // frontends immediately.
+                let runtime = Arc::clone(self);
+                let dm = *dm;
+                let sender = event.body.author;
+                tokio::spawn(async move {
+                    if let Err(error) = runtime.ensure_direct_connected(dm, sender, guild_id).await
+                    {
+                        let _ = runtime.events.send(ClientEvent::Error {
+                            guild_id: Some(dm),
+                            message: format!("could not open direct message: {error}"),
+                        });
+                    }
+                });
+            }
+            EventKind::MemberJoined { .. } if event.body.author != me => {
+                self.maybe_join_direct_guild(guild_id, event.body.author);
+            }
+            _ => {}
         }
     }
 
-    /// Send an ephemeral control frame to every connected peer in its guild.
-    pub fn broadcast_control(&self, frame: &ovvc_control::ControlFrame) {
-        if let Some(node) = self
-            .nodes
-            .lock()
-            .expect("node map mutex poisoned")
-            .get(&frame.guild_id)
-        {
-            node.send_control(frame.clone());
+    /// Append our `MemberJoined` to a DM guild the peer created.
+    ///
+    /// The trigger is the peer's own `MemberJoined`: by that point the opening
+    /// `GuildCreated` and default channel are already in the log, so the store
+    /// accepts the join. A guild whose id is not `direct_guild_id` of this
+    /// identity and the event author is an ordinary guild and is left alone.
+    fn maybe_join_direct_guild(&self, guild_id: GuildId, peer: AuthorId) {
+        let me = self.identity.author_id();
+        if direct_guild_id(&me, &peer) != guild_id {
+            return;
         }
+        // Resolve a display name before taking the store lock; the lookup
+        // itself walks the roster and must not re-enter the same mutex.
+        let own_name = {
+            let store = self.store();
+            let members = match store.list_members(guild_id) {
+                Ok(members) => members,
+                Err(_) => return,
+            };
+            if members.iter().any(|member| member.author == me) {
+                return;
+            }
+            if !members.iter().any(|member| member.author == peer) {
+                return;
+            }
+            drop(store);
+            self.display_name_shared_with(peer)
+        };
+        let joined = {
+            let mut store = self.store();
+            match store.append_member_joined(guild_id, &own_name, &self.identity) {
+                Ok(Some(event)) => event,
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = self.events.send(ClientEvent::Error {
+                        guild_id: Some(guild_id),
+                        message: format!("could not join direct message: {error}"),
+                    });
+                    return;
+                }
+            }
+        };
+        let _ = self.events.send(ClientEvent::Event {
+            guild_id,
+            event: joined.clone(),
+        });
+        self.broadcast_event(&joined);
     }
 
-    /// Wrap this client in an [`Arc`] for sharing between tasks.
-    pub fn into_shared(self) -> Arc<Self> {
-        Arc::new(self)
+    /// This identity's display name in a guild that also has `peer`, falling
+    /// back to any guild where it has a name, then to the short author id.
+    fn display_name_shared_with(&self, peer: AuthorId) -> String {
+        let me = self.identity.author_id();
+        let store = self.store();
+        let mut fallback = None;
+        if let Ok(guilds) = store.list_guilds() {
+            for guild in guilds {
+                let Ok(members) = store.list_members(guild.id) else {
+                    continue;
+                };
+                let Some(own) = members.iter().find(|member| member.author == me) else {
+                    continue;
+                };
+                if members.iter().any(|member| member.author == peer) {
+                    return own.display_name.clone();
+                }
+                fallback.get_or_insert_with(|| own.display_name.clone());
+            }
+        }
+        fallback.unwrap_or_else(|| me.short())
     }
 }
 
 async fn forward_events(
     guild_id: GuildId,
     mut node_events: mpsc::UnboundedReceiver<NodeEvent>,
-    events: broadcast::Sender<ClientEvent>,
+    runtime: Arc<Runtime>,
 ) {
     while let Some(event) = node_events.recv().await {
-        let _ = events.send(map_event(guild_id, event));
+        if let NodeEvent::Event(event) = &event {
+            runtime.handle_imported_event(guild_id, event);
+        }
+        let _ = runtime.events.send(map_event(guild_id, event));
     }
 }
 
@@ -833,5 +1872,61 @@ fn map_event(guild_id: GuildId, event: NodeEvent) -> ClientEvent {
             guild_id: Some(guild_id),
             message,
         },
+    }
+}
+
+/// Add an id to a preference list, or remove it, without duplicating it.
+fn toggle_id<T: PartialEq>(list: &mut Vec<T>, id: T, present: bool) {
+    if present {
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    } else if let Some(index) = list.iter().position(|item| *item == id) {
+        list.remove(index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node whose swarm task has exited stays in the map until something
+    /// removes it. `connect` used to answer Ok for that dead entry, so the
+    /// daemon's repair pass could never bring the guild back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_replaces_a_node_whose_loop_has_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::open_local(dir.path()).unwrap();
+        let guild = client.create_guild("liveness").unwrap();
+        let options = NetworkOptions {
+            listen: vec!["/ip4/0.0.0.0/tcp/0".parse().unwrap()],
+            ..NetworkOptions::default()
+        };
+
+        client.connect(guild.id, options.clone()).await.unwrap();
+        assert!(client.is_connected(guild.id));
+
+        {
+            let nodes = client.runtime.nodes.lock().unwrap();
+            nodes.get(&guild.id).expect("node").shutdown();
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while client.is_connected(guild.id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the shut-down node never left the map as dead"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            client.connection_state(guild.id).peers.is_empty(),
+            "a dead node must not claim peers"
+        );
+
+        client.connect(guild.id, options).await.unwrap();
+        assert!(
+            client.is_connected(guild.id),
+            "connect returned Ok without starting a replacement node"
+        );
     }
 }

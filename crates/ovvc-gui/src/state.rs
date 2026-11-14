@@ -6,15 +6,19 @@
 //! feeds [`Message`]s back in.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use ovvc_control::{ControlSnapshot, PresenceStatus, SessionId};
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelMeta, EventId, EventKind, GuildId, GuildMeta, MemberInfo,
-    SignedEvent, TimelineEntry, parse_mentions, timeline,
+    Attachment, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, DirectConversation,
+    EventId, EventKind, GuildId, GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS,
+    MAX_PROFILE_LINK_BYTES, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile,
+    NotificationSettings, QuietHours, SignedEvent, SyncCursor, TimelineEntry, parse_mentions,
+    timeline,
 };
 use ovvc_ipc::{
-    ConnectionState, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, PeerSnapshot,
-    Reply, SearchHit,
+    ConnectionState, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError,
+    NotificationReason, Op, PeerSnapshot, Reply, SearchHit,
 };
 
 /// Which request a reply belongs to. The daemon allows several requests in
@@ -25,10 +29,17 @@ pub enum RequestTag {
     Guilds,
     Status,
     Channels(GuildId),
+    ChannelTree(GuildId),
+    CreateCategory(GuildId),
     Members(GuildId),
     History {
         guild_id: GuildId,
         channel_id: ChannelId,
+    },
+    HistoryBefore {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
     },
     Unread(GuildId),
     Search(GuildId),
@@ -42,15 +53,40 @@ pub enum RequestTag {
     },
     CreateGuild,
     CreateChannel(GuildId),
+    RenameChannel(GuildId),
+    MoveChannel(GuildId),
     JoinGuild,
     CreateInvite(GuildId),
     Connection(GuildId),
+    Connect(GuildId),
+    Disconnect(GuildId),
     SendMessage,
+    /// A post that carried staged files, tagged with the send id the composer
+    /// allocated, so overlapping sends cannot clear each other's chips.
+    SendRichMessage(u64),
     EditMessage,
     DeleteMessage,
     Reaction,
     MarkRead,
     SetDisplayName,
+    /// One member's profile for the open profile dialog.
+    MemberProfile {
+        guild_id: GuildId,
+        author: AuthorId,
+    },
+    SetProfile,
+    /// Open or reopen a direct conversation with `peer`.
+    OpenDirectMessage {
+        peer: AuthorId,
+    },
+    /// Every direct conversation in the local store.
+    DirectMessages,
+    /// Unread counts for one direct conversation, so its sidebar row can be
+    /// badged without selecting the guild.
+    DmUnread(GuildId),
+    SetPresence,
+    NotificationSettings,
+    SetNotificationSettings,
     Shutdown,
     Other,
 }
@@ -65,6 +101,25 @@ pub enum Message {
     Event(DaemonEvent),
     DaemonState(ConnectionState),
     BridgeError(String),
+    /// A file read off the disk, ready to be sent with the next message.
+    AttachmentStaged {
+        path: PathBuf,
+        result: Result<StagedAttachment, String>,
+    },
+    /// A downloaded attachment written to the cache, or the reason it could
+    /// not be fetched or written.
+    AttachmentSaved {
+        name: String,
+        result: Result<PathBuf, String>,
+    },
+}
+
+/// A file the composer will upload with its next message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedAttachment {
+    pub path: PathBuf,
+    pub attachment: Attachment,
+    pub bytes: Vec<u8>,
 }
 
 /// An intent produced by the UI layer and handled by the application.
@@ -83,12 +138,55 @@ pub enum Action {
         guild_id: GuildId,
         name: String,
     },
+    CreateChannelIn {
+        guild_id: GuildId,
+        name: String,
+        kind: ChannelKind,
+        parent: Option<ChannelId>,
+    },
+    CreateCategory {
+        guild_id: GuildId,
+        name: String,
+    },
+    RenameChannel {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        name: String,
+    },
+    MoveChannel {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        parent: Option<ChannelId>,
+    },
     SendMessage {
         guild_id: GuildId,
         channel_id: ChannelId,
         body: String,
         reply_to: Option<EventId>,
         mentions: Vec<AuthorId>,
+    },
+    /// Send a message with files the composer has already read.
+    SendRichMessage {
+        /// The composer's send id, matched back on the daemon's reply.
+        send_id: u64,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        body: String,
+        reply_to: Option<EventId>,
+        mentions: Vec<AuthorId>,
+        attachments: Vec<StagedAttachment>,
+    },
+    /// Read a file off the disk and stage it for the next send.
+    StageAttachment {
+        path: PathBuf,
+    },
+    ClearStagedAttachment {
+        index: usize,
+    },
+    /// Fetch an attachment's bytes and open the local copy.
+    OpenAttachment {
+        guild_id: GuildId,
+        attachment: Attachment,
     },
     EditMessage {
         guild_id: GuildId,
@@ -117,9 +215,19 @@ pub enum Action {
         channel_id: ChannelId,
         event_id: EventId,
     },
+    LoadOlder {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
     Search {
         guild_id: GuildId,
         query: String,
+    },
+    /// Open a search hit's channel and scroll the transcript to the message.
+    OpenSearchHit {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        event_id: EventId,
     },
     JoinControl {
         guild_id: GuildId,
@@ -130,14 +238,57 @@ pub enum Action {
         guild_id: GuildId,
         display_name: String,
     },
+    /// Show one member's profile.
+    OpenProfile {
+        guild_id: GuildId,
+        author: AuthorId,
+    },
+    /// Publish the trimmed profile drafts.
+    SaveProfile {
+        guild_id: GuildId,
+        about: String,
+        pronouns: String,
+        links: Vec<String>,
+    },
+    /// Open (or reopen) the direct conversation with a member of `context`.
+    OpenDirectMessage {
+        context: GuildId,
+        peer: AuthorId,
+    },
     CreateInvite {
         guild_id: GuildId,
     },
+    SetPresence {
+        guild_id: GuildId,
+        status: PresenceStatus,
+    },
+    SetDesktopNotifications(bool),
+    SetDoNotDisturb(bool),
+    SetQuietHours(Option<QuietHours>),
+    /// Re-read the settings the daemon holds, for a window that has been open
+    /// while another frontend changed them.
+    RefreshNotificationSettings,
+    SetChannelMuted {
+        channel_id: ChannelId,
+        muted: bool,
+    },
+    SetGuildMuted {
+        guild_id: GuildId,
+        muted: bool,
+    },
+    /// Close the getting-started window and remember the chosen name.
+    FinishWizard,
     JoinGuild {
         code: String,
     },
     RefreshMembers(GuildId),
-    RequestConnection(GuildId),
+    /// Take the guild online with the addresses typed in the network tab.
+    Connect {
+        guild_id: GuildId,
+    },
+    Disconnect {
+        guild_id: GuildId,
+    },
     ShutdownDaemon,
 }
 
@@ -163,6 +314,9 @@ pub struct MessageView {
     pub deleted: bool,
     pub reply_to: Option<ReplyPreview>,
     pub mentions: Vec<AuthorId>,
+    /// Files announced by the message. The bytes are not here: they are
+    /// content-addressed blobs that a frontend downloads on demand.
+    pub attachments: Vec<Attachment>,
     pub reactions: Vec<ReactionView>,
 }
 
@@ -181,9 +335,77 @@ pub enum Dialog {
     None,
     CreateGuild,
     CreateChannel,
+    CreateCategory,
     Join,
     Invite,
+    ChannelSettings,
     Settings,
+    /// A member's profile, with an edit mode when it is your own.
+    Profile,
+}
+
+/// The tab open in the settings window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    Profile,
+    Notifications,
+    Appearance,
+    Network,
+    About,
+}
+
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 5] = [
+        SettingsTab::Profile,
+        SettingsTab::Notifications,
+        SettingsTab::Appearance,
+        SettingsTab::Network,
+        SettingsTab::About,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Profile => "profile",
+            SettingsTab::Notifications => "notifications",
+            SettingsTab::Appearance => "appearance",
+            SettingsTab::Network => "network",
+            SettingsTab::About => "about",
+        }
+    }
+}
+
+/// One page of the first-run getting-started window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WizardStep {
+    Welcome,
+    Profile,
+    Privacy,
+    Done,
+}
+
+/// Preferences the getting-started window collects.
+///
+/// These are local to the frontend for now. `relay_only` and `hide_ip` have no
+/// backing yet: the daemon dials directly and advertises its listen addresses,
+/// so the window says so instead of pretending the toggle does something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivacyPrefs {
+    pub hide_ip: bool,
+    pub relay_only: bool,
+    pub discoverable: bool,
+    pub telemetry: bool,
+}
+
+impl Default for PrivacyPrefs {
+    fn default() -> Self {
+        Self {
+            hide_ip: false,
+            relay_only: false,
+            discoverable: true,
+            telemetry: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -198,7 +420,8 @@ pub struct AppState {
 
     pub guilds: Vec<GuildMeta>,
     pub selected_guild: Option<GuildId>,
-    pub channels: Vec<ChannelMeta>,
+    pub categories: Vec<CategoryMeta>,
+    pub channels: Vec<ChannelView>,
     pub selected_channel: Option<ChannelId>,
     pub members: Vec<MemberInfo>,
     pub members_stale: bool,
@@ -209,16 +432,67 @@ pub struct AppState {
     /// The channel the loaded events belong to.
     pub loaded_channel: Option<ChannelId>,
     pub unread: HashMap<ChannelId, usize>,
+    /// Whether older events exist before the loaded window.
+    pub history_more: bool,
+    /// A `HistoryBefore` request is in flight, so the button is not pressed
+    /// twice for the same page.
+    pub history_loading: bool,
+    /// Position of the oldest loaded event, used as the next page cursor.
+    pub history_oldest: Option<SyncCursor>,
+    /// The message that was first on screen before an older page was
+    /// prepended. The transcript scrolls back to it so loading history does
+    /// not yank the reader somewhere else.
+    pub anchor_to: Option<EventId>,
+    /// A search hit the reader asked to open. The draw pass scrolls to it once
+    /// the channel's history is loaded, then clears it.
+    pub jump_to: Option<EventId>,
+    /// How many messages were unread when the channel was opened. The
+    /// transcript draws a `new messages` rule before that many messages.
+    pub unread_marker: Option<usize>,
 
     pub search_query: String,
     pub searching: bool,
+    /// The text a search was last run for. The empty-result view only shows
+    /// when the field still holds that text, so typing a new query does not
+    /// replace the transcript with "no matches" before Enter is pressed.
+    pub searched_query: Option<String>,
     pub search_hits: Vec<SearchHit>,
+
+    /// Files read from disk and attached to the next message this composer
+    /// sends. The bytes stay here until the daemon has stored them.
+    pub staged_attachments: Vec<StagedAttachment>,
+    /// The files handed to the bridge for the message in flight. They leave
+    /// `staged_attachments` only when the daemon confirms the post, so a
+    /// refused upload or a failed post leaves the reader's files on screen.
+    /// The files handed to the bridge for messages in flight, keyed by the
+    /// send id the composer allocated. They leave `staged_attachments` only
+    /// when the daemon confirms that particular post, so a refused upload or a
+    /// failed post leaves the reader's files on screen, and two sends racing
+    /// cannot clear each other's chips.
+    pub(crate) pending_attachments: HashMap<u64, Vec<StagedAttachment>>,
+    /// Next id for a send that carries files.
+    pub next_send_id: u64,
+    /// Whether the path field below the composer is open.
+    pub attach_open: bool,
+    pub attach_path: String,
 
     pub typing: HashMap<(ChannelId, AuthorId), u64>,
     pub presence: HashMap<AuthorId, PresenceStatus>,
     pub control: Option<ControlSnapshot>,
     pub session_id: Option<SessionId>,
     pub connection: Option<ConnectionStateDto>,
+    /// The guild the daemon last reported as networked, kept across a guild
+    /// switch. The snapshot itself is cleared when another guild is selected,
+    /// and taking that guild offline on the way to the new one needs this.
+    pub online_hint: Option<GuildId>,
+    /// The guild this window last asked the daemon to take online, until the
+    /// daemon confirms it. The status line never reads this; it only tells the
+    /// GUI to keep asking for connection state while the node starts up.
+    pub connect_requested: Option<GuildId>,
+    /// Listen and dial addresses as typed in the network tab. Space separated,
+    /// so several addresses can be entered without extra widgets.
+    pub network_listen: String,
+    pub network_dial: String,
 
     pub composer: String,
     pub reply_to: Option<(EventId, AuthorId, String)>,
@@ -232,14 +506,157 @@ pub struct AppState {
     pub invite_code: String,
     pub display_name: String,
     pub join_code: String,
+
+    /// The member whose profile dialog is open, and the commune it came from.
+    pub profile_guild: Option<GuildId>,
+    pub profile_author: Option<AuthorId>,
+    /// The last profile reply for that dialog.
+    pub profile: Option<MemberProfile>,
+    /// A `GetMember` request is in flight.
+    pub profile_loading: bool,
+    /// The open profile changed (or was just opened) and should be fetched.
+    pub profile_stale: bool,
+    /// Edit mode and the fields it owns. They are only sent after trimming and
+    /// validation, so a half-typed link never leaves the window.
+    pub profile_editing: bool,
+    pub profile_saving: bool,
+    pub profile_about: String,
+    pub profile_pronouns: String,
+    pub profile_links: String,
+    /// A direct-message open is in flight for this peer.
+    pub dm_opening: Option<AuthorId>,
+
+    /// Direct conversations as the daemon last listed them. The daemon stores
+    /// them as ordinary guilds, so they are merged into `guilds` for lookup but
+    /// shown in their own sidebar section and kept out of the commune tabs.
+    pub direct_messages: Vec<DirectConversation>,
+    /// Unread counts for direct conversations that are not selected, so their
+    /// sidebar rows can be badged without loading each guild.
+    pub dm_unread: HashMap<GuildId, usize>,
+    /// A profile or direct-message list change arrived; ask again next frame.
+    pub direct_messages_stale: bool,
+
+    /// The channel kind picked in the create-channel dialog.
+    pub channel_kind: ChannelKind,
+    /// The category picked in the create-channel dialog, `None` for the root.
+    pub channel_parent: Option<ChannelId>,
+    /// The channel being renamed or moved from its settings dialog.
+    pub channel_target: Option<ChannelId>,
+    /// Text fields for the channel settings dialog.
+    pub rename_input: String,
+
+    pub notification_settings: NotificationSettings,
+    /// A settings save was refused, so the daemon holds a different picture
+    /// than this window. The next frame asks for the real settings again.
+    pub settings_stale: bool,
+    pub own_presence: PresenceStatus,
+    /// When the GUI last re-announced its presence, in the daemon's clock.
+    /// Zero means nothing has been sent since the session joined.
+    pub presence_sent_at_ms: u64,
+    pub settings_tab: SettingsTab,
+    /// Quiet-hours fields as `HH:MM` text so a half-typed value does not jump.
+    pub quiet_start: String,
+    pub quiet_end: String,
+
+    /// `Some` while the getting-started window is open.
+    pub wizard_step: Option<WizardStep>,
+    pub wizard_name: String,
+    pub privacy: PrivacyPrefs,
+    /// Set once the wizard has been finished or skipped, so it does not reopen.
+    pub wizard_done: bool,
 }
 
 impl AppState {
     pub fn new() -> Self {
         Self {
             show_members: true,
+            // A fixed port makes the address in an invite reach the daemon
+            // through a firewall rule, and both peers can also find each other
+            // over mDNS. `/ip4/0.0.0.0/tcp/0` lets the OS pick a port instead.
+            network_listen: "/ip4/0.0.0.0/tcp/41000".to_string(),
             ..Self::default()
         }
+    }
+
+    /// Whether the daemon reports `guild_id` as networked.
+    ///
+    /// This reads the daemon's connection snapshot, not what this window asked
+    /// for, so a GUI restarted against an already-online daemon and a guild
+    /// disconnected by another client both show the truth.
+    pub fn is_online(&self, guild_id: GuildId) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|connection| connection.guild_id == guild_id && connection.connected)
+    }
+
+    /// How often the chosen status is re-announced.
+    ///
+    /// Presence in a control session is a lease, not a stored flag: a member
+    /// that sends nothing for two lease windows is shown offline, and the
+    /// window is 3 s wide. Six seconds into an idle window the local member,
+    /// and every peer's view of it, would flip to offline while the app is
+    /// still running, so the GUI re-sends its status well inside that margin.
+    pub const PRESENCE_KEEPALIVE_MS: u64 = 2_000;
+
+    /// The presence op that keeps the local lease alive, when one is due and
+    /// there is a lease to keep.
+    ///
+    /// Only a joined control session with a networked guild has a lease, and
+    /// re-announcing is a no-op for a guild that is offline.
+    pub fn presence_keepalive(&mut self, now_ms: u64, guild_id: GuildId) -> Option<Op> {
+        if self.control.is_none() || !self.is_online(guild_id) {
+            return None;
+        }
+        if self.presence_sent_at_ms > 0
+            && now_ms.saturating_sub(self.presence_sent_at_ms) < Self::PRESENCE_KEEPALIVE_MS
+        {
+            return None;
+        }
+        self.presence_sent_at_ms = now_ms;
+        Some(Op::SetPresence {
+            guild_id,
+            status: self.own_presence,
+        })
+    }
+
+    /// The guild the daemon is currently networking, if any, so the GUI can
+    /// take it offline when another one goes online on the same port.
+    pub fn online_guild(&self) -> Option<GuildId> {
+        self.online_hint
+    }
+
+    /// Whether an invite for `guild_id` would carry an address a peer can dial.
+    ///
+    /// A wildcard bind is not dialable and a guild that is offline has no
+    /// addresses at all, and the daemon will happily mint an invite from an
+    /// empty list, which nobody can join. The invite button reads this.
+    pub fn can_invite(&self, guild_id: GuildId) -> bool {
+        let Some(connection) = self
+            .connection
+            .as_ref()
+            .filter(|connection| connection.guild_id == guild_id && connection.connected)
+        else {
+            return false;
+        };
+        connection
+            .external_addresses
+            .iter()
+            .chain(connection.listen_addresses.iter())
+            .any(|address| !address.contains("/ip4/0.0.0.0/") && !address.contains("/ip6/::/"))
+    }
+
+    /// Connected peers as reported by the daemon for the selected guild.
+    pub fn online_peers(&self) -> usize {
+        self.connection
+            .as_ref()
+            .map(|connection| {
+                connection
+                    .peers
+                    .iter()
+                    .filter(|peer| peer.connected)
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     // --- selection helpers ------------------------------------------------
@@ -249,9 +666,102 @@ impl AppState {
         self.guilds.iter().find(|guild| guild.id == id)
     }
 
-    pub fn selected_channel_meta(&self) -> Option<&ChannelMeta> {
+    pub fn selected_channel_meta(&self) -> Option<&ChannelView> {
         let id = self.selected_channel?;
         self.channels.iter().find(|channel| channel.id == id)
+    }
+
+    pub fn channel_view(&self, channel_id: ChannelId) -> Option<&ChannelView> {
+        self.channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+    }
+
+    /// Channels at the root of the sidebar, in display order.
+    pub fn root_channels(&self) -> impl Iterator<Item = &ChannelView> {
+        self.channels
+            .iter()
+            .filter(|channel| channel.parent.is_none())
+    }
+
+    /// Channels inside one category, in display order.
+    pub fn channels_in(&self, category: ChannelId) -> impl Iterator<Item = &ChannelView> {
+        self.channels
+            .iter()
+            .filter(move |channel| channel.parent == Some(category))
+    }
+
+    pub fn channel_kind(&self, channel_id: ChannelId) -> ChannelKind {
+        self.channel_view(channel_id)
+            .map(|channel| channel.kind)
+            .unwrap_or_default()
+    }
+
+    /// Open the settings dialog for one channel, pre-filling its fields.
+    pub fn begin_channel_settings(&mut self, channel_id: ChannelId) {
+        let Some((name, parent, kind)) = self
+            .channel_view(channel_id)
+            .map(|channel| (channel.name.clone(), channel.parent, channel.kind))
+        else {
+            return;
+        };
+        self.channel_target = Some(channel_id);
+        self.rename_input = name;
+        self.channel_parent = parent;
+        self.channel_kind = kind;
+        self.dialog = Dialog::ChannelSettings;
+    }
+
+    pub fn is_muted_channel(&self, channel_id: ChannelId) -> bool {
+        self.notification_settings
+            .muted_channels
+            .contains(&channel_id)
+    }
+
+    pub fn is_muted_guild(&self, guild_id: GuildId) -> bool {
+        self.notification_settings.muted_guilds.contains(&guild_id)
+    }
+
+    pub fn toggle_mute_channel(&mut self, channel_id: ChannelId) {
+        let muted = &mut self.notification_settings.muted_channels;
+        if let Some(index) = muted.iter().position(|id| *id == channel_id) {
+            muted.remove(index);
+        } else {
+            muted.push(channel_id);
+        }
+    }
+
+    pub fn toggle_mute_guild(&mut self, guild_id: GuildId) {
+        let muted = &mut self.notification_settings.muted_guilds;
+        if let Some(index) = muted.iter().position(|id| *id == guild_id) {
+            muted.remove(index);
+        } else {
+            muted.push(guild_id);
+        }
+    }
+
+    /// Set a channel's muted flag to an explicit value, so the same intent can
+    /// be sent to the daemon without racing another window's copy.
+    pub fn set_channel_muted(&mut self, channel_id: ChannelId, muted: bool) {
+        let list = &mut self.notification_settings.muted_channels;
+        if muted {
+            if !list.contains(&channel_id) {
+                list.push(channel_id);
+            }
+        } else if let Some(index) = list.iter().position(|id| *id == channel_id) {
+            list.remove(index);
+        }
+    }
+
+    pub fn set_guild_muted(&mut self, guild_id: GuildId, muted: bool) {
+        let list = &mut self.notification_settings.muted_guilds;
+        if muted {
+            if !list.contains(&guild_id) {
+                list.push(guild_id);
+            }
+        } else if let Some(index) = list.iter().position(|id| *id == guild_id) {
+            list.remove(index);
+        }
     }
 
     pub fn member(&self, author: AuthorId) -> Option<&MemberInfo> {
@@ -274,10 +784,172 @@ impl AppState {
         self.identity == Some(author)
     }
 
+    // --- profiles ----------------------------------------------------------
+
+    /// Open the profile dialog for one member of `guild_id`.
+    ///
+    /// No request is sent here; `profile_stale` tells the application to ask
+    /// `GetMember` on the next frame.
+    pub fn open_profile(&mut self, guild_id: GuildId, author: AuthorId) {
+        self.profile_guild = Some(guild_id);
+        self.profile_author = Some(author);
+        self.profile = None;
+        self.profile_loading = false;
+        self.profile_stale = true;
+        self.profile_editing = false;
+        self.profile_saving = false;
+        self.profile_about.clear();
+        self.profile_pronouns.clear();
+        self.profile_links.clear();
+        self.dialog = Dialog::Profile;
+    }
+
+    /// Drop the profile dialog and any draft.
+    ///
+    /// Clearing `profile_author` and `profile_guild` is what makes a late
+    /// `GetMember` reply harmless: it no longer matches the open dialog.
+    pub fn close_profile(&mut self) {
+        if self.dialog == Dialog::Profile {
+            self.dialog = Dialog::None;
+        }
+        self.profile_guild = None;
+        self.profile_author = None;
+        self.profile = None;
+        self.profile_loading = false;
+        self.profile_stale = false;
+        self.profile_editing = false;
+        self.profile_saving = false;
+        self.dm_opening = None;
+        self.profile_about.clear();
+        self.profile_pronouns.clear();
+        self.profile_links.clear();
+    }
+
+    /// Turn the fetched profile into editable drafts.
+    pub fn begin_profile_edit(&mut self) {
+        let Some(profile) = &self.profile else {
+            return;
+        };
+        self.profile_about = profile.about.clone();
+        self.profile_pronouns = profile.pronouns.clone();
+        self.profile_links = profile.links.join("\n");
+        self.profile_editing = true;
+    }
+
+    /// Discard the drafts and go back to the read-only profile.
+    pub fn cancel_profile_edit(&mut self) {
+        self.profile_editing = false;
+        if let Some(profile) = &self.profile {
+            self.profile_about = profile.about.clone();
+            self.profile_pronouns = profile.pronouns.clone();
+            self.profile_links = profile.links.join("\n");
+        }
+    }
+
+    /// Validate and trim the draft into a save request.
+    ///
+    /// Blank link lines are dropped, each remaining link must be http(s), and
+    /// the byte caps the daemon enforces are checked first. A refused draft
+    /// leaves the dialog in edit mode so the reader can fix it.
+    pub fn profile_save_request(&self) -> Result<Action, String> {
+        let Some(guild_id) = self.profile_guild else {
+            return Err("no profile is open".to_string());
+        };
+        let about = self.profile_about.trim().to_string();
+        let pronouns = self.profile_pronouns.trim().to_string();
+        if about.len() > MAX_PROFILE_ABOUT_BYTES {
+            return Err(format!(
+                "about is {} bytes, over the {MAX_PROFILE_ABOUT_BYTES} limit",
+                about.len()
+            ));
+        }
+        if pronouns.len() > MAX_PROFILE_PRONOUNS_BYTES {
+            return Err(format!(
+                "pronouns are {} bytes, over the {MAX_PROFILE_PRONOUNS_BYTES} limit",
+                pronouns.len()
+            ));
+        }
+        let mut links = Vec::new();
+        for link in self.profile_links.split_whitespace() {
+            let link = link.trim();
+            if !link.starts_with("http://") && !link.starts_with("https://") {
+                return Err(format!("{link} is not an http(s) link"));
+            }
+            if link.len() > MAX_PROFILE_LINK_BYTES {
+                return Err(format!(
+                    "one link is {} bytes, over the {MAX_PROFILE_LINK_BYTES} limit",
+                    link.len()
+                ));
+            }
+            links.push(link.to_string());
+        }
+        if links.len() > MAX_PROFILE_LINKS {
+            return Err(format!(
+                "{} links, the limit is {MAX_PROFILE_LINKS}",
+                links.len()
+            ));
+        }
+        Ok(Action::SaveProfile {
+            guild_id,
+            about,
+            pronouns,
+            links,
+        })
+    }
+
+    // --- direct messages ---------------------------------------------------
+
+    /// Whether `guild_id` is one of the direct conversations already listed.
+    pub fn is_direct_guild(&self, guild_id: GuildId) -> bool {
+        self.direct_messages
+            .iter()
+            .any(|conversation| conversation.guild.id == guild_id)
+    }
+
+    /// The direct conversation currently selected, if it is one.
+    pub fn selected_dm(&self) -> Option<&DirectConversation> {
+        let guild_id = self.selected_guild?;
+        self.direct_messages
+            .iter()
+            .find(|conversation| conversation.guild.id == guild_id)
+    }
+
+    /// A direct conversation's peer name, falling back to a short author id.
+    pub fn dm_name(&self, conversation: &DirectConversation) -> String {
+        let name = conversation.peer.display_name.trim();
+        if name.is_empty() {
+            short_id(&conversation.peer.author.to_string())
+        } else {
+            name.to_string()
+        }
+    }
+
+    pub fn dm_unread_for(&self, guild_id: GuildId) -> usize {
+        self.dm_unread.get(&guild_id).copied().unwrap_or(0)
+    }
+
+    /// Clear the badge once the conversation is being read.
+    pub fn mark_dm_read(&mut self, guild_id: GuildId) {
+        self.dm_unread.insert(guild_id, 0);
+    }
+
     pub fn presence_for(&self, author: AuthorId) -> PresenceStatus {
-        self.presence
-            .get(&author)
-            .copied()
+        if let Some(status) = self.presence.get(&author) {
+            return *status;
+        }
+        // The control snapshot carries the status a peer announced on join, so
+        // the panel does not have to wait for that peer's next presence frame,
+        // which may never come. The live map still wins when it has an entry,
+        // because it is updated by frames that arrive after the snapshot.
+        self.control
+            .as_ref()
+            .and_then(|control| {
+                control
+                    .roster
+                    .iter()
+                    .find(|member| member.author == author)
+                    .map(|member| member.presence)
+            })
             .unwrap_or(PresenceStatus::Offline)
     }
 
@@ -320,6 +992,41 @@ impl AppState {
                 }
             }
             Message::BridgeError(error) => self.error = Some(error),
+            Message::AttachmentStaged { path, result } => match result {
+                Ok(staged) => {
+                    self.staged_attachments.push(staged);
+                    self.attach_path.clear();
+                    self.attach_open = false;
+                    self.notice = Some(format!(
+                        "attached {} ({})",
+                        self.staged_attachments
+                            .last()
+                            .map(|staged| staged.attachment.name.clone())
+                            .unwrap_or_default(),
+                        ovvc_core::human_size(
+                            self.staged_attachments
+                                .last()
+                                .map(|staged| staged.attachment.size)
+                                .unwrap_or_default(),
+                        )
+                    ));
+                }
+                Err(error) => {
+                    self.error = Some(format!("could not attach {}: {error}", path.display()));
+                }
+            },
+            Message::AttachmentSaved { name, result } => match result {
+                Ok(path) => {
+                    self.notice = Some(format!("saved {name} to {}", path.display()));
+                    if let Err(error) = open_path(&path) {
+                        self.error = Some(format!(
+                            "saved {}, but could not open it: {error}",
+                            path.display()
+                        ));
+                    }
+                }
+                Err(error) => self.error = Some(format!("could not fetch {name}: {error}")),
+            },
         }
     }
 
@@ -328,6 +1035,35 @@ impl AppState {
             Ok(reply) => reply,
             Err(error) => {
                 self.searching = false;
+                self.history_loading = false;
+                // A refused connect must stop the connection poll, otherwise
+                // the GUI keeps asking a daemon that already said no.
+                if matches!(tag, RequestTag::Connect(_)) {
+                    self.connect_requested = None;
+                }
+                // The checkboxes were changed before the daemon answered, so a
+                // refused save leaves this window showing a state the daemon
+                // does not hold. Ask for the real settings on the next frame.
+                if matches!(tag, RequestTag::SetNotificationSettings) {
+                    self.settings_stale = true;
+                }
+                // A failed profile read must stop the loading marker without
+                // clearing `profile_stale`, so it does not become a retry loop;
+                // the dialog offers an explicit retry instead.
+                if matches!(&tag, RequestTag::MemberProfile { .. }) {
+                    self.profile_loading = false;
+                }
+                if matches!(&tag, RequestTag::SetProfile) {
+                    self.profile_saving = false;
+                }
+                if matches!(&tag, RequestTag::OpenDirectMessage { .. }) {
+                    self.dm_opening = None;
+                }
+                // A failed post keeps its files staged; the pending list only
+                // exists to clear them after a post the daemon accepted.
+                if let RequestTag::SendRichMessage(send_id) = tag {
+                    self.pending_attachments.remove(&send_id);
+                }
                 self.error = Some(error.message);
                 return;
             }
@@ -348,11 +1084,16 @@ impl AppState {
                 self.status = Some(status);
             }
             (RequestTag::Guilds, Reply::Guilds(guilds)) => {
-                if self.selected_guild.is_none()
-                    || !guilds
-                        .iter()
-                        .any(|guild| Some(guild.id) == self.selected_guild)
-                {
+                // A direct conversation is an ordinary guild in the store, but
+                // it must survive a guild list that was taken before it synced.
+                let keep = self.selected_guild.filter(|id| {
+                    guilds.iter().any(|guild| guild.id == *id)
+                        || self
+                            .direct_messages
+                            .iter()
+                            .any(|conversation| conversation.guild.id == *id)
+                });
+                if keep.is_none() {
                     self.selected_guild = guilds.first().map(|guild| guild.id);
                     self.channels.clear();
                     self.members.clear();
@@ -360,30 +1101,54 @@ impl AppState {
                     self.events.clear();
                     self.messages.clear();
                     self.loaded_channel = None;
+                    self.reset_history_window();
                 }
                 self.guilds = guilds;
+                let conversations = self.direct_messages.clone();
+                for conversation in conversations {
+                    if !self
+                        .guilds
+                        .iter()
+                        .any(|guild| guild.id == conversation.guild.id)
+                    {
+                        self.guilds.push(conversation.guild);
+                    }
+                }
             }
             (RequestTag::Channels(guild_id), Reply::Channels(channels)) => {
-                if self.selected_guild == Some(guild_id) {
-                    let keep = self
-                        .selected_channel
-                        .filter(|id| channels.iter().any(|channel| channel.id == *id));
-                    let chosen = keep
-                        .or_else(|| {
-                            channels
-                                .iter()
-                                .find(|channel| channel.name == "general")
-                                .map(|channel| channel.id)
-                        })
-                        .or_else(|| channels.first().map(|channel| channel.id));
-                    self.channels = channels;
-                    if chosen != self.selected_channel {
-                        self.select_channel(chosen);
-                    }
-                    // A guild with no channels is legal only while the creation
-                    // events are still arriving; keep the composer hidden.
-                    self.members_stale = true;
+                let views = channels
+                    .into_iter()
+                    .map(|channel| ChannelView {
+                        id: channel.id,
+                        guild_id: channel.guild_id,
+                        name: channel.name,
+                        created_by: channel.created_by,
+                        created_at: channel.created_at,
+                        kind: ChannelKind::Text,
+                        parent: None,
+                    })
+                    .collect();
+                self.apply_channel_tree(guild_id, Vec::new(), views);
+            }
+            (RequestTag::ChannelTree(guild_id), Reply::ChannelTree(tree)) => {
+                self.apply_channel_tree(guild_id, tree.categories, tree.channels);
+            }
+            (RequestTag::CreateCategory(guild_id), Reply::Category(category)) => {
+                if self.selected_guild == Some(guild_id)
+                    && !self
+                        .categories
+                        .iter()
+                        .any(|existing| existing.id == category.id)
+                {
+                    self.categories.push(category);
+                    self.sort_sidebar();
                 }
+                self.dialog = Dialog::None;
+                self.dialog_input.clear();
+            }
+            (RequestTag::NotificationSettings, Reply::NotificationSettings(settings)) => {
+                self.notification_settings = settings;
+                self.sync_quiet_fields();
             }
             (RequestTag::Members(guild_id), Reply::Members(members)) => {
                 if self.selected_guild == Some(guild_id) {
@@ -401,13 +1166,52 @@ impl AppState {
                 if self.selected_guild == Some(guild_id)
                     && self.selected_channel == Some(channel_id)
                 {
-                    self.set_events(events);
+                    self.load_page(events, false, false);
                     self.loaded_channel = Some(channel_id);
+                }
+            }
+            (
+                RequestTag::HistoryBefore {
+                    guild_id,
+                    channel_id,
+                    cursor,
+                },
+                Reply::HistoryPage(page),
+            ) => {
+                if self.selected_guild == Some(guild_id)
+                    && self.selected_channel == Some(channel_id)
+                {
+                    let prepend = cursor.is_some();
+                    let anchor = if prepend {
+                        self.messages.first().map(|message| message.event_id)
+                    } else {
+                        None
+                    };
+                    self.load_page(page.events, prepend, page.more);
+                    self.loaded_channel = Some(channel_id);
+                    self.history_loading = false;
+                    if anchor.is_some() {
+                        self.anchor_to = anchor;
+                    }
                 }
             }
             (RequestTag::Unread(guild_id), Reply::Unread(counts)) => {
                 if self.selected_guild == Some(guild_id) {
                     self.unread = counts;
+                    if self.is_direct_guild(guild_id) {
+                        let total = self.unread.values().sum();
+                        self.dm_unread.insert(guild_id, total);
+                    }
+                }
+            }
+            (RequestTag::SendRichMessage(send_id), Reply::Event(_)) => {
+                // The daemon accepted that message, so the files it carried can
+                // leave the composer. Only this send's entries go, and only if
+                // they are still staged, so a file attached while the post was
+                // in flight survives.
+                if let Some(sent) = self.pending_attachments.remove(&send_id) {
+                    self.staged_attachments
+                        .retain(|staged| !sent.contains(staged));
                 }
             }
             (RequestTag::Search(_), Reply::Search(hits)) => {
@@ -440,6 +1244,7 @@ impl AppState {
                 self.events.clear();
                 self.messages.clear();
                 self.loaded_channel = None;
+                self.reset_history_window();
                 self.dialog = Dialog::None;
             }
             (RequestTag::CreateChannel(guild_id), Reply::Channel(channel)) => {
@@ -449,9 +1254,24 @@ impl AppState {
                         .iter()
                         .any(|existing| existing.id == channel.id)
                 {
-                    self.channels.push(channel);
+                    self.channels.push(ChannelView {
+                        id: channel.id,
+                        guild_id: channel.guild_id,
+                        name: channel.name,
+                        created_by: channel.created_by,
+                        created_at: channel.created_at,
+                        kind: self.channel_kind,
+                        parent: self.channel_parent,
+                    });
+                    self.sort_sidebar();
                 }
                 self.dialog = Dialog::None;
+                self.dialog_input.clear();
+            }
+            (RequestTag::RenameChannel(_), _) | (RequestTag::MoveChannel(_), _) => {
+                self.dialog = Dialog::None;
+                self.channel_target = None;
+                self.rename_input.clear();
             }
             (RequestTag::JoinGuild, Reply::Guild(Some(guild))) => {
                 if !self.guilds.iter().any(|existing| existing.id == guild.id) {
@@ -460,22 +1280,256 @@ impl AppState {
                 self.selected_guild = Some(guild.id);
                 self.channels.clear();
                 self.selected_channel = None;
+                self.reset_history_window();
                 self.dialog = Dialog::None;
                 self.join_code.clear();
             }
             (RequestTag::JoinGuild, Reply::Guild(None)) => {
-                self.error = Some("the invite named a guild the daemon could not load".to_string());
+                self.error =
+                    Some("the invite named a commune the daemon could not load".to_string());
             }
             (RequestTag::Connection(guild_id), Reply::Connection(connection)) => {
                 if self.selected_guild == Some(guild_id) {
-                    self.connection = Some(connection);
+                    if connection.connected && connection.guild_id == guild_id {
+                        // The daemon has answered for the guild that was asked.
+                        self.connect_requested = None;
+                    }
+                    // A snapshot taken before the node finished starting can
+                    // arrive after its Listening event, because the daemon
+                    // handles each frame on its own task. While a connect is
+                    // still pending, a "not connected" answer must not undo a
+                    // connection the daemon already announced; the next poll
+                    // settles it.
+                    let stale_offline = !connection.connected
+                        && self.connect_requested.is_some()
+                        && self.connection.as_ref().is_some_and(|current| {
+                            current.guild_id == guild_id && current.connected
+                        });
+                    if !stale_offline {
+                        if connection.connected {
+                            self.online_hint = Some(connection.guild_id);
+                        } else if self.online_hint == Some(connection.guild_id) {
+                            self.online_hint = None;
+                        }
+                        self.connection = Some(connection);
+                    }
                 }
+            }
+            (RequestTag::Connect(guild_id), Reply::Unit) => {
+                // The daemon accepted the request. The guild only counts as
+                // online once a connection snapshot or a Listening event says
+                // so, so the strip says what is actually being waited on.
+                self.connect_requested = Some(guild_id);
+                self.notice = Some(
+                    "connecting: waiting for the daemon to report a listen address".to_string(),
+                );
+            }
+            (RequestTag::Disconnect(guild_id), Reply::Unit) => {
+                self.connect_requested = None;
+                self.mark_offline(guild_id);
+                self.notice = Some("offline".to_string());
             }
             (RequestTag::CreateInvite(_), Reply::Invite(invite)) => match invite.encode() {
                 Ok(code) => self.invite_code = code,
                 Err(error) => self.error = Some(error.to_string()),
             },
+            (RequestTag::MemberProfile { guild_id, author }, Reply::Member(profile)) => {
+                // A reply for a closed or replaced dialog is dropped: the tag
+                // no longer matches what the profile panel is showing.
+                if self.profile_guild == Some(guild_id) && self.profile_author == Some(author) {
+                    if !self.profile_editing {
+                        self.profile_about = profile.about.clone();
+                        self.profile_pronouns = profile.pronouns.clone();
+                        self.profile_links = profile.links.join("\n");
+                    }
+                    self.profile = Some(profile);
+                    self.profile_loading = false;
+                    self.profile_stale = false;
+                }
+            }
+            (RequestTag::SetProfile, Reply::Event(_)) => {
+                self.profile_saving = false;
+                self.profile_editing = false;
+                // The daemon also emits the profile event, but asking now keeps
+                // the derived counts and updated_at current without waiting for
+                // it to reach this frontend.
+                self.profile_stale = true;
+                self.notice = Some("profile saved".to_string());
+            }
+            (RequestTag::OpenDirectMessage { peer }, Reply::GuildCreated(guild)) => {
+                let opened_here = self.dm_opening == Some(peer);
+                self.dm_opening = None;
+                self.direct_messages_stale = true;
+                let peer_member = self
+                    .members
+                    .iter()
+                    .find(|member| member.author == peer)
+                    .cloned();
+                if !self.guilds.iter().any(|existing| existing.id == guild.id) {
+                    self.guilds.push(guild.clone());
+                }
+                if let Some(member) = peer_member
+                    && !self
+                        .direct_messages
+                        .iter()
+                        .any(|conversation| conversation.guild.id == guild.id)
+                {
+                    self.direct_messages.push(DirectConversation {
+                        guild: guild.clone(),
+                        peer: member,
+                    });
+                }
+                if opened_here {
+                    let name = self.display_name(peer);
+                    self.close_profile();
+                    self.select_guild(guild.id);
+                    self.notice = Some(format!("dm with {name}"));
+                }
+            }
+            (RequestTag::DirectMessages, Reply::DirectMessages(conversations)) => {
+                self.direct_messages_stale = false;
+                let guilds = conversations;
+                for conversation in &guilds {
+                    if !self
+                        .guilds
+                        .iter()
+                        .any(|guild| guild.id == conversation.guild.id)
+                    {
+                        self.guilds.push(conversation.guild.clone());
+                    }
+                }
+                let listed: HashSet<GuildId> = guilds
+                    .iter()
+                    .map(|conversation| conversation.guild.id)
+                    .collect();
+                self.dm_unread.retain(|guild_id, _| listed.contains(guild_id));
+                self.direct_messages = guilds;
+            }
+            (RequestTag::DmUnread(guild_id), Reply::Unread(counts))
+                if self.selected_guild != Some(guild_id) =>
+            {
+                // The selected guild's ordinary unread reply is authoritative;
+                // this one only badges a row in another conversation, so a
+                // stale answer cannot clear the open channel's marker.
+                self.dm_unread.insert(guild_id, counts.values().sum());
+            }
             _ => {}
+        }
+    }
+
+    // --- channel tree -----------------------------------------------------
+
+    fn apply_channel_tree(
+        &mut self,
+        guild_id: GuildId,
+        categories: Vec<CategoryMeta>,
+        channels: Vec<ChannelView>,
+    ) {
+        if self.selected_guild != Some(guild_id) {
+            return;
+        }
+        let keep = self
+            .selected_channel
+            .filter(|id| channels.iter().any(|channel| channel.id == *id));
+        let chosen = keep
+            .or_else(|| {
+                channels
+                    .iter()
+                    .find(|channel| channel.name == "general")
+                    .map(|channel| channel.id)
+            })
+            .or_else(|| {
+                channels
+                    .iter()
+                    .find(|channel| channel.kind == ChannelKind::Text)
+                    .map(|channel| channel.id)
+            })
+            .or_else(|| channels.first().map(|channel| channel.id));
+        self.categories = categories;
+        self.channels = channels;
+        self.sort_sidebar();
+        if chosen != self.selected_channel {
+            self.select_channel(chosen);
+        }
+        // A guild with no channels is legal only while the creation events are
+        // still arriving; keep the composer hidden.
+        self.members_stale = true;
+    }
+
+    /// Keep root channels first, then categories by age with their channels.
+    ///
+    /// This mirrors the daemon's `view_sort_key`, so a sidebar built from live
+    /// events and one loaded from the store come out in the same order.
+    pub fn sort_sidebar(&mut self) {
+        let ranks: HashMap<ChannelId, (u64, String)> = self
+            .categories
+            .iter()
+            .map(|category| (category.id, (category.created_at, category.name.clone())))
+            .collect();
+        self.channels.sort_by(|a, b| {
+            let key = |channel: &ChannelView| match channel.parent {
+                None => (0u8, 0u64, String::new(), channel.name.clone()),
+                Some(parent) => {
+                    let (created_at, name) = ranks
+                        .get(&parent)
+                        .cloned()
+                        .unwrap_or((u64::MAX, String::new()));
+                    (1, created_at, name, channel.name.clone())
+                }
+            };
+            key(a).cmp(&key(b))
+        });
+        self.categories
+            .sort_by(|a, b| (a.created_at, &a.name).cmp(&(b.created_at, &b.name)));
+    }
+
+    fn sync_quiet_fields(&mut self) {
+        self.quiet_start = self
+            .notification_settings
+            .quiet_hours
+            .map(|quiet| format_minute(quiet.start_minute))
+            .unwrap_or_default();
+        self.quiet_end = self
+            .notification_settings
+            .quiet_hours
+            .map(|quiet| format_minute(quiet.end_minute))
+            .unwrap_or_default();
+    }
+
+    /// Commit the `HH:MM` text fields into quiet hours, or clear them.
+    ///
+    /// The fields are not rewritten from the settings here. A half-typed value
+    /// parses to `None`, and normalising at that point used to wipe the field
+    /// on the first keystroke, which made the control impossible to type into.
+    ///
+    /// Returns whether the settings changed. A half-typed time leaves the
+    /// daemon's quiet hours alone, so typing `22:0` on the way to `22:00` does
+    /// not switch quiet hours off behind the reader. Clearing both fields is
+    /// still an explicit way to disable them.
+    pub fn commit_quiet_hours(&mut self) -> bool {
+        if self.quiet_start.trim().is_empty() && self.quiet_end.trim().is_empty() {
+            let changed = self.notification_settings.quiet_hours.is_some();
+            self.notification_settings.quiet_hours = None;
+            return changed;
+        }
+        let start = parse_minute(&self.quiet_start);
+        let end = parse_minute(&self.quiet_end);
+        match (start, end) {
+            (Some(start), Some(end)) if start != end => {
+                self.notification_settings.quiet_hours = Some(QuietHours {
+                    start_minute: start,
+                    end_minute: end,
+                });
+                true
+            }
+            // A window that starts and ends at the same minute is no window at
+            // all, which is how the fields used to clear themselves.
+            (Some(start), Some(end)) if start == end => {
+                let changed = self.notification_settings.quiet_hours.is_some();
+                self.notification_settings.quiet_hours = None;
+                changed
+            }
+            _ => false,
         }
     }
 
@@ -494,6 +1548,19 @@ impl AppState {
             }
             DaemonEvent::Disconnected { reason } => {
                 self.connected = false;
+                // The snapshot came from a daemon that is no longer answering,
+                // so keeping its addresses on screen would claim a connection
+                // the GUI cannot see. It is refetched on reconnect.
+                self.connection = None;
+                self.connect_requested = None;
+                self.online_hint = None;
+                self.presence_sent_at_ms = 0;
+                // A request in flight when the daemon went away is not coming
+                // back on this connection, so clear its marker rather than
+                // leaving a dialog waiting forever.
+                self.profile_loading = false;
+                self.profile_saving = false;
+                self.dm_opening = None;
                 self.daemon_error = Some(reason);
             }
             DaemonEvent::Event {
@@ -536,7 +1603,15 @@ impl AppState {
                 }
             }
             DaemonEvent::Listening { guild_id, address } => {
+                // `connect_requested` stays set until a connection snapshot
+                // confirms the guild is networked, because that snapshot is
+                // also what carries the peer id an invite needs.
+                if self.selected_guild == Some(guild_id) {
+                    // The "connecting" strip has served its purpose.
+                    self.notice = None;
+                }
                 self.update_connection(guild_id, |connection| {
+                    connection.connected = true;
                     push_unique(&mut connection.listen_addresses, address);
                 });
             }
@@ -581,11 +1656,42 @@ impl AppState {
             DaemonEvent::Synced { .. }
             | DaemonEvent::HolePunch { .. }
             | DaemonEvent::Control { .. } => {}
-            DaemonEvent::Error { guild_id, message } => {
-                if guild_id.is_none() || guild_id == self.selected_guild {
-                    self.error = Some(message);
+            DaemonEvent::Notification {
+                guild_id,
+                channel_id,
+                author,
+                body,
+                reason,
+                ..
+            } => {
+                if self.selected_guild == Some(guild_id) {
+                    // The matching `Event` already bumped the unread count, so
+                    // this only supplies the status-line hint.
+                    let who = self.display_name(author);
+                    let what = match reason {
+                        NotificationReason::Mention => "mentioned you",
+                        NotificationReason::Reply => "replied to you",
+                    };
+                    let channel = self
+                        .channels
+                        .iter()
+                        .find(|channel| channel.id == channel_id)
+                        .map(|channel| channel.name.clone())
+                        .unwrap_or_else(|| short_id(&channel_id.to_string()));
+                    self.notice = Some(format!(
+                        "{who} {what} in #{channel}: {}",
+                        notice_excerpt(&body)
+                    ));
                 }
             }
+            DaemonEvent::Error { guild_id, message }
+                if guild_id.is_none() || guild_id == self.selected_guild =>
+            {
+                self.error = Some(message);
+            }
+            // `DaemonEvent` is non-exhaustive; a newer daemon may send a
+            // variant this build does not understand.
+            _ => {}
         }
     }
 
@@ -594,6 +1700,27 @@ impl AppState {
             return;
         }
         let in_guild = self.selected_guild == Some(guild_id);
+        // A profile event is an ordinary signed event, so the profile panel
+        // refetches when one lands for the member it is showing.
+        if matches!(&event.body.kind, EventKind::MemberProfileUpdated { .. })
+            && self.profile_guild == Some(guild_id)
+            && self.profile_author == Some(event.body.author)
+        {
+            self.profile_stale = true;
+        }
+        // A direct-message announcement, a newly imported DM guild, or a
+        // rename in a DM must refresh the separate DM list.
+        if matches!(
+            &event.body.kind,
+            EventKind::DirectMessageOpened { .. } | EventKind::GuildCreated { .. }
+        ) || (self.is_direct_guild(guild_id)
+            && matches!(
+                &event.body.kind,
+                EventKind::MemberJoined { .. } | EventKind::MemberRenamed { .. }
+            ))
+        {
+            self.direct_messages_stale = true;
+        }
         match &event.body.kind {
             EventKind::GuildCreated { name } => {
                 if !self.guilds.iter().any(|guild| guild.id == guild_id) {
@@ -610,13 +1737,64 @@ impl AppState {
                     && let Some(channel_id) = event.body.channel_id
                     && !self.channels.iter().any(|channel| channel.id == channel_id)
                 {
-                    self.channels.push(ChannelMeta {
+                    self.channels.push(ChannelView {
                         id: channel_id,
                         guild_id,
                         name: name.clone(),
                         created_by: event.body.author,
                         created_at: event.body.timestamp,
+                        kind: ChannelKind::Text,
+                        parent: None,
                     });
+                    self.sort_sidebar();
+                }
+            }
+            EventKind::ChannelCreatedV2 { name, kind, parent } => {
+                if in_guild && let Some(channel_id) = event.body.channel_id {
+                    match self.channels.iter_mut().find(|c| c.id == channel_id) {
+                        Some(channel) => {
+                            channel.name = name.clone();
+                            channel.kind = *kind;
+                            channel.parent = *parent;
+                        }
+                        None => self.channels.push(ChannelView {
+                            id: channel_id,
+                            guild_id,
+                            name: name.clone(),
+                            created_by: event.body.author,
+                            created_at: event.body.timestamp,
+                            kind: *kind,
+                            parent: *parent,
+                        }),
+                    }
+                    self.sort_sidebar();
+                }
+            }
+            EventKind::CategoryCreated { name } => {
+                if in_guild
+                    && let Some(category_id) = event.body.channel_id
+                    && !self.categories.iter().any(|c| c.id == category_id)
+                {
+                    self.categories.push(CategoryMeta {
+                        id: category_id,
+                        guild_id,
+                        name: name.clone(),
+                        created_by: event.body.author,
+                        created_at: event.body.timestamp,
+                    });
+                    self.sort_sidebar();
+                }
+            }
+            EventKind::ChannelRenamed { target, name } if in_guild => {
+                if let Some(channel) = self.channels.iter_mut().find(|c| c.id == *target) {
+                    channel.name = name.clone();
+                    self.sort_sidebar();
+                }
+            }
+            EventKind::ChannelMoved { target, parent } if in_guild => {
+                if let Some(channel) = self.channels.iter_mut().find(|c| c.id == *target) {
+                    channel.parent = *parent;
+                    self.sort_sidebar();
                 }
             }
             EventKind::MemberJoined { display_name } if in_guild => {
@@ -664,6 +1842,29 @@ impl AppState {
             self.push_event(event);
         } else if !local && kind.is_message() {
             *self.unread.entry(channel_id).or_insert(0) += 1;
+            // The channel map only belongs to the selected guild, so a DM in
+            // another guild keeps its own badge count here.
+            if self.is_direct_guild(guild_id) {
+                *self.dm_unread.entry(guild_id).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn mark_offline(&mut self, guild_id: GuildId) {
+        self.presence_sent_at_ms = 0;
+        if self.online_hint == Some(guild_id) {
+            self.online_hint = None;
+        }
+        if self.connect_requested == Some(guild_id) {
+            self.connect_requested = None;
+        }
+        if let Some(connection) = self.connection.as_mut()
+            && connection.guild_id == guild_id
+        {
+            connection.connected = false;
+            connection.listen_addresses.clear();
+            connection.external_addresses.clear();
+            connection.peers.clear();
         }
     }
 
@@ -698,23 +1899,59 @@ impl AppState {
         if channel == self.selected_channel {
             return;
         }
+        let marker = channel
+            .map(|id| self.unread.get(&id).copied().unwrap_or(0))
+            .filter(|count| *count > 0);
         self.selected_channel = channel;
         self.events.clear();
         self.messages.clear();
         self.loaded_channel = None;
+        self.history_more = false;
+        self.history_loading = false;
+        self.history_oldest = None;
+        self.anchor_to = None;
+        self.jump_to = None;
+        self.unread_marker = marker;
         self.reply_to = None;
         self.editing = None;
         self.search_query.clear();
         self.search_hits.clear();
+        self.staged_attachments.clear();
+        self.pending_attachments.clear();
+        self.attach_open = false;
+        self.attach_path.clear();
         if let Some(channel) = channel {
             self.unread.insert(channel, 0);
         }
+    }
+
+    /// Drop the find text and its results, returning the transcript to view.
+    ///
+    /// `select_channel` does this only when the channel changes, so a hit in
+    /// the channel already open would otherwise leave the results list up and
+    /// the jump unread.
+    pub fn clear_search(&mut self) {
+        self.search_query.clear();
+        self.searched_query = None;
+        self.search_hits.clear();
+        self.searching = false;
+    }
+
+    /// Point the transcript at a search hit, closing the results list first.
+    ///
+    /// The caller loads the channel; this only sets the target the draw pass
+    /// scrolls to and clears it after it has landed.
+    pub fn open_search_hit(&mut self, channel_id: ChannelId, event_id: EventId) {
+        self.select_channel(Some(channel_id));
+        self.clear_search();
+        self.jump_to = Some(event_id);
     }
 
     pub fn select_guild(&mut self, guild_id: GuildId) {
         if self.selected_guild == Some(guild_id) {
             return;
         }
+        self.close_profile();
         self.selected_guild = Some(guild_id);
         self.channels.clear();
         self.members.clear();
@@ -722,14 +1959,50 @@ impl AppState {
         self.control = None;
         self.session_id = None;
         self.connection = None;
+        self.connect_requested = None;
+        self.presence_sent_at_ms = 0;
         self.presence.clear();
         self.typing.clear();
         self.select_channel(None);
     }
 
-    fn set_events(&mut self, events: Vec<SignedEvent>) {
-        self.events = events;
+    /// Install a page of history. An older page is prepended and de-duplicated
+    /// against the window already in memory; a fresh load replaces it.
+    fn load_page(&mut self, events: Vec<SignedEvent>, prepend: bool, more: bool) {
+        if prepend {
+            let mut older = events;
+            older.retain(|event| {
+                let Ok(id) = event.id() else {
+                    return false;
+                };
+                !self
+                    .events
+                    .iter()
+                    .any(|existing| existing.id().ok() == Some(id))
+            });
+            older.append(&mut self.events);
+            self.events = older;
+        } else {
+            self.events = events;
+        }
+        self.history_more = more;
+        self.update_oldest();
         self.refold();
+    }
+
+    fn update_oldest(&mut self) {
+        self.history_oldest = self
+            .events
+            .first()
+            .and_then(|event| SyncCursor::after(event).ok());
+    }
+
+    fn reset_history_window(&mut self) {
+        self.history_more = false;
+        self.history_loading = false;
+        self.history_oldest = None;
+        self.anchor_to = None;
+        self.unread_marker = None;
     }
 
     fn push_event(&mut self, event: SignedEvent) {
@@ -744,11 +2017,12 @@ impl AppState {
             return;
         }
         // Bound the in-memory window; the full history stays on disk and is
-        // reloaded with `History` when the user opens the channel again.
+        // reloaded with `HistoryBefore` when the reader asks for it.
         if self.events.len() >= 2_000 {
             self.events.remove(0);
         }
         self.events.push(event);
+        self.update_oldest();
         self.refold();
     }
 
@@ -793,6 +2067,7 @@ pub fn fold_messages(events: &[SignedEvent]) -> Vec<MessageView> {
                         body: reference.body.clone(),
                     }),
                     mentions: mentions.to_vec(),
+                    attachments: event.body.kind.attachments().to_vec(),
                     reactions: reactions
                         .into_iter()
                         .map(|reaction| ReactionView {
@@ -815,6 +2090,7 @@ pub fn fold_messages(events: &[SignedEvent]) -> Vec<MessageView> {
                     deleted: true,
                     reply_to: None,
                     mentions: Vec::new(),
+                    attachments: Vec::new(),
                     reactions: Vec::new(),
                 });
             }
@@ -824,9 +2100,58 @@ pub fn fold_messages(events: &[SignedEvent]) -> Vec<MessageView> {
     messages
 }
 
+/// Render a minutes-past-midnight value as `HH:MM`.
+pub fn format_minute(minute: u16) -> String {
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
+/// Parse `HH:MM` into minutes past midnight, rejecting nonsense.
+pub fn parse_minute(text: &str) -> Option<u16> {
+    let (hours, minutes) = text.trim().split_once(':')?;
+    let hours: u16 = hours.trim().parse().ok()?;
+    let minutes: u16 = minutes.trim().parse().ok()?;
+    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+}
+
+/// Split a text field into multiaddrs. Whitespace separates several addresses
+/// so the network tab needs one line per list rather than a row of fields.
+///
+/// Callers must run [`address_problem`] first: silently dropping a token such
+/// as `192.168.1.5:41000` would turn a listen request into an empty list, and
+/// the daemon reads an empty list as "bind an ephemeral wildcard port".
+pub fn parse_addresses(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .filter(|address| address.starts_with('/'))
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// The first token that is not a multiaddress, phrased for the error strip.
+pub fn address_problem(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .find(|token| !token.starts_with('/'))
+        .map(|token| {
+            format!(
+                "{token} is not a multiaddress, write it like /ip4/0.0.0.0/tcp/41000 or leave the field empty"
+            )
+        })
+}
+
 pub fn short_id(id: &str) -> String {
     let visible: String = id.chars().take(8).collect();
     visible
+}
+
+/// Bound a notification body so it fits on the status line.
+fn notice_excerpt(body: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let mut chars = body.chars();
+    let excerpt: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{excerpt}...")
+    } else {
+        excerpt
+    }
 }
 
 fn push_unique(list: &mut Vec<String>, value: String) {
@@ -838,6 +2163,20 @@ fn push_unique(list: &mut Vec<String>, value: String) {
 /// Authors the state has seen anywhere, for tests and small summaries.
 pub fn known_authors(messages: &[MessageView]) -> HashSet<AuthorId> {
     messages.iter().map(|message| message.author).collect()
+}
+
+/// Open a saved file with the desktop's own handler, without a shell.
+///
+/// `spawn` returns as soon as the handler is started, so a viewer that takes a
+/// second to appear cannot stall the frame. The path is passed as one argument,
+/// never interpolated into a command line.
+pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -880,13 +2219,15 @@ mod tests {
         }
     }
 
-    fn channel() -> ChannelMeta {
-        ChannelMeta {
+    fn channel() -> ChannelView {
+        ChannelView {
             id: ChannelId([2; 16]),
             guild_id: GuildId([1; 32]),
             name: "general".to_string(),
             created_by: Identity::from_seed([7u8; 32]).author_id(),
             created_at: 1,
+            kind: ChannelKind::Text,
+            parent: None,
         }
     }
 
@@ -896,8 +2237,11 @@ mod tests {
         state.apply_reply(RequestTag::Guilds, Ok(Reply::Guilds(vec![guild()])));
         assert_eq!(state.selected_guild, Some(GuildId([1; 32])));
         state.apply_reply(
-            RequestTag::Channels(GuildId([1; 32])),
-            Ok(Reply::Channels(vec![channel()])),
+            RequestTag::ChannelTree(GuildId([1; 32])),
+            Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+                categories: Vec::new(),
+                channels: vec![channel()],
+            })),
         );
         assert_eq!(state.selected_channel, Some(ChannelId([2; 16])));
     }
@@ -921,6 +2265,71 @@ mod tests {
         assert_eq!(state.messages.len(), 2);
         assert_eq!(state.messages[0].body, "one");
         assert_eq!(state.messages[1].body, "two");
+    }
+
+    #[test]
+    fn an_older_page_is_prepended_after_the_anchor() {
+        let mut state = AppState::new();
+        let guild_id = GuildId([1; 32]);
+        let channel_id = ChannelId([2; 16]);
+        state.selected_guild = Some(guild_id);
+        state.selected_channel = Some(channel_id);
+
+        let older = message_event(guild_id, channel_id, "older", 1);
+        let middle = message_event(guild_id, channel_id, "middle", 2);
+        let newest = message_event(guild_id, channel_id, "newest", 3);
+        state.apply_reply(
+            RequestTag::HistoryBefore {
+                guild_id,
+                channel_id,
+                cursor: None,
+            },
+            Ok(Reply::HistoryPage(ovvc_core::EventPage {
+                events: vec![middle.clone(), newest.clone()],
+                more: true,
+            })),
+        );
+        assert_eq!(state.messages.len(), 2);
+        assert!(state.history_more);
+        let anchor = state.messages[0].event_id;
+        let cursor = state.history_oldest.expect("the oldest event is a cursor");
+        assert_eq!(cursor, SyncCursor::at(&middle).unwrap());
+
+        state.history_loading = true;
+        state.apply_reply(
+            RequestTag::HistoryBefore {
+                guild_id,
+                channel_id,
+                cursor: Some(cursor),
+            },
+            Ok(Reply::HistoryPage(ovvc_core::EventPage {
+                // The duplicate must not appear twice in the transcript.
+                events: vec![older.clone(), middle.clone()],
+                more: false,
+            })),
+        );
+        let bodies: Vec<&str> = state
+            .messages
+            .iter()
+            .map(|message| message.body.as_str())
+            .collect();
+        assert_eq!(bodies, ["older", "middle", "newest"]);
+        assert_eq!(state.anchor_to, Some(anchor));
+        assert!(!state.history_more);
+        assert!(!state.history_loading);
+        assert_eq!(state.history_oldest, Some(SyncCursor::at(&older).unwrap()));
+    }
+
+    #[test]
+    fn opening_a_channel_remembers_the_unread_marker() {
+        let mut state = AppState::new();
+        let channel_id = ChannelId([2; 16]);
+        state.unread.insert(channel_id, 3);
+        state.select_channel(Some(channel_id));
+        assert_eq!(state.unread_marker, Some(3));
+        assert_eq!(state.unread_for(channel_id), 0);
+        state.select_channel(None);
+        assert_eq!(state.unread_marker, None);
     }
 
     #[test]
@@ -1099,6 +2508,124 @@ mod tests {
     }
 
     #[test]
+    fn the_member_panel_falls_back_to_the_control_roster() {
+        let mut state = AppState::new();
+        let guild_id = GuildId([1; 32]);
+        let author = Identity::from_seed([9u8; 32]).author_id();
+        let base = ovvc_control::ControlSession::new(
+            guild_id,
+            SessionId::for_guild(guild_id),
+            ovvc_control::ElectionConfig::default(),
+            [author],
+        )
+        .snapshot(0);
+        state.control = Some(ovvc_control::ControlSnapshot {
+            roster: vec![ovvc_control::RosterMember {
+                author,
+                display_name: "ada".to_string(),
+                capabilities: ovvc_control::Capabilities::default(),
+                joined_at_ms: 0,
+                last_seen_ms: 1,
+                presence: PresenceStatus::Away,
+            }],
+            ..base
+        });
+
+        // No live frame has arrived for this author, so the snapshot answers.
+        assert_eq!(state.presence_for(author), PresenceStatus::Away);
+
+        // A live frame is newer than the snapshot and wins over it.
+        state.selected_guild = Some(guild_id);
+        state.apply_event(DaemonEvent::Presence {
+            guild_id,
+            author,
+            status: PresenceStatus::DoNotDisturb,
+        });
+        assert_eq!(state.presence_for(author), PresenceStatus::DoNotDisturb);
+
+        // A guild switch empties the live map, so the panel falls back to the
+        // roster instead of claiming every member is offline.
+        state.presence.clear();
+        assert_eq!(state.presence_for(author), PresenceStatus::Away);
+    }
+
+    #[test]
+    fn presence_is_re_announced_while_the_window_is_idle() {
+        let mut state = AppState::new();
+        let guild_id = GuildId([1; 32]);
+        state.selected_guild = Some(guild_id);
+        state.connection = Some(ConnectionStateDto {
+            guild_id,
+            connected: true,
+            peer_id: None,
+            listen_addresses: Vec::new(),
+            external_addresses: Vec::new(),
+            peers: Vec::new(),
+        });
+        state.control = Some(
+            ovvc_control::ControlSession::new(
+                guild_id,
+                SessionId::for_guild(guild_id),
+                ovvc_control::ElectionConfig::default(),
+                [],
+            )
+            .snapshot(0),
+        );
+        state.own_presence = PresenceStatus::Away;
+
+        let sent = |state: &mut AppState, now_ms: u64| {
+            matches!(
+                state.presence_keepalive(now_ms, guild_id),
+                Some(Op::SetPresence {
+                    status: PresenceStatus::Away,
+                    ..
+                })
+            )
+        };
+        assert!(sent(&mut state, 10_000), "the first keepalive is due");
+        assert!(
+            state.presence_keepalive(11_500, guild_id).is_none(),
+            "a keepalive went out before the lease needed one"
+        );
+        assert!(sent(&mut state, 12_000), "the next keepalive is due");
+
+        // A guild that is not networked has no lease to keep, and neither has
+        // a window that has not joined the control session.
+        state.connection.as_mut().unwrap().connected = false;
+        assert!(state.presence_keepalive(20_000, guild_id).is_none());
+        state.connection.as_mut().unwrap().connected = true;
+        state.control = None;
+        assert!(state.presence_keepalive(20_000, guild_id).is_none());
+    }
+
+    #[test]
+    fn a_guild_switch_restarts_the_presence_clock() {
+        let mut state = AppState::new();
+        let guild_id = GuildId([1; 32]);
+        state.selected_guild = Some(guild_id);
+        state.connection = Some(ConnectionStateDto {
+            guild_id,
+            connected: true,
+            peer_id: None,
+            listen_addresses: Vec::new(),
+            external_addresses: Vec::new(),
+            peers: Vec::new(),
+        });
+        state.control = Some(
+            ovvc_control::ControlSession::new(
+                guild_id,
+                SessionId::for_guild(guild_id),
+                ovvc_control::ElectionConfig::default(),
+                [],
+            )
+            .snapshot(0),
+        );
+        assert!(state.presence_keepalive(10_000, guild_id).is_some());
+        state.select_guild(GuildId([2; 32]));
+        assert_eq!(state.presence_sent_at_ms, 0);
+    }
+
+    #[test]
     fn a_channel_created_event_appears_in_the_sidebar() {
         let mut state = AppState::new();
         let guild_id = GuildId([1; 32]);
@@ -1144,8 +2671,709 @@ mod tests {
     }
 
     #[test]
+    fn the_channel_tree_puts_roots_first_and_categories_in_age_order() {
+        let mut state = AppState::new();
+        let guild_id = GuildId([1; 32]);
+        state.selected_guild = Some(guild_id);
+        let later = ovvc_core::CategoryMeta {
+            id: ChannelId([8; 16]),
+            guild_id,
+            name: "later".to_string(),
+            created_by: Identity::from_seed([7u8; 32]).author_id(),
+            created_at: 20,
+        };
+        let earlier = ovvc_core::CategoryMeta {
+            id: ChannelId([9; 16]),
+            guild_id,
+            name: "projects".to_string(),
+            created_by: Identity::from_seed([7u8; 32]).author_id(),
+            created_at: 10,
+        };
+        let view = |id: u8, name: &str, parent: Option<ChannelId>| ChannelView {
+            id: ChannelId([id; 16]),
+            guild_id,
+            name: name.to_string(),
+            created_by: Identity::from_seed([7u8; 32]).author_id(),
+            created_at: 1,
+            kind: ChannelKind::Text,
+            parent,
+        };
+        state.apply_reply(
+            RequestTag::ChannelTree(guild_id),
+            Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+                categories: vec![later.clone(), earlier.clone()],
+                channels: vec![
+                    view(3, "zulu", Some(earlier.id)),
+                    view(2, "general", None),
+                    view(4, "alpha", Some(earlier.id)),
+                    view(5, "chat", Some(later.id)),
+                ],
+            })),
+        );
+        assert_eq!(state.categories[0].name, "projects");
+        assert_eq!(state.categories[1].name, "later");
+        let names: Vec<&str> = state.channels.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["general", "alpha", "zulu", "chat"]);
+        assert_eq!(state.selected_channel, Some(ChannelId([2; 16])));
+    }
+
+    #[test]
+    fn live_organisation_events_update_the_sidebar() {
+        let mut state = AppState::new();
+        let guild_id = GuildId([1; 32]);
+        state.selected_guild = Some(guild_id);
+        let author = identity().author_id();
+        let sign = |seq: u64, kind: EventKind| {
+            identity()
+                .sign_body(EventBody {
+                    version: 2,
+                    guild_id,
+                    channel_id: Some(ChannelId([4; 16])),
+                    author,
+                    seq,
+                    lamport: seq,
+                    timestamp: 10 + seq,
+                    prev: None,
+                    kind,
+                })
+                .unwrap()
+        };
+        for event in [
+            sign(
+                1,
+                EventKind::ChannelCreatedV2 {
+                    name: "general".to_string(),
+                    kind: ChannelKind::Text,
+                    parent: None,
+                },
+            ),
+            sign(
+                2,
+                EventKind::CategoryCreated {
+                    name: "projects".to_string(),
+                },
+            ),
+            sign(
+                3,
+                EventKind::ChannelCreatedV2 {
+                    name: "standup".to_string(),
+                    kind: ChannelKind::Voice,
+                    parent: Some(ChannelId([4; 16])),
+                },
+            ),
+            sign(
+                4,
+                EventKind::ChannelRenamed {
+                    target: ChannelId([4; 16]),
+                    name: "daily-standup".to_string(),
+                },
+            ),
+            sign(
+                5,
+                EventKind::ChannelMoved {
+                    target: ChannelId([4; 16]),
+                    parent: None,
+                },
+            ),
+        ] {
+            state.apply_event(DaemonEvent::Event {
+                guild_id,
+                event,
+                local: true,
+            });
+        }
+        assert_eq!(state.categories.len(), 1);
+        assert_eq!(state.channels.len(), 1);
+        assert_eq!(state.channels[0].name, "daily-standup");
+        assert_eq!(state.channels[0].kind, ChannelKind::Voice);
+        assert_eq!(state.channels[0].parent, None);
+    }
+
+    #[test]
+    fn notification_settings_replies_and_quiet_fields_round_trip() {
+        let mut state = AppState::new();
+        let settings = NotificationSettings {
+            desktop: false,
+            dnd: true,
+            quiet_hours: Some(QuietHours {
+                start_minute: 22 * 60,
+                end_minute: 7 * 60,
+            }),
+            muted_guilds: vec![GuildId([1; 32])],
+            muted_channels: vec![ChannelId([2; 16])],
+        };
+        state.apply_reply(
+            RequestTag::NotificationSettings,
+            Ok(Reply::NotificationSettings(settings.clone())),
+        );
+        assert_eq!(state.notification_settings, settings);
+        assert_eq!(state.quiet_start, "22:00");
+        assert_eq!(state.quiet_end, "07:00");
+        assert!(state.is_muted_channel(ChannelId([2; 16])));
+        assert!(state.is_muted_guild(GuildId([1; 32])));
+
+        state.quiet_start = "06:30".to_string();
+        state.quiet_end.clear();
+        assert!(
+            !state.commit_quiet_hours(),
+            "a half-typed window must not be committed"
+        );
+        assert_eq!(
+            state.notification_settings.quiet_hours,
+            Some(QuietHours {
+                start_minute: 22 * 60,
+                end_minute: 7 * 60,
+            }),
+            "typing over one field must leave the daemon's quiet hours alone"
+        );
+        // Clearing both fields is the explicit way to switch quiet hours off.
+        state.quiet_start.clear();
+        assert!(state.commit_quiet_hours());
+        assert_eq!(state.notification_settings.quiet_hours, None);
+        assert_eq!(parse_minute("23:59"), Some(23 * 60 + 59));
+        assert_eq!(parse_minute("24:00"), None);
+        assert_eq!(parse_minute("noon"), None);
+    }
+
+    #[test]
+    fn a_search_hit_in_the_open_channel_closes_the_results_and_keeps_the_jump() {
+        let mut state = AppState::new();
+        let guild = GuildId([9; 32]);
+        let channel = ChannelId([7; 16]);
+        let event = EventId([8; 32]);
+        state.selected_guild = Some(guild);
+        state.select_channel(Some(channel));
+        state.search_query = "needle".to_string();
+        state.searched_query = Some("needle".to_string());
+        state.searching = true;
+
+        state.open_search_hit(channel, event);
+
+        assert!(
+            state.search_query.is_empty(),
+            "the results view would otherwise keep drawing and no scroll would happen"
+        );
+        assert_eq!(state.searched_query, None);
+        assert!(!state.searching);
+        assert_eq!(state.jump_to, Some(event));
+    }
+
+    #[test]
+    fn overlapping_rich_sends_only_clear_their_own_files() {
+        let staged = |byte: u8| StagedAttachment {
+            path: PathBuf::from(format!("/tmp/file-{byte}.txt")),
+            attachment: Attachment {
+                hash: ovvc_core::hash_bytes(&[byte]),
+                size: 1,
+                mime: "text/plain".to_string(),
+                name: format!("file-{byte}.txt"),
+            },
+            bytes: vec![byte],
+        };
+        let first = staged(1);
+        let second = staged(2);
+        let mut state = AppState::new();
+        state.staged_attachments = vec![first.clone(), second.clone()];
+        state.pending_attachments.insert(7, vec![first.clone()]);
+        state.pending_attachments.insert(8, vec![second.clone()]);
+        let reply = || {
+            Reply::Event(message_event(
+                GuildId([1; 32]),
+                ChannelId([2; 16]),
+                "sent with a file",
+                1,
+            ))
+        };
+
+        // The second post is confirmed first. The first send is still in
+        // flight, so its chips must not be cleared by the other reply.
+        state.apply_reply(RequestTag::SendRichMessage(8), Ok(reply()));
+        assert_eq!(state.staged_attachments, vec![first.clone()]);
+        assert!(state.pending_attachments.contains_key(&7));
+
+        state.apply_reply(RequestTag::SendRichMessage(7), Ok(reply()));
+        assert!(state.staged_attachments.is_empty());
+        assert!(state.pending_attachments.is_empty());
+    }
+
+    #[test]
     fn short_ids_are_bounded() {
         assert_eq!(short_id("0123456789abcdef"), "01234567");
         assert_eq!(short_id("abc"), "abc");
+    }
+
+    #[test]
+    fn connect_replies_and_listening_events_track_the_network_state() {
+        let mut state = AppState::new();
+        let guild = GuildId([3; 32]);
+        state.selected_guild = Some(guild);
+        assert!(!state.is_online(guild));
+
+        // The reply only says the daemon accepted the request. Until the daemon
+        // reports a connection, the guild is not online.
+        state.apply_reply(RequestTag::Connect(guild), Ok(Reply::Unit));
+        assert!(!state.is_online(guild));
+        assert!(state.notice.is_some());
+        assert_eq!(state.online_peers(), 0);
+
+        state.apply_event(DaemonEvent::Listening {
+            guild_id: guild,
+            address: "/ip4/192.168.1.5/tcp/41000".to_string(),
+        });
+        assert!(state.is_online(guild));
+        assert_eq!(state.notice, None);
+        let connection = state
+            .connection
+            .as_ref()
+            .expect("connection follows a listen");
+        assert!(connection.connected);
+        assert_eq!(
+            connection.listen_addresses,
+            vec!["/ip4/192.168.1.5/tcp/41000"]
+        );
+
+        state.apply_reply(RequestTag::Disconnect(guild), Ok(Reply::Unit));
+        assert!(!state.is_online(guild));
+        let connection = state.connection.as_ref().expect("connection remains");
+        assert!(!connection.connected);
+        assert!(connection.listen_addresses.is_empty());
+    }
+
+    #[test]
+    fn a_stale_offline_snapshot_does_not_undo_a_connecting_guild() {
+        let mut state = AppState::new();
+        let guild = GuildId([5; 32]);
+        state.selected_guild = Some(guild);
+        state.apply_reply(RequestTag::Connect(guild), Ok(Reply::Unit));
+        state.apply_event(DaemonEvent::Listening {
+            guild_id: guild,
+            address: "/ip4/127.0.0.1/tcp/41000".to_string(),
+        });
+        assert!(state.is_online(guild));
+
+        // The daemon answers each frame on its own task, so a snapshot taken
+        // before the node started can land after the Listening event.
+        state.apply_reply(
+            RequestTag::Connection(guild),
+            Ok(Reply::Connection(ovvc_ipc::ConnectionStateDto {
+                guild_id: guild,
+                connected: false,
+                peer_id: None,
+                listen_addresses: Vec::new(),
+                external_addresses: Vec::new(),
+                peers: Vec::new(),
+            })),
+        );
+        assert!(state.is_online(guild));
+
+        state.apply_reply(
+            RequestTag::Connection(guild),
+            Ok(Reply::Connection(ovvc_ipc::ConnectionStateDto {
+                guild_id: guild,
+                connected: true,
+                peer_id: Some("12D3KooExample".to_string()),
+                listen_addresses: vec!["/ip4/127.0.0.1/tcp/41000".to_string()],
+                external_addresses: Vec::new(),
+                peers: Vec::new(),
+            })),
+        );
+        assert!(state.is_online(guild));
+        assert_eq!(state.connect_requested, None);
+    }
+
+    #[test]
+    fn a_disconnect_reply_for_another_guild_keeps_the_shown_guild_online() {
+        let mut state = AppState::new();
+        let shown = GuildId([1; 32]);
+        let other = GuildId([2; 32]);
+        state.selected_guild = Some(shown);
+        state.connection = Some(ovvc_ipc::ConnectionStateDto {
+            guild_id: shown,
+            connected: true,
+            peer_id: None,
+            listen_addresses: vec!["/ip4/127.0.0.1/tcp/41000".to_string()],
+            external_addresses: Vec::new(),
+            peers: Vec::new(),
+        });
+
+        state.apply_reply(RequestTag::Disconnect(other), Ok(Reply::Unit));
+        assert!(state.is_online(shown));
+    }
+
+    #[test]
+    fn a_gui_restart_reads_online_guilds_from_the_daemon_snapshot() {
+        let mut state = AppState::new();
+        let guild = GuildId([4; 32]);
+        state.selected_guild = Some(guild);
+        // No connect request was made by this process; the daemon says it is
+        // already networking the guild.
+        state.apply_reply(
+            RequestTag::Connection(guild),
+            Ok(Reply::Connection(ovvc_ipc::ConnectionStateDto {
+                guild_id: guild,
+                connected: true,
+                peer_id: Some("12D3KooExample".to_string()),
+                listen_addresses: vec!["/ip4/192.168.1.5/tcp/41000".to_string()],
+                external_addresses: Vec::new(),
+                peers: Vec::new(),
+            })),
+        );
+        assert!(state.is_online(guild));
+        assert_eq!(state.online_guild(), Some(guild));
+    }
+
+    #[test]
+    fn address_fields_keep_only_multiaddrs() {
+        assert_eq!(
+            parse_addresses("  /ip4/0.0.0.0/tcp/41000   /ip4/192.168.1.5/tcp/41000 "),
+            vec!["/ip4/0.0.0.0/tcp/41000", "/ip4/192.168.1.5/tcp/41000"]
+        );
+        assert!(parse_addresses("192.168.1.5:41000").is_empty());
+        assert!(parse_addresses("").is_empty());
+    }
+
+    #[test]
+    fn address_problems_name_the_bad_token() {
+        assert_eq!(address_problem("/ip4/0.0.0.0/tcp/41000"), None);
+        assert_eq!(address_problem(""), None);
+        let problem = address_problem("192.168.1.5:41000").expect("a problem");
+        assert!(problem.contains("192.168.1.5:41000"));
+        assert!(address_problem("/ip4/0.0.0.0/tcp/41000 nonsense").is_some());
+    }
+
+    // --- profiles and direct messages -------------------------------------
+
+    fn other_identity() -> Identity {
+        Identity::from_seed([9u8; 32])
+    }
+
+    fn member_info(identity: &Identity, name: &str) -> MemberInfo {
+        MemberInfo {
+            guild_id: guild().id,
+            author: identity.author_id(),
+            display_name: name.to_string(),
+            joined_at: 1_700_000_000,
+        }
+    }
+
+    fn profile_for(author: AuthorId, name: &str) -> MemberProfile {
+        MemberProfile {
+            guild_id: guild().id,
+            author,
+            display_name: name.to_string(),
+            about: "about text".to_string(),
+            pronouns: "they/them".to_string(),
+            links: vec!["https://example.com".to_string()],
+            joined_at: 1_700_000_000,
+            updated_at: 1_700_000_100,
+            message_count: 12,
+            last_activity: 1_700_000_200,
+        }
+    }
+
+    fn dm_guild() -> GuildMeta {
+        GuildMeta {
+            id: GuildId([6; 32]),
+            name: "ada, conleth".to_string(),
+            founder: identity().author_id(),
+            created_at: 2,
+        }
+    }
+
+    fn profile_updated_event(identity: &Identity, seq: u64) -> SignedEvent {
+        identity
+            .sign_body(EventBody {
+                version: 2,
+                guild_id: guild().id,
+                channel_id: Some(channel().id),
+                author: identity.author_id(),
+                seq,
+                lamport: seq,
+                timestamp: 1_700_000_500,
+                prev: None,
+                kind: EventKind::MemberProfileUpdated {
+                    about: "new about".to_string(),
+                    pronouns: String::new(),
+                    links: Vec::new(),
+                },
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_profile_reply_fills_the_dialog_and_a_late_reply_is_dropped() {
+        let mut state = AppState::new();
+        let me = identity();
+        let other = other_identity();
+        state.identity = Some(me.author_id());
+        state.open_profile(guild().id, other.author_id());
+        assert_eq!(state.dialog, Dialog::Profile);
+        assert!(state.profile_stale);
+        assert_eq!(state.profile_author, Some(other.author_id()));
+
+        state.apply_reply(
+            RequestTag::MemberProfile {
+                guild_id: guild().id,
+                author: other.author_id(),
+            },
+            Ok(Reply::Member(profile_for(other.author_id(), "Ada"))),
+        );
+        assert_eq!(
+            state
+                .profile
+                .as_ref()
+                .map(|profile| profile.display_name.as_str()),
+            Some("Ada")
+        );
+        assert_eq!(state.profile_about, "about text");
+        assert_eq!(state.profile_links, "https://example.com");
+        assert!(!state.profile_editing);
+        assert!(!state.profile_stale);
+
+        // A profile event for the member on screen asks for a fresh copy.
+        state.apply_event(DaemonEvent::Event {
+            guild_id: guild().id,
+            event: profile_updated_event(&other, 5),
+            local: false,
+        });
+        assert!(state.profile_stale);
+
+        // A reply for somebody else must not replace the open profile.
+        state.apply_reply(
+            RequestTag::MemberProfile {
+                guild_id: guild().id,
+                author: me.author_id(),
+            },
+            Ok(Reply::Member(profile_for(me.author_id(), "Conleth"))),
+        );
+        assert_eq!(
+            state
+                .profile
+                .as_ref()
+                .map(|profile| profile.display_name.as_str()),
+            Some("Ada")
+        );
+
+        state.close_profile();
+        assert_eq!(state.dialog, Dialog::None);
+        assert!(state.profile.is_none());
+        state.apply_reply(
+            RequestTag::MemberProfile {
+                guild_id: guild().id,
+                author: other.author_id(),
+            },
+            Ok(Reply::Member(profile_for(other.author_id(), "Ada"))),
+        );
+        assert!(
+            state.profile.is_none(),
+            "a reply after the dialog closed must be dropped"
+        );
+    }
+
+    #[test]
+    fn own_profile_edits_are_trimmed_before_saving() {
+        let mut state = AppState::new();
+        let me = identity();
+        state.identity = Some(me.author_id());
+        state.open_profile(guild().id, me.author_id());
+        state.apply_reply(
+            RequestTag::MemberProfile {
+                guild_id: guild().id,
+                author: me.author_id(),
+            },
+            Ok(Reply::Member(profile_for(me.author_id(), "Conleth"))),
+        );
+        state.begin_profile_edit();
+        assert!(state.profile_editing);
+
+        state.profile_about = "  hello there  \n".to_string();
+        state.profile_pronouns = "  they/them ".to_string();
+        state.profile_links = " https://a.example \n\nhttp://b.example  ".to_string();
+        let action = state.profile_save_request().expect("valid draft");
+        assert_eq!(
+            action,
+            Action::SaveProfile {
+                guild_id: guild().id,
+                about: "hello there".to_string(),
+                pronouns: "they/them".to_string(),
+                links: vec![
+                    "https://a.example".to_string(),
+                    "http://b.example".to_string()
+                ],
+            }
+        );
+
+        state.profile_saving = true;
+        state.apply_reply(
+            RequestTag::SetProfile,
+            Ok(Reply::Event(message_event(
+                guild().id,
+                channel().id,
+                "profile",
+                7,
+            ))),
+        );
+        assert!(!state.profile_editing);
+        assert!(!state.profile_saving);
+        assert!(state.profile_stale);
+        assert_eq!(state.notice.as_deref(), Some("profile saved"));
+    }
+
+    #[test]
+    fn profile_drafts_reject_bad_links_and_oversized_fields() {
+        let mut state = AppState::new();
+        let me = identity();
+        state.identity = Some(me.author_id());
+        state.open_profile(guild().id, me.author_id());
+
+        state.profile_links = "ftp://example.com".to_string();
+        let problem = state.profile_save_request().expect_err("ftp is not http");
+        assert!(problem.contains("http(s)"), "{problem}");
+
+        state.profile_links = (0..6)
+            .map(|index| format!("https://example.com/{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let problem = state.profile_save_request().expect_err("too many links");
+        assert!(problem.contains("6 links"), "{problem}");
+
+        state.profile_links.clear();
+        state.profile_about = "a".repeat(MAX_PROFILE_ABOUT_BYTES + 1);
+        let problem = state.profile_save_request().expect_err("about too long");
+        assert!(problem.contains("about"), "{problem}");
+
+        state.profile_about = "ok".to_string();
+        state.profile_pronouns = "p".repeat(MAX_PROFILE_PRONOUNS_BYTES + 1);
+        let problem = state
+            .profile_save_request()
+            .expect_err("pronouns too long");
+        assert!(problem.contains("pronouns"), "{problem}");
+
+        state.profile_pronouns = "ok".to_string();
+        state.profile_links = format!(
+            "https://example.com/{}",
+            "x".repeat(MAX_PROFILE_LINK_BYTES)
+        );
+        let problem = state.profile_save_request().expect_err("link too long");
+        assert!(problem.contains("one link"), "{problem}");
+    }
+
+    #[test]
+    fn direct_conversations_are_listed_separately_and_badge_unread() {
+        let mut state = AppState::new();
+        let me = identity();
+        let other = other_identity();
+        state.identity = Some(me.author_id());
+        state.apply_reply(RequestTag::Guilds, Ok(Reply::Guilds(vec![guild()])));
+        let dm = dm_guild();
+        let peer = MemberInfo {
+            guild_id: dm.id,
+            author: other.author_id(),
+            display_name: "Ada".to_string(),
+            joined_at: 1_700_000_000,
+        };
+        state.apply_reply(
+            RequestTag::DirectMessages,
+            Ok(Reply::DirectMessages(vec![DirectConversation {
+                guild: dm.clone(),
+                peer,
+            }])),
+        );
+        assert_eq!(state.direct_messages.len(), 1);
+        assert!(state.is_direct_guild(dm.id));
+        assert!(
+            state.guilds.iter().any(|guild| guild.id == dm.id),
+            "the DM guild must still resolve for its header"
+        );
+        assert_eq!(state.dm_name(&state.direct_messages[0]), "Ada");
+
+        let dm_channel = ChannelId([7; 16]);
+        state.apply_reply(
+            RequestTag::DmUnread(dm.id),
+            Ok(Reply::Unread(HashMap::from([(dm_channel, 3)]))),
+        );
+        assert_eq!(state.dm_unread_for(dm.id), 3);
+
+        // A live message in an unselected DM bumps its badge.
+        state.apply_event(DaemonEvent::Event {
+            guild_id: dm.id,
+            event: message_event(dm.id, dm_channel, "hello", 1),
+            local: false,
+        });
+        assert_eq!(state.dm_unread_for(dm.id), 4);
+
+        state.select_guild(dm.id);
+        assert_eq!(
+            state.selected_dm().map(|conversation| conversation.guild.id),
+            Some(dm.id)
+        );
+        state.mark_dm_read(dm.id);
+        assert_eq!(state.dm_unread_for(dm.id), 0);
+    }
+
+    #[test]
+    fn opening_a_direct_message_selects_the_returned_guild() {
+        let mut state = AppState::new();
+        let me = identity();
+        let other = other_identity();
+        state.identity = Some(me.author_id());
+        state.selected_guild = Some(guild().id);
+        state.members = vec![member_info(&me, "Conleth"), member_info(&other, "Ada")];
+        state.dm_opening = Some(other.author_id());
+        let dm = dm_guild();
+        state.apply_reply(
+            RequestTag::OpenDirectMessage {
+                peer: other.author_id(),
+            },
+            Ok(Reply::GuildCreated(dm.clone())),
+        );
+        assert_eq!(state.selected_guild, Some(dm.id));
+        assert_eq!(state.dialog, Dialog::None);
+        assert_eq!(state.dm_opening, None);
+        assert!(state.is_direct_guild(dm.id));
+        assert_eq!(state.direct_messages[0].peer.display_name, "Ada");
+        assert!(state.direct_messages_stale);
+
+        // If the profile closed before the reply, the conversation is still
+        // recorded but the window is not yanked away from what it shows.
+        let mut late = AppState::new();
+        late.identity = Some(me.author_id());
+        late.selected_guild = Some(guild().id);
+        late.members = vec![member_info(&other, "Ada")];
+        let dm_late = GuildMeta {
+            id: GuildId([8; 32]),
+            ..dm
+        };
+        late.apply_reply(
+            RequestTag::OpenDirectMessage {
+                peer: other.author_id(),
+            },
+            Ok(Reply::GuildCreated(dm_late.clone())),
+        );
+        assert_eq!(late.selected_guild, Some(guild().id));
+        assert!(late.is_direct_guild(dm_late.id));
+    }
+
+    #[test]
+    fn a_failed_profile_read_does_not_retry_by_itself() {
+        let mut state = AppState::new();
+        let other = other_identity();
+        state.open_profile(guild().id, other.author_id());
+        state.profile_loading = true;
+        state.profile_stale = false;
+        state.apply_reply(
+            RequestTag::MemberProfile {
+                guild_id: guild().id,
+                author: other.author_id(),
+            },
+            Err(IpcError::not_found("member not found")),
+        );
+        assert!(!state.profile_loading);
+        assert!(
+            !state.profile_stale,
+            "a failed read must wait for an explicit retry"
+        );
+        assert_eq!(state.error.as_deref(), Some("member not found"));
+        assert!(state.profile.is_none());
     }
 }

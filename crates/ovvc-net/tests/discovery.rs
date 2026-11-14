@@ -84,28 +84,42 @@ async fn dht_lookup_finds_announced_peer() {
     })
     .await
     .expect("alice never saw bob connect");
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    bob_node.lookup(alice.author_id());
-
-    let addresses = timeout(Duration::from_secs(20), async {
-        loop {
-            match bob_rx.recv().await {
-                Some(NodeEvent::PeerFound { author, addresses }) => {
-                    assert_eq!(author, alice.author_id());
-                    break addresses;
+    // Alice announces once Hello proved the guild, and the announcement runs on
+    // the maintenance tick rather than inside the request handler. Poll the
+    // lookup instead of assuming a fixed publish delay: the record can take up
+    // to a tick to reach the store the query is answered from.
+    let mut last_reason = String::new();
+    let mut found = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline {
+        bob_node.lookup(alice.author_id());
+        let wait = timeout(Duration::from_secs(5), async {
+            loop {
+                match bob_rx.recv().await {
+                    Some(NodeEvent::PeerFound { author, addresses }) => {
+                        assert_eq!(author, alice.author_id());
+                        return Ok::<_, String>(addresses);
+                    }
+                    Some(NodeEvent::LookupFailed { reason, .. }) => return Err(reason),
+                    Some(NodeEvent::Error(error)) => eprintln!("bob network: {error}"),
+                    Some(_) => {}
+                    None => panic!("bob node stopped"),
                 }
-                Some(NodeEvent::LookupFailed { author, reason }) => {
-                    panic!("lookup for {author} failed: {reason}");
-                }
-                Some(NodeEvent::Error(error)) => eprintln!("bob network: {error}"),
-                Some(_) => {}
-                None => panic!("bob node stopped"),
             }
+        })
+        .await;
+        match wait {
+            Ok(Ok(addresses)) => {
+                found = Some(addresses);
+                break;
+            }
+            Ok(Err(reason)) => last_reason = reason,
+            Err(_) => last_reason = "lookup timed out".to_string(),
         }
-    })
-    .await
-    .expect("dht lookup timed out");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let addresses =
+        found.unwrap_or_else(|| panic!("lookup for {} failed: {last_reason}", alice.author_id()));
 
     assert!(!addresses.is_empty(), "announcement carried no addresses");
     // Announced addresses must not be wildcard bind addresses.

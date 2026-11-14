@@ -99,6 +99,16 @@ mod main {
             .arg(data_dir)
             .arg("--socket")
             .arg(socket)
+            // Opening the GUI means the person wants to be reachable. The
+            // daemon resumes whatever was online last time, and connects any
+            // guild it has no record for on an ephemeral port, so the status
+            // bar comes up net:online on its own.
+            .arg("--online")
+            // The notifier is a runtime opt-in on the daemon, and the GUI's
+            // "desktop notifications" toggle only has an effect when one is
+            // running. The daemon still checks the stored preference per event,
+            // so turning the toggle off stops the popups immediately.
+            .arg("--notify")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

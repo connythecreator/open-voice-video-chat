@@ -5,6 +5,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::attachment::Attachment;
 use crate::error::{CoreError, Result};
 
 pub const EVENT_VERSION: u8 = 2;
@@ -106,6 +107,39 @@ id_type!(ChannelId, 16);
 id_type!(EventId, 32);
 id_type!(AuthorId, 32);
 
+/// Domain separator for the deterministic direct-message guild id.
+///
+/// # Confidentiality limit
+///
+/// The id is derived from two public keys, so anyone who knows both authors
+/// (or guesses them) can compute the same id, start a node for that guild id
+/// and, because guild membership is currently an open event log rather than a
+/// keyed capability, sync the DM log. The roadmap's Phase 5 guild key closes
+/// this: the id will name the conversation, while access will require a key
+/// the two people exchange. Until then a DM is private only in the sense that
+/// its guild id is not published in the shared guild's metadata.
+const DM_GUILD_DOMAIN: &[u8] = b"ovvc/direct-guild/v1\0";
+
+/// The deterministic guild id for a direct conversation between `a` and `b`.
+///
+/// Both sides must derive the same id from the same pair, so the keys are
+/// sorted before hashing; the argument order therefore never matters. A
+/// different pair produces a different id with overwhelming probability.
+///
+/// See [`DM_GUILD_DOMAIN`] for the confidentiality limits of a derivable id.
+pub fn direct_guild_id(a: &AuthorId, b: &AuthorId) -> GuildId {
+    let (first, second) = if a.as_bytes() <= b.as_bytes() {
+        (a.as_bytes(), b.as_bytes())
+    } else {
+        (b.as_bytes(), a.as_bytes())
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DM_GUILD_DOMAIN);
+    hasher.update(first);
+    hasher.update(second);
+    GuildId(*hasher.finalize().as_bytes())
+}
+
 impl AuthorId {
     /// Verify a detached ed25519 signature made by this identity.
     pub fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
@@ -201,6 +235,153 @@ pub enum EventKind {
     ReadUpTo {
         event_id: EventId,
     },
+    /// A message with attachments, and optionally a reply and mentions.
+    ///
+    /// The event carries only the attachment metadata (hash, size, MIME type,
+    /// name). The bytes live in the content-addressed blob store and are
+    /// fetched separately, so a message stays small no matter how large its
+    /// files are, and a peer that never downloads a file still reads the
+    /// conversation. A peer that predates this kind treats it as `Unknown`
+    /// and drops it rather than rendering a message whose files it cannot
+    /// represent, which is the same rule [`EventKind::MessageV2`] follows.
+    MessageV3 {
+        body: String,
+        reply_to: Option<EventId>,
+        mentions: Vec<AuthorId>,
+        attachments: Vec<Attachment>,
+    },
+    /// A named group of channels in the sidebar.
+    ///
+    /// The category's own id travels in the event envelope's `channel_id`, so
+    /// it shares the [`ChannelId`] namespace and no new id type is needed. A
+    /// category is metadata, not a place messages can be posted.
+    CategoryCreated {
+        name: String,
+    },
+    /// A channel that knows what it is and where it sits.
+    ///
+    /// `ChannelCreated` stays frozen for older peers; this kind adds the
+    /// channel's [`ChannelKind`] and its optional parent category. A peer that
+    /// predates it treats it as `Unknown`, which is the same compatibility rule
+    /// the message variants follow.
+    ChannelCreatedV2 {
+        name: String,
+        kind: ChannelKind,
+        parent: Option<ChannelId>,
+    },
+    /// Renames an existing channel. The target travels in `channel_id`.
+    ///
+    /// Any member may rename for now; Phase 2.1 makes this a permission once
+    /// roles exist. Peers apply the greatest `(lamport, event_id)` rename, so a
+    /// late joiner converges on the same name.
+    ChannelRenamed {
+        target: ChannelId,
+        name: String,
+    },
+    /// Moves a channel into a category, or back to the root with `None`.
+    ChannelMoved {
+        target: ChannelId,
+        parent: Option<ChannelId>,
+    },
+    /// Replaces the free-form profile of the event's author.
+    ///
+    /// The display name stays on [`EventKind::MemberRenamed`], so a peer that
+    /// predates profiles still observes renames correctly. Like every other
+    /// metadata event, the latest `(lamport, event_id)` profile for an author
+    /// wins, which makes the result independent of import order.
+    MemberProfileUpdated {
+        about: String,
+        pronouns: String,
+        links: Vec<String>,
+    },
+    /// Announces that its author opened a direct-message guild with `peer`.
+    ///
+    /// The event is appended to a shared guild both people already belong to,
+    /// with `dm` in the payload rather than as the event's own guild. A peer
+    /// that imports it can start a node for the same DM guild and join it once
+    /// the opener's creation event has synced. The DM itself is an ordinary
+    /// two-member guild, so messages, edits, deletes and membership all reuse
+    /// the existing event paths.
+    DirectMessageOpened {
+        peer: AuthorId,
+        dm: GuildId,
+    },
+}
+
+/// What a channel is for.
+///
+/// Text and announcement channels are fully backed today. Voice and forum are
+/// declared so the sidebar, dialogs and event log can carry them now; media
+/// sessions land in Phase 3 and threads in Phase 2.5, and until then the
+/// frontends show an honest placeholder instead of pretending to join.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ChannelKind {
+    #[default]
+    Text,
+    Announcement,
+    Voice,
+    Forum,
+}
+
+impl ChannelKind {
+    /// A one-character terminal glyph, ASCII so every monospace face has it.
+    pub const fn glyph(self) -> char {
+        match self {
+            ChannelKind::Text => '#',
+            ChannelKind::Announcement => '!',
+            ChannelKind::Voice => '~',
+            ChannelKind::Forum => '?',
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ChannelKind::Text => "text",
+            ChannelKind::Announcement => "announcement",
+            ChannelKind::Voice => "voice",
+            ChannelKind::Forum => "forum",
+        }
+    }
+
+    /// Whether the channel can carry messages today. A voice or forum channel
+    /// opens a placeholder rather than a transcript.
+    pub const fn is_textual(self) -> bool {
+        matches!(self, ChannelKind::Text | ChannelKind::Announcement)
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_lowercase().as_str() {
+            "text" => Some(ChannelKind::Text),
+            "announcement" | "announce" => Some(ChannelKind::Announcement),
+            "voice" => Some(ChannelKind::Voice),
+            "forum" => Some(ChannelKind::Forum),
+            _ => None,
+        }
+    }
+}
+
+/// The resolved form of one channel, with its kind and category joined from the
+/// metadata event stream. [`ChannelMeta`] stays as it is so old stores and old
+/// peers keep decoding; this is a view assembled by the store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelView {
+    pub id: ChannelId,
+    pub guild_id: GuildId,
+    pub name: String,
+    pub created_by: AuthorId,
+    pub created_at: u64,
+    pub kind: ChannelKind,
+    pub parent: Option<ChannelId>,
+}
+
+/// A named channel category.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryMeta {
+    pub id: ChannelId,
+    pub guild_id: GuildId,
+    pub name: String,
+    pub created_by: AuthorId,
+    pub created_at: u64,
 }
 
 /// Upper bound on mentions carried by one message event.
@@ -216,31 +397,56 @@ pub const MAX_MENTIONS: usize = 50;
 /// longer. The cap keeps a reaction from becoming a message-sized payload.
 pub const MAX_EMOJI_BYTES: usize = 64;
 
+/// Upper bound on the "about" text of a member profile.
+pub const MAX_PROFILE_ABOUT_BYTES: usize = 2_000;
+/// Upper bound on the pronouns field of a member profile.
+pub const MAX_PROFILE_PRONOUNS_BYTES: usize = 64;
+/// How many links one profile may carry.
+pub const MAX_PROFILE_LINKS: usize = 5;
+/// Upper bound on one profile link.
+pub const MAX_PROFILE_LINK_BYTES: usize = 512;
+
 impl EventKind {
     pub fn is_message(&self) -> bool {
         matches!(
             self,
-            EventKind::Message { .. } | EventKind::MessageV2 { .. }
+            EventKind::Message { .. } | EventKind::MessageV2 { .. } | EventKind::MessageV3 { .. }
         )
     }
 
     pub fn message_body(&self) -> Option<&str> {
         match self {
-            EventKind::Message { body } | EventKind::MessageV2 { body, .. } => Some(body),
+            EventKind::Message { body }
+            | EventKind::MessageV2 { body, .. }
+            | EventKind::MessageV3 { body, .. } => Some(body),
             _ => None,
         }
     }
 
     pub fn reply_to(&self) -> Option<EventId> {
         match self {
-            EventKind::MessageV2 { reply_to, .. } => *reply_to,
+            EventKind::MessageV2 { reply_to, .. } | EventKind::MessageV3 { reply_to, .. } => {
+                *reply_to
+            }
             _ => None,
         }
     }
 
     pub fn mentions(&self) -> &[AuthorId] {
         match self {
-            EventKind::MessageV2 { mentions, .. } => mentions,
+            EventKind::MessageV2 { mentions, .. } | EventKind::MessageV3 { mentions, .. } => {
+                mentions
+            }
+            _ => &[],
+        }
+    }
+
+    /// Attachment metadata announced by this message, if it is one that can
+    /// carry files. The bytes are not here: they are blobs keyed by
+    /// [`crate::AttachmentId`] and fetched on demand.
+    pub fn attachments(&self) -> &[Attachment] {
+        match self {
+            EventKind::MessageV3 { attachments, .. } => attachments,
             _ => &[],
         }
     }
@@ -296,6 +502,13 @@ const KIND_TAG_MESSAGE_V2: u32 = 8;
 const KIND_TAG_REACTION_ADDED: u32 = 9;
 const KIND_TAG_REACTION_REMOVED: u32 = 10;
 const KIND_TAG_READ_UP_TO: u32 = 11;
+const KIND_TAG_MESSAGE_V3: u32 = 12;
+const KIND_TAG_CATEGORY_CREATED: u32 = 13;
+const KIND_TAG_CHANNEL_CREATED_V2: u32 = 14;
+const KIND_TAG_CHANNEL_RENAMED: u32 = 15;
+const KIND_TAG_CHANNEL_MOVED: u32 = 16;
+const KIND_TAG_MEMBER_PROFILE_UPDATED: u32 = 17;
+const KIND_TAG_DIRECT_MESSAGE_OPENED: u32 = 18;
 
 fn encode_kind(kind: &EventKind) -> std::result::Result<(u32, Vec<u8>), postcard::Error> {
     Ok(match kind {
@@ -337,6 +550,42 @@ fn encode_kind(kind: &EventKind) -> std::result::Result<(u32, Vec<u8>), postcard
             postcard::to_allocvec(&(target, emoji))?,
         ),
         EventKind::ReadUpTo { event_id } => (KIND_TAG_READ_UP_TO, postcard::to_allocvec(event_id)?),
+        EventKind::MessageV3 {
+            body,
+            reply_to,
+            mentions,
+            attachments,
+        } => (
+            KIND_TAG_MESSAGE_V3,
+            postcard::to_allocvec(&(body, reply_to, mentions, attachments))?,
+        ),
+        EventKind::CategoryCreated { name } => {
+            (KIND_TAG_CATEGORY_CREATED, postcard::to_allocvec(name)?)
+        }
+        EventKind::ChannelCreatedV2 { name, kind, parent } => (
+            KIND_TAG_CHANNEL_CREATED_V2,
+            postcard::to_allocvec(&(name, kind, parent))?,
+        ),
+        EventKind::ChannelRenamed { target, name } => (
+            KIND_TAG_CHANNEL_RENAMED,
+            postcard::to_allocvec(&(target, name))?,
+        ),
+        EventKind::ChannelMoved { target, parent } => (
+            KIND_TAG_CHANNEL_MOVED,
+            postcard::to_allocvec(&(target, parent))?,
+        ),
+        EventKind::MemberProfileUpdated {
+            about,
+            pronouns,
+            links,
+        } => (
+            KIND_TAG_MEMBER_PROFILE_UPDATED,
+            postcard::to_allocvec(&(about, pronouns, links))?,
+        ),
+        EventKind::DirectMessageOpened { peer, dm } => (
+            KIND_TAG_DIRECT_MESSAGE_OPENED,
+            postcard::to_allocvec(&(peer, dm))?,
+        ),
     })
 }
 
@@ -384,6 +633,42 @@ fn decode_kind(tag: u32, payload: &[u8]) -> std::result::Result<EventKind, postc
         KIND_TAG_READ_UP_TO => EventKind::ReadUpTo {
             event_id: postcard::from_bytes(payload)?,
         },
+        KIND_TAG_MESSAGE_V3 => {
+            let (body, reply_to, mentions, attachments) = postcard::from_bytes(payload)?;
+            EventKind::MessageV3 {
+                body,
+                reply_to,
+                mentions,
+                attachments,
+            }
+        }
+        KIND_TAG_CATEGORY_CREATED => EventKind::CategoryCreated {
+            name: postcard::from_bytes(payload)?,
+        },
+        KIND_TAG_CHANNEL_CREATED_V2 => {
+            let (name, kind, parent) = postcard::from_bytes(payload)?;
+            EventKind::ChannelCreatedV2 { name, kind, parent }
+        }
+        KIND_TAG_CHANNEL_RENAMED => {
+            let (target, name) = postcard::from_bytes(payload)?;
+            EventKind::ChannelRenamed { target, name }
+        }
+        KIND_TAG_CHANNEL_MOVED => {
+            let (target, parent) = postcard::from_bytes(payload)?;
+            EventKind::ChannelMoved { target, parent }
+        }
+        KIND_TAG_MEMBER_PROFILE_UPDATED => {
+            let (about, pronouns, links) = postcard::from_bytes(payload)?;
+            EventKind::MemberProfileUpdated {
+                about,
+                pronouns,
+                links,
+            }
+        }
+        KIND_TAG_DIRECT_MESSAGE_OPENED => {
+            let (peer, dm) = postcard::from_bytes(payload)?;
+            EventKind::DirectMessageOpened { peer, dm }
+        }
         _ => EventKind::Unknown {
             tag,
             payload: payload.to_vec(),
@@ -648,6 +933,44 @@ pub struct MemberInfo {
     pub author: AuthorId,
     pub display_name: String,
     pub joined_at: u64,
+}
+
+/// A member's profile resolved against their guild roster and event log.
+///
+/// The `about`, `pronouns` and `links` fields come from the latest
+/// [`EventKind::MemberProfileUpdated`] by `(lamport, event_id)`, so every peer
+/// resolves the same value regardless of arrival order. `display_name` and
+/// `joined_at` come from the roster row (`MemberJoined`/`MemberRenamed`), which
+/// keeps the name on its original event kind.
+///
+/// The derived fields are computed by folding the guild's log on demand rather
+/// than maintained in a mutable table, so they cannot drift from the events:
+/// `message_count` counts visible (not deleted) messages authored by this
+/// member, and `last_activity` is the timestamp of their newest event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberProfile {
+    pub guild_id: GuildId,
+    pub author: AuthorId,
+    pub display_name: String,
+    pub about: String,
+    pub pronouns: String,
+    pub links: Vec<String>,
+    pub joined_at: u64,
+    /// When the winning profile event was written, or `0` if the member has
+    /// never published one.
+    pub updated_at: u64,
+    /// Visible messages authored by this member.
+    pub message_count: u64,
+    /// Timestamp of the newest event authored by this member, or `0` when the
+    /// only trace is the implicit roster row from their first event.
+    pub last_activity: u64,
+}
+
+/// One direct-message conversation as a frontend lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectConversation {
+    pub guild: GuildMeta,
+    pub peer: MemberInfo,
 }
 
 /// One local search result: a message with its folded body.

@@ -7,19 +7,24 @@ use rand::rngs::OsRng;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 
+use ovvc_core::attachment::{
+    Attachment, AttachmentId, MAX_ATTACHMENT_BYTES, hash_bytes, validate_attachments,
+};
 use ovvc_core::error::{CoreError, Result as CoreResult};
 use ovvc_core::identity::Identity;
 use ovvc_core::model::{
-    AuthorId, AuthorState, ChannelId, ChannelMeta, EVENT_VERSION, EventBody, EventId, EventKind,
-    GuildClock, GuildId, GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS, MemberInfo, SignedEvent,
-    now_unix, supported_event_version,
+    AuthorId, AuthorState, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView,
+    EVENT_VERSION, EventBody, EventId, EventKind, GuildClock, GuildId, GuildMeta, MAX_EMOJI_BYTES,
+    MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_LINK_BYTES,
+    MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, SignedEvent, direct_guild_id, now_unix,
+    supported_event_version,
 };
 use ovvc_core::timeline::{TimelineEntry, timeline};
 use ovvc_core::{CreatedGuild, EventPage, Storage, SyncCursor};
 
 use crate::error::Result;
 use crate::fsutil::{create_dir_private, restrict};
-use crate::log::{AppendLog, EventLocation, read_event, scan_guild};
+use crate::log::{AppendLog, EventLocation, read_event, scan_guild_streaming};
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_NAME_BYTES: usize = 100;
@@ -46,7 +51,15 @@ fn contains_unsafe_display_chars(text: &str) -> bool {
 /// and imports so a peer cannot smuggle in something a local author could not
 /// write. Edits are held to exactly the same bar as the messages they replace.
 fn validate_message_text(text: &str) -> Result<()> {
-    if text.trim().is_empty() {
+    validate_message_text_inner(text, false)
+}
+
+/// The same rules, but a message that carries files may have no text at all.
+///
+/// Sending only an attachment is ordinary chat behaviour, and an empty caption
+/// is clearer than making the sender invent one just to satisfy validation.
+fn validate_message_text_inner(text: &str, allow_empty: bool) -> Result<()> {
+    if text.trim().is_empty() && !allow_empty {
         return Err(CoreError::InvalidInput("message body cannot be empty".to_string()).into());
     }
     if text.len() > MAX_MESSAGE_BYTES {
@@ -85,6 +98,67 @@ fn validate_emoji(emoji: &str) -> Result<()> {
     Ok(())
 }
 
+/// The rules a profile event must satisfy, shared by local writes and imports.
+///
+/// An empty `about` or `pronouns` clears that field, which is how a person
+/// removes something they no longer want to show. Links are the opposite: an
+/// empty entry is refused rather than silently dropped, so the stored event
+/// stays exactly what the author signed.
+fn validate_profile(about: &str, pronouns: &str, links: &[String]) -> Result<()> {
+    if about.len() > MAX_PROFILE_ABOUT_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "profile about exceeds {MAX_PROFILE_ABOUT_BYTES} bytes"
+        ))
+        .into());
+    }
+    if pronouns.len() > MAX_PROFILE_PRONOUNS_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "profile pronouns exceed {MAX_PROFILE_PRONOUNS_BYTES} bytes"
+        ))
+        .into());
+    }
+    if contains_unsafe_display_chars(about) || contains_unsafe_display_chars(pronouns) {
+        return Err(CoreError::InvalidInput(
+            "profile text contains control or bidi-format characters".to_string(),
+        )
+        .into());
+    }
+    if links.len() > MAX_PROFILE_LINKS {
+        return Err(CoreError::InvalidInput(format!(
+            "a profile may carry at most {MAX_PROFILE_LINKS} links"
+        ))
+        .into());
+    }
+    for link in links {
+        if link.is_empty() {
+            return Err(CoreError::InvalidInput("profile link cannot be empty".to_string()).into());
+        }
+        if link.len() > MAX_PROFILE_LINK_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "profile link exceeds {MAX_PROFILE_LINK_BYTES} bytes"
+            ))
+            .into());
+        }
+        if contains_unsafe_display_chars(link) || link.chars().any(char::is_whitespace) {
+            return Err(CoreError::InvalidInput(
+                "profile link contains whitespace or control characters".to_string(),
+            )
+            .into());
+        }
+        if !(link.starts_with("http://") || link.starts_with("https://")) {
+            return Err(CoreError::InvalidInput(
+                "profile links must use http or https".to_string(),
+            )
+            .into());
+        }
+        // A scheme prefix alone is not a link.
+        if link.len() <= "https://".len() {
+            return Err(CoreError::InvalidInput("profile link has no host".to_string()).into());
+        }
+    }
+    Ok(())
+}
+
 /// How far ahead of the local guild clock an imported event may be. A peer
 /// that has a longer history than us syncs that history first, so a genuine
 /// event is never far ahead; an absurd value would poison our own clock (every
@@ -108,6 +182,29 @@ const GUILD_CLOCK: TableDefinition<&[u8], &[u8]> = TableDefinition::new("guild_c
 /// would disagree about names.
 const META_SOURCE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta_source");
 const READ_STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("read_state");
+/// Attachment bytes, keyed by the 32-byte BLAKE3 hash that names them.
+const BLOBS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("blobs");
+/// Channel categories, keyed by guild and category id.
+const CATEGORIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("categories");
+/// A channel's kind and parent category, kept beside `CHANNELS` so the frozen
+/// `ChannelMeta` encoding never has to change under an existing store.
+const CHANNEL_LAYOUT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("channel_layout");
+
+/// One channel's sidebar placement.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct ChannelLayout {
+    kind: ChannelKind,
+    parent: Option<ChannelId>,
+}
+
+impl Default for ChannelLayout {
+    fn default() -> Self {
+        Self {
+            kind: ChannelKind::Text,
+            parent: None,
+        }
+    }
+}
 
 pub struct Store {
     db: Database,
@@ -154,6 +251,9 @@ impl Store {
         txn.open_table(GUILD_CLOCK)?;
         txn.open_table(META_SOURCE)?;
         txn.open_table(READ_STATE)?;
+        txn.open_table(BLOBS)?;
+        txn.open_table(CATEGORIES)?;
+        txn.open_table(CHANNEL_LAYOUT)?;
         txn.commit()?;
         Ok(())
     }
@@ -165,7 +265,7 @@ impl Store {
 
 impl Store {
     fn create_guild_inner(&mut self, name: &str, identity: &Identity) -> Result<CreatedGuild> {
-        let name = validate_name(name, "guild name")?;
+        let name = validate_name(name, "commune name")?;
         let guild_id = random_guild_id();
         let channel_id = random_channel_id();
 
@@ -188,7 +288,7 @@ impl Store {
 
         let guild = self
             .get_guild_inner(guild_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("guild {guild_id}")))?;
+            .ok_or_else(|| CoreError::NotFound(format!("commune {guild_id}")))?;
         let general = self
             .get_channel_inner(guild_id, channel_id)?
             .ok_or_else(|| CoreError::NotFound(format!("channel {channel_id}")))?;
@@ -198,6 +298,90 @@ impl Store {
         Ok(CreatedGuild { guild, general })
     }
 
+    /// Create a guild under an id chosen by the caller.
+    ///
+    /// The DM path needs this because both people derive the same id from
+    /// their keys. The founder is recorded through `MemberJoined`, which is
+    /// the same roster event every other join uses.
+    fn create_guild_with_id_inner(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        display_name: &str,
+        identity: &Identity,
+    ) -> Result<CreatedGuild> {
+        let name = validate_name(name, "commune name")?;
+        let display_name = validate_name(display_name, "display name")?;
+        if self.get_guild_inner(guild_id)?.is_some() {
+            return Err(CoreError::InvalidInput(format!(
+                "commune {guild_id} already exists"
+            ))
+            .into());
+        }
+        let channel_id = random_channel_id();
+
+        let guild_event = self.append_new_event(
+            guild_id,
+            None,
+            EventKind::GuildCreated {
+                name: name.to_string(),
+            },
+            identity,
+        )?;
+        let channel_event = self.append_new_event(
+            guild_id,
+            Some(channel_id),
+            EventKind::ChannelCreated {
+                name: "general".to_string(),
+            },
+            identity,
+        )?;
+        self.append_new_event(
+            guild_id,
+            None,
+            EventKind::MemberJoined {
+                display_name: display_name.to_string(),
+            },
+            identity,
+        )?;
+
+        let guild = self
+            .get_guild_inner(guild_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("commune {guild_id}")))?;
+        let general = self
+            .get_channel_inner(guild_id, channel_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("channel {channel_id}")))?;
+
+        debug_assert_eq!(guild.created_at, guild_event.body.timestamp);
+        debug_assert_eq!(general.created_at, channel_event.body.timestamp);
+        Ok(CreatedGuild { guild, general })
+    }
+
+    fn append_member_joined_inner(
+        &mut self,
+        guild_id: GuildId,
+        display_name: &str,
+        identity: &Identity,
+    ) -> Result<Option<SignedEvent>> {
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        let display_name = validate_name(display_name, "display name")?.to_string();
+        if self
+            .get_member_inner(guild_id, identity.author_id())?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let event = self.append_new_event(
+            guild_id,
+            None,
+            EventKind::MemberJoined { display_name },
+            identity,
+        )?;
+        Ok(Some(event))
+    }
+
     fn create_channel_inner(
         &mut self,
         guild_id: GuildId,
@@ -205,7 +389,7 @@ impl Store {
         identity: &Identity,
     ) -> Result<(ChannelMeta, SignedEvent)> {
         if self.get_guild_inner(guild_id)?.is_none() {
-            return Err(CoreError::NotFound(format!("guild {guild_id}")).into());
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
         }
         let name = validate_name(name, "channel name")?;
         let channel_id = random_channel_id();
@@ -223,6 +407,114 @@ impl Store {
         Ok((channel, event))
     }
 
+    fn create_channel_in_inner(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        kind: ChannelKind,
+        parent: Option<ChannelId>,
+        identity: &Identity,
+    ) -> Result<(ChannelMeta, SignedEvent)> {
+        if kind == ChannelKind::Text && parent.is_none() {
+            return self.create_channel_inner(guild_id, name, identity);
+        }
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        let name = validate_name(name, "channel name")?;
+        if let Some(parent) = parent
+            && self.get_category_inner(guild_id, parent)?.is_none()
+        {
+            return Err(CoreError::NotFound(format!("category {parent}")).into());
+        }
+        let channel_id = random_channel_id();
+        let event = self.append_new_event(
+            guild_id,
+            Some(channel_id),
+            EventKind::ChannelCreatedV2 {
+                name: name.to_string(),
+                kind,
+                parent,
+            },
+            identity,
+        )?;
+        let channel = self
+            .get_channel_inner(guild_id, channel_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("channel {channel_id}")))?;
+        Ok((channel, event))
+    }
+
+    fn create_category_inner(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        identity: &Identity,
+    ) -> Result<(CategoryMeta, SignedEvent)> {
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        let name = validate_name(name, "category name")?;
+        let category_id = random_channel_id();
+        let event = self.append_new_event(
+            guild_id,
+            Some(category_id),
+            EventKind::CategoryCreated {
+                name: name.to_string(),
+            },
+            identity,
+        )?;
+        let category = self
+            .get_category_inner(guild_id, category_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("category {category_id}")))?;
+        Ok((category, event))
+    }
+
+    fn rename_channel_inner(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        name: &str,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        self.get_channel_inner(guild_id, channel_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("channel {channel_id}")))?;
+        let name = validate_name(name, "channel name")?;
+        self.append_new_event(
+            guild_id,
+            Some(channel_id),
+            EventKind::ChannelRenamed {
+                target: channel_id,
+                name: name.to_string(),
+            },
+            identity,
+        )
+    }
+
+    fn move_channel_inner(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        parent: Option<ChannelId>,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        self.get_channel_inner(guild_id, channel_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("channel {channel_id}")))?;
+        if let Some(parent) = parent
+            && self.get_category_inner(guild_id, parent)?.is_none()
+        {
+            return Err(CoreError::NotFound(format!("category {parent}")).into());
+        }
+        self.append_new_event(
+            guild_id,
+            Some(channel_id),
+            EventKind::ChannelMoved {
+                target: channel_id,
+                parent,
+            },
+            identity,
+        )
+    }
+
     fn post_message_inner(
         &mut self,
         guild_id: GuildId,
@@ -230,30 +522,34 @@ impl Store {
         body: &str,
         identity: &Identity,
     ) -> Result<SignedEvent> {
-        self.post_message_full_inner(guild_id, channel_id, body, None, &[], identity)
+        self.post_message_rich_inner(guild_id, channel_id, body, None, &[], &[], identity)
     }
 
-    fn post_message_full_inner(
+    // Mirrors `Storage::post_message_rich`, so the long argument list is the
+    // shape of the event rather than an accident; see that method's note.
+    #[allow(clippy::too_many_arguments)]
+    fn post_message_rich_inner(
         &mut self,
         guild_id: GuildId,
         channel_id: ChannelId,
         body: &str,
         reply_to: Option<EventId>,
         mentions: &[AuthorId],
+        attachments: &[Attachment],
         identity: &Identity,
     ) -> Result<SignedEvent> {
         if self.get_guild_inner(guild_id)?.is_none() {
-            return Err(CoreError::NotFound(format!("guild {guild_id}")).into());
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
         }
         let channel = self
             .get_channel_inner(guild_id, channel_id)?
             .ok_or_else(|| CoreError::NotFound(format!("channel {channel_id}")))?;
         if channel.guild_id != guild_id {
             return Err(
-                CoreError::InvalidInput("channel does not belong to guild".to_string()).into(),
+                CoreError::InvalidInput("channel does not belong to commune".to_string()).into(),
             );
         }
-        validate_message_text(body)?;
+        validate_message_text_inner(body, !attachments.is_empty())?;
 
         if let Some(target) = reply_to {
             let target_event = self
@@ -288,7 +584,18 @@ impl Store {
             .into());
         }
 
-        let kind = if reply_to.is_none() && unique.is_empty() {
+        if !attachments.is_empty() {
+            validate_attachments(attachments)?;
+        }
+
+        let kind = if !attachments.is_empty() {
+            EventKind::MessageV3 {
+                body: body.to_string(),
+                reply_to,
+                mentions: unique,
+                attachments: attachments.to_vec(),
+            }
+        } else if reply_to.is_none() && unique.is_empty() {
             EventKind::Message {
                 body: body.to_string(),
             }
@@ -627,14 +934,14 @@ impl Store {
             // local event would ever be ordered after it.
             if !matches!(body.kind, EventKind::GuildCreated { .. }) {
                 return Err(CoreError::InvalidInput(format!(
-                    "first event for guild {} is not its creation",
+                    "first event for commune {} is not its creation",
                     body.guild_id
                 ))
                 .into());
             }
             if body.lamport > MAX_LAMPORT_JUMP {
                 return Err(CoreError::InvalidInput(format!(
-                    "first event for guild {} has lamport clock {}",
+                    "first event for commune {} has lamport clock {}",
                     body.guild_id, body.lamport
                 ))
                 .into());
@@ -643,10 +950,10 @@ impl Store {
 
         match &body.kind {
             EventKind::GuildCreated { name } => {
-                validate_name(name, "guild name")?;
+                validate_name(name, "commune name")?;
                 if body.channel_id.is_some() {
                     return Err(CoreError::InvalidInput(
-                        "guild creation carries a channel".to_string(),
+                        "commune creation carries a channel".to_string(),
                     )
                     .into());
                 }
@@ -658,7 +965,7 @@ impl Store {
                     && existing.founder != body.author
                 {
                     return Err(CoreError::InvalidInput(format!(
-                        "guild {} already belongs to another founder",
+                        "commune {} already belongs to another founder",
                         body.guild_id
                     ))
                     .into());
@@ -667,7 +974,7 @@ impl Store {
             EventKind::ChannelCreated { name } => {
                 validate_name(name, "channel name")?;
                 if guild.is_none() {
-                    return Err(CoreError::NotFound(format!("guild {}", body.guild_id)).into());
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
                 }
                 let Some(channel_id) = body.channel_id else {
                     return Err(CoreError::InvalidInput(
@@ -684,21 +991,137 @@ impl Store {
                     .into());
                 }
             }
+            EventKind::CategoryCreated { name } => {
+                validate_name(name, "category name")?;
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                let Some(category_id) = body.channel_id else {
+                    return Err(CoreError::InvalidInput(
+                        "category creation has no category id".to_string(),
+                    )
+                    .into());
+                };
+                // Categories share the channel-id space but never a row: an id
+                // may name either a channel or a category, never both.
+                if self
+                    .get_channel_inner(body.guild_id, category_id)?
+                    .is_some()
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "channel id {category_id} is already a channel"
+                    ))
+                    .into());
+                }
+                if let Some(existing) = self.get_category_inner(body.guild_id, category_id)?
+                    && existing.created_by != body.author
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "category {category_id} already belongs to another creator"
+                    ))
+                    .into());
+                }
+            }
+            EventKind::ChannelCreatedV2 { name, kind, parent } => {
+                validate_name(name, "channel name")?;
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                let Some(channel_id) = body.channel_id else {
+                    return Err(CoreError::InvalidInput(
+                        "channel creation has no channel id".to_string(),
+                    )
+                    .into());
+                };
+                let _ = kind;
+                if self
+                    .get_category_inner(body.guild_id, channel_id)?
+                    .is_some()
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "channel id {channel_id} is already a category"
+                    ))
+                    .into());
+                }
+                if let Some(existing) = self.get_channel_inner(body.guild_id, channel_id)?
+                    && existing.created_by != body.author
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "channel {channel_id} already belongs to another creator"
+                    ))
+                    .into());
+                }
+                if let Some(parent) = parent
+                    && self.get_category_inner(body.guild_id, *parent)?.is_none()
+                {
+                    return Err(CoreError::NotFound(format!(
+                        "category {parent} in commune {}",
+                        body.guild_id
+                    ))
+                    .into());
+                }
+            }
+            EventKind::ChannelRenamed { target, name } => {
+                validate_name(name, "channel name")?;
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                let Some(channel_id) = body.channel_id else {
+                    return Err(CoreError::InvalidInput(
+                        "channel rename has no channel id".to_string(),
+                    )
+                    .into());
+                };
+                if channel_id != *target {
+                    return Err(CoreError::InvalidInput(
+                        "channel rename is carried in another channel".to_string(),
+                    )
+                    .into());
+                }
+                self.validate_channel(body.guild_id, *target)?;
+            }
+            EventKind::ChannelMoved { target, parent } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                let Some(channel_id) = body.channel_id else {
+                    return Err(CoreError::InvalidInput(
+                        "channel move has no channel id".to_string(),
+                    )
+                    .into());
+                };
+                if channel_id != *target {
+                    return Err(CoreError::InvalidInput(
+                        "channel move is carried in another channel".to_string(),
+                    )
+                    .into());
+                }
+                self.validate_channel(body.guild_id, *target)?;
+                if let Some(parent) = parent
+                    && self.get_category_inner(body.guild_id, *parent)?.is_none()
+                {
+                    return Err(CoreError::NotFound(format!(
+                        "category {parent} in commune {}",
+                        body.guild_id
+                    ))
+                    .into());
+                }
+            }
             EventKind::MemberJoined { display_name }
             | EventKind::MemberRenamed { display_name } => {
                 validate_name(display_name, "display name")?;
                 if guild.is_none() {
-                    return Err(CoreError::NotFound(format!("guild {}", body.guild_id)).into());
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
                 }
             }
             EventKind::MemberLeft => {
                 if guild.is_none() {
-                    return Err(CoreError::NotFound(format!("guild {}", body.guild_id)).into());
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
                 }
             }
             EventKind::Message { body: text } => {
                 if guild.is_none() {
-                    return Err(CoreError::NotFound(format!("guild {}", body.guild_id)).into());
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
                 }
                 validate_message_text(text)?;
                 let Some(channel_id) = body.channel_id else {
@@ -708,7 +1131,7 @@ impl Store {
                 };
                 if self.get_channel_inner(body.guild_id, channel_id)?.is_none() {
                     return Err(CoreError::NotFound(format!(
-                        "channel {channel_id} in guild {}",
+                        "channel {channel_id} in commune {}",
                         body.guild_id
                     ))
                     .into());
@@ -719,47 +1142,26 @@ impl Store {
                 reply_to,
                 mentions,
             } => {
-                if guild.is_none() {
-                    return Err(CoreError::NotFound(format!("guild {}", body.guild_id)).into());
-                }
-                validate_message_text(text)?;
-                let Some(channel_id) = body.channel_id else {
-                    return Err(
-                        CoreError::InvalidInput("message has no channel id".to_string()).into(),
-                    );
-                };
-                self.validate_channel(body.guild_id, channel_id)?;
-                if mentions.len() > MAX_MENTIONS {
-                    return Err(CoreError::InvalidInput(format!(
-                        "message mentions {} members, limit is {MAX_MENTIONS}",
-                        mentions.len()
-                    ))
-                    .into());
-                }
-                // A reply target that is already local must be a message in the
-                // same channel. An unknown target is an inert orphan: the
-                // referenced message may simply not have synced yet, and the
-                // timeline fold resolves the reference only when it can.
-                if let Some(target) = reply_to
-                    && let Some(target_event) = self.get_event_inner(body.guild_id, *target)?
-                {
-                    if !target_event.body.kind.is_message() {
-                        return Err(CoreError::InvalidInput(format!(
-                            "reply target {target} is not a message"
-                        ))
-                        .into());
-                    }
-                    if target_event.body.channel_id != Some(channel_id) {
-                        return Err(CoreError::InvalidInput(
-                            "a reply must target a message in the same channel".to_string(),
-                        )
-                        .into());
-                    }
-                }
+                self.validate_message(body, text, guild.is_some(), *reply_to, mentions, &[])?;
+            }
+            EventKind::MessageV3 {
+                body: text,
+                reply_to,
+                mentions,
+                attachments,
+            } => {
+                self.validate_message(
+                    body,
+                    text,
+                    guild.is_some(),
+                    *reply_to,
+                    mentions,
+                    attachments,
+                )?;
             }
             EventKind::MessageEdited { target, body: text } => {
                 if guild.is_none() {
-                    return Err(CoreError::NotFound(format!("guild {}", body.guild_id)).into());
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
                 }
                 validate_message_text(text)?;
                 let Some(channel_id) = body.channel_id else {
@@ -785,7 +1187,7 @@ impl Store {
             }
             EventKind::MessageDeleted { target } => {
                 if guild.is_none() {
-                    return Err(CoreError::NotFound(format!("guild {}", body.guild_id)).into());
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
                 }
                 let Some(channel_id) = body.channel_id else {
                     return Err(CoreError::InvalidInput(
@@ -806,7 +1208,7 @@ impl Store {
             EventKind::ReactionAdded { target, emoji }
             | EventKind::ReactionRemoved { target, emoji } => {
                 if guild.is_none() {
-                    return Err(CoreError::NotFound(format!("guild {}", body.guild_id)).into());
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
                 }
                 validate_emoji(emoji)?;
                 let Some(channel_id) = body.channel_id else {
@@ -835,7 +1237,7 @@ impl Store {
             }
             EventKind::ReadUpTo { event_id } => {
                 if guild.is_none() {
-                    return Err(CoreError::NotFound(format!("guild {}", body.guild_id)).into());
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
                 }
                 let Some(channel_id) = body.channel_id else {
                     return Err(CoreError::InvalidInput(
@@ -853,6 +1255,43 @@ impl Store {
                     .into());
                 }
             }
+            EventKind::MemberProfileUpdated {
+                about,
+                pronouns,
+                links,
+            } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                validate_profile(about, pronouns, links)?;
+            }
+            EventKind::DirectMessageOpened { peer, dm } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                let Some(channel_id) = body.channel_id else {
+                    return Err(CoreError::InvalidInput(
+                        "direct-message announcement has no channel id".to_string(),
+                    )
+                    .into());
+                };
+                self.validate_channel(body.guild_id, channel_id)?;
+                if *peer == body.author {
+                    return Err(CoreError::InvalidInput(
+                        "a direct-message announcement names its own author as the peer".to_string(),
+                    )
+                    .into());
+                }
+                // The id is a function of the pair, so a peer cannot point an
+                // announcement at an arbitrary guild the recipient would then
+                // join. This is also what lets the recipient recreate it.
+                if *dm != direct_guild_id(&body.author, peer) {
+                    return Err(CoreError::InvalidInput(
+                        "direct-message commune id does not match the two authors".to_string(),
+                    )
+                    .into());
+                }
+            }
             EventKind::Unknown { .. } => {
                 // An event kind from a newer binary. It is signed and belongs
                 // to this guild; the only structural rule that still applies
@@ -860,7 +1299,7 @@ impl Store {
                 // into another guild's stream. It is stored and shown to
                 // nobody until a binary that knows the tag applies it.
                 if guild.is_none() {
-                    return Err(CoreError::NotFound(format!("guild {}", body.guild_id)).into());
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
                 }
                 if let Some(channel_id) = body.channel_id {
                     self.validate_channel(body.guild_id, channel_id)?;
@@ -877,8 +1316,62 @@ impl Store {
     fn validate_channel(&self, guild_id: GuildId, channel_id: ChannelId) -> Result<()> {
         if self.get_channel_inner(guild_id, channel_id)?.is_none() {
             return Err(
-                CoreError::NotFound(format!("channel {channel_id} in guild {guild_id}")).into(),
+                CoreError::NotFound(format!("channel {channel_id} in commune {guild_id}")).into(),
             );
+        }
+        Ok(())
+    }
+
+    /// Rules shared by every message kind that can reply, mention or carry
+    /// files. `Message`, `MessageV2` and `MessageV3` differ only in which of
+    /// those fields they hold, so the checks live here and cannot drift apart:
+    /// a peer accepts exactly what a local post could have produced.
+    fn validate_message(
+        &self,
+        body: &EventBody,
+        text: &str,
+        guild_present: bool,
+        reply_to: Option<EventId>,
+        mentions: &[AuthorId],
+        attachments: &[Attachment],
+    ) -> Result<()> {
+        if !guild_present {
+            return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+        }
+        validate_message_text_inner(text, !attachments.is_empty())?;
+        let Some(channel_id) = body.channel_id else {
+            return Err(CoreError::InvalidInput("message has no channel id".to_string()).into());
+        };
+        self.validate_channel(body.guild_id, channel_id)?;
+        if mentions.len() > MAX_MENTIONS {
+            return Err(CoreError::InvalidInput(format!(
+                "message mentions {} members, limit is {MAX_MENTIONS}",
+                mentions.len()
+            ))
+            .into());
+        }
+        if !attachments.is_empty() {
+            validate_attachments(attachments)?;
+        }
+        // A reply target that is already local must be a message in the same
+        // channel. An unknown target is an inert orphan: the referenced message
+        // may simply not have synced yet, and the timeline fold resolves the
+        // reference only when it can.
+        if let Some(target) = reply_to
+            && let Some(target_event) = self.get_event_inner(body.guild_id, target)?
+        {
+            if !target_event.body.kind.is_message() {
+                return Err(CoreError::InvalidInput(format!(
+                    "reply target {target} is not a message"
+                ))
+                .into());
+            }
+            if target_event.body.channel_id != Some(channel_id) {
+                return Err(CoreError::InvalidInput(
+                    "a reply must target a message in the same channel".to_string(),
+                )
+                .into());
+            }
         }
         Ok(())
     }
@@ -1000,7 +1493,7 @@ impl Store {
         display_name: &str,
     ) -> Result<()> {
         if self.get_guild_inner(guild_id)?.is_none() {
-            return Err(CoreError::NotFound(format!("guild {guild_id}")).into());
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
         }
         let member = MemberInfo {
             guild_id,
@@ -1036,7 +1529,7 @@ impl Store {
         identity: &Identity,
     ) -> Result<Option<SignedEvent>> {
         if self.get_guild_inner(guild_id)?.is_none() {
-            return Err(CoreError::NotFound(format!("guild {guild_id}")).into());
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
         }
         let display_name = validate_name(display_name, "display name")?.to_string();
         let author = identity.author_id();
@@ -1055,13 +1548,178 @@ impl Store {
         Ok(Some(event))
     }
 
+    fn set_profile_inner(
+        &mut self,
+        guild_id: GuildId,
+        about: &str,
+        pronouns: &str,
+        links: &[String],
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        let author = identity.author_id();
+        if self.get_member_inner(guild_id, author)?.is_none() {
+            return Err(CoreError::NotFound(format!(
+                "member {author} in commune {guild_id}"
+            ))
+            .into());
+        }
+        validate_profile(about, pronouns, links)?;
+        self.append_new_event(
+            guild_id,
+            None,
+            EventKind::MemberProfileUpdated {
+                about: about.to_string(),
+                pronouns: pronouns.to_string(),
+                links: links.to_vec(),
+            },
+            identity,
+        )
+    }
+
+    /// Resolve the latest profile and derive activity by folding the guild log.
+    ///
+    /// There is deliberately no profile table: the latest `(lamport, event_id)`
+    /// profile is a pure function of the event log, and the same fold supplies
+    /// the message count and last activity. The whole guild is walked, so this
+    /// is O(log) in the guild's event count and allocates only what the fold
+    /// needs; calling it once per opened profile page is fine.
+    fn member_profile_inner(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+    ) -> Result<MemberProfile> {
+        let member = self
+            .get_member_inner(guild_id, author)?
+            .ok_or_else(|| CoreError::NotFound(format!("member {author} in commune {guild_id}")))?;
+        let events = self.all_guild_events_inner(guild_id)?;
+
+        let mut latest: Option<(u64, EventId, &SignedEvent)> = None;
+        let mut last_activity = 0u64;
+        for event in &events {
+            if event.body.author != author {
+                continue;
+            }
+            last_activity = last_activity.max(event.body.timestamp);
+            if matches!(event.body.kind, EventKind::MemberProfileUpdated { .. }) {
+                let event_id = event.id()?;
+                let candidate = (event.body.lamport, event_id);
+                let better = latest
+                    .as_ref()
+                    .is_none_or(|(lamport, current, _)| candidate > (*lamport, *current));
+                if better {
+                    latest = Some((candidate.0, candidate.1, event));
+                }
+            }
+        }
+
+        let (about, pronouns, links, updated_at) = match latest {
+            Some((_, _, event)) => match &event.body.kind {
+                EventKind::MemberProfileUpdated {
+                    about,
+                    pronouns,
+                    links,
+                } => (
+                    about.clone(),
+                    pronouns.clone(),
+                    links.clone(),
+                    event.body.timestamp,
+                ),
+                _ => (String::new(), String::new(), Vec::new(), 0),
+            },
+            None => (String::new(), String::new(), Vec::new(), 0),
+        };
+
+        let message_count = timeline(&events)?
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    TimelineEntry::Message { event, .. } if event.body.author == author
+                )
+            })
+            .count() as u64;
+
+        Ok(MemberProfile {
+            guild_id,
+            author,
+            display_name: member.display_name,
+            about,
+            pronouns,
+            links,
+            joined_at: member.joined_at,
+            updated_at,
+            message_count,
+            last_activity,
+        })
+    }
+
+    fn announce_direct_message_inner(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        peer: AuthorId,
+        dm: GuildId,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        self.validate_channel(guild_id, channel_id)?;
+        let author = identity.author_id();
+        if peer == author {
+            return Err(
+                CoreError::InvalidInput("a direct message needs another member".to_string())
+                    .into(),
+            );
+        }
+        if self.get_member_inner(guild_id, peer)?.is_none() {
+            return Err(CoreError::NotFound(format!(
+                "member {peer} in commune {guild_id}"
+            ))
+            .into());
+        }
+        if dm != direct_guild_id(&author, &peer) {
+            return Err(CoreError::InvalidInput(
+                "direct-message commune id does not match the two authors".to_string(),
+            )
+            .into());
+        }
+        self.append_new_event(
+            guild_id,
+            Some(channel_id),
+            EventKind::DirectMessageOpened { peer, dm },
+            identity,
+        )
+    }
+
+    /// Every event in a guild in `(lamport, event_id)` order.
+    fn all_guild_events_inner(&self, guild_id: GuildId) -> Result<Vec<SignedEvent>> {
+        let mut events = Vec::new();
+        let mut cursor = SyncCursor::start();
+        loop {
+            let page = self.events_after_inner(guild_id, cursor, 500, 8 * 1024 * 1024)?;
+            if page.events.is_empty() {
+                break;
+            }
+            cursor = SyncCursor::after(page.events.last().expect("non-empty page"))?;
+            events.extend(page.events);
+            if !page.more {
+                break;
+            }
+        }
+        Ok(events)
+    }
+
     fn leave_guild_inner(
         &mut self,
         guild_id: GuildId,
         identity: &Identity,
     ) -> Result<Option<SignedEvent>> {
         if self.get_guild_inner(guild_id)?.is_none() {
-            return Err(CoreError::NotFound(format!("guild {guild_id}")).into());
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
         }
         let author = identity.author_id();
         if self.get_member_inner(guild_id, author)?.is_none() {
@@ -1125,6 +1783,79 @@ impl Store {
         Ok(Some(postcard::from_bytes(value.value())?))
     }
 
+    fn get_category_inner(
+        &self,
+        guild_id: GuildId,
+        category_id: ChannelId,
+    ) -> Result<Option<CategoryMeta>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(CATEGORIES)?;
+        let Some(value) = table.get(channel_key(guild_id, category_id).as_slice())? else {
+            return Ok(None);
+        };
+        Ok(Some(postcard::from_bytes(value.value())?))
+    }
+
+    fn list_categories_inner(&self, guild_id: GuildId) -> Result<Vec<CategoryMeta>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(CATEGORIES)?;
+        let prefix = guild_id.as_bytes().as_slice();
+        let mut categories = Vec::new();
+        for item in table.iter()? {
+            let (key, value) = item?;
+            if !key.value().starts_with(prefix) {
+                continue;
+            }
+            categories.push(postcard::from_bytes(value.value())?);
+        }
+        categories.sort_by(|a: &CategoryMeta, b: &CategoryMeta| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(categories)
+    }
+
+    fn list_channel_views_inner(&self, guild_id: GuildId) -> Result<Vec<ChannelView>> {
+        let channels = self.list_channels_inner(guild_id)?;
+        let categories = self.list_categories_inner(guild_id)?;
+        let rank: HashMap<ChannelId, (u64, String)> = categories
+            .iter()
+            .map(|category| (category.id, (category.created_at, category.name.clone())))
+            .collect();
+
+        let txn = self.db.begin_read()?;
+        let layouts = txn.open_table(CHANNEL_LAYOUT)?;
+        let mut views = Vec::with_capacity(channels.len());
+        for channel in channels {
+            let layout = match layouts.get(channel_key(guild_id, channel.id).as_slice())? {
+                Some(value) => postcard::from_bytes::<ChannelLayout>(value.value())?,
+                None => ChannelLayout::default(),
+            };
+            views.push(ChannelView {
+                id: channel.id,
+                guild_id: channel.guild_id,
+                name: channel.name,
+                created_by: channel.created_by,
+                created_at: channel.created_at,
+                kind: layout.kind,
+                parent: layout.parent,
+            });
+        }
+        drop(layouts);
+        drop(txn);
+
+        // Sidebar order: uncategorised channels first, then each category in
+        // creation order with its channels underneath. Names break ties so two
+        // peers with the same events list the sidebar identically.
+        views.sort_by(|a, b| {
+            let key_a = view_sort_key(a, &rank);
+            let key_b = view_sort_key(b, &rank);
+            key_a.cmp(&key_b)
+        });
+        Ok(views)
+    }
+
     fn list_members_inner(&self, guild_id: GuildId) -> Result<Vec<MemberInfo>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(MEMBERS)?;
@@ -1185,6 +1916,67 @@ impl Store {
         Ok(events)
     }
 
+    fn history_before_inner(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    ) -> Result<EventPage> {
+        if limit == 0 {
+            return Ok(EventPage {
+                events: Vec::new(),
+                more: true,
+            });
+        }
+
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(EVENTS_BY_CHANNEL)?;
+        let prefix = channel_prefix(guild_id, channel_id);
+        // An exclusive upper bound. A cursor names its event exactly; without
+        // one, `prefix || 0xff * 41` sorts after every key that starts with
+        // this channel prefix and before the next prefix in the table.
+        let end = match cursor.and_then(|cursor| cursor.event_id.map(|id| (cursor.lamport, id))) {
+            Some((lamport, event_id)) => channel_event_key(guild_id, channel_id, lamport, event_id),
+            None => {
+                let mut end = prefix.clone();
+                end.extend_from_slice(&[0xff; 41]);
+                end
+            }
+        };
+
+        let mut locations = Vec::with_capacity(limit);
+        let mut more = false;
+        for item in table
+            .range::<&[u8]>(prefix.as_slice()..end.as_slice())?
+            .rev()
+        {
+            let (key, value) = item?;
+            let key = key.value();
+            if !key.starts_with(&prefix) || key.len() != prefix.len() + 8 + 32 {
+                continue;
+            }
+            if locations.len() == limit {
+                more = true;
+                break;
+            }
+            locations.push(EventLocation::from_bytes(value.value())?);
+        }
+        drop(table);
+        drop(txn);
+
+        // The scan runs newest first; callers prepend a page, so hand it back
+        // oldest first.
+        locations.reverse();
+        let mut events = Vec::with_capacity(locations.len());
+        for location in locations {
+            let event = read_event(&self.guild_dir(guild_id), location)?;
+            event.verify()?;
+            events.push(event);
+        }
+        Ok(EventPage { events, more })
+    }
+
     fn get_event_inner(&self, guild_id: GuildId, event_id: EventId) -> Result<Option<SignedEvent>> {
         let location = {
             let txn = self.db.begin_read()?;
@@ -1203,6 +1995,41 @@ impl Store {
             return Ok(None);
         }
         Ok(Some(event))
+    }
+
+    fn put_blob_inner(&mut self, id: AttachmentId, bytes: &[u8]) -> Result<()> {
+        if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "attachment is {} bytes, over the {MAX_ATTACHMENT_BYTES} byte limit",
+                bytes.len()
+            ))
+            .into());
+        }
+        let actual = hash_bytes(bytes);
+        if actual != id {
+            return Err(CoreError::InvalidInput(format!(
+                "attachment bytes hash to {}, not {}",
+                actual.short(),
+                id.short()
+            ))
+            .into());
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(BLOBS)?;
+            table.insert(id.as_bytes().as_slice(), bytes)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn get_blob_inner(&self, id: AttachmentId) -> Result<Option<Vec<u8>>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(BLOBS)?;
+        let Some(value) = table.get(id.as_bytes().as_slice())? else {
+            return Ok(None);
+        };
+        Ok(Some(value.value().to_vec()))
     }
 }
 
@@ -1223,7 +2050,7 @@ impl Store {
             .max(clock.last_lamport)
             .checked_add(1)
             .ok_or_else(|| {
-                CoreError::InvalidInput("guild lamport clock is exhausted".to_string())
+                CoreError::InvalidInput("commune lamport clock is exhausted".to_string())
             })?;
 
         let body = EventBody {
@@ -1279,7 +2106,7 @@ impl Store {
         let guilds_dir = self.root.join("guilds");
         create_dir_private(&guilds_dir)?;
 
-        let mut recovered = Vec::new();
+        let mut guilds: Vec<(GuildId, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&guilds_dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -1314,18 +2141,28 @@ impl Store {
                 }
                 .into());
             }
+            guilds.push((guild_id, path));
+        }
+
+        // Pass one repairs each segment tail, streams the surviving records and
+        // prunes stale index rows. Events are dropped as soon as their id and
+        // location have been read; only the compact id/location pairs survive
+        // this pass, never the event bodies.
+        let mut valid_ids: HashMap<[u8; 32], [u8; 16]> = HashMap::new();
+        let mut visited_guilds: HashSet<[u8; 32]> = HashSet::new();
+        for (guild_id, path) in &guilds {
             // Repair a crash-torn tail now, not on the first append. A store
             // opened only for reading would otherwise keep a partial record
             // forever, and every recovery pass would have to skip it.
-            AppendLog::open(&path)?;
-            // Structural scan only: signature verification happens for events
-            // the index does not already know (and on every read), not for the
-            // whole history on every open.
-            for (location, event) in scan_guild(&path, false)? {
+            AppendLog::open(path)?;
+            visited_guilds.insert(*guild_id.as_bytes());
+
+            let mut valid_locations: HashSet<[u8; 16]> = HashSet::new();
+            scan_guild_streaming(path, false, |location, event| {
                 let event_id = event.id()?;
-                if event.body.guild_id != guild_id {
+                if event.body.guild_id != *guild_id {
                     return Err(CoreError::CorruptLog {
-                        path,
+                        path: path.clone(),
                         reason: format!(
                             "event {event_id} belongs to guild {} but was found under {guild_id}",
                             event.body.guild_id
@@ -1333,119 +2170,208 @@ impl Store {
                     }
                     .into());
                 }
-                recovered.push((event_id, location, event));
-            }
-        }
+                let location = location.to_bytes();
+                valid_locations.insert(location);
+                valid_ids.insert(*event_id.as_bytes(), location);
+                Ok(())
+            })?;
 
-        if recovered.is_empty() {
+            // Locations are unique only within a guild: every guild's first
+            // record lives at the same segment and offset. Pruning while this
+            // guild's own set is in hand keeps the check exact, and the set is
+            // dropped before the next guild is scanned.
             let txn = self.db.begin_write()?;
-            prune_stale_indexes(&txn, &HashMap::new(), &HashMap::new())?;
+            prune_stale_guild_indexes(&txn, *guild_id, &valid_locations)?;
             txn.commit()?;
-            return Ok(());
         }
 
-        // Locations are unique only within a guild: every guild's first record
-        // lives at the same segment and offset. Keying validity by location
-        // alone would keep a dangling row from another guild alive.
-        let mut valid_ids: HashMap<[u8; 32], [u8; 16]> = HashMap::new();
-        let mut valid_locations: HashMap<[u8; 32], HashSet<[u8; 16]>> = HashMap::new();
-        for (event_id, location, event) in &recovered {
-            let location = location.to_bytes();
-            valid_ids.insert(*event_id.as_bytes(), location);
-            valid_locations
-                .entry(*event.body.guild_id.as_bytes())
-                .or_default()
-                .insert(location);
-        }
-
-        let txn = self.db.begin_write()?;
-        // A torn tail is truncated before recovery runs, but the index may
-        // still point at records that no longer exist (or never existed). Drop
-        // those first so a later read cannot fail on a dangling location.
-        prune_stale_indexes(&txn, &valid_ids, &valid_locations)?;
-        txn.commit()?;
-
-        // A record is not trustworthy merely because it is on disk. Run every
-        // recovered event through the same domain checks as a peer import;
-        // otherwise local tampering (or a half-restored backup) can park the
-        // guild clock at `u64::MAX` or index a guild creation by another
-        // author. Events that were already indexed need only the cheap checks;
-        // genuinely new records also have their signature verified before they
-        // are indexed.
-        for (event_id, location, event) in recovered {
-            self.validate_import(&event)?;
-            if self.has_event_inner(event_id)? {
-                continue;
-            }
-            event.verify()?;
+        // A torn tail is truncated before this runs, but the index may still
+        // point at records that no longer exist (or never existed). Drop those
+        // before anything is validated: validation resolves reply, edit and
+        // reaction targets through the index, and a dangling row would turn a
+        // harmless stale reference into a read failure.
+        {
             let txn = self.db.begin_write()?;
-            insert_event_indexes(&txn, event_id, location, &event)?;
+            // A guild directory that disappeared entirely is never visited by
+            // the per-guild prune above, so sweep its rows out here.
+            prune_unvisited_guild_indexes(&txn, &visited_guilds)?;
+            prune_stale_event_ids(&txn, &valid_ids)?;
             txn.commit()?;
+        }
+        // The global sets are needed only for the prunes above; free them
+        // before the validation pass so they do not sit alongside it.
+        drop(valid_ids);
+        drop(visited_guilds);
+
+        // Pass two validates and indexes one event at a time. A record is not
+        // trustworthy merely because it is on disk: it runs through the same
+        // domain checks as a peer import. Events that were already indexed need
+        // only the cheap checks; genuinely new records also have their
+        // signature verified before they are indexed.
+        for (guild_id, path) in &guilds {
+            scan_guild_streaming(path, false, |location, event| {
+                let event_id = event.id()?;
+                if event.body.guild_id != *guild_id {
+                    return Err(CoreError::CorruptLog {
+                        path: path.clone(),
+                        reason: format!(
+                            "event {event_id} belongs to guild {} but was found under {guild_id}",
+                            event.body.guild_id
+                        ),
+                    }
+                    .into());
+                }
+                self.validate_import(&event)?;
+                if self.has_event_inner(event_id)? {
+                    return Ok(());
+                }
+                event.verify()?;
+                let txn = self.db.begin_write()?;
+                insert_event_indexes(&txn, event_id, location, &event)?;
+                txn.commit()?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
 }
 
-/// Remove index entries that do not correspond to a record actually found in
-/// the segment logs.
+/// Remove guild-scoped index rows that do not point at a record actually found
+/// in that guild's segment logs.
 ///
-/// An `EventLocation` is unique only within one guild's `events/` directory,
-/// so the guild is part of the check. The `EVENTS_BY_ID` table has no guild in
-/// its key, so it is checked against the exact id/location pair instead.
-fn prune_stale_indexes(
+/// `EVENTS_BY_GUILD` and `EVENTS_BY_CHANNEL` keys start with the guild id, so
+/// only the matching prefix is visited. An `EventLocation` is unique only
+/// within one guild's `events/` directory, which is why the guild is part of
+/// the check.
+fn prune_stale_guild_indexes(
     txn: &WriteTransaction,
-    valid_ids: &HashMap<[u8; 32], [u8; 16]>,
-    valid_locations: &HashMap<[u8; 32], HashSet<[u8; 16]>>,
+    guild_id: GuildId,
+    valid_locations: &HashSet<[u8; 16]>,
 ) -> Result<()> {
-    fn prune(
-        txn: &WriteTransaction,
-        table: TableDefinition<&[u8], &[u8]>,
-        is_valid: impl Fn(&[u8], &[u8; 16]) -> bool,
-    ) -> Result<()> {
-        let stale: Vec<Vec<u8>> = {
-            let table = txn.open_table(table)?;
-            let mut stale = Vec::new();
-            for item in table.iter()? {
-                let (key, value) = item?;
-                let key = key.value();
-                let value: &[u8] = value.value();
-                let valid = value.len() == 16
-                    && is_valid(key, &<[u8; 16]>::try_from(value).expect("length checked"));
-                if !valid {
-                    stale.push(key.to_vec());
-                }
+    let prefix = guild_id.as_bytes();
+    prune_location_table(txn, EVENTS_BY_GUILD, prefix, valid_locations)?;
+    prune_location_table(txn, EVENTS_BY_CHANNEL, prefix, valid_locations)?;
+    Ok(())
+}
+
+fn prune_location_table(
+    txn: &WriteTransaction,
+    table: TableDefinition<&[u8], &[u8]>,
+    prefix: &[u8],
+    valid_locations: &HashSet<[u8; 16]>,
+) -> Result<()> {
+    let stale: Vec<Vec<u8>> = {
+        let table = txn.open_table(table)?;
+        let mut stale = Vec::new();
+        for item in table.range::<&[u8]>(prefix..)? {
+            let (key, value) = item?;
+            let key = key.value();
+            // Keys are sorted, so once the prefix no longer matches there is
+            // nothing left for this guild.
+            if !key.starts_with(prefix) {
+                break;
             }
-            stale
-        };
-        if !stale.is_empty() {
-            let mut table = txn.open_table(table)?;
-            for key in stale {
-                table.remove(key.as_slice())?;
+            let value = value.value();
+            let valid = value.len() == 16
+                && valid_locations.contains(&<[u8; 16]>::try_from(value).expect("length checked"));
+            if !valid {
+                stale.push(key.to_vec());
             }
         }
-        Ok(())
+        stale
+    };
+    if !stale.is_empty() {
+        let mut table = txn.open_table(table)?;
+        for key in stale {
+            table.remove(key.as_slice())?;
+        }
     }
+    Ok(())
+}
 
-    fn guild_has_location(
-        key: &[u8],
-        location: &[u8; 16],
-        valid_locations: &HashMap<[u8; 32], HashSet<[u8; 16]>>,
-    ) -> bool {
-        key.get(..32)
-            .and_then(|guild| <&[u8; 32]>::try_from(guild).ok())
-            .and_then(|guild| valid_locations.get(guild))
-            .is_some_and(|locations| locations.contains(location))
+/// Remove guild-scoped rows whose guild directory was not recovered at all.
+///
+/// A per-guild prune cannot see a guild whose directory vanished, and with no
+/// guild directories at all it would never run. Locations are guild-scoped, so
+/// every row for a guild with no recovered log is dangling by definition.
+fn prune_unvisited_guild_indexes(
+    txn: &WriteTransaction,
+    visited: &HashSet<[u8; 32]>,
+) -> Result<()> {
+    prune_unvisited_table(txn, EVENTS_BY_GUILD, visited)?;
+    prune_unvisited_table(txn, EVENTS_BY_CHANNEL, visited)?;
+    Ok(())
+}
+
+fn prune_unvisited_table(
+    txn: &WriteTransaction,
+    table: TableDefinition<&[u8], &[u8]>,
+    visited: &HashSet<[u8; 32]>,
+) -> Result<()> {
+    let stale: Vec<Vec<u8>> = {
+        let table = txn.open_table(table)?;
+        let mut stale = Vec::new();
+        for item in table.iter()? {
+            let (key, _) = item?;
+            let key = key.value();
+            let Some(guild) = key.get(..32) else {
+                stale.push(key.to_vec());
+                continue;
+            };
+            let guild: [u8; 32] = guild.try_into().expect("length checked");
+            if !visited.contains(&guild) {
+                stale.push(key.to_vec());
+            }
+        }
+        stale
+    };
+    if !stale.is_empty() {
+        let mut table = txn.open_table(table)?;
+        for key in stale {
+            table.remove(key.as_slice())?;
+        }
     }
+    Ok(())
+}
 
-    prune(txn, EVENTS_BY_ID, |event_id, location| {
-        valid_ids.get(event_id) == Some(location)
-    })?;
-    prune(txn, EVENTS_BY_GUILD, |key, location| {
-        guild_has_location(key, location, valid_locations)
-    })?;
-    prune(txn, EVENTS_BY_CHANNEL, |key, location| {
-        guild_has_location(key, location, valid_locations)
-    })?;
+/// Remove `EVENTS_BY_ID` rows that do not name a record actually found in any
+/// guild log.
+///
+/// The table has no guild in its key, so it is checked against the exact
+/// id/location pair. Another guild having a record at the same location must
+/// not keep a lost guild's row alive.
+fn prune_stale_event_ids(
+    txn: &WriteTransaction,
+    valid_ids: &HashMap<[u8; 32], [u8; 16]>,
+) -> Result<()> {
+    let stale: Vec<Vec<u8>> = {
+        let table = txn.open_table(EVENTS_BY_ID)?;
+        let mut stale = Vec::new();
+        for item in table.iter()? {
+            let (key, value) = item?;
+            let key = key.value();
+            let value: &[u8] = value.value();
+            let valid = if value.len() == 16 {
+                let location = <[u8; 16]>::try_from(value).expect("length checked");
+                <[u8; 32]>::try_from(key)
+                    .ok()
+                    .and_then(|event_id| valid_ids.get(&event_id).copied())
+                    == Some(location)
+            } else {
+                false
+            };
+            if !valid {
+                stale.push(key.to_vec());
+            }
+        }
+        stale
+    };
+    if !stale.is_empty() {
+        let mut table = txn.open_table(EVENTS_BY_ID)?;
+        for key in stale {
+            table.remove(key.as_slice())?;
+        }
+    }
     Ok(())
 }
 
@@ -1491,6 +2417,40 @@ fn member_meta_key(guild_id: GuildId, author: AuthorId) -> Vec<u8> {
     key.extend_from_slice(guild_id.as_bytes());
     key.extend_from_slice(author.as_bytes());
     key
+}
+
+fn layout_meta_key(guild_id: GuildId, channel_id: ChannelId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(49);
+    key.push(b'l');
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(channel_id.as_bytes());
+    key
+}
+
+fn category_meta_key(guild_id: GuildId, category_id: ChannelId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(49);
+    key.push(b'k');
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(category_id.as_bytes());
+    key
+}
+
+/// Sidebar order for a channel: uncategorised ones first, then by the parent
+/// category's creation time and name, then by channel name.
+fn view_sort_key(
+    view: &ChannelView,
+    ranks: &HashMap<ChannelId, (u64, String)>,
+) -> (u8, u64, String, String) {
+    match view.parent {
+        None => (0, 0, String::new(), view.name.clone()),
+        Some(parent) => {
+            let (created_at, name) = ranks
+                .get(&parent)
+                .cloned()
+                .unwrap_or((u64::MAX, String::new()));
+            (1, created_at, name, view.name.clone())
+        }
+    }
 }
 
 fn current_metadata(txn: &WriteTransaction, key: &[u8]) -> Result<Option<EventSource>> {
@@ -1642,6 +2602,102 @@ fn insert_event_indexes(
                 }
             }
         }
+        EventKind::CategoryCreated { name } => {
+            if let Some(category_id) = body.channel_id {
+                let key = category_meta_key(body.guild_id, category_id);
+                if claim_metadata(txn, &key, source)? {
+                    let category = CategoryMeta {
+                        id: category_id,
+                        guild_id: body.guild_id,
+                        name: name.trim().to_string(),
+                        created_by: body.author,
+                        created_at: body.timestamp,
+                    };
+                    let mut table = txn.open_table(CATEGORIES)?;
+                    let value = postcard::to_allocvec(&category)?;
+                    table.insert(
+                        channel_key(body.guild_id, category_id).as_slice(),
+                        value.as_slice(),
+                    )?;
+                }
+            }
+        }
+        EventKind::ChannelCreatedV2 { name, kind, parent } => {
+            if let Some(channel_id) = body.channel_id {
+                let key = channel_meta_key(body.guild_id, channel_id);
+                if claim_metadata(txn, &key, source)? {
+                    let channel = ChannelMeta {
+                        id: channel_id,
+                        guild_id: body.guild_id,
+                        name: name.trim().to_string(),
+                        created_by: body.author,
+                        created_at: body.timestamp,
+                    };
+                    let mut table = txn.open_table(CHANNELS)?;
+                    let value = postcard::to_allocvec(&channel)?;
+                    table.insert(
+                        channel_key(body.guild_id, channel_id).as_slice(),
+                        value.as_slice(),
+                    )?;
+                }
+                let layout_key = layout_meta_key(body.guild_id, channel_id);
+                if claim_metadata(txn, &layout_key, source)? {
+                    let layout = ChannelLayout {
+                        kind: *kind,
+                        parent: *parent,
+                    };
+                    let mut table = txn.open_table(CHANNEL_LAYOUT)?;
+                    let value = postcard::to_allocvec(&layout)?;
+                    table.insert(
+                        channel_key(body.guild_id, channel_id).as_slice(),
+                        value.as_slice(),
+                    )?;
+                }
+            }
+        }
+        EventKind::ChannelRenamed { target, name } => {
+            let key = channel_meta_key(body.guild_id, *target);
+            let existing = {
+                let table = txn.open_table(CHANNELS)?;
+                match table.get(channel_key(body.guild_id, *target).as_slice())? {
+                    Some(value) => Some(postcard::from_bytes::<ChannelMeta>(value.value())?),
+                    None => None,
+                }
+            };
+            if claim_metadata(txn, &key, source)?
+                && let Some(mut channel) = existing
+            {
+                channel.name = name.trim().to_string();
+                let mut table = txn.open_table(CHANNELS)?;
+                let value = postcard::to_allocvec(&channel)?;
+                table.insert(
+                    channel_key(body.guild_id, *target).as_slice(),
+                    value.as_slice(),
+                )?;
+            }
+        }
+        EventKind::ChannelMoved { target, parent } => {
+            let key = layout_meta_key(body.guild_id, *target);
+            let existing = {
+                let table = txn.open_table(CHANNEL_LAYOUT)?;
+                match table.get(channel_key(body.guild_id, *target).as_slice())? {
+                    Some(value) => postcard::from_bytes::<ChannelLayout>(value.value())?,
+                    None => ChannelLayout::default(),
+                }
+            };
+            if claim_metadata(txn, &key, source)? {
+                let layout = ChannelLayout {
+                    kind: existing.kind,
+                    parent: *parent,
+                };
+                let mut table = txn.open_table(CHANNEL_LAYOUT)?;
+                let value = postcard::to_allocvec(&layout)?;
+                table.insert(
+                    channel_key(body.guild_id, *target).as_slice(),
+                    value.as_slice(),
+                )?;
+            }
+        }
         EventKind::MemberJoined { display_name } | EventKind::MemberRenamed { display_name } => {
             if claim_metadata(txn, &member_meta_key, source)? {
                 let existing = {
@@ -1683,10 +2739,13 @@ fn insert_event_indexes(
         // An unknown kind is indexed without being applied.
         EventKind::Message { .. }
         | EventKind::MessageV2 { .. }
+        | EventKind::MessageV3 { .. }
         | EventKind::MessageEdited { .. }
         | EventKind::MessageDeleted { .. }
         | EventKind::ReactionAdded { .. }
         | EventKind::ReactionRemoved { .. }
+        | EventKind::MemberProfileUpdated { .. }
+        | EventKind::DirectMessageOpened { .. }
         | EventKind::Unknown { .. } => {}
         EventKind::ReadUpTo { event_id } => {
             if let Some(channel_id) = body.channel_id {
@@ -1821,6 +2880,17 @@ impl Storage for Store {
         self.create_guild_inner(name, identity).map_err(Into::into)
     }
 
+    fn create_guild_with_id(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        display_name: &str,
+        identity: &Identity,
+    ) -> CoreResult<CreatedGuild> {
+        self.create_guild_with_id_inner(guild_id, name, display_name, identity)
+            .map_err(Into::into)
+    }
+
     fn create_channel(
         &mut self,
         guild_id: GuildId,
@@ -1843,6 +2913,62 @@ impl Storage for Store {
             .map_err(Into::into)
     }
 
+    fn create_channel_in(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        kind: ChannelKind,
+        parent: Option<ChannelId>,
+        identity: &Identity,
+    ) -> CoreResult<(ChannelMeta, Option<SignedEvent>)> {
+        self.create_channel_in_inner(guild_id, name, kind, parent, identity)
+            .map(|(channel, event)| (channel, Some(event)))
+            .map_err(Into::into)
+    }
+
+    fn rename_channel(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        name: &str,
+        identity: &Identity,
+    ) -> CoreResult<Option<SignedEvent>> {
+        self.rename_channel_inner(guild_id, channel_id, name, identity)
+            .map(Some)
+            .map_err(Into::into)
+    }
+
+    fn move_channel(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        parent: Option<ChannelId>,
+        identity: &Identity,
+    ) -> CoreResult<Option<SignedEvent>> {
+        self.move_channel_inner(guild_id, channel_id, parent, identity)
+            .map(Some)
+            .map_err(Into::into)
+    }
+
+    fn create_category(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        identity: &Identity,
+    ) -> CoreResult<(CategoryMeta, Option<SignedEvent>)> {
+        self.create_category_inner(guild_id, name, identity)
+            .map(|(category, event)| (category, Some(event)))
+            .map_err(Into::into)
+    }
+
+    fn list_categories(&self, guild_id: GuildId) -> CoreResult<Vec<CategoryMeta>> {
+        self.list_categories_inner(guild_id).map_err(Into::into)
+    }
+
+    fn list_channel_views(&self, guild_id: GuildId) -> CoreResult<Vec<ChannelView>> {
+        self.list_channel_views_inner(guild_id).map_err(Into::into)
+    }
+
     fn post_message(
         &mut self,
         guild_id: GuildId,
@@ -1854,17 +2980,26 @@ impl Storage for Store {
             .map_err(Into::into)
     }
 
-    fn post_message_full(
+    fn post_message_rich(
         &mut self,
         guild_id: GuildId,
         channel_id: ChannelId,
         body: &str,
         reply_to: Option<EventId>,
         mentions: &[AuthorId],
+        attachments: &[Attachment],
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
-        self.post_message_full_inner(guild_id, channel_id, body, reply_to, mentions, identity)
-            .map_err(Into::into)
+        self.post_message_rich_inner(
+            guild_id,
+            channel_id,
+            body,
+            reply_to,
+            mentions,
+            attachments,
+            identity,
+        )
+        .map_err(Into::into)
     }
 
     fn edit_message(
@@ -1988,6 +3123,49 @@ impl Storage for Store {
         self.list_members_inner(guild_id).map_err(Into::into)
     }
 
+    fn append_member_joined(
+        &mut self,
+        guild_id: GuildId,
+        display_name: &str,
+        identity: &Identity,
+    ) -> CoreResult<Option<SignedEvent>> {
+        self.append_member_joined_inner(guild_id, display_name, identity)
+            .map_err(Into::into)
+    }
+
+    fn set_profile(
+        &mut self,
+        guild_id: GuildId,
+        identity: &Identity,
+        about: &str,
+        pronouns: &str,
+        links: &[String],
+    ) -> CoreResult<SignedEvent> {
+        self.set_profile_inner(guild_id, about, pronouns, links, identity)
+            .map_err(Into::into)
+    }
+
+    fn member_profile(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+    ) -> CoreResult<MemberProfile> {
+        self.member_profile_inner(guild_id, author)
+            .map_err(Into::into)
+    }
+
+    fn announce_direct_message(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        peer: AuthorId,
+        dm: GuildId,
+        identity: &Identity,
+    ) -> CoreResult<SignedEvent> {
+        self.announce_direct_message_inner(guild_id, channel_id, peer, dm, identity)
+            .map_err(Into::into)
+    }
+
     fn set_display_name(
         &mut self,
         guild_id: GuildId,
@@ -2017,7 +3195,26 @@ impl Storage for Store {
             .map_err(Into::into)
     }
 
+    fn history_before(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    ) -> CoreResult<EventPage> {
+        self.history_before_inner(guild_id, channel_id, cursor, limit)
+            .map_err(Into::into)
+    }
+
     fn get_event(&self, guild_id: GuildId, event_id: EventId) -> CoreResult<Option<SignedEvent>> {
         self.get_event_inner(guild_id, event_id).map_err(Into::into)
+    }
+
+    fn put_blob(&mut self, id: AttachmentId, bytes: &[u8]) -> CoreResult<()> {
+        self.put_blob_inner(id, bytes).map_err(Into::into)
+    }
+
+    fn get_blob(&self, id: AttachmentId) -> CoreResult<Option<Vec<u8>>> {
+        self.get_blob_inner(id).map_err(Into::into)
     }
 }

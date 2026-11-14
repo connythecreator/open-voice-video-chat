@@ -32,9 +32,10 @@ image = { version = "0.25", default-features = false, features = ["png"], option
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
 ovvc-ipc = { path = "../ovvc-ipc" }
-serde.workspace = true
+ovvc-theme = { path = "../ovvc-theme" }
 time.workspace = true
 tokio = { workspace = true }
 
 [dev-dependencies]
+egui_kittest = "0.37.0"
 tempfile.workspace = true

@@ -1,9 +1,9 @@
 //! A small single-line text input with a visible cursor.
 
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::ui::ACCENT;
+use crate::theme;
 
 #[derive(Default)]
 pub struct Input {
@@ -88,6 +88,7 @@ impl Input {
 
     /// Render the text with a cursor cell at the insertion point.
     pub fn line(&self) -> Line<'static> {
+        let palette = theme::palette();
         let chars: Vec<char> = self.text.chars().collect();
         let cursor = self.cursor.min(chars.len());
         let before: String = chars[..cursor].iter().collect();
@@ -97,12 +98,12 @@ impl Input {
             Some(c) => {
                 spans.push(Span::styled(
                     c.to_string(),
-                    Style::new().bg(ACCENT).fg(Color::White),
+                    Style::new().bg(palette.select_bg).fg(palette.select_fg),
                 ));
                 let after: String = chars[cursor + 1..].iter().collect();
                 spans.push(Span::raw(after));
             }
-            None => spans.push(Span::styled("▏", Style::new().fg(ACCENT))),
+            None => spans.push(Span::styled("▏", Style::new().fg(palette.accent))),
         }
 
         Line::from(spans)

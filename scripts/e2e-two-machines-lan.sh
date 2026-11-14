@@ -17,20 +17,24 @@
 #   OVVC_BIN   local binary            (default target/release/ovvc)
 #   B_HOST     ssh destination         (default conleth@192.168.1.126)
 #   B_BIN      remote binary path      (default ~/ovvc-lan/ovvc)
+#   B_DAEMON   remote daemon path      (default <B_BIN dir>/ovvc-daemon)
 #   B_DATA_DIR remote data directory   (default /tmp/ovvc-lan-b)
 #   A_IP       A's LAN address         (default 192.168.1.5)
 #   PORT       A's listen port         (default 41000)
 #   GUILD      guild name              (default lan-e2e)
 #
 # Prerequisites: ssh key auth to B, B can reach A on $PORT, and A's firewall
-# allows the port. B needs no Rust toolchain.
+# allows the port. B needs no Rust toolchain: `--stage` copies both binaries,
+# because the CLI spawns a sibling `ovvc-daemon` when no daemon is listening.
 
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${OVVC_BIN:-$ROOT/target/release/ovvc}"
+DAEMON_BIN="$(dirname "$BIN")/ovvc-daemon"
 B_HOST="${B_HOST:-conleth@192.168.1.126}"
 B_BIN="${B_BIN:-~/ovvc-lan/ovvc}"
+B_DAEMON="${B_DAEMON:-$(dirname "$B_BIN")/ovvc-daemon}"
 B_DATA_DIR="${B_DATA_DIR:-/tmp/ovvc-lan-b}"
 A_IP="${A_IP:-192.168.1.5}"
 PORT="${PORT:-41000}"
@@ -48,13 +52,23 @@ B_IN="$WORK/b.in"
 B2_IN="$WORK/b2.in"
 A_LOG="$WORK/a.log"
 A2_LOG="$WORK/a2.log"
+A3_LOG="$WORK/a3.log"
 B_LOG="$WORK/b.log"
 B2_LOG="$WORK/b2.log"
+B3_LOG="$WORK/b3.log"
 A_PID=""
 B_PID=""
 
 ssh_b() {
     ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 "$B_HOST" "$@"
+}
+
+# The CLI starts a sibling daemon and exits, so the daemon does not share the
+# chat process's pid. Each data directory records its daemon in daemon.json;
+# without that kill, every run leaves a daemon behind holding the binary, and
+# the next `--stage` cannot replace it ("Text file busy").
+daemon_pid_from() {
+    sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | head -n 1
 }
 
 cleanup() {
@@ -67,7 +81,18 @@ cleanup() {
         kill "$B_PID" 2>/dev/null
         wait "$B_PID" 2>/dev/null
     fi
-    ssh_b "kill \$(cat $B_DATA_DIR.pid 2>/dev/null) 2>/dev/null; rm -f $B_DATA_DIR.pid; rm -rf $B_DATA_DIR" 2>/dev/null
+    local a_daemon
+    a_daemon=$(daemon_pid_from "$A_DIR/daemon.json")
+    [[ -n "$a_daemon" ]] && kill "$a_daemon" 2>/dev/null
+    ssh_b "bash -s -- '$B_DATA_DIR'" <<'REMOTE_CLEANUP' 2>/dev/null
+dir=$1
+pid=$(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$dir/daemon.json" 2>/dev/null | head -n 1)
+[ -n "$pid" ] && kill "$pid" 2>/dev/null
+pid=$(cat "$dir.pid" 2>/dev/null)
+[ -n "$pid" ] && kill "$pid" 2>/dev/null
+rm -f "$dir.pid"
+rm -rf "$dir"
+REMOTE_CLEANUP
     exec 3>&- 4>&- 5>&- 6>&- 7>&- 2>/dev/null
     rm -rf "$WORK"
 }
@@ -76,7 +101,7 @@ trap cleanup EXIT
 fail() {
     echo "FAIL: $*" >&2
     local f
-    for f in "$A_LOG" "$A2_LOG" "$B_LOG" "$B2_LOG"; do
+    for f in "$A_LOG" "$A2_LOG" "$A3_LOG" "$B_LOG" "$B2_LOG" "$B3_LOG"; do
         [[ -f "$f" ]] || continue
         echo "--- $f ---" >&2
         sed 's/^/  /' "$f" >&2
@@ -104,14 +129,19 @@ dial_from_log() {
 }
 
 [[ -x "$BIN" ]] || { echo "missing $BIN (run: cargo build --release)" >&2; exit 1; }
-ssh_b "test -x $B_BIN" || { echo "B binary missing: $B_BIN" >&2; exit 1; }
+[[ -x "$DAEMON_BIN" ]] || { echo "missing $DAEMON_BIN (run: cargo build --release)" >&2; exit 1; }
+ssh_b "test -x $B_BIN" || { echo "B binary missing: $B_BIN (run with --stage)" >&2; exit 1; }
 
 if (( STAGE )); then
     echo "== staging $BIN to $B_HOST:$B_BIN =="
     ssh_b "mkdir -p \$(dirname $B_BIN)"
     scp -q -o BatchMode=yes -o ConnectTimeout=10 "$BIN" "$B_HOST:$B_BIN"
-    ssh_b "chmod +x $B_BIN"
+    echo "== staging $DAEMON_BIN to $B_HOST:$B_DAEMON =="
+    scp -q -o BatchMode=yes -o ConnectTimeout=10 "$DAEMON_BIN" "$B_HOST:$B_DAEMON"
+    ssh_b "chmod +x $B_BIN $B_DAEMON"
 fi
+
+ssh_b "test -x $B_DAEMON" || { echo "B daemon missing: $B_DAEMON (run with --stage)" >&2; exit 1; }
 
 echo "== preparing =="
 rm -rf "$A_DIR"
@@ -274,4 +304,50 @@ case "$B_HISTORY" in
 esac
 echo "B history is the folded view, with the reply context intact"
 
-echo "PASS: LAN two-machine create/join/send/reply/mention/edit/delete/restart/offline-catchup"
+# Both stores are synced and both chats are stopped, so one post from each side
+# is written at (or near) the same guild Lamport value. This is the offline tie
+# the automated loopback test pins down exactly; here the point is that two
+# independent replicas still fold it into the same order and neither duplicates
+# the other side's event.
+echo "== offline posts from both sides =="
+"$BIN" --data-dir "$A_DIR" send "$GUILD" general "tie from A" >/dev/null
+TIE_B=$(ssh_b "$B_BIN --data-dir $B_DATA_DIR send '$GUILD' general 'tie from B'")
+[[ -n "$TIE_B" ]] || fail "B could not post offline"
+echo "both offline posts written"
+
+: >"$A3_LOG"
+exec 4<>"$A_IN"
+"$BIN" --data-dir "$A_DIR" chat "$GUILD" --listen "/ip4/$A_IP/tcp/$PORT" <"$A_IN" >"$A3_LOG" 2>&1 &
+A_PID=$!
+wait_for_grep "$A3_LOG" "dial: " 30 "$A_PID"
+A3_DIAL=$(dial_from_log "$A3_LOG")
+[[ -n "$A3_DIAL" ]] || fail "no dial address after the tie posts"
+
+: >"$B3_LOG"
+exec 5<>"$B_IN"
+ssh_b "bash -c 'echo \$\$ > $B_DATA_DIR.pid; exec $B_BIN --data-dir $B_DATA_DIR chat \"$GUILD\" --dial \"$A3_DIAL\"'" <&5 >"$B3_LOG" 2>&1 &
+B_PID=$!
+wait_for_grep "$A3_LOG" "tie from B" 40 "$A_PID"
+wait_for_grep "$B3_LOG" "tie from A" 40 "$B_PID"
+wait_for_grep "$A3_LOG" "synced with" 40 "$A_PID"
+wait_for_grep "$B3_LOG" "synced with" 40 "$B_PID"
+
+A_ORDER=$("$BIN" --data-dir "$A_DIR" history "$GUILD" general | grep -F "tie from" || true)
+B_ORDER=$(ssh_b "$B_BIN --data-dir $B_DATA_DIR history '$GUILD' general" | grep -F "tie from" || true)
+[[ "$(printf '%s\n' "$A_ORDER" | grep -c 'tie from')" -eq 2 ]] \
+    || fail "A does not hold both tie posts exactly once: $A_ORDER"
+[[ "$(printf '%s\n' "$B_ORDER" | grep -c 'tie from')" -eq 2 ]] \
+    || fail "B does not hold both tie posts exactly once: $B_ORDER"
+[[ "$A_ORDER" == "$B_ORDER" ]] \
+    || fail "replicas disagree on tie order: A=[$A_ORDER] B=[$B_ORDER]"
+echo "both replicas hold the tie once and in the same order"
+
+printf '/quit\n' >&4
+printf '/quit\n' >&5
+wait "$A_PID" || fail "tie A quit nonzero"
+A_PID=""
+wait "$B_PID" || fail "tie B quit nonzero"
+B_PID=""
+exec 4>&- 5>&-
+
+echo "PASS: LAN two-machine create/join/send/reply/mention/edit/delete/restart/offline-catchup/tie-convergence"

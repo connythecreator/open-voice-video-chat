@@ -15,7 +15,10 @@ anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
 ovvc-client = { path = "../ovvc-client" }
+ovvc-control = { path = "../ovvc-control" }
+ovvc-core = { path = "../ovvc-core" }
 ovvc-remote = { path = "../ovvc-remote" }
+ovvc-theme = { path = "../ovvc-theme" }
 time.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "sync", "time"] }
 

@@ -6,6 +6,10 @@
 
 mod control_hub;
 mod daemon;
+mod network_state;
+mod notifications;
+mod settings;
+mod tray;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +32,8 @@ use crate::daemon::Daemon;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_QUEUE: usize = 256;
 const CONTROL_TICK: Duration = Duration::from_secs(1);
+/// How often a guild that should be online but is not gets another try.
+const NETWORK_REPAIR_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Parser)]
 #[command(name = "ovvc-daemon", about = "Local ovvc storage and network daemon")]
@@ -40,6 +46,24 @@ struct Args {
     /// from the data directory.
     #[arg(long, env = "OVVC_SOCKET")]
     socket: Option<PathBuf>,
+
+    /// Show a desktop notification when a message mentions or replies to you.
+    /// Failures (no DBus, no notification service) are logged, never fatal.
+    #[arg(long)]
+    notify: bool,
+
+    /// Show a StatusNotifierItem system tray icon. Without a tray host the
+    /// daemon logs and keeps running normally.
+    #[arg(long)]
+    tray: bool,
+
+    /// Bring the peer network up on start. Guilds that were online when the
+    /// daemon last stopped are always resumed; this flag additionally connects
+    /// guilds with no saved record, on an ephemeral port. Interactive
+    /// frontends (the GUI and TUI) pass it when they spawn the daemon, so
+    /// opening the app puts you back online without another click.
+    #[arg(long)]
+    online: bool,
 }
 
 #[cfg(unix)]
@@ -97,7 +121,7 @@ async fn run() -> Result<()> {
         Arc::clone(&client),
         data_dir.clone(),
         socket.clone(),
-        shutdown_tx,
+        shutdown_tx.clone(),
     ));
 
     let info = DaemonInfo {
@@ -123,12 +147,45 @@ async fn run() -> Result<()> {
         Arc::clone(&daemon),
         shutdown_rx.clone(),
     ));
+    // The daemon starts serving first, then rejoins the guilds that were
+    // online last time. Running it in a task keeps a slow network start from
+    // delaying the socket a frontend is already waiting on.
+    let resume = tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move { daemon.resume_network(args.online).await }
+    });
+
+    // Both integrations are opt-in. `start` returns immediately (the tray and
+    // the notifier each run as their own task) and logs if this build lacks
+    // the feature, so a headless daemon is unaffected.
+    let notifier = if args.notify {
+        notifications::start(daemon.subscribe(), daemon.settings_handle())
+    } else {
+        None
+    };
+    let tray = if args.tray {
+        tray::start(
+            data_dir.clone(),
+            socket.clone(),
+            shutdown_tx.clone(),
+            Arc::clone(&daemon),
+        )
+    } else {
+        None
+    };
 
     wait_for_shutdown(shutdown_rx).await;
 
     accept.abort();
     ticker.abort();
     pump.abort();
+    resume.abort();
+    if let Some(notifier) = notifier {
+        notifier.abort();
+    }
+    if let Some(tray) = tray {
+        tray.abort();
+    }
 
     // Give already-queued responses and the shutdown reply a moment to reach
     // the socket before the process tears the runtime down.
@@ -188,11 +245,32 @@ async fn pump_client_events(daemon: Arc<Daemon>) {
     }
 }
 
+/// The retry cadence for a guild that should be online but is not. The
+/// environment override exists so a test can prove the retry without waiting
+/// half a minute; production leaves it unset.
+fn repair_interval() -> Duration {
+    std::env::var("OVVC_NETWORK_REPAIR_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(NETWORK_REPAIR_INTERVAL)
+}
+
 async fn expiry_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(CONTROL_TICK);
+    let mut repair = tokio::time::interval(repair_interval());
+    repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first interval tick is immediate. Hold it back briefly so the
+    // startup resume is the only thing starting nodes during boot, then let
+    // the first repair run soon after. A saved listen port can still be held
+    // for a moment by a daemon that is shutting down, and without this early
+    // pass a failed resume would stay dark until the next full interval.
+    tokio::time::sleep(repair_interval().min(Duration::from_secs(5))).await;
     loop {
         tokio::select! {
             _ = interval.tick() => daemon.expire_control().await,
+            _ = repair.tick() => daemon.repair_network().await,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow_and_update() {
                     return;

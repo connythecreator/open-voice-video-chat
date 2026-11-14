@@ -6,7 +6,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use crate::codec::{read_frame, write_frame};
+use crate::codec::{FrameError, read_frame, write_frame};
 use crate::types::{
     CLIENT_NAME, ConnectionState, DaemonEvent, EVENT_CHANNEL_CAPACITY, Frame, Hello, IPC_VERSION,
     IpcError, Op, Reply,
@@ -200,6 +200,13 @@ async fn supervisor(
     }
 }
 
+fn is_unexpected_eof(error: &FrameError) -> bool {
+    matches!(
+        error,
+        FrameError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof
+    )
+}
+
 async fn connect_once(
     socket: &Path,
     commands: &mut mpsc::UnboundedReceiver<Command>,
@@ -233,8 +240,21 @@ async fn connect_once(
             };
         }
         Ok(Err(error)) => {
+            // A daemon with a different IPC version closes the connection
+            // instead of completing the handshake, which surfaces here as an
+            // unexpected EOF. Say what that usually means instead of leaving
+            // the user with "early eof".
+            let reason = if is_unexpected_eof(&error) {
+                format!(
+                    "{} at {}; the daemon closed the handshake, likely an older build. Restart ovvc-daemon from the same build.",
+                    error,
+                    socket.display()
+                )
+            } else {
+                error.to_string()
+            };
             return SessionEnd::Disconnected {
-                reason: error.to_string(),
+                reason,
                 was_connected: false,
             };
         }

@@ -2,8 +2,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 
+use ovvc_core::error::CoreError;
 use ovvc_core::model::now_unix;
-use ovvc_core::{EventBody, EventId, EventKind, Identity, SignedEvent, Storage, SyncCursor};
+use ovvc_core::{
+    ChannelId, ChannelKind, EventBody, EventId, EventKind, GuildId, Identity, MAX_PROFILE_ABOUT_BYTES,
+    MAX_PROFILE_LINKS, SignedEvent, Storage, SyncCursor, direct_guild_id,
+};
 use ovvc_store::Store;
 use tempfile::tempdir;
 
@@ -344,6 +348,76 @@ fn events_after_pages_across_a_lamport_tie() {
         let unique: HashSet<EventId> = seen.iter().copied().collect();
         assert_eq!(unique.len(), expected, "paging returned duplicates");
     }
+}
+
+/// Backwards paging must also survive Lamport ties. A bare Lamport cursor
+/// would either repeat or skip the tied pair when the page boundary lands in
+/// the middle of it.
+#[test]
+fn history_before_pages_backwards_across_a_lamport_tie() {
+    let alice = identity(22);
+    let bob = identity(23);
+    let alice_dir = tempdir().unwrap();
+    let bob_dir = tempdir().unwrap();
+
+    let mut alice_store = Store::open(alice_dir.path()).unwrap();
+    let created = alice_store.create_guild("reverse ties", &alice).unwrap();
+    let seed = alice_store
+        .events_after(created.guild.id, SyncCursor::start(), 100, usize::MAX)
+        .unwrap()
+        .events;
+    let mut bob_store = Store::open(bob_dir.path()).unwrap();
+    for event in seed {
+        bob_store.import_event(event).unwrap();
+    }
+
+    let a = alice_store
+        .post_message(created.guild.id, created.general.id, "from alice", &alice)
+        .unwrap();
+    let b = bob_store
+        .post_message(created.guild.id, created.general.id, "from bob", &bob)
+        .unwrap();
+    alice_store.import_event(b).unwrap();
+    bob_store.import_event(a).unwrap();
+
+    let full: Vec<EventId> = alice_store
+        .history(created.guild.id, created.general.id, 100)
+        .unwrap()
+        .iter()
+        .map(|event| event.id().unwrap())
+        .collect();
+    assert!(full.len() >= 2);
+
+    let newest = alice_store
+        .history_before(created.guild.id, created.general.id, None, 1)
+        .unwrap();
+    assert_eq!(newest.events.len(), 1);
+    assert!(newest.more);
+    assert_eq!(newest.events[0].id().unwrap(), *full.last().unwrap());
+
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    loop {
+        let page = alice_store
+            .history_before(created.guild.id, created.general.id, cursor, 1)
+            .unwrap();
+        assert!(page.events.len() <= 1, "page size was not honoured");
+        if let Some(event) = page.events.first() {
+            seen.insert(0, event.id().unwrap());
+            cursor = Some(SyncCursor::at(event).unwrap());
+        }
+        if !page.more {
+            break;
+        }
+        assert!(
+            !page.events.is_empty(),
+            "a page that reports `more` must make progress"
+        );
+    }
+    assert_eq!(
+        seen, full,
+        "backwards paging lost, repeated or reordered events"
+    );
 }
 
 /// A crash can leave a length prefix and a partial payload at the tail of the
@@ -764,6 +838,55 @@ fn display_name_change_is_event_backed_and_idempotent() {
 
 fn guild_events_dir(root: &std::path::Path, guild_id: ovvc_core::GuildId) -> std::path::PathBuf {
     root.join("guilds").join(guild_id.to_hex()).join("events")
+}
+
+const SEGMENT_MAGIC: &[u8; 8] = b"OVVCSG01";
+const RECORD_CHECKSUM_FLAG: u32 = 0x8000_0000;
+
+/// One record in a segment file, with the offsets a test needs to corrupt or
+/// split it without duplicating the on-disk framing rules everywhere.
+struct SegmentRecord {
+    /// Offset of the 4-byte record header.
+    header: usize,
+    /// Offset of the first payload byte.
+    payload_start: usize,
+    len: usize,
+    checksummed: bool,
+}
+
+fn segment_records(bytes: &[u8]) -> Vec<SegmentRecord> {
+    assert_eq!(&bytes[..8], SEGMENT_MAGIC, "test fixture lost its header");
+    let mut records = Vec::new();
+    let mut pos = 8;
+    while pos < bytes.len() {
+        assert!(pos + 4 <= bytes.len(), "truncated test fixture");
+        let raw = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        let checksummed = raw & RECORD_CHECKSUM_FLAG != 0;
+        let len = (raw & !RECORD_CHECKSUM_FLAG) as usize;
+        let payload_start = pos + 4;
+        let record_end = payload_start + len + if checksummed { 4 } else { 0 };
+        assert!(record_end <= bytes.len(), "truncated test fixture");
+        records.push(SegmentRecord {
+            header: pos,
+            payload_start,
+            len,
+            checksummed,
+        });
+        pos = record_end;
+    }
+    records
+}
+
+fn message_bodies(store: &Store, guild_id: GuildId, channel_id: ChannelId) -> Vec<String> {
+    store
+        .history(guild_id, channel_id, 100)
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.body.kind {
+            EventKind::Message { body } => Some(body),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A record on disk gets the same validation as a peer import. A validly signed
@@ -1772,4 +1895,955 @@ fn imported_replies_are_checked_against_a_known_target() {
         })
         .unwrap();
     assert!(b.import_event(flood).is_err());
+}
+
+/// Segments written before the checksum change must keep opening. New appends
+/// carry a checksum and coexist with the legacy records in the same segment.
+#[test]
+fn legacy_checksumless_records_still_load() {
+    let alice = identity(60);
+    let dir = tempdir().unwrap();
+    let created = {
+        let mut store = Store::open(dir.path()).unwrap();
+        let created = store.create_guild("legacy-format", &alice).unwrap();
+        store
+            .post_message(created.guild.id, created.general.id, "first", &alice)
+            .unwrap();
+        store
+            .post_message(created.guild.id, created.general.id, "second", &alice)
+            .unwrap();
+        created
+    };
+
+    let segment = guild_events_dir(dir.path(), created.guild.id).join("00000001.seg");
+    let bytes = fs::read(&segment).unwrap();
+    let records = segment_records(&bytes);
+    assert!(
+        records.iter().all(|record| record.checksummed),
+        "fresh records must carry a checksum"
+    );
+
+    // Rewrite every record in the pre-checksum framing: `[u32 len][payload]`,
+    // with no flag and no trailing CRC.
+    let mut legacy = SEGMENT_MAGIC.to_vec();
+    for record in &records {
+        legacy.extend_from_slice(&(record.len as u32).to_le_bytes());
+        legacy.extend_from_slice(&bytes[record.payload_start..record.payload_start + record.len]);
+    }
+    assert!(legacy.len() < bytes.len());
+    fs::write(&segment, &legacy).unwrap();
+    // Force the index to be rebuilt from the legacy log rather than trusting
+    // locations left by the previous binary.
+    fs::remove_file(dir.path().join("index.redb")).unwrap();
+
+    let mut store = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        message_bodies(&store, created.guild.id, created.general.id),
+        vec!["first".to_string(), "second".to_string()]
+    );
+
+    // A new append uses the checksummed framing alongside the legacy records.
+    store
+        .post_message(created.guild.id, created.general.id, "third", &alice)
+        .unwrap();
+    drop(store);
+
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        message_bodies(&store, created.guild.id, created.general.id),
+        vec![
+            "first".to_string(),
+            "second".to_string(),
+            "third".to_string()
+        ]
+    );
+    let records = segment_records(&fs::read(&segment).unwrap());
+    assert!(
+        !records[0].checksummed,
+        "the legacy record must be read, not rewritten"
+    );
+    assert!(
+        records.last().unwrap().checksummed,
+        "appends after the upgrade must be checksummed"
+    );
+}
+
+/// A bit flip in the payload of the final full-length record is caught by the
+/// checksum and repaired as a torn tail, preserving every earlier event.
+#[test]
+fn corrupted_payload_in_last_record_is_repaired() {
+    let alice = identity(61);
+    let dir = tempdir().unwrap();
+    let created = {
+        let mut store = Store::open(dir.path()).unwrap();
+        let created = store.create_guild("checksum-tail", &alice).unwrap();
+        store
+            .post_message(created.guild.id, created.general.id, "kept", &alice)
+            .unwrap();
+        store
+            .post_message(created.guild.id, created.general.id, "corrupt-tail", &alice)
+            .unwrap();
+        created
+    };
+
+    let segment = guild_events_dir(dir.path(), created.guild.id).join("00000001.seg");
+    let bytes = fs::read(&segment).unwrap();
+    let records = segment_records(&bytes);
+    let last = records.last().unwrap();
+    let mut corrupt = bytes.clone();
+    corrupt[last.payload_start + 1] ^= 0xff;
+    fs::write(&segment, &corrupt).unwrap();
+
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        message_bodies(&store, created.guild.id, created.general.id),
+        vec!["kept".to_string()],
+        "the corrupted tail record must not be indexed"
+    );
+    assert_eq!(
+        fs::metadata(&segment).unwrap().len(),
+        last.header as u64,
+        "the tail must be truncated to the end of the previous record"
+    );
+}
+
+/// A bit flip in a middle record is real corruption. It must be reported, and
+/// the good records that follow it must be left on disk untouched.
+#[test]
+fn corrupted_payload_in_middle_record_is_reported_and_later_records_kept() {
+    let alice = identity(62);
+    let dir = tempdir().unwrap();
+    let created = {
+        let mut store = Store::open(dir.path()).unwrap();
+        let created = store.create_guild("checksum-middle", &alice).unwrap();
+        for body in ["one", "two", "three"] {
+            store
+                .post_message(created.guild.id, created.general.id, body, &alice)
+                .unwrap();
+        }
+        created
+    };
+
+    let segment = guild_events_dir(dir.path(), created.guild.id).join("00000001.seg");
+    let bytes = fs::read(&segment).unwrap();
+    let records = segment_records(&bytes);
+    // Record 0 is the guild creation, 1 the channel, 2 the first message.
+    let middle = &records[2];
+    let mut corrupt = bytes.clone();
+    corrupt[middle.payload_start + 1] ^= 0xff;
+    fs::write(&segment, &corrupt).unwrap();
+    let corrupted_len = fs::metadata(&segment).unwrap().len();
+
+    let error = match Store::open(dir.path()) {
+        Ok(_) => panic!("interior corruption must not be silently skipped"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, CoreError::CorruptLog { .. }),
+        "expected CorruptLog, got {error}"
+    );
+    assert_eq!(
+        fs::metadata(&segment).unwrap().len(),
+        corrupted_len,
+        "interior corruption must not truncate the records after it"
+    );
+}
+
+/// A record persisted only partially at the tail must be truncated to the last
+/// complete record, not make the store impossible to open.
+#[test]
+fn truncated_final_record_is_repaired() {
+    let alice = identity(63);
+    let dir = tempdir().unwrap();
+    let created = {
+        let mut store = Store::open(dir.path()).unwrap();
+        let created = store.create_guild("truncated-tail", &alice).unwrap();
+        store
+            .post_message(created.guild.id, created.general.id, "kept", &alice)
+            .unwrap();
+        store
+            .post_message(created.guild.id, created.general.id, "cut-off", &alice)
+            .unwrap();
+        created
+    };
+
+    let segment = guild_events_dir(dir.path(), created.guild.id).join("00000001.seg");
+    let bytes = fs::read(&segment).unwrap();
+    let records = segment_records(&bytes);
+    let last = records.last().unwrap();
+    // The final record loses its last two bytes, as if the process died inside
+    // the checksum write.
+    fs::write(&segment, &bytes[..bytes.len() - 2]).unwrap();
+
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        message_bodies(&store, created.guild.id, created.general.id),
+        vec!["kept".to_string()]
+    );
+    assert_eq!(
+        fs::metadata(&segment).unwrap().len(),
+        last.header as u64,
+        "the partial record must be truncated away"
+    );
+}
+
+/// A guild directory that disappeared entirely is not visited by the
+/// per-guild prune, so its guild-scoped rows must still be swept out before a
+/// read can follow a dangling location into a missing segment.
+#[test]
+fn a_removed_guild_directory_is_pruned_from_the_index() {
+    let alice = identity(65);
+    let dir = tempdir().unwrap();
+    let (kept, lost, lost_event) = {
+        let mut store = Store::open(dir.path()).unwrap();
+        let kept = store.create_guild("kept-guild", &alice).unwrap();
+        let lost = store.create_guild("lost-guild", &alice).unwrap();
+        let lost_event = store
+            .post_message(lost.guild.id, lost.general.id, "gone", &alice)
+            .unwrap();
+        (kept, lost, lost_event)
+    };
+
+    fs::remove_dir_all(dir.path().join("guilds").join(lost.guild.id.to_hex())).unwrap();
+
+    let store = Store::open(dir.path()).unwrap();
+    assert!(!store.has_event(lost_event.id().unwrap()).unwrap());
+    assert!(
+        store
+            .history(lost.guild.id, lost.general.id, 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.list_channels(kept.guild.id).unwrap().len(), 1);
+}
+
+/// Streaming recovery must index a store with several guilds and several
+/// segments correctly, including after the index has been invalidated, and a
+/// second open must be a no-op.
+#[test]
+fn recovery_indexes_multi_guild_multi_segment_idempotently() {
+    let alice = identity(64);
+    let dir = tempdir().unwrap();
+    let (a, b) = {
+        let mut store = Store::open(dir.path()).unwrap();
+        let a = store.create_guild("multi-a", &alice).unwrap();
+        let b = store.create_guild("multi-b", &alice).unwrap();
+        for index in 0..3 {
+            store
+                .post_message(a.guild.id, a.general.id, &format!("a{index}"), &alice)
+                .unwrap();
+            store
+                .post_message(b.guild.id, b.general.id, &format!("b{index}"), &alice)
+                .unwrap();
+        }
+        (a, b)
+    };
+
+    // Split each guild's single segment into two at a record boundary. The
+    // index still points at the old locations, so recovery must prune the
+    // moved rows and re-index those records under segment 2.
+    for guild_id in [a.guild.id, b.guild.id] {
+        let events = guild_events_dir(dir.path(), guild_id);
+        let bytes = fs::read(events.join("00000001.seg")).unwrap();
+        let records = segment_records(&bytes);
+        let split = records.len() / 2;
+        assert!(split > 0 && split < records.len());
+        let boundary = records[split].header;
+
+        let mut first = SEGMENT_MAGIC.to_vec();
+        first.extend_from_slice(&bytes[8..boundary]);
+        let mut second = SEGMENT_MAGIC.to_vec();
+        second.extend_from_slice(&bytes[boundary..]);
+        fs::write(events.join("00000001.seg"), first).unwrap();
+        fs::write(events.join("00000002.seg"), second).unwrap();
+    }
+
+    let expected = 5; // guild creation, channel creation, three messages
+    for pass in 0..2 {
+        let store = Store::open(dir.path()).unwrap();
+        for (index, guild_id) in [a.guild.id, b.guild.id].into_iter().enumerate() {
+            let page = store
+                .events_after(guild_id, SyncCursor::start(), 100, usize::MAX)
+                .unwrap();
+            assert_eq!(page.events.len(), expected, "pass {pass}, guild {index}");
+            assert!(!page.more, "pass {pass}, guild {index}: paging lost events");
+            let unique: HashSet<EventId> = page
+                .events
+                .iter()
+                .map(|event| event.id().unwrap())
+                .collect();
+            assert_eq!(
+                unique.len(),
+                expected,
+                "pass {pass}, guild {index}: duplicate index rows"
+            );
+        }
+        assert_eq!(
+            message_bodies(&store, a.guild.id, a.general.id),
+            vec!["a0".to_string(), "a1".to_string(), "a2".to_string()]
+        );
+        assert_eq!(
+            message_bodies(&store, b.guild.id, b.general.id),
+            vec!["b0".to_string(), "b1".to_string(), "b2".to_string()]
+        );
+    }
+
+    // Both segments survive the idempotent reopen with a valid header.
+    for guild_id in [a.guild.id, b.guild.id] {
+        let events = guild_events_dir(dir.path(), guild_id);
+        for segment in ["00000001.seg", "00000002.seg"] {
+            let bytes = fs::read(events.join(segment)).unwrap();
+            assert_eq!(&bytes[..8], SEGMENT_MAGIC);
+        }
+    }
+}
+
+#[test]
+fn blobs_are_content_addressed_and_persist() {
+    let dir = tempdir().unwrap();
+    let bytes = b"the exact attachment bytes";
+    let id = ovvc_core::hash_bytes(bytes);
+    {
+        let mut store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.get_blob(id).unwrap(), None);
+        assert!(!store.has_blob(id).unwrap());
+        store.put_blob(id, bytes).unwrap();
+        assert_eq!(store.get_blob(id).unwrap().as_deref(), Some(&bytes[..]));
+        assert!(store.has_blob(id).unwrap());
+    }
+    // Blobs live in the index, not in a guild log, so they reopen with it.
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.get_blob(id).unwrap().as_deref(), Some(&bytes[..]));
+}
+
+#[test]
+fn a_blob_must_match_its_hash_and_the_size_limit() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let bytes = b"real bytes";
+    let id = ovvc_core::hash_bytes(bytes);
+    let other = ovvc_core::hash_bytes(b"other bytes");
+
+    assert!(store.put_blob(other, bytes).is_err());
+    assert_eq!(store.get_blob(id).unwrap(), None, "nothing was written");
+
+    let oversized = vec![0u8; ovvc_core::MAX_ATTACHMENT_BYTES as usize + 1];
+    let oversized_id = ovvc_core::hash_bytes(&oversized);
+    assert!(store.put_blob(oversized_id, &oversized).is_err());
+    assert_eq!(store.get_blob(oversized_id).unwrap(), None);
+}
+
+#[test]
+fn attachments_are_announced_with_metadata_and_sync() {
+    let alice = identity(61);
+    let bob = identity(62);
+    let alice_dir = tempdir().unwrap();
+    let bob_dir = tempdir().unwrap();
+    let mut alice_store = Store::open(alice_dir.path()).unwrap();
+    let mut bob_store = Store::open(bob_dir.path()).unwrap();
+    let created = alice_store.create_guild("files", &alice).unwrap();
+    let guild_id = created.guild.id;
+    let channel_id = created.general.id;
+
+    let bytes = b"the contents of a small note";
+    let note = ovvc_core::Attachment {
+        hash: ovvc_core::hash_bytes(bytes),
+        size: bytes.len() as u64,
+        mime: "text/plain".to_string(),
+        name: "note.txt".to_string(),
+    };
+    let image = ovvc_core::Attachment {
+        hash: ovvc_core::hash_bytes(b"pretend png"),
+        size: 11,
+        mime: "image/png".to_string(),
+        name: "pixel.png".to_string(),
+    };
+    let event = alice_store
+        .post_message_rich(
+            guild_id,
+            channel_id,
+            "two files",
+            None,
+            &[bob.author_id()],
+            &[note.clone(), image.clone()],
+            &alice,
+        )
+        .unwrap();
+    assert_eq!(
+        event.body.kind,
+        EventKind::MessageV3 {
+            body: "two files".to_string(),
+            reply_to: None,
+            mentions: vec![bob.author_id()],
+            attachments: vec![note.clone(), image.clone()],
+        }
+    );
+    assert_eq!(
+        event.body.kind.attachments(),
+        &[note.clone(), image.clone()]
+    );
+    assert!(event.body.kind.is_message());
+    assert_eq!(event.body.kind.mentions(), [bob.author_id()]);
+
+    // Metadata validation happens on import too, so a peer cannot inject an
+    // attachment list a local post would have refused.
+    // A fresh peer learns the guild from its creation event onward, so replay
+    // the whole stream in order rather than dropping one message into an empty
+    // store.
+    let page = alice_store
+        .events_after(guild_id, ovvc_core::SyncCursor::start(), 100, usize::MAX)
+        .unwrap();
+    for peer_event in page.events {
+        bob_store.import_event(peer_event).unwrap();
+    }
+    let synced = bob_store.history(guild_id, channel_id, 50).unwrap();
+    let folded = ovvc_core::timeline(&synced).unwrap();
+    let announced = folded.iter().any(|entry| {
+        matches!(
+            entry,
+            ovvc_core::TimelineEntry::Message { body, .. } if body == "two files"
+        )
+    });
+    assert!(announced, "the message syncs to the peer");
+
+    // A peer may sign whatever it likes, so the import path runs the same
+    // metadata checks. Re-signing the valid event with the same file listed
+    // twice must be refused rather than stored.
+    let forged = alice
+        .sign_body(EventBody {
+            kind: EventKind::MessageV3 {
+                body: event.body.kind.message_body().unwrap().to_string(),
+                reply_to: None,
+                mentions: vec![bob.author_id()],
+                attachments: vec![note.clone(), note.clone()],
+            },
+            ..event.body.clone()
+        })
+        .unwrap();
+    assert!(
+        bob_store.import_event(forged).is_err(),
+        "an imported message with duplicate attachments must be rejected"
+    );
+
+    for bad in [
+        ovvc_core::Attachment {
+            hash: ovvc_core::AttachmentId([0u8; 32]),
+            ..note.clone()
+        },
+        ovvc_core::Attachment {
+            size: ovvc_core::MAX_ATTACHMENT_BYTES + 1,
+            ..note.clone()
+        },
+        ovvc_core::Attachment {
+            name: String::new(),
+            ..note.clone()
+        },
+        ovvc_core::Attachment {
+            mime: "not a mime type".to_string(),
+            ..note.clone()
+        },
+    ] {
+        assert!(
+            alice_store
+                .post_message_rich(guild_id, channel_id, "bad", None, &[], &[bad], &alice)
+                .is_err(),
+            "invalid attachment metadata must be rejected locally"
+        );
+    }
+    // The same file twice in one message is a mistake, not two attachments.
+    assert!(
+        alice_store
+            .post_message_rich(
+                guild_id,
+                channel_id,
+                "twice",
+                None,
+                &[],
+                &[note.clone(), note.clone()],
+                &alice,
+            )
+            .is_err()
+    );
+    let too_many: Vec<_> = (0..=ovvc_core::MAX_ATTACHMENTS_PER_MESSAGE)
+        .map(|index| ovvc_core::Attachment {
+            hash: ovvc_core::hash_bytes(&index.to_le_bytes()),
+            size: 8,
+            mime: "application/octet-stream".to_string(),
+            name: format!("file-{index}.bin"),
+        })
+        .collect();
+    assert!(
+        alice_store
+            .post_message_rich(guild_id, channel_id, "many", None, &[], &too_many, &alice)
+            .is_err()
+    );
+
+    // A file with no caption is ordinary chat, not an invalid message.
+    let captionless = alice_store
+        .post_message_rich(
+            guild_id,
+            channel_id,
+            "",
+            None,
+            &[],
+            std::slice::from_ref(&note),
+            &alice,
+        )
+        .unwrap();
+    assert_eq!(captionless.body.kind.message_body(), Some(""));
+    // Without a file, an empty body is still refused.
+    assert!(
+        alice_store
+            .post_message_rich(guild_id, channel_id, "", None, &[], &[], &alice)
+            .is_err()
+    );
+
+    // A message with neither a file nor a reply still uses the compact kind.
+    let plain = alice_store
+        .post_message_rich(guild_id, channel_id, "plain", None, &[], &[], &alice)
+        .unwrap();
+    assert_eq!(
+        plain.body.kind,
+        EventKind::Message {
+            body: "plain".to_string()
+        }
+    );
+}
+
+#[test]
+fn categories_and_channel_layout_survive_any_import_order() {
+    let alice = identity(61);
+    let dir = tempdir().unwrap();
+    let (guild, category, voice, events) = {
+        let mut store = Store::open(dir.path()).unwrap();
+        let created = store.create_guild("org", &alice).unwrap();
+        let guild = created.guild.id;
+        let category = store.create_category(guild, "projects", &alice).unwrap().0;
+        let voice = store
+            .create_channel_in(
+                guild,
+                "standup",
+                ChannelKind::Voice,
+                Some(category.id),
+                &alice,
+            )
+            .unwrap()
+            .0;
+        store
+            .rename_channel(guild, voice.id, "daily-standup", &alice)
+            .unwrap();
+        store.move_channel(guild, voice.id, None, &alice).unwrap();
+        let page = store
+            .events_after(guild, SyncCursor::start(), 100, 1 << 20)
+            .unwrap();
+        (guild, category, voice, page.events)
+    };
+    assert_eq!(
+        events.len(),
+        6,
+        "guild, general, category, channel, rename, move"
+    );
+
+    // A second store receives the tail events in the opposite order. The
+    // layout must still resolve to the same channel: kind from creation, the
+    // latest name, and the root parent from the move.
+    let other_dir = tempdir().unwrap();
+    let mut importer = Store::open(other_dir.path()).unwrap();
+    importer.import_event(events[0].clone()).unwrap();
+    importer.import_event(events[1].clone()).unwrap();
+    importer.import_event(events[2].clone()).unwrap();
+    importer.import_event(events[3].clone()).unwrap();
+    importer.import_event(events[5].clone()).unwrap();
+    importer.import_event(events[4].clone()).unwrap();
+
+    let categories = importer.list_categories(guild).unwrap();
+    assert_eq!(categories, vec![category.clone()]);
+    let views = importer.list_channel_views(guild).unwrap();
+    let daily = views
+        .iter()
+        .find(|view| view.id == voice.id)
+        .expect("the voice channel is listed");
+    assert_eq!(daily.kind, ChannelKind::Voice);
+    assert_eq!(daily.name, "daily-standup");
+    assert_eq!(daily.parent, None);
+    // Root channels sort before categories. `general` and the moved channel
+    // are both at the root, so they come first, ordered by name.
+    assert_eq!(views[0].parent, None);
+    assert_eq!(views[1].parent, None);
+    assert!(views[0].name <= views[1].name);
+
+    // The original store agrees.
+    let original = Store::open(dir.path()).unwrap();
+    assert_eq!(original.list_channel_views(guild).unwrap(), views);
+}
+
+/// A profile is an ordinary signed event, and the resolved profile is a fold
+/// of the guild log: latest `(lamport, event_id)` wins, display name still
+/// comes from `MemberRenamed`, and counts are derived rather than stored.
+#[test]
+fn profile_is_event_backed_and_derived_activity_is_folded() {
+    let alice = identity(70);
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let created = store.create_guild("profiles", &alice).unwrap();
+    store.set_display_name(created.guild.id, "Alice", &alice).unwrap();
+    store
+        .post_message(created.guild.id, created.general.id, "one", &alice)
+        .unwrap();
+
+    let links = vec!["https://example.com/about".to_string()];
+    let event = store
+        .set_profile(
+            created.guild.id,
+            &alice,
+            "building a peer-to-peer chat",
+            "she/her",
+            &links,
+        )
+        .unwrap();
+    assert_eq!(
+        event.body.kind,
+        EventKind::MemberProfileUpdated {
+            about: "building a peer-to-peer chat".to_string(),
+            pronouns: "she/her".to_string(),
+            links: links.clone(),
+        }
+    );
+    event.verify().unwrap();
+    assert_eq!(event.body.channel_id, None);
+
+    let profile = store
+        .member_profile(created.guild.id, alice.author_id())
+        .unwrap();
+    assert_eq!(profile.display_name, "Alice");
+    assert_eq!(profile.about, "building a peer-to-peer chat");
+    assert_eq!(profile.pronouns, "she/her");
+    assert_eq!(profile.links, links);
+    assert_eq!(profile.updated_at, event.body.timestamp);
+    assert_eq!(profile.message_count, 1, "one visible message by Alice");
+    assert!(profile.last_activity >= profile.updated_at);
+    assert!(profile.joined_at <= profile.last_activity);
+
+    // A later write replaces the fields, not the display name.
+    let second = store
+        .set_profile(created.guild.id, &alice, "second about", "", &[])
+        .unwrap();
+    let resolved = store
+        .member_profile(created.guild.id, alice.author_id())
+        .unwrap();
+    assert_eq!(resolved.about, "second about");
+    assert_eq!(resolved.pronouns, "");
+    assert!(resolved.links.is_empty());
+    assert_eq!(resolved.updated_at, second.body.timestamp);
+    assert_eq!(resolved.display_name, "Alice");
+
+    // The fold survives a reopen, so no profile table is needed.
+    drop(store);
+    let reopened = Store::open(dir.path()).unwrap();
+    let resolved = reopened
+        .member_profile(created.guild.id, alice.author_id())
+        .unwrap();
+    assert_eq!(resolved.about, "second about");
+
+    // A profile needs a real member.
+    let bob = identity(71);
+    assert!(matches!(
+        reopened.member_profile(created.guild.id, bob.author_id()),
+        Err(CoreError::NotFound(_))
+    ));
+}
+
+/// The fields have hard limits, and links are restricted to http(s), so a
+/// profile cannot be used as an unbounded side channel.
+#[test]
+fn profile_fields_are_validated_before_appending() {
+    let alice = identity(72);
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let guild = store.create_guild("profile limits", &alice).unwrap().guild.id;
+
+    let too_long = "x".repeat(MAX_PROFILE_ABOUT_BYTES + 1);
+    assert!(matches!(
+        store.set_profile(guild, &alice, &too_long, "", &[]),
+        Err(CoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.set_profile(guild, &alice, "", "line\nbreak", &[]),
+        Err(CoreError::InvalidInput(_))
+    ));
+    let too_many: Vec<String> = (0..=MAX_PROFILE_LINKS).map(|_| "https://a".to_string()).collect();
+    assert!(matches!(
+        store.set_profile(guild, &alice, "", "", &too_many),
+        Err(CoreError::InvalidInput(_))
+    ));
+    for bad in ["ftp://example.com", "example.com", "https://", "https://a b"] {
+        assert!(
+            store
+                .set_profile(guild, &alice, "", "", &[bad.to_string()])
+                .is_err(),
+            "{bad:?} must not be accepted as a profile link"
+        );
+    }
+
+    // Import applies the same rules, not only the local write path.
+    let forged = alice
+        .sign_body(EventBody {
+            version: 1,
+            guild_id: guild,
+            channel_id: None,
+            author: alice.author_id(),
+            seq: 100,
+            lamport: 100,
+            timestamp: now_unix(),
+            prev: Some(EventId([3u8; 32])),
+            kind: EventKind::MemberProfileUpdated {
+                about: "x".repeat(MAX_PROFILE_ABOUT_BYTES + 1),
+                pronouns: String::new(),
+                links: Vec::new(),
+            },
+        })
+        .unwrap();
+    assert!(store.import_event(forged).is_err());
+}
+
+/// With two profile events at the same Lamport clock, the event id is the
+/// deterministic tie-break, so two stores that receive them in opposite
+/// orders resolve the same profile.
+#[test]
+fn profile_tie_break_converges_regardless_of_arrival_order() {
+    let alice = identity(73);
+    let bob = identity(74);
+    let source_dir = tempdir().unwrap();
+    let (guild, creation) = {
+        let mut store = Store::open(source_dir.path()).unwrap();
+        let created = store.create_guild("profile ties", &alice).unwrap();
+        store
+            .append_member_joined(created.guild.id, "Bob", &bob)
+            .unwrap();
+        let page = store
+            .events_after(created.guild.id, SyncCursor::start(), 100, 1 << 20)
+            .unwrap();
+        (created.guild.id, page.events)
+    };
+
+    // Two signed profile updates at the same Lamport clock. Their bodies (and
+    // therefore ids) differ, so the id breaks the tie deterministically.
+    let profile = |seq: u64, about: &str| {
+        alice
+            .sign_body(EventBody {
+                version: 1,
+                guild_id: guild,
+                channel_id: None,
+                author: alice.author_id(),
+                seq,
+                lamport: 10,
+                timestamp: now_unix(),
+                prev: Some(EventId([4u8; 32])),
+                kind: EventKind::MemberProfileUpdated {
+                    about: about.to_string(),
+                    pronouns: String::new(),
+                    links: Vec::new(),
+                },
+            })
+            .unwrap()
+    };
+    let first = profile(100, "first");
+    let second = profile(101, "second");
+    assert_ne!(first.id().unwrap(), second.id().unwrap());
+    let expected = if first.id().unwrap() > second.id().unwrap() {
+        "first"
+    } else {
+        "second"
+    };
+
+    let mut winner = None;
+    for order in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        for event in &creation {
+            store.import_event(event.clone()).unwrap();
+        }
+        let pair = if order {
+            [&second, &first]
+        } else {
+            [&first, &second]
+        };
+        for event in pair {
+            store.import_event(event.clone()).unwrap();
+        }
+        let resolved = store.member_profile(guild, alice.author_id()).unwrap();
+        assert_eq!(
+            resolved.about, expected,
+            "order {order}: the greater (lamport, event id) must win"
+        );
+        match &winner {
+            None => winner = Some(resolved.about),
+            Some(previous) => assert_eq!(
+                previous, &resolved.about,
+                "order {order} resolved a different profile"
+            ),
+        }
+    }
+    assert_eq!(winner.as_deref(), Some(expected));
+}
+
+/// A direct conversation is an ordinary guild under an id both keys derive.
+/// The founder is recorded through `MemberJoined`, the opener announces the
+/// pair in a shared channel, and both the local call and the peer import
+/// reject an announcement whose guild id does not match the two authors.
+#[test]
+fn direct_guild_creation_and_announcement_are_validated() {
+    let alice = identity(75);
+    let bob = identity(76);
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let context = store.create_guild("shared", &alice).unwrap();
+    store
+        .append_member_joined(context.guild.id, "Bob", &bob)
+        .unwrap()
+        .expect("bob was not on the roster yet");
+
+    let dm_id = direct_guild_id(&alice.author_id(), &bob.author_id());
+    let dm = store
+        .create_guild_with_id(dm_id, "Bob", "Alice", &alice)
+        .unwrap();
+    assert_eq!(dm.guild.id, dm_id);
+    assert_eq!(dm.general.name, "general");
+    let members = store.list_members(dm_id).unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].author, alice.author_id());
+    assert_eq!(members[0].display_name, "Alice");
+    assert!(
+        store
+            .create_guild_with_id(dm_id, "again", "Alice", &alice)
+            .is_err(),
+        "a chosen id must not overwrite an existing guild"
+    );
+    assert_eq!(
+        store
+            .append_member_joined(dm_id, "Alice", &alice)
+            .unwrap(),
+        None,
+        "joining twice is idempotent"
+    );
+
+    let event = store
+        .announce_direct_message(
+            context.guild.id,
+            context.general.id,
+            bob.author_id(),
+            dm_id,
+            &alice,
+        )
+        .unwrap();
+    assert_eq!(
+        event.body.kind,
+        EventKind::DirectMessageOpened {
+            peer: bob.author_id(),
+            dm: dm_id,
+        }
+    );
+    assert_eq!(event.body.channel_id, Some(context.general.id));
+    event.verify().unwrap();
+
+    let wrong = direct_guild_id(&alice.author_id(), &alice.author_id());
+    assert!(
+        store
+            .announce_direct_message(
+                context.guild.id,
+                context.general.id,
+                bob.author_id(),
+                wrong,
+                &alice,
+            )
+            .is_err(),
+        "the announcement must name the pair's derived id"
+    );
+    assert!(
+        store
+            .announce_direct_message(
+                context.guild.id,
+                context.general.id,
+                alice.author_id(),
+                dm_id,
+                &alice,
+            )
+            .is_err(),
+        "a conversation needs another member"
+    );
+    let carol = identity(77);
+    assert!(
+        store
+            .announce_direct_message(
+                context.guild.id,
+                context.general.id,
+                carol.author_id(),
+                direct_guild_id(&alice.author_id(), &carol.author_id()),
+                &alice,
+            )
+            .is_err(),
+        "the peer must be on the shared guild's roster"
+    );
+
+    // The recipient's store accepts the real announcement and rejects a
+    // correctly signed one that points at a guild id for a different pair.
+    let recipient_dir = tempdir().unwrap();
+    let mut recipient = Store::open(recipient_dir.path()).unwrap();
+    for event in store
+        .events_after(context.guild.id, SyncCursor::start(), 100, 1 << 20)
+        .unwrap()
+        .events
+    {
+        if matches!(event.body.kind, EventKind::DirectMessageOpened { .. }) {
+            continue;
+        }
+        recipient.import_event(event).unwrap();
+    }
+    recipient.import_event(event.clone()).unwrap();
+    assert_eq!(
+        recipient
+            .events_after(context.guild.id, SyncCursor::start(), 100, 1 << 20)
+            .unwrap()
+            .events
+            .len(),
+        store
+            .events_after(context.guild.id, SyncCursor::start(), 100, 1 << 20)
+            .unwrap()
+            .events
+            .len()
+    );
+
+    let forged = alice
+        .sign_body(EventBody {
+            version: 1,
+            guild_id: context.guild.id,
+            channel_id: Some(context.general.id),
+            author: alice.author_id(),
+            seq: 100,
+            lamport: 100,
+            timestamp: now_unix(),
+            prev: Some(EventId([5u8; 32])),
+            kind: EventKind::DirectMessageOpened {
+                peer: bob.author_id(),
+                dm: wrong,
+            },
+        })
+        .unwrap();
+    assert!(recipient.import_event(forged).is_err());
+}
+
+/// The derived id is the same whichever author is passed first, differs per
+/// pair, and is pinned so a change in the derivation cannot pass silently.
+/// That pin matters on the wire: two implementations must agree or they would
+/// create two guilds for one conversation.
+#[test]
+fn direct_guild_id_is_stable() {
+    let alice = identity(1).author_id();
+    let bob = identity(2).author_id();
+    assert_eq!(direct_guild_id(&alice, &bob), direct_guild_id(&bob, &alice));
+    assert_ne!(direct_guild_id(&alice, &bob), direct_guild_id(&alice, &alice));
+    assert_eq!(
+        direct_guild_id(&alice, &bob).to_hex(),
+        "b7dcbc6e7c704c0542a7ad26533eaa29fb707b6829ee98475b646f54179aac13"
+    );
 }

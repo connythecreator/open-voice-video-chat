@@ -1,63 +1,80 @@
 //! egui rendering. Every interaction is expressed as an [`Action`]; this module
 //! never talks to the daemon itself, which is what lets the headless tests run
 //! the whole layout without a runtime.
+//!
+//! The layout follows a terminal rather than a chat app: numbered guild tabs,
+//! a monospace transcript with `<author>` prefixes, an input line with a `>`
+//! prompt, and a status bar along the bottom. All colours come from the
+//! [`theme::Palette`] installed for the context.
 
 use egui::text::LayoutJob;
-use egui::{
-    Align2, Color32, CornerRadius, FontFamily, FontId, RichText, Sense, Stroke, TextFormat,
+use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
+use ovvc_control::{PresenceStatus, now_ms};
+use ovvc_core::{
+    AuthorId, ChannelKind, ChannelView, DirectConversation, GuildId, GuildMeta,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_LINK_BYTES,
 };
-use ovvc_control::now_ms;
-use ovvc_core::{AuthorId, ChannelMeta, GuildId, GuildMeta};
 use ovvc_ipc::SearchHit;
 
 use crate::markdown;
-use crate::state::{Action, AppState, Dialog, MessageView};
+use crate::state::{
+    Action, AppState, Dialog, MessageView, SettingsTab, WizardStep, short_id,
+};
 use crate::theme;
 
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
-    draw_top_bar(ui, state, actions);
-    draw_guild_rail(ui, state, actions);
+    let t = theme::palette(ui.ctx());
+    draw_top_bar(ui, state, actions, &t);
+    draw_alerts(ui, state, &t);
+    draw_guild_tabs(ui, state, actions, &t);
+    draw_status_bar(ui, state, &t);
+    if state.selected_channel.is_some() {
+        draw_composer(ui, state, actions, &t);
+    }
     if state.selected_guild.is_some() {
-        draw_channel_sidebar(ui, state, actions);
+        draw_channel_sidebar(ui, state, actions, &t);
     }
     if state.show_members && state.selected_guild.is_some() {
-        draw_member_panel(ui, state);
+        draw_member_panel(ui, state, actions, &t);
     }
-    if state.selected_channel.is_some() {
-        draw_composer(ui, state, actions);
-    }
-    draw_central(ui, state, actions);
+    draw_central(ui, state, actions, &t);
     let ctx = ui.ctx().clone();
-    draw_dialogs(&ctx, state, actions);
+    draw_dialogs(&ctx, state, actions, &t);
 }
 
-// --- top bar ---------------------------------------------------------------
+// --- chrome ----------------------------------------------------------------
 
-fn draw_top_bar(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
+fn draw_top_bar(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
     egui::Panel::top("top")
-        .exact_size(46.0)
+        .exact_size(34.0)
         .frame(
             egui::Frame::new()
-                .fill(theme::RAIL)
-                .inner_margin(egui::Margin::symmetric(12, 7)),
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(10, 5)),
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(
-                    RichText::new("ovvc")
-                        .size(18.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
+                ui.label(RichText::new("ovvc").size(15.0).strong().color(t.accent));
+                ui.label(RichText::new("//").size(11.0).color(t.faint));
+                connection_indicator(ui, state, t);
                 ui.add_space(6.0);
-                connection_pill(ui, state);
-                ui.add_space(8.0);
 
-                let search_width = (ui.available_width() - 150.0).max(120.0);
+                // The two buttons on the right need about 170 points including
+                // their spacing; reserving only 190 left `[config]` clipped at
+                // the window edge, so the search field stops short of them.
+                let search_width = (ui.available_width() - 235.0).clamp(90.0, 420.0);
+                ui.label(RichText::new("find:").size(12.0).color(t.muted));
                 let response = ui.add_sized(
-                    [search_width, 26.0],
+                    [search_width, 22.0],
                     egui::TextEdit::singleline(&mut state.search_query)
-                        .hint_text("Search messages"),
+                        .frame(field_frame(t))
+                        .hint_text("..."),
                 );
                 if response.lost_focus()
                     && ui.input(|input| input.key_pressed(egui::Key::Enter))
@@ -70,72 +87,140 @@ fn draw_top_bar(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Actio
                     });
                 }
 
-                let members_label = if state.show_members {
-                    "Hide members"
-                } else {
-                    "Show members"
-                };
-                if ui.button(members_label).clicked() {
+                let mut members = egui::Button::new("[members]");
+                if state.show_members {
+                    members = members.fill(t.accent_dim);
+                }
+                if ui.add(members).clicked() {
                     state.show_members = !state.show_members;
                 }
-                if ui.button("Settings").clicked() {
+                if ui.button("[config]").clicked() {
                     state.dialog_input = state
                         .identity
                         .map(|author| state.display_name(author))
                         .unwrap_or_default();
                     state.dialog = Dialog::Settings;
+                    // Another window or the TUI may have changed a setting
+                    // since this one attached, so the panel opens on the
+                    // daemon's copy instead of a stale snapshot.
+                    actions.push(Action::RefreshNotificationSettings);
                 }
             });
         });
 }
 
-fn connection_pill(ui: &mut egui::Ui, state: &AppState) {
-    let (label, color) = if state.connected {
-        ("daemon connected", theme::GREEN)
-    } else {
-        ("daemon offline", theme::RED)
+/// A one-line strip for the last failure or the last piece of information.
+///
+/// `state.error` and `state.notice` are the only record the GUI keeps of a
+/// refused request, a failed join or a connect error, so without this strip
+/// every one of them happened silently. Errors stay until dismissed; notices
+/// expire on their own in `App::expire_notice`.
+fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
+    let alert = state
+        .error
+        .as_ref()
+        .map(|text| ("error", t.red, text.clone()))
+        .or_else(|| {
+            state
+                .notice
+                .as_ref()
+                .map(|text| ("notice", t.accent, text.clone()))
+        });
+    let Some((kind, colour, text)) = alert else {
+        return;
     };
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.0).color(color))
-            .frame(false)
-            .fill(Color32::TRANSPARENT),
-    )
-    .on_hover_text(match (&state.daemon_error, state.reconnect_attempts) {
-        (Some(error), attempts) if attempts > 0 => {
-            format!("{error} (reconnect attempts: {attempts})")
-        }
-        (Some(error), _) => error.clone(),
-        _ => "The GUI is a thin client of ovvc-daemon".to_string(),
-    });
-}
-
-// --- guild rail ------------------------------------------------------------
-
-fn draw_guild_rail(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
-    egui::Panel::left("guild-rail")
-        .exact_size(72.0)
-        .resizable(false)
+    egui::Panel::top("alerts")
         .frame(
             egui::Frame::new()
-                .fill(theme::RAIL)
-                .inner_margin(egui::Margin::symmetric(10, 10)),
+                .fill(t.bg)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(10, 3)),
         )
         .show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(2.0);
-                for guild in state.guilds.clone() {
-                    if guild_button(ui, state, &guild).clicked() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("! {kind}"))
+                        .size(11.0)
+                        .strong()
+                        .color(colour),
+                );
+                ui.label(RichText::new(text).size(11.0).color(t.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("[ dismiss ]").clicked() {
+                        if state.error.is_some() {
+                            state.error = None;
+                        } else {
+                            state.notice = None;
+                        }
+                    }
+                });
+            });
+        });
+}
+
+fn connection_indicator(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
+    let (label, color) = if state.connected {
+        ("daemon:online", t.green)
+    } else {
+        ("daemon:offline", t.red)
+    };
+    ui.label(RichText::new(label).size(12.0).color(color))
+        .on_hover_text(match (&state.daemon_error, state.reconnect_attempts) {
+            (Some(error), attempts) if attempts > 0 => {
+                format!("{error} (reconnect attempts: {attempts})")
+            }
+            (Some(error), _) => error.clone(),
+            _ => "The GUI is a thin client of ovvc-daemon".to_string(),
+        });
+}
+
+fn draw_guild_tabs(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    egui::Panel::top("guilds")
+        .frame(
+            egui::Frame::new()
+                .fill(t.bg)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(10, 4)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // Direct conversations are guilds in the store but belong in
+                // the sidebar's DM section, not among the communes.
+                for (index, guild) in state
+                    .guilds
+                    .iter()
+                    .filter(|guild| !state.is_direct_guild(guild.id))
+                    .enumerate()
+                {
+                    let unread = guild_unread(state, guild.id);
+                    if guild_tab(
+                        ui,
+                        index,
+                        guild,
+                        state.selected_guild == Some(guild.id),
+                        unread,
+                        t,
+                    )
+                    .clicked()
+                    {
                         actions.push(Action::SelectGuild(guild.id));
                     }
-                    ui.add_space(6.0);
                 }
-                ui.add_space(6.0);
-                if rail_action(ui, "+", "Create a guild") {
+                if ui.button("[+]").on_hover_text("Create a commune").clicked() {
                     state.dialog_input.clear();
                     state.dialog = Dialog::CreateGuild;
                 }
-                ui.add_space(4.0);
-                if rail_action(ui, ">", "Join a guild with an invite") {
+                if ui
+                    .button("[join]")
+                    .on_hover_text("Join a commune with an invite")
+                    .clicked()
+                {
                     state.dialog_input.clear();
                     state.dialog = Dialog::Join;
                 }
@@ -143,429 +228,881 @@ fn draw_guild_rail(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Ac
         });
 }
 
-fn rail_action(ui: &mut egui::Ui, glyph: &str, tooltip: &str) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), Sense::click());
-    let fill = if response.hovered() {
-        theme::GREEN
+fn guild_tab(
+    ui: &mut egui::Ui,
+    index: usize,
+    guild: &GuildMeta,
+    selected: bool,
+    unread: usize,
+    t: &theme::Palette,
+) -> egui::Response {
+    let mut label = format!("[{}] {}", index + 1, guild.name);
+    if unread > 0 {
+        label.push_str(&format!(" ({unread})"));
+    }
+    let color = if selected || unread > 0 {
+        t.bright
     } else {
-        theme::SIDEBAR
+        t.text
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(20.0),
-        Color32::WHITE,
-    );
-    response.on_hover_text(tooltip).clicked()
+    let mut button = egui::Button::new(RichText::new(label).size(13.0).color(color));
+    if selected {
+        button = button.fill(t.accent_dim);
+    }
+    ui.add(button)
 }
 
-fn guild_button(ui: &mut egui::Ui, state: &AppState, guild: &GuildMeta) -> egui::Response {
-    let selected = state.selected_guild == Some(guild.id);
-    let unread: usize = if selected {
-        state
-            .channels
-            .iter()
-            .map(|channel| state.unread_for(channel.id))
-            .sum()
-    } else {
-        0
-    };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), Sense::click());
-    let fill = if selected {
-        theme::ACCENT
-    } else if response.hovered() {
-        theme::HOVER
-    } else {
-        theme::SIDEBAR
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
-    let initial = guild
-        .name
-        .chars()
-        .find(|c| !c.is_whitespace())
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".to_string());
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        initial,
-        FontId::proportional(18.0),
-        Color32::WHITE,
-    );
-    if unread > 0 {
-        ui.painter().circle_filled(
-            egui::pos2(rect.right() - 4.0, rect.top() + 4.0),
-            5.0,
-            theme::RED,
-        );
+fn guild_unread(state: &AppState, guild_id: GuildId) -> usize {
+    if state.selected_guild != Some(guild_id) {
+        return 0;
     }
-    response.on_hover_text(guild.name.clone())
+    state
+        .channels
+        .iter()
+        .map(|channel| state.unread_for(channel.id))
+        .sum()
+}
+
+fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
+    egui::Panel::bottom("status")
+        .exact_size(22.0)
+        .frame(
+            egui::Frame::new()
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(10, 2)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let online = state.connected
+                    && state
+                        .selected_guild
+                        .is_some_and(|guild| state.is_online(guild));
+                let peers = state.online_peers();
+                ui.label(
+                    RichText::new(if online { "net:online" } else { "net:offline" })
+                        .size(11.0)
+                        .color(if online { t.green } else { t.red }),
+                );
+                if online {
+                    separator(ui, t);
+                    ui.label(
+                        RichText::new(match peers {
+                            0 => "waiting for peers".to_string(),
+                            1 => "1 peer".to_string(),
+                            other => format!("{other} peers"),
+                        })
+                        .size(11.0)
+                        .color(t.muted),
+                    );
+                }
+                separator(ui, t);
+                if let Some(dm) = state.selected_dm() {
+                    ui.label(
+                        RichText::new(format!("dm:{}", state.dm_name(dm)))
+                            .size(11.0)
+                            .color(t.muted),
+                    );
+                } else if let Some(guild) = state.selected_guild_meta() {
+                    ui.label(
+                        RichText::new(format!("commune:{}", guild.name))
+                            .size(11.0)
+                            .color(t.muted),
+                    );
+                } else {
+                    ui.label(RichText::new("commune:-").size(11.0).color(t.faint));
+                }
+                separator(ui, t);
+                if let Some(channel) = state.selected_channel_meta() {
+                    ui.label(
+                        RichText::new(format!("{}{}", channel.kind.glyph(), channel.name))
+                            .size(11.0)
+                            .color(t.muted),
+                    );
+                } else {
+                    ui.label(RichText::new("channel:-").size(11.0).color(t.faint));
+                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let identity = state
+                        .identity
+                        .map(|author| state.display_name(author))
+                        .unwrap_or_else(|| "anonymous".to_string());
+                    ui.label(
+                        RichText::new(format!("@{identity}"))
+                            .size(11.0)
+                            .color(t.faint),
+                    );
+                    if let Some(version) = &state.daemon_version {
+                        separator(ui, t);
+                        ui.label(
+                            RichText::new(format!("daemon {version}"))
+                                .size(11.0)
+                                .color(t.faint),
+                        );
+                    }
+                });
+            });
+        });
+}
+
+fn separator(ui: &mut egui::Ui, t: &theme::Palette) {
+    ui.label(RichText::new("|").size(11.0).color(t.border));
 }
 
 // --- channel sidebar -------------------------------------------------------
 
-fn draw_channel_sidebar(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
+fn draw_channel_sidebar(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
     egui::Panel::left("channels")
-        .exact_size(232.0)
+        .exact_size(216.0)
         .resizable(false)
         .frame(
             egui::Frame::new()
-                .fill(theme::SIDEBAR)
-                .inner_margin(egui::Margin::symmetric(10, 10)),
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(8, 6)),
         )
         .show(ui, |ui| {
             let guild_name = state
                 .selected_guild_meta()
                 .map(|guild| guild.name.clone())
-                .unwrap_or_else(|| "Guild".to_string());
+                .unwrap_or_else(|| "commune".to_string());
+            let heading = match state.selected_dm() {
+                Some(conversation) => format!("-- dm @{} --", state.dm_name(conversation)),
+                None => format!("-- {} --", guild_name.to_lowercase()),
+            };
+            ui.label(RichText::new(heading).size(t.small).color(t.muted));
+            let direct = state.selected_dm().is_some();
             ui.horizontal(|ui| {
-                ui.label(RichText::new(guild_name).strong().color(Color32::WHITE));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Join").clicked() {
-                        state.dialog_input.clear();
-                        state.dialog = Dialog::Join;
-                    }
-                    if ui.small_button("Invite").clicked() {
-                        state.invite_code.clear();
-                        state.dialog_input.clear();
-                        state.dialog = Dialog::Invite;
-                    }
-                });
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // A two-person conversation has nothing to invite a third
+                // member into, so that button only belongs to communes.
+                if !direct && ui.button("[invite]").clicked() {
+                    state.invite_code.clear();
+                    state.dialog_input.clear();
+                    state.dialog = Dialog::Invite;
+                }
+                if ui.button("[join]").clicked() {
+                    state.dialog_input.clear();
+                    state.dialog = Dialog::Join;
+                }
             });
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("CHANNELS")
-                    .size(11.0)
-                    .color(theme::MUTED)
-                    .strong(),
-            );
-            ui.separator();
+            ui.add_space(2.0);
 
             let channels = state.channels.clone();
+            let categories = state.categories.clone();
+            let conversations = state.direct_messages.clone();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .max_height((ui.available_height() - 92.0).max(80.0))
+                .max_height((ui.available_height() - 96.0).max(80.0))
                 .show(ui, |ui| {
-                    for channel in channels {
-                        if channel_row(ui, state, &channel).clicked() {
+                    if !conversations.is_empty() {
+                        section_header(ui, "direct messages", t);
+                        for conversation in &conversations {
+                            if dm_row(ui, state, conversation, t).clicked() {
+                                actions.push(Action::SelectGuild(conversation.guild.id));
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if channels.is_empty() {
+                        ui.label(RichText::new("-- no channels --").size(12.0).color(t.faint));
+                    }
+                    for channel in channels.iter().filter(|channel| channel.parent.is_none()) {
+                        if channel_row(ui, state, channel, t).clicked() {
                             actions.push(Action::SelectChannel {
                                 guild_id: channel.guild_id,
                                 channel_id: channel.id,
                             });
                         }
                     }
-                    if state.selected_guild.is_some() {
-                        ui.add_space(6.0);
-                        if ui.button("+ New channel").clicked() {
-                            state.dialog_input.clear();
-                            state.dialog = Dialog::CreateChannel;
+                    for category in &categories {
+                        ui.add_space(4.0);
+                        section_header(ui, &category.name, t);
+                        let mut any = false;
+                        for channel in channels
+                            .iter()
+                            .filter(|channel| channel.parent == Some(category.id))
+                        {
+                            any = true;
+                            if channel_row(ui, state, channel, t).clicked() {
+                                actions.push(Action::SelectChannel {
+                                    guild_id: channel.guild_id,
+                                    channel_id: channel.id,
+                                });
+                            }
                         }
+                        if !any {
+                            ui.label(RichText::new("-- empty --").size(11.0).color(t.faint));
+                        }
+                    }
+                    if state.selected_guild.is_some() && !direct {
+                        ui.add_space(4.0);
+                        // Wrapped, because the two buttons do not fit on one
+                        // line in a narrow sidebar and a clipped `[+ category]`
+                        // hides a control that works.
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ui.button("[+ channel]").clicked() {
+                                state.dialog_input.clear();
+                                state.channel_kind = ChannelKind::Text;
+                                state.channel_parent = None;
+                                state.dialog = Dialog::CreateChannel;
+                            }
+                            if ui.button("[+ category]").clicked() {
+                                state.dialog_input.clear();
+                                state.dialog = Dialog::CreateCategory;
+                            }
+                        });
                     }
                 });
 
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            ui.with_layout(egui::Layout::bottom_up(Align::LEFT), |ui| {
                 let identity = state.identity;
                 let name = identity
                     .map(|author| state.display_name(author))
                     .unwrap_or_else(|| "offline".to_string());
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
-                    let seed = identity.map(|author| *author.as_bytes());
-                    avatar(
-                        ui,
-                        rect,
-                        &name,
-                        seed.as_ref().map_or(&[][..], |bytes| &bytes[..]),
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(name).size(13.0).color(Color32::WHITE));
-                        ui.label(
-                            RichText::new(if state.connected { "online" } else { "offline" })
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
-                    });
-                });
+                presence_menu(ui, state, actions, t);
+                ui.label(RichText::new(format!("@{name}")).size(12.0).color(t.bright));
             });
         });
 }
 
-fn channel_row(ui: &mut egui::Ui, state: &AppState, channel: &ChannelMeta) -> egui::Response {
+fn channel_row(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    channel: &ChannelView,
+    t: &theme::Palette,
+) -> egui::Response {
     let selected = state.selected_channel == Some(channel.id);
     let unread = state.unread_for(channel.id);
+    let muted = state.is_muted_channel(channel.id);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::click());
+    let fill = if selected {
+        t.select_bg
+    } else if response.hovered() {
+        t.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::ZERO, fill);
     let color = if selected {
-        Color32::WHITE
+        t.select_fg
     } else if unread > 0 {
-        theme::TEXT
+        t.bright
+    } else if muted {
+        t.faint
     } else {
-        theme::MUTED
+        t.muted
     };
-    let label = if unread > 0 {
-        format!("#  {}    {}", channel.name, unread)
-    } else {
-        format!("#  {}", channel.name)
-    };
-    let response = ui.add_sized(
-        [ui.available_width(), 28.0],
-        egui::Button::new(RichText::new(label).color(color))
-            .frame(selected)
-            .fill(if selected {
-                theme::HOVER
-            } else {
-                Color32::TRANSPARENT
-            })
-            .corner_radius(CornerRadius::same(4)),
+    let painter = ui.painter().with_clip_rect(rect);
+    let suffix = if muted { " [m]" } else { "" };
+    painter.text(
+        rect.left_center() + egui::vec2(6.0, 0.0),
+        Align2::LEFT_CENTER,
+        format!("{} {}{suffix}", channel.kind.glyph(), channel.name),
+        FontId::monospace(13.0),
+        color,
     );
-    response.on_hover_text(format!("#{}", channel.name))
+    if unread > 0 {
+        painter.text(
+            rect.right_center() - egui::vec2(6.0, 0.0),
+            Align2::RIGHT_CENTER,
+            format!("[{unread}]"),
+            FontId::monospace(11.0),
+            if selected { t.select_fg } else { t.yellow },
+        );
+    }
+    response.context_menu(|ui| {
+        if ui.button("[channel settings]").clicked() {
+            state.begin_channel_settings(channel.id);
+            ui.close();
+        }
+    });
+    response.on_hover_text(format!(
+        "{} {} ({})",
+        channel.kind.glyph(),
+        channel.name,
+        channel.kind.label()
+    ))
+}
+
+/// One direct conversation in the sidebar, marked as a DM and separate from
+/// the channel rows and commune tabs.
+fn dm_row(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    conversation: &DirectConversation,
+    t: &theme::Palette,
+) -> egui::Response {
+    let guild_id = conversation.guild.id;
+    let selected = state.selected_guild == Some(guild_id);
+    let unread = state.dm_unread_for(guild_id);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::click());
+    let fill = if selected {
+        t.select_bg
+    } else if response.hovered() {
+        t.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::ZERO, fill);
+    let color = if selected {
+        t.select_fg
+    } else if unread > 0 {
+        t.bright
+    } else {
+        t.muted
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    let name = state.dm_name(conversation);
+    // Presence is only known for the guild being shown, so an unselected DM
+    // gets a neutral dash instead of claiming the peer is offline.
+    let marker = state
+        .presence
+        .get(&conversation.peer.author)
+        .map(|status| theme::presence_glyph(*status))
+        .unwrap_or("-");
+    painter.text(
+        rect.left_center() + egui::vec2(6.0, 0.0),
+        Align2::LEFT_CENTER,
+        format!("{marker} dm @{name}"),
+        FontId::monospace(13.0),
+        color,
+    );
+    if unread > 0 {
+        painter.text(
+            rect.right_center() - egui::vec2(6.0, 0.0),
+            Align2::RIGHT_CENTER,
+            format!("[{unread}]"),
+            FontId::monospace(11.0),
+            if selected { t.select_fg } else { t.yellow },
+        );
+    }
+    response.on_hover_text(format!("direct message with {name}"))
+}
+
+fn presence_menu(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let current = state.own_presence;
+    let glyph = theme::presence_glyph(current);
+    let label = format!("{glyph} {}", presence_label(current));
+    ui.menu_button(
+        RichText::new(label)
+            .size(11.0)
+            .color(t.presence_color(current)),
+        |ui| {
+            for status in [
+                PresenceStatus::Online,
+                PresenceStatus::Away,
+                PresenceStatus::DoNotDisturb,
+                PresenceStatus::Offline,
+            ] {
+                let marker = if status == current { "*" } else { " " };
+                if ui
+                    .button(format!("{marker} {glyph} {}", presence_label(status)))
+                    .clicked()
+                {
+                    state.own_presence = status;
+                    if let Some(guild_id) = state.selected_guild {
+                        actions.push(Action::SetPresence { guild_id, status });
+                    }
+                    ui.close();
+                }
+            }
+        },
+    );
+}
+
+fn presence_label(status: PresenceStatus) -> &'static str {
+    match status {
+        PresenceStatus::Online => "online",
+        PresenceStatus::Away => "away",
+        PresenceStatus::DoNotDisturb => "dnd",
+        PresenceStatus::Offline => "offline",
+    }
 }
 
 // --- member panel ----------------------------------------------------------
 
-fn draw_member_panel(ui: &mut egui::Ui, state: &AppState) {
+fn draw_member_panel(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let direct = state.selected_dm().is_some();
     egui::Panel::right("members")
-        .exact_size(196.0)
+        .exact_size(186.0)
         .resizable(false)
         .frame(
             egui::Frame::new()
-                .fill(theme::SIDEBAR)
-                .inner_margin(egui::Margin::symmetric(10, 12)),
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(8, 6)),
         )
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(format!("MEMBERS  {}", state.members.len()))
-                    .size(11.0)
-                    .strong()
-                    .color(theme::MUTED),
-            );
-            ui.separator();
+            if direct {
+                // A DM guild has exactly the two participants; calling that a
+                // commune roster with an online count would misread it.
+                section_header(ui, "direct message", t);
+            } else {
+                section_header(ui, &format!("members {}", state.members.len()), t);
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for member in &state.members {
+                    if state.members.is_empty() {
+                        ui.label(RichText::new("-- no members --").size(11.0).color(t.faint));
+                    }
+                    let members = state.members.clone();
+                    let guild_id = state.selected_guild;
+                    for member in &members {
                         let status = state.presence_for(member.author);
-                        ui.horizontal(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(22.0, 22.0), Sense::hover());
-                            avatar(ui, rect, &member.display_name, member.author.as_bytes());
-                            let color = if status == ovvc_control::PresenceStatus::Offline {
-                                theme::FAINT
-                            } else {
-                                theme::TEXT
-                            };
-                            let name = if state.is_self(member.author) {
-                                format!("{} (you)", member.display_name)
-                            } else {
-                                member.display_name.clone()
-                            };
-                            ui.label(RichText::new(name).size(13.0).color(color));
-                            let dot = theme::presence_color(status);
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 3.5, dot);
-                        });
+                        let color = if status == ovvc_control::PresenceStatus::Offline {
+                            t.faint
+                        } else {
+                            t.text
+                        };
+                        let name = if state.is_self(member.author) {
+                            format!("{} (you)", member.display_name)
+                        } else {
+                            member.display_name.clone()
+                        };
+                        let response = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    RichText::new(theme::presence_glyph(status))
+                                        .size(12.0)
+                                        .color(t.presence_color(status)),
+                                );
+                                ui.add(
+                                    egui::Button::new(RichText::new(name).size(12.0).color(color))
+                                        .frame(false),
+                                )
+                                .on_hover_text("open profile")
+                            })
+                            .inner;
+                        if response.clicked()
+                            && let Some(guild_id) = guild_id
+                        {
+                            actions.push(Action::OpenProfile {
+                                guild_id,
+                                author: member.author,
+                            });
+                        }
                     }
                 });
         });
 }
 
-fn avatar(ui: &mut egui::Ui, rect: egui::Rect, name: &str, seed: &[u8]) {
-    let color = theme::avatar_color(seed);
-    ui.painter().rect_filled(rect, CornerRadius::same(8), color);
-    let initial = name
-        .chars()
-        .find(|c| !c.is_whitespace())
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".to_string());
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        initial,
-        FontId::proportional(rect.height() * 0.55),
-        Color32::WHITE,
-    );
-}
-
-// --- chat ------------------------------------------------------------------
-
-fn draw_central(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
-    egui::CentralPanel::default()
-        .frame(
-            egui::Frame::new()
-                .fill(theme::CHAT)
-                .inner_margin(egui::Margin::symmetric(16, 8)),
-        )
-        .show(ui, |ui| {
-            if state.selected_channel.is_none() {
-                onboarding(ui, state, actions);
-                return;
-            }
-            draw_channel_header(ui, state);
-            ui.separator();
-
-            if !state.search_query.trim().is_empty() && !state.search_hits.is_empty() {
-                draw_search_results(ui, state, actions);
-                return;
-            }
-
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if state.messages.is_empty() {
-                        ui.add_space(24.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("No messages yet")
-                                    .size(16.0)
-                                    .color(theme::MUTED),
-                            );
-                            ui.label(
-                                RichText::new("Say something to start the channel.")
-                                    .color(theme::FAINT),
-                            );
-                        });
-                    }
-                    for message in &state.messages {
-                        message_row(ui, state, message, actions);
-                    }
-                });
-        });
-}
-
-fn onboarding(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
-    ui.add_space(48.0);
-    ui.vertical_centered(|ui| {
-        if !state.connected {
-            ui.label(
-                RichText::new("Waiting for ovvc-daemon")
-                    .size(22.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(
-                    "The GUI is a thin client. Start `ovvc-daemon` and it will connect automatically.",
-                )
-                .color(theme::MUTED),
-            );
-            if let Some(error) = &state.daemon_error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(error).color(theme::RED).size(12.0));
-            }
-            ui.add_space(12.0);
-            if ui.button(RichText::new("Retry").strong()).clicked() {
-                actions.push(Action::Refresh);
-            }
-        } else if state.guilds.is_empty() {
-            ui.label(
-                RichText::new("No guilds yet")
-                    .size(22.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Create one, or join a peer with an invite code.").color(theme::MUTED),
-            );
-            ui.add_space(12.0);
-            if ui
-                .add(egui::Button::new(RichText::new("Create a guild").strong()).fill(theme::ACCENT))
-                .clicked()
-            {
-                actions.push(Action::Refresh);
-            }
-        } else {
-            ui.label(
-                RichText::new("Pick a guild")
-                    .size(22.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
+/// Draw a section label and a hairline rule that fills the rest of the row.
+fn section_header(ui: &mut egui::Ui, title: &str, t: &theme::Palette) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.label(
+            RichText::new(title.to_lowercase())
+                .size(11.0)
+                .color(t.muted),
+        );
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+        if rect.width() > 2.0 {
+            ui.painter()
+                .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
         }
     });
 }
 
-fn draw_channel_header(ui: &mut egui::Ui, state: &AppState) {
+// --- chat ------------------------------------------------------------------
+
+fn draw_central(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(t.chat)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(12, 6)),
+        )
+        .show(ui, |ui| {
+            if state.selected_channel.is_none() {
+                onboarding(ui, state, actions, t);
+                return;
+            }
+            draw_channel_header(ui, state, t);
+            section_header(ui, "", t);
+            if let Some(channel) = state.selected_channel_meta()
+                && matches!(channel.kind, ChannelKind::Voice | ChannelKind::Forum)
+            {
+                ui.label(
+                    RichText::new(format!(
+                        "-- {} channel: no {} UI yet, text below is still signed and stored --",
+                        channel.kind.label(),
+                        if channel.kind == ChannelKind::Voice {
+                            "call"
+                        } else {
+                            "thread"
+                        }
+                    ))
+                    .size(11.0)
+                    .color(t.yellow),
+                );
+            }
+
+            let query = state.search_query.trim().to_string();
+            if !query.is_empty() && state.searched_query.as_deref() == Some(query.as_str()) {
+                if !state.search_hits.is_empty() {
+                    draw_search_results(ui, state, actions, t);
+                } else if state.searching {
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("-- searching --")
+                                .size(t.small)
+                                .color(t.muted),
+                        );
+                    });
+                } else {
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("-- no matches --")
+                                .size(t.body)
+                                .color(t.muted),
+                        );
+                        ui.label(
+                            RichText::new("change the find text, or clear it to read the channel")
+                                .size(t.small)
+                                .color(t.faint),
+                        );
+                    });
+                }
+                return;
+            }
+
+            let mut anchor_rect = None;
+            let mut jump_rect = None;
+            let jump = state.jump_to;
+            egui::ScrollArea::vertical()
+                .id_salt("transcript")
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if state.history_loading {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("-- loading older messages --")
+                                    .size(t.small)
+                                    .color(t.muted),
+                            );
+                        });
+                    } else if state.history_more {
+                        ui.vertical_centered(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("[ load older ]")
+                                            .size(t.small)
+                                            .color(t.muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                                && let (Some(guild_id), Some(channel_id)) =
+                                    (state.selected_guild, state.selected_channel)
+                            {
+                                actions.push(Action::LoadOlder {
+                                    guild_id,
+                                    channel_id,
+                                });
+                            }
+                        });
+                    }
+                    if state.messages.is_empty() {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("-- no messages --")
+                                    .size(t.body)
+                                    .color(t.muted),
+                            );
+                            ui.label(
+                                RichText::new("say something to start the channel")
+                                    .size(t.small)
+                                    .color(t.faint),
+                            );
+                        });
+                    }
+                    let anchor = state.anchor_to;
+                    let divider_before = state
+                        .unread_marker
+                        .map(|count| state.messages.len().saturating_sub(count));
+                    let mut previous_day = None;
+                    for (index, message) in state.messages.iter().enumerate() {
+                        let day = format_date(message.timestamp);
+                        if previous_day.as_deref() != Some(day.as_str()) {
+                            day_rule(ui, &day, t);
+                            previous_day = Some(day);
+                        }
+                        if divider_before == Some(index) {
+                            new_messages_rule(ui, t);
+                        }
+                        let response = message_row(ui, state, message, actions, t);
+                        if anchor == Some(message.event_id) {
+                            anchor_rect = Some(response.rect);
+                        }
+                        if jump == Some(message.event_id) {
+                            jump_rect = Some(response.rect);
+                        }
+                    }
+                    if let Some(index) = divider_before
+                        && index >= state.messages.len()
+                    {
+                        new_messages_rule(ui, t);
+                    }
+                    if let Some(rect) = anchor_rect {
+                        // Keep the reader on the message they were looking at
+                        // when an older page pushed everything down.
+                        ui.scroll_to_rect(rect, Some(Align::TOP));
+                    }
+                    if let Some(rect) = jump_rect {
+                        // A search hit opens its channel and lands on the
+                        // message, instead of leaving the reader at the bottom
+                        // of a transcript that may be hundreds of messages on.
+                        ui.scroll_to_rect(rect, Some(Align::Center));
+                    }
+                });
+            if anchor_rect.is_some() {
+                state.anchor_to = None;
+            }
+            if jump_rect.is_some() {
+                state.jump_to = None;
+            } else if jump.is_some()
+                && !state.history_loading
+                && state.loaded_channel == state.selected_channel
+            {
+                // The hit is older than the page the window keeps in memory.
+                // Say so once rather than pinning the next frames to a message
+                // that is not there.
+                state.jump_to = None;
+                state.notice = Some(
+                    "that message is older than the loaded history; scroll up to load it"
+                        .to_string(),
+                );
+            }
+        });
+}
+
+fn onboarding(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    ui.add_space(40.0);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new("ovvc").size(26.0).strong().color(t.accent));
+        ui.label(
+            RichText::new("a terminal for peers")
+                .size(12.0)
+                .color(t.faint),
+        );
+        ui.add_space(16.0);
+        if !state.connected {
+            ui.label(
+                RichText::new("waiting for daemon...")
+                    .size(14.0)
+                    .color(t.bright),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new("$ ovvc-daemon").size(12.0).color(t.muted));
+            if let Some(error) = &state.daemon_error {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(error).color(t.red).size(11.0)).wrap());
+            }
+            ui.add_space(10.0);
+            if ui.button("[ retry ]").clicked() {
+                actions.push(Action::Refresh);
+            }
+        } else if state.guilds.is_empty() {
+            ui.label(RichText::new("no communes").size(14.0).color(t.bright));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("create one, or join a peer with an invite code")
+                    .size(12.0)
+                    .color(t.muted),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("[ create commune ]").clicked() {
+                    state.dialog_input.clear();
+                    state.dialog = Dialog::CreateGuild;
+                }
+                if ui.button("[ join ]").clicked() {
+                    state.dialog_input.clear();
+                    state.dialog = Dialog::Join;
+                }
+            });
+        } else if state.selected_dm().is_some() {
+            ui.label(
+                RichText::new("direct message has no channel yet")
+                    .size(14.0)
+                    .color(t.yellow),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("the daemon may still be creating it; retry, or pick another commune")
+                    .size(12.0)
+                    .color(t.muted),
+            );
+            ui.add_space(10.0);
+            if ui.button("[ retry ]").clicked() {
+                actions.push(Action::Refresh);
+            }
+        } else {
+            ui.label(RichText::new("pick a commune").size(14.0).color(t.bright));
+        }
+    });
+}
+
+fn draw_channel_header(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
     let channel = state.selected_channel_meta().cloned();
+    let direct = state
+        .selected_dm()
+        .map(|conversation| state.dm_name(conversation));
     ui.horizontal(|ui| {
+        if let Some(name) = &direct {
+            // A DM is a two-person guild, not a commune with a channel tree;
+            // name the peer instead of framing it as a normal commune.
+            ui.label(
+                RichText::new(format!("dm:{name}"))
+                    .size(14.0)
+                    .strong()
+                    .color(t.bright),
+            );
+        }
         if let Some(channel) = channel {
             ui.label(
-                RichText::new(format!("#  {}", channel.name))
-                    .size(16.0)
+                RichText::new(format!("{} {}", channel.kind.glyph(), channel.name))
+                    .size(if direct.is_some() {
+                        t.small
+                    } else {
+                        14.0
+                    })
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(if direct.is_some() { t.muted } else { t.bright }),
             );
         }
-        if let Some(control) = &state.control
-            && control.roster.len() > 1
-        {
+        // The roster keeps members who disconnected; only their presence turns
+        // Offline, so counting roster entries called every past member online.
+        let online = state
+            .control
+            .as_ref()
+            .map(|control| {
+                control
+                    .roster
+                    .iter()
+                    .filter(|member| member.presence != PresenceStatus::Offline)
+                    .count()
+            })
+            .unwrap_or(0);
+        if online > 1 {
             ui.label(
-                RichText::new(format!("{} online", control.roster.len()))
-                    .size(12.0)
-                    .color(theme::MUTED),
+                RichText::new(format!("// {online} online"))
+                    .size(11.0)
+                    .color(t.muted),
             );
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             if !state.unread.is_empty()
                 && let Some(channel_id) = state.selected_channel
                 && state.unread_for(channel_id) > 0
             {
                 ui.label(
-                    RichText::new(format!("{} unread", state.unread_for(channel_id)))
-                        .size(12.0)
-                        .color(theme::YELLOW),
+                    RichText::new(format!("[{} unread]", state.unread_for(channel_id)))
+                        .size(11.0)
+                        .color(t.yellow),
                 );
+            }
+            if let Some(channel_id) = state.selected_channel
+                && ui
+                    .button(RichText::new("[channel]").size(11.0).color(t.muted))
+                    .on_hover_text("rename, move or mute this channel")
+                    .clicked()
+            {
+                state.begin_channel_settings(channel_id);
             }
         });
     });
 }
 
-fn draw_search_results(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
-    ui.add_space(8.0);
-    ui.label(
-        RichText::new(format!("{} results", state.search_hits.len()))
-            .size(12.0)
-            .color(theme::MUTED),
-    );
+fn draw_search_results(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    ui.add_space(4.0);
+    section_header(ui, &format!("{} results", state.search_hits.len()), t);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for hit in &state.search_hits {
-                search_hit_row(ui, state, hit, actions);
+                search_hit_row(ui, state, hit, actions, t);
             }
         });
 }
 
-fn search_hit_row(ui: &mut egui::Ui, state: &AppState, hit: &SearchHit, actions: &mut Vec<Action>) {
+fn search_hit_row(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    hit: &SearchHit,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
     let author = hit.event.body.author;
     let name = state.display_name(author);
     let channel = state
         .channels
         .iter()
         .find(|channel| channel.id == hit.channel_id)
-        .map(|channel| format!("# {}", channel.name))
-        .unwrap_or_else(|| "# channel".to_string());
+        .map(|channel| format!("{}{}", channel.kind.glyph(), channel.name))
+        .unwrap_or_else(|| "#channel".to_string());
     let preview = markdown::plain(&hit.body);
     let preview = preview.replace('\n', " ");
     if ui
         .add(
             egui::Button::new(
-                RichText::new(format!("{name} in {channel}\n{preview}"))
-                    .size(13.0)
-                    .color(theme::TEXT),
+                RichText::new(format!("{channel} <{name}>\n  {preview}"))
+                    .size(12.0)
+                    .color(t.text),
             )
             .frame(false)
-            .fill(Color32::TRANSPARENT)
             .wrap(),
         )
         .clicked()
+        && let Ok(event_id) = hit.event.id()
     {
-        actions.push(Action::SelectChannel {
+        actions.push(Action::OpenSearchHit {
             guild_id: hit.guild_id,
             channel_id: hit.channel_id,
+            event_id,
         });
     }
     ui.separator();
@@ -576,109 +1113,183 @@ fn message_row(
     state: &AppState,
     message: &MessageView,
     actions: &mut Vec<Action>,
-) {
+    t: &theme::Palette,
+) -> egui::Response {
     let name = state.display_name(message.author);
     let is_self = state.is_self(message.author);
-    let color = theme::avatar_color(message.author.as_bytes());
+    let color = if is_self {
+        t.accent
+    } else {
+        t.author_color(message.author.as_bytes())
+    };
+    let presence = state.presence_for(message.author);
+    let mentions_me = state
+        .identity
+        .is_some_and(|me| message.mentions.contains(&me));
+    // Actions follow the pointer with one frame of lag so the header can
+    // reserve their space without the row changing height under the cursor.
+    let hovered = ui.ctx().data(|data| {
+        data.get_temp::<bool>(message_hover_id(message.event_id))
+            .unwrap_or(false)
+    });
+
     let response = ui
         .scope(|ui| {
             ui.horizontal_top(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), Sense::hover());
-                avatar(ui, rect, &name, message.author.as_bytes());
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
                 ui.add_space(2.0);
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).strong().color(color));
-                        ui.label(
-                            RichText::new(format_time(message.timestamp))
-                                .size(11.0)
-                                .color(theme::FAINT),
-                        );
-                        if message.edited {
-                            ui.label(RichText::new("(edited)").size(11.0).color(theme::FAINT));
-                        }
-                        if is_self {
-                            ui.label(RichText::new("you").size(10.0).color(theme::MUTED));
-                        }
-                    });
-                    if let Some(reply) = &message.reply_to {
-                        let preview = reply
-                            .body
-                            .as_deref()
-                            .map(|body| elide(&markdown::plain(body), 90))
-                            .unwrap_or_else(|| "deleted message".to_string());
-                        ui.label(
-                            RichText::new(format!(
-                                "replying to {}: {preview}",
-                                state.display_name(reply.author)
-                            ))
-                            .size(11.0)
-                            .color(theme::MUTED),
-                        );
-                    }
-                    if message.deleted {
-                        ui.label(
-                            RichText::new("message deleted")
-                                .italics()
-                                .color(theme::FAINT),
-                        );
-                    } else {
-                        render_body(ui, &message.body);
-                    }
-                    if !message.reactions.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            for reaction in &message.reactions {
-                                let mine = state
-                                    .identity
-                                    .map(|author| reaction.authors.contains(&author))
-                                    .unwrap_or(false);
-                                let label =
-                                    format!("{}  {}", reaction.emoji, reaction.authors.len());
-                                let button = egui::Button::new(
-                                    RichText::new(label).size(12.0).color(if mine {
-                                        Color32::WHITE
-                                    } else {
-                                        theme::TEXT
-                                    }),
-                                )
-                                .corner_radius(CornerRadius::same(8))
-                                .fill(if mine {
-                                    theme::ACCENT_DIM
-                                } else {
-                                    theme::INPUT
-                                });
-                                if ui.add(button).clicked() {
-                                    actions.push(Action::ToggleReaction {
-                                        guild_id: guild_of(state, message),
-                                        target: message.event_id,
-                                        emoji: reaction.emoji.clone(),
-                                        mine,
-                                    });
-                                }
+                avatar_tile(ui, message.author, color, presence, t);
+                let width = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 0.0),
+                    egui::Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(RichText::new(name).size(t.body).strong().color(color))
+                                .on_hover_text(format!("identity {}", message.author));
+                            if message.edited {
+                                ui.label(RichText::new("[edited]").size(t.small).color(t.faint));
                             }
+                            if mentions_me {
+                                ui.label(RichText::new("[mention]").size(t.small).color(t.yellow));
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format_time(message.timestamp))
+                                        .size(t.small)
+                                        .color(t.muted),
+                                );
+                                if hovered && !message.deleted {
+                                    let response = ui.add(
+                                        egui::Button::new(
+                                            RichText::new("[reply]").size(t.small).color(t.muted),
+                                        )
+                                        .frame(false),
+                                    );
+                                    if response.clicked() {
+                                        actions.push(Action::Reply {
+                                            event_id: message.event_id,
+                                        });
+                                    }
+                                }
+                            });
                         });
-                    }
-                });
+                        if let Some(reply) = &message.reply_to {
+                            let preview = reply
+                                .body
+                                .as_deref()
+                                .map(|body| elide(&markdown::plain(body), 90))
+                                .unwrap_or_else(|| "deleted message".to_string());
+                            ui.label(
+                                RichText::new(format!(
+                                    "| re <{}>: {preview}",
+                                    state.display_name(reply.author)
+                                ))
+                                .size(t.small)
+                                .color(t.muted),
+                            );
+                        }
+                        if message.deleted {
+                            ui.label(
+                                RichText::new("[message deleted]")
+                                    .size(t.body)
+                                    .italics()
+                                    .color(t.faint),
+                            );
+                        } else {
+                            render_body(ui, &message.body, t);
+                        }
+                        if !message.attachments.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                                for attachment in &message.attachments {
+                                    let label = format!(
+                                        "[file: {}  {}]",
+                                        attachment.name,
+                                        file_size(attachment.size)
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(label).size(t.small).color(t.cyan),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("fetch and open this file")
+                                        .clicked()
+                                    {
+                                        actions.push(Action::OpenAttachment {
+                                            guild_id: guild_of(state, message),
+                                            attachment: attachment.clone(),
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        if !message.reactions.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                                for reaction in &message.reactions {
+                                    let mine = state
+                                        .identity
+                                        .map(|author| reaction.authors.contains(&author))
+                                        .unwrap_or(false);
+                                    let label = format!(
+                                        "[{} {}]",
+                                        reaction_label(&reaction.emoji),
+                                        reaction.authors.len()
+                                    );
+                                    let mut button = egui::Button::new(
+                                        RichText::new(label).size(t.small).color(if mine {
+                                            t.bright
+                                        } else {
+                                            t.muted
+                                        }),
+                                    );
+                                    if mine {
+                                        button = button.fill(t.accent_dim);
+                                    }
+                                    if ui.add(button).clicked() {
+                                        actions.push(Action::ToggleReaction {
+                                            guild_id: guild_of(state, message),
+                                            target: message.event_id,
+                                            emoji: reaction.emoji.clone(),
+                                            mine,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        ui.add_space(4.0);
+                    },
+                );
             });
         })
         .response;
 
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(message_hover_id(message.event_id), response.hovered()));
+
     response.context_menu(|ui| {
-        if ui.button("Reply").clicked() {
-            // The composer owns the reply banner; the click handler in the app
-            // receives this through the action list.
+        if ui.button("[reply]").clicked() {
             actions.push(Action::Reply {
                 event_id: message.event_id,
             });
             ui.close();
         }
         if !message.deleted {
-            for emoji in ["\u{1f44d}", "\u{1f602}", "\u{1f389}"] {
+            for (emoji, label) in [
+                ("\u{1f44d}", "+1"),
+                ("\u{1f602}", ":joy:"),
+                ("\u{1f389}", ":tada:"),
+            ] {
                 let mine = state
                     .identity
                     .map(|author| message.reacted_by(emoji, author))
                     .unwrap_or(false);
-                if ui.button(emoji).clicked() {
+                if ui.button(label).clicked() {
                     actions.push(Action::ToggleReaction {
                         guild_id: guild_of(state, message),
                         target: message.event_id,
@@ -688,14 +1299,14 @@ fn message_row(
                     ui.close();
                 }
             }
-            if is_self && ui.button("Edit").clicked() {
+            if is_self && ui.button("[edit]").clicked() {
                 actions.push(Action::BeginEdit {
                     event_id: message.event_id,
                     body: message.body.clone(),
                 });
                 ui.close();
             }
-            if is_self && ui.button("Delete").clicked() {
+            if is_self && ui.button("[delete]").clicked() {
                 actions.push(Action::DeleteMessage {
                     guild_id: guild_of(state, message),
                     target: message.event_id,
@@ -704,15 +1315,108 @@ fn message_row(
             }
         }
     });
+    response
+}
+
+fn message_hover_id(event_id: ovvc_core::EventId) -> egui::Id {
+    egui::Id::unique(("ovvc.message.hover", event_id))
+}
+
+/// A small deterministic identicon. The pattern is mirrored left to right so
+/// it reads as a tag rather than noise, and the author colour keeps the same
+/// person recognisable across channels.
+fn avatar_tile(
+    ui: &mut egui::Ui,
+    author: AuthorId,
+    color: Color32,
+    presence: PresenceStatus,
+    t: &theme::Palette,
+) -> egui::Response {
+    let size = t.avatar;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, t.input);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::ZERO,
+        Stroke::new(1.0, color.gamma_multiply(0.5)),
+        egui::StrokeKind::Inside,
+    );
+
+    let bits = identicon(author.as_bytes());
+    let pad = (size * 0.12).round().max(2.0);
+    let cell = (size - pad * 2.0) / 5.0;
+    for row in 0..5 {
+        for column in 0..3 {
+            if !bits[row * 3 + column] {
+                continue;
+            }
+            for x in [column, 4 - column] {
+                let cell_rect = egui::Rect::from_min_size(
+                    egui::pos2(
+                        rect.left() + pad + x as f32 * cell,
+                        rect.top() + pad + row as f32 * cell,
+                    ),
+                    egui::vec2((cell - 1.0).max(1.0), (cell - 1.0).max(1.0)),
+                );
+                painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, color);
+            }
+        }
+    }
+
+    // A presence pip in the corner, with a backing square so it stays legible
+    // over an identicon cell.
+    let pip = (size * 0.22).clamp(6.0, 11.0);
+    let pip_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - pip - 2.0, rect.bottom() - pip - 2.0),
+        egui::vec2(pip, pip),
+    );
+    painter.rect_filled(pip_rect.expand(1.0), egui::CornerRadius::ZERO, t.input);
+    painter.rect_filled(
+        pip_rect,
+        egui::CornerRadius::ZERO,
+        t.presence_color(presence),
+    );
+    response.on_hover_text(format!("{} [{}]", author, theme::presence_glyph(presence)))
+}
+
+/// Fifteen bits of stable noise from an author id, one per identicon cell in
+/// the left three columns of a five-cell-wide tile.
+fn identicon(seed: &[u8]) -> [bool; 15] {
+    let mut hash = 0x811c_9dc5u32;
+    for byte in seed {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let mut bits = [false; 15];
+    for bit in &mut bits {
+        hash ^= hash << 13;
+        hash ^= hash >> 17;
+        hash ^= hash << 5;
+        *bit = hash & 1 == 1;
+    }
+    if !bits.iter().any(|set| *set) {
+        bits[7] = true;
+    }
+    bits
 }
 
 /// The guild is implied by the selected channel for ordinary messages; a
 /// caller that has a guild id can use it directly.
+/// Size of an attachment as a short label, matching the terminal frontend's
+/// units so the two do not disagree about the same file.
+fn file_size(bytes: u64) -> String {
+    ovvc_core::human_size(bytes)
+}
+
 fn guild_of(state: &AppState, _message: &MessageView) -> GuildId {
     state.selected_guild.unwrap_or(GuildId([0; 32]))
 }
 
-fn render_body(ui: &mut egui::Ui, body: &str) {
+fn render_body(ui: &mut egui::Ui, body: &str, t: &theme::Palette) {
     let width = ui.available_width().max(80.0);
     for line in markdown::parse(body) {
         let mut job = LayoutJob::default();
@@ -720,47 +1424,52 @@ fn render_body(ui: &mut egui::Ui, body: &str) {
         for span in line.spans {
             let style = span.style;
             let mut format = TextFormat {
-                font_id: if style.code {
-                    FontId::new(14.0, FontFamily::Monospace)
-                } else {
-                    FontId::new(15.0, FontFamily::Proportional)
-                },
+                font_id: FontId::new(t.body, FontFamily::Monospace),
                 color: if style.link {
-                    Color32::from_rgb(0x00, 0xa8, 0xfc)
+                    t.cyan
                 } else if style.mention {
-                    theme::ACCENT
+                    t.accent
                 } else {
-                    theme::TEXT
+                    t.text
                 },
                 background: if style.code {
-                    theme::CODE_BG
+                    t.code_bg
                 } else {
                     Color32::TRANSPARENT
                 },
                 italics: style.italic,
                 underline: if style.link {
-                    Stroke::new(1.0, Color32::from_rgb(0x00, 0xa8, 0xfc))
+                    Stroke::new(1.0, t.cyan)
                 } else {
                     Stroke::NONE
                 },
                 strikethrough: if style.strike {
-                    Stroke::new(1.0, theme::MUTED)
+                    Stroke::new(1.0, t.muted)
                 } else {
                     Stroke::NONE
                 },
                 ..Default::default()
             };
             if style.bold {
-                // egui's default font family has no bold face. Wider tracking
-                // plus full brightness is the closest approximation that does
-                // not require shipping a second font.
-                format.extra_letter_spacing = 0.4;
-                format.color = Color32::WHITE;
+                // The bundled monospace face has no bold weight, so brightness
+                // and a little tracking stand in for it.
+                format.extra_letter_spacing = 0.3;
+                format.color = t.bright;
+            }
+            if style.spoiler {
+                // egui cannot reveal a span on hover inside one LayoutJob, so
+                // the text stays dimmed rather than pretending to hide it.
+                format.color = t.faint;
+                format.background = t.code_bg;
+            }
+            if style.channel {
+                format.color = t.cyan;
+                format.underline = Stroke::new(1.0, t.cyan);
             }
             job.append(&span.text, 0.0, format);
         }
         if job.text.is_empty() {
-            ui.add_space(4.0);
+            ui.add_space(3.0);
         } else {
             ui.add(egui::Label::new(job).wrap());
         }
@@ -769,12 +1478,18 @@ fn render_body(ui: &mut egui::Ui, body: &str) {
 
 // --- composer --------------------------------------------------------------
 
-fn draw_composer(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
+fn draw_composer(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
     egui::Panel::bottom("composer")
         .frame(
             egui::Frame::new()
-                .fill(theme::CHAT)
-                .inner_margin(egui::Margin::symmetric(16, 10)),
+                .fill(t.bg)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(12, 6)),
         )
         .show(ui, |ui| {
             let now = now_ms();
@@ -788,25 +1503,25 @@ fn draw_composer(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Acti
                     .map(|author| state.display_name(*author))
                     .collect();
                 let text = match names.len() {
-                    1 => format!("{} is typing...", names[0]),
-                    2 => format!("{} and {} are typing...", names[0], names[1]),
-                    _ => format!("{} others are typing...", names.len()),
+                    1 => format!("-- {} is typing", names[0]),
+                    2 => format!("-- {} and {} are typing", names[0], names[1]),
+                    _ => format!("-- {} others are typing", names.len()),
                 };
-                ui.label(RichText::new(text).size(11.0).color(theme::MUTED));
+                ui.label(RichText::new(text).size(11.0).color(t.muted));
             }
 
             if let Some((_, author, body)) = state.reply_to.clone() {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "Replying to {}: {}",
+                            "| re <{}>: {}",
                             state.display_name(author),
                             elide(&markdown::plain(&body), 70)
                         ))
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(t.muted),
                     );
-                    if ui.small_button("Cancel").clicked() {
+                    if ui.button("[x]").clicked() {
                         state.reply_to = None;
                     }
                 });
@@ -814,66 +1529,178 @@ fn draw_composer(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Acti
             if let Some((_, body)) = state.editing.clone() {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Editing: {}", elide(&body, 70)))
+                        RichText::new(format!("| edit: {}", elide(&body, 70)))
                             .size(11.0)
-                            .color(theme::YELLOW),
+                            .color(t.yellow),
                     );
-                    if ui.small_button("Cancel").clicked() {
+                    if ui.button("[x]").clicked() {
                         state.editing = None;
                         state.composer.clear();
                     }
                 });
             }
 
+            if !state.staged_attachments.is_empty() {
+                let staged: Vec<(String, u64)> = state
+                    .staged_attachments
+                    .iter()
+                    .map(|staged| (staged.attachment.name.clone(), staged.attachment.size))
+                    .collect();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                    for (index, (name, size)) in staged.into_iter().enumerate() {
+                        ui.label(
+                            RichText::new(format!("[file: {name}  {}]", file_size(size)))
+                                .size(11.0)
+                                .color(t.cyan),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("[x]").size(11.0).color(t.muted),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::ClearStagedAttachment { index });
+                        }
+                    }
+                });
+            }
+
             ui.horizontal(|ui| {
-                let width = (ui.available_width() - 90.0).max(120.0);
+                let open = state.attach_open;
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("[ attach ]")
+                                .size(11.0)
+                                .color(if open { t.bright } else { t.muted }),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("read a file and send it with the next message")
+                    .clicked()
+                {
+                    state.attach_open = !state.attach_open;
+                }
+                if state.attach_open {
+                    let width = (ui.available_width() - 64.0).max(120.0);
+                    let response = ui.add_sized(
+                        [width, 20.0],
+                        egui::TextEdit::singleline(&mut state.attach_path)
+                            .frame(field_frame(t))
+                            .hint_text("/path/to/file"),
+                    );
+                    let add = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("[ add ]").size(11.0).color(t.bright),
+                            )
+                            .frame(false),
+                        )
+                        .clicked();
+                    let entered = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let path = state.attach_path.trim().to_string();
+                    if (add || entered) && !path.is_empty() {
+                        actions.push(Action::StageAttachment {
+                            path: std::path::PathBuf::from(path),
+                        });
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(">").size(15.0).strong().color(t.accent));
+                let width = (ui.available_width() - 76.0).max(120.0);
                 let response = ui.add_sized(
-                    [width, 52.0],
+                    [width, 42.0],
                     egui::TextEdit::multiline(&mut state.composer)
-                        .hint_text("Message the channel")
-                        .desired_rows(2)
+                        .frame(field_frame(t))
+                        .hint_text("message")
+                        .desired_rows(1)
                         .desired_width(width),
                 );
                 let has_focus = response.has_focus();
+                if has_focus {
+                    let pasted = ui.input(|input| {
+                        input
+                            .events
+                            .iter()
+                            .filter_map(|event| match event {
+                                egui::Event::Paste(text) => Some(text.lines().count()),
+                                _ => None,
+                            })
+                            .max()
+                    });
+                    if let Some(lines) = pasted
+                        && lines > 3
+                    {
+                        state.notice = Some(format!(
+                            "pasted {lines} lines; enter sends the whole block, shift+enter adds a line"
+                        ));
+                    }
+                }
                 let send = ui.input(|input| {
                     has_focus && input.key_pressed(egui::Key::Enter) && !input.modifiers.shift
                 });
-                let clicked = ui
-                    .add(egui::Button::new(RichText::new("Send").strong()).fill(theme::ACCENT))
-                    .clicked();
+                let clicked = primary_button(ui, "[ send ]", t).clicked();
                 if send || clicked {
                     submit_composer(state, actions);
                 }
             });
             ui.label(
-                RichText::new("Enter sends, Shift+Enter makes a new line")
+                RichText::new("enter: send   shift+enter: newline")
                     .size(10.0)
-                    .color(theme::FAINT),
+                    .color(t.faint),
             );
         });
 }
 
+fn field_frame(t: &theme::Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(t.input)
+        .stroke(Stroke::new(1.0, t.border))
+        .inner_margin(egui::Margin::symmetric(6, 3))
+}
+
+fn primary_button(ui: &mut egui::Ui, label: &str, t: &theme::Palette) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(label).size(12.0).color(t.select_fg)).fill(t.select_bg))
+}
+
 fn submit_composer(state: &mut AppState, actions: &mut Vec<Action>) {
     let body = state.composer.trim().to_string();
-    if body.is_empty() {
-        return;
-    }
     let Some(guild_id) = state.selected_guild else {
         return;
     };
     let Some(channel_id) = state.selected_channel else {
         return;
     };
-    let mentions = state.mentions_in(&body);
+    // An edit replaces the text of an existing message, and attachments are
+    // fixed when a message is signed, so a staged file waits for the next new
+    // message instead of being silently dropped here.
     if let Some((target, _)) = state.editing.clone() {
+        if body.is_empty() {
+            return;
+        }
         actions.push(Action::EditMessage {
             guild_id,
             target,
             body,
         });
         state.editing = None;
-    } else {
-        let reply_to = state.reply_to.as_ref().map(|(event_id, _, _)| *event_id);
+        state.composer.clear();
+        return;
+    }
+    let attachments = state.staged_attachments.clone();
+    if body.is_empty() && attachments.is_empty() {
+        return;
+    }
+    let mentions = state.mentions_in(&body);
+    let reply_to = state.reply_to.as_ref().map(|(event_id, _, _)| *event_id);
+    if attachments.is_empty() {
         actions.push(Action::SendMessage {
             guild_id,
             channel_id,
@@ -881,42 +1708,90 @@ fn submit_composer(state: &mut AppState, actions: &mut Vec<Action>) {
             reply_to,
             mentions,
         });
-        state.reply_to = None;
+    } else {
+        // The chips stay until the daemon confirms the post, and the pending
+        // copy keyed by this send's id is what tells the reply handler which
+        // ones it may clear. A second send gets its own entry, so two posts in
+        // flight cannot clear each other's files.
+        let send_id = state.next_send_id;
+        state.next_send_id = state.next_send_id.wrapping_add(1);
+        state
+            .pending_attachments
+            .insert(send_id, attachments.clone());
+        actions.push(Action::SendRichMessage {
+            send_id,
+            guild_id,
+            channel_id,
+            body,
+            reply_to,
+            mentions,
+            attachments,
+        });
     }
+    state.reply_to = None;
     state.composer.clear();
 }
 
 // --- dialogs ---------------------------------------------------------------
 
-fn draw_dialogs(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<Action>) {
+fn draw_dialogs(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    // A profile target belongs to the profile dialog. Opening any other
+    // overlay from the top bar or a sidebar button replaces that dialog, so
+    // drop the target and its drafts before the new window draws.
+    if state.dialog != Dialog::Profile
+        && (state.profile_guild.is_some() || state.profile_author.is_some())
+    {
+        state.close_profile();
+    }
+    draw_wizard(ctx, state, actions, t);
     if state.dialog == Dialog::None {
         return;
     }
+    // Escape closes the overlay, checked before the window runs so a focused
+    // text field inside it cannot consume the key first. The profile dialog
+    // goes through `close_profile` so a reply still in flight is dropped.
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if state.dialog == Dialog::Profile {
+            state.close_profile();
+        } else {
+            state.dialog = Dialog::None;
+        }
+        return;
+    }
     let title = match state.dialog {
-        Dialog::CreateGuild => "Create a guild",
-        Dialog::CreateChannel => "Create a channel",
-        Dialog::Join => "Join a guild",
-        Dialog::Invite => "Invite people",
-        Dialog::Settings => "Settings",
+        Dialog::CreateGuild => "create commune",
+        Dialog::CreateChannel => "create channel",
+        Dialog::CreateCategory => "create category",
+        Dialog::ChannelSettings => "channel settings",
+        Dialog::Join => "join commune",
+        Dialog::Invite => "invite",
+        Dialog::Settings => "config",
+        Dialog::Profile => "profile",
         Dialog::None => return,
     };
     let mut open = true;
-    egui::Window::new(title)
+    egui::Window::new(format!("-- {title} --"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(420.0)
+        .default_width(match state.dialog {
+            Dialog::Settings => 540.0,
+            Dialog::Profile => 460.0,
+            _ => 420.0,
+        })
         .show(ctx, |ui| {
             match state.dialog {
                 Dialog::CreateGuild => {
-                    ui.label("Guild name");
-                    let response = ui.text_edit_singleline(&mut state.dialog_input);
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Create").strong())
-                                .fill(theme::ACCENT),
-                        )
-                        .clicked()
+                    ui.label(RichText::new("commune name").size(12.0).color(t.muted));
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut state.dialog_input).frame(field_frame(t)),
+                    );
+                    if primary_button(ui, "[ create ]", t).clicked()
                         || (response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                     {
@@ -927,14 +1802,16 @@ fn draw_dialogs(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<Act
                     }
                 }
                 Dialog::CreateChannel => {
-                    ui.label("Channel name");
-                    let response = ui.text_edit_singleline(&mut state.dialog_input);
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Create").strong())
-                                .fill(theme::ACCENT),
-                        )
-                        .clicked()
+                    ui.label(RichText::new("channel name").size(12.0).color(t.muted));
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut state.dialog_input).frame(field_frame(t)),
+                    );
+                    ui.add_space(4.0);
+                    kind_picker(ui, state, t);
+                    ui.add_space(4.0);
+                    category_picker(ui, state, t);
+                    ui.add_space(6.0);
+                    if primary_button(ui, "[ create ]", t).clicked()
                         || (response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                     {
@@ -942,24 +1819,133 @@ fn draw_dialogs(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<Act
                         if !name.is_empty()
                             && let Some(guild_id) = state.selected_guild
                         {
-                            actions.push(Action::CreateChannel { guild_id, name });
+                            actions.push(Action::CreateChannelIn {
+                                guild_id,
+                                name,
+                                kind: state.channel_kind,
+                                parent: state.channel_parent,
+                            });
+                        }
+                    }
+                    if matches!(
+                        state.channel_kind,
+                        ChannelKind::Voice | ChannelKind::Forum
+                    ) {
+                        ui.label(
+                            RichText::new(
+                                "voice and forum channels exist in the tree but have no call or thread UI yet",
+                            )
+                            .size(10.0)
+                            .color(t.faint),
+                        );
+                    }
+                }
+                Dialog::CreateCategory => {
+                    ui.label(RichText::new("category name").size(12.0).color(t.muted));
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut state.dialog_input).frame(field_frame(t)),
+                    );
+                    if primary_button(ui, "[ create ]", t).clicked()
+                        || (response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                    {
+                        let name = state.dialog_input.trim().to_string();
+                        if !name.is_empty()
+                            && let Some(guild_id) = state.selected_guild
+                        {
+                            actions.push(Action::CreateCategory { guild_id, name });
                         }
                     }
                 }
+                Dialog::ChannelSettings => {
+                    let Some(channel_id) = state.channel_target else {
+                        ui.label(RichText::new("no channel selected").color(t.faint));
+                        return;
+                    };
+                    let Some(channel) = state.channel_view(channel_id).cloned() else {
+                        ui.label(RichText::new("that channel no longer exists").color(t.faint));
+                        return;
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}  ({})",
+                            channel.kind.glyph(),
+                            channel.name,
+                            channel.kind.label()
+                        ))
+                        .size(12.0)
+                        .color(t.bright),
+                    );
+                    ui.label(
+                        RichText::new(format!("identity {}", channel.id))
+                            .size(10.0)
+                            .color(t.faint),
+                    );
+                    ui.separator();
+                    ui.label(RichText::new("name").size(12.0).color(t.muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.rename_input).frame(field_frame(t)),
+                    );
+                    ui.add_space(4.0);
+                    category_picker(ui, state, t);
+                    ui.add_space(4.0);
+                    let muted = state.is_muted_channel(channel_id);
+                    if ui
+                        .button(if muted {
+                            "[ unmute channel ]"
+                        } else {
+                            "[ mute channel ]"
+                        })
+                        .clicked()
+                    {
+                        let muted = !muted;
+                        state.set_channel_muted(channel_id, muted);
+                        actions.push(Action::SetChannelMuted {
+                            channel_id,
+                            muted,
+                        });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "[ apply ]", t).clicked()
+                            && let Some(guild_id) = state.selected_guild
+                        {
+                            let name = state.rename_input.trim().to_string();
+                            if !name.is_empty() && name != channel.name {
+                                actions.push(Action::RenameChannel {
+                                    guild_id,
+                                    channel_id,
+                                    name,
+                                });
+                            }
+                            if state.channel_parent != channel.parent {
+                                actions.push(Action::MoveChannel {
+                                    guild_id,
+                                    channel_id,
+                                    parent: state.channel_parent,
+                                });
+                            }
+                            state.dialog = Dialog::None;
+                        }
+                        if ui.button("[ close ]").clicked() {
+                            state.dialog = Dialog::None;
+                        }
+                    });
+                    ui.label(
+                        RichText::new("deleting a channel is not implemented; the log is append-only")
+                            .size(10.0)
+                            .color(t.faint),
+                    );
+                }
                 Dialog::Join => {
-                    ui.label("Paste an invite code");
+                    ui.label(RichText::new("paste an invite code").size(12.0).color(t.muted));
                     ui.add(
                         egui::TextEdit::multiline(&mut state.join_code)
+                            .frame(field_frame(t))
                             .desired_rows(3)
                             .desired_width(f32::INFINITY),
                     );
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Join").strong())
-                                .fill(theme::ACCENT),
-                        )
-                        .clicked()
-                    {
+                    if primary_button(ui, "[ join ]", t).clicked() {
                         let code = state.join_code.trim().to_string();
                         if !code.is_empty() {
                             actions.push(Action::JoinGuild { code });
@@ -970,17 +1956,25 @@ fn draw_dialogs(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<Act
                     if state.invite_code.is_empty() {
                         ui.label(
                             RichText::new(
-                                "An invite contains your current peer addresses. Create one, then send it out of band.",
+                                "an invite contains your current peer addresses, create one, then send it out of band",
                             )
-                            .size(12.0)
-                            .color(theme::MUTED),
+                            .size(11.0)
+                            .color(t.muted),
                         );
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Create invite").strong())
-                                    .fill(theme::ACCENT),
-                            )
-                            .clicked()
+                        let can_invite = state
+                            .selected_guild
+                            .is_some_and(|guild| state.can_invite(guild));
+                        if !can_invite {
+                            ui.label(
+                                RichText::new(
+                                    "no dialable address yet, so an invite would be dead on arrival: go online from settings > network first",
+                                )
+                                .size(10.0)
+                                .color(t.yellow),
+                            );
+                        }
+                        if primary_button(ui, "[ create invite ]", t).clicked()
+                            && can_invite
                             && let Some(guild_id) = state.selected_guild
                         {
                             actions.push(Action::CreateInvite { guild_id });
@@ -988,14 +1982,18 @@ fn draw_dialogs(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<Act
                     } else {
                         ui.add(
                             egui::TextEdit::multiline(&mut state.invite_code)
+                                .frame(field_frame(t))
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
                         );
                         ui.horizontal(|ui| {
-                            if ui.button("Copy").clicked() {
+                            if ui.button("[ copy ]").clicked() {
                                 ui.ctx().copy_text(state.invite_code.clone());
                             }
-                            if ui.button("Create another").clicked()
+                            if ui.button("[ create another ]").clicked()
+                                && state
+                                    .selected_guild
+                                    .is_some_and(|guild| state.can_invite(guild))
                                 && let Some(guild_id) = state.selected_guild
                             {
                                 actions.push(Action::CreateInvite { guild_id });
@@ -1003,64 +2001,909 @@ fn draw_dialogs(ctx: &egui::Context, state: &mut AppState, actions: &mut Vec<Act
                         });
                     }
                 }
-                Dialog::Settings => {
-                    ui.label(
-                        RichText::new(format!(
-                            "Daemon {}",
-                            state.daemon_version.as_deref().unwrap_or("unknown")
-                        ))
-                        .size(12.0)
-                        .color(theme::MUTED),
-                    );
-                    if let Some(identity) = state.identity {
-                        ui.label(
-                            RichText::new(format!("Identity {identity}"))
-                                .size(11.0)
-                                .color(theme::FAINT),
-                        );
-                    }
-                    if let Some(status) = &state.status {
-                        ui.label(
-                            RichText::new(format!(
-                                "Data {}",
-                                status.data_dir
-                            ))
-                            .size(11.0)
-                            .color(theme::FAINT),
-                        );
-                    }
-                    ui.separator();
-                    ui.label("Display name");
-                    ui.text_edit_singleline(&mut state.dialog_input);
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Save name").strong())
-                                .fill(theme::ACCENT),
-                        )
-                        .clicked()
-                        && let Some(guild_id) = state.selected_guild
-                    {
-                        let name = state.dialog_input.trim().to_string();
-                        if !name.is_empty() {
-                            actions.push(Action::SetDisplayName {
-                                guild_id,
-                                display_name: name,
-                            });
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Refresh connection").clicked() {
-                        actions.push(Action::Refresh);
-                    }
-                    if ui.button("Shut down daemon").clicked() {
-                        actions.push(Action::ShutdownDaemon);
-                    }
-                }
+                Dialog::Settings => settings_panel(ui, state, actions, t),
+                Dialog::Profile => profile_panel(ui, state, actions, t),
                 Dialog::None => {}
             }
         });
     if !open {
-        state.dialog = Dialog::None;
+        // The X follows the same path as Escape, so a profile reply still in
+        // flight is dropped rather than landing on a closed dialog.
+        if state.dialog == Dialog::Profile {
+            state.close_profile();
+        } else {
+            state.dialog = Dialog::None;
+        }
+    }
+}
+
+fn kind_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(RichText::new("kind").size(11.0).color(t.muted));
+        for kind in [
+            ChannelKind::Text,
+            ChannelKind::Announcement,
+            ChannelKind::Voice,
+            ChannelKind::Forum,
+        ] {
+            let mut button = egui::Button::new(
+                RichText::new(format!("[{} {}]", kind.glyph(), kind.label()))
+                    .size(11.0)
+                    .color(if state.channel_kind == kind {
+                        t.select_fg
+                    } else {
+                        t.muted
+                    }),
+            );
+            if state.channel_kind == kind {
+                button = button.fill(t.select_bg);
+            }
+            if ui.add(button).clicked() {
+                state.channel_kind = kind;
+            }
+        }
+    });
+}
+
+fn category_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
+    let categories = state.categories.clone();
+    let current = categories
+        .iter()
+        .find(|category| Some(category.id) == state.channel_parent)
+        .map(|category| category.name.clone())
+        .unwrap_or_else(|| "root".to_string());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(RichText::new("category").size(11.0).color(t.muted));
+        egui::ComboBox::from_id_salt("category-picker")
+            .selected_text(RichText::new(format!("-- {current} --")).size(11.0))
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(state.channel_parent.is_none(), "root")
+                    .clicked()
+                {
+                    state.channel_parent = None;
+                }
+                for category in &categories {
+                    if ui
+                        .selectable_label(state.channel_parent == Some(category.id), &category.name)
+                        .clicked()
+                    {
+                        state.channel_parent = Some(category.id);
+                    }
+                }
+            });
+    });
+}
+
+/// The built-in palettes as bracket buttons, used by the settings tab and the
+/// getting-started window so both offer the same list.
+///
+/// Switching repaints the whole window immediately: the palette lives in the
+/// egui context, and `theme::apply` reinstalls the style. The choice is written
+/// to `theme.toml`, so the next launch starts in the same one.
+fn theme_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
+    let current = theme::active(ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for preset in theme::Preset::all() {
+            let selected = current == *preset;
+            let mut button = egui::Button::new(
+                RichText::new(format!("[ {} ]", preset.label()))
+                    .size(11.0)
+                    .color(if selected { t.select_fg } else { t.text }),
+            );
+            if selected {
+                button = button.fill(t.select_bg);
+            }
+            if ui.add(button).on_hover_text(preset.description()).clicked() {
+                theme::apply(ui.ctx(), *preset);
+                if let Err(error) = theme::save_preset(*preset) {
+                    state.error = Some(format!("could not save the theme: {error:#}"));
+                }
+            }
+        }
+    });
+    ui.label(
+        RichText::new(current.description())
+            .size(10.0)
+            .color(t.muted),
+    );
+    ui.label(
+        RichText::new(format!(
+            "saved to {}",
+            theme::theme_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "the built-in palette".to_string())
+        ))
+        .size(10.0)
+        .color(t.faint),
+    );
+}
+
+/// The member profile window, including its edit mode for your own profile.
+///
+/// The read-only section shows the server-resolved fields; editing only turns
+/// about, pronouns and links into drafts. Nothing is sent until `[ save ]`
+/// validates and trims them, so a half-typed link stays local.
+fn profile_panel(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let Some(author) = state.profile_author else {
+        ui.label(RichText::new("no profile selected").size(12.0).color(t.faint));
+        return;
+    };
+    let is_self = state.is_self(author);
+    let fallback_name = state.display_name(author);
+    let profile = state.profile.clone();
+    let name = profile
+        .as_ref()
+        .map(|profile| profile.display_name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(fallback_name);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(if is_self {
+                format!("{name} (you)")
+            } else {
+                name
+            })
+            .size(14.0)
+            .strong()
+            .color(if is_self { t.accent } else { t.bright }),
+        );
+        ui.label(
+            RichText::new(format!("id {}", short_id(&author.to_string())))
+                .size(10.0)
+                .color(t.faint),
+        );
+    });
+
+    if let Some(profile) = &profile {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new(format!("joined {}", format_date(profile.joined_at)))
+                    .size(10.0)
+                    .color(t.muted),
+            );
+            ui.label(
+                RichText::new(format!("messages {}", profile.message_count))
+                    .size(10.0)
+                    .color(t.muted),
+            );
+            if profile.last_activity > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "last activity {} {}",
+                        format_date(profile.last_activity),
+                        format_time(profile.last_activity)
+                    ))
+                    .size(10.0)
+                    .color(t.muted),
+                );
+            } else {
+                ui.label(
+                    RichText::new("last activity never")
+                        .size(10.0)
+                        .color(t.faint),
+                );
+            }
+        });
+        if profile.updated_at == 0 {
+            ui.label(
+                RichText::new("this profile has never been published")
+                    .size(10.0)
+                    .color(t.faint),
+            );
+        }
+    } else if state.profile_loading || state.profile_stale {
+        ui.label(
+            RichText::new("-- loading profile --")
+                .size(12.0)
+                .color(t.muted),
+        );
+    } else {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("-- profile unavailable --")
+                    .size(12.0)
+                    .color(t.yellow),
+            );
+            if ui.button("[ retry ]").clicked() {
+                state.profile_stale = true;
+            }
+        });
+    }
+
+    ui.separator();
+
+    if state.profile_editing {
+        ui.label(RichText::new("about").size(12.0).color(t.muted));
+        ui.add(
+            egui::TextEdit::multiline(&mut state.profile_about)
+                .frame(field_frame(t))
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .hint_text("a short introduction"),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("pronouns").size(12.0).color(t.muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.profile_pronouns)
+                    .frame(field_frame(t))
+                    .desired_width(180.0)
+                    .hint_text("they/them"),
+            );
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("links (one http(s) link per line)")
+                .size(12.0)
+                .color(t.muted),
+        );
+        ui.add(
+            egui::TextEdit::multiline(&mut state.profile_links)
+                .frame(field_frame(t))
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text("https://example.com"),
+        );
+        ui.label(
+            RichText::new(format!(
+                "about {} / {MAX_PROFILE_ABOUT_BYTES} bytes, up to {MAX_PROFILE_LINKS} links of {MAX_PROFILE_LINK_BYTES} bytes",
+                state.profile_about.len()
+            ))
+            .size(10.0)
+            .color(t.faint),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let saving = state.profile_saving;
+            let save = if saving {
+                ui.add_enabled(
+                    false,
+                    egui::Button::new(
+                        RichText::new("[ saving... ]").size(12.0).color(t.muted),
+                    ),
+                )
+            } else {
+                primary_button(ui, "[ save ]", t)
+            };
+            if save.clicked() {
+                match state.profile_save_request() {
+                    Ok(action) => {
+                        state.profile_saving = true;
+                        actions.push(action);
+                    }
+                    // The daemon validates again; this first pass keeps a
+                    // half-typed field from ever leaving the window.
+                    Err(problem) => state.error = Some(problem),
+                }
+            }
+            if ui.button("[ cancel ]").clicked() {
+                state.cancel_profile_edit();
+            }
+        });
+        return;
+    }
+
+    if let Some(profile) = &profile {
+        section_header(ui, "about", t);
+        if profile.about.trim().is_empty() {
+            ui.label(RichText::new("(no about)").size(12.0).color(t.faint));
+        } else {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(profile.about.clone())
+                        .size(t.body)
+                        .color(t.text),
+                )
+                .wrap(),
+            );
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("pronouns").size(11.0).color(t.muted));
+            ui.label(
+                RichText::new(if profile.pronouns.trim().is_empty() {
+                    "(none)".to_string()
+                } else {
+                    profile.pronouns.clone()
+                })
+                .size(11.0)
+                .color(t.bright),
+            );
+        });
+        section_header(ui, "links", t);
+        if profile.links.is_empty() {
+            ui.label(RichText::new("(none)").size(11.0).color(t.faint));
+        } else {
+            // This frontend has no link-opening helper, so links are shown as
+            // text instead of shelling out to a browser.
+            for link in &profile.links {
+                ui.add(
+                    egui::Label::new(RichText::new(link.clone()).size(11.0).color(t.cyan)).wrap(),
+                );
+            }
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if is_self {
+            let can_edit = profile.is_some();
+            if ui
+                .add_enabled(
+                    can_edit,
+                    egui::Button::new(
+                        RichText::new("[ edit profile ]")
+                            .size(12.0)
+                            .color(if can_edit { t.bright } else { t.faint }),
+                    ),
+                )
+                .clicked()
+            {
+                state.begin_profile_edit();
+            }
+        } else {
+            let context = state.profile_guild.or(state.selected_guild);
+            if let Some(context) = context {
+                let opening = state.dm_opening == Some(author);
+                let label = if opening {
+                    "[ opening... ]"
+                } else {
+                    "[ message ]"
+                };
+                if ui
+                    .add_enabled(
+                        !opening,
+                        egui::Button::new(
+                            RichText::new(label)
+                                .size(12.0)
+                                .color(if opening { t.muted } else { t.bright }),
+                        ),
+                    )
+                    .clicked()
+                {
+                    state.dm_opening = Some(author);
+                    actions.push(Action::OpenDirectMessage {
+                        context,
+                        peer: author,
+                    });
+                }
+            }
+        }
+        if ui.button("[ close ]").clicked() {
+            state.close_profile();
+        }
+    });
+}
+
+fn settings_panel(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for tab in SettingsTab::ALL {
+            let mut button = egui::Button::new(
+                RichText::new(format!("[{}]", tab.label()))
+                    .size(11.0)
+                    .color(if state.settings_tab == tab {
+                        t.select_fg
+                    } else {
+                        t.muted
+                    }),
+            );
+            if state.settings_tab == tab {
+                button = button.fill(t.select_bg);
+            }
+            if ui.add(button).clicked() {
+                state.settings_tab = tab;
+            }
+        }
+    });
+    ui.separator();
+    match state.settings_tab {
+        SettingsTab::Profile => {
+            ui.label(RichText::new("display name").size(12.0).color(t.muted));
+            ui.add(egui::TextEdit::singleline(&mut state.dialog_input).frame(field_frame(t)));
+            if primary_button(ui, "[ save name ]", t).clicked()
+                && let Some(guild_id) = state.selected_guild
+            {
+                let name = state.dialog_input.trim().to_string();
+                if !name.is_empty() {
+                    actions.push(Action::SetDisplayName {
+                        guild_id,
+                        display_name: name,
+                    });
+                }
+            }
+            ui.label(
+                RichText::new("the display name is per commune and is signed into the log")
+                    .size(10.0)
+                    .color(t.faint),
+            );
+            ui.add_space(6.0);
+            ui.label(RichText::new("presence").size(12.0).color(t.muted));
+            ui.horizontal_wrapped(|ui| {
+                for status in [
+                    PresenceStatus::Online,
+                    PresenceStatus::Away,
+                    PresenceStatus::DoNotDisturb,
+                    PresenceStatus::Offline,
+                ] {
+                    let marker = if status == state.own_presence {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    if ui
+                        .button(format!("{marker} {}", presence_label(status)))
+                        .clicked()
+                        && let Some(guild_id) = state.selected_guild
+                    {
+                        state.own_presence = status;
+                        actions.push(Action::SetPresence { guild_id, status });
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            if let Some(identity) = state.identity {
+                ui.label(
+                    RichText::new(format!("identity {identity}"))
+                        .size(10.0)
+                        .color(t.faint),
+                );
+            }
+            if let Some(key) = &state.public_key_hex {
+                ui.label(
+                    RichText::new(format!("public key {}", elide(key, 40)))
+                        .size(10.0)
+                        .color(t.faint),
+                );
+            }
+        }
+        SettingsTab::Notifications => {
+            if ui
+                .checkbox(
+                    &mut state.notification_settings.desktop,
+                    "desktop notifications",
+                )
+                .changed()
+            {
+                actions.push(Action::SetDesktopNotifications(
+                    state.notification_settings.desktop,
+                ));
+            }
+            if ui
+                .checkbox(&mut state.notification_settings.dnd, "do not disturb")
+                .changed()
+            {
+                actions.push(Action::SetDoNotDisturb(state.notification_settings.dnd));
+            }
+            ui.label(
+                RichText::new(
+                    "dnd and quiet hours suppress in-app alerts as well as desktop popups",
+                )
+                .size(10.0)
+                .color(t.faint),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("quiet hours (UTC, HH:MM)")
+                    .size(12.0)
+                    .color(t.muted),
+            );
+            ui.horizontal(|ui| {
+                let start = ui.add(
+                    egui::TextEdit::singleline(&mut state.quiet_start)
+                        .frame(field_frame(t))
+                        .desired_width(64.0)
+                        .hint_text("22:00"),
+                );
+                ui.label(RichText::new("to").size(11.0).color(t.muted));
+                let end = ui.add(
+                    egui::TextEdit::singleline(&mut state.quiet_end)
+                        .frame(field_frame(t))
+                        .desired_width(64.0)
+                        .hint_text("07:00"),
+                );
+                if (start.changed() || end.changed()) && state.commit_quiet_hours() {
+                    actions.push(Action::SetQuietHours(
+                        state.notification_settings.quiet_hours,
+                    ));
+                }
+            });
+            ui.label(
+                RichText::new("the daemon has no timezone database, so this window is UTC")
+                    .size(10.0)
+                    .color(t.faint),
+            );
+            ui.add_space(6.0);
+            if let Some(guild_id) = state.selected_guild {
+                let muted = state.is_muted_guild(guild_id);
+                if ui
+                    .button(if muted {
+                        "[ unmute this commune ]"
+                    } else {
+                        "[ mute this commune ]"
+                    })
+                    .clicked()
+                {
+                    let muted = !muted;
+                    state.set_guild_muted(guild_id, muted);
+                    actions.push(Action::SetGuildMuted { guild_id, muted });
+                }
+            }
+            if !state.notification_settings.muted_channels.is_empty() {
+                ui.add_space(4.0);
+                section_header(ui, "muted channels", t);
+                let muted = state.notification_settings.muted_channels.clone();
+                for channel_id in muted {
+                    let name = state
+                        .channel_view(channel_id)
+                        .map(|channel| format!("{} {}", channel.kind.glyph(), channel.name))
+                        .unwrap_or_else(|| channel_id.short().to_string());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name).size(11.0).color(t.muted));
+                        if ui.button("[ unmute ]").clicked() {
+                            state.set_channel_muted(channel_id, false);
+                            actions.push(Action::SetChannelMuted {
+                                channel_id,
+                                muted: false,
+                            });
+                        }
+                    });
+                }
+            }
+        }
+        SettingsTab::Appearance => {
+            let mut members = state.show_members;
+            if ui.checkbox(&mut members, "member panel").changed() {
+                state.show_members = members;
+            }
+            section_header(ui, "theme", t);
+            theme_picker(ui, state, t);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("one monospace face, reverse-video selection, brackets over glyphs")
+                    .size(10.0)
+                    .color(t.faint),
+            );
+        }
+        SettingsTab::Network => {
+            ui.label(
+                RichText::new(format!(
+                    "daemon {}",
+                    state.daemon_version.as_deref().unwrap_or("unknown")
+                ))
+                .size(11.0)
+                .color(t.muted),
+            );
+            if let Some(status) = &state.status {
+                ui.label(
+                    RichText::new(format!("data {}", status.data_dir))
+                        .size(10.0)
+                        .color(t.faint),
+                );
+            }
+            let selected = state.selected_guild;
+            let online = selected.is_some_and(|guild| state.is_online(guild));
+            section_header(ui, "listen", t);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.network_listen)
+                    .desired_width(300.0)
+                    .frame(field_frame(t)),
+            );
+            section_header(ui, "dial", t);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.network_dial)
+                    .hint_text("optional, for a peer that cannot be discovered")
+                    .desired_width(300.0)
+                    .frame(field_frame(t)),
+            );
+            ui.label(
+                RichText::new(
+                    "space separated addresses; /ip4/0.0.0.0/tcp/0 lets the OS pick a port, and peers on the same LAN also find each other over mDNS",
+                )
+                .size(10.0)
+                .color(t.faint),
+            );
+            ui.horizontal(|ui| match selected {
+                None => {
+                    ui.label(
+                        RichText::new("create or join a commune before going online")
+                            .size(10.0)
+                            .color(t.yellow),
+                    );
+                }
+                Some(guild_id) if online => {
+                    ui.label(RichText::new("net:online").size(11.0).color(t.green));
+                    if ui.button("[ go offline ]").clicked() {
+                        actions.push(Action::Disconnect { guild_id });
+                    }
+                }
+                Some(guild_id) => {
+                    ui.label(RichText::new("net:offline").size(11.0).color(t.red));
+                    if ui.button("[ go online ]").clicked() {
+                        actions.push(Action::Connect { guild_id });
+                    }
+                }
+            });
+            if let Some(connection) = &state.connection {
+                section_header(ui, "listen addresses", t);
+                if connection.listen_addresses.is_empty() {
+                    ui.label(RichText::new("(none yet)").size(10.0).color(t.faint));
+                }
+                for address in &connection.listen_addresses {
+                    ui.label(RichText::new(address).size(10.0).color(t.muted));
+                }
+                section_header(ui, "peers", t);
+                if connection.peers.is_empty() {
+                    ui.label(RichText::new("(none yet)").size(10.0).color(t.faint));
+                }
+                for peer in &connection.peers {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}",
+                            if peer.connected { "*" } else { "-" },
+                            peer.peer
+                        ))
+                        .size(10.0)
+                        .color(if peer.connected {
+                            t.text
+                        } else {
+                            t.faint
+                        }),
+                    );
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "relay-only mode and hiding your IP are not implemented; peers dial the addresses above",
+                )
+                .size(10.0)
+                .color(t.yellow),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("[ refresh ]").clicked() {
+                    actions.push(Action::Refresh);
+                }
+                if ui.button("[ shutdown daemon ]").clicked() {
+                    actions.push(Action::ShutdownDaemon);
+                }
+            });
+        }
+        SettingsTab::About => {
+            ui.label(
+                RichText::new("ovvc // a terminal for peers")
+                    .size(13.0)
+                    .color(t.bright),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "daemon {}",
+                    state.daemon_version.as_deref().unwrap_or("unknown")
+                ))
+                .size(11.0)
+                .color(t.muted),
+            );
+            ui.label(
+                RichText::new(
+                    "signed append-only log, per-commune lamport clocks, libp2p transport",
+                )
+                .size(10.0)
+                .color(t.faint),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "voice, forums, media playback and moderation have no backing yet; the UI shows them as placeholders",
+                )
+                .size(10.0)
+                .color(t.faint),
+            );
+        }
+    }
+}
+
+fn draw_wizard(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let Some(step) = state.wizard_step else {
+        return;
+    };
+    let mut open = true;
+    egui::Window::new("-- getting started --")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(520.0)
+        .show(ctx, |ui| {
+            match step {
+                WizardStep::Welcome => {
+                    ui.label(RichText::new("ovvc").size(22.0).strong().color(t.accent));
+                    ui.label(
+                        RichText::new("a terminal for peers")
+                            .size(12.0)
+                            .color(t.faint),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "you hold your own identity, and every commune you join keeps a signed log on your machine",
+                        )
+                        .size(11.0)
+                        .color(t.text),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "this window sets up a display name and walks through the privacy options before you create or join a commune; the options that have no backing say so",
+                        )
+                        .size(11.0)
+                        .color(t.muted),
+                    );
+                    ui.add_space(10.0);
+                    section_header(ui, "theme", t);
+                    theme_picker(ui, state, t);
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "[ begin ]", t).clicked() {
+                            state.wizard_step = Some(WizardStep::Profile);
+                        }
+                        if ui.button("[ skip ]").clicked() {
+                            actions.push(Action::FinishWizard);
+                        }
+                    });
+                }
+                WizardStep::Profile => {
+                    section_header(ui, "profile", t);
+                    ui.label(RichText::new("display name").size(12.0).color(t.muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.wizard_name).frame(field_frame(t)),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "the name is stored per commune, signed into the log, and shown instead of your key",
+                        )
+                        .size(10.0)
+                        .color(t.faint),
+                    );
+                    if let Some(identity) = state.identity {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "your identity: {}",
+                                elide(&identity.to_string(), 24)
+                            ))
+                            .size(10.0)
+                            .color(t.faint),
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("[ back ]").clicked() {
+                            state.wizard_step = Some(WizardStep::Welcome);
+                        }
+                        if primary_button(ui, "[ next ]", t).clicked() {
+                            state.wizard_step = Some(WizardStep::Privacy);
+                        }
+                    });
+                }
+                WizardStep::Privacy => {
+                    section_header(ui, "privacy and security", t);
+                    ui.checkbox(&mut state.privacy.hide_ip, "hide my IP from peers");
+                    ui.label(
+                        RichText::new(
+                            "no backing yet: the daemon advertises and dials direct addresses",
+                        )
+                        .size(10.0)
+                        .color(t.yellow),
+                    );
+                    ui.checkbox(&mut state.privacy.relay_only, "relay only");
+                    ui.label(
+                        RichText::new(
+                            "no relay service exists yet and this choice is not saved past this window; the daemon always dials direct",
+                        )
+                        .size(10.0)
+                        .color(t.yellow),
+                    );
+                    ui.checkbox(
+                        &mut state.privacy.discoverable,
+                        "let commune members see my presence",
+                    );
+                    ui.label(
+                        RichText::new(
+                            "not saved yet: presence is shown to commune members regardless of this box",
+                        )
+                        .size(10.0)
+                        .color(t.faint),
+                    );
+                    ui.checkbox(
+                        &mut state.privacy.telemetry,
+                        "send anonymous usage data",
+                    );
+                    ui.label(
+                        RichText::new("ovvc collects no telemetry; this toggle is a placeholder")
+                            .size(10.0)
+                            .color(t.faint),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("block list: not implemented yet, no one can be blocked from here")
+                            .size(10.0)
+                            .color(t.faint),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "invite policy: invites are bearer codes, so anyone holding one can join",
+                        )
+                        .size(10.0)
+                        .color(t.faint),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("[ back ]").clicked() {
+                            state.wizard_step = Some(WizardStep::Profile);
+                        }
+                        if primary_button(ui, "[ next ]", t).clicked() {
+                            state.wizard_step = Some(WizardStep::Done);
+                        }
+                    });
+                }
+                WizardStep::Done => {
+                    section_header(ui, "ready", t);
+                    let name = state.wizard_name.trim();
+                    ui.label(
+                        RichText::new(if name.is_empty() {
+                            "no display name set".to_string()
+                        } else {
+                            format!("display name: {name}")
+                        })
+                        .size(11.0)
+                        .color(t.text),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "the name is applied to the first commune you open; you can change it per commune later",
+                        )
+                        .size(10.0)
+                        .color(t.faint),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if primary_button(ui, "[ create commune ]", t).clicked() {
+                            actions.push(Action::FinishWizard);
+                            state.dialog_input.clear();
+                            state.dialog = Dialog::CreateGuild;
+                        }
+                        if ui.button("[ join with an invite ]").clicked() {
+                            actions.push(Action::FinishWizard);
+                            state.dialog_input.clear();
+                            state.dialog = Dialog::Join;
+                        }
+                        if ui.button("[ finish ]").clicked() {
+                            actions.push(Action::FinishWizard);
+                        }
+                    });
+                }
+            }
+        });
+    if !open {
+        actions.push(Action::FinishWizard);
     }
 }
 
@@ -1075,6 +2918,20 @@ fn elide(text: &str, max: usize) -> String {
     out
 }
 
+/// The bundled monospace faces have no emoji glyphs, so the common reactions
+/// fall back to their IRC shortcode. Exotic emoji still render as tofu, which
+/// is no worse than any other terminal.
+fn reaction_label(emoji: &str) -> String {
+    match emoji {
+        "\u{1f44d}" => "+1".to_string(),
+        "\u{1f44e}" => "-1".to_string(),
+        "\u{1f602}" => ":joy:".to_string(),
+        "\u{1f389}" => ":tada:".to_string(),
+        "\u{2764}\u{fe0f}" | "\u{2764}" => "<3".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn format_time(timestamp: u64) -> String {
     match time::OffsetDateTime::from_unix_timestamp(timestamp as i64) {
         Ok(time) => {
@@ -1085,8 +2942,59 @@ fn format_time(timestamp: u64) -> String {
     }
 }
 
+/// The date part of the transcript's day rules. UTC on purpose: every peer
+/// sees the same rule for the same signed timestamp.
+fn format_date(timestamp: u64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(timestamp as i64) {
+        Ok(time) => format!(
+            "{:04}-{:02}-{:02}",
+            time.year(),
+            u8::from(time.month()),
+            time.day()
+        ),
+        Err(_) => "---- -- --".to_string(),
+    }
+}
+
+fn day_rule(ui: &mut egui::Ui, day: &str, t: &theme::Palette) {
+    ui.add_space(5.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let side = ((ui.available_width() - 96.0) / 2.0).max(6.0);
+        let (left, _) = ui.allocate_exact_size(egui::vec2(side, 1.0), Sense::hover());
+        ui.painter()
+            .hline(left.x_range(), left.center().y, Stroke::new(1.0, t.border));
+        ui.label(RichText::new(day).size(t.small).color(t.faint));
+        let (right, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+        if right.width() > 2.0 {
+            ui.painter().hline(
+                right.x_range(),
+                right.center().y,
+                Stroke::new(1.0, t.border),
+            );
+        }
+    });
+    ui.add_space(4.0);
+}
+
+fn new_messages_rule(ui: &mut egui::Ui, t: &theme::Palette) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new("new messages").size(t.small).color(t.yellow));
+        let (line, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+        if line.width() > 2.0 {
+            ui.painter()
+                .hline(line.x_range(), line.center().y, Stroke::new(1.0, t.yellow));
+        }
+    });
+    ui.add_space(4.0);
+}
+
 /// Present so tests can build a minimal state and a caller can see the full
-/// palette in one place.
+/// palette in one place. The UI itself uses the installed palette.
 pub fn author_color(author: AuthorId) -> Color32 {
-    theme::avatar_color(author.as_bytes())
+    theme::Palette::default().author_color(author.as_bytes())
 }

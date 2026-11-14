@@ -13,6 +13,9 @@ pub mod state;
 
 #[cfg(feature = "desktop")]
 pub mod app;
+/// Deterministic interaction fuzzer for the window, compiled only for tests.
+#[cfg(all(test, feature = "desktop"))]
+mod fuzz;
 #[cfg(feature = "ui")]
 pub mod bridge;
 #[cfg(feature = "ui")]
