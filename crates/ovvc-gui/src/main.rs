@@ -12,7 +12,7 @@ mod main {
     use ovvc_ipc::{default_data_dir, default_socket_path};
 
     #[derive(Debug, Parser)]
-    #[command(name = "ovvc-gui", about = "Desktop client for ovvc")]
+    #[command(name = "ovvc-gui", version, about = "Desktop client for ovvc")]
     struct Args {
         /// Data directory used by the daemon. The GUI never opens the store.
         #[arg(long, env = "OVVC_DATA_DIR")]

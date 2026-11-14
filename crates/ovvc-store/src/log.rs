@@ -613,12 +613,255 @@ fn validate_header(file: &mut File, path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::crc32c;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    use ovvc_core::error::CoreError;
+    use ovvc_core::model::{ChannelId, EVENT_VERSION, EventBody, EventKind, GuildId, SignedEvent};
+    use ovvc_core::{Identity, SyncCursor};
+
+    use super::*;
+    use crate::StoreError;
 
     /// The standard CRC32C check value; catches a wrong polynomial or reflection.
     #[test]
     fn crc32c_matches_the_standard_check_value() {
         assert_eq!(crc32c(b"123456789"), 0xe306_9283);
         assert_eq!(crc32c(b""), 0);
+    }
+
+    fn signed(body: &str) -> SignedEvent {
+        let identity = Identity::from_seed([7u8; 32]);
+        identity
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id: GuildId([1u8; 32]),
+                channel_id: Some(ChannelId([2u8; 16])),
+                author: identity.author_id(),
+                seq: 1,
+                lamport: 1,
+                timestamp: 0,
+                prev: None,
+                kind: EventKind::Message {
+                    body: body.to_string(),
+                },
+            })
+            .unwrap()
+    }
+
+    fn guild_dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn record_headers_distinguish_legacy_and_checksummed_records() {
+        let legacy = RecordHeader::decode(9);
+        assert_eq!(legacy.len, 9);
+        assert!(!legacy.checksummed);
+        assert_eq!(legacy.record_len(), 4 + 9);
+
+        let raw = u32::from_le_bytes(RecordHeader::encode(9));
+        let flagged = RecordHeader::decode(raw);
+        assert_eq!(flagged.len, 9);
+        assert!(flagged.checksummed);
+        assert_eq!(flagged.record_len(), 4 + 9 + RECORD_CRC_LEN);
+    }
+
+    #[test]
+    fn event_locations_roundtrip_through_eight_bytes() {
+        let location = EventLocation {
+            segment: 3,
+            offset: 4,
+            len: 17,
+        };
+        let bytes = location.to_bytes();
+        assert_eq!(EventLocation::from_bytes(&bytes).unwrap(), location);
+        let error = EventLocation::from_bytes(&bytes[..15]).unwrap_err();
+        assert!(matches!(error, StoreError::Core(CoreError::InvalidInput(ref m)) if m.contains("16 bytes")));
+    }
+
+    #[test]
+    fn append_and_read_roundtrip_and_reopen_continues_the_segment() {
+        let dir = guild_dir();
+        let event = signed("hello");
+        let payload = event.to_bytes().unwrap();
+
+        let mut log = AppendLog::open(dir.path()).unwrap();
+        let first = log.append(&payload).unwrap();
+        assert_eq!(first.segment, 1);
+        assert_eq!(first.offset, SEGMENT_HEADER_LEN + 4);
+        assert_eq!(first.len, payload.len() as u32);
+        assert_eq!(read_event(dir.path(), first).unwrap().body, event.body);
+        drop(log);
+
+        let mut reopened = AppendLog::open(dir.path()).unwrap();
+        let second = reopened.append(&payload).unwrap();
+        assert!(second.offset > first.offset);
+        assert_eq!(read_event(dir.path(), second).unwrap().body, event.body);
+    }
+
+    #[test]
+    fn append_rejects_an_oversized_record() {
+        let dir = guild_dir();
+        let mut log = AppendLog::open(dir.path()).unwrap();
+        let bytes = vec![0u8; MAX_RECORD_BYTES as usize + 1];
+        let error = log.append(&bytes).unwrap_err();
+        assert!(matches!(error, StoreError::Core(CoreError::EventTooLarge(_))));
+    }
+
+    #[test]
+    fn read_event_rejects_impossible_indexes() {
+        let dir = guild_dir();
+        let event = signed("hello");
+        let mut log = AppendLog::open(dir.path()).unwrap();
+        let location = log.append(&event.to_bytes().unwrap()).unwrap();
+
+        let missing = read_event(dir.path(), EventLocation { offset: 2, ..location }).unwrap_err();
+        assert!(matches!(missing, StoreError::Core(CoreError::CorruptLog { .. })));
+
+        let oversized = read_event(
+            dir.path(),
+            EventLocation {
+                len: MAX_RECORD_BYTES as u32 + 1,
+                ..location
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(oversized, StoreError::Core(CoreError::CorruptLog { .. })));
+
+        let mismatch = read_event(
+            dir.path(),
+            EventLocation {
+                len: location.len + 1,
+                ..location
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(mismatch, StoreError::Core(CoreError::CorruptLog { .. })));
+    }
+
+    #[test]
+    fn read_event_detects_a_corrupt_checksum() {
+        let dir = guild_dir();
+        let event = signed("hello");
+        let mut log = AppendLog::open(dir.path()).unwrap();
+        let location = log.append(&event.to_bytes().unwrap()).unwrap();
+        drop(log);
+
+        let path = segment_path(&dir.path().join("events"), location.segment);
+        let mut file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::Start(location.offset + 1)).unwrap();
+        let mut byte = [0u8; 1];
+        file.read_exact(&mut byte).unwrap();
+        file.seek(SeekFrom::Start(location.offset + 1)).unwrap();
+        file.write_all(&[byte[0] ^ 0xFF]).unwrap();
+        file.sync_all().unwrap();
+
+        let error = read_event(dir.path(), location).unwrap_err();
+        assert!(matches!(error, StoreError::Core(CoreError::CorruptLog { .. })));
+    }
+
+    #[test]
+    fn scanning_reports_events_and_tolerates_a_torn_tail() {
+        let dir = guild_dir();
+        let event = signed("hello");
+        let mut log = AppendLog::open(dir.path()).unwrap();
+        log.append(&event.to_bytes().unwrap()).unwrap();
+        drop(log);
+
+        let path = segment_path(&dir.path().join("events"), 1);
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(&[0xAA, 0xBB, 0xCC]).unwrap();
+
+        let mut seen = Vec::new();
+        scan_guild_streaming(dir.path(), true, |location, event| {
+            seen.push((location, event));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1.body, event.body);
+
+        // Reopening repairs the torn tail, and the next append starts cleanly.
+        let mut repaired = AppendLog::open(dir.path()).unwrap();
+        let second = repaired.append(&event.to_bytes().unwrap()).unwrap();
+        assert_eq!(read_event(dir.path(), second).unwrap().body, event.body);
+    }
+
+    #[test]
+    fn a_missing_events_directory_scans_as_empty() {
+        let dir = guild_dir();
+        let mut calls = 0;
+        scan_guild_streaming(dir.path(), false, |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn a_bad_segment_magic_is_corruption() {
+        let dir = guild_dir();
+        let events = dir.path().join("events");
+        fs::create_dir_all(&events).unwrap();
+        fs::write(segment_path(&events, 1), b"NOTOVVC!").unwrap();
+        let error = scan_guild_streaming(dir.path(), false, |_, _| Ok(())).unwrap_err();
+        assert!(matches!(error, StoreError::Core(CoreError::CorruptLog { .. })));
+    }
+
+    #[test]
+    fn a_header_only_last_segment_is_repaired() {
+        let dir = guild_dir();
+        let events = dir.path().join("events");
+        fs::create_dir_all(&events).unwrap();
+        fs::write(segment_path(&events, 1), b"OVV").unwrap();
+        let mut log = AppendLog::open(dir.path()).unwrap();
+        let event = signed("hello");
+        let location = log.append(&event.to_bytes().unwrap()).unwrap();
+        assert_eq!(read_event(dir.path(), location).unwrap().body, event.body);
+    }
+
+    #[test]
+    fn list_segments_rejects_non_canonical_names_and_directories() {
+        let dir = guild_dir();
+        let events = dir.path().join("events");
+        fs::create_dir_all(&events).unwrap();
+
+        fs::write(events.join("1.seg"), SEGMENT_MAGIC).unwrap();
+        assert!(list_segments(&events).is_err());
+        fs::remove_file(events.join("1.seg")).unwrap();
+
+        fs::write(events.join("00000000.seg"), SEGMENT_MAGIC).unwrap();
+        assert!(list_segments(&events).is_err());
+        fs::remove_file(events.join("00000000.seg")).unwrap();
+
+        fs::create_dir(events.join("00000001.seg")).unwrap();
+        assert!(list_segments(&events).is_err());
+        fs::remove_dir(events.join("00000001.seg")).unwrap();
+
+        fs::write(events.join("notes.txt"), b"ignored").unwrap();
+        assert!(list_segments(&events).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_segment_is_refused() {
+        let dir = guild_dir();
+        let events = dir.path().join("events");
+        fs::create_dir_all(&events).unwrap();
+        let real = dir.path().join("outside");
+        fs::write(&real, SEGMENT_MAGIC).unwrap();
+        std::os::unix::fs::symlink(&real, segment_path(&events, 1)).unwrap();
+        assert!(AppendLog::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn sync_cursor_roundtrip_from_a_stored_event() {
+        let event = signed("hello");
+        let cursor = SyncCursor::after(&event).unwrap();
+        assert_eq!(cursor.lamport, 1);
+        assert_eq!(cursor.event_id, Some(event.id().unwrap()));
     }
 }

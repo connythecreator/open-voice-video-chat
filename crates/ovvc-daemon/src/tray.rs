@@ -229,6 +229,47 @@ mod enabled {
             activate(&mut tray);
             assert!(*shutdown.borrow_and_update());
         }
+
+        #[test]
+        fn the_tray_advertises_the_daemon_identity() {
+            let tray = tray(0);
+            assert_eq!(ksni::Tray::id(&tray), "ovvc-daemon");
+            assert_eq!(
+                ksni::Tray::title(&tray),
+                format!("ovvc-daemon {}", env!("CARGO_PKG_VERSION"))
+            );
+            assert_eq!(ksni::Tray::icon_name(&tray), "utilities-terminal");
+        }
+
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        #[test]
+        fn gui_binary_uses_the_override_and_reports_spawn_failures() {
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            // SAFETY: this test holds ENV_LOCK and is the only test that
+            // mutates the environment.
+            unsafe {
+                std::env::remove_var("OVVC_GUI");
+            }
+            assert!(gui_binary().to_string_lossy().ends_with("ovvc-gui"));
+
+            unsafe {
+                std::env::set_var("OVVC_GUI", "/bin/true");
+            }
+            assert_eq!(gui_binary(), PathBuf::from("/bin/true"));
+            let mut tray = tray(0);
+            ksni::Tray::activate(&mut tray, 0, 0);
+
+            unsafe {
+                std::env::set_var("OVVC_GUI", "/nonexistent/ovvc-gui");
+            }
+            ksni::Tray::activate(&mut tray, 0, 0);
+            assert_eq!(gui_binary(), PathBuf::from("/nonexistent/ovvc-gui"));
+
+            unsafe {
+                std::env::remove_var("OVVC_GUI");
+            }
+        }
     }
 }
 

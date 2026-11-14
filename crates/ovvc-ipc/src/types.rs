@@ -597,3 +597,129 @@ pub struct ConnectionState {
     pub last_error: Option<String>,
     pub reconnect_attempts: u32,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ovvc_core::CoreError;
+
+    fn roundtrip<T>(value: &T) -> T
+    where
+        T: serde::Serialize + for<'de> serde::Deserialize<'de>,
+    {
+        postcard::from_bytes(&postcard::to_allocvec(value).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn hello_carries_the_protocol_and_package_versions() {
+        let hello = Hello::new("frontend");
+        assert_eq!(hello.version, IPC_VERSION);
+        assert_eq!(hello.client_name, "frontend");
+        assert_eq!(hello.client_version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn errors_expose_their_kind_and_message() {
+        let cases = [
+            (IpcError::not_found("missing"), ErrorKind::NotFound),
+            (IpcError::invalid("bad"), ErrorKind::InvalidInput),
+            (IpcError::network("offline"), ErrorKind::Network),
+            (IpcError::timeout("slow"), ErrorKind::Timeout),
+            (IpcError::not_connected("gone"), ErrorKind::NotConnected),
+            (IpcError::unsupported("no"), ErrorKind::Unsupported),
+            (IpcError::internal("bug"), ErrorKind::Internal),
+            (IpcError::new(ErrorKind::InvalidSignature, "sig"), ErrorKind::InvalidSignature),
+        ];
+        for (error, kind) in cases {
+            assert_eq!(error.kind, kind);
+            assert_eq!(error.to_string(), error.message);
+        }
+    }
+
+    #[test]
+    fn io_errors_become_internal_errors() {
+        let error: IpcError = std::io::Error::other("disk").into();
+        assert_eq!(error.kind, ErrorKind::Internal);
+        assert!(error.message.contains("disk"));
+    }
+
+    #[test]
+    fn core_errors_map_to_the_wire_kind() {
+        let cases = [
+            (CoreError::NotFound("guild".to_string()), ErrorKind::NotFound),
+            (CoreError::InvalidInput("bad".to_string()), ErrorKind::InvalidInput),
+            (CoreError::InvalidId("id".to_string()), ErrorKind::InvalidInput),
+            (CoreError::InvalidSignature, ErrorKind::InvalidSignature),
+            (CoreError::InvalidEventId, ErrorKind::Internal),
+            (CoreError::EventTooLarge(9), ErrorKind::Internal),
+            (CoreError::Backend("db".to_string()), ErrorKind::Internal),
+        ];
+        for (core, kind) in cases {
+            let error: IpcError = core.into();
+            assert_eq!(error.kind, kind);
+        }
+        let io: IpcError = CoreError::Io(std::io::Error::other("io")).into();
+        assert_eq!(io.kind, ErrorKind::Internal);
+    }
+
+    #[test]
+    fn connection_state_starts_disconnected() {
+        let state = ConnectionState::default();
+        assert!(!state.connected);
+        assert!(state.daemon.is_none());
+        assert!(state.last_error.is_none());
+        assert_eq!(state.reconnect_attempts, 0);
+    }
+
+    #[test]
+    fn frames_roundtrip_with_requests_and_results() {
+        let hello = Frame::Hello(Hello::new(CLIENT_NAME));
+        assert_eq!(roundtrip(&hello), hello);
+
+        let request = Frame::Request {
+            id: 7,
+            op: Op::GetGuild { guild_id: GuildId([1u8; 32]) },
+        };
+        assert_eq!(roundtrip(&request), request);
+
+        let response = Frame::Response {
+            id: 8,
+            result: Err(IpcError::not_connected("daemon down")),
+        };
+        assert_eq!(roundtrip(&response), response);
+
+        let ok = Frame::Response {
+            id: 9,
+            result: Ok(Reply::Bool(true)),
+        };
+        assert_eq!(roundtrip(&ok), ok);
+    }
+
+    #[test]
+    fn ops_with_optional_and_collection_fields_roundtrip() {
+        let ops = vec![
+            Op::Status,
+            Op::CreateChannelIn {
+                guild_id: GuildId([2u8; 32]),
+                name: "voice".to_string(),
+                kind: ChannelKind::Voice,
+                parent: Some(ChannelId([3u8; 16])),
+            },
+            Op::MoveChannel {
+                guild_id: GuildId([2u8; 32]),
+                channel_id: ChannelId([3u8; 16]),
+                parent: None,
+            },
+            Op::PutBlob { bytes: vec![1, 2, 3] },
+            Op::SetProfile {
+                guild_id: GuildId([2u8; 32]),
+                about: "hi".to_string(),
+                pronouns: "they".to_string(),
+                links: vec!["https://example.com".to_string()],
+            },
+        ];
+        for op in ops {
+            assert_eq!(roundtrip(&op), op);
+        }
+    }
+}

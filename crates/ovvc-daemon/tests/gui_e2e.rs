@@ -20,7 +20,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use egui::{Context, RawInput, Rect, pos2, vec2};
-use ovvc_client::QuietHours;
+use ovvc_client::{ChannelKind, QuietHours};
 use ovvc_control::{PresenceStatus, SessionId};
 use ovvc_gui::bridge::Bridge;
 use ovvc_gui::state::{AppState, Message, RequestTag};
@@ -1284,4 +1284,287 @@ fn the_gui_bridge_stages_sends_and_fetches_an_attachment() {
         std::fs::read(&path).expect("read the saved file"),
         b"two eggs\n"
     );
+}
+
+#[test]
+fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
+    let _serial = serial();
+    let ctx = Context::default();
+    ovvc_gui::theme::install(&ctx);
+
+    let mut daemon = DaemonProcess::start();
+    assert!(daemon.wait_ready(BUDGET), "daemon did not become ready");
+    let mut bridge = Bridge::start(daemon.socket().to_path_buf(), ctx.clone());
+    let mut state = AppState::new();
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| state.connected));
+
+    bridge.send(Op::Identity, RequestTag::Identity);
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| state.identity.is_some()));
+    let me = state.identity.expect("identity");
+
+    bridge.send(
+        Op::CreateGuild {
+            name: "frontend coverage".to_string(),
+        },
+        RequestTag::CreateGuild,
+    );
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state.selected_guild.is_some()
+    }));
+    let guild_id = state.selected_guild.expect("guild");
+    bridge.send(
+        Op::ListChannels { guild_id },
+        RequestTag::Channels(guild_id),
+    );
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state.selected_channel.is_some()
+    }));
+    let general = state.selected_channel.expect("general");
+
+    // Channels: category, a typed child, rename and move all round-trip.
+    bridge.send(
+        Op::CreateCategory {
+            guild_id,
+            name: "projects".to_string(),
+        },
+        RequestTag::CreateCategory(guild_id),
+    );
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state.categories.iter().any(|category| category.name == "projects")
+    }));
+    let category = state
+        .categories
+        .iter()
+        .find(|category| category.name == "projects")
+        .expect("category")
+        .id;
+
+    bridge.send(
+        Op::CreateChannelIn {
+            guild_id,
+            name: "standup".to_string(),
+            kind: ChannelKind::Voice,
+            parent: Some(category),
+        },
+        RequestTag::CreateChannel(guild_id),
+    );
+    bridge.send(Op::ChannelTree { guild_id }, RequestTag::ChannelTree(guild_id));
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state.channels.iter().any(|channel| {
+            channel.name == "standup"
+                && channel.kind == ChannelKind::Voice
+                && channel.parent == Some(category)
+        })
+    }));
+    let standup = state
+        .channels
+        .iter()
+        .find(|channel| channel.name == "standup")
+        .expect("standup")
+        .id;
+
+    bridge.send(
+        Op::RenameChannel {
+            guild_id,
+            channel_id: standup,
+            name: "daily".to_string(),
+        },
+        RequestTag::RenameChannel(guild_id),
+    );
+    bridge.send(Op::ChannelTree { guild_id }, RequestTag::ChannelTree(guild_id));
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state.channels.iter().any(|channel| channel.name == "daily")
+    }));
+
+    bridge.send(
+        Op::MoveChannel {
+            guild_id,
+            channel_id: standup,
+            parent: None,
+        },
+        RequestTag::MoveChannel(guild_id),
+    );
+    bridge.send(Op::ChannelTree { guild_id }, RequestTag::ChannelTree(guild_id));
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state
+            .channels
+            .iter()
+            .any(|channel| channel.name == "daily" && channel.parent.is_none())
+    }));
+
+    // A message, an edit, a reaction pair and a search.
+    bridge.send(
+        Op::PostMessageFull {
+            guild_id,
+            channel_id: general,
+            body: "organisation message".to_string(),
+            reply_to: None,
+            mentions: vec![],
+        },
+        RequestTag::SendMessage,
+    );
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state
+            .messages
+            .iter()
+            .any(|message| message.body == "organisation message")
+    }));
+    let message = state
+        .messages
+        .iter()
+        .find(|message| message.body == "organisation message")
+        .expect("message")
+        .clone();
+
+    bridge.send(
+        Op::EditMessage {
+            guild_id,
+            target: message.event_id,
+            body: "organisation edited".to_string(),
+        },
+        RequestTag::EditMessage,
+    );
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state.messages.iter().any(|message| {
+            message.event_id == message.event_id
+                && message.body == "organisation edited"
+                && message.edited
+        })
+    }));
+
+    bridge.send(
+        Op::AddReaction {
+            guild_id,
+            target: message.event_id,
+            emoji: "\u{1f44d}".to_string(),
+        },
+        RequestTag::Reaction,
+    );
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state
+            .messages
+            .iter()
+            .any(|message| message.reacted_by("\u{1f44d}", me))
+    }));
+
+    bridge.send(
+        Op::RemoveReaction {
+            guild_id,
+            target: message.event_id,
+            emoji: "\u{1f44d}".to_string(),
+        },
+        RequestTag::Reaction,
+    );
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state
+            .messages
+            .iter()
+            .all(|message| !message.reacted_by("\u{1f44d}", me))
+    }));
+
+    bridge.send(
+        Op::Search {
+            guild_id,
+            query: "organisation edited".to_string(),
+            limit: 10,
+        },
+        RequestTag::Search(guild_id),
+    );
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state
+            .search_hits
+            .iter()
+            .any(|hit| hit.body.contains("organisation edited"))
+    }));
+
+    // Read markers: after marking the channel read, unread is zero.
+    bridge.send(
+        Op::MarkRead {
+            guild_id,
+            channel_id: general,
+            event_id: message.event_id,
+        },
+        RequestTag::MarkRead,
+    );
+    bridge.send(
+        Op::UnreadCounts { guild_id },
+        RequestTag::Unread(guild_id),
+    );
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state.unread.get(&general).copied().unwrap_or(0) == 0
+    }));
+
+    // Profiles and the DM list.
+    bridge.send(
+        Op::SetProfile {
+            guild_id,
+            about: "frontend tested".to_string(),
+            pronouns: "they/them".to_string(),
+            links: vec!["https://example.com".to_string()],
+        },
+        RequestTag::SetProfile,
+    );
+    // Wait for the save before asking for the derived profile, so the read
+    // cannot race the append on the daemon.
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state.notice.as_deref() == Some("profile saved")
+    }));
+    // The profile panel drops replies for a dialog it is not showing, so put
+    // the state in the same shape a click on "my profile" would.
+    state.profile_guild = Some(guild_id);
+    state.profile_author = Some(me);
+    state.profile_loading = true;
+    bridge.send(
+        Op::GetMember {
+            guild_id,
+            author: me,
+        },
+        RequestTag::MemberProfile {
+            guild_id,
+            author: me,
+        },
+    );
+    let profile_ok = pump(&mut bridge, &mut state, BUDGET, |state| {
+        state
+            .profile
+            .as_ref()
+            .is_some_and(|profile| profile.about == "frontend tested")
+    });
+    assert!(
+        profile_ok,
+        "error={:?} profile={:?} guild={:?} author={:?} loading={} stale={} notice={:?}",
+        state.error,
+        state.profile.as_ref().map(|profile| profile.about.clone()),
+        state.profile_guild,
+        state.profile_author,
+        state.profile_loading,
+        state.profile_stale,
+        state.notice
+    );
+
+    bridge.send(Op::ListDirectMessages, RequestTag::DirectMessages);
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state.direct_messages.is_empty()
+    }));
+
+    // Delete last, because the search index no longer returns it afterwards.
+    bridge.send(
+        Op::DeleteMessage {
+            guild_id,
+            target: message.event_id,
+        },
+        RequestTag::DeleteMessage,
+    );
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state
+            .messages
+            .iter()
+            .any(|message| message.event_id == message.event_id && message.deleted)
+    }));
+
+    render_frame(&ctx, &mut state);
+
+    bridge.send(Op::ShutdownDaemon, RequestTag::Shutdown);
+    let status = daemon.wait_exit(BUDGET).expect("daemon exited");
+    assert!(status.success());
 }

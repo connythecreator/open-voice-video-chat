@@ -3396,6 +3396,133 @@ mod address_tests {
     }
 
     #[test]
+    fn dialability_filters_wildcard_multicast_link_local_and_non_tcp() {
+        let cases = [
+            ("/ip4/192.168.1.5/tcp/41000", true),
+            ("/ip4/127.0.0.1/tcp/41000", true),
+            ("/dns4/peer.example/tcp/41000", true),
+            ("/ip6/::1/tcp/41000", true),
+            ("/ip4/0.0.0.0/tcp/41000", false),
+            ("/ip6/::/tcp/41000", false),
+            ("/ip4/239.1.1.1/tcp/41000", false),
+            ("/ip4/240.0.0.1/tcp/41000", false),
+            ("/ip4/169.254.1.1/tcp/41000", false),
+            ("/ip6/fe80::1/tcp/41000", false),
+            ("/ip6/ff02::1/tcp/41000", false),
+            ("/ip4/192.168.1.5/udp/41000/quic-v1", false),
+            ("/ip4/192.168.1.5", false),
+        ];
+        for (address, expected) in cases {
+            let parsed: Multiaddr = address.parse().unwrap();
+            assert_eq!(
+                is_dialable_addr(&parsed),
+                expected,
+                "{address} should be dialable={expected}"
+            );
+        }
+
+        let relayed: Multiaddr = "/ip4/203.0.113.9/tcp/41000/p2p/12D3KooWDtbHHqPnjCDwAdqRaSees1KbQtC7jAmUHFyuCxihP8Lo/p2p-circuit"
+            .parse()
+            .unwrap();
+        assert!(is_dialable_addr(&relayed));
+    }
+
+    #[test]
+    fn usable_v4_and_v6_reject_only_unroutable_classes() {
+        assert!(is_usable_v4(Ipv4Addr::new(192, 168, 1, 5)));
+        assert!(is_usable_v4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_usable_v4(Ipv4Addr::new(0, 0, 0, 0)));
+        assert!(!is_usable_v4(Ipv4Addr::new(169, 254, 1, 1)));
+        assert!(!is_usable_v4(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(!is_usable_v4(Ipv4Addr::new(250, 0, 0, 1)));
+
+        assert!(is_usable_v6("2001:db8::1".parse().unwrap()));
+        assert!(is_usable_v6("::1".parse().unwrap()));
+        assert!(!is_usable_v6("::".parse().unwrap()));
+        assert!(!is_usable_v6("fe80::1".parse().unwrap()));
+        assert!(!is_usable_v6("ff02::1".parse().unwrap()));
+        assert!(!is_usable_v6("::ffff:169.254.1.1".parse().unwrap()));
+        assert!(is_usable_v6("::ffff:192.168.1.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn addresses_keep_only_the_trailing_peer_and_expose_the_tcp_port() {
+        let plain: Multiaddr = "/ip4/192.168.1.5/tcp/41000".parse().unwrap();
+        assert_eq!(tcp_port(&plain), Some(41000));
+        assert_eq!(without_peer(&plain), plain);
+        assert_eq!(peer_of(&plain), None);
+
+        let direct = format!(
+            "{}/p2p/{}",
+            plain,
+            PeerId::random()
+        )
+        .parse::<Multiaddr>()
+        .unwrap();
+        assert_eq!(without_peer(&direct), plain);
+        assert!(peer_of(&direct).is_some());
+
+        let relay = PeerId::random();
+        let destination = PeerId::random();
+        let relayed: Multiaddr = format!(
+            "/ip4/203.0.113.9/tcp/41000/p2p/{relay}/p2p-circuit/p2p/{destination}"
+        )
+        .parse()
+        .unwrap();
+        assert_eq!(peer_of(&relayed), Some(destination));
+        assert_eq!(
+            without_peer(&relayed).to_string(),
+            format!("/ip4/203.0.113.9/tcp/41000/p2p/{relay}/p2p-circuit")
+        );
+
+        assert_eq!(tcp_port(&"/ip6/::1".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn ipv6_scores_rank_global_above_ula_loopback_and_link_local() {
+        assert!(ipv6_score("2001:db8::1".parse().unwrap()) > ipv6_score("fd00::1".parse().unwrap()));
+        assert!(ipv6_score("fd00::1".parse().unwrap()) > ipv6_score("::1".parse().unwrap()));
+        assert!(ipv6_score("::1".parse().unwrap()) > ipv6_score("fe80::1".parse().unwrap()));
+        assert_eq!(
+            ipv6_score("::ffff:192.168.1.5".parse().unwrap()),
+            ipv4_score(Ipv4Addr::new(192, 168, 1, 5))
+        );
+    }
+
+    #[test]
+    fn shareable_addresses_drop_loopback_only_when_another_host_exists() {
+        let mut addresses = HashSet::new();
+        addresses.insert("/ip4/127.0.0.1/tcp/41000".parse().unwrap());
+        assert_eq!(
+            shareable_addrs(&addresses),
+            vec!["/ip4/127.0.0.1/tcp/41000".to_string()]
+        );
+
+        addresses.insert("/ip4/192.168.1.5/tcp/41000".parse().unwrap());
+        addresses.insert("/ip4/0.0.0.0/tcp/41000".parse().unwrap());
+        assert_eq!(
+            shareable_addrs(&addresses),
+            vec!["/ip4/192.168.1.5/tcp/41000".to_string()]
+        );
+    }
+
+    #[test]
+    fn dial_parsing_ignores_garbage_wildcards_and_duplicates() {
+        let values = vec![
+            "not a multiaddr".to_string(),
+            "/ip4/0.0.0.0/tcp/41000".to_string(),
+            "/ip4/192.168.1.5/tcp/41000".to_string(),
+            "/ip4/192.168.1.5/tcp/41000".to_string(),
+        ];
+        let parsed = parse_dialable(&values);
+        assert_eq!(
+            parsed.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["/ip4/192.168.1.5/tcp/41000".to_string()]
+        );
+        assert_eq!(parse_addrs(&values).len(), 3);
+    }
+
+    #[test]
     fn announced_addresses_are_not_capped_before_filtering() {
         // Eight parseable but undialable addresses used to fill the cap
         // before `replace_known_addrs` could drop them, losing the listener

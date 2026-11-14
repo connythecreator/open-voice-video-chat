@@ -3621,4 +3621,109 @@ mod tests {
             assert!(body.contains(needle), "help does not mention {needle}");
         }
     }
+
+    #[test]
+    fn local_overlays_identity_and_navigation_commands_work() {
+        let (_dir, client, mut app, _id) = app_with_message();
+
+        app.command("help");
+        assert_eq!(app.overlay.as_ref().unwrap().title, "commands");
+
+        app.command("settings");
+        let body = overlay_text(&app);
+        assert!(body.contains("desktop notifications:"));
+        assert!(body.contains("data:"));
+
+        app.command("config");
+        let body = overlay_text(&app);
+        assert_eq!(app.overlay.as_ref().unwrap().title, "config");
+        assert!(body.contains(&client.author_id().to_string()));
+        assert!(body.contains("theme:"));
+
+        app.command("whoami");
+        let body = overlay_text(&app);
+        assert_eq!(app.overlay.as_ref().unwrap().title, "identity");
+        assert!(body.contains("peer id:  offline"));
+
+        app.command("status");
+        let body = overlay_text(&app);
+        assert_eq!(app.overlay.as_ref().unwrap().title, "status");
+        assert!(body.contains("network: offline"));
+        assert!(body.contains("#general"));
+
+        let initial_members = app.show_members;
+        app.command("members");
+        assert_eq!(app.show_members, !initial_members);
+        app.command("members");
+        assert_eq!(app.show_members, initial_members);
+
+        app.input = crate::input::Input::with_text("draft");
+        app.status = "notice".to_string();
+        app.command("cancel");
+        assert!(app.input.is_empty());
+        assert!(app.status.is_empty());
+
+        app.command("commune");
+        assert!(app.status.contains("usage"));
+        app.command("channel");
+        assert!(app.status.contains("usage") || app.status.contains("no commune"));
+
+        app.command("name");
+        assert!(app.status.contains("usage: /name"));
+
+        app.command("mystery");
+        assert!(app.status.contains("unknown command"));
+    }
+
+    #[test]
+    fn attach_unreact_and_argument_errors_are_reported() {
+        let (dir, client, mut app, id) = app_with_message();
+        let full = id.to_hex();
+        let needle = &full[..8];
+
+        app.command(&format!("react {needle} 👍"));
+        app.command(&format!("unreact {needle} 👍"));
+        let still_reacted = timeline(&app.messages)
+            .expect("timeline")
+            .into_iter()
+            .any(|entry| match entry {
+                TimelineEntry::Message {
+                    event, reactions, ..
+                } if event.id().ok() == Some(id) => reactions
+                    .iter()
+                    .any(|reaction| reaction.authors.contains(&client.author_id())),
+                _ => false,
+            });
+        assert!(!still_reacted, "the reaction was not removed");
+
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, b"attached from the terminal").unwrap();
+        app.command(&format!("attach {} a note", file.display()));
+        let attached = app
+            .messages
+            .iter()
+            .any(|event| !event.body.kind.attachments().is_empty());
+        assert!(attached, "the attachment event is missing: {}", app.status);
+
+        app.command("attach /nonexistent/ovvc-note");
+        assert!(app.status.contains("could not read"), "{}", app.status);
+
+        app.command("jump not-an-id");
+        assert!(!app.status.is_empty());
+
+        app.command("newcategory");
+        assert!(app.status.contains("usage: /newcategory"));
+
+        app.command("quiet 99:99 00:00");
+        assert!(app.status.contains("usage") || app.status.contains("UTC"));
+
+        app.command("dnd maybe");
+        assert!(app.status.contains("usage"));
+
+        app.command("presence sideways");
+        assert!(app.status.contains("usage"));
+
+        app.command("open 99");
+        assert!(app.status.contains("no search result") || app.status.contains("usage"));
+    }
 }

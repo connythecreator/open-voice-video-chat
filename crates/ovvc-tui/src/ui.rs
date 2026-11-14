@@ -1566,7 +1566,7 @@ mod tests {
     use ratatui::layout::Rect;
 
     use super::{centered, draw, format_date, message_lines, wrap};
-    use crate::app::{App, AppOptions};
+    use crate::app::{App, AppOptions, Overlay};
 
     fn render(app: &mut App) -> String {
         let backend = TestBackend::new(90, 28);
@@ -1586,6 +1586,32 @@ mod tests {
             .map(|row| row.concat())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn renders_the_overlay_and_the_error_strip() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        client.create_guild("terminal").expect("guild");
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+        let mut app =
+            App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+        app.overlay = Some(Overlay {
+            title: "status".to_string(),
+            body: vec![
+                "network: offline".to_string(),
+                "peers:   0".to_string(),
+                "/connect brings the commune online".to_string(),
+            ],
+        });
+        app.error = Some("daemon went away".to_string());
+        app.status = "send failed: not connected".to_string();
+        let screen = render(&mut app);
+        assert!(screen.contains("status"), "{screen:?}");
+        assert!(screen.contains("network: offline"), "{screen:?}");
+        assert!(screen.contains("peers:   0"), "{screen:?}");
+        assert!(screen.contains("daemon went away"), "{screen:?}");
+        assert!(screen.contains("send failed: not connected"), "{screen:?}");
     }
 
     #[test]

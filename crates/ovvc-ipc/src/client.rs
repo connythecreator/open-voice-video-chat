@@ -416,3 +416,172 @@ async fn reader_loop(mut reader: OwnedReadHalf, inbound: mpsc::Sender<Inbound>) 
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{read_frame, write_frame};
+    use crate::types::{
+        DaemonEvent, ErrorKind, Frame, IPC_VERSION, Op, Reply, Welcome,
+    };
+    use ovvc_core::AuthorId;
+    use tokio::net::UnixListener;
+
+    fn welcome(version: u16) -> Welcome {
+        Welcome {
+            version,
+            daemon_version: "0.1.0".to_string(),
+            author_id: AuthorId([7u8; 32]),
+            public_key_hex: "00".to_string(),
+            peer_id: None,
+            data_dir: "/tmp/ovvc".to_string(),
+            socket: "/tmp/ovvc/daemon.sock".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_fail_immediately_while_disconnected() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DaemonClient::new(dir.path().join("missing.sock"));
+        let error = tokio::time::timeout(Duration::from_secs(2), client.call(Op::Identity))
+            .await
+            .expect("call must not hang while disconnected")
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotConnected);
+        assert!(!client.is_connected());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                client.wait_connected(Duration::from_millis(100))
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_version_mismatch_is_reported_instead_of_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut reader, mut writer) = stream.into_split();
+                // Read the client's Hello, then answer with a newer daemon.
+                let _ = read_frame(&mut reader).await.unwrap();
+                write_frame(&mut writer, &Frame::Welcome(welcome(IPC_VERSION + 1)))
+                    .await
+                    .unwrap();
+                // Hold the connection open until the client gives up.
+                let _ = read_frame(&mut reader).await;
+        });
+
+        let client = DaemonClient::new(&socket);
+        // The supervisor retries quickly; poll for the mismatch before a later
+        // "connection refused" overwrites it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut state = client.state();
+        while tokio::time::Instant::now() < deadline
+            && !state
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("IPC version"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            state = client.state();
+        }
+        assert!(!state.connected);
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("IPC version")),
+            "unexpected state: {state:?}"
+        );
+        drop(client);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn requests_and_events_flow_and_slow_calls_time_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (event_gate, wait_for_event) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut reader, mut writer) = stream.into_split();
+            match read_frame(&mut reader).await.unwrap() {
+                Frame::Hello(_) => {}
+                other => panic!("expected Hello, got {other:?}"),
+            }
+            write_frame(&mut writer, &Frame::Welcome(welcome(IPC_VERSION)))
+                .await
+                .unwrap();
+            // One successful request.
+            let id = match read_frame(&mut reader).await.unwrap() {
+                Frame::Request { id, op } => {
+                    assert_eq!(op, Op::Identity);
+                    id
+                }
+                other => panic!("expected Request, got {other:?}"),
+            };
+            write_frame(
+                &mut writer,
+                &Frame::Response {
+                    id,
+                    result: Ok(Reply::Unit),
+                },
+            )
+            .await
+            .unwrap();
+            let _ = wait_for_event.await;
+            write_frame(
+                &mut writer,
+                &Frame::Event(DaemonEvent::Disconnected {
+                    reason: "test event".to_string(),
+                }),
+            )
+            .await
+            .unwrap();
+            // Consume the next request but never answer it, so the client's
+            // call timeout is what ends the wait.
+            let _ = read_frame(&mut reader).await;
+            let _ = read_frame(&mut reader).await;
+        });
+
+        let client = DaemonClient::new(&socket);
+        let mut events = client.subscribe();
+        client
+            .wait_connected(Duration::from_secs(2))
+            .await
+            .expect("connected");
+        assert!(client.is_connected());
+        assert_eq!(client.state().daemon.unwrap().version, IPC_VERSION);
+
+        assert_eq!(client.call(Op::Identity).await.unwrap(), Reply::Unit);
+        event_gate.send(()).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let event = events.recv().await.expect("event channel open");
+                if matches!(event, DaemonEvent::Disconnected { .. }) {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("a disconnect event");
+        assert!(matches!(event, DaemonEvent::Disconnected { .. }));
+
+        let error = client
+            .call_timeout(Op::Identity, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout);
+
+        drop(client);
+        server.abort();
+    }
+}
