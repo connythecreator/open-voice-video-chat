@@ -807,7 +807,9 @@ fn the_direct_message_list_and_header_render() {
         render(&ctx, &mut state, size);
     }
     assert_eq!(
-        state.selected_dm().map(|conversation| conversation.guild.id),
+        state
+            .selected_dm()
+            .map(|conversation| conversation.guild.id),
         Some(dm.id)
     );
     assert!(!state.members.is_empty());
@@ -826,7 +828,10 @@ fn a_late_profile_reply_for_a_closed_dialog_renders() {
         },
         Ok(Reply::Member(profile(&other(), "Ada"))),
     );
-    assert!(state.profile.is_none(), "the closed dialog kept a late reply");
+    assert!(
+        state.profile.is_none(),
+        "the closed dialog kept a late reply"
+    );
     assert_eq!(state.dialog, Dialog::None);
     render(&ctx, &mut state, SIZES[0]);
 }
@@ -847,9 +852,221 @@ fn a_failed_profile_read_renders_the_unavailable_state() {
         Err(ovvc_ipc::IpcError::not_found("member not found")),
     );
     assert!(!state.profile_loading);
-    assert!(!state.profile_stale, "a failed read must not retry by itself");
+    assert!(
+        !state.profile_stale,
+        "a failed read must not retry by itself"
+    );
     assert_eq!(state.error.as_deref(), Some("member not found"));
     for size in SIZES {
         render(&ctx, &mut state, size);
+    }
+}
+
+// --- real rasterization ----------------------------------------------------
+//
+// `render` above runs the layout and paint code but throws the shapes away.
+// These tests hand the same frames to egui's wgpu test renderer, so the whole
+// pipeline runs: fonts, shaping, colours, clipping and the final pixel buffer.
+// They need no window: the renderer is headless and prefers the Vulkan
+// software rasterizer.
+
+mod raster {
+    use std::collections::HashSet;
+
+    use egui_kittest::Harness;
+    use ovvc_gui::theme::Palette;
+
+    use super::*;
+
+    struct Image {
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    }
+
+    impl Image {
+        fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+            let offset = ((y * self.width + x) * 4) as usize;
+            self.pixels[offset..offset + 4]
+                .try_into()
+                .expect("four channels")
+        }
+
+        fn unique_colors(&self) -> usize {
+            self.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>()
+                .len()
+        }
+
+        fn count_near(&self, color: [u8; 4], tolerance: u8) -> usize {
+            self.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| {
+                    pixel
+                        .iter()
+                        .zip(color.iter())
+                        .all(|(a, b)| a.abs_diff(*b) <= tolerance)
+                })
+                .count()
+        }
+
+        fn dark_pixels(&self) -> usize {
+            self.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[0] < 32 && pixel[1] < 32 && pixel[2] < 32)
+                .count()
+        }
+
+        fn bright_pixels(&self) -> usize {
+            self.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[0] > 160 && pixel[1] > 160 && pixel[2] > 160)
+                .count()
+        }
+
+        fn differing(&self, other: &Self) -> usize {
+            assert_eq!((self.width, self.height), (other.width, other.height));
+            self.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(other.pixels.as_chunks::<4>().0.iter())
+                .filter(|(a, b)| a != b)
+                .count()
+        }
+    }
+
+    /// Run the real `ui::draw` through the real egui painter and read the
+    /// resulting RGBA frame back out of the software GPU.
+    fn rasterize(mut state: AppState, size: [f32; 2]) -> Image {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(size[0], size[1]))
+            .with_context_setup(ovvc_gui::theme::install)
+            .with_max_steps(8)
+            .build_ui(move |ui| {
+                let mut actions = Vec::new();
+                ovvc_gui::ui::draw(ui, &mut state, &mut actions);
+            });
+        harness.run();
+        let image = harness.render().expect("headless wgpu render");
+        Image {
+            width: image.width(),
+            height: image.height(),
+            pixels: image.as_raw().clone(),
+        }
+    }
+
+    fn color(color: egui::Color32) -> [u8; 4] {
+        color.to_array()
+    }
+
+    #[test]
+    fn a_populated_window_rasterizes_palette_text_and_code() {
+        let image = rasterize(populated_state(), [1180.0, 760.0]);
+        assert_eq!((image.width, image.height), (1180, 760));
+
+        let palette = Palette::default();
+        let unique = image.unique_colors();
+        assert!(unique > 48, "only {unique} distinct colours were rendered");
+
+        // The terminal theme is dark; the screenshot must be too.
+        assert!(
+            image.dark_pixels() > image.pixels.len() / 4 / 4,
+            "less than a quarter of the frame is the dark terminal background"
+        );
+        // Glyphs, borders and the accent all need bright pixels.
+        assert!(
+            image.bright_pixels() > 1_000,
+            "only {} bright text/border pixels",
+            image.bright_pixels()
+        );
+
+        // Chrome, body text and the accent are all painted with palette
+        // colours. Allow a little tolerance for the sRGB conversion.
+        assert!(
+            image.count_near(color(palette.panel), 10) > 500,
+            "panel colour missing"
+        );
+        assert!(
+            image.count_near(color(palette.chat), 10) > 5_000,
+            "chat colour missing"
+        );
+        assert!(
+            image.count_near(color(palette.text), 12) > 500,
+            "text colour missing"
+        );
+        assert!(
+            image.count_near(color(palette.accent), 16) > 50,
+            "accent colour missing"
+        );
+        // `populated_state` contains a fenced Rust block, so its background
+        // has to be visible in the raster output.
+        assert!(
+            image.count_near(color(palette.code_bg), 10) > 100,
+            "code-block background missing"
+        );
+
+        // The top chrome must differ from the transcript body.
+        let top = image.pixel(4, 4);
+        let middle = image.pixel(image.width / 2, image.height / 2);
+        assert_ne!(
+            top, middle,
+            "top bar and transcript painted the same colour"
+        );
+    }
+
+    #[test]
+    fn different_states_and_sizes_produce_different_pixels() {
+        let offline = rasterize(
+            {
+                let mut state = AppState::new();
+                state.daemon_error = Some("connection refused".to_string());
+                state
+            },
+            [900.0, 600.0],
+        );
+        let guilds = rasterize(with_guilds(), [900.0, 600.0]);
+        let populated = rasterize(populated_state(), [900.0, 600.0]);
+
+        assert_eq!((offline.width, offline.height), (900, 600));
+        assert_eq!((guilds.width, guilds.height), (900, 600));
+        assert_eq!((populated.width, populated.height), (900, 600));
+        assert!(
+            offline.differing(&guilds) > 5_000,
+            "onboarding and guild list rendered almost identically"
+        );
+        assert!(
+            guilds.differing(&populated) > 5_000,
+            "empty and populated transcripts rendered almost identically"
+        );
+    }
+
+    #[test]
+    fn a_dialog_paints_over_the_chat() {
+        let base = rasterize(populated_state(), [1180.0, 760.0]);
+        let dialog = rasterize(
+            {
+                let mut state = populated_state();
+                state.dialog = Dialog::Settings;
+                state.settings_tab = SettingsTab::Appearance;
+                state
+            },
+            [1180.0, 760.0],
+        );
+        assert!(
+            base.differing(&dialog) > 20_000,
+            "opening settings changed only {} pixels",
+            base.differing(&dialog)
+        );
     }
 }

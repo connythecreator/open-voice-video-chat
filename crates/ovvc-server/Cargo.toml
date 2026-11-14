@@ -28,3 +28,6 @@ libp2p = { version = "0.56", features = [
 ] }
 ovvc-core = { path = "../ovvc-core" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+
+[dev-dependencies]
+tempfile.workspace = true
