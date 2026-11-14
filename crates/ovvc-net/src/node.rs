@@ -3677,4 +3677,177 @@ mod address_tests {
             "proving address missing from the routing table: {routing_addrs:?}"
         );
     }
+    fn signed_message() -> SignedEvent {
+        use ovvc_core::model::{ChannelId, EventBody, EventKind, EVENT_VERSION};
+        let identity = Identity::from_seed([7u8; 32]);
+        identity
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id: GuildId([1u8; 32]),
+                channel_id: Some(ChannelId([2u8; 16])),
+                author: identity.author_id(),
+                seq: 1,
+                lamport: 1,
+                timestamp: 0,
+                prev: None,
+                kind: EventKind::Message {
+                    body: "hello".to_string(),
+                },
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn hello_action_only_introduces_over_outbound_connections() {
+        let peer = PeerId::random();
+        let local = PeerId::random();
+        let mut state = NodeState::default();
+        assert_eq!(
+            hello_action(&state, local, peer, true, 1),
+            HelloAction::Wait,
+            "no tracked connection waits"
+        );
+
+        state.connections.entry(peer).or_default().insert(
+            ConnectionId::new_unchecked(1),
+            true,
+        );
+        assert_eq!(
+            hello_action(&state, local, peer, true, 1),
+            HelloAction::Send
+        );
+        assert_eq!(
+            hello_action(&state, local, peer, false, 1),
+            HelloAction::Wait,
+            "the non-dialer answers the Hello"
+        );
+
+        state.connections.entry(peer).or_default().insert(
+            ConnectionId::new_unchecked(2),
+            false,
+        );
+        // Ambiguous pair: only the larger peer id closes its inbound leg.
+        let (bigger, smaller) = if local > peer { (local, peer) } else { (peer, local) };
+        let mut larger_side = NodeState::default();
+        larger_side
+            .connections
+            .entry(smaller)
+            .or_default()
+            .insert(ConnectionId::new_unchecked(1), true);
+        larger_side
+            .connections
+            .entry(smaller)
+            .or_default()
+            .insert(ConnectionId::new_unchecked(2), false);
+        assert_eq!(
+            hello_action(&larger_side, bigger, smaller, true, 2),
+            HelloAction::CloseInboundThenSend
+        );
+        assert_eq!(
+            hello_action(&larger_side, smaller, bigger, true, 2),
+            HelloAction::Wait
+        );
+        assert_eq!(
+            hello_action(&larger_side, bigger, smaller, true, 1),
+            HelloAction::Wait,
+            "a single connection cannot be an ambiguous pair"
+        );
+
+        larger_side.peer_guilds.insert(smaller, GuildId([1u8; 32]));
+        assert_eq!(
+            hello_action(&larger_side, bigger, smaller, true, 2),
+            HelloAction::Wait,
+            "a proven peer needs no Hello"
+        );
+    }
+
+    #[test]
+    fn delivery_retries_back_off_and_stop_at_the_cap() {
+        let mut state = NodeState::default();
+        let peer = PeerId::random();
+        let event = signed_message();
+
+        schedule_delivery_retry(&mut state, peer, event.clone(), DELIVERY_MAX_ATTEMPTS);
+        assert!(state.delivery_retries.is_empty(), "the cap is final");
+
+        schedule_delivery_retry(&mut state, peer, event.clone(), 0);
+        schedule_delivery_retry(&mut state, peer, event.clone(), 2);
+        assert_eq!(state.delivery_retries.len(), 2);
+        assert_eq!(state.delivery_retries[0].attempts, 1);
+        assert_eq!(state.delivery_retries[1].attempts, 3);
+        assert!(state.delivery_retries[0].at <= state.delivery_retries[1].at);
+    }
+
+    #[test]
+    fn mismatch_retry_needs_a_known_address_and_quarantine_is_per_address() {
+        let mut state = NodeState::default();
+        let peer = PeerId::random();
+        schedule_mismatch_retry(&mut state, peer);
+        assert!(!state.mismatch_retry.contains_key(&peer));
+
+        let address: Multiaddr = "/ip4/192.168.1.5/tcp/41000".parse().unwrap();
+        state.known_addrs.insert(peer, vec![address.clone()]);
+        schedule_mismatch_retry(&mut state, peer);
+        assert!(state.mismatch_retry.contains_key(&peer));
+
+        let direct = format!("{address}/p2p/{peer}").parse::<Multiaddr>().unwrap();
+        mark_wrong_guild(&mut state, peer, [direct, address.clone()]);
+        assert!(wrong_guild_at(&mut state, peer, &address));
+        assert!(!wrong_guild_at(
+            &mut state,
+            peer,
+            &"/ip4/192.168.1.6/tcp/41000".parse().unwrap()
+        ));
+        assert!(!wrong_guild_at(&mut state, PeerId::random(), &address));
+
+        // A past expiry is pruned and drops the empty peer entry.
+        state
+            .wrong_guild_addrs
+            .get_mut(&peer)
+            .unwrap()
+            .iter_mut()
+            .for_each(|(_, until)| *until = Instant::now() - Duration::from_secs(1));
+        assert!(!wrong_guild_at(&mut state, peer, &address));
+        assert!(!state.wrong_guild_addrs.contains_key(&peer));
+    }
+
+    #[test]
+    fn proven_peers_survive_rejection() {
+        let mut state = NodeState::default();
+        let proven = PeerId::random();
+        let unknown = PeerId::random();
+        state.peer_guilds.insert(proven, GuildId([1u8; 32]));
+
+        reject_peer_unless_proven(&mut state, proven);
+        assert!(state.peer_guilds.contains_key(&proven));
+        assert!(!state.rejected.contains_key(&proven));
+
+        reject_peer_unless_proven(&mut state, unknown);
+        assert!(!state.peer_guilds.contains_key(&unknown));
+        assert!(state.rejected.contains_key(&unknown));
+    }
+
+    #[test]
+    fn record_keys_and_address_class_helpers_are_stable() {
+        let author = AuthorId([9u8; 32]);
+        assert_eq!(
+            record_key_for_author(author).to_vec(),
+            author.as_bytes().to_vec()
+        );
+
+        assert!(is_docker_bridge(Ipv4Addr::new(172, 17, 0, 1)));
+        assert!(is_docker_bridge(Ipv4Addr::new(172, 18, 0, 1)));
+        assert!(!is_docker_bridge(Ipv4Addr::new(172, 19, 0, 1)));
+        assert!(is_loopback_str("/ip4/127.0.0.1/tcp/1"));
+        assert!(is_loopback_str("/ip6/::1/tcp/1"));
+        assert!(!is_loopback_str("/ip4/192.168.1.5/tcp/1"));
+        assert!(!is_dialable("/ip4/0.0.0.0/tcp/1"));
+        assert!(is_dialable("/ip4/192.168.1.5/tcp/1"));
+
+        assert!(benign_dial_error(&DialError::NoAddresses));
+        assert!(benign_dial_error(&DialError::Aborted));
+        assert!(!benign_dial_error(&DialError::LocalPeerId {
+            address: "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+        }));
+    }
 }
