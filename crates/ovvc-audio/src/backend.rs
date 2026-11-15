@@ -330,6 +330,56 @@ impl BackendKind {
     }
 }
 
+/// Whether this build compiled the native PipeWire backend.
+pub fn pipewire_compiled() -> bool {
+    cfg!(all(target_os = "linux", feature = "pipewire"))
+}
+
+/// The device backends this build compiled in, in a stable order with `null`
+/// first. The daemon reports this so a user can see that a default build has
+/// no live device before a call rather than after a silent one.
+pub fn compiled_backends() -> Vec<&'static str> {
+    let mut backends = vec!["null"];
+    if pipewire_compiled() {
+        backends.push("pipewire");
+    }
+    backends
+}
+
+/// The backend a call will try to open.
+///
+/// [`BackendKind::Auto`] cannot be resolved without opening a device: on a
+/// PipeWire build it tries the device and silently falls back to `null` when
+/// the server or device is not reachable. Reporting `pipewire` here would
+/// claim a live device the service may never open, so an auto build reports
+/// `auto` and lets the per-call stats name the backend that actually started.
+/// On a build without the feature, auto can only ever be `null`.
+pub fn resolved_backend(kind: BackendKind) -> &'static str {
+    match kind {
+        BackendKind::Null => "null",
+        BackendKind::PipeWire => "pipewire",
+        BackendKind::Auto if pipewire_compiled() => "auto",
+        BackendKind::Auto => "null",
+    }
+}
+
+/// Refuse an explicitly requested backend this build cannot open.
+///
+/// [`BackendKind::Auto`] is always allowed because it has a documented
+/// fallback. An explicit `pipewire` on a build without the feature is a
+/// configuration mistake, and starting a call only to find no audio service is
+/// worse than refusing it at the daemon boundary.
+pub fn validate_backend(kind: BackendKind) -> Result<()> {
+    match kind {
+        BackendKind::PipeWire if !pipewire_compiled() => Err(AudioError::Backend(
+            "built without the pipewire feature; rebuild with `--features pipewire` or set \
+             [audio] backend = \"null\""
+                .to_string(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The null backend a service opens.
 ///
 /// Without a device the source is silent, because a tone belongs to a test
@@ -582,6 +632,35 @@ mod tests {
         );
         #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
         assert_eq!(auto_name, "null");
+    }
+
+    #[test]
+    fn the_compiled_backend_report_matches_the_feature_set() {
+        let backends = compiled_backends();
+        assert_eq!(backends.first(), Some(&"null"), "null must always compile");
+        assert_eq!(resolved_backend(BackendKind::Null), "null");
+        assert!(validate_backend(BackendKind::Null).is_ok());
+        assert!(validate_backend(BackendKind::Auto).is_ok());
+
+        if pipewire_compiled() {
+            assert!(backends.contains(&"pipewire"));
+            assert_eq!(resolved_backend(BackendKind::PipeWire), "pipewire");
+            assert_eq!(
+                resolved_backend(BackendKind::Auto),
+                "auto",
+                "auto must not claim a device it may fall back from"
+            );
+            assert!(validate_backend(BackendKind::PipeWire).is_ok());
+        } else {
+            assert!(!backends.contains(&"pipewire"));
+            assert_eq!(resolved_backend(BackendKind::Auto), "null");
+            let error = validate_backend(BackendKind::PipeWire)
+                .expect_err("an explicit pipewire backend must be refused");
+            assert!(
+                error.to_string().contains("built without the pipewire feature"),
+                "unexpected error: {error}"
+            );
+        }
     }
 
     #[cfg(not(all(target_os = "linux", feature = "pipewire")))]

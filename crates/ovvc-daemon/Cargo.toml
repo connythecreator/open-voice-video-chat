@@ -11,8 +11,9 @@ name = "ovvc-daemon"
 path = "src/main.rs"
 
 [features]
-# Both integrations are runtime opt-in (`--notify`, `--tray`); the features
-# only decide whether the binaries are linked at all. Build with
+# Desktop notifications are runtime opt-in (`--notify`); the tray is on by
+# default through `daemon.tray`, and the `--tray` flag only forces it on. The
+# features decide whether the binaries are linked at all. Build with
 # `--no-default-features` for a lean daemon that never touches DBus.
 default = ["notify", "tray"]
 # The live audio device backend. Build with `--features pipewire` after

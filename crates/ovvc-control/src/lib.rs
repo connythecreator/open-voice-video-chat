@@ -24,6 +24,11 @@
 //! to the sender's identity, and the session verifies and routes it like the
 //! RTC signals without storing the key.
 //!
+//! Protocol version 5 adds `VoiceSyncRequest`: a member whose call roster is
+//! missing an author that is visibly in the call asks the existing members to
+//! re-announce their membership and current epoch key. This is the recovery
+//! path for a member that joins the commune after a call is already live.
+//!
 //! The crate deliberately contains no networking. The daemon decides how a
 //! frame reaches a peer, and [`session::ControlSession`] decides what it means.
 

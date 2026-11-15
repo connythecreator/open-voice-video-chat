@@ -129,6 +129,38 @@ fn config_show_json_is_valid_json_and_names_the_active_profile() {
 }
 
 #[test]
+fn global_data_dir_and_socket_flags_reach_the_config() {
+    let fixture = Fixture::new();
+    let flag_data = fixture._dir.path().join("flag-data");
+    let flag_socket = fixture._dir.path().join("flag.sock");
+
+    let output = fixture.run(&[
+        "--data-dir",
+        flag_data.to_str().expect("utf-8 data dir"),
+        "--socket",
+        flag_socket.to_str().expect("utf-8 socket"),
+        "config",
+        "show",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{}", describe(&output));
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON configuration");
+    assert_eq!(
+        value["data_dir"],
+        flag_data.display().to_string(),
+        "{}",
+        describe(&output)
+    );
+    assert_eq!(
+        value["socket"],
+        flag_socket.display().to_string(),
+        "{}",
+        describe(&output)
+    );
+}
+
+#[test]
 fn config_init_writes_once_and_requires_force_to_replace() {
     let fixture = Fixture::new();
     let path = fixture.config_dir.join("config.toml");
@@ -178,6 +210,98 @@ fn doctor_json_reports_checks_and_is_ok_without_a_daemon() {
     assert!(
         value["config_sources"].is_array(),
         "{}",
+        describe(&output)
+    );
+}
+
+/// A valid TURN configuration, so `media.turn_credential` is actually in
+/// force rather than only named in a file the loader would reject.
+const TURN_SECRET: &str = "turn-password-9c1f";
+
+fn write_turn_config(fixture: &Fixture) {
+    fixture.write_user(&format!(
+        "[media]\n\
+         ice_servers = [\"turn:turn.example.org:3478\"]\n\
+         turn_username = \"alice\"\n\
+         turn_credential = \"{TURN_SECRET}\"\n"
+    ));
+}
+
+#[test]
+fn config_show_masks_the_turn_credential_by_default() {
+    let fixture = Fixture::new();
+    write_turn_config(&fixture);
+
+    let output = fixture.run(&["config", "show"]);
+    assert!(output.status.success(), "{}", describe(&output));
+    let text = stdout(&output);
+    assert!(
+        !text.contains(TURN_SECRET),
+        "the TURN credential leaked into config show:\n{text}"
+    );
+    assert!(
+        text.contains("turn_credential = \"***\""),
+        "the masked credential is not visible:\n{text}"
+    );
+
+    let output = fixture.run(&["config", "show", "--reveal-secrets"]);
+    assert!(output.status.success(), "{}", describe(&output));
+    assert!(
+        stdout(&output).contains(TURN_SECRET),
+        "--reveal-secrets did not print the credential:\n{}",
+        describe(&output)
+    );
+
+    let output = fixture.run(&["config", "show", "--json"]);
+    assert!(output.status.success(), "{}", describe(&output));
+    assert!(
+        !stdout(&output).contains(TURN_SECRET),
+        "the TURN credential leaked into config show --json:\n{}",
+        describe(&output)
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON configuration");
+    assert_eq!(
+        value["media"]["turn_credential"],
+        "***",
+        "{}",
+        describe(&output)
+    );
+
+    let output = fixture.run(&["config", "show", "--json", "--reveal-secrets"]);
+    assert!(output.status.success(), "{}", describe(&output));
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON configuration");
+    assert_eq!(
+        value["media"]["turn_credential"],
+        TURN_SECRET,
+        "--reveal-secrets did not print the credential: {}",
+        describe(&output)
+    );
+}
+
+#[test]
+fn config_diff_masks_the_turn_credential_by_default() {
+    let fixture = Fixture::new();
+    write_turn_config(&fixture);
+
+    let output = fixture.run(&["config", "diff"]);
+    assert!(output.status.success(), "{}", describe(&output));
+    let text = stdout(&output);
+    assert!(
+        !text.contains(TURN_SECRET),
+        "the TURN credential leaked into config diff:\n{text}"
+    );
+    assert!(
+        text.contains("media.turn_credential = ***"),
+        "the masked credential is not listed:\n{text}"
+    );
+
+    let output = fixture.run(&["config", "diff", "--reveal-secrets"]);
+    assert!(output.status.success(), "{}", describe(&output));
+    assert!(
+        stdout(&output).contains(&format!("media.turn_credential = {TURN_SECRET}")),
+        "--reveal-secrets did not print the credential:\n{}",
         describe(&output)
     );
 }

@@ -54,8 +54,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 fn draw_chat(frame: &mut Frame, app: &mut App) {
     let t = theme::palette();
-    // The error strip only takes a row while it has something to say.
-    let status_height = if app.error.is_some() { 3 } else { 2 };
+    // The error strip and the call line each take a row while they have
+    // something to say. One row for the top border and one for the general
+    // status line are always present.
+    let status_height =
+        1 + 1 + u16::from(app.error.is_some()) + u16::from(app.voice_status_line().is_some());
     let [top, tabs, body, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(2),
@@ -605,7 +608,15 @@ fn message_lines(app: &App, width: usize) -> Rendered {
         )));
         lines.push(Line::raw(""));
     }
-    if app.history_more {
+    if app.history_loading {
+        // The spinner is on the transcript itself so the reader can see the
+        // older page is in flight, not only a changed status-bar word.
+        let mut spans = vec![Span::raw("  ")];
+        spans.extend(crate::spinner::bracket(t, &app.spinner));
+        spans.push(Span::styled(" loading older messages", muted(t)));
+        lines.push(center_line_widget(Line::from(spans), width));
+        lines.push(Line::raw(""));
+    } else if app.history_more {
         lines.push(center_line("[ load older ]", muted(t), width));
         lines.push(Line::raw(""));
     }
@@ -857,26 +868,47 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    // A daemon error gets its own row so it cannot overwrite "listening on"
-    // or the last command result, the way the GUI keeps its alerts strip
-    // separate from the connection line.
-    let status_area = match &app.error {
-        Some(message) => {
-            let [error_row, status_row] =
-                Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(" ! error ", Style::new().fg(t.red)),
-                    Span::styled(message.clone(), Style::new().fg(t.text)),
-                ]))
-                .style(surface(t.panel)),
-                error_row,
-            );
-            status_row
-        }
-        None => inner,
-    };
+    let voice = app.voice_status_line();
 
+    // A daemon error and a live call each get their own row. The call line no
+    // longer shares a row with the online/place/channel prefix, which is what
+    // pushed the E2EE badge past the right edge at 80 to 140 columns.
+    let mut heights = Vec::with_capacity(3);
+    if app.error.is_some() {
+        heights.push(Constraint::Length(1));
+    }
+    if voice.is_some() {
+        heights.push(Constraint::Length(1));
+    }
+    heights.push(Constraint::Length(1));
+    let rows = Layout::vertical(heights).split(inner);
+    let mut row = 0;
+
+    if let Some(message) = &app.error {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" ! error ", Style::new().fg(t.red)),
+                Span::styled(message.clone(), Style::new().fg(t.text)),
+            ]))
+            .style(surface(t.panel)),
+            rows[row],
+        );
+        row += 1;
+    }
+
+    if let Some(voice) = voice {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {voice} "),
+                Style::new().fg(t.bright),
+            )))
+            .style(surface(t.panel)),
+            rows[row],
+        );
+        row += 1;
+    }
+
+    let status_area = rows[row];
     let [left, right] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(24)]).areas(status_area);
     let identity = if app.profile.is_empty() {
@@ -892,33 +924,41 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
         },
         None => (" commune:- ".to_string(), t.faint),
     };
-    let mut left_spans = vec![
-        Span::styled(
-            " online ",
-            Style::new().fg(if app.daemon_online { t.green } else { t.red }),
-        ),
-        Span::styled("|", Style::new().fg(t.border)),
-        Span::styled(place, Style::new().fg(place_color)),
-        Span::styled("|", Style::new().fg(t.border)),
-        Span::styled(
-            match app.current_channel() {
-                Some(channel) => format!(" {}{} ", channel.kind.glyph(), channel.name),
-                None => " channel:- ".to_string(),
-            },
-            Style::new().fg(if app.current_channel().is_some() {
-                t.muted
-            } else {
-                t.faint
-            }),
-        ),
-    ];
-    if let Some(voice) = app.voice_status_line() {
+    let mut left_spans = vec![Span::styled(
+        " online ",
+        Style::new().fg(if app.daemon_online { t.green } else { t.red }),
+    )];
+    // The spinner sits next to the online indicator, where a narrow terminal
+    // cannot clip it behind the commune and channel prefix.
+    let spinner_label = if app.connecting {
+        Some("connecting")
+    } else if app.history_loading {
+        Some("loading history")
+    } else if app.syncing && app.spinner_active() {
+        Some("syncing")
+    } else {
+        None
+    };
+    if let Some(label) = spinner_label {
         left_spans.push(Span::styled("|", Style::new().fg(t.border)));
-        left_spans.push(Span::styled(
-            format!(" {voice} "),
-            Style::new().fg(t.bright),
-        ));
+        left_spans.push(Span::raw(" "));
+        left_spans.extend(crate::spinner::bracket(t, &app.spinner));
+        left_spans.push(Span::styled(format!(" {label} "), muted(t)));
     }
+    left_spans.push(Span::styled("|", Style::new().fg(t.border)));
+    left_spans.push(Span::styled(place, Style::new().fg(place_color)));
+    left_spans.push(Span::styled("|", Style::new().fg(t.border)));
+    left_spans.push(Span::styled(
+        match app.current_channel() {
+            Some(channel) => format!(" {}{} ", channel.kind.glyph(), channel.name),
+            None => " channel:- ".to_string(),
+        },
+        Style::new().fg(if app.current_channel().is_some() {
+            t.muted
+        } else {
+            t.faint
+        }),
+    ));
     if !app.status.is_empty() {
         left_spans.push(Span::styled("|", Style::new().fg(t.border)));
         left_spans.push(Span::styled(
@@ -1200,10 +1240,13 @@ fn draw_onboarding(frame: &mut Frame, app: &App) {
                 Style::new().fg(t.bright).add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
-                "  connecting to the commune host and syncing history.",
+            let mut connecting = vec![Span::raw("  ")];
+            connecting.extend(crate::spinner::bracket(t, &app.spinner));
+            connecting.push(Span::styled(
+                " connecting to the commune host and syncing history.",
                 muted(t),
-            )));
+            ));
+            lines.push(Line::from(connecting));
             lines.push(Line::from(Span::styled(
                 "  this can take a few seconds on the first join.",
                 muted(t),
@@ -1544,6 +1587,16 @@ fn center_line(text: &str, style: Style, width: usize) -> Line<'static> {
     ])
 }
 
+/// Centre a line that is already built from styled spans, such as a spinner.
+fn center_line_widget(line: Line<'static>, width: usize) -> Line<'static> {
+    let len = line.width().min(width);
+    let left = width.saturating_sub(len) / 2;
+    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+    spans.push(Span::raw(" ".repeat(left)));
+    spans.extend(line.spans);
+    Line::from(spans)
+}
+
 fn clamp(text: String, width: usize) -> String {
     if text.chars().count() <= width {
         return text;
@@ -1625,7 +1678,11 @@ mod tests {
     use crate::app::{App, AppOptions, Overlay};
 
     fn render(app: &mut App) -> String {
-        let backend = TestBackend::new(90, 28);
+        render_at(app, 90, 28)
+    }
+
+    fn render_at(app: &mut App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
             .draw(|frame| draw(frame, app))
@@ -1638,7 +1695,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         cells
-            .chunks(90)
+            .chunks(width as usize)
             .map(|row| row.concat())
             .collect::<Vec<_>>()
             .join("\n")
@@ -1971,5 +2028,69 @@ mod tests {
         let clamped = centered(Rect::new(0, 0, 10, 5), 20, 10);
         assert_eq!(clamped.width, 10);
         assert_eq!(clamped.height, 5);
+    }
+
+    fn chat_app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        client.create_guild("Lan Party").expect("guild");
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+        let app = App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+        (dir, app)
+    }
+
+    #[test]
+    fn the_status_spinner_advances_only_while_connecting() {
+        let (_dir, mut app) = chat_app();
+        app.connecting = true;
+        let first = render_at(&mut app, 80, 24);
+        assert!(first.contains("[⠋] connecting"), "{first}");
+        app.spinner_tick();
+        let second = render_at(&mut app, 80, 24);
+        assert!(second.contains("[⠙] connecting"), "{second}");
+        assert!(!second.contains("[⠋] connecting"), "{second}");
+
+        // An idle terminal neither shows nor advances the spinner.
+        app.connecting = false;
+        app.spinner_tick();
+        let idle = render_at(&mut app, 80, 24);
+        assert!(!idle.contains(" connecting "), "{idle}");
+        assert!(!idle.contains("[⠋]"), "{idle}");
+    }
+
+    #[test]
+    fn the_onboarding_join_step_paints_the_spinner() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        let mut app =
+            App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+        app.onboarding.step = crate::app::Step::Joining;
+
+        let first = render_at(&mut app, 80, 24);
+        assert!(
+            first.contains("[⠋] connecting to the commune host and syncing history."),
+            "{first}"
+        );
+        app.spinner_tick();
+        let second = render_at(&mut app, 80, 24);
+        assert!(
+            second.contains("[⠙] connecting to the commune host"),
+            "{second}"
+        );
+    }
+
+    #[test]
+    fn a_history_load_paints_the_spinner_in_the_transcript() {
+        let (_dir, mut app) = chat_app();
+        app.history_loading = true;
+        let screen = render_at(&mut app, 80, 24);
+        assert!(
+            screen.contains("[⠋] loading older messages"),
+            "the transcript spinner is missing: {screen}"
+        );
+        assert!(
+            screen.contains("loading history"),
+            "the status spinner is missing: {screen}"
+        );
     }
 }

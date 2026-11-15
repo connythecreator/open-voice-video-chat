@@ -1167,4 +1167,57 @@ mod raster {
             base.differing(&dialog)
         );
     }
+
+    #[test]
+    fn a_synthetic_busy_state_rasterizes_the_loading_grid() {
+        // An empty transcript keeps the history marker at the top of the
+        // scroll area, where this busy-state screenshot can be read back.
+        let idle = rasterize(
+            {
+                let mut state = populated_state();
+                state.messages.clear();
+                state
+            },
+            [900.0, 600.0],
+        );
+        let busy = rasterize(
+            {
+                let mut state = populated_state();
+                state.messages.clear();
+                state.history_loading = true;
+                state
+            },
+            [900.0, 600.0],
+        );
+
+        let changed = idle.differing(&busy);
+        assert!(
+            changed > 100,
+            "the loading grid changed only {changed} pixels"
+        );
+
+        let palette = Palette::default();
+        assert!(
+            busy.count_near(color(palette.accent), 16) > 0,
+            "the busy state painted no accent cell"
+        );
+        assert!(
+            busy.count_near(color(palette.accent_dim), 16) > 0
+                || busy.count_near(color(palette.faint), 16) > 0,
+            "the busy state painted no theme-mapped cell"
+        );
+
+        // The harness can hand back the real raster, so a screenshot can be
+        // kept as evidence without a window: set OVVC_GUI_SCREENSHOT=/path.png.
+        if let Some(path) = std::env::var_os("OVVC_GUI_SCREENSHOT") {
+            image::save_buffer(
+                &path,
+                &busy.pixels,
+                busy.width,
+                busy.height,
+                image::ColorType::Rgba8,
+            )
+            .expect("write the busy-state screenshot");
+        }
+    }
 }

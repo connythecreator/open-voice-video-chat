@@ -9,7 +9,7 @@
 
 use egui::text::LayoutJob;
 use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
-use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
+use ovvc_control::{PresenceStatus, VoiceMemberState, now_ms};
 use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, ChannelView, DirectConversation, GuildId, GuildMeta,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
@@ -157,6 +157,11 @@ fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
 }
 
 fn connection_indicator(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
+    // A daemon that is still being retried is busy, not plainly offline, so
+    // the reconnect loop gets the animated grid beside the label.
+    if !state.connected && state.reconnect_attempts > 0 {
+        crate::loading::spinner(ui);
+    }
     let (label, color) = if state.connected {
         ("daemon:online", t.green)
     } else {
@@ -282,6 +287,12 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                         .size(11.0)
                         .color(if online { t.green } else { t.red }),
                 );
+                // `connect_requested` stays set until a listen address arrives,
+                // so this is the guild-startup busy state rather than an
+                // offline one.
+                if state.connect_requested.is_some() {
+                    crate::loading::spinner(ui);
+                }
                 if online {
                     separator(ui, t);
                     ui.label(
@@ -808,11 +819,14 @@ fn draw_central(
                 .show(ui, |ui| {
                     if state.history_loading {
                         ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("-- loading older messages --")
-                                    .size(t.small)
-                                    .color(t.muted),
-                            );
+                            ui.horizontal(|ui| {
+                                crate::loading::spinner(ui);
+                                ui.label(
+                                    RichText::new("-- loading older messages --")
+                                        .size(t.small)
+                                        .color(t.muted),
+                                );
+                            });
                         });
                     } else if state.history_more {
                         ui.vertical_centered(|ui| {
@@ -985,9 +999,11 @@ fn onboarding(
     });
 }
 
-/// Calls at or below this size are fully connected; above it the daemon
-/// forwards audio through a tree. Mirrors `ovvc_media::MESH_LIMIT` so the
-/// panel does not grow a media dependency to render one number.
+/// Calls at or below this size are fully connected. Above it the control
+/// topology reports a tree, but the media path still opens a connection to
+/// every peer, so the panel keeps saying `mesh` until the star hub exists.
+/// Mirrors `ovvc_media::MESH_LIMIT` so the panel does not grow a media
+/// dependency to render one number.
 const VOICE_CAPACITY: usize = 6;
 
 /// The voice-channel panel: join/leave, the three local flags, the roster and
@@ -1099,7 +1115,7 @@ fn draw_voice_panel(
     ui.label(
         RichText::new(format!(
             "{capacity}  {}  master {master}  backup {backup}",
-            voice_topology(&snapshot)
+            voice_topology(&snapshot.topology)
         ))
         .size(11.0)
         .color(t.muted),
@@ -1202,11 +1218,11 @@ fn voice_flag_button(
     )
 }
 
-fn voice_topology(snapshot: &VoiceSnapshot) -> &'static str {
-    match snapshot.topology {
-        ovvc_control::CallTopology::Mesh => "mesh",
-        ovvc_control::CallTopology::Forwarding { .. } => "forwarding",
-    }
+fn voice_topology(_topology: &ovvc_control::CallTopology) -> &'static str {
+    // Above six members the daemon still opens one PeerConnection per remote
+    // author, so the star hub behind a `Forwarding` topology does not exist
+    // yet. Keep calling the media path what it is until it does.
+    "mesh"
 }
 
 /// The media path and connection quality for the VOICE panel. RTT and loss
@@ -1832,6 +1848,23 @@ fn draw_composer(
                         state.editing = None;
                         state.composer.clear();
                     }
+                });
+            }
+
+            // Files leave the composer only when the daemon confirms the
+            // post, so a pending send is a real busy state, not a hint.
+            if !state.pending_attachments.is_empty() {
+                let files: usize = state.pending_attachments.values().map(Vec::len).sum();
+                ui.horizontal(|ui| {
+                    crate::loading::spinner(ui);
+                    ui.label(
+                        RichText::new(format!(
+                            "-- sending {files} attachment{} --",
+                            if files == 1 { "" } else { "s" }
+                        ))
+                        .size(11.0)
+                        .color(t.muted),
+                    );
                 });
             }
 
@@ -2498,11 +2531,14 @@ fn profile_panel(
             );
         }
     } else if state.profile_loading || state.profile_stale {
-        ui.label(
-            RichText::new("-- loading profile --")
-                .size(12.0)
-                .color(t.muted),
-        );
+        ui.horizontal(|ui| {
+            crate::loading::spinner(ui);
+            ui.label(
+                RichText::new("-- loading profile --")
+                    .size(12.0)
+                    .color(t.muted),
+            );
+        });
     } else {
         ui.horizontal(|ui| {
             ui.label(
@@ -3544,6 +3580,20 @@ mod tests {
             Some(
                 "! e2ee: 3 media frame(s) dropped for a missing key, wrong epoch, replay or failed tag"
             )
+        );
+    }
+
+    #[test]
+    fn a_forwarding_topology_is_labelled_mesh_until_the_star_hub_exists() {
+        let root = AuthorId([1; 32]);
+        let peer = AuthorId([2; 32]);
+        assert_eq!(voice_topology(&ovvc_control::CallTopology::Mesh), "mesh");
+        assert_eq!(
+            voice_topology(&ovvc_control::CallTopology::Forwarding {
+                root,
+                parents: vec![(peer, root)],
+            }),
+            "mesh"
         );
     }
 }

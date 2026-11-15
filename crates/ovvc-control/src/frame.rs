@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ControlError, Result};
 
-pub const CONTROL_VERSION: u16 = 4;
+pub const CONTROL_VERSION: u16 = 5;
 /// Control frames carry a roster, a codec decision, a typing marker or an
 /// SDP/ICE signal, never media itself. A frame larger than this is a protocol
 /// error, not a big payload.
@@ -299,6 +299,16 @@ pub enum ControlKind {
         epoch: u32,
         public_key: [u8; 32],
     },
+    /// Ask the other members of a live call to re-announce their membership and
+    /// current epoch key.
+    ///
+    /// A member sends this when it receives a voice frame from an author its
+    /// local call roster is missing, which means the two views diverged. The
+    /// frame changes no session state; it only prompts the members that are
+    /// already in the call to publish their `VoiceJoin` and key again.
+    VoiceSyncRequest {
+        channel_id: ChannelId,
+    },
 }
 
 impl ControlKind {
@@ -316,7 +326,8 @@ impl ControlKind {
             | ControlKind::RtcAnswer { channel_id, .. }
             | ControlKind::RtcCandidate { channel_id, .. }
             | ControlKind::RtcBye { channel_id, .. }
-            | ControlKind::VoiceKey { channel_id, .. } => Some(*channel_id),
+            | ControlKind::VoiceKey { channel_id, .. }
+            | ControlKind::VoiceSyncRequest { channel_id } => Some(*channel_id),
             _ => None,
         }
     }

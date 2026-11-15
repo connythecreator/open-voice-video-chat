@@ -154,7 +154,8 @@ impl Config {
         format!(
             "# ovvc configuration (version {CONFIG_VERSION}).\n\
              # Layers, weakest first: built-in defaults < system file < system drop-ins (config.d/*.toml, name order) < user file < profile < environment < flags.\n\
-             # Every value below is the built-in default.\n\n{body}"
+             # Every value below is the built-in default.\n\
+             # The daemon tray is on by default (set daemon.tray = false to opt out); GNOME needs a StatusNotifier/AppIndicator shell extension to show it.\n\n{body}"
         )
     }
 
@@ -165,13 +166,34 @@ impl Config {
 }
 
 /// Daemon process and network defaults.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DaemonConfig {
+    /// Desktop notifications for mentions and replies. Off by default: a
+    /// daemon started from a terminal should not pop up on its own.
     pub notify: bool,
+    /// Show the StatusNotifierItem tray icon. On by default so a daemon
+    /// started directly, or spawned by the GUI or TUI, has a visible way to
+    /// stop without a task manager. Set `tray = false` to opt out; a build
+    /// without the `tray` feature logs that the tray is unavailable and keeps
+    /// running. GNOME needs a StatusNotifier/AppIndicator shell extension to
+    /// display SNI icons, and the daemon still works without one.
     pub tray: bool,
+    /// Bring the peer network up on start. Off by default; a frontend that
+    /// spawns the daemon passes `--online`.
     pub online: bool,
     pub network: NetworkDefaults,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            notify: false,
+            tray: true,
+            online: false,
+            network: NetworkDefaults::default(),
+        }
+    }
 }
 
 impl DaemonConfig {
@@ -620,6 +642,30 @@ mod tests {
         let text = Config::default_toml();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed, defaults);
+    }
+
+    #[test]
+    fn the_tray_is_on_by_default_and_can_be_disabled() {
+        let config = Config::default();
+        assert!(
+            config.daemon.tray,
+            "a daemon with no explicit flag or config must start the tray"
+        );
+
+        // The generated file is the user path: it has to say `tray = true`
+        // so a daemon started from it gets the same default.
+        let text = Config::default_toml();
+        assert!(text.contains("tray = true"), "{text}");
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert!(parsed.daemon.tray);
+        parsed.validate().unwrap();
+
+        // The explicit opt-out survives a partial file, which is the only
+        // way a headless install turns the tray off.
+        let disabled: Config = toml::from_str("[daemon]\ntray = false\n").unwrap();
+        assert!(!disabled.daemon.tray);
+        assert!(!disabled.daemon.notify, "the other defaults still apply");
+        disabled.validate().unwrap();
     }
 
     #[test]

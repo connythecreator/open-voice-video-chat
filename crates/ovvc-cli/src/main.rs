@@ -18,7 +18,10 @@ use ovvc_config::{
     load as config_load,
 };
 use ovvc_control::{CallTopology, PresenceStatus, VoiceMember, VoiceMemberState, VoiceSnapshot};
-use ovvc_ipc::{PolicyView, VoiceAudioStats, default_socket_path, read_daemon_info};
+use ovvc_ipc::{
+    DaemonCapabilities, IPC_PROTOCOL, PolicyView, VoiceAudioStats, default_socket_path,
+    read_daemon_info,
+};
 use ovvc_remote::{ConnectOptions, RemoteClient};
 use ovvc_theme::{Preset, Theme};
 use serde::Serialize;
@@ -85,6 +88,11 @@ fn is_bidi_control(c: char) -> bool {
 struct Cli {
     #[arg(long, global = true, env = "OVVC_DATA_DIR")]
     data_dir: Option<PathBuf>,
+
+    /// Daemon control socket. Defaults to the configuration's `socket`, then
+    /// the daemon's discovery record or the per-user runtime path.
+    #[arg(long, global = true, env = "OVVC_SOCKET", value_name = "FILE")]
+    socket: Option<PathBuf>,
 
     /// Read configuration from this file instead of the user config file.
     #[arg(long, global = true, value_name = "FILE")]
@@ -288,6 +296,11 @@ enum ConfigCommand {
         /// Print the effective configuration as JSON.
         #[arg(long)]
         json: bool,
+        /// Print secrets such as `media.turn_credential` instead of masking
+        /// them. The default masks them so they cannot leak into scrollback or
+        /// a pasted bug report.
+        #[arg(long)]
+        reveal_secrets: bool,
     },
     /// Load and validate every layer, naming each source.
     Validate,
@@ -298,7 +311,12 @@ enum ConfigCommand {
         force: bool,
     },
     /// Print only values that differ from the built-in defaults.
-    Diff,
+    Diff {
+        /// Print a secret value such as `media.turn_credential` instead of
+        /// masking it.
+        #[arg(long)]
+        reveal_secrets: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -385,6 +403,7 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     let globals = Globals {
         data_dir: cli.data_dir,
+        socket: cli.socket,
         config: cli.config,
         profile: cli.profile,
     };
@@ -967,6 +986,7 @@ fn channel_command(session: &Session, command: ChannelCommand) -> Result<()> {
 /// The global arguments shared by every command.
 struct Globals {
     data_dir: Option<PathBuf>,
+    socket: Option<PathBuf>,
     config: Option<PathBuf>,
     profile: Option<String>,
 }
@@ -981,7 +1001,7 @@ impl Globals {
             config: self.config.clone(),
             profile: self.profile.clone(),
             data_dir: self.data_dir.clone(),
-            socket: None,
+            socket: self.socket.clone(),
             theme: None,
         }
     }
@@ -1099,10 +1119,13 @@ fn print_sources(sources: &[ovvc_config::ConfigSource]) {
 fn config_command(globals: &Globals, command: ConfigCommand) -> Result<()> {
     match command {
         ConfigCommand::Path => config_path(globals),
-        ConfigCommand::Show { json } => config_show(globals, json),
+        ConfigCommand::Show {
+            json,
+            reveal_secrets,
+        } => config_show(globals, json, reveal_secrets),
         ConfigCommand::Validate => config_validate(globals),
         ConfigCommand::Init { force } => config_write(globals, force),
-        ConfigCommand::Diff => config_diff(globals),
+        ConfigCommand::Diff { reveal_secrets } => config_diff(globals, reveal_secrets),
     }
 }
 
@@ -1138,17 +1161,38 @@ fn config_path(globals: &Globals) -> Result<()> {
     Ok(())
 }
 
-fn config_show(globals: &Globals, json: bool) -> Result<()> {
+/// What a masked secret is replaced with in `config show` and `config diff`.
+const MASKED_SECRET: &str = "***";
+
+/// The only secret in the configuration today. It is a bearer credential for
+/// the configured TURN server.
+const TURN_CREDENTIAL_KEY: &str = "media.turn_credential";
+
+/// Mask `media.turn_credential` before a configuration is printed.
+///
+/// `config show` is routinely pasted into a bug report or left in terminal
+/// scrollback, and the TURN credential is a bearer secret, so it is redacted
+/// unless the caller asks for it with `--reveal-secrets`.
+fn mask_secrets(config: &mut Config) {
+    if config.media.turn_credential.is_some() {
+        config.media.turn_credential = Some(MASKED_SECRET.to_string());
+    }
+}
+
+fn config_show(globals: &Globals, json: bool, reveal_secrets: bool) -> Result<()> {
     let loaded = load_effective_config(globals)?;
+    let mut config = loaded.config.clone();
+    if !reveal_secrets {
+        mask_secrets(&mut config);
+    }
     if json {
         outln!(
             "{}",
-            serde_json::to_string_pretty(&loaded.config)
-                .context("rendering the configuration as JSON")?
+            serde_json::to_string_pretty(&config).context("rendering the configuration as JSON")?
         );
         return Ok(());
     }
-    outp!("{}", loaded.config.to_toml()?);
+    outp!("{}", config.to_toml()?);
     outln!();
     print_sources(&loaded.sources);
     outln!("profile chain: {}", profile_chain(&loaded.profile_chain));
@@ -1219,9 +1263,12 @@ fn config_write(globals: &Globals, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn config_diff(globals: &Globals) -> Result<()> {
+fn config_diff(globals: &Globals, reveal_secrets: bool) -> Result<()> {
     let loaded = load_effective_config(globals)?;
-    let diff = loaded.diff();
+    let mut diff = loaded.diff();
+    if !reveal_secrets && diff.contains_key(TURN_CREDENTIAL_KEY) {
+        diff.insert(TURN_CREDENTIAL_KEY.to_string(), MASKED_SECRET.to_string());
+    }
     if diff.is_empty() {
         outln!("no differences from the built-in defaults");
         return Ok(());
@@ -1251,6 +1298,9 @@ struct DoctorReport {
     ok: bool,
     checks: Vec<DoctorCheck>,
     config_sources: Vec<DoctorSource>,
+    /// The daemon's runtime report, absent when no daemon was reachable or it
+    /// predates the capability op.
+    capabilities: Option<DaemonCapabilities>,
 }
 
 fn check(name: &str, level: &'static str, detail: impl Into<String>) -> DoctorCheck {
@@ -1353,8 +1403,17 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
         }
     };
 
-    let socket = config
-        .and_then(|config| config.socket.clone())
+    // Prefer the socket the running daemon recorded in daemon.json. A daemon
+    // started with an explicit `--socket` that the config does not name is
+    // still discoverable through that record, and the CLI, TUI and GUI all
+    // attach through it. Fall back to the config and then the derived default
+    // only when no record exists.
+    let recorded_socket = data_dir
+        .as_ref()
+        .and_then(|dir| read_daemon_info(dir).ok().flatten())
+        .map(|info| PathBuf::from(info.socket));
+    let socket = recorded_socket
+        .or_else(|| config.and_then(|config| config.socket.clone()))
         .or_else(|| data_dir.as_ref().map(|dir| default_socket_path(dir)));
     match &socket {
         Some(socket) => match socket.parent() {
@@ -1384,6 +1443,10 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
         )),
     }
 
+    // The runtime report is only available from a reachable daemon. It is
+    // filled in below and used instead of probing PATH or /dev/snd.
+    let mut daemon_capabilities: Option<DaemonCapabilities> = None;
+
     // A daemon check never fails: a CLI-only install has no daemon, and a
     // daemon that is merely stopped is a warning rather than a broken setup.
     if let Some(dir) = &data_dir {
@@ -1402,17 +1465,29 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
                         profile: globals.profile.clone(),
                         timeout: std::time::Duration::from_secs(2),
                     };
-                    let status = RemoteClient::attach(dir, options)
+                    let probe = RemoteClient::attach(dir, options)
                         .map_err(|error| error.to_string())
                         .and_then(|client| {
-                            client.daemon_status().map_err(|error| error.to_string())
+                            let status =
+                                client.daemon_status().map_err(|error| error.to_string())?;
+                            let capabilities = client
+                                .daemon_capabilities()
+                                .map_err(|error| error.to_string())?;
+                            Ok((status, capabilities))
                         });
-                    match status {
-                        Ok(status) => checks.push(check(
-                            "daemon",
-                            "ok",
-                            format!("reachable: version {} on {}", status.version, status.socket),
-                        )),
+                    match probe {
+                        Ok((status, capabilities)) => {
+                            daemon_capabilities = capabilities;
+                            checks.push(check(
+                                "daemon",
+                                "ok",
+                                format!(
+                                    "reachable: version {} on {} (protocol {IPC_PROTOCOL})",
+                                    status.version,
+                                    status.socket
+                                ),
+                            ));
+                        }
                         Err(error) => {
                             let state = match &info {
                                 Ok(Some(info)) => format!("stale record from pid {}", info.pid),
@@ -1457,11 +1532,19 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
     let audio_engine = config
         .map(|config| config.audio.engine.as_str())
         .unwrap_or("unknown");
-    let video_engine = config
-        .map(|config| config.video.engine.as_str())
+    let audio_backend = config
+        .map(|config| config.audio.backend.as_str())
         .unwrap_or("unknown");
-    audio_check(&mut checks, audio_engine);
-    video_check(&mut checks, video_engine);
+    let media_transport = config
+        .map(|config| config.media.transport.as_str())
+        .unwrap_or("unknown");
+    capability_checks(
+        &mut checks,
+        daemon_capabilities.as_ref(),
+        audio_engine,
+        audio_backend,
+        media_transport,
+    );
 
     let failed = checks.iter().filter(|check| check.level == "fail").count();
     let warned = checks.iter().filter(|check| check.level == "warn").count();
@@ -1471,6 +1554,7 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
             ok: failed == 0,
             checks,
             config_sources: sources,
+            capabilities: daemon_capabilities,
         };
         outln!(
             "{}",
@@ -1497,70 +1581,108 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn audio_check(checks: &mut Vec<DoctorCheck>, engine: &str) {
-    let mut found = Vec::new();
-    if command_on_path("pw-cli") {
-        found.push("pw-cli");
+/// Report the daemon's compiled and selected capabilities.
+///
+/// Audio is never inferred from PATH or `/dev/snd`: a daemon that can answer
+/// reports what it compiled, and one that cannot is named as unreported. Video
+/// is always described as a descriptor only, because this tree has no live
+/// capture, track or screen-share path.
+fn capability_checks(
+    checks: &mut Vec<DoctorCheck>,
+    capabilities: Option<&DaemonCapabilities>,
+    engine: &str,
+    configured_backend: &str,
+    configured_transport: &str,
+) {
+    match capabilities {
+        Some(caps) => {
+            // A resolved null backend is the honest answer on a default build,
+            // but it also means a call has no microphone or speaker, so it
+            // must not read as a healthy audio setup. An `auto` report means
+            // the daemon will try PipeWire and silently fall back to null when
+            // the server or device cannot open, so it is a warning with the
+            // fallback named rather than an unconditional ok.
+            let (level, note) = match caps.audio_backend_selected.as_str() {
+                "null" => ("warn", "; no live device, calls are silent"),
+                "auto" => (
+                    "warn",
+                    "; auto opens pipewire when the device is reachable and silently falls \
+                     back to null otherwise",
+                ),
+                _ => ("ok", ""),
+            };
+            checks.push(check(
+                "audio",
+                level,
+                format!(
+                    "compiled backends {}; selected {} (configured {}); engine {}; codecs {}{}",
+                    join_list(&caps.audio_backends_compiled),
+                    caps.audio_backend_selected,
+                    configured_backend,
+                    engine,
+                    join_list(&caps.audio_codecs),
+                    note,
+                ),
+            ));
+            checks.push(check(
+                "media",
+                "ok",
+                format!(
+                    "compiled transports {}; selected {} (configured {})",
+                    join_list(&caps.media_transports_compiled),
+                    caps.media_transport_selected,
+                    configured_transport,
+                ),
+            ));
+            checks.push(check(
+                "features",
+                "ok",
+                if caps.features.is_empty() {
+                    "none".to_string()
+                } else {
+                    join_list(&caps.features)
+                },
+            ));
+            if caps.video_descriptor_only {
+                checks.push(check(
+                    "video",
+                    "warn",
+                    "descriptor only: no live capture, track or screen share in this build",
+                ));
+            } else {
+                checks.push(check("video", "ok", "live video reported by the daemon"));
+            }
+        }
+        None => {
+            checks.push(check(
+                "audio",
+                "warn",
+                format!(
+                    "daemon did not report compiled backends; configured engine {engine}, backend {configured_backend}"
+                ),
+            ));
+            checks.push(check(
+                "media",
+                "warn",
+                format!(
+                    "daemon did not report compiled transports; configured transport {configured_transport}"
+                ),
+            ));
+            checks.push(check(
+                "video",
+                "warn",
+                "descriptor only: no live capture, track or screen share in this build",
+            ));
+        }
     }
-    if command_on_path("pactl") {
-        found.push("pactl");
-    }
-    if Path::new("/dev/snd").exists() {
-        found.push("/dev/snd");
-    }
-    if found.is_empty() {
-        checks.push(check(
-            "audio",
-            "warn",
-            format!("no pw-cli, pactl or /dev/snd found (engine {engine})"),
-        ));
+}
+
+fn join_list(values: &[String]) -> String {
+    if values.is_empty() {
+        "none".to_string()
     } else {
-        checks.push(check(
-            "audio",
-            "ok",
-            format!("{} found (engine {engine})", found.join(", ")),
-        ));
+        values.join(", ")
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn audio_check(checks: &mut Vec<DoctorCheck>, engine: &str) {
-    checks.push(check("audio", "ok", format!("configured engine {engine}")));
-}
-
-fn video_check(checks: &mut Vec<DoctorCheck>, engine: &str) {
-    // ffmpeg is the file transcode, recording and thumbnail tool, not the RTP
-    // engine. The shipped `webrtc` engine does not need it for live calls, so
-    // its absence is only a warning when a file-based engine is configured.
-    let engine_needs_ffmpeg = matches!(engine, "ffmpeg" | "file");
-    if command_on_path("ffmpeg") {
-        checks.push(check(
-            "video",
-            "ok",
-            format!("ffmpeg found on PATH (engine {engine})"),
-        ));
-    } else if engine_needs_ffmpeg {
-        checks.push(check(
-            "video",
-            "warn",
-            format!("ffmpeg not found on PATH but engine {engine} requires it"),
-        ));
-    } else {
-        checks.push(check(
-            "video",
-            "ok",
-            format!(
-                "engine {engine} does not require ffmpeg; ffmpeg is absent, so file transcode, recording and thumbnails are unavailable"
-            ),
-        ));
-    }
-}
-
-fn command_on_path(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
-        .unwrap_or(false)
 }
 
 fn check_data_dir(dir: &Path) -> std::result::Result<(), String> {
@@ -1997,7 +2119,20 @@ fn voice_command(session: &Session, guild: &str, command: VoiceCommand) -> Resul
             }
             match client.voice_audio(guild.id, channel.id)? {
                 Some(stats) => outln!("{}", voice_audio_line(&stats)),
-                None => outln!("audio: no local audio service for this call"),
+                None => {
+                    // Name the backend this daemon would select, so an `auto`
+                    // fallback to the silent null backend is visible even when
+                    // no audio service is running.
+                    let selected = client
+                        .daemon_capabilities()
+                        .ok()
+                        .flatten()
+                        .map(|caps| caps.audio_backend_selected)
+                        .unwrap_or_else(|| "unknown".to_string());
+                    outln!(
+                        "audio: no media for this call (selected backend {selected}, no audio service running)"
+                    );
+                }
             }
         }
     }
@@ -2075,6 +2210,18 @@ fn voice_set_flag(
     Ok(client.set_voice_state(guild_id, channel_id, state)?)
 }
 
+/// The topology the media path actually runs.
+///
+/// The daemon computes a `Forwarding` tree above `MESH_LIMIT = 6`, but
+/// `reconcile_rtc` still opens one peer connection per remote author and the
+/// libp2p path seals one packet per author, and no production code reads
+/// `neighbours` or `parent_of`. The GUI and TUI already say `mesh` until the
+/// star hub exists, and the CLI must not claim a topology the media path never
+/// implements.
+fn voice_topology_label(_topology: &CallTopology) -> &'static str {
+    "mesh"
+}
+
 /// Print one call: header, coordinators, then every member with markers.
 fn print_voice_snapshot(
     client: &RemoteClient,
@@ -2087,10 +2234,7 @@ fn print_voice_snapshot(
         .into_iter()
         .map(|member| (member.author, member.display_name))
         .collect();
-    let topology = match snapshot.topology {
-        CallTopology::Mesh => "mesh",
-        CallTopology::Forwarding { .. } => "forwarding",
-    };
+    let topology = voice_topology_label(&snapshot.topology);
     outln!(
         "call #{}  {} member(s)  topology {}",
         channels_name(client, guild_id, snapshot.channel_id),
@@ -2966,6 +3110,20 @@ mod tests {
         );
         assert_eq!(safe("a\u{202e}b"), "a\\u{202e}b");
         assert_eq!(safe("plain text"), "plain text");
+    }
+
+    #[test]
+    fn a_call_above_six_members_is_labelled_mesh_not_forwarding() {
+        // Seven members: the root plus six children, which is the shape the
+        // daemon computes above MESH_LIMIT. The media path still opens one
+        // connection per peer, so the printed label must stay mesh.
+        let root = Identity::from_seed([11u8; 32]).author_id();
+        let parents = (2u8..=7)
+            .map(|seed| (Identity::from_seed([seed; 32]).author_id(), root))
+            .collect();
+        let forwarding = CallTopology::Forwarding { root, parents };
+        assert_eq!(voice_topology_label(&forwarding), "mesh");
+        assert_eq!(voice_topology_label(&CallTopology::Mesh), "mesh");
     }
 
     #[test]

@@ -19,6 +19,8 @@ mod fuzz;
 #[cfg(feature = "ui")]
 pub mod bridge;
 #[cfg(feature = "ui")]
+pub mod loading;
+#[cfg(feature = "ui")]
 pub mod theme;
 #[cfg(feature = "ui")]
 pub mod ui;

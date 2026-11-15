@@ -13,15 +13,14 @@ use serde::{Deserialize, Serialize};
 /// The flat counter in [`IPC_VERSION`] records each shape change but is not
 /// itself sent. Version 3.0 is the first handshake after `VoiceAudioStats`
 /// gained the end-to-end encryption fields (`e2ee`, `epoch`, `e2ee_errors`);
-/// 2.0 fenced the earlier media transport fields the same way.
-/// Postcard is not self-describing, so an old daemon's
-/// `DaemonEvent::VoiceAudio` cannot be read by a new client; the major bump
-/// makes the existing handshake refuse that daemon instead of failing later
-/// on the first audio event.
+/// 2.0 fenced the earlier media transport fields the same way. Version 3.1
+/// adds the runtime capability report as new variants at the end of [`Op`] and
+/// [`Reply`], leaving the existing variant indices unchanged.
 ///
 /// Compatibility is decided on the major number alone, so a 3.x client and a
-/// 3.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "3.0";
+/// 3.y daemon keep talking when only additive frames changed, and a 3.0 client
+/// can still attach to a 3.1 daemon.
+pub const IPC_PROTOCOL: &str = "3.1";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -61,7 +60,11 @@ pub const IPC_PROTOCOL: &str = "3.0";
 ///    fields `e2ee`, `epoch` and `e2ee_errors`. Like the 11-to-12 change this
 ///    is not wire-compatible in postcard, so the major number is bumped to
 ///    refuse an old daemon at the handshake.
-pub const IPC_VERSION: u16 = 13;
+/// 14: `Op::Capabilities` and `Reply::Capabilities` expose what this build
+///    actually compiled and selected. They are appended so no existing variant
+///    moves, and the `capabilities` handshake name lets a frontend negotiate
+///    the new request without an old daemon seeing it.
+pub const IPC_VERSION: u16 = 14;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -101,6 +104,14 @@ pub const CAP_NOTIFICATIONS: &str = "notifications";
 pub const CAP_POLICY: &str = "policy";
 /// A frontend can apply a theme or colour scheme.
 pub const CAP_THEME: &str = "theme";
+/// The daemon can answer [`Op::Capabilities`] with a runtime report of the
+/// audio backends, transports, codecs and features this build compiled.
+///
+/// It is advertised by the daemon only. A new client checks the daemon's
+/// `Welcome` for it before asking; keeping it out of [`CLIENT_CAPABILITIES`]
+/// means a new client's `Hello` is still accepted by an older daemon, which
+/// rejects unknown client capability names.
+pub const CAP_CAPABILITIES: &str = "capabilities";
 
 /// Everything this build's daemon can serve.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -113,6 +124,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_ATTACHMENTS,
     CAP_NOTIFICATIONS,
     CAP_POLICY,
+    CAP_CAPABILITIES,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -313,6 +325,39 @@ pub struct DaemonStatusDto {
     pub uptime_secs: u64,
     pub author_id: AuthorId,
     pub connected_guilds: Vec<GuildId>,
+}
+
+/// What this daemon build actually compiled and selected at runtime.
+///
+/// The point of this report is honesty before a call: a default build uses the
+/// silent null backend, so a frontend or `doctor` can say that rather than
+/// discovering it from per-call audio counters, and video can say it is a
+/// descriptor only instead of being reported healthy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonCapabilities {
+    /// Device backends compiled into this binary, `null` first. `pipewire`
+    /// appears only when the daemon was built with that feature.
+    pub audio_backends_compiled: Vec<String>,
+    /// The backend the configuration selects. `auto` is reported as `auto`
+    /// when a live backend is compiled in, because it may silently fall back
+    /// to `null` if the device or server cannot open; the per-call stats name
+    /// the backend that actually started. A build with no live backend reports
+    /// `null` for auto.
+    pub audio_backend_selected: String,
+    /// Audio codecs with a real implementation. Only `opus`; the lower voice
+    /// profiles and Codec2 are not claimed.
+    pub audio_codecs: Vec<String>,
+    /// Media transports compiled into this binary.
+    pub media_transports_compiled: Vec<String>,
+    /// The transport selected by configuration, `webrtc` or `libp2p`.
+    pub media_transport_selected: String,
+    /// Compiled and runtime features: `notify`, `tray`, `live-audio` and
+    /// `e2ee`. `live-audio` means a native device backend is compiled in, not
+    /// that a call has one open.
+    pub features: Vec<String>,
+    /// Video is a descriptor only: no capture, track, screen-share op or live
+    /// codec path exists in this build.
+    pub video_descriptor_only: bool,
 }
 
 /// A guild's sidebar: categories plus every channel with its kind resolved.
@@ -615,6 +660,9 @@ pub enum Op {
         guild_id: GuildId,
     },
     ShutdownDaemon,
+    /// What this daemon build compiled and selected: audio backends,
+    /// transports, codecs, features and the video descriptor state.
+    Capabilities,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -660,6 +708,8 @@ pub enum Reply {
     DirectMessages(Vec<DirectConversation>),
     /// The guild policy read model for one guild.
     Policy(PolicyView),
+    /// The runtime capability report; see [`Op::Capabilities`].
+    Capabilities(DaemonCapabilities),
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -974,14 +1024,51 @@ mod tests {
     }
 
     #[test]
-    fn the_e2ee_shape_change_is_fenced_by_protocol_3_0() {
-        assert_eq!(IPC_PROTOCOL, "3.0");
-        assert_eq!(IPC_VERSION, 13);
+    fn the_e2ee_shape_change_is_fenced_by_a_major_bump() {
+        assert_eq!(IPC_PROTOCOL, "3.1");
+        assert_eq!(IPC_VERSION, 14);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(3));
         // A 2.x daemon is the pre-E2EE-fields shape and must be refused before
         // it can send a VoiceAudio event this build cannot decode.
         assert_ne!(protocol_major("2.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("1.0"), protocol_major(IPC_PROTOCOL));
+        // The capability report is additive: a 3.0 client and a 3.1 daemon
+        // share a major and keep talking.
+        assert_eq!(protocol_major("3.0"), protocol_major(IPC_PROTOCOL));
+    }
+
+    #[test]
+    fn the_runtime_capability_report_roundtrips() {
+        let caps = DaemonCapabilities {
+            audio_backends_compiled: vec!["null".to_string(), "pipewire".to_string()],
+            audio_backend_selected: "pipewire".to_string(),
+            audio_codecs: vec!["opus".to_string()],
+            media_transports_compiled: vec!["webrtc".to_string(), "libp2p".to_string()],
+            media_transport_selected: "webrtc".to_string(),
+            features: vec![
+                "notify".to_string(),
+                "tray".to_string(),
+                "live-audio".to_string(),
+                "e2ee".to_string(),
+            ],
+            video_descriptor_only: true,
+        };
+        assert_eq!(roundtrip(&Op::Capabilities), Op::Capabilities);
+        assert_eq!(
+            roundtrip(&Reply::Capabilities(caps.clone())),
+            Reply::Capabilities(caps)
+        );
+    }
+
+    #[test]
+    fn the_capability_name_is_advertised_by_the_daemon_only() {
+        // A new client must still be accepted by an older daemon, which
+        // rejects unknown client capability names, so `capabilities` is not
+        // in the client registry.
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_CAPABILITIES));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_CAPABILITIES));
+        let welcome = Welcome::for_daemon("0.1.0", AuthorId([1u8; 32]), "00", None, "/d", "/s");
+        assert!(welcome.capabilities.iter().any(|name| name == CAP_CAPABILITIES));
     }
 
     #[test]

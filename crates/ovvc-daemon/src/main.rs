@@ -63,8 +63,10 @@ struct Args {
     #[arg(long)]
     notify: bool,
 
-    /// Show a StatusNotifierItem system tray icon. Without a tray host the
-    /// daemon logs and keeps running normally.
+    /// Show a StatusNotifierItem system tray icon. On by default through
+    /// `daemon.tray = true`; this flag still forces it on for a run whose
+    /// configuration turned it off. Without a tray host the daemon logs that
+    /// the tray is unavailable and keeps running normally.
     #[arg(long)]
     tray: bool,
 
@@ -75,6 +77,16 @@ struct Args {
     /// opening the app puts you back online without another click.
     #[arg(long)]
     online: bool,
+}
+
+/// Whether this daemon should start the tray task.
+///
+/// The CLI flag can only force the tray on. The configuration decides the
+/// default, and `daemon.tray = false` is the opt-out. Keeping this in one
+/// small function makes the rule in the config comment executable and lets a
+/// unit test prove that a daemon spawned without `--tray` still starts it.
+fn tray_requested(flag: bool, configured: bool) -> bool {
+    flag || configured
 }
 
 /// Load the layered configuration, naming the file in a failure.
@@ -115,6 +127,18 @@ async fn run() -> Result<()> {
     // daemon rather than silently falling back to defaults.
     let loaded = load_config(&args)?;
 
+    // Refuse a configured backend this binary cannot open before binding the
+    // socket. Otherwise the daemon starts, accepts a call and leaves the
+    // joiner with no audio service, with the reason only on the event stream.
+    let configured_backend =
+        ovvc_audio::BackendKind::parse(&loaded.config.audio.backend).unwrap_or_default();
+    ovvc_audio::validate_backend(configured_backend).map_err(|error| {
+        anyhow::anyhow!(
+            "configuration selects audio.backend = {:?}, but {error}",
+            loaded.config.audio.backend
+        )
+    })?;
+
     // CLI/env (the clap bindings above) > configuration > built-in default.
     let data_dir = match args.data_dir.clone() {
         Some(dir) => dir,
@@ -139,9 +163,11 @@ async fn run() -> Result<()> {
             .unwrap_or_else(|| default_socket_path(&data_dir)),
     };
 
-    // Either the flag or the configuration can turn an integration on.
+    // Notifications are opt-in. The tray is on by default through the
+    // configuration, which is the path a daemon spawned by the GUI or TUI
+    // takes: neither frontend passes `--tray`, so the default has to start it.
     let notify = args.notify || loaded.config.daemon.notify;
-    let tray_enabled = args.tray || loaded.config.daemon.tray;
+    let tray_enabled = tray_requested(args.tray, loaded.config.daemon.tray);
     let online = args.online || loaded.config.daemon.online;
 
     // Bind first: if another daemon already owns this socket, it is still
@@ -216,9 +242,10 @@ async fn run() -> Result<()> {
         async move { daemon.resume_network(online).await }
     });
 
-    // Both integrations are opt-in. `start` returns immediately (the tray and
-    // the notifier each run as their own task) and logs if this build lacks
-    // the feature, so a headless daemon is unaffected.
+    // Notifications are opt-in, the tray is on unless the configuration turns
+    // it off. `start` returns immediately (each integration runs as its own
+    // task) and logs if this build lacks the feature or has no tray host, so a
+    // headless daemon is unaffected.
     let notifier = if notify {
         notifications::start(daemon.subscribe(), daemon.settings_handle())
     } else {
@@ -598,12 +625,49 @@ fn make_welcome(daemon: &Daemon) -> Welcome {
         .into_iter()
         .find_map(|guild| daemon.client.peer_id(guild.id))
         .map(|peer| peer.to_string());
-    Welcome::for_daemon(
+    let mut welcome = Welcome::for_daemon(
         env!("CARGO_PKG_VERSION"),
         daemon.client.author_id(),
         daemon.client.identity().public_key_hex(),
         peer_id,
         daemon.data_dir.display().to_string(),
         daemon.socket.display().to_string(),
-    )
+    );
+    // Build the advertised names from the running daemon rather than the
+    // compile-time constant, so a capability the build does not serve is not
+    // promised in the handshake.
+    welcome.capabilities = daemon.capability_names();
+    welcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_config_default_starts_the_tray_without_a_flag() {
+        let config = ovvc_config::Config::default();
+        assert!(
+            config.daemon.tray,
+            "DaemonConfig::default must leave the tray on"
+        );
+        assert!(
+            tray_requested(false, config.daemon.tray),
+            "the GUI and TUI spawn the daemon without --tray, so the config \
+             default has to be enough"
+        );
+    }
+
+    #[test]
+    fn the_tray_flag_and_the_config_opt_out_combine() {
+        assert!(
+            tray_requested(true, false),
+            "an explicit --tray still overrides a config opt-out"
+        );
+        assert!(tray_requested(true, true));
+        assert!(
+            !tray_requested(false, false),
+            "daemon.tray = false must be honoured when no flag is passed"
+        );
+    }
 }

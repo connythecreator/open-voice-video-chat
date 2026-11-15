@@ -438,6 +438,11 @@ impl ControlSession {
             // key state of its own: the media plane owns the keyring, and a
             // rejoin starts from a fresh epoch rather than a remembered key.
             ControlKind::VoiceKey { .. } => {}
+            // A sync request changes no session state, and it is deliberately
+            // accepted from a guild member outside this call: that member is
+            // the one whose local roster is missing the rest of the call, so
+            // refusing it would preserve the divergence it exists to repair.
+            ControlKind::VoiceSyncRequest { .. } => {}
         }
         Ok(effects)
     }
@@ -1040,6 +1045,14 @@ mod tests {
             old.verify(),
             Err(ControlError::UnsupportedVersion(3))
         ));
+
+        // The version 5 bump fences out version 4, which lacks
+        // `VoiceSyncRequest`.
+        old.version = 4;
+        assert!(matches!(
+            old.verify(),
+            Err(ControlError::UnsupportedVersion(4))
+        ));
     }
 
     #[test]
@@ -1621,5 +1634,62 @@ mod tests {
                 now,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn a_sync_request_from_outside_the_call_changes_no_state() {
+        let now = 17_000;
+        // Three guild members; only Alice is in the call.
+        let channel = voice_channel();
+        let identities = voice_members(3);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let alice = &identities[0];
+        let bob = &identities[1];
+        session
+            .apply(
+                &sign_voice(alice, guild, session_id, voice_join(channel), 1, now),
+                now,
+            )
+            .unwrap();
+        let before = session.snapshot(now);
+
+        // Bob is not in the call locally, which is exactly the late joiner's
+        // view. His request must be accepted and must not alter the call.
+        let effects = session
+            .apply(
+                &sign_voice(
+                    bob,
+                    guild,
+                    session_id,
+                    ControlKind::VoiceSyncRequest {
+                        channel_id: channel,
+                    },
+                    2,
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+        assert!(effects.is_empty(), "a sync request changes no state");
+        assert_eq!(session.snapshot(now), before);
+
+        // Mallory is not a guild member and is still refused.
+        let mallory = Identity::generate();
+        assert!(matches!(
+            session.apply(
+                &sign_voice(
+                    &mallory,
+                    guild,
+                    session_id,
+                    ControlKind::VoiceSyncRequest {
+                        channel_id: channel,
+                    },
+                    3,
+                    now,
+                ),
+                now
+            ),
+            Err(ControlError::NotAMember)
+        ));
     }
 }

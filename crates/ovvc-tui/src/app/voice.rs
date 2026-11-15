@@ -201,11 +201,15 @@ pub fn capacity_hint(snapshot: &VoiceSnapshot) -> String {
     format!("{}/{}", snapshot.members.len(), VOICE_CAPACITY)
 }
 
-pub fn topology_label(snapshot: &VoiceSnapshot) -> &'static str {
-    match snapshot.topology {
-        ovvc_control::CallTopology::Mesh => "mesh",
-        ovvc_control::CallTopology::Forwarding { .. } => "forwarding",
-    }
+/// The topology the media path actually runs.
+///
+/// The daemon still opens one peer connection per remote author above
+/// `MESH_LIMIT = 6` and the star hub has no forwarding path, so a call that
+/// reports `Forwarding` is a full mesh in practice. The label says `mesh`
+/// until the hub exists, rather than claiming a topology the media path never
+/// implements.
+pub fn topology_label(_snapshot: &VoiceSnapshot) -> &'static str {
+    "mesh"
 }
 
 /// Every call member with the bracketed state markers and `[master]` on the
@@ -254,19 +258,26 @@ pub fn status_line(
         text.push_str(&format!(" {}/{}k", codec.audio, codec.bitrate_kbps));
     }
     if let Some(audio) = audio {
-        // Device health belongs beside the call state: the backend says which
-        // path is actually running, and peers/latency/xruns say whether it is
-        // keeping up.
-        text.push_str(&format!(
-            " {} {}p {}ms x{}",
-            audio.backend, audio.peers, audio.latency_ms, audio.xruns
-        ));
-        text.push(' ');
-        text.push_str(&media_quality(audio));
+        // The E2EE badge, epoch and dropped-frame count come before the
+        // device and link health. A narrow terminal clips the suffix, and
+        // encryption state is the field a user must be able to confirm.
         text.push(' ');
         text.push_str(&e2ee_badge(audio));
+        text.push(' ');
+        text.push_str(&device_health(audio));
+        text.push(' ');
+        text.push_str(&media_quality(audio));
     }
     text
+}
+
+/// The local audio device health: which backend is running, how many peers it
+/// is carrying, its latency and its xrun count.
+fn device_health(audio: &VoiceAudioStats) -> String {
+    format!(
+        "{} {}p {}ms x{}",
+        audio.backend, audio.peers, audio.latency_ms, audio.xruns
+    )
 }
 
 /// The end-to-end encryption badge for the status line.
@@ -925,10 +936,12 @@ mod tests {
     }
 
     #[test]
-    fn forwards_a_two_member_snapshot_to_the_roster() {
+    fn a_snapshot_renders_as_a_mesh_until_the_star_hub_exists() {
         let snapshot = snapshot_with(None);
         assert_eq!(capacity_hint(&snapshot), "2/6");
-        assert_eq!(topology_label(&snapshot), "forwarding");
+        // The daemon reports `Forwarding` above six members, but the media
+        // path still connects every peer directly, so the label is mesh.
+        assert_eq!(topology_label(&snapshot), "mesh");
         assert!(matches!(snapshot.topology, CallTopology::Forwarding { .. }));
 
         let rows = roster_entries(&snapshot);
@@ -986,8 +999,8 @@ mod tests {
         };
         assert_eq!(
             status_line(&negotiated, Some(&audio), "standup", true, false, false),
-            "VOICE #standup 2/6 MUTED opus/64k pipewire 2p 20ms x0 \
-             webrtc rtt=35ms lost=12 [relayed] E2EE e1"
+            "VOICE #standup 2/6 MUTED opus/64k E2EE e1 \
+             pipewire 2p 20ms x0 webrtc rtt=35ms lost=12 [relayed]"
         );
 
         // The interim path has no RTT or loss counter, so the line names the
@@ -1001,8 +1014,8 @@ mod tests {
         };
         assert_eq!(
             status_line(&negotiated, Some(&fallback), "standup", false, false, false),
-            "VOICE #standup 2/6 opus/64k pipewire 2p 20ms x0 \
-             libp2p rtt=- lost=- relay=unknown E2EE e1"
+            "VOICE #standup 2/6 opus/64k E2EE e1 \
+             pipewire 2p 20ms x0 libp2p rtt=- lost=- relay=unknown"
         );
     }
 
@@ -1106,6 +1119,65 @@ mod tests {
             crate::app::AppOptions::default(),
         )
         .expect("app");
+        (dir, client, app)
+    }
+
+    /// Draw the app into a fixed-size test terminal and return the text.
+    fn screen_at(app: &mut App, width: u16, height: u16) -> String {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        terminal
+            .draw(|frame| crate::ui::draw(frame, app))
+            .expect("drawing the test frame");
+        let cells: Vec<&str> = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        cells
+            .chunks(width as usize)
+            .map(|row| row.concat())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A joined call with audio counters, for status-bar rendering tests.
+    fn joined_voice_app(e2ee_errors: u64) -> (tempfile::TempDir, std::sync::Arc<Client>, App) {
+        let (dir, client, mut app) = app();
+        app.command("channel standup");
+        let channel = app.current_channel().expect("voice channel").id;
+        let snapshot = snapshot_with(Some(codec()));
+        app.voice.guild = app.current_guild().map(|guild| guild.id);
+        app.voice.channel = Some(channel);
+        app.voice.snapshot = Some(snapshot.clone());
+        app.voice.snapshots.insert(channel, snapshot);
+        app.voice.muted = true;
+        app.voice.push_to_talk = true;
+        app.voice.audio = Some(VoiceAudioStats {
+            backend: "pipewire".to_string(),
+            captured: 0,
+            packets: 0,
+            played: 0,
+            concealed: 0,
+            lost: 0,
+            decode_errors: 0,
+            peers: 2,
+            xruns: 0,
+            latency_ms: 20,
+            peak: 0,
+            rms: 0.0,
+            transport: "webrtc".to_string(),
+            rtt_ms: 35,
+            packets_lost: 12,
+            relayed: true,
+            e2ee: true,
+            epoch: 1,
+            e2ee_errors,
+        });
         (dir, client, app)
     }
 
@@ -1244,7 +1316,8 @@ mod tests {
 
         assert!(screen.contains("~ standup [2/6]"), "{screen}");
         assert!(screen.contains("call 2/6"), "{screen}");
-        assert!(screen.contains("forwarding"), "{screen}");
+        assert!(screen.contains("mesh"), "{screen}");
+        assert!(!screen.contains("forwarding"), "{screen}");
         assert!(screen.contains("[spk] [master]"), "{screen}");
         assert!(screen.contains("[mute]"), "{screen}");
         assert!(
@@ -1393,5 +1466,51 @@ mod tests {
             .expect("the remaining call is still cached");
         assert_eq!(cached.members.len(), 1);
         assert_eq!(cached.members[0].author, other);
+    }
+
+    #[test]
+    fn e2ee_epoch_and_error_counts_survive_80_120_140_columns() {
+        for width in [80u16, 120, 140] {
+            let (_dir, _client, mut app) = joined_voice_app(7);
+            let screen = screen_at(&mut app, width, 30);
+            assert!(
+                screen.contains("E2EE e1"),
+                "the E2EE badge was clipped at {width} columns: {screen}"
+            );
+            assert!(
+                screen.contains("errs=7"),
+                "the error count was clipped at {width} columns: {screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_above_six_members_is_labelled_mesh_not_forwarding() {
+        let (_dir, _client, mut app) = joined_voice_app(0);
+        let channel = app.voice.channel.expect("channel");
+        let members: Vec<AuthorId> = (1..=7).map(author).collect();
+        let mut snapshot = snapshot_of(channel, &members);
+        // The daemon computes a forwarding tree above MESH_LIMIT even though
+        // it still opens one peer connection per author.
+        snapshot.topology = CallTopology::Forwarding {
+            root: members[0],
+            parents: members[1..]
+                .iter()
+                .map(|member| (*member, members[0]))
+                .collect(),
+        };
+        app.voice.snapshot = Some(snapshot.clone());
+        app.voice.snapshots.insert(channel, snapshot);
+
+        let screen = screen_at(&mut app, 120, 30);
+        assert!(screen.contains("call 7/6"), "{screen}");
+        assert!(
+            screen.contains("mesh"),
+            "a seven-member call must say mesh: {screen}"
+        );
+        assert!(
+            !screen.contains("forwarding"),
+            "the label claimed a hub that does not exist: {screen}"
+        );
     }
 }

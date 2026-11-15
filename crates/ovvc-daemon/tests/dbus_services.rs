@@ -179,7 +179,23 @@ fn tray_publishes_status_notifier_item_and_menu_actions_work() {
         .arg(dir.path())
         .arg("--socket")
         .arg(&socket)
-        .arg("--tray")
+        // No `--tray`: the isolated config leaves `daemon.tray` at its
+        // default, which must be on. The GUI and TUI spawn the daemon without
+        // `--tray`, so this is the path a real user takes.
+        .arg("--config")
+        .arg({
+            let config = dir.path().join("daemon.toml");
+            std::fs::write(
+                &config,
+                format!(
+                    "data_dir = {:?}\nsocket = {:?}\n",
+                    dir.path().display().to_string(),
+                    socket.display().to_string(),
+                ),
+            )
+            .expect("write daemon config");
+            config
+        })
         // Force the "Open ovvc" menu action down the spawn-error path; it
         // must log and leave the daemon running.
         .env("OVVC_GUI", "/nonexistent/ovvc-gui")
@@ -273,5 +289,84 @@ fn tray_publishes_status_notifier_item_and_menu_actions_work() {
     assert!(
         watcher_log.contains("registered"),
         "the watcher did not see a registration:\n{watcher_log}"
+    );
+}
+
+/// `daemon.tray = false` is the documented opt-out, so a daemon started from a
+/// config that disables it must not register any StatusNotifierItem.
+#[test]
+fn a_daemon_with_the_tray_disabled_does_not_register() {
+    if !enabled() {
+        return;
+    }
+
+    let dir: TempDir = tempfile::tempdir().expect("temp dir");
+    let ready = dir.path().join("watcher.ready");
+    let watcher_log = dir.path().join("watcher.log");
+    let watcher_stderr = dir.path().join("watcher.err");
+    let daemon_stderr = dir.path().join("daemon.err");
+    let socket = dir.path().join("daemon.sock");
+
+    let watcher_script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/status-notifier-watcher.py");
+    let watcher = Command::new("python3")
+        .arg(&watcher_script)
+        .env("OVVC_WATCHER_READY", &ready)
+        .env("OVVC_WATCHER_LOG", &watcher_log)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            File::create(&watcher_stderr).expect("watcher stderr"),
+        ))
+        .spawn()
+        .expect("start status notifier watcher");
+    let _watcher = Guard(watcher);
+    wait_until(
+        "the watcher to take its name",
+        Duration::from_secs(10),
+        || ready.is_file().then_some(()),
+    );
+
+    let config = dir.path().join("daemon.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "data_dir = {:?}\nsocket = {:?}\n[daemon]\ntray = false\n",
+            dir.path().display().to_string(),
+            socket.display().to_string(),
+        ),
+    )
+    .expect("write daemon config");
+
+    let daemon = Command::new(DAEMON)
+        .arg("--config")
+        .arg(&config)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            File::create(&daemon_stderr).expect("daemon stderr"),
+        ))
+        .spawn()
+        .expect("start ovvc-daemon");
+    let mut daemon = Guard(daemon);
+
+    wait_until("the daemon socket", Duration::from_secs(15), || {
+        socket.exists().then_some(())
+    });
+    assert!(
+        daemon.0.try_wait().expect("daemon state").is_none(),
+        "the daemon exited with the tray disabled"
+    );
+    // Give a tray task the time it would need to register, then require that
+    // no item exists and the watcher never saw one.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        item_name().is_none(),
+        "a StatusNotifierItem registered despite daemon.tray = false"
+    );
+    let log = std::fs::read_to_string(&watcher_log).unwrap_or_default();
+    assert!(
+        !log.contains("registered"),
+        "the watcher recorded a registration despite tray = false:\n{log}"
     );
 }

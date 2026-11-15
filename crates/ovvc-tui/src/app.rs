@@ -7,9 +7,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use ovvc_client::{
     AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, ClientEvent, DirectConversation,
-    EventId, EventKind, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES,
-    MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo,
-    MemberProfile, Multiaddr, NetworkOptions, NotificationSettings, PeerId, QuietHours,
+    EventId, EventKind, EventPage, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
+    MemberInfo, MemberProfile, Multiaddr, NetworkOptions, NotificationSettings, PeerId, QuietHours,
     SignedEvent, SyncCursor, parse_mentions, peer_id_for_author,
 };
 use ovvc_control::{ControlKind, PresenceStatus};
@@ -24,11 +24,18 @@ use crate::history::{
 };
 use crate::input::Input;
 use crate::profile;
+use crate::spinner::Spinner;
 
 mod voice;
 
-const MESSAGE_PAGE: usize = 200;
+pub(crate) const MESSAGE_PAGE: usize = 200;
 const SCROLL_STEP: usize = 10;
+
+/// How often the spinner advances while a load is on screen.
+pub const SPINNER_FRAME_MS: u64 = 120;
+/// A sync that has not reported completion by this deadline stops animating,
+/// so one unresponsive peer cannot leave the status bar spinning.
+const SYNC_SPINNER_MAX_MS: u64 = 12_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -94,11 +101,25 @@ pub struct ReplyTarget {
 pub enum Action {
     Connect(GuildId, NetworkOptions),
     Join(String, NetworkOptions),
+    /// Fetch one older page off the input thread so the spinner can paint
+    /// and the terminal stays responsive while the daemon answers.
+    LoadHistory {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: SyncCursor,
+    },
 }
 
 pub enum Notice {
     Joined(GuildMeta),
     Error(String),
+    /// The answer to [`Action::LoadHistory`]. The error is already rendered as
+    /// text because the frontend error type does not cross the notice channel.
+    HistoryPage {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        page: std::result::Result<EventPage, String>,
+    },
 }
 
 /// Network settings captured from command-line flags.
@@ -226,6 +247,21 @@ pub struct App {
     pub typing: HashMap<ChannelId, HashMap<AuthorId, u64>>,
     /// Local voice-call state and the snapshots the sidebar renders.
     pub(crate) voice: voice::VoiceUi,
+    /// The bracket spinner position. It only advances while something is
+    /// actually loading, so an idle terminal is not redrawn every frame.
+    pub(crate) spinner: Spinner,
+    /// A connect or join request is in flight and the daemon has not reported
+    /// a listen address yet.
+    pub(crate) connecting: bool,
+    /// A peer connected and its history sync has not completed.
+    pub(crate) syncing: bool,
+    /// When the current sync window started, so a peer that never reports
+    /// `Synced` cannot leave the spinner running forever.
+    syncing_since_ms: u64,
+    /// An older history page is being fetched off the input thread.
+    pub(crate) history_loading: bool,
+    /// The message and screen row to keep still when that page arrives.
+    history_anchor: Option<(EventId, u16)>,
     /// The message the next send will answer, when reply mode is on.
     pub reply: Option<ReplyTarget>,
     pub status: String,
@@ -307,6 +343,12 @@ impl App {
             search_hits: Vec::new(),
             typing: HashMap::new(),
             voice: voice::VoiceUi::default(),
+            spinner: Spinner::default(),
+            connecting: false,
+            syncing: false,
+            syncing_since_ms: 0,
+            history_loading: false,
+            history_anchor: None,
             reply: None,
             status: String::new(),
             error: None,
@@ -497,6 +539,8 @@ impl App {
         self.messages.clear();
         self.history_more = false;
         self.history_complete = false;
+        self.history_loading = false;
+        self.history_anchor = None;
         self.unread_divider = None;
         self.anchor_to = None;
         self.top_anchor = None;
@@ -553,6 +597,10 @@ impl App {
     }
 
     /// Load one older page from the oldest event in the window.
+    ///
+    /// The fetch is handed to the event loop rather than run here: the daemon
+    /// call blocks, and drawing the spinner before it starts is what makes the
+    /// load visible on a slow link.
     fn load_older(&mut self) {
         let Some((guild, channel)) = self.current_ids() else {
             return;
@@ -561,23 +609,50 @@ impl App {
             self.status = "no older messages".to_string();
             return;
         }
+        if self.history_loading {
+            self.status = "still loading older messages".to_string();
+            return;
+        }
         let Some(cursor) = oldest_cursor(&self.messages) else {
             self.history_more = false;
             return;
         };
-        match self
-            .client
-            .history_before(guild, channel, Some(cursor), MESSAGE_PAGE)
+        self.history_loading = true;
+        self.history_anchor = self.top_anchor;
+        self.action = Some(Action::LoadHistory {
+            guild_id: guild,
+            channel_id: channel,
+            cursor,
+        });
+    }
+
+    /// Merge a page that [`Action::LoadHistory`] fetched on another thread.
+    fn history_page(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        page: std::result::Result<EventPage, String>,
+    ) {
+        self.history_loading = false;
+        // A page for a channel the reader has already left must not land in
+        // the new transcript.
+        if self.current_guild().map(|guild| guild.id) != Some(guild_id)
+            || self.current_channel().map(|channel| channel.id) != Some(channel_id)
         {
+            self.history_anchor = None;
+            return;
+        }
+        match page {
             Ok(page) => {
                 if page.events.is_empty() {
                     self.history_more = false;
                     self.history_complete = true;
+                    self.history_anchor = None;
                     return;
                 }
                 // Remember the top message so the draw pass can put it back on
                 // the same screen row after the prepend.
-                self.anchor_to = self.top_anchor.take();
+                self.anchor_to = self.history_anchor.take();
                 prepend_page(&mut self.messages, &page.events);
                 self.history_more = page.more && !self.history_complete;
                 if !page.more {
@@ -586,7 +661,10 @@ impl App {
                 self.unread_dirty = true;
                 self.status = "loaded older messages".to_string();
             }
-            Err(error) => self.status = format!("could not load older messages: {error}"),
+            Err(error) => {
+                self.history_anchor = None;
+                self.status = format!("could not load older messages: {error}");
+            }
         }
     }
 
@@ -738,12 +816,15 @@ impl App {
         }
         let options = self.options.network_options();
         self.presence_sent_at_ms = 0;
+        self.connecting = true;
         self.status = "connecting…".to_string();
         self.action = Some(Action::Connect(guild, options));
     }
 
     fn disconnect(&mut self) {
         self.voice_leave_best_effort();
+        self.connecting = false;
+        self.syncing = false;
         if let Some(guild) = self.online_guild.take() {
             self.client.disconnect(guild);
             self.listen_addrs.clear();
@@ -786,6 +867,25 @@ impl App {
     pub fn presence_tick(&mut self, now_ms: u64) {
         if let Some(guild) = self.presence_due(now_ms) {
             let _ = self.client.set_presence(guild, self.own_presence);
+        }
+    }
+
+    /// Whether a connect, sync or history load is on screen.
+    ///
+    /// A sync has a deadline because the daemon reports completion per peer;
+    /// a peer that connects and then goes quiet must not animate forever.
+    pub(crate) fn spinner_active(&self) -> bool {
+        self.connecting
+            || self.history_loading
+            || self.onboarding.step == Step::Joining
+            || (self.syncing
+                && now_ms().saturating_sub(self.syncing_since_ms) < SYNC_SPINNER_MAX_MS)
+    }
+
+    /// Advance the spinner one frame, but only while it is on screen.
+    pub(crate) fn spinner_tick(&mut self) {
+        if self.spinner_active() {
+            self.spinner.tick();
         }
     }
 
@@ -2430,6 +2530,8 @@ impl App {
     pub fn on_notice(&mut self, notice: Notice) {
         match notice {
             Notice::Joined(guild) => {
+                self.connecting = false;
+                self.syncing = false;
                 let _ = self.client.set_display_name(guild.id, &self.profile);
                 self.reload_guilds(Some(guild.id));
                 self.reload_channels();
@@ -2443,12 +2545,21 @@ impl App {
                 self.finish_onboarding();
             }
             Notice::Error(error) => {
+                self.connecting = false;
+                self.syncing = false;
+                self.history_loading = false;
+                self.history_anchor = None;
                 if self.onboarding.step == Step::Joining {
                     self.onboarding.step = Step::JoinGuild;
                     self.onboarding.error = Some(error.clone());
                 }
                 self.status = error;
             }
+            Notice::HistoryPage {
+                guild_id,
+                channel_id,
+                page,
+            } => self.history_page(guild_id, channel_id, page),
         }
     }
 
@@ -2475,6 +2586,9 @@ impl App {
         let current = self.current_guild().map(|guild| guild.id);
         match event {
             ClientEvent::Listening { guild_id, address } => {
+                // The connect request has produced a listen address, so the
+                // "connecting" spinner has done its job.
+                self.connecting = false;
                 if !self.listen_addrs.contains(&address) {
                     self.listen_addrs.push(address.clone());
                 }
@@ -2496,6 +2610,10 @@ impl App {
             ClientEvent::PeerConnected { guild_id, peer } => {
                 if Some(guild_id) == current {
                     self.online_peers.insert(peer);
+                    // A peer that has just connected is about to send its
+                    // history; the spinner runs until `Synced` reports it done.
+                    self.syncing = true;
+                    self.syncing_since_ms = now_ms();
                     if let Some(author) = self
                         .presence
                         .keys()
@@ -2519,6 +2637,10 @@ impl App {
                         self.presence.insert(author, PresenceStatus::Offline);
                     }
                     self.status = format!("peer disconnected: {}", short_peer(peer));
+                    if self.online_peers.is_empty() {
+                        // Nobody left to sync from, so stop waiting.
+                        self.syncing = false;
+                    }
                 }
             }
             ClientEvent::HolePunch { peer, success, .. } => {
@@ -2530,6 +2652,8 @@ impl App {
             }
             ClientEvent::Synced { guild_id, peer } => {
                 if Some(guild_id) == current {
+                    // This peer's history is in, so the sync spinner stops.
+                    self.syncing = false;
                     self.guilds_dirty = true;
                     self.channels_dirty = true;
                     self.messages_dirty = true;
@@ -2648,7 +2772,13 @@ impl App {
             ClientEvent::LookupFailed { author, reason, .. } => {
                 self.status = format!("lookup for {} failed: {reason}", author.short());
             }
-            ClientEvent::Error { message, .. } => self.error = Some(message),
+            ClientEvent::Error { message, .. } => {
+                // The daemon refused whatever was in flight; do not keep
+                // spinning for an answer that is not coming.
+                self.connecting = false;
+                self.syncing = false;
+                self.error = Some(message);
+            }
             ClientEvent::Control { guild_id, frame } => {
                 if Some(guild_id) != current {
                     return;
@@ -3992,5 +4122,97 @@ mod tests {
             marker, header_raised,
             "the raised marker must sit under the header for a 20 character value"
         );
+    }
+
+    #[test]
+    fn the_spinner_only_advances_while_a_load_is_on_screen() {
+        let (_dir, _client, mut app, _id) = app_with_message();
+        assert!(!app.spinner_active());
+        let idle = app.spinner.glyph();
+        for _ in 0..20 {
+            app.spinner_tick();
+        }
+        assert_eq!(
+            app.spinner.glyph(),
+            idle,
+            "an idle terminal advanced the spinner"
+        );
+
+        app.connecting = true;
+        assert!(app.spinner_active());
+        app.spinner_tick();
+        assert_ne!(app.spinner.glyph(), idle);
+
+        app.connecting = false;
+        app.history_loading = true;
+        assert!(app.spinner_active(), "a history load must animate");
+        app.history_loading = false;
+
+        app.syncing = true;
+        app.syncing_since_ms = now_ms();
+        assert!(app.spinner_active(), "a live sync must animate");
+        app.syncing_since_ms = now_ms().saturating_sub(SYNC_SPINNER_MAX_MS + 1);
+        assert!(
+            !app.spinner_active(),
+            "a sync with no completion kept spinning forever"
+        );
+    }
+
+    #[test]
+    fn a_failed_join_stops_the_onboarding_spinner() {
+        let (_dir, _client, mut app, _id) = app_with_message();
+        app.screen = Screen::Onboarding;
+        app.onboarding.step = Step::Joining;
+        assert!(app.spinner_active(), "joining must animate");
+
+        app.on_notice(Notice::Error("join failed: unreachable".to_string()));
+        assert_eq!(app.onboarding.step, Step::JoinGuild);
+        assert!(!app.spinner_active());
+        assert!(app.onboarding.error.is_some());
+    }
+
+    #[test]
+    fn loading_older_history_is_queued_so_the_spinner_can_paint() {
+        let (_dir, _client, mut app, _id) = app_with_message();
+        app.history_more = true;
+
+        app.command("history");
+        assert!(app.history_loading);
+        assert!(app.spinner_active());
+        assert!(
+            matches!(app.action, Some(Action::LoadHistory { .. })),
+            "the fetch was not handed to the event loop"
+        );
+
+        // A second request while the first is in flight must not stack.
+        app.command("history");
+        assert!(app.status.contains("still loading"), "{}", app.status);
+
+        let page = EventPage {
+            events: app.messages.clone(),
+            more: false,
+        };
+        let (guild, channel) = app.current_ids().expect("current channel");
+        app.on_notice(Notice::HistoryPage {
+            guild_id: guild,
+            channel_id: channel,
+            page: Ok(page),
+        });
+        assert!(!app.history_loading);
+        assert!(!app.spinner_active());
+        assert_eq!(app.status, "loaded older messages");
+    }
+
+    #[test]
+    fn a_history_page_for_another_channel_is_discarded() {
+        let (_dir, _client, mut app, _id) = app_with_message();
+        app.history_loading = true;
+        app.on_notice(Notice::HistoryPage {
+            guild_id: GuildId([4; 32]),
+            channel_id: ChannelId([9; 16]),
+            page: Err("socket closed".to_string()),
+        });
+        assert!(!app.history_loading);
+        assert_ne!(app.status, "could not load older messages: socket closed");
     }
 }

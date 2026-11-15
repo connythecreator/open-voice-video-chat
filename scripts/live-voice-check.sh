@@ -33,7 +33,7 @@ cargo build -p ovvc-daemon --features pipewire
 echo
 echo "== live capture and decode probe =="
 cargo run -q -p ovvc-audio --features pipewire --bin ovvc-audio-probe -- \
-    --backend pipewire --seconds 1
+    --backend pipewire --seconds 1 --play
 
 cat <<'EOF'
 

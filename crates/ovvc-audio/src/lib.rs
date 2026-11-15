@@ -32,6 +32,7 @@ pub mod pipewire;
 
 pub use backend::{
     AudioBackend, BackendKind, BackendStats, EngineConfig, NullBackend, build_backend,
+    compiled_backends, pipewire_compiled, resolved_backend, validate_backend,
 };
 pub use codec::{OpusCodec, OpusDecoder};
 pub use engine::{AudioEngine, EngineStats};

@@ -25,8 +25,9 @@ use ovvc_client::{
 use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::CoreError;
 use ovvc_ipc::{
-    DaemonClient, DaemonEvent, DaemonStatusDto, ErrorKind, IPC_PROTOCOL, NotificationSettings, Op,
-    PolicyView, Reply, VoiceAudioStats, default_socket_path, protocol_major, read_daemon_info,
+    CAP_CAPABILITIES, DaemonCapabilities, DaemonClient, DaemonEvent, DaemonStatusDto, ErrorKind,
+    IPC_PROTOCOL, NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats, default_socket_path,
+    protocol_major, read_daemon_info,
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -1157,7 +1158,7 @@ impl RemoteClient {
         let socket = options
             .socket
             .clone()
-            .unwrap_or_else(|| resolve_socket(&data_dir));
+            .unwrap_or_else(|| resolve_socket_path(&data_dir));
 
         if options.spawn_daemon && !socket_ready(&socket, Duration::from_millis(600)) {
             spawn_daemon(
@@ -1251,6 +1252,27 @@ impl RemoteClient {
     pub fn daemon_status(&self) -> ClientResult<DaemonStatusDto> {
         match self.call(Op::Status)? {
             Reply::Status(status) => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// What the daemon build compiled and selected, `None` when the daemon is
+    /// older than the capability report and did not advertise it.
+    ///
+    /// The handshake decides this, so a new client never sends an op an older
+    /// daemon cannot parse.
+    pub fn daemon_capabilities(&self) -> ClientResult<Option<DaemonCapabilities>> {
+        let supported = self
+            .client
+            .state()
+            .capabilities
+            .iter()
+            .any(|name| name == CAP_CAPABILITIES);
+        if !supported {
+            return Ok(None);
+        }
+        match self.call(Op::Capabilities)? {
+            Reply::Capabilities(capabilities) => Ok(Some(capabilities)),
             other => Err(unexpected(other)),
         }
     }
@@ -2076,7 +2098,13 @@ fn choose_one<T>(matches: Vec<T>, kind: &str, needle: &str) -> ClientResult<T> {
     }
 }
 
-fn resolve_socket(data_dir: &Path) -> PathBuf {
+/// Resolve the control socket for a data directory.
+///
+/// A `daemon.json` record wins, because a daemon may have been started with an
+/// explicit `--socket`; otherwise the per-user runtime path derived from the
+/// data directory is used. Frontends call this before spawning a daemon so the
+/// socket they pass to it is the same one they then attach to.
+pub fn resolve_socket_path(data_dir: &Path) -> PathBuf {
     read_daemon_info(data_dir)
         .ok()
         .flatten()

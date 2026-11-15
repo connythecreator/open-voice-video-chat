@@ -184,6 +184,76 @@ impl ControlHub {
         self.apply_local(frame, members, now)
     }
 
+    /// Re-announce the local member's `VoiceJoin` for a call it is already in.
+    ///
+    /// A member that joined before a late guild joiner cannot know the joiner
+    /// is missing its announcement, so it resends its own join when the
+    /// joiner's `VoiceJoin` arrives, or when a sync request asks. The media
+    /// plane treats a repeat join as a refresh of the existing member, so this
+    /// is idempotent. Returns `None` when the local author is not in the call:
+    /// a bystander never announces itself into a call it never joined.
+    pub fn reannounce_voice_join(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        now: u64,
+    ) -> Result<Option<HubOutcome>, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let local = self.identity.author_id();
+        let local_member = {
+            let state = self.ensure_session(guild_id, session_id, members);
+            state
+                .session
+                .snapshot(now)
+                .voice
+                .into_iter()
+                .find(|call| call.channel_id == channel_id)
+                .and_then(|call| {
+                    call.members
+                        .into_iter()
+                        .find(|member| member.author == local)
+                })
+        };
+        let Some(member) = local_member else {
+            return Ok(None);
+        };
+        let frame = self.sign(
+            guild_id,
+            session_id,
+            members,
+            ControlKind::VoiceJoin {
+                channel_id,
+                profiles: member.profiles,
+                muted: member.state.muted,
+                deafened: member.state.deafened,
+                push_to_talk: member.state.push_to_talk,
+                video: member.state.video,
+                screen_share: member.state.screen_share,
+            },
+        )?;
+        self.apply_local(frame, members, now).map(Some)
+    }
+
+    /// Ask the members of a live call to re-announce their membership and
+    /// current epoch key. The session records no state for this frame.
+    pub fn voice_sync_request(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        now: u64,
+    ) -> Result<HubOutcome, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let frame = self.sign(
+            guild_id,
+            session_id,
+            members,
+            ControlKind::VoiceSyncRequest { channel_id },
+        )?;
+        self.apply_local(frame, members, now)
+    }
+
     /// Sign one RTC signalling frame on the channel's voice session and apply
     /// it locally, so the hub's own replay guard and membership checks see it
     /// before it goes on the wire.

@@ -23,8 +23,9 @@ use ovvc_core::{
 };
 use ovvc_crypto::{CryptoError, MediaKeyring};
 use ovvc_ipc::{
-    ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, NetworkOptionsDto,
-    NotificationSettings, Op, PeerSnapshot, PolicyView, Reply, VoiceAudioStats,
+    ChannelTreeDto, ConnectionStateDto, DAEMON_CAPABILITIES, DaemonCapabilities, DaemonEvent,
+    DaemonStatusDto, IpcError, NetworkOptionsDto, NotificationSettings, Op, PeerSnapshot,
+    PolicyView, Reply, VoiceAudioStats,
 };
 use ovvc_media::call::CallId;
 use ovvc_rtc::{RtcEvent, RtcManager, RtcSignal, RtcStats};
@@ -64,6 +65,24 @@ const MAX_KEY_EPOCH_ADVANCE: u32 = 64;
 /// roster changes again. A periodic republish costs one small signed frame
 /// every few seconds and recovers on its own.
 const KEY_REPUBLISH_INTERVAL_MS: u64 = 3_000;
+
+/// How long a join waits for the audio service's first report.
+///
+/// The service publishes its first stats sample immediately after opening the
+/// backend, so this is only a bound on a device that hangs. A timeout is
+/// reported to the joiner instead of leaving a silent call.
+const START_AUDIO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long one call must wait between automatic resync announcements.
+///
+/// A late joiner exposes the roster divergence on every frame it sends, so a
+/// burst would otherwise produce one re-announcement and key republish per
+/// frame. Each announce consumes the local author's control rate tokens, and
+/// the session checks membership before its limiter, so an unthrottled burst
+/// can starve the heartbeat that keeps the local member in the call. One
+/// repair per second converges just as fast and cannot be used to evict the
+/// local member.
+const VOICE_RESYNC_COOLDOWN_MS: u64 = 1_000;
 
 #[derive(Debug, Default)]
 struct GuildConnection {
@@ -183,6 +202,19 @@ enum EpochUpdate {
     Advance(u32),
 }
 
+/// The repair a divergent call view needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceResync {
+    /// Re-announce the local `VoiceJoin`. The sender is a member the local
+    /// call is missing and the local author is already in the call, so the
+    /// sender needs to learn about us.
+    Announce,
+    /// Ask the call to announce itself. The sender is sending call traffic
+    /// but the local roster has not caught up, so the sender holds membership
+    /// information we are missing.
+    Request,
+}
+
 /// Decide how a received epoch relates to the local keyring.
 ///
 /// A fresh keyring may adopt the first authenticated epoch it sees, however
@@ -272,6 +304,9 @@ pub struct Daemon {
     /// one of these back while it is still working through its list: the click
     /// wins over the saved intent, and the intent is kept for the next start.
     session_offline: Mutex<HashSet<GuildId>>,
+    /// Last automatic voice resync per call, so a burst of diverging frames
+    /// produces one announcement rather than one per frame.
+    voice_resync_at: Mutex<HashMap<(GuildId, ChannelId), u64>>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -310,6 +345,7 @@ impl Daemon {
             settings,
             saved_network,
             session_offline: Mutex::new(HashSet::new()),
+            voice_resync_at: Mutex::new(HashMap::new()),
             shutdown,
         }
     }
@@ -619,9 +655,11 @@ impl Daemon {
     /// Start the audio service for a call, idempotently.
     ///
     /// The service thread builds its own backend, which is required for the
-    /// `!Send` PipeWire backend. This function only stores the command handle;
-    /// the central pump turns the service's events into network traffic and
-    /// frontend events.
+    /// `!Send` PipeWire backend. This function stores the command handle and
+    /// waits for the service's first stats sample, so a backend that cannot
+    /// open is reported to the joiner in the `VoiceJoin` reply rather than
+    /// only on the event stream. The central pump still turns the service's
+    /// events into network traffic and frontend events.
     pub async fn start_audio(
         &self,
         guild_id: GuildId,
@@ -629,10 +667,15 @@ impl Daemon {
         muted: bool,
         deafened: bool,
         push_to_talk: bool,
-    ) {
+    ) -> Result<(), String> {
+        let key = (guild_id, channel_id);
+        // Hold the audio map lock across the check, the service spawn and the
+        // insert. `spawn` is synchronous, so no await happens while the lock
+        // is held, and two concurrent `VoiceJoin` requests cannot both spawn a
+        // service for the same call and then drop one of the two handles.
         let mut audio = self.audio.lock().await;
-        if audio.contains_key(&(guild_id, channel_id)) {
-            return;
+        if audio.contains_key(&key) {
+            return Ok(());
         }
 
         let settings = &self.config.audio;
@@ -650,14 +693,15 @@ impl Daemon {
             Some(path) => match ovvc_audio::pipeline_config::load(path) {
                 Ok(pipelines) => pipelines,
                 Err(error) => {
+                    let message = format!(
+                        "could not load the audio pipeline from {}: {error}",
+                        path.display()
+                    );
                     self.emit(DaemonEvent::Error {
                         guild_id: Some(guild_id),
-                        message: format!(
-                            "could not load the audio pipeline from {}: {error}",
-                            path.display()
-                        ),
+                        message: message.clone(),
                     });
-                    return;
+                    return Err(message);
                 }
             },
             None => ovvc_audio::default_pipelines(),
@@ -666,6 +710,16 @@ impl Daemon {
         engine.playback_pipeline = pipelines.playback;
 
         let backend = BackendKind::parse(&settings.backend).unwrap_or_default();
+        // An explicit backend this build cannot open must fail here rather
+        // than start a service that immediately exits.
+        if let Err(error) = ovvc_audio::validate_backend(backend) {
+            let message = format!("could not start call audio: {error}");
+            self.emit(DaemonEvent::Error {
+                guild_id: Some(guild_id),
+                message: message.clone(),
+            });
+            return Err(message);
+        }
         let generation = self.audio_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let config = AudioCallConfig {
             guild_id,
@@ -680,21 +734,64 @@ impl Daemon {
             events: self.audio_events.clone(),
             generation,
         };
-        match ovvc_audio::spawn(config) {
-            Ok((handle, _thread)) => {
-                audio.insert(
-                    (guild_id, channel_id),
-                    AudioCall {
-                        handle,
-                        generation,
-                        last_stats: None,
-                    },
-                );
+        // Subscribe before spawning so the first sample cannot be missed.
+        let mut events = self.audio_events.subscribe();
+        let (handle, _thread) = match ovvc_audio::spawn(config) {
+            Ok(pair) => pair,
+            Err(error) => {
+                let message = format!("could not start call audio: {error}");
+                self.emit(DaemonEvent::Error {
+                    guild_id: Some(guild_id),
+                    message: message.clone(),
+                });
+                return Err(message);
             }
-            Err(error) => self.emit(DaemonEvent::Error {
-                guild_id: Some(guild_id),
-                message: format!("could not start call audio: {error}"),
-            }),
+        };
+        audio.insert(
+            key,
+            AudioCall {
+                handle,
+                generation,
+                last_stats: None,
+            },
+        );
+        // Release the map before waiting on the service's first report, which
+        // is an await and must not hold the lock.
+        drop(audio);
+
+        // The service publishes its first stats sample immediately after the
+        // backend opens. A sample means the call has media; an error or a
+        // timeout means it does not, and the caller must not be told the join
+        // succeeded silently.
+        let deadline = tokio::time::Instant::now() + START_AUDIO_TIMEOUT;
+        loop {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Ok(envelope))
+                    if envelope.guild_id == guild_id
+                        && envelope.channel_id == channel_id
+                        && envelope.generation == generation =>
+                {
+                    match envelope.event {
+                        AudioEvent::Stats(_) => return Ok(()),
+                        AudioEvent::Error(message) => return Err(message),
+                        AudioEvent::Stopped => {
+                            return Err("the audio service stopped before it reported a backend"
+                                .to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err("the audio event channel closed".to_string());
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "the audio service did not report within {}s",
+                        START_AUDIO_TIMEOUT.as_secs()
+                    ));
+                }
+            }
         }
     }
 
@@ -2385,18 +2482,31 @@ impl Daemon {
                     return Err(IpcError::invalid("not a voice channel"));
                 }
                 let members = self.members(guild_id);
-                let outcome = {
+                let local = self.client.author_id();
+                let (outcome, added) = {
                     let mut hub = self.control.lock().await;
-                    hub.voice_join(
-                        guild_id,
+                    // Only undo the control join below when this request
+                    // actually added the local member. A concurrent join that
+                    // lost the start_audio race must not tear down the call the
+                    // winning request just reported as joined.
+                    let added = voice_call(
+                        &hub.voice_snapshot(guild_id, channel_id, &members, now_ms()),
                         channel_id,
-                        &members,
-                        muted,
-                        deafened,
-                        push_to_talk,
-                        now_ms(),
                     )
-                    .map_err(control_error)?
+                    .map(|call| !call.members.iter().any(|member| member.author == local))
+                    .unwrap_or(true);
+                    let outcome = hub
+                        .voice_join(
+                            guild_id,
+                            channel_id,
+                            &members,
+                            muted,
+                            deafened,
+                            push_to_talk,
+                            now_ms(),
+                        )
+                        .map_err(control_error)?;
+                    (outcome, added)
                 };
                 let snapshot = voice_call(&outcome.snapshot, channel_id);
                 self.broadcast_outcome(outcome);
@@ -2405,9 +2515,30 @@ impl Daemon {
                 // published epoch is tied to the roster the join produced.
                 self.refresh_call_keys(guild_id, channel_id, true).await;
                 // The call now exists locally, so start capturing and playing
-                // even if the only member is this one.
-                self.start_audio(guild_id, channel_id, muted, deafened, push_to_talk)
-                    .await;
+                // even if the only member is this one. If the audio service
+                // cannot open, undo the join and return the reason in this
+                // reply rather than leaving a silent call behind.
+                if let Err(error) = self
+                    .start_audio(guild_id, channel_id, muted, deafened, push_to_talk)
+                    .await
+                {
+                    if added {
+                        let members = self.members(guild_id);
+                        let rolled_back = {
+                            let mut hub = self.control.lock().await;
+                            hub.voice_leave(guild_id, channel_id, &members, now_ms())
+                        };
+                        if let Ok(outcome) = rolled_back {
+                            self.broadcast_outcome(outcome);
+                        }
+                        self.stop_audio(guild_id, channel_id).await;
+                        self.stop_rtc(guild_id, channel_id).await;
+                        self.drop_call_crypto(guild_id, channel_id).await;
+                    }
+                    return Err(IpcError::unsupported(format!(
+                        "the call would have no audio and was not joined: {error}"
+                    )));
+                }
                 // The roster join already carries these flags, but the audio
                 // engine starts with them off. Apply them to the new service
                 // (or an existing one, since start_audio is idempotent) so a
@@ -2513,6 +2644,7 @@ impl Daemon {
                 Ok(Reply::VoiceAudio(stats))
             }
             Op::ShutdownDaemon => Ok(Reply::Unit),
+            Op::Capabilities => Ok(Reply::Capabilities(self.capabilities())),
             Op::Policy { guild_id } => {
                 // A stale or invented guild id must be distinguishable from a
                 // guild that is present and using the default policy.
@@ -2557,6 +2689,53 @@ impl Daemon {
             public_key_hex: self.client.identity().public_key_hex(),
             peer_id,
         }
+    }
+
+    /// What this build actually compiled and selected.
+    ///
+    /// `auto` is reported as `auto` on a build that can try PipeWire, because
+    /// it silently falls back to the null backend when the device or server
+    /// cannot open. The per-call stats name the backend that actually started,
+    /// and [`resolved_backend`](ovvc_audio::resolved_backend) only names
+    /// `null` when the build has no live backend to try. Video is always
+    /// descriptor-only in this tree and is reported as such rather than as a
+    /// working engine.
+    pub fn capabilities(&self) -> DaemonCapabilities {
+        let requested = BackendKind::parse(&self.config.audio.backend).unwrap_or_default();
+        let mut features = Vec::new();
+        if cfg!(feature = "notify") {
+            features.push("notify".to_string());
+        }
+        if cfg!(feature = "tray") {
+            features.push("tray".to_string());
+        }
+        if ovvc_audio::pipewire_compiled() {
+            features.push("live-audio".to_string());
+        }
+        features.push("e2ee".to_string());
+        DaemonCapabilities {
+            audio_backends_compiled: ovvc_audio::compiled_backends()
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect(),
+            audio_backend_selected: ovvc_audio::resolved_backend(requested).to_string(),
+            audio_codecs: vec!["opus".to_string()],
+            media_transports_compiled: vec!["webrtc".to_string(), "libp2p".to_string()],
+            media_transport_selected: self.config.media.transport.clone(),
+            features,
+            video_descriptor_only: true,
+        }
+    }
+
+    /// The protocol capability names this daemon serves, for `Welcome`.
+    ///
+    /// Computing the list here keeps the handshake tied to the daemon that is
+    /// actually running rather than to a bare constant copied into `main`.
+    pub fn capability_names(&self) -> Vec<String> {
+        DAEMON_CAPABILITIES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect()
     }
 
     fn status(&self) -> DaemonStatusDto {
@@ -2856,6 +3035,156 @@ impl Daemon {
         });
     }
 
+    /// Find the local channel whose derived voice session is `session_id`.
+    ///
+    /// A coordinator frame such as `Heartbeat` carries no channel id, but it
+    /// travels on the session derived from one. Every live local call (audio,
+    /// RTC or crypto) names a candidate channel, so one of them hashes to this
+    /// session when the local author is in the call.
+    async fn local_voice_channel_for_session(
+        &self,
+        guild_id: GuildId,
+        session_id: SessionId,
+    ) -> Option<ChannelId> {
+        let mut keys: Vec<(GuildId, ChannelId)> =
+            self.crypto.lock().await.keys().copied().collect();
+        keys.extend(self.audio.lock().await.keys().copied());
+        keys.extend(self.rtc.lock().await.keys().copied());
+        keys.into_iter()
+            .filter(|(call_guild, _)| *call_guild == guild_id)
+            .find(|(call_guild, channel_id)| {
+                SessionId::for_voice_channel(*call_guild, *channel_id) == session_id
+            })
+            .map(|(_, channel_id)| channel_id)
+    }
+
+    /// Record that a call was resynced, returning false while the per-call
+    /// cooldown is still running.
+    ///
+    /// The decision and the timestamp live together so two frames cannot both
+    /// pass the check between a read and a write.
+    fn resync_slot(&self, guild_id: GuildId, channel_id: ChannelId, now: u64) -> bool {
+        let key = (guild_id, channel_id);
+        let mut last = self
+            .voice_resync_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(at) = last.get(&key)
+            && now.saturating_sub(*at) < VOICE_RESYNC_COOLDOWN_MS
+        {
+            return false;
+        }
+        last.insert(key, now);
+        true
+    }
+
+    /// Decide whether a received frame shows that this daemon's call roster
+    /// has diverged from the sender's.
+    ///
+    /// This is the late-joiner signature: the local author is in the call but
+    /// the frame's author is not, even though the author is sending call
+    /// traffic on the call's session. A `VoiceJoin` is repaired by announcing
+    /// ourselves, because the sender has just told us who they are; every
+    /// other call frame is repaired by asking the call to announce, because
+    /// the sender has membership information we are missing.
+    ///
+    /// Only a verified frame from a guild member may trigger a repair. The
+    /// session checks membership after the resync decision, so without this
+    /// check a removed member or a leaked invite could name itself and force
+    /// an announce and key republish for every frame it sends.
+    async fn voice_resync_due(
+        &self,
+        guild_id: GuildId,
+        members: &[AuthorId],
+        frame: &ControlFrame,
+    ) -> Option<(ChannelId, VoiceResync)> {
+        if !members.contains(&frame.from) || frame.verify().is_err() {
+            return None;
+        }
+        if matches!(
+            &frame.kind,
+            ControlKind::VoiceLeave { .. } | ControlKind::VoiceSyncRequest { .. }
+        ) {
+            return None;
+        }
+        let channel_id = match frame.kind.voice_channel() {
+            Some(channel_id) => channel_id,
+            None if frame.session_id != SessionId::for_guild(guild_id) => {
+                self.local_voice_channel_for_session(guild_id, frame.session_id)
+                    .await?
+            }
+            None => return None,
+        };
+        let snapshot = {
+            let mut hub = self.control.lock().await;
+            hub.voice_snapshot(guild_id, channel_id, members, now_ms())
+        };
+        let call = voice_call(&snapshot, channel_id)?;
+        let local = self.client.author_id();
+        let local_in_call = call.members.iter().any(|member| member.author == local);
+        let sender_in_call = call
+            .members
+            .iter()
+            .any(|member| member.author == frame.from);
+        if !local_in_call || sender_in_call {
+            return None;
+        }
+        let action = if matches!(&frame.kind, ControlKind::VoiceJoin { .. }) {
+            VoiceResync::Announce
+        } else {
+            VoiceResync::Request
+        };
+        if !self.resync_slot(guild_id, channel_id, now_ms()) {
+            return None;
+        }
+        Some((channel_id, action))
+    }
+
+    /// Announce the local membership of a call and republish its current key.
+    ///
+    /// The key is published at once rather than waiting for the periodic
+    /// republish, so the other side can install it in the same exchange that
+    /// taught it this daemon is in the call.
+    async fn announce_call_membership(&self, guild_id: GuildId, channel_id: ChannelId) {
+        let members = self.members(guild_id);
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            hub.reannounce_voice_join(guild_id, channel_id, &members, now_ms())
+        };
+        match outcome {
+            Ok(Some(outcome)) => self.broadcast_outcome(outcome),
+            Ok(None) => return,
+            Err(error) => {
+                self.emit(DaemonEvent::Error {
+                    guild_id: Some(guild_id),
+                    message: format!("could not re-announce the call membership: {error}"),
+                });
+                return;
+            }
+        }
+        if let Some(keyring) = self.call_keyring(guild_id, channel_id).await {
+            let members = self.members(guild_id);
+            self.publish_call_key(guild_id, channel_id, &members, keyring)
+                .await;
+        }
+    }
+
+    /// Ask the members of a live call to re-announce themselves.
+    async fn request_voice_resync(&self, guild_id: GuildId, channel_id: ChannelId) {
+        let members = self.members(guild_id);
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            hub.voice_sync_request(guild_id, channel_id, &members, now_ms())
+        };
+        match outcome {
+            Ok(outcome) => self.broadcast_outcome(outcome),
+            Err(error) => self.emit(DaemonEvent::Error {
+                guild_id: Some(guild_id),
+                message: format!("could not request a call resync: {error}"),
+            }),
+        }
+    }
+
     async fn apply_remote_control(&self, guild_id: GuildId, frame: ControlFrame) {
         // Voice frames must name an existing voice channel in this guild and
         // travel on that channel's derived session. The session layer also
@@ -2878,6 +3207,12 @@ impl Daemon {
             }
         }
         let members = self.members(guild_id);
+        // A late guild joiner and the members already in the call hold two
+        // different rosters. The next frame from either side exposes the
+        // divergence, and this is where the repair is decided. It must be
+        // computed before the frame is applied, because applying a
+        // `VoiceJoin` is exactly what heals one side.
+        let resync = self.voice_resync_due(guild_id, &members, &frame).await;
         let outcome = {
             let mut hub = self.control.lock().await;
             hub.on_remote(&frame, &members, now_ms())
@@ -2903,11 +3238,53 @@ impl Daemon {
                     // state updates arrive every second and need no redial.
                     self.reconcile_rtc(guild_id, channel_id).await;
                 }
+                match resync {
+                    Some((channel_id, VoiceResync::Announce)) => {
+                        self.announce_call_membership(guild_id, channel_id).await;
+                    }
+                    Some((channel_id, VoiceResync::Request)) => {
+                        self.request_voice_resync(guild_id, channel_id).await;
+                    }
+                    None => {}
+                }
+                // A sync request is already the repair. Answer it by
+                // re-announcing, which is a no-op outside the call. The
+                // session accepts a sync request from a guild member outside
+                // the call on purpose, so the same membership check and
+                // cooldown as the automatic repair apply here.
+                if let ControlKind::VoiceSyncRequest { channel_id } = &frame.kind
+                    && members.contains(&frame.from)
+                    && frame.verify().is_ok()
+                    && self.resync_slot(guild_id, *channel_id, now_ms())
+                {
+                    self.announce_call_membership(guild_id, *channel_id).await;
+                }
             }
-            Err(error) => self.emit(DaemonEvent::Error {
-                guild_id: Some(guild_id),
-                message: format!("rejected control frame: {error}"),
-            }),
+            Err(error) => {
+                // A frame rejected because the local call has not caught up
+                // with its author is the divergence itself, not a protocol
+                // error. Answering with a resync is the repair; surfacing an
+                // error here would hide it under a rejected-frame message.
+                // Only an authenticated divergence is a repair: a non-member
+                // (`NotAMember`) must never be able to provoke an announce.
+                if matches!(&error, ovvc_control::ControlError::Invalid(_))
+                    && let Some((channel_id, action)) = resync
+                {
+                    match action {
+                        VoiceResync::Announce => {
+                            self.announce_call_membership(guild_id, channel_id).await;
+                        }
+                        VoiceResync::Request => {
+                            self.request_voice_resync(guild_id, channel_id).await;
+                        }
+                    }
+                } else {
+                    self.emit(DaemonEvent::Error {
+                        guild_id: Some(guild_id),
+                        message: format!("rejected control frame: {error}"),
+                    });
+                }
+            }
         }
     }
 
@@ -3152,7 +3529,8 @@ mod tests {
         let (guild_id, channel_id) = voice_call(daemon);
         daemon
             .start_audio(guild_id, channel_id, false, false, false)
-            .await;
+            .await
+            .expect("the audio service starts");
         let generation = daemon
             .audio
             .lock()
@@ -3645,5 +4023,160 @@ mod tests {
         }
         let (e2ee, _, _) = daemon.e2ee_metrics(guild_id, channel_id).await;
         assert!(e2ee, "a keyed peer pair must report E2EE");
+    }
+
+    #[tokio::test]
+    async fn a_non_member_frame_cannot_trigger_a_voice_resync() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id) = voice_call(&daemon);
+        let members = daemon.members(guild_id);
+
+        // Put the local author in the call, so the only thing that can stop a
+        // resync is the sender not being on the guild roster.
+        {
+            let mut hub = daemon.control.lock().await;
+            hub.voice_join(guild_id, channel_id, &members, false, false, false, now_ms())
+                .expect("local join");
+        }
+
+        let stranger = ovvc_core::Identity::from_seed([44u8; 32]);
+        let frame = ControlFrame::sign(
+            &stranger,
+            guild_id,
+            SessionId::for_voice_channel(guild_id, channel_id),
+            0,
+            ControlKind::VoiceHeartbeat { channel_id },
+            1,
+        )
+        .expect("sign a stranger frame");
+        assert!(
+            !members.contains(&stranger.author_id()),
+            "the premise is a sender outside the guild roster"
+        );
+        assert!(
+            daemon
+                .voice_resync_due(guild_id, &members, &frame)
+                .await
+                .is_none(),
+            "a non-member provoked an announce and key republish"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_diverging_frames_produces_one_resync() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id) = voice_call(&daemon);
+        let local = daemon.client.author_id();
+        let peer = ovvc_core::Identity::from_seed([45u8; 32]);
+        let peer_author = peer.author_id();
+        let members = vec![local, peer_author];
+
+        {
+            let mut hub = daemon.control.lock().await;
+            hub.voice_join(guild_id, channel_id, &members, false, false, false, now_ms())
+                .expect("local join");
+        }
+
+        // A guild member outside the local call is the late-joiner signature.
+        let frame = ControlFrame::sign(
+            &peer,
+            guild_id,
+            SessionId::for_voice_channel(guild_id, channel_id),
+            0,
+            ControlKind::VoiceHeartbeat { channel_id },
+            1,
+        )
+        .expect("sign a late-joiner frame");
+
+        let first = daemon.voice_resync_due(guild_id, &members, &frame).await;
+        assert!(first.is_some(), "the divergence was not detected");
+        let second = daemon.voice_resync_due(guild_id, &members, &frame).await;
+        assert!(
+            second.is_none(),
+            "a burst of diverging frames produced a second resync"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_voice_joins_spawn_one_audio_service() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = Arc::new(test_daemon(dir.path()));
+        let (guild_id, channel_id) = voice_call(&daemon);
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let daemon = daemon.clone();
+            tasks.push(tokio::spawn(async move {
+                daemon
+                    .start_audio(guild_id, channel_id, false, false, false)
+                    .await
+            }));
+        }
+        for task in tasks {
+            assert!(
+                task.await.expect("join task").is_ok(),
+                "a concurrent join was told the audio service failed"
+            );
+        }
+        assert_eq!(
+            daemon.audio.lock().await.len(),
+            1,
+            "a concurrent join spawned a second audio service"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_join_whose_audio_pipeline_cannot_load_is_rolled_back() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = ovvc_config::Config::default();
+        config.audio.pipeline = Some(dir.path().join("missing-pipeline.toml"));
+        let daemon = test_daemon_with_config(dir.path(), config);
+        let (guild_id, channel_id) = voice_call(&daemon);
+        let local = daemon.client.author_id();
+
+        let result = daemon
+            .dispatch(Op::VoiceJoin {
+                guild_id,
+                channel_id,
+                muted: false,
+                deafened: false,
+                push_to_talk: false,
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "a VoiceJoin with an unreadable pipeline must reply with an error"
+        );
+        assert!(daemon.audio.lock().await.is_empty(), "audio map not empty");
+        assert!(daemon.rtc.lock().await.is_empty(), "rtc map not empty");
+        assert!(
+            daemon.crypto.lock().await.is_empty(),
+            "crypto map not empty"
+        );
+
+        let snapshot = match daemon
+            .dispatch(Op::VoiceSnapshot {
+                guild_id,
+                channel_id,
+            })
+            .await
+            .expect("voice snapshot")
+        {
+            Reply::Voice(snapshot) => snapshot,
+            other => panic!("unexpected snapshot reply: {other:?}"),
+        };
+        assert!(
+            snapshot
+                .map(|snapshot| {
+                    !snapshot
+                        .members
+                        .iter()
+                        .any(|member| member.author == local)
+                })
+                .unwrap_or(true),
+            "the local member survived a failed audio start"
+        );
     }
 }

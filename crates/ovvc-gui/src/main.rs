@@ -8,8 +8,9 @@ mod main {
     use anyhow::{Context, Result};
     use clap::Parser;
     use eframe::egui;
+    use ovvc_config::Config;
     use ovvc_gui::app::App;
-    use ovvc_ipc::{default_data_dir, default_socket_path};
+    use ovvc_ipc::{default_data_dir, default_socket_path, read_daemon_info};
 
     #[derive(Debug, Parser)]
     #[command(name = "ovvc-gui", version, about = "Desktop client for ovvc")]
@@ -32,6 +33,11 @@ mod main {
         #[arg(long, env = "OVVC_PROFILE", value_name = "NAME")]
         profile: Option<String>,
 
+        /// Resolve the configuration, data directory and socket, print them as
+        /// `data_dir=...` and `socket=...`, then exit without opening a window.
+        #[arg(long)]
+        print_paths: bool,
+
         /// Do not start `ovvc-daemon` when nothing is listening.
         #[arg(long)]
         no_spawn_daemon: bool,
@@ -43,43 +49,36 @@ mod main {
         screenshot: Option<PathBuf>,
     }
 
-    /// Read the client presentation settings, which choose the theme.
+    /// Load every configuration layer with this process's explicit overrides.
     ///
-    /// A configuration problem is not fatal for the window: it prints a
-    /// warning and the theme falls back to `theme.toml` or the built-in palette.
-    fn load_client_config(args: &Args) -> Option<ovvc_config::ClientConfig> {
-        let paths = match ovvc_config::ConfigPaths::discover() {
-            Ok(paths) => paths,
-            Err(error) => {
-                eprintln!("ovvc-gui: locating configuration: {error} (using theme.toml)");
-                return None;
-            }
-        };
+    /// This runs before the window is created, because the same configuration
+    /// chooses the store and socket the window attaches to. A broken config is
+    /// reported instead of silently pointing the GUI at the platform default.
+    fn load_effective_config(args: &Args) -> Result<ovvc_config::LoadedConfig> {
+        let paths = ovvc_config::ConfigPaths::discover().context("locating configuration")?;
         let overrides = ovvc_config::Overrides {
             config: args.config.clone(),
             profile: args.profile.clone(),
-            ..ovvc_config::Overrides::default()
+            data_dir: args.data_dir.clone(),
+            socket: args.socket.clone(),
+            theme: None,
         };
-        match ovvc_config::load(&paths, overrides) {
-            Ok(loaded) => Some(loaded.config.client),
-            Err(error) => {
-                eprintln!("ovvc-gui: configuration: {error} (using theme.toml)");
-                None
-            }
-        }
+        ovvc_config::load(&paths, overrides).context("loading configuration")
     }
 
     pub fn run() -> Result<()> {
         let args = Args::parse();
-        // Read the presentation settings before any arg field is moved.
-        let client_config = load_client_config(&args);
-        let data_dir = match args.data_dir {
-            Some(dir) => dir,
-            None => default_data_dir().context("could not determine a per-user data directory")?,
-        };
-        let socket = args
-            .socket
-            .unwrap_or_else(|| default_socket_path(&data_dir));
+        let loaded = load_effective_config(&args)?;
+        let config = loaded.config;
+        let client_config = Some(config.client.clone());
+        let data_dir = resolve_data_dir(&config)?;
+        let socket = resolve_socket(&config, &data_dir);
+
+        if args.print_paths {
+            println!("data_dir={}", data_dir.display());
+            println!("socket={}", socket.display());
+            return Ok(());
+        }
 
         if !args.no_spawn_daemon && !wait_for_socket(&socket, Duration::from_millis(600)) {
             spawn_daemon(
@@ -112,6 +111,27 @@ mod main {
             }),
         )
         .map_err(|error| anyhow::anyhow!("eframe: {error}"))
+    }
+
+    /// The resolved data directory: explicit override or config value, then the
+    /// platform default.
+    fn resolve_data_dir(config: &Config) -> Result<PathBuf> {
+        if let Some(path) = &config.data_dir {
+            return Ok(path.clone());
+        }
+        default_data_dir().context("could not determine a per-user data directory")
+    }
+
+    /// The resolved control socket: the config value, then the daemon's
+    /// discovery record, then the per-user runtime path.
+    fn resolve_socket(config: &Config, data_dir: &Path) -> PathBuf {
+        config.socket.clone().unwrap_or_else(|| {
+            read_daemon_info(data_dir)
+                .ok()
+                .flatten()
+                .map(|info| PathBuf::from(info.socket))
+                .unwrap_or_else(|| default_socket_path(data_dir))
+        })
     }
 
     fn wait_for_socket(socket: &Path, timeout: Duration) -> bool {
