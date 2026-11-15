@@ -215,6 +215,18 @@ enum VoiceResync {
     Request,
 }
 
+/// A detected divergence and whether the rate-limited repair may run now.
+///
+/// `allowed` is false when a repair for this call already ran inside the
+/// cooldown. The frame is still a divergence, so it must be swallowed rather
+/// than surfaced as a rejected control frame, but it needs no second announce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VoiceResyncDue {
+    channel_id: ChannelId,
+    action: VoiceResync,
+    allowed: bool,
+}
+
 /// Decide how a received epoch relates to the local keyring.
 ///
 /// A fresh keyring may adopt the first authenticated epoch it sees, however
@@ -3097,7 +3109,7 @@ impl Daemon {
         guild_id: GuildId,
         members: &[AuthorId],
         frame: &ControlFrame,
-    ) -> Option<(ChannelId, VoiceResync)> {
+    ) -> Option<VoiceResyncDue> {
         if !members.contains(&frame.from) || frame.verify().is_err() {
             return None;
         }
@@ -3134,10 +3146,11 @@ impl Daemon {
         } else {
             VoiceResync::Request
         };
-        if !self.resync_slot(guild_id, channel_id, now_ms()) {
-            return None;
-        }
-        Some((channel_id, action))
+        Some(VoiceResyncDue {
+            channel_id,
+            action,
+            allowed: self.resync_slot(guild_id, channel_id, now_ms()),
+        })
     }
 
     /// Announce the local membership of a call and republish its current key.
@@ -3238,14 +3251,17 @@ impl Daemon {
                     // state updates arrive every second and need no redial.
                     self.reconcile_rtc(guild_id, channel_id).await;
                 }
-                match resync {
-                    Some((channel_id, VoiceResync::Announce)) => {
-                        self.announce_call_membership(guild_id, channel_id).await;
+                if let Some(due) = resync
+                    && due.allowed
+                {
+                    match due.action {
+                        VoiceResync::Announce => {
+                            self.announce_call_membership(guild_id, due.channel_id).await;
+                        }
+                        VoiceResync::Request => {
+                            self.request_voice_resync(guild_id, due.channel_id).await;
+                        }
                     }
-                    Some((channel_id, VoiceResync::Request)) => {
-                        self.request_voice_resync(guild_id, channel_id).await;
-                    }
-                    None => {}
                 }
                 // A sync request is already the repair. Answer it by
                 // re-announcing, which is a no-op outside the call. The
@@ -3268,14 +3284,16 @@ impl Daemon {
                 // Only an authenticated divergence is a repair: a non-member
                 // (`NotAMember`) must never be able to provoke an announce.
                 if matches!(&error, ovvc_control::ControlError::Invalid(_))
-                    && let Some((channel_id, action)) = resync
+                    && let Some(due) = resync
                 {
-                    match action {
-                        VoiceResync::Announce => {
-                            self.announce_call_membership(guild_id, channel_id).await;
-                        }
-                        VoiceResync::Request => {
-                            self.request_voice_resync(guild_id, channel_id).await;
+                    if due.allowed {
+                        match due.action {
+                            VoiceResync::Announce => {
+                                self.announce_call_membership(guild_id, due.channel_id).await;
+                            }
+                            VoiceResync::Request => {
+                                self.request_voice_resync(guild_id, due.channel_id).await;
+                            }
                         }
                     }
                 } else {
@@ -4090,13 +4108,20 @@ mod tests {
         )
         .expect("sign a late-joiner frame");
 
-        let first = daemon.voice_resync_due(guild_id, &members, &frame).await;
-        assert!(first.is_some(), "the divergence was not detected");
-        let second = daemon.voice_resync_due(guild_id, &members, &frame).await;
+        let first = daemon
+            .voice_resync_due(guild_id, &members, &frame)
+            .await
+            .expect("the divergence was not detected");
+        assert!(first.allowed, "the first divergence should repair");
+        let second = daemon
+            .voice_resync_due(guild_id, &members, &frame)
+            .await
+            .expect("a rate-limited divergence should still be recognised");
         assert!(
-            second.is_none(),
+            !second.allowed,
             "a burst of diverging frames produced a second resync"
         );
+        assert_eq!(second.channel_id, channel_id);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

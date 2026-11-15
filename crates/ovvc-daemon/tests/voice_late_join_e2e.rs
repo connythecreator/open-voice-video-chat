@@ -28,7 +28,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_core::{AuthorId, ChannelId, ChannelKind, GuildId};
-use ovvc_ipc::{DaemonClient, NetworkOptionsDto, Op, Reply, VoiceAudioStats};
+use ovvc_ipc::{DaemonClient, DaemonEvent, NetworkOptionsDto, Op, Reply, VoiceAudioStats};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
@@ -367,6 +367,30 @@ fn has_both(snapshot: &ovvc_control::VoiceSnapshot, one: AuthorId, two: AuthorId
         && snapshot.members.iter().any(|member| member.author == two)
 }
 
+/// Drain the events and return any voice-control rejections.
+///
+/// A late-join repair is not a failed frame. The repaired divergence must not
+/// be surfaced as an error, including when the repair rate limiter suppresses
+/// a second announcement inside its cooldown.
+fn voice_rejections(events: &mut tokio::sync::broadcast::Receiver<DaemonEvent>) -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        match events.try_recv() {
+            Ok(DaemonEvent::Error { message, .. })
+                if message.contains("outside the call")
+                    || message.contains("rejected control frame") =>
+            {
+                out.push(message);
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+        }
+    }
+    out
+}
+
 async fn shutdown(mut daemon: DaemonProcess, client: &DaemonClient) {
     expect(client.call(Op::ShutdownDaemon).await, |reply| {
         matches!(reply, Reply::Unit).then_some(())
@@ -388,6 +412,8 @@ async fn run_late_join(call_first: &str) {
     let mut daemon_b = DaemonProcess::start();
     let client_a = connect_client(&mut daemon_a).await;
     let client_b = connect_client(&mut daemon_b).await;
+    let mut events_a = client_a.subscribe();
+    let mut events_b = client_b.subscribe();
 
     // (a) A owns the commune, the voice channel and the first listen address.
     let guild_id = create_guild(&client_a, "late-join-lab").await;
@@ -521,6 +547,15 @@ async fn run_late_join(call_first: &str) {
     assert_eq!(
         epochs[0].1, epochs[1].1,
         "the two sides settled on different media epochs: {epochs:?}"
+    );
+
+    // The repair is not a failed frame. No side may have surfaced a voice
+    // control rejection while converging, including during the resync cooldown.
+    let mut rejections = voice_rejections(&mut events_a);
+    rejections.extend(voice_rejections(&mut events_b));
+    assert!(
+        rejections.is_empty(),
+        "late join surfaced voice control errors: {rejections:?}"
     );
 
     shutdown(daemon_b, &client_b).await;
