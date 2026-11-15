@@ -7,10 +7,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use ovvc_client::{
     AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, ClientEvent, DirectConversation,
-    EventId, EventKind, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES,
-    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_PRONOUNS_BYTES,
-    MemberInfo, MemberProfile, Multiaddr, NetworkOptions, NotificationSettings, PeerId,
-    QuietHours, SignedEvent, SyncCursor, parse_mentions, peer_id_for_author,
+    EventId, EventKind, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES,
+    MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo,
+    MemberProfile, Multiaddr, NetworkOptions, NotificationSettings, PeerId, QuietHours,
+    SignedEvent, SyncCursor, parse_mentions, peer_id_for_author,
 };
 use ovvc_control::{ControlKind, PresenceStatus};
 use ovvc_remote::Frontend;
@@ -23,6 +23,8 @@ use crate::history::{
 };
 use crate::input::Input;
 use crate::profile;
+
+mod voice;
 
 const MESSAGE_PAGE: usize = 200;
 const SCROLL_STEP: usize = 10;
@@ -221,6 +223,8 @@ pub struct App {
     /// Typing frames, keyed by channel and author, with the expiry in
     /// milliseconds since the Unix epoch.
     pub typing: HashMap<ChannelId, HashMap<AuthorId, u64>>,
+    /// Local voice-call state and the snapshots the sidebar renders.
+    pub(crate) voice: voice::VoiceUi,
     /// The message the next send will answer, when reply mode is on.
     pub reply: Option<ReplyTarget>,
     pub status: String,
@@ -229,6 +233,14 @@ pub struct App {
     pub error: Option<String>,
     pub overlay: Option<Overlay>,
     pub should_quit: bool,
+    /// Whether the push-to-talk key is currently held. Kept separately from
+    /// [`voice::VoiceUi::push_to_talk`], which is the roster flag.
+    ptt_held: bool,
+    /// Whether this terminal has delivered a key-release event. Terminals
+    /// without the enhanced keyboard protocol never do, so a second press
+    /// falls back to toggling the held state rather than leaving the
+    /// microphone hot.
+    ptt_release_seen: bool,
 
     options: AppOptions,
     action: Option<Action>,
@@ -293,11 +305,14 @@ impl App {
             notifications: NotificationSettings::default(),
             search_hits: Vec::new(),
             typing: HashMap::new(),
+            voice: voice::VoiceUi::default(),
             reply: None,
             status: String::new(),
             error: None,
             overlay: None,
             should_quit: false,
+            ptt_held: false,
+            ptt_release_seen: false,
             options,
             action: None,
         };
@@ -630,6 +645,13 @@ impl App {
             return;
         }
         let guild_id = self.guilds[index].id;
+        let guild_changed = self.current_guild().map(|guild| guild.id) != Some(guild_id);
+        // A call must never point at a channel in another guild, and the
+        // channel selection is reset below even when the guild is unchanged.
+        self.voice_leave_best_effort();
+        if guild_changed {
+            self.voice.clear_all();
+        }
         let direct = self.direct_peers.contains_key(&guild_id);
         if let Some(online) = self.online_guild.take() {
             self.client.disconnect(online);
@@ -663,6 +685,9 @@ impl App {
     fn select_channel(&mut self, index: usize) {
         if index >= self.channels.len() {
             return;
+        }
+        if self.voice.channel != Some(self.channels[index].id) {
+            self.voice_leave_best_effort();
         }
         self.channel_index = index;
         self.scroll_back = 0;
@@ -717,6 +742,7 @@ impl App {
     }
 
     fn disconnect(&mut self) {
+        self.voice_leave_best_effort();
         if let Some(guild) = self.online_guild.take() {
             self.client.disconnect(guild);
             self.listen_addrs.clear();
@@ -841,14 +867,47 @@ impl App {
     // --- input events ----------------------------------------------------
 
     pub fn on_event(&mut self, event: ratatui::crossterm::event::Event) {
-        if let ratatui::crossterm::event::Event::Key(key) = event
-            && key.kind == ratatui::crossterm::event::KeyEventKind::Press
-        {
-            self.on_key(key);
+        let ratatui::crossterm::event::Event::Key(key) = event else {
+            return;
+        };
+        match key.kind {
+            ratatui::crossterm::event::KeyEventKind::Press
+            | ratatui::crossterm::event::KeyEventKind::Repeat => self.on_key(key),
+            ratatui::crossterm::event::KeyEventKind::Release => {
+                // Some terminals only report releases with the enhanced
+                // keyboard protocol. Remember that this one does, so a second
+                // discrete press is treated as a hold start rather than as a
+                // release fallback.
+                self.ptt_release_seen = true;
+                self.on_key_release(key);
+            }
+        }
+    }
+
+    fn on_key_release(&mut self, key: KeyEvent) {
+        if key.code == voice::PTT_KEY {
+            self.set_ptt_held(false);
         }
     }
 
     fn on_key(&mut self, key: KeyEvent) {
+        // Push-to-talk consumes its key while the call is live, so the key
+        // never leaks into the composer. The roster flag must be on and the
+        // person must be in a call for the key to mean anything.
+        if key.code == voice::PTT_KEY && self.voice.joined() && self.voice.push_to_talk {
+            if self.ptt_held {
+                // Key repeat keeps it held. If this terminal never sends a
+                // release, a second discrete press toggles it off instead of
+                // leaving the microphone hot forever.
+                if !self.ptt_release_seen {
+                    self.set_ptt_held(false);
+                }
+            } else {
+                self.set_ptt_held(true);
+            }
+            return;
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return;
@@ -1380,6 +1439,8 @@ impl App {
                         "/quiet <from> <to>  quiet hours in UTC, or /quiet off".to_string(),
                         "/mute [channel|guild]   mute (default: this channel)".to_string(),
                         "/unmute [channel|guild]".to_string(),
+                        "/voice <sub>        voice calls: join, leave, mute, deafen, ptt, status"
+                            .to_string(),
                         "/settings           show every preference".to_string(),
                         "/profile [member]   show a profile (default: you)".to_string(),
                         "/about <text>       set your about line, one line per command (empty clears)"
@@ -1734,6 +1795,7 @@ impl App {
                     _ => self.status = "usage: /quiet <HH:MM> <HH:MM> (UTC)".to_string(),
                 }
             }
+            "voice" => self.voice_command(rest),
             "mute" | "unmute" => {
                 let Some(guild) = self.current_guild().map(|guild| guild.id) else {
                     self.status = "no commune selected".to_string();
@@ -1815,8 +1877,7 @@ impl App {
                             .to_string(),
                         "/mute [channel|guild] · /unmute [channel|guild] · /presence away"
                             .to_string(),
-                        "voice, forums, media and moderation are placeholders with no backing"
-                            .to_string(),
+                        "forums, media and moderation are placeholders with no backing".to_string(),
                     ],
                 });
             }
@@ -2006,8 +2067,10 @@ impl App {
                 } else {
                     match self.client.find_guild(rest) {
                         Ok(guild) if self.is_direct(guild.id) => {
-                            self.status =
-                                format!("{} is a direct message; use /dm {}", guild.name, guild.name)
+                            self.status = format!(
+                                "{} is a direct message; use /dm {}",
+                                guild.name, guild.name
+                            )
                         }
                         Ok(guild) => {
                             if let Some(index) = self
@@ -2630,6 +2693,17 @@ impl App {
                     channel.remove(&author);
                 }
             }
+            ClientEvent::Voice {
+                guild_id,
+                channel_id,
+                change,
+                snapshot,
+            } => self.voice_on_event(guild_id, channel_id, change, snapshot),
+            ClientEvent::VoiceAudio {
+                guild_id,
+                channel_id,
+                stats,
+            } => self.voice_on_audio(guild_id, channel_id, stats),
             // `ClientEvent` is non-exhaustive so a newer daemon can add an
             // event this binary has nothing to render for.
             _ => {}
@@ -2652,6 +2726,11 @@ impl App {
         }
 
         let guild_changed = self.current_guild().map(|guild| guild.id) != previous_guild;
+        if guild_changed {
+            // A guild can change under the user through a sync or a DM event.
+            self.voice_leave_best_effort();
+            self.voice.clear_all();
+        }
         if self.channels_dirty || guild_changed {
             self.reload_channels();
             self.channels_dirty = false;
@@ -2660,6 +2739,9 @@ impl App {
         let channel_changed = self.current_channel().map(|channel| channel.id) != previous_channel;
         if channel_changed {
             // A different channel needs a fresh window and read marker.
+            if self.voice.channel != self.current_channel().map(|channel| channel.id) {
+                self.voice_leave_best_effort();
+            }
             self.enter_current_channel();
             self.messages_dirty = false;
         } else if self.messages_dirty {
@@ -2712,12 +2794,20 @@ fn resolve_member(members: &[MemberInfo], query: &str) -> std::result::Result<Me
     let prefix = query.to_ascii_lowercase();
     let by_id: Vec<&MemberInfo> = members
         .iter()
-        .filter(|member| member.author.to_string().to_ascii_lowercase().starts_with(&prefix))
+        .filter(|member| {
+            member
+                .author
+                .to_string()
+                .to_ascii_lowercase()
+                .starts_with(&prefix)
+        })
         .collect();
     match by_id.len() {
         1 => Ok(by_id[0].clone()),
         0 => Err(format!("no member matches {query}")),
-        count => Err(format!("{query} matches {count} members; give more of the author id")),
+        count => Err(format!(
+            "{query} matches {count} members; give more of the author id"
+        )),
     }
 }
 
@@ -3372,7 +3462,12 @@ mod tests {
         let (_dir, client, mut app, _id) = app_with_message();
         let guild = app.current_guild().expect("guild").id;
         client
-            .set_profile(guild, "about me", "they/them", &["https://example.com".into()])
+            .set_profile(
+                guild,
+                "about me",
+                "they/them",
+                &["https://example.com".into()],
+            )
             .expect("own profile");
         let bob = add_member(&client, guild, "bob", 7).author_id();
         app.reload_members();
@@ -3397,7 +3492,10 @@ mod tests {
         app.command(&format!("profile {prefix}"));
         let body = overlay_text(&app);
         assert!(body.contains("you       no"), "{body}");
-        assert!(body.contains(&format!("author    {}", bob.short())), "{body}");
+        assert!(
+            body.contains(&format!("author    {}", bob.short())),
+            "{body}"
+        );
 
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.overlay.is_none(), "esc did not dismiss the profile");
@@ -3417,7 +3515,10 @@ mod tests {
         let event = client
             .set_profile(guild, "written elsewhere", "", &[])
             .expect("profile");
-        app.on_client_event(ClientEvent::Event { guild_id: guild, event });
+        app.on_client_event(ClientEvent::Event {
+            guild_id: guild,
+            event,
+        });
         let body = overlay_text(&app);
         assert!(
             body.contains("written elsewhere"),
@@ -3460,19 +3561,35 @@ mod tests {
         // truncated.
         let long = "x".repeat(MAX_PROFILE_ABOUT_BYTES + 1);
         app.command(&format!("about {long}"));
-        assert!(app.error.as_deref().is_some_and(|error| error.contains("limit")));
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("limit"))
+        );
         let profile = client.member_profile(guild, me).expect("profile");
         assert!(profile.about.is_empty(), "a rejected about was sent");
 
         app.command("links https://1 https://2 https://3 https://4 https://5 https://6");
-        assert!(app.error.as_deref().is_some_and(|error| error.contains("at most")));
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("at most"))
+        );
         let profile = client.member_profile(guild, me).expect("profile");
         assert_eq!(profile.links.len(), 2, "a rejected link list was sent");
 
         app.command("links ftp://example.com");
-        assert!(app.error.as_deref().is_some_and(|error| error.contains("http")));
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("http"))
+        );
         assert_eq!(
-            client.member_profile(guild, me).expect("profile").links.len(),
+            client
+                .member_profile(guild, me)
+                .expect("profile")
+                .links
+                .len(),
             2
         );
 
@@ -3560,7 +3677,8 @@ mod tests {
     }
 
     #[test]
-    fn direct_message_waits_for_an_unsynced_conversation() {        let (_dir, client, mut app, _id) = app_with_message();
+    fn direct_message_waits_for_an_unsynced_conversation() {
+        let (_dir, client, mut app, _id) = app_with_message();
         let commune = app.current_guild().expect("guild").id;
         let bob = add_member(&client, commune, "bob", 11);
         app.reload_members();
@@ -3620,5 +3738,110 @@ mod tests {
         ] {
             assert!(body.contains(needle), "help does not mention {needle}");
         }
+    }
+
+    #[test]
+    fn local_overlays_identity_and_navigation_commands_work() {
+        let (_dir, client, mut app, _id) = app_with_message();
+
+        app.command("help");
+        assert_eq!(app.overlay.as_ref().unwrap().title, "commands");
+
+        app.command("settings");
+        let body = overlay_text(&app);
+        assert!(body.contains("desktop notifications:"));
+        assert!(body.contains("data:"));
+
+        app.command("config");
+        let body = overlay_text(&app);
+        assert_eq!(app.overlay.as_ref().unwrap().title, "config");
+        assert!(body.contains(&client.author_id().to_string()));
+        assert!(body.contains("theme:"));
+
+        app.command("whoami");
+        let body = overlay_text(&app);
+        assert_eq!(app.overlay.as_ref().unwrap().title, "identity");
+        assert!(body.contains("peer id:  offline"));
+
+        app.command("status");
+        let body = overlay_text(&app);
+        assert_eq!(app.overlay.as_ref().unwrap().title, "status");
+        assert!(body.contains("network: offline"));
+        assert!(body.contains("#general"));
+
+        let initial_members = app.show_members;
+        app.command("members");
+        assert_eq!(app.show_members, !initial_members);
+        app.command("members");
+        assert_eq!(app.show_members, initial_members);
+
+        app.input = crate::input::Input::with_text("draft");
+        app.status = "notice".to_string();
+        app.command("cancel");
+        assert!(app.input.is_empty());
+        assert!(app.status.is_empty());
+
+        app.command("commune");
+        assert!(app.status.contains("usage"));
+        app.command("channel");
+        assert!(app.status.contains("usage") || app.status.contains("no commune"));
+
+        app.command("name");
+        assert!(app.status.contains("usage: /name"));
+
+        app.command("mystery");
+        assert!(app.status.contains("unknown command"));
+    }
+
+    #[test]
+    fn attach_unreact_and_argument_errors_are_reported() {
+        let (dir, client, mut app, id) = app_with_message();
+        let full = id.to_hex();
+        let needle = &full[..8];
+
+        app.command(&format!("react {needle} 👍"));
+        app.command(&format!("unreact {needle} 👍"));
+        let still_reacted = timeline(&app.messages)
+            .expect("timeline")
+            .into_iter()
+            .any(|entry| match entry {
+                TimelineEntry::Message {
+                    event, reactions, ..
+                } if event.id().ok() == Some(id) => reactions
+                    .iter()
+                    .any(|reaction| reaction.authors.contains(&client.author_id())),
+                _ => false,
+            });
+        assert!(!still_reacted, "the reaction was not removed");
+
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, b"attached from the terminal").unwrap();
+        app.command(&format!("attach {} a note", file.display()));
+        let attached = app
+            .messages
+            .iter()
+            .any(|event| !event.body.kind.attachments().is_empty());
+        assert!(attached, "the attachment event is missing: {}", app.status);
+
+        app.command("attach /nonexistent/ovvc-note");
+        assert!(app.status.contains("could not read"), "{}", app.status);
+
+        app.command("jump not-an-id");
+        assert!(!app.status.is_empty());
+
+        app.command("newcategory");
+        assert!(app.status.contains("usage: /newcategory"));
+
+        app.command("quiet 99:99 00:00");
+        assert!(app.status.contains("usage") || app.status.contains("UTC"));
+
+        app.command("dnd maybe");
+        assert!(app.status.contains("usage"));
+
+        app.command("presence sideways");
+        assert!(app.status.contains("usage"));
+
+        app.command("open 99");
+        assert!(app.status.contains("no search result") || app.status.contains("usage"));
     }
 }

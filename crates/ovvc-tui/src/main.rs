@@ -33,6 +33,14 @@ struct Cli {
     #[arg(long, env = "OVVC_DATA")]
     data: Option<PathBuf>,
 
+    /// Read configuration from this file instead of the user config file.
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+
+    /// Apply this named profile from <config-dir>/profiles.
+    #[arg(long, env = "OVVC_PROFILE", value_name = "NAME")]
+    profile: Option<String>,
+
     /// Commune to open: name, name prefix, or id prefix
     #[arg(long)]
     guild: Option<String>,
@@ -97,6 +105,11 @@ async fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
             &data_dir,
             ConnectOptions {
                 online: true,
+                // A daemon the TUI starts must read the same configuration and
+                // profile the TUI was given, so the auto-spawn path does not
+                // quietly fall back to the user defaults.
+                config: cli.config.clone(),
+                profile: cli.profile.clone(),
                 ..ConnectOptions::default()
             },
         )
@@ -123,15 +136,22 @@ async fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
     let (input_tx, mut input_rx) = unbounded_channel();
     spawn_input_thread(input_tx);
 
+    // Push-to-talk needs key-release events. They only arrive when the
+    // terminal understands the enhanced keyboard protocol, so ask for it when
+    // available and let the app fall back to press-to-toggle otherwise.
+    let key_releases = ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+
     // Restore the terminal before a panic message is printed; otherwise a
     // panic leaves the user's shell in raw mode with a hidden cursor.
     let panic_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        pop_keyboard_enhancement(key_releases);
         let _ = try_restore();
         panic_hook(info);
     }));
 
     let mut terminal = ratatui::try_init().context("initializing the terminal")?;
+    push_keyboard_enhancement(key_releases);
     let result = event_loop(
         &mut terminal,
         &mut app,
@@ -142,9 +162,33 @@ async fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
         notice_tx,
     )
     .await;
+    pop_keyboard_enhancement(key_releases);
     try_restore().context("restoring the terminal")?;
 
     result
+}
+
+/// Ask the terminal to report key-release events, which push-to-talk needs.
+fn push_keyboard_enhancement(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    use ratatui::crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+    );
+}
+
+/// Undo [`push_keyboard_enhancement`] so the shell keeps normal key handling.
+fn pop_keyboard_enhancement(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::PopKeyboardEnhancementFlags
+    );
 }
 
 async fn event_loop(

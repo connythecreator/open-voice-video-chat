@@ -17,13 +17,14 @@
 use std::collections::HashMap;
 
 use egui::{Context, RawInput, Rect, pos2, vec2};
-use ovvc_control::{PresenceStatus, now_ms};
+use ovvc_control::{CallTopology, PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelMeta, DirectConversation, EventBody, EventId, EventKind, GuildId,
-    GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
+    AuthorId, ChannelId, ChannelKind, ChannelMeta, DirectConversation, EventBody, EventId,
+    EventKind, GuildId, GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
 };
 use ovvc_gui::state::{Action, AppState, Dialog, RequestTag, SettingsTab, WizardStep};
-use ovvc_ipc::{ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit};
+use ovvc_ipc::{ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit, VoiceAudioStats};
+use ovvc_media::{CallId, ProfileSet, VoiceMember};
 
 const GUILD: GuildId = GuildId([1; 32]);
 const GENERAL: ChannelId = ChannelId([2; 16]);
@@ -319,6 +320,84 @@ fn paging_controls_and_transcript_dividers_render() {
     let mut stale_marker = populated_state();
     stale_marker.unread_marker = Some(50);
     render(&ctx, &mut stale_marker, [1180.0, 760.0]);
+}
+
+#[test]
+fn the_voice_panel_renders_the_call_roster_and_audio() {
+    let ctx = context();
+    let mut state = populated_state();
+    let voice_id = ChannelId([5; 16]);
+    let mut voice_channel = state.channels[0].clone();
+    voice_channel.id = voice_id;
+    voice_channel.name = "standup".to_string();
+    voice_channel.kind = ChannelKind::Voice;
+    state.channels.push(voice_channel);
+    state.selected_channel = Some(voice_id);
+    state.voice.guild = state.selected_guild;
+    state.voice.channel = Some(voice_id);
+    state.voice.muted = true;
+    state.voice.push_to_talk = true;
+    state.voice.audio = Some(VoiceAudioStats {
+        backend: "pipewire".to_string(),
+        captured: 480,
+        packets: 24,
+        played: 480,
+        concealed: 0,
+        lost: 0,
+        decode_errors: 0,
+        peers: 2,
+        xruns: 0,
+        latency_ms: 20,
+        peak: 300,
+        rms: 0.125,
+    });
+    let local = me().author_id();
+    let peer = other().author_id();
+    state.voice.snapshots.insert(
+        voice_id,
+        VoiceSnapshot {
+            channel_id: voice_id,
+            call_id: CallId::for_channel(voice_id),
+            members: vec![
+                VoiceMember {
+                    author: local,
+                    joined_at_ms: 10,
+                    last_seen_ms: 20,
+                    state: VoiceMemberState {
+                        speaking: true,
+                        muted: true,
+                        push_to_talk: true,
+                        ..VoiceMemberState::default()
+                    },
+                    profiles: ProfileSet::STANDARD,
+                },
+                VoiceMember {
+                    author: peer,
+                    joined_at_ms: 11,
+                    last_seen_ms: 21,
+                    state: VoiceMemberState {
+                        deafened: true,
+                        ..VoiceMemberState::default()
+                    },
+                    profiles: ProfileSet::STANDARD,
+                },
+            ],
+            topology: CallTopology::Forwarding {
+                root: local,
+                parents: vec![(peer, local)],
+            },
+            codec: None,
+            started_at_ms: 10,
+            updated_at_ms: 20,
+            master: Some(local),
+            backup: Some(peer),
+            term: 1,
+        },
+    );
+
+    for size in SIZES {
+        render(&ctx, &mut state, size);
+    }
 }
 
 #[test]
@@ -807,7 +886,9 @@ fn the_direct_message_list_and_header_render() {
         render(&ctx, &mut state, size);
     }
     assert_eq!(
-        state.selected_dm().map(|conversation| conversation.guild.id),
+        state
+            .selected_dm()
+            .map(|conversation| conversation.guild.id),
         Some(dm.id)
     );
     assert!(!state.members.is_empty());
@@ -826,7 +907,10 @@ fn a_late_profile_reply_for_a_closed_dialog_renders() {
         },
         Ok(Reply::Member(profile(&other(), "Ada"))),
     );
-    assert!(state.profile.is_none(), "the closed dialog kept a late reply");
+    assert!(
+        state.profile.is_none(),
+        "the closed dialog kept a late reply"
+    );
     assert_eq!(state.dialog, Dialog::None);
     render(&ctx, &mut state, SIZES[0]);
 }
@@ -847,7 +931,10 @@ fn a_failed_profile_read_renders_the_unavailable_state() {
         Err(ovvc_ipc::IpcError::not_found("member not found")),
     );
     assert!(!state.profile_loading);
-    assert!(!state.profile_stale, "a failed read must not retry by itself");
+    assert!(
+        !state.profile_stale,
+        "a failed read must not retry by itself"
+    );
     assert_eq!(state.error.as_deref(), Some("member not found"));
     for size in SIZES {
         render(&ctx, &mut state, size);

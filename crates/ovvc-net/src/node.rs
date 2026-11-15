@@ -21,9 +21,10 @@ use libp2p::{
 };
 use ovvc_control::{ControlFrame, ReplayGuard, now_ms};
 use ovvc_core::{
-    AttachmentId, AuthorId, BLOB_CHUNK_BYTES, EventId, GuildId, Identity, MAX_ATTACHMENT_BYTES,
-    SharedStorage, SignedEvent, SyncCursor, hash_bytes,
+    AttachmentId, AuthorId, BLOB_CHUNK_BYTES, ChannelId, EventId, GuildId, Identity,
+    MAX_ATTACHMENT_BYTES, SharedStorage, SignedEvent, SyncCursor, hash_bytes,
 };
+use ovvc_media::{CallId, MediaPacket};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
@@ -116,6 +117,10 @@ const SYNC_REJECT_MAX_ATTEMPTS: u32 = 3;
 const KAD_PROTOCOL: &str = "/ovvc/kad/1";
 const ANNOUNCE_TTL_SECS: u64 = 3600;
 const ANNOUNCE_REPUBLISH: Duration = Duration::from_secs(600);
+/// The most peers one media frame may be fanned out to. A call is capped well
+/// below this, so the limit only bounds the damage a caller that mixed up its
+/// roster can do: one frame must never become an unbounded fan-out storm.
+pub const MAX_MEDIA_TARGETS: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum WireRequest {
@@ -144,6 +149,20 @@ enum WireRequest {
     Blob {
         hash: AttachmentId,
         offset: u64,
+    },
+    /// One media frame for a voice or video call.
+    ///
+    /// This is the interim media path for phase 0, not RTP: a frame rides the
+    /// same reliable, ordered request-response stream as control traffic, so
+    /// it pays a round trip of latency and a stalled frame stalls the ones
+    /// behind it. WebRTC and NAT traversal replace it in a later phase.
+    ///
+    /// The call id is checked against the channel id before the frame is
+    /// delivered. `MediaPacket::author` is not signed at this layer: the
+    /// daemon checks it against the authenticated libp2p source peer.
+    Media {
+        channel_id: ChannelId,
+        packet: MediaPacket,
     },
 }
 
@@ -197,6 +216,16 @@ pub enum NodeEvent {
     Event(SignedEvent),
     /// A verified control frame received from a peer.
     Control(ControlFrame),
+    /// A media frame received from a peer.
+    ///
+    /// `from` is the authenticated libp2p peer the frame arrived from. The
+    /// packet's author is not verified here: the daemon holds the author to
+    /// peer mapping and checks one against the other.
+    Media {
+        channel_id: ChannelId,
+        packet: MediaPacket,
+        from: PeerId,
+    },
     /// A DHT lookup for the given author has started.
     LookingUp(AuthorId),
     /// The DHT returned a verified announcement for the given author.
@@ -221,6 +250,13 @@ pub enum NodeEvent {
 enum NodeCommand {
     Broadcast(SignedEvent),
     Control(ControlFrame),
+    /// Send one media frame to exactly these peers. Media is lossy and is
+    /// never retried; the next frame replaces it.
+    Media {
+        channel_id: ChannelId,
+        packet: MediaPacket,
+        targets: Vec<PeerId>,
+    },
     AddExternalAddr(Multiaddr),
     Lookup(AuthorId),
     /// Fetch a blob from any connected guild peer and cache it locally.
@@ -354,6 +390,20 @@ impl NodeHandle {
     /// Send an ephemeral control frame to every connected peer in this guild.
     pub fn send_control(&self, frame: ControlFrame) {
         let _ = self.command_tx.send(NodeCommand::Control(frame));
+    }
+
+    /// Send one media frame to `targets`, which must be the call's members.
+    ///
+    /// This is the interim phase 0 media path: the frame travels over the
+    /// reliable, ordered request-response stream and is not RTP. Targets are
+    /// deduplicated and capped at [`MAX_MEDIA_TARGETS`]. A failed send is not
+    /// retried and not reported, because the next frame supersedes it.
+    pub fn send_media(&self, channel_id: ChannelId, packet: MediaPacket, targets: Vec<PeerId>) {
+        let _ = self.command_tx.send(NodeCommand::Media {
+            channel_id,
+            packet,
+            targets,
+        });
     }
 
     /// Look up an author's announced addresses in the DHT and dial them.
@@ -608,6 +658,13 @@ async fn run(
                     }
                     Some(NodeCommand::Control(frame)) => {
                         forward_control(&mut swarm, &state, guild_id, &frame, None);
+                    }
+                    Some(NodeCommand::Media {
+                        channel_id,
+                        packet,
+                        targets,
+                    }) => {
+                        send_media(&mut swarm, channel_id, packet, targets);
                     }
                     Some(NodeCommand::AddExternalAddr(address)) => {
                         swarm.add_external_address(address.clone());
@@ -1544,6 +1601,59 @@ fn forward_control(
     }
 }
 
+/// Send one media frame to each target, with no retry and no bookkeeping.
+///
+/// Media is lossy: a frame that never arrives is replaced by the next one, so
+/// unlike a `Deliver` there is no in-flight entry and no retry. Targets are
+/// deduplicated and capped at [`MAX_MEDIA_TARGETS`]. A peer that is not
+/// connected is still handed to libp2p, which will dial it if it can.
+fn send_media(
+    swarm: &mut Swarm<Behaviour>,
+    channel_id: ChannelId,
+    packet: MediaPacket,
+    targets: Vec<PeerId>,
+) {
+    if !media_packet_is_for_call(channel_id, &packet) {
+        // A caller that built a packet for another call must not put it on the
+        // wire, where every receiver would refuse it and report a fault.
+        trace_net!(
+            "dropped media packet for channel {channel_id}: call id {} does not belong to it",
+            packet.call_id
+        );
+        return;
+    }
+    for peer in media_targets(targets) {
+        let request = WireRequest::Media {
+            channel_id,
+            packet: packet.clone(),
+        };
+        swarm.behaviour_mut().rr.send_request(&peer, request);
+    }
+}
+
+/// Deduplicate and cap a media target list, keeping the caller's order.
+fn media_targets(targets: Vec<PeerId>) -> Vec<PeerId> {
+    let mut unique = Vec::new();
+    for peer in targets {
+        if unique.len() >= MAX_MEDIA_TARGETS {
+            break;
+        }
+        if !unique.contains(&peer) {
+            unique.push(peer);
+        }
+    }
+    unique
+}
+
+/// Whether a media packet belongs to the call negotiated for `channel_id`.
+///
+/// The call id is derived from the channel, so this is the network layer's
+/// whole routing check: a frame addressed to one channel cannot be replayed
+/// into another.
+fn media_packet_is_for_call(channel_id: ChannelId, packet: &MediaPacket) -> bool {
+    packet.call_id == CallId::for_channel(channel_id)
+}
+
 /// Import an event from `source`, tell the frontend, and forward it.
 ///
 /// Returns whether the event was new (`Ok(false)` for a duplicate). An event
@@ -2145,6 +2255,25 @@ fn handle_request(
                     false,
                 ),
             }
+        }
+        WireRequest::Media { channel_id, packet } => {
+            // The packet is not signed at this layer, but the call it claims
+            // to belong to is checked against the channel the sender named.
+            // A mismatch is a routing bug or a replay into the wrong call.
+            if !media_packet_is_for_call(channel_id, &packet) {
+                return (
+                    WireResponse::Error {
+                        message: "media packet belongs to another call".to_string(),
+                    },
+                    false,
+                );
+            }
+            let _ = event_tx.send(NodeEvent::Media {
+                channel_id,
+                packet,
+                from: *peer,
+            });
+            (WireResponse::Ack, false)
         }
         WireRequest::Deliver { event } => {
             if event.body.guild_id != guild_id {
@@ -3396,6 +3525,133 @@ mod address_tests {
     }
 
     #[test]
+    fn dialability_filters_wildcard_multicast_link_local_and_non_tcp() {
+        let cases = [
+            ("/ip4/192.168.1.5/tcp/41000", true),
+            ("/ip4/127.0.0.1/tcp/41000", true),
+            ("/dns4/peer.example/tcp/41000", true),
+            ("/ip6/::1/tcp/41000", true),
+            ("/ip4/0.0.0.0/tcp/41000", false),
+            ("/ip6/::/tcp/41000", false),
+            ("/ip4/239.1.1.1/tcp/41000", false),
+            ("/ip4/240.0.0.1/tcp/41000", false),
+            ("/ip4/169.254.1.1/tcp/41000", false),
+            ("/ip6/fe80::1/tcp/41000", false),
+            ("/ip6/ff02::1/tcp/41000", false),
+            ("/ip4/192.168.1.5/udp/41000/quic-v1", false),
+            ("/ip4/192.168.1.5", false),
+        ];
+        for (address, expected) in cases {
+            let parsed: Multiaddr = address.parse().unwrap();
+            assert_eq!(
+                is_dialable_addr(&parsed),
+                expected,
+                "{address} should be dialable={expected}"
+            );
+        }
+
+        let relayed: Multiaddr = "/ip4/203.0.113.9/tcp/41000/p2p/12D3KooWDtbHHqPnjCDwAdqRaSees1KbQtC7jAmUHFyuCxihP8Lo/p2p-circuit"
+            .parse()
+            .unwrap();
+        assert!(is_dialable_addr(&relayed));
+    }
+
+    #[test]
+    fn usable_v4_and_v6_reject_only_unroutable_classes() {
+        assert!(is_usable_v4(Ipv4Addr::new(192, 168, 1, 5)));
+        assert!(is_usable_v4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_usable_v4(Ipv4Addr::new(0, 0, 0, 0)));
+        assert!(!is_usable_v4(Ipv4Addr::new(169, 254, 1, 1)));
+        assert!(!is_usable_v4(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(!is_usable_v4(Ipv4Addr::new(250, 0, 0, 1)));
+
+        assert!(is_usable_v6("2001:db8::1".parse().unwrap()));
+        assert!(is_usable_v6("::1".parse().unwrap()));
+        assert!(!is_usable_v6("::".parse().unwrap()));
+        assert!(!is_usable_v6("fe80::1".parse().unwrap()));
+        assert!(!is_usable_v6("ff02::1".parse().unwrap()));
+        assert!(!is_usable_v6("::ffff:169.254.1.1".parse().unwrap()));
+        assert!(is_usable_v6("::ffff:192.168.1.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn addresses_keep_only_the_trailing_peer_and_expose_the_tcp_port() {
+        let plain: Multiaddr = "/ip4/192.168.1.5/tcp/41000".parse().unwrap();
+        assert_eq!(tcp_port(&plain), Some(41000));
+        assert_eq!(without_peer(&plain), plain);
+        assert_eq!(peer_of(&plain), None);
+
+        let direct = format!(
+            "{}/p2p/{}",
+            plain,
+            PeerId::random()
+        )
+        .parse::<Multiaddr>()
+        .unwrap();
+        assert_eq!(without_peer(&direct), plain);
+        assert!(peer_of(&direct).is_some());
+
+        let relay = PeerId::random();
+        let destination = PeerId::random();
+        let relayed: Multiaddr = format!(
+            "/ip4/203.0.113.9/tcp/41000/p2p/{relay}/p2p-circuit/p2p/{destination}"
+        )
+        .parse()
+        .unwrap();
+        assert_eq!(peer_of(&relayed), Some(destination));
+        assert_eq!(
+            without_peer(&relayed).to_string(),
+            format!("/ip4/203.0.113.9/tcp/41000/p2p/{relay}/p2p-circuit")
+        );
+
+        assert_eq!(tcp_port(&"/ip6/::1".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn ipv6_scores_rank_global_above_ula_loopback_and_link_local() {
+        assert!(ipv6_score("2001:db8::1".parse().unwrap()) > ipv6_score("fd00::1".parse().unwrap()));
+        assert!(ipv6_score("fd00::1".parse().unwrap()) > ipv6_score("::1".parse().unwrap()));
+        assert!(ipv6_score("::1".parse().unwrap()) > ipv6_score("fe80::1".parse().unwrap()));
+        assert_eq!(
+            ipv6_score("::ffff:192.168.1.5".parse().unwrap()),
+            ipv4_score(Ipv4Addr::new(192, 168, 1, 5))
+        );
+    }
+
+    #[test]
+    fn shareable_addresses_drop_loopback_only_when_another_host_exists() {
+        let mut addresses = HashSet::new();
+        addresses.insert("/ip4/127.0.0.1/tcp/41000".parse().unwrap());
+        assert_eq!(
+            shareable_addrs(&addresses),
+            vec!["/ip4/127.0.0.1/tcp/41000".to_string()]
+        );
+
+        addresses.insert("/ip4/192.168.1.5/tcp/41000".parse().unwrap());
+        addresses.insert("/ip4/0.0.0.0/tcp/41000".parse().unwrap());
+        assert_eq!(
+            shareable_addrs(&addresses),
+            vec!["/ip4/192.168.1.5/tcp/41000".to_string()]
+        );
+    }
+
+    #[test]
+    fn dial_parsing_ignores_garbage_wildcards_and_duplicates() {
+        let values = vec![
+            "not a multiaddr".to_string(),
+            "/ip4/0.0.0.0/tcp/41000".to_string(),
+            "/ip4/192.168.1.5/tcp/41000".to_string(),
+            "/ip4/192.168.1.5/tcp/41000".to_string(),
+        ];
+        let parsed = parse_dialable(&values);
+        assert_eq!(
+            parsed.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["/ip4/192.168.1.5/tcp/41000".to_string()]
+        );
+        assert_eq!(parse_addrs(&values).len(), 3);
+    }
+
+    #[test]
     fn announced_addresses_are_not_capped_before_filtering() {
         // Eight parseable but undialable addresses used to fill the cap
         // before `replace_known_addrs` could drop them, losing the listener
@@ -3549,5 +3805,269 @@ mod address_tests {
                 .any(|address| without_peer(address) == proving),
             "proving address missing from the routing table: {routing_addrs:?}"
         );
+    }
+    fn signed_message() -> SignedEvent {
+        use ovvc_core::model::{ChannelId, EventBody, EventKind, EVENT_VERSION};
+        let identity = Identity::from_seed([7u8; 32]);
+        identity
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id: GuildId([1u8; 32]),
+                channel_id: Some(ChannelId([2u8; 16])),
+                author: identity.author_id(),
+                seq: 1,
+                lamport: 1,
+                timestamp: 0,
+                prev: None,
+                kind: EventKind::Message {
+                    body: "hello".to_string(),
+                },
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn hello_action_only_introduces_over_outbound_connections() {
+        let peer = PeerId::random();
+        let local = PeerId::random();
+        let mut state = NodeState::default();
+        assert_eq!(
+            hello_action(&state, local, peer, true, 1),
+            HelloAction::Wait,
+            "no tracked connection waits"
+        );
+
+        state.connections.entry(peer).or_default().insert(
+            ConnectionId::new_unchecked(1),
+            true,
+        );
+        assert_eq!(
+            hello_action(&state, local, peer, true, 1),
+            HelloAction::Send
+        );
+        assert_eq!(
+            hello_action(&state, local, peer, false, 1),
+            HelloAction::Wait,
+            "the non-dialer answers the Hello"
+        );
+
+        state.connections.entry(peer).or_default().insert(
+            ConnectionId::new_unchecked(2),
+            false,
+        );
+        // Ambiguous pair: only the larger peer id closes its inbound leg.
+        let (bigger, smaller) = if local > peer { (local, peer) } else { (peer, local) };
+        let mut larger_side = NodeState::default();
+        larger_side
+            .connections
+            .entry(smaller)
+            .or_default()
+            .insert(ConnectionId::new_unchecked(1), true);
+        larger_side
+            .connections
+            .entry(smaller)
+            .or_default()
+            .insert(ConnectionId::new_unchecked(2), false);
+        assert_eq!(
+            hello_action(&larger_side, bigger, smaller, true, 2),
+            HelloAction::CloseInboundThenSend
+        );
+        assert_eq!(
+            hello_action(&larger_side, smaller, bigger, true, 2),
+            HelloAction::Wait
+        );
+        assert_eq!(
+            hello_action(&larger_side, bigger, smaller, true, 1),
+            HelloAction::Wait,
+            "a single connection cannot be an ambiguous pair"
+        );
+
+        larger_side.peer_guilds.insert(smaller, GuildId([1u8; 32]));
+        assert_eq!(
+            hello_action(&larger_side, bigger, smaller, true, 2),
+            HelloAction::Wait,
+            "a proven peer needs no Hello"
+        );
+    }
+
+    #[test]
+    fn delivery_retries_back_off_and_stop_at_the_cap() {
+        let mut state = NodeState::default();
+        let peer = PeerId::random();
+        let event = signed_message();
+
+        schedule_delivery_retry(&mut state, peer, event.clone(), DELIVERY_MAX_ATTEMPTS);
+        assert!(state.delivery_retries.is_empty(), "the cap is final");
+
+        schedule_delivery_retry(&mut state, peer, event.clone(), 0);
+        schedule_delivery_retry(&mut state, peer, event.clone(), 2);
+        assert_eq!(state.delivery_retries.len(), 2);
+        assert_eq!(state.delivery_retries[0].attempts, 1);
+        assert_eq!(state.delivery_retries[1].attempts, 3);
+        assert!(state.delivery_retries[0].at <= state.delivery_retries[1].at);
+    }
+
+    #[test]
+    fn mismatch_retry_needs_a_known_address_and_quarantine_is_per_address() {
+        let mut state = NodeState::default();
+        let peer = PeerId::random();
+        schedule_mismatch_retry(&mut state, peer);
+        assert!(!state.mismatch_retry.contains_key(&peer));
+
+        let address: Multiaddr = "/ip4/192.168.1.5/tcp/41000".parse().unwrap();
+        state.known_addrs.insert(peer, vec![address.clone()]);
+        schedule_mismatch_retry(&mut state, peer);
+        assert!(state.mismatch_retry.contains_key(&peer));
+
+        let direct = format!("{address}/p2p/{peer}").parse::<Multiaddr>().unwrap();
+        mark_wrong_guild(&mut state, peer, [direct, address.clone()]);
+        assert!(wrong_guild_at(&mut state, peer, &address));
+        assert!(!wrong_guild_at(
+            &mut state,
+            peer,
+            &"/ip4/192.168.1.6/tcp/41000".parse().unwrap()
+        ));
+        assert!(!wrong_guild_at(&mut state, PeerId::random(), &address));
+
+        // A past expiry is pruned and drops the empty peer entry.
+        state
+            .wrong_guild_addrs
+            .get_mut(&peer)
+            .unwrap()
+            .iter_mut()
+            .for_each(|(_, until)| *until = Instant::now() - Duration::from_secs(1));
+        assert!(!wrong_guild_at(&mut state, peer, &address));
+        assert!(!state.wrong_guild_addrs.contains_key(&peer));
+    }
+
+    #[test]
+    fn proven_peers_survive_rejection() {
+        let mut state = NodeState::default();
+        let proven = PeerId::random();
+        let unknown = PeerId::random();
+        state.peer_guilds.insert(proven, GuildId([1u8; 32]));
+
+        reject_peer_unless_proven(&mut state, proven);
+        assert!(state.peer_guilds.contains_key(&proven));
+        assert!(!state.rejected.contains_key(&proven));
+
+        reject_peer_unless_proven(&mut state, unknown);
+        assert!(!state.peer_guilds.contains_key(&unknown));
+        assert!(state.rejected.contains_key(&unknown));
+    }
+
+    #[test]
+    fn record_keys_and_address_class_helpers_are_stable() {
+        let author = AuthorId([9u8; 32]);
+        assert_eq!(
+            record_key_for_author(author).to_vec(),
+            author.as_bytes().to_vec()
+        );
+
+        assert!(is_docker_bridge(Ipv4Addr::new(172, 17, 0, 1)));
+        assert!(is_docker_bridge(Ipv4Addr::new(172, 18, 0, 1)));
+        assert!(!is_docker_bridge(Ipv4Addr::new(172, 19, 0, 1)));
+        assert!(is_loopback_str("/ip4/127.0.0.1/tcp/1"));
+        assert!(is_loopback_str("/ip6/::1/tcp/1"));
+        assert!(!is_loopback_str("/ip4/192.168.1.5/tcp/1"));
+        assert!(!is_dialable("/ip4/0.0.0.0/tcp/1"));
+        assert!(is_dialable("/ip4/192.168.1.5/tcp/1"));
+
+        assert!(benign_dial_error(&DialError::NoAddresses));
+        assert!(benign_dial_error(&DialError::Aborted));
+        assert!(!benign_dial_error(&DialError::LocalPeerId {
+            address: "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+        }));
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use futures::io::Cursor;
+    use libp2p::request_response::Codec as _;
+    use ovvc_media::MediaKind;
+
+    use super::*;
+
+    fn channel() -> ChannelId {
+        ChannelId([3; 16])
+    }
+
+    fn packet(channel_id: ChannelId, seq: u16) -> MediaPacket {
+        MediaPacket::new(
+            MediaKind::Audio,
+            CallId::for_channel(channel_id),
+            AuthorId([4; 32]),
+            seq,
+            1_700_000_000_000,
+            vec![9, 8, 7, 6],
+        )
+        .expect("packet")
+    }
+
+    /// Media rides the same cbor codec as the rest of the protocol, so the
+    /// packet must survive the exact encode/decode path `rr` uses.
+    #[tokio::test]
+    async fn media_request_round_trips_through_the_cbor_codec() {
+        let channel_id = channel();
+        let packet = packet(channel_id, 513);
+        let request = WireRequest::Media {
+            channel_id,
+            packet: packet.clone(),
+        };
+
+        let mut codec = cbor::codec::Codec::<WireRequest, WireResponse>::default();
+        let protocol = StreamProtocol::new(PROTOCOL);
+        let mut out = Cursor::new(Vec::new());
+        codec
+            .write_request(&protocol, &mut out, request)
+            .await
+            .expect("encode media request");
+        let encoded = out.into_inner();
+        assert!(!encoded.is_empty());
+
+        let mut input = Cursor::new(encoded);
+        let decoded = codec
+            .read_request(&protocol, &mut input)
+            .await
+            .expect("decode media request");
+        match decoded {
+            WireRequest::Media {
+                channel_id: decoded_channel,
+                packet: decoded_packet,
+            } => {
+                assert_eq!(decoded_channel, channel_id);
+                assert_eq!(decoded_packet, packet);
+            }
+            other => panic!("expected a media request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_wrong_call_id_fails_the_inbound_check() {
+        let other_channel = ChannelId([7; 16]);
+        // A packet whose call id belongs to another channel is refused for
+        // this one, which is what `handle_request` does before emitting it.
+        let foreign = packet(other_channel, 1);
+        assert!(!media_packet_is_for_call(channel(), &foreign));
+        // The genuine pairing passes the same check.
+        let genuine = packet(channel(), 1);
+        assert!(media_packet_is_for_call(channel(), &genuine));
+    }
+
+    #[test]
+    fn media_targets_are_deduped_and_capped() {
+        let peers: Vec<PeerId> = (0..MAX_MEDIA_TARGETS + 8)
+            .map(|_| PeerId::random())
+            .collect();
+        let mut targets = peers.clone();
+        targets.extend(peers.iter().copied());
+        let unique = media_targets(targets);
+        assert_eq!(unique.len(), MAX_MEDIA_TARGETS);
+        let mut seen = HashSet::new();
+        for peer in &unique {
+            assert!(seen.insert(*peer), "a duplicate target survived");
+        }
+        assert_eq!(unique, peers[..MAX_MEDIA_TARGETS].to_vec());
     }
 }

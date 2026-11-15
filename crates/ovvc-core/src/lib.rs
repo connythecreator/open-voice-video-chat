@@ -5,6 +5,7 @@ pub mod invite;
 pub mod markdown;
 pub mod mentions;
 pub mod model;
+pub mod policy;
 pub mod settings;
 pub mod storage;
 pub mod timeline;
@@ -18,6 +19,11 @@ pub use error::{CoreError, Result};
 pub use identity::Identity;
 pub use invite::{Invite, InviteBody};
 pub use mentions::{has_mention_syntax, parse_mentions};
+pub use policy::{
+    ClientPolicyFloor, Discovery, GuildPolicy, GuildProfile, GuildTopology, HardwareKeys,
+    IdentityPolicy, KeyCustody, MediaPolicy, MediaTopology, POLICY_VERSION, PaddingPolicy,
+    PluginPolicy, RetentionPolicy, StoragePolicy, TimestampPolicy, TransportPolicy,
+};
 pub use model::{
     AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView, DirectConversation,
     EventBody, EventId, EventKind, GuildId, GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS,

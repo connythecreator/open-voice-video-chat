@@ -46,3 +46,43 @@ impl From<StoreError> for CoreError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_and_io_errors_pass_through_with_their_kind() {
+        let core: CoreError = StoreError::Core(CoreError::NotFound("guild".to_string())).into();
+        assert!(matches!(core, CoreError::NotFound(ref m) if m == "guild"));
+
+        let io: CoreError = StoreError::Io(std::io::Error::other("disk")).into();
+        assert!(matches!(io, CoreError::Io(_)));
+
+        let postcard: CoreError = StoreError::Postcard(postcard::Error::DeserializeUnexpectedEnd).into();
+        assert!(matches!(postcard, CoreError::Postcard(_)));
+    }
+
+    #[test]
+    fn backend_errors_become_a_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("twice.redb");
+        let _first = redb::Database::create(&path).unwrap();
+        let second = redb::Database::create(&path).unwrap_err();
+        let error: CoreError = StoreError::Database(second).into();
+        match error {
+            CoreError::Backend(message) => assert!(!message.is_empty()),
+            other => panic!("expected a backend error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn display_names_the_failure_class() {
+        assert!(StoreError::Io(std::io::Error::other("disk"))
+            .to_string()
+            .contains("io error"));
+        assert!(StoreError::Postcard(postcard::Error::DeserializeUnexpectedEnd)
+            .to_string()
+            .contains("serialization error"));
+    }
+}

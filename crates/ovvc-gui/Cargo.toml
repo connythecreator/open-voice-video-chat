@@ -38,4 +38,5 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 egui_kittest = "0.37.0"
+ovvc-media = { path = "../ovvc-media" }
 tempfile.workspace = true

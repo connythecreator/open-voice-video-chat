@@ -114,6 +114,56 @@ impl Input {
 mod tests {
     use super::Input;
 
+    fn plain_line(input: &Input) -> String {
+        input
+            .line()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn with_text_starts_at_the_end_and_clear_resets() {
+        let mut input = Input::with_text("hello");
+        assert_eq!(input.text(), "hello");
+        assert!(!input.is_empty());
+        input.right();
+        input.insert('!');
+        assert_eq!(input.text(), "hello!");
+        input.home();
+        input.left();
+        input.insert('>');
+        assert_eq!(input.text(), ">hello!");
+        input.clear();
+        assert!(input.is_empty());
+        assert_eq!(input.take(), "");
+    }
+
+    #[test]
+    fn editing_at_the_boundaries_is_a_no_op() {
+        let mut input = Input::with_text("ab");
+        input.end();
+        input.delete();
+        input.right();
+        assert_eq!(input.text(), "ab");
+        input.home();
+        input.backspace();
+        input.left();
+        assert_eq!(input.text(), "ab");
+    }
+
+    #[test]
+    fn the_rendered_line_marks_the_cursor_cell() {
+        let mut input = Input::with_text("hé!");
+        assert_eq!(plain_line(&input), "hé!▏");
+        input.left();
+        input.left();
+        assert_eq!(plain_line(&input), "hé!");
+        input.end();
+        assert_eq!(plain_line(&input), "hé!▏");
+    }
+
     #[test]
     fn edits_unicode_by_character() {
         let mut input = Input::default();

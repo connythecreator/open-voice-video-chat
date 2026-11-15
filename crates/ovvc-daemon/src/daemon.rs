@@ -7,16 +7,25 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use ovvc_audio::{
+    AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
+    BackendKind, EngineConfig,
+};
 use ovvc_client::{Client, ClientError, ClientEvent, Invite, NetworkOptions};
 use ovvc_control::{ControlFrame, SessionId, now_ms};
 use ovvc_core::model::now_unix;
-use ovvc_core::{AuthorId, EventKind, GuildId, SearchHit as CoreSearchHit, has_mention_syntax};
+use ovvc_core::{
+    AuthorId, ChannelId, ChannelKind, EventKind, GuildId, SearchHit as CoreSearchHit,
+    has_mention_syntax,
+};
 use ovvc_ipc::{
     ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, NetworkOptionsDto,
-    NotificationSettings, Op, PeerSnapshot, Reply,
+    NotificationSettings, Op, PeerSnapshot, Reply, VoiceAudioStats,
 };
+use ovvc_media::call::CallId;
 use tokio::sync::{broadcast, watch};
 
 use crate::control_hub::{ControlHub, HubOutcome};
@@ -81,12 +90,31 @@ fn push_unique(list: &mut Vec<String>, value: String) {
     }
 }
 
+/// One running audio service and the last counters it reported.
+struct AudioCall {
+    handle: AudioHandle,
+    /// Distinguishes this service from a replacement on the same call key, so
+    /// a late `Stopped` or `Error` from the old thread cannot retire the new
+    /// one.
+    generation: u64,
+    last_stats: Option<VoiceAudioStats>,
+}
+
 pub struct Daemon {
     pub client: Arc<Client>,
+    /// The layered configuration this process started with.
+    pub config: Arc<ovvc_config::Config>,
     pub data_dir: PathBuf,
     pub socket: PathBuf,
     pub started_at: u64,
     pub events: broadcast::Sender<DaemonEvent>,
+    /// Audio service events, consumed by the audio pump.
+    audio_events: broadcast::Sender<AudioEventEnvelope>,
+    /// Audio services keyed by the call they carry.
+    audio: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), AudioCall>>,
+    /// Next audio service generation, so events can be matched to the thread
+    /// that produced them.
+    audio_generation: AtomicU64,
     network: Mutex<NetworkState>,
     control: tokio::sync::Mutex<ControlHub>,
     /// Event ids already raised as notifications, bounded so a resync does not
@@ -108,20 +136,26 @@ pub struct Daemon {
 impl Daemon {
     pub fn new(
         client: Arc<Client>,
+        config: Arc<ovvc_config::Config>,
         data_dir: PathBuf,
         socket: PathBuf,
         shutdown: watch::Sender<bool>,
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (audio_events, _) = broadcast::channel(EVENT_CAPACITY);
         let control = ControlHub::new(client.identity().clone());
         let settings = Arc::new(Mutex::new(settings::load(&data_dir)));
         let saved_network = Mutex::new(network_state::load(&data_dir));
         Self {
             client,
+            config,
             data_dir,
             socket,
             started_at: now_unix(),
             events,
+            audio_events,
+            audio: tokio::sync::Mutex::new(HashMap::new()),
+            audio_generation: AtomicU64::new(0),
             network: Mutex::new(NetworkState::default()),
             control: tokio::sync::Mutex::new(control),
             notifications: Mutex::new(NotificationFilter::new()),
@@ -427,6 +461,413 @@ impl Daemon {
         self.events.subscribe()
     }
 
+    // --- call audio ------------------------------------------------------
+
+    /// Subscribe to the audio services' media, speaking and stats events.
+    pub fn subscribe_audio(&self) -> broadcast::Receiver<AudioEventEnvelope> {
+        self.audio_events.subscribe()
+    }
+
+    /// Start the audio service for a call, idempotently.
+    ///
+    /// The service thread builds its own backend, which is required for the
+    /// `!Send` PipeWire backend. This function only stores the command handle;
+    /// the central pump turns the service's events into network traffic and
+    /// frontend events.
+    pub async fn start_audio(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    ) {
+        let mut audio = self.audio.lock().await;
+        if audio.contains_key(&(guild_id, channel_id)) {
+            return;
+        }
+
+        let settings = &self.config.audio;
+        let bitrate_kbps = ovvc_media::VoiceProfile::from_name(&settings.profile)
+            .map(ovvc_media::VoiceProfile::bitrate_kbps)
+            .unwrap_or(16);
+        let mut engine = EngineConfig {
+            sample_rate: settings.sample_rate,
+            frame_ms: settings.frame_ms,
+            bitrate_kbps,
+            jitter_depth: 3,
+            ..EngineConfig::default()
+        };
+        let pipelines = match &settings.pipeline {
+            Some(path) => match ovvc_audio::pipeline_config::load(path) {
+                Ok(pipelines) => pipelines,
+                Err(error) => {
+                    self.emit(DaemonEvent::Error {
+                        guild_id: Some(guild_id),
+                        message: format!(
+                            "could not load the audio pipeline from {}: {error}",
+                            path.display()
+                        ),
+                    });
+                    return;
+                }
+            },
+            None => ovvc_audio::default_pipelines(),
+        };
+        engine.capture_pipeline = pipelines.capture;
+        engine.playback_pipeline = pipelines.playback;
+
+        let backend = BackendKind::parse(&settings.backend).unwrap_or_default();
+        let generation = self.audio_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let config = AudioCallConfig {
+            guild_id,
+            channel_id,
+            call_id: CallId::for_channel(channel_id),
+            local_author: self.client.author_id(),
+            engine,
+            backend,
+            muted,
+            deafened,
+            push_to_talk,
+            events: self.audio_events.clone(),
+            generation,
+        };
+        match ovvc_audio::spawn(config) {
+            Ok((handle, _thread)) => {
+                audio.insert(
+                    (guild_id, channel_id),
+                    AudioCall {
+                        handle,
+                        generation,
+                        last_stats: None,
+                    },
+                );
+            }
+            Err(error) => self.emit(DaemonEvent::Error {
+                guild_id: Some(guild_id),
+                message: format!("could not start call audio: {error}"),
+            }),
+        }
+    }
+
+    /// Stop the audio service for a call, if one is running.
+    pub async fn stop_audio(&self, guild_id: GuildId, channel_id: ChannelId) {
+        let call = self.audio.lock().await.remove(&(guild_id, channel_id));
+        if let Some(call) = call {
+            let _ = call.handle.send(AudioCommand::Stop);
+        }
+    }
+
+    /// Stop every call running in a guild, for disconnect and leaving.
+    pub async fn stop_audio_guild(&self, guild_id: GuildId) {
+        let keys = self.audio_keys(guild_id).await;
+        for (guild_id, channel_id) in keys {
+            self.stop_audio(guild_id, channel_id).await;
+        }
+    }
+
+    /// Stop every audio service, for daemon shutdown.
+    pub async fn stop_all_audio(&self) {
+        let keys: Vec<(GuildId, ChannelId)> = self.audio.lock().await.keys().copied().collect();
+        for (guild_id, channel_id) in keys {
+            self.stop_audio(guild_id, channel_id).await;
+        }
+    }
+
+    async fn audio_keys(&self, guild_id: GuildId) -> Vec<(GuildId, ChannelId)> {
+        self.audio
+            .lock()
+            .await
+            .keys()
+            .filter(|(call_guild, _)| *call_guild == guild_id)
+            .copied()
+            .collect()
+    }
+
+    /// Pass new mute/deafen/push-to-talk gates to a running call.
+    async fn set_audio_state(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    ) {
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::SetState {
+                muted,
+                deafened,
+                push_to_talk,
+            });
+        }
+    }
+
+    /// Tell a running call whether the push-to-talk key is held.
+    async fn set_push_to_talk_held(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        held: bool,
+    ) {
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::PushToTalkHeld(held));
+        }
+    }
+
+    /// Whether the stored service for this call is the one that emitted an
+    /// event. A stale event from a stopped thread must be ignored, or a late
+    /// `Stopped` could retire the replacement service started by a rejoin.
+    async fn audio_generation_matches(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        generation: u64,
+    ) -> bool {
+        self.audio
+            .lock()
+            .await
+            .get(&(guild_id, channel_id))
+            .is_some_and(|call| call.generation == generation)
+    }
+
+    /// Remove the call's service if it is still `generation`, returning
+    /// whether it was removed.
+    async fn remove_audio_if_generation(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        generation: u64,
+    ) -> bool {
+        let mut audio = self.audio.lock().await;
+        if audio
+            .get(&(guild_id, channel_id))
+            .is_some_and(|call| call.generation == generation)
+        {
+            audio.remove(&(guild_id, channel_id));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handle one event from a call's audio service.
+    pub async fn handle_audio_event(&self, envelope: AudioEventEnvelope) {
+        let AudioEventEnvelope {
+            guild_id,
+            channel_id,
+            generation,
+            event,
+        } = envelope;
+        match event {
+            AudioEvent::Media(packet) => {
+                if self
+                    .audio_generation_matches(guild_id, channel_id, generation)
+                    .await
+                {
+                    self.forward_media(guild_id, channel_id, packet).await;
+                }
+            }
+            AudioEvent::Speaking(speaking) => {
+                if self
+                    .audio_generation_matches(guild_id, channel_id, generation)
+                    .await
+                {
+                    self.apply_local_speaking(guild_id, channel_id, speaking)
+                        .await;
+                }
+            }
+            AudioEvent::Stats(stats) => {
+                self.apply_audio_stats(guild_id, channel_id, generation, stats)
+                    .await;
+            }
+            AudioEvent::Error(message) => {
+                if self
+                    .remove_audio_if_generation(guild_id, channel_id, generation)
+                    .await
+                {
+                    self.emit(DaemonEvent::Error {
+                        guild_id: Some(guild_id),
+                        message,
+                    });
+                }
+            }
+            AudioEvent::Stopped => {
+                self.remove_audio_if_generation(guild_id, channel_id, generation)
+                    .await;
+            }
+        }
+    }
+
+    /// Send one captured packet to the other members of the call.
+    ///
+    /// The control hub is the source of truth for the roster, so a call that
+    /// has ended, or a snapshot that does not name any other member, simply
+    /// drops the packet rather than dialling a stale peer.
+    async fn forward_media(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: ovvc_media::MediaPacket,
+    ) {
+        let members = self.members(guild_id);
+        let snapshot = {
+            let mut hub = self.control.lock().await;
+            hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
+        };
+        let Some(call) = voice_call(&snapshot, channel_id) else {
+            return;
+        };
+        let local_author = self.client.author_id();
+        let authors: Vec<AuthorId> = call
+            .members
+            .iter()
+            .map(|member| member.author)
+            .filter(|author| *author != local_author)
+            .collect();
+        if authors.is_empty() {
+            return;
+        }
+        // A frame that cannot be sent is superseded by the next one, so the
+        // error is dropped rather than turned into a per-packet frontend event.
+        let _ = self
+            .client
+            .send_media(guild_id, channel_id, packet, &authors);
+    }
+
+    /// Publish the local speaking indicator when the detector changes.
+    ///
+    /// Only a change is signed and broadcast, so a steady microphone does not
+    /// flood the control session with identical frames.
+    async fn apply_local_speaking(&self, guild_id: GuildId, channel_id: ChannelId, speaking: bool) {
+        let local_author = self.client.author_id();
+        let members = self.members(guild_id);
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            let snapshot = hub.voice_snapshot(guild_id, channel_id, &members, now_ms());
+            let Some(mut state) = voice_call(&snapshot, channel_id).and_then(|call| {
+                call.members
+                    .iter()
+                    .find(|member| member.author == local_author)
+                    .map(|member| member.state)
+            }) else {
+                return;
+            };
+            if state.speaking == speaking {
+                return;
+            }
+            state.speaking = speaking;
+            hub.set_voice_state(guild_id, channel_id, &members, state, now_ms())
+        };
+        match outcome {
+            Ok(outcome) => self.broadcast_outcome(outcome),
+            Err(error) => self.emit(DaemonEvent::Error {
+                guild_id: Some(guild_id),
+                message: format!("could not publish the speaking state: {error}"),
+            }),
+        }
+    }
+
+    /// Store and publish one stats sample from a call's audio service.
+    async fn apply_audio_stats(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        generation: u64,
+        stats: AudioStats,
+    ) {
+        // The engine keeps a decoder per author it has ever heard, so its own
+        // `peers` counter cannot fall when a member leaves. Cap it by the live
+        // call roster, which keeps the value meaning "mixed streams" while
+        // letting it drop as members leave.
+        let roster_peers = self.voice_peer_count(guild_id, channel_id).await;
+        let peers = stats.peers.min(roster_peers);
+        let stats = VoiceAudioStats {
+            backend: stats.backend,
+            captured: stats.captured,
+            packets: stats.packets,
+            played: stats.played,
+            concealed: stats.concealed,
+            lost: stats.lost,
+            decode_errors: stats.decode_errors,
+            peers,
+            xruns: stats.xruns,
+            latency_ms: stats.latency_ms,
+            peak: stats.peak,
+            rms: stats.rms,
+        };
+        {
+            let mut audio = self.audio.lock().await;
+            let Some(call) = audio.get_mut(&(guild_id, channel_id)) else {
+                return;
+            };
+            if call.generation != generation {
+                // A stopped service's last sample must not overwrite the
+                // counters of the service that replaced it.
+                return;
+            }
+            call.last_stats = Some(stats.clone());
+        }
+        self.emit(DaemonEvent::VoiceAudio {
+            guild_id,
+            channel_id,
+            stats,
+        });
+    }
+
+    /// Other members named by the call's current voice snapshot.
+    async fn voice_peer_count(&self, guild_id: GuildId, channel_id: ChannelId) -> usize {
+        let local_author = self.client.author_id();
+        let members = self.members(guild_id);
+        let snapshot = {
+            let mut hub = self.control.lock().await;
+            hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
+        };
+        voice_call(&snapshot, channel_id)
+            .map(|call| {
+                call.members
+                    .iter()
+                    .filter(|member| member.author != local_author)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Accept a media frame from the network and hand it to the local engine.
+    async fn handle_incoming_media(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: ovvc_media::MediaPacket,
+        from: &str,
+    ) {
+        let members = self.client.list_members(guild_id).unwrap_or_default();
+        let Some(author) = author_for_peer(from, &members) else {
+            return;
+        };
+        // The transport proves who sent the frame; the packet's own author
+        // field is not trusted unless the two agree.
+        if author != packet.author {
+            return;
+        }
+        // A guild member outside the call cannot inject audio into it.
+        let authors: Vec<AuthorId> = members.iter().map(|member| member.author).collect();
+        let in_call = {
+            let mut hub = self.control.lock().await;
+            let snapshot = hub.voice_snapshot(guild_id, channel_id, &authors, now_ms());
+            voice_call(&snapshot, channel_id)
+                .is_some_and(|call| call.members.iter().any(|member| member.author == author))
+        };
+        if !in_call {
+            return;
+        }
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::Media(packet));
+        }
+    }
+
     // --- request dispatch ------------------------------------------------
 
     pub async fn dispatch(&self, op: Op) -> Result<Reply, IpcError> {
@@ -566,6 +1007,7 @@ impl Daemon {
                 self.client.list_direct_messages().map_err(to_ipc)?,
             )),
             Op::LeaveGuild { guild_id } => {
+                self.stop_audio_guild(guild_id).await;
                 self.client.leave_guild(guild_id).map_err(to_ipc)?;
                 self.client.disconnect(guild_id);
                 self.network
@@ -774,6 +1216,7 @@ impl Daemon {
                 Ok(Reply::Unit)
             }
             Op::Disconnect { guild_id } => {
+                self.stop_audio_guild(guild_id).await;
                 self.client.disconnect(guild_id);
                 self.network
                     .lock()
@@ -870,6 +1313,142 @@ impl Daemon {
                 self.broadcast_outcome(outcome);
                 Ok(Reply::Control(snapshot))
             }
+            Op::VoiceJoin {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                let members = self.members(guild_id);
+                let outcome = {
+                    let mut hub = self.control.lock().await;
+                    hub.voice_join(
+                        guild_id,
+                        channel_id,
+                        &members,
+                        muted,
+                        deafened,
+                        push_to_talk,
+                        now_ms(),
+                    )
+                    .map_err(control_error)?
+                };
+                let snapshot = voice_call(&outcome.snapshot, channel_id);
+                self.broadcast_outcome(outcome);
+                // The call now exists locally, so start capturing and playing
+                // even if the only member is this one.
+                self.start_audio(
+                    guild_id,
+                    channel_id,
+                    muted,
+                    deafened,
+                    push_to_talk,
+                )
+                .await;
+                // The roster join already carries these flags, but the audio
+                // engine starts with them off. Apply them to the new service
+                // (or an existing one, since start_audio is idempotent) so a
+                // member who was muted, deafened or on push-to-talk before
+                // this call does not transmit or play until they change it.
+                self.set_audio_state(guild_id, channel_id, muted, deafened, push_to_talk)
+                    .await;
+                Ok(Reply::Voice(snapshot))
+            }
+            Op::VoiceLeave {
+                guild_id,
+                channel_id,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                let members = self.members(guild_id);
+                let outcome = {
+                    let mut hub = self.control.lock().await;
+                    hub.voice_leave(guild_id, channel_id, &members, now_ms())
+                        .map_err(control_error)?
+                };
+                let snapshot = voice_call(&outcome.snapshot, channel_id);
+                self.broadcast_outcome(outcome);
+                self.stop_audio(guild_id, channel_id).await;
+                Ok(Reply::Voice(snapshot))
+            }
+            Op::SetVoiceState {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+                speaking,
+                video,
+                screen_share,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                let members = self.members(guild_id);
+                let state = ovvc_control::VoiceMemberState {
+                    muted,
+                    deafened,
+                    push_to_talk,
+                    speaking,
+                    video,
+                    screen_share,
+                };
+                let outcome = {
+                    let mut hub = self.control.lock().await;
+                    hub.set_voice_state(guild_id, channel_id, &members, state, now_ms())
+                        .map_err(control_error)?
+                };
+                let snapshot = voice_call(&outcome.snapshot, channel_id);
+                self.broadcast_outcome(outcome);
+                self.set_audio_state(guild_id, channel_id, muted, deafened, push_to_talk)
+                    .await;
+                Ok(Reply::Voice(snapshot))
+            }
+            Op::SetPushToTalkHeld {
+                guild_id,
+                channel_id,
+                held,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                self.set_push_to_talk_held(guild_id, channel_id, held)
+                    .await;
+                Ok(Reply::Unit)
+            }
+            Op::VoiceSnapshot {
+                guild_id,
+                channel_id,
+            } => {
+                // A text channel never carries a call; report that rather than
+                // creating a session for it.
+                if !self.is_voice_channel(guild_id, channel_id).unwrap_or(false) {
+                    return Ok(Reply::Voice(None));
+                }
+                let members = self.members(guild_id);
+                let snapshot = {
+                    let mut hub = self.control.lock().await;
+                    hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
+                };
+                Ok(Reply::Voice(voice_call(&snapshot, channel_id)))
+            }
+            Op::VoiceAudio {
+                guild_id,
+                channel_id,
+            } => {
+                let stats = self
+                    .audio
+                    .lock()
+                    .await
+                    .get(&(guild_id, channel_id))
+                    .and_then(|call| call.last_stats.clone());
+                Ok(Reply::VoiceAudio(stats))
+            }
             Op::ShutdownDaemon => Ok(Reply::Unit),
         }
     }
@@ -928,6 +1507,22 @@ impl Daemon {
             .into_iter()
             .map(|member| member.author)
             .collect()
+    }
+
+    /// Whether `channel_id` is a voice channel in this guild. Voice ops refuse
+    /// a text channel rather than creating a control session that can never
+    /// carry audio.
+    fn is_voice_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Result<bool, IpcError> {
+        Ok(self
+            .client
+            .list_channel_views(guild_id)
+            .map_err(to_ipc)?
+            .into_iter()
+            .any(|view| view.id == channel_id && view.kind == ChannelKind::Voice))
     }
 
     pub fn connection_state(&self, guild_id: GuildId) -> ConnectionStateDto {
@@ -1070,6 +1665,15 @@ impl Daemon {
             ClientEvent::Control { guild_id, frame } => {
                 self.apply_remote_control(guild_id, frame).await;
             }
+            ClientEvent::Media {
+                guild_id,
+                channel_id,
+                packet,
+                from,
+            } => {
+                self.handle_incoming_media(guild_id, channel_id, packet, &from)
+                    .await;
+            }
             ClientEvent::LookingUp { .. } | ClientEvent::PeerFound { .. } => {}
             ClientEvent::LookupFailed {
                 guild_id,
@@ -1166,6 +1770,26 @@ impl Daemon {
     }
 
     async fn apply_remote_control(&self, guild_id: GuildId, frame: ControlFrame) {
+        // Voice frames must name an existing voice channel in this guild and
+        // travel on that channel's derived session. The session layer also
+        // binds the two, but rejecting here avoids creating a session for a
+        // channel id that does not exist.
+        if let Some(channel_id) = frame.kind.voice_channel() {
+            if SessionId::for_voice_channel(guild_id, channel_id) != frame.session_id {
+                self.emit(DaemonEvent::Error {
+                    guild_id: Some(guild_id),
+                    message: "rejected voice control frame on the wrong session".to_string(),
+                });
+                return;
+            }
+            if !self.is_voice_channel(guild_id, channel_id).unwrap_or(false) {
+                self.emit(DaemonEvent::Error {
+                    guild_id: Some(guild_id),
+                    message: "rejected voice control frame for a non-voice channel".to_string(),
+                });
+                return;
+            }
+        }
         let members = self.members(guild_id);
         let outcome = {
             let mut hub = self.control.lock().await;
@@ -1182,9 +1806,53 @@ impl Daemon {
 
     pub async fn expire_control(&self) {
         let now = now_ms();
-        let mut hub = self.control.lock().await;
-        for event in hub.expire(now) {
-            self.emit(event);
+        {
+            let mut hub = self.control.lock().await;
+            // Renew the local heartbeats first: the lease and the member
+            // last-seen stamps must be current before the expiry pass
+            // considers dropping anything. A call with no user input then
+            // stays up indefinitely.
+            match hub.heartbeat(now) {
+                Ok(outgoing) => {
+                    for frame in outgoing {
+                        self.client.broadcast_control(&frame);
+                    }
+                }
+                Err(error) => {
+                    self.emit(DaemonEvent::Error {
+                        guild_id: None,
+                        message: format!("could not sign control heartbeat: {error}"),
+                    });
+                }
+            }
+            for event in hub.expire(now) {
+                self.emit(event);
+            }
+        }
+        // A member lease can expire while the daemon still has an audio
+        // service running for that call. The snapshot, not the engine, decides
+        // whether this identity is still a member.
+        self.reconcile_audio(now).await;
+    }
+
+    /// Stop audio services whose call no longer contains the local author.
+    async fn reconcile_audio(&self, now: u64) {
+        let keys: Vec<(GuildId, ChannelId)> = self.audio.lock().await.keys().copied().collect();
+        let local_author = self.client.author_id();
+        for (guild_id, channel_id) in keys {
+            let members = self.members(guild_id);
+            let snapshot = {
+                let mut hub = self.control.lock().await;
+                hub.voice_snapshot(guild_id, channel_id, &members, now)
+            };
+            let still_in_call = voice_call(&snapshot, channel_id).is_some_and(|call| {
+                call.members
+                    .iter()
+                    .any(|member| member.author == local_author)
+            });
+            if !still_in_call {
+                self.stop_audio(guild_id, channel_id).await;
+            }
         }
     }
 
@@ -1196,6 +1864,17 @@ impl Daemon {
             self.client.broadcast_control(&frame);
         }
     }
+}
+
+fn voice_call(
+    snapshot: &ovvc_control::ControlSnapshot,
+    channel_id: ChannelId,
+) -> Option<ovvc_control::VoiceSnapshot> {
+    snapshot
+        .voice
+        .iter()
+        .find(|call| call.channel_id == channel_id)
+        .cloned()
 }
 
 fn search_hit(guild_id: GuildId, hit: CoreSearchHit) -> Option<ovvc_ipc::SearchHit> {
@@ -1281,4 +1960,162 @@ fn to_ipc(error: ClientError) -> IpcError {
 
 fn control_error(error: ovvc_control::ControlError) -> IpcError {
     IpcError::invalid(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::watch;
+
+    fn test_daemon(dir: &std::path::Path) -> Daemon {
+        let client = Arc::new(Client::open_local(dir).expect("in-process client"));
+        let config = ovvc_config::Config::default();
+        let (shutdown, _) = watch::channel(false);
+        Daemon::new(
+            client,
+            Arc::new(config),
+            dir.to_path_buf(),
+            dir.join("daemon.sock"),
+            shutdown,
+        )
+    }
+
+    fn voice_call(daemon: &Daemon) -> (GuildId, ChannelId) {
+        let guild = daemon.client.create_guild("audio-test").expect("guild");
+        let channel = daemon
+            .client
+            .create_channel_in(guild.id, "standup", ChannelKind::Voice, None)
+            .expect("voice channel");
+        (guild.id, channel.id)
+    }
+
+    async fn start(daemon: &Daemon) -> (GuildId, ChannelId, u64) {
+        let (guild_id, channel_id) = voice_call(daemon);
+        daemon
+            .start_audio(guild_id, channel_id, false, false, false)
+            .await;
+        let generation = daemon
+            .audio
+            .lock()
+            .await
+            .get(&(guild_id, channel_id))
+            .expect("the audio service was not stored")
+            .generation;
+        (guild_id, channel_id, generation)
+    }
+
+    #[tokio::test]
+    async fn a_stale_stopped_event_does_not_remove_a_replacement_service() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id, generation) = start(&daemon).await;
+
+        // A late Stopped from a service that has already been replaced must
+        // leave the live entry alone.
+        daemon
+            .handle_audio_event(AudioEventEnvelope {
+                guild_id,
+                channel_id,
+                generation: generation.wrapping_add(1),
+                event: AudioEvent::Stopped,
+            })
+            .await;
+        assert!(
+            daemon.audio.lock().await.contains_key(&(guild_id, channel_id)),
+            "a stale Stopped retired the live service"
+        );
+
+        daemon
+            .handle_audio_event(AudioEventEnvelope {
+                guild_id,
+                channel_id,
+                generation,
+                event: AudioEvent::Stopped,
+            })
+            .await;
+        assert!(
+            !daemon.audio.lock().await.contains_key(&(guild_id, channel_id)),
+            "the matching Stopped did not retire the service"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_event_removes_the_dead_service_and_clears_its_stats() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id, generation) = start(&daemon).await;
+
+        daemon
+            .handle_audio_event(AudioEventEnvelope {
+                guild_id,
+                channel_id,
+                generation,
+                event: AudioEvent::Error("device unplugged".to_string()),
+            })
+            .await;
+
+        assert!(
+            !daemon.audio.lock().await.contains_key(&(guild_id, channel_id)),
+            "an error left a handle to the exited service in the map"
+        );
+        assert!(
+            daemon
+                .audio
+                .lock()
+                .await
+                .get(&(guild_id, channel_id))
+                .is_none(),
+            "the old stats must not outlive the service"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_stats_event_does_not_overwrite_the_new_service() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id, generation) = start(&daemon).await;
+
+        let stats = |captured: u64| AudioStats {
+            backend: "null".to_string(),
+            captured,
+            packets: captured,
+            played: 0,
+            concealed: 0,
+            lost: 0,
+            decode_errors: 0,
+            peers: 0,
+            xruns: 0,
+            latency_ms: 20,
+            peak: 0,
+            rms: 0.0,
+        };
+        daemon
+            .handle_audio_event(AudioEventEnvelope {
+                guild_id,
+                channel_id,
+                generation,
+                event: AudioEvent::Stats(stats(10)),
+            })
+            .await;
+        daemon
+            .handle_audio_event(AudioEventEnvelope {
+                guild_id,
+                channel_id,
+                generation: generation.wrapping_add(1),
+                event: AudioEvent::Stats(stats(99)),
+            })
+            .await;
+
+        let stored = daemon
+            .audio
+            .lock()
+            .await
+            .get(&(guild_id, channel_id))
+            .and_then(|call| call.last_stats.clone())
+            .expect("stats");
+        assert_eq!(
+            stored.captured, 10,
+            "a stale stats event replaced the live counters"
+        );
+    }
 }

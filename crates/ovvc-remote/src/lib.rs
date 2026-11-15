@@ -22,11 +22,11 @@ use ovvc_client::{
     GuildMeta, Invite, MemberInfo, MemberProfile, Multiaddr, NetworkOptions, PeerId, QuietHours,
     SignedEvent, SyncCursor,
 };
-use ovvc_control::{PresenceStatus, SessionId};
+use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::CoreError;
 use ovvc_ipc::{
     DaemonClient, DaemonEvent, DaemonStatusDto, ErrorKind, NotificationSettings, Op, Reply,
-    default_socket_path, read_daemon_info,
+    VoiceAudioStats, default_socket_path, read_daemon_info,
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -87,6 +87,50 @@ pub trait Frontend: Send + Sync + 'static {
     ) -> ClientResult<()>;
     /// Publish this identity's presence to the guild's control session.
     fn set_presence(&self, guild_id: GuildId, status: PresenceStatus) -> ClientResult<()>;
+    /// Join the voice call on `channel` and return the call after the join.
+    fn voice_join(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    ) -> ClientResult<VoiceSnapshot>;
+    /// Leave a voice call, returning the call after the departure (`None` when
+    /// the person who left was the last member).
+    fn voice_leave(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<VoiceSnapshot>>;
+    /// Publish this identity's audio/video flags in a call.
+    fn set_voice_state(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        state: VoiceMemberState,
+    ) -> ClientResult<VoiceSnapshot>;
+    /// Tell the local audio service whether the push-to-talk key is held.
+    fn set_push_to_talk_held(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        held: bool,
+    ) -> ClientResult<()>;
+    /// The current call, or `None` when nobody is in the channel.
+    fn voice_snapshot(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<VoiceSnapshot>>;
+    /// The local audio engine's counters for this daemon's call on `channel`,
+    /// or `None` when no audio service is running for it. Only the daemon can
+    /// answer this, because only it owns the device.
+    fn voice_audio(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<VoiceAudioStats>>;
     fn notification_settings(&self) -> ClientResult<NotificationSettings>;
     /// Change one preference through the daemon, so another frontend's save
     /// cannot replace the rest of the file with a stale copy.
@@ -307,6 +351,59 @@ impl Frontend for RemoteClient {
 
     fn set_presence(&self, guild_id: GuildId, status: PresenceStatus) -> ClientResult<()> {
         RemoteClient::set_presence(self, guild_id, status)
+    }
+
+    fn voice_join(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    ) -> ClientResult<VoiceSnapshot> {
+        RemoteClient::voice_join(self, guild_id, channel_id, muted, deafened, push_to_talk)
+    }
+
+    fn voice_leave(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<VoiceSnapshot>> {
+        RemoteClient::voice_leave(self, guild_id, channel_id)
+    }
+
+    fn set_voice_state(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        state: VoiceMemberState,
+    ) -> ClientResult<VoiceSnapshot> {
+        RemoteClient::set_voice_state(self, guild_id, channel_id, state)
+    }
+
+    fn set_push_to_talk_held(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        held: bool,
+    ) -> ClientResult<()> {
+        RemoteClient::set_push_to_talk_held(self, guild_id, channel_id, held)
+    }
+
+    fn voice_snapshot(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<VoiceSnapshot>> {
+        RemoteClient::voice_snapshot(self, guild_id, channel_id)
+    }
+
+    fn voice_audio(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<VoiceAudioStats>> {
+        RemoteClient::voice_audio(self, guild_id, channel_id)
     }
 
     fn notification_settings(&self) -> ClientResult<NotificationSettings> {
@@ -660,6 +757,77 @@ impl Frontend for Client {
         )))
     }
 
+    fn voice_join(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    ) -> ClientResult<VoiceSnapshot> {
+        let _ = (guild_id, channel_id, muted, deafened, push_to_talk);
+        Err(ClientError::Network(anyhow!(
+            "voice calls need a daemon control session; attach through ovvc-remote"
+        )))
+    }
+
+    fn voice_leave(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<VoiceSnapshot>> {
+        let _ = (guild_id, channel_id);
+        Err(ClientError::Network(anyhow!(
+            "voice calls need a daemon control session; attach through ovvc-remote"
+        )))
+    }
+
+    fn set_voice_state(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        state: VoiceMemberState,
+    ) -> ClientResult<VoiceSnapshot> {
+        let _ = (guild_id, channel_id, state);
+        Err(ClientError::Network(anyhow!(
+            "voice calls need a daemon control session; attach through ovvc-remote"
+        )))
+    }
+
+    fn set_push_to_talk_held(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        held: bool,
+    ) -> ClientResult<()> {
+        let _ = (guild_id, channel_id, held);
+        Err(ClientError::Network(anyhow!(
+            "voice calls need a daemon control session; attach through ovvc-remote"
+        )))
+    }
+
+    fn voice_snapshot(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<VoiceSnapshot>> {
+        let _ = (guild_id, channel_id);
+        Err(ClientError::Network(anyhow!(
+            "voice calls need a daemon control session; attach through ovvc-remote"
+        )))
+    }
+
+    fn voice_audio(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<VoiceAudioStats>> {
+        let _ = (guild_id, channel_id);
+        Err(ClientError::Network(anyhow!(
+            "call audio needs the daemon's audio service; attach through ovvc-remote"
+        )))
+    }
+
     fn notification_settings(&self) -> ClientResult<NotificationSettings> {
         Ok(Client::notification_settings(self))
     }
@@ -926,6 +1094,13 @@ pub struct ConnectOptions {
     /// Override socket discovery. By default the record in `daemon.json` is
     /// used, falling back to the per-user runtime path.
     pub socket: Option<PathBuf>,
+    /// Configuration file handed to a daemon this frontend spawns. Without
+    /// this, `--config` on the frontend would be lost the moment it started
+    /// the daemon, and the daemon would read the user config instead.
+    pub config: Option<PathBuf>,
+    /// Named configuration profile handed to a spawned daemon, for the same
+    /// reason as `config`.
+    pub profile: Option<String>,
     /// How long to wait for the handshake.
     pub timeout: Duration,
 }
@@ -936,6 +1111,8 @@ impl Default for ConnectOptions {
             spawn_daemon: true,
             online: false,
             socket: None,
+            config: None,
+            profile: None,
             timeout: Duration::from_secs(10),
         }
     }
@@ -966,7 +1143,13 @@ impl RemoteClient {
             .unwrap_or_else(|| resolve_socket(&data_dir));
 
         if options.spawn_daemon && !socket_ready(&socket, Duration::from_millis(600)) {
-            spawn_daemon(&data_dir, &socket, options.online);
+            spawn_daemon(
+                &data_dir,
+                &socket,
+                options.online,
+                options.config.as_deref(),
+                options.profile.as_deref(),
+            );
         }
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1118,7 +1301,9 @@ impl RemoteClient {
             .or_else(|| channels.first())
             .cloned()
             .ok_or_else(|| {
-                ClientError::Core(CoreError::NotFound(format!("channel in commune {guild_id}")))
+                ClientError::Core(CoreError::NotFound(format!(
+                    "channel in commune {guild_id}"
+                )))
             })
     }
 
@@ -1261,6 +1446,102 @@ impl RemoteClient {
         self.expect_unit(Op::SetPresence { guild_id, status })
     }
 
+    pub fn voice_join(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    ) -> ClientResult<VoiceSnapshot> {
+        match self.call(Op::VoiceJoin {
+            guild_id,
+            channel_id,
+            muted,
+            deafened,
+            push_to_talk,
+        })? {
+            Reply::Voice(Some(snapshot)) => Ok(snapshot),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn voice_leave(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<VoiceSnapshot>> {
+        match self.call(Op::VoiceLeave {
+            guild_id,
+            channel_id,
+        })? {
+            Reply::Voice(snapshot) => Ok(snapshot),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn set_voice_state(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        state: VoiceMemberState,
+    ) -> ClientResult<VoiceSnapshot> {
+        match self.call(Op::SetVoiceState {
+            guild_id,
+            channel_id,
+            muted: state.muted,
+            deafened: state.deafened,
+            push_to_talk: state.push_to_talk,
+            speaking: state.speaking,
+            video: state.video,
+            screen_share: state.screen_share,
+        })? {
+            Reply::Voice(Some(snapshot)) => Ok(snapshot),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn set_push_to_talk_held(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        held: bool,
+    ) -> ClientResult<()> {
+        self.expect_unit(Op::SetPushToTalkHeld {
+            guild_id,
+            channel_id,
+            held,
+        })
+    }
+
+    pub fn voice_snapshot(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<VoiceSnapshot>> {
+        match self.call(Op::VoiceSnapshot {
+            guild_id,
+            channel_id,
+        })? {
+            Reply::Voice(snapshot) => Ok(snapshot),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn voice_audio(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<Option<VoiceAudioStats>> {
+        match self.call(Op::VoiceAudio {
+            guild_id,
+            channel_id,
+        })? {
+            Reply::VoiceAudio(stats) => Ok(stats),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub fn notification_settings(&self) -> ClientResult<NotificationSettings> {
         match self.call(Op::NotificationSettings)? {
             Reply::NotificationSettings(settings) => Ok(settings),
@@ -1377,11 +1658,7 @@ impl RemoteClient {
         }
     }
 
-    pub fn open_direct_message(
-        &self,
-        context: GuildId,
-        peer: AuthorId,
-    ) -> ClientResult<GuildMeta> {
+    pub fn open_direct_message(&self, context: GuildId, peer: AuthorId) -> ClientResult<GuildMeta> {
         match self.call(Op::OpenDirectMessage { context, peer })? {
             Reply::GuildCreated(guild) => Ok(guild),
             other => Err(unexpected(other)),
@@ -1776,7 +2053,18 @@ fn socket_ready(socket: &Path, timeout: Duration) -> bool {
 }
 
 /// Start the sibling daemon binary, then wait for its socket.
-fn spawn_daemon(data_dir: &Path, socket: &Path, online: bool) {
+///
+/// The frontend's `--config` and `--profile` are forwarded, so a daemon this
+/// process starts reads the same configuration the frontend did. The socket
+/// and data directory are always passed explicitly, because the frontend may
+/// have chosen them from that same configuration.
+fn spawn_daemon(
+    data_dir: &Path,
+    socket: &Path,
+    online: bool,
+    config: Option<&Path>,
+    profile: Option<&str>,
+) {
     let binary = daemon_binary();
     let mut command = std::process::Command::new(&binary);
     command
@@ -1786,6 +2074,12 @@ fn spawn_daemon(data_dir: &Path, socket: &Path, online: bool) {
         .arg(socket);
     if online {
         command.arg("--online");
+    }
+    if let Some(config) = config {
+        command.arg("--config").arg(config);
+    }
+    if let Some(profile) = profile {
+        command.arg("--profile").arg(profile);
     }
     let _ = command
         .stdin(std::process::Stdio::null())
@@ -1882,6 +2176,26 @@ fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
             guild_id,
             channel_id,
             author,
+        },
+        DaemonEvent::Voice {
+            guild_id,
+            channel_id,
+            change,
+            snapshot,
+        } => ClientEvent::Voice {
+            guild_id,
+            channel_id,
+            change,
+            snapshot,
+        },
+        DaemonEvent::VoiceAudio {
+            guild_id,
+            channel_id,
+            stats,
+        } => ClientEvent::VoiceAudio {
+            guild_id,
+            channel_id,
+            stats,
         },
         DaemonEvent::Error { guild_id, message } => ClientEvent::Error { guild_id, message },
         DaemonEvent::Connected { .. }

@@ -8,17 +8,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use ovvc_control::{ControlSnapshot, PresenceStatus, SessionId};
+use ovvc_control::{ControlSnapshot, PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, DirectConversation,
-    EventId, EventKind, GuildId, GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS,
-    MAX_PROFILE_LINK_BYTES, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile,
-    NotificationSettings, QuietHours, SignedEvent, SyncCursor, TimelineEntry, parse_mentions,
-    timeline,
+    EventId, EventKind, GuildId, GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
+    MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, NotificationSettings,
+    QuietHours, SignedEvent, SyncCursor, TimelineEntry, parse_mentions, timeline,
 };
 use ovvc_ipc::{
     ConnectionState, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError,
-    NotificationReason, Op, PeerSnapshot, Reply, SearchHit,
+    NotificationReason, Op, PeerSnapshot, Reply, SearchHit, VoiceAudioStats,
 };
 
 /// Which request a reply belongs to. The daemon allows several requests in
@@ -78,6 +77,24 @@ pub enum RequestTag {
     /// Open or reopen a direct conversation with `peer`.
     OpenDirectMessage {
         peer: AuthorId,
+    },
+    /// Join, leave, or change the local flags of a voice call.
+    VoiceJoin {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    VoiceLeave {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    SetVoiceState {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// The daemon's audio counters for a call, sampled once a second.
+    VoiceAudio {
+        guild_id: GuildId,
+        channel_id: ChannelId,
     },
     /// Every direct conversation in the local store.
     DirectMessages,
@@ -233,6 +250,28 @@ pub enum Action {
         guild_id: GuildId,
         session_id: SessionId,
         display_name: String,
+    },
+    /// Join a voice channel's call.
+    VoiceJoin {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    },
+    /// Hang up the local member's call.
+    VoiceLeave {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// Publish the local member's three call flags. When this window is not in
+    /// that call, the flags are only remembered for the next join.
+    SetVoiceState {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
     },
     SetDisplayName {
         guild_id: GuildId,
@@ -408,6 +447,85 @@ impl Default for PrivacyPrefs {
     }
 }
 
+/// The window's voice state: the call it is in, the snapshot per channel, the
+/// audio counters for the local member, and the three flags it publishes.
+///
+/// The daemon owns the call. This only mirrors what the control snapshot and
+/// the `Voice`/`VoiceAudio` events last reported, so a stale window can always
+/// be corrected by the next event.
+#[derive(Debug, Default)]
+pub struct VoiceUi {
+    /// The guild and channel of the call the local member joined, if any.
+    pub guild: Option<GuildId>,
+    pub channel: Option<ChannelId>,
+    /// The latest call snapshot per channel in the selected guild. Calls the
+    /// local member is not in are kept too, so a selected voice channel can
+    /// show its roster and a JOIN button.
+    pub snapshots: HashMap<ChannelId, VoiceSnapshot>,
+    /// The daemon's counters for the local member's audio device.
+    pub audio: Option<VoiceAudioStats>,
+    pub muted: bool,
+    pub deafened: bool,
+    pub push_to_talk: bool,
+}
+
+impl VoiceUi {
+    pub fn joined(&self) -> bool {
+        self.channel.is_some()
+    }
+
+    /// Forget the local call. Cached snapshots stay so a channel still shows
+    /// the people who remained after this member left.
+    pub fn clear_call(&mut self) {
+        self.guild = None;
+        self.channel = None;
+        self.audio = None;
+    }
+
+    /// Forget the local call and every cached snapshot, for a guild switch.
+    pub fn clear_all(&mut self) {
+        self.clear_call();
+        self.snapshots.clear();
+    }
+
+    /// Merge a control snapshot's voice entries into the cache.
+    ///
+    /// The daemon keeps a separate control session per voice channel, so a
+    /// snapshot normally carries one call, and the guild session carries none.
+    /// A snapshot therefore adds or refreshes calls but never clears the rest,
+    /// and an ended call is removed by its `Voice` event instead.
+    pub fn apply_control(&mut self, calls: &[VoiceSnapshot]) {
+        for call in calls {
+            self.snapshots.insert(call.channel_id, call.clone());
+        }
+    }
+
+    /// The last state this window read for the local member, used to preserve
+    /// speaking, video and screen share when only one flag changes.
+    pub fn local_state(&self, author: AuthorId) -> VoiceMemberState {
+        self.channel
+            .and_then(|channel| self.snapshots.get(&channel))
+            .and_then(|snapshot| {
+                snapshot
+                    .members
+                    .iter()
+                    .find(|member| member.author == author)
+                    .map(|member| member.state)
+            })
+            .unwrap_or_default()
+    }
+
+    /// The full member state to publish, keeping flags the GUI does not own.
+    pub fn member_state(&self, previous: VoiceMemberState) -> VoiceMemberState {
+        VoiceMemberState {
+            muted: self.muted,
+            deafened: self.deafened,
+            push_to_talk: self.push_to_talk,
+            ..previous
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AppState {
     pub connected: bool,
@@ -479,6 +597,8 @@ pub struct AppState {
     pub typing: HashMap<(ChannelId, AuthorId), u64>,
     pub presence: HashMap<AuthorId, PresenceStatus>,
     pub control: Option<ControlSnapshot>,
+    /// The selected guild's voice calls and this window's local call state.
+    pub voice: VoiceUi,
     pub session_id: Option<SessionId>,
     pub connection: Option<ConnectionStateDto>,
     /// The guild the daemon last reported as networked, kept across a guild
@@ -675,6 +795,18 @@ impl AppState {
         self.channels
             .iter()
             .find(|channel| channel.id == channel_id)
+    }
+
+    /// The live call snapshot for the selected channel, from either a `Voice`
+    /// event or the control snapshot's voice entries.
+    pub fn selected_voice_call(&self) -> Option<&VoiceSnapshot> {
+        self.selected_channel
+            .and_then(|channel| self.voice.snapshots.get(&channel))
+    }
+
+    /// Whether this window's joined call is the channel currently on screen.
+    pub fn voice_joined_here(&self) -> bool {
+        self.selected_channel.is_some() && self.voice.channel == self.selected_channel
     }
 
     /// Channels at the root of the sidebar, in display order.
@@ -1095,6 +1227,7 @@ impl AppState {
                 });
                 if keep.is_none() {
                     self.selected_guild = guilds.first().map(|guild| guild.id);
+                    self.voice.clear_all();
                     self.channels.clear();
                     self.members.clear();
                     self.selected_channel = None;
@@ -1402,7 +1535,8 @@ impl AppState {
                     .iter()
                     .map(|conversation| conversation.guild.id)
                     .collect();
-                self.dm_unread.retain(|guild_id, _| listed.contains(guild_id));
+                self.dm_unread
+                    .retain(|guild_id, _| listed.contains(guild_id));
                 self.direct_messages = guilds;
             }
             (RequestTag::DmUnread(guild_id), Reply::Unread(counts))
@@ -1412,6 +1546,94 @@ impl AppState {
                 // this one only badges a row in another conversation, so a
                 // stale answer cannot clear the open channel's marker.
                 self.dm_unread.insert(guild_id, counts.values().sum());
+            }
+            (
+                RequestTag::VoiceJoin {
+                    guild_id,
+                    channel_id,
+                },
+                Reply::Voice(snapshot),
+            ) => {
+                if self.selected_guild == Some(guild_id) {
+                    match snapshot {
+                        Some(snapshot) => {
+                            self.voice.guild = Some(guild_id);
+                            self.voice.channel = Some(channel_id);
+                            // Fresh call, so the previous service's counters
+                            // would describe a device that is already gone.
+                            self.voice.audio = None;
+                            self.voice.snapshots.insert(channel_id, snapshot);
+                        }
+                        None => {
+                            self.voice.snapshots.remove(&channel_id);
+                        }
+                    }
+                }
+            }
+            (
+                RequestTag::VoiceLeave {
+                    guild_id,
+                    channel_id,
+                },
+                Reply::Voice(snapshot),
+            ) => {
+                // A leave sent on the way out of a guild can answer after the
+                // new guild's snapshot has replaced the cache, so ignore it
+                // when that guild is no longer on screen.
+                if self.selected_guild == Some(guild_id) {
+                    if self.voice.guild == Some(guild_id) && self.voice.channel == Some(channel_id)
+                    {
+                        self.voice.clear_call();
+                    }
+                    match snapshot {
+                        Some(snapshot) => {
+                            self.voice.snapshots.insert(channel_id, snapshot);
+                        }
+                        None => {
+                            self.voice.snapshots.remove(&channel_id);
+                        }
+                    }
+                }
+            }
+            (
+                RequestTag::SetVoiceState {
+                    guild_id,
+                    channel_id,
+                },
+                Reply::Voice(snapshot),
+            ) => {
+                // The window may have moved on before the daemon answered; the
+                // snapshot belongs to a guild that is no longer on screen.
+                if self.selected_guild == Some(guild_id) {
+                    match snapshot {
+                        Some(snapshot) if snapshot.members.is_empty() => {
+                            self.voice.snapshots.remove(&channel_id);
+                            if self.voice.channel == Some(channel_id) {
+                                self.voice.clear_call();
+                            }
+                        }
+                        Some(snapshot) => {
+                            self.voice.snapshots.insert(channel_id, snapshot);
+                        }
+                        None => {
+                            self.voice.snapshots.remove(&channel_id);
+                            if self.voice.channel == Some(channel_id) {
+                                self.voice.clear_call();
+                            }
+                        }
+                    }
+                }
+            }
+            (
+                RequestTag::VoiceAudio {
+                    guild_id,
+                    channel_id,
+                },
+                Reply::VoiceAudio(stats),
+            ) if self.selected_guild == Some(guild_id)
+                && self.voice.channel == Some(channel_id) =>
+            {
+                self.voice.audio = stats;
             }
             _ => {}
         }
@@ -1561,6 +1783,8 @@ impl AppState {
                 self.profile_loading = false;
                 self.profile_saving = false;
                 self.dm_opening = None;
+                // The call lived in the daemon that just went away.
+                self.voice.clear_all();
                 self.daemon_error = Some(reason);
             }
             DaemonEvent::Event {
@@ -1597,9 +1821,20 @@ impl AppState {
                 }
             }
             DaemonEvent::ControlState { guild_id, snapshot } => {
+                let voices = snapshot.voice.clone();
                 if self.selected_guild == Some(guild_id) {
-                    self.session_id = Some(snapshot.session_id);
-                    self.control = Some(snapshot);
+                    // Voice calls live in their own per-channel sessions, and
+                    // the daemon emits a `ControlState` for those too. Only the
+                    // guild session's snapshot may replace the roster and
+                    // session id this window tracks.
+                    if snapshot.session_id == SessionId::for_guild(guild_id) {
+                        self.session_id = Some(snapshot.session_id);
+                        self.control = Some(snapshot);
+                    }
+                    // The voice session's snapshot is the call state for its
+                    // channel, so it can fill the panel before the first
+                    // per-channel `Voice` event.
+                    self.voice.apply_control(&voices);
                 }
             }
             DaemonEvent::Listening { guild_id, address } => {
@@ -1652,6 +1887,57 @@ impl AppState {
                 self.update_connection(guild_id, |connection| {
                     connection.peers.retain(|item| item.peer != peer);
                 });
+            }
+            DaemonEvent::Voice {
+                guild_id,
+                channel_id,
+                snapshot,
+                ..
+            } => {
+                // Another guild's call cannot belong to this window; the
+                // selected guild's snapshot fills in when it is selected.
+                if self.selected_guild == Some(guild_id) {
+                    match snapshot {
+                        Some(snapshot) if snapshot.members.is_empty() => {
+                            self.voice.snapshots.remove(&channel_id);
+                            if self.voice.channel == Some(channel_id) {
+                                self.voice.clear_call();
+                            }
+                        }
+                        Some(snapshot) => {
+                            let contains_local = self.identity.is_some_and(|author| {
+                                snapshot
+                                    .members
+                                    .iter()
+                                    .any(|member| member.author == author)
+                            });
+                            self.voice.snapshots.insert(channel_id, snapshot);
+                            // The daemon timed this member out or another
+                            // frontend left the call for us. Either way this
+                            // window must stop claiming it is still in it.
+                            if self.voice.channel == Some(channel_id) && !contains_local {
+                                self.voice.clear_call();
+                            }
+                        }
+                        None => {
+                            self.voice.snapshots.remove(&channel_id);
+                            if self.voice.channel == Some(channel_id) {
+                                self.voice.clear_call();
+                            }
+                        }
+                    }
+                }
+            }
+            DaemonEvent::VoiceAudio {
+                guild_id,
+                channel_id,
+                stats,
+            } => {
+                // The counters describe the daemon's device for the local
+                // member, so they only apply to the call this window joined.
+                if self.selected_guild == Some(guild_id) && self.voice.channel == Some(channel_id) {
+                    self.voice.audio = Some(stats);
+                }
             }
             DaemonEvent::Synced { .. }
             | DaemonEvent::HolePunch { .. }
@@ -1963,6 +2249,10 @@ impl AppState {
         self.presence_sent_at_ms = 0;
         self.presence.clear();
         self.typing.clear();
+        // The call belongs to the guild that just left the screen. The daemon
+        // keeps it running until a leave frame arrives, which the caller sends
+        // before switching; this window stops claiming it immediately.
+        self.voice.clear_all();
         self.select_channel(None);
     }
 
@@ -2528,6 +2818,7 @@ mod tests {
                 last_seen_ms: 1,
                 presence: PresenceStatus::Away,
             }],
+            voice: Vec::new(),
             ..base
         });
 
@@ -3244,16 +3535,11 @@ mod tests {
 
         state.profile_about = "ok".to_string();
         state.profile_pronouns = "p".repeat(MAX_PROFILE_PRONOUNS_BYTES + 1);
-        let problem = state
-            .profile_save_request()
-            .expect_err("pronouns too long");
+        let problem = state.profile_save_request().expect_err("pronouns too long");
         assert!(problem.contains("pronouns"), "{problem}");
 
         state.profile_pronouns = "ok".to_string();
-        state.profile_links = format!(
-            "https://example.com/{}",
-            "x".repeat(MAX_PROFILE_LINK_BYTES)
-        );
+        state.profile_links = format!("https://example.com/{}", "x".repeat(MAX_PROFILE_LINK_BYTES));
         let problem = state.profile_save_request().expect_err("link too long");
         assert!(problem.contains("one link"), "{problem}");
     }
@@ -3304,7 +3590,9 @@ mod tests {
 
         state.select_guild(dm.id);
         assert_eq!(
-            state.selected_dm().map(|conversation| conversation.guild.id),
+            state
+                .selected_dm()
+                .map(|conversation| conversation.guild.id),
             Some(dm.id)
         );
         state.mark_dm_read(dm.id);
@@ -3375,5 +3663,230 @@ mod tests {
         );
         assert_eq!(state.error.as_deref(), Some("member not found"));
         assert!(state.profile.is_none());
+    }
+
+    fn voice_call(
+        channel_id: ChannelId,
+        author: AuthorId,
+        state: VoiceMemberState,
+    ) -> VoiceSnapshot {
+        VoiceSnapshot {
+            channel_id,
+            call_id: ovvc_media::CallId::for_channel(channel_id),
+            members: vec![ovvc_media::VoiceMember {
+                author,
+                joined_at_ms: 10,
+                last_seen_ms: 20,
+                state,
+                profiles: ovvc_media::ProfileSet::STANDARD,
+            }],
+            topology: ovvc_media::CallTopology::Mesh,
+            codec: None,
+            started_at_ms: 10,
+            updated_at_ms: 20,
+            master: Some(author),
+            backup: None,
+            term: 1,
+        }
+    }
+
+    fn audio_stats(latency_ms: u64) -> VoiceAudioStats {
+        VoiceAudioStats {
+            backend: "pipewire".to_string(),
+            captured: 480,
+            packets: 24,
+            played: 480,
+            concealed: 0,
+            lost: 0,
+            decode_errors: 0,
+            peers: 1,
+            xruns: 0,
+            latency_ms,
+            peak: 300,
+            rms: 0.125,
+        }
+    }
+
+    #[test]
+    fn voice_join_and_leave_replies_drive_the_local_call() {
+        let mut state = AppState::new();
+        let guild_id = guild().id;
+        let channel_id = ChannelId([3; 16]);
+        let author = identity().author_id();
+        state.selected_guild = Some(guild_id);
+        state.selected_channel = Some(channel_id);
+        state.identity = Some(author);
+
+        let call = voice_call(channel_id, author, VoiceMemberState::default());
+        state.apply_reply(
+            RequestTag::VoiceJoin {
+                guild_id,
+                channel_id,
+            },
+            Ok(Reply::Voice(Some(call))),
+        );
+        assert!(state.voice.joined());
+        assert_eq!(state.voice.channel, Some(channel_id));
+        assert!(state.voice_joined_here());
+        assert_eq!(
+            state.selected_voice_call().map(|call| call.members.len()),
+            Some(1)
+        );
+
+        state.apply_reply(
+            RequestTag::VoiceLeave {
+                guild_id,
+                channel_id,
+            },
+            Ok(Reply::Voice(None)),
+        );
+        assert!(!state.voice.joined());
+        assert!(state.voice.channel.is_none());
+        assert!(state.selected_voice_call().is_none());
+    }
+
+    #[test]
+    fn voice_flags_publish_without_clearing_speaking() {
+        let mut state = AppState::new();
+        let guild_id = guild().id;
+        let channel_id = ChannelId([3; 16]);
+        let author = identity().author_id();
+        state.selected_guild = Some(guild_id);
+        state.selected_channel = Some(channel_id);
+        state.identity = Some(author);
+        state.voice.channel = Some(channel_id);
+        state.voice.guild = Some(guild_id);
+        state.voice.snapshots.insert(
+            channel_id,
+            voice_call(
+                channel_id,
+                author,
+                VoiceMemberState {
+                    speaking: true,
+                    ..VoiceMemberState::default()
+                },
+            ),
+        );
+
+        let previous = state.voice.local_state(author);
+        assert!(previous.speaking, "the fixture should be speaking");
+        state.voice.muted = true;
+        state.voice.push_to_talk = true;
+        let published = state.voice.member_state(previous);
+        assert!(published.muted);
+        assert!(published.push_to_talk);
+        assert!(!published.deafened);
+        assert!(published.speaking, "muting cleared the speaking flag");
+
+        // The daemon's reply is the authority, so the muted state from the
+        // reply replaces the local snapshot.
+        let muted = voice_call(
+            channel_id,
+            author,
+            VoiceMemberState {
+                speaking: true,
+                muted: true,
+                push_to_talk: true,
+                ..VoiceMemberState::default()
+            },
+        );
+        state.apply_reply(
+            RequestTag::SetVoiceState {
+                guild_id,
+                channel_id,
+            },
+            Ok(Reply::Voice(Some(muted))),
+        );
+        let cached = state.voice.snapshots.get(&channel_id).expect("snapshot");
+        assert!(cached.members[0].state.muted);
+        assert!(cached.members[0].state.push_to_talk);
+        assert!(cached.members[0].state.speaking);
+    }
+
+    #[test]
+    fn a_voice_control_state_fills_the_call_without_replacing_the_guild_snapshot() {
+        let mut state = AppState::new();
+        let guild_id = guild().id;
+        let channel_id = ChannelId([3; 16]);
+        let author = identity().author_id();
+        state.selected_guild = Some(guild_id);
+        state.selected_channel = Some(channel_id);
+        state.identity = Some(author);
+
+        let guild_session = SessionId::for_guild(guild_id);
+        let base = ovvc_control::ControlSession::new(
+            guild_id,
+            guild_session,
+            ovvc_control::ElectionConfig::default(),
+            [author],
+        )
+        .snapshot(0);
+        state.apply_event(DaemonEvent::ControlState {
+            guild_id,
+            snapshot: base.clone(),
+        });
+        assert_eq!(state.session_id, Some(guild_session));
+
+        // A voice channel has its own control session. Its snapshot carries
+        // the call, but it must not replace the guild roster the window keeps.
+        let mut voice_snapshot = base;
+        voice_snapshot.session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        voice_snapshot.voice = vec![voice_call(channel_id, author, VoiceMemberState::default())];
+        state.apply_event(DaemonEvent::ControlState {
+            guild_id,
+            snapshot: voice_snapshot,
+        });
+        assert_eq!(state.session_id, Some(guild_session));
+        assert!(state.control.is_some());
+        assert!(state.voice.snapshots.contains_key(&channel_id));
+    }
+
+    #[test]
+    fn voice_audio_events_apply_to_the_joined_call_and_clear_with_it() {
+        let mut state = AppState::new();
+        let guild_id = guild().id;
+        let channel_id = ChannelId([3; 16]);
+        let other_channel = ChannelId([4; 16]);
+        let author = identity().author_id();
+        state.selected_guild = Some(guild_id);
+        state.selected_channel = Some(channel_id);
+        state.identity = Some(author);
+        state.voice.guild = Some(guild_id);
+        state.voice.channel = Some(channel_id);
+
+        state.apply_event(DaemonEvent::VoiceAudio {
+            guild_id,
+            channel_id,
+            stats: audio_stats(20),
+        });
+        assert_eq!(
+            state.voice.audio.as_ref().map(|stats| stats.latency_ms),
+            Some(20)
+        );
+
+        // A sample for another call must not paint this window's device.
+        state.apply_event(DaemonEvent::VoiceAudio {
+            guild_id,
+            channel_id: other_channel,
+            stats: audio_stats(80),
+        });
+        assert_eq!(
+            state.voice.audio.as_ref().map(|stats| stats.latency_ms),
+            Some(20)
+        );
+
+        // The daemon reporting an empty call ends it, and the counters go with
+        // the service.
+        state.apply_event(DaemonEvent::Voice {
+            guild_id,
+            channel_id,
+            change: ovvc_control::VoiceChange::Expired(author),
+            snapshot: Some(VoiceSnapshot {
+                members: Vec::new(),
+                ..voice_call(channel_id, author, VoiceMemberState::default())
+            }),
+        });
+        assert!(!state.voice.joined());
+        assert!(state.voice.audio.is_none());
     }
 }

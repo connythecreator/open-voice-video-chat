@@ -256,11 +256,15 @@ fn draw_channel_sidebar(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
         };
         let glyph = channel.kind.glyph();
         let indent = if channel.parent.is_some() { "   " } else { " " };
-        let name = if muted {
-            format!("{} [m]", channel.name)
-        } else {
-            channel.name.clone()
-        };
+        let mut name = channel.name.clone();
+        if muted {
+            name.push_str(" [m]");
+        }
+        if channel.kind == ovvc_client::ChannelKind::Voice
+            && let Some(count) = app.voice_sidebar_hint(channel.id)
+        {
+            name.push_str(&format!(" [{count}]"));
+        }
         lines.push(row_line(
             format!("{indent}{glyph} {name}"),
             badge(unread),
@@ -278,8 +282,7 @@ fn draw_channel_sidebar(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
         lines.push(Line::from(Span::styled(" -- none --", faint(t))));
     } else {
         for conversation in &app.direct_messages {
-            let selected = app.current_guild().map(|guild| guild.id)
-                == Some(conversation.guild.id);
+            let selected = app.current_guild().map(|guild| guild.id) == Some(conversation.guild.id);
             let unread = app.guild_unread(conversation.guild.id);
             let base = if selected {
                 Style::new().fg(t.select_fg).bg(t.select_bg)
@@ -339,6 +342,52 @@ fn draw_members(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
         .style(surface(t.panel));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+
+    // A selected voice channel with a live call shows the call roster instead
+    // of the guild roster; selecting a text channel keeps the panel it had.
+    if let Some(roster) = app.voice_roster() {
+        let width = inner.width as usize;
+        let mut lines = vec![section_header(
+            width,
+            &format!("call {}", roster.capacity),
+            t,
+        )];
+        lines.push(Line::from(Span::styled(
+            format!(" {}", roster.topology),
+            faint(t),
+        )));
+        if roster.rows.is_empty() {
+            lines.push(Line::from(Span::styled(" -- empty --", faint(t))));
+        }
+        for row in &roster.rows {
+            let color = if row.master {
+                t.yellow
+            } else if row.speaking {
+                t.bright
+            } else {
+                t.text
+            };
+            let mut spans = vec![Span::raw(" ")];
+            if !row.markers.is_empty() {
+                spans.push(Span::styled(
+                    format!("{} ", row.markers),
+                    Style::new().fg(if row.speaking { t.bright } else { t.faint }),
+                ));
+            }
+            spans.push(Span::styled(
+                display_name(app, row.author),
+                Style::new().fg(color),
+            ));
+            lines.push(Line::from(spans));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(surface(t.panel))
+                .wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
 
     let mut lines = vec![section_header(
         inner.width as usize,
@@ -863,6 +912,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
             }),
         ),
     ];
+    if let Some(voice) = app.voice_status_line() {
+        left_spans.push(Span::styled("|", Style::new().fg(t.border)));
+        left_spans.push(Span::styled(
+            format!(" {voice} "),
+            Style::new().fg(t.bright),
+        ));
+    }
     if !app.status.is_empty() {
         left_spans.push(Span::styled("|", Style::new().fg(t.border)));
         left_spans.push(Span::styled(
@@ -1566,7 +1622,7 @@ mod tests {
     use ratatui::layout::Rect;
 
     use super::{centered, draw, format_date, message_lines, wrap};
-    use crate::app::{App, AppOptions};
+    use crate::app::{App, AppOptions, Overlay};
 
     fn render(app: &mut App) -> String {
         let backend = TestBackend::new(90, 28);
@@ -1586,6 +1642,32 @@ mod tests {
             .map(|row| row.concat())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn renders_the_overlay_and_the_error_strip() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        client.create_guild("terminal").expect("guild");
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+        let mut app =
+            App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+        app.overlay = Some(Overlay {
+            title: "status".to_string(),
+            body: vec![
+                "network: offline".to_string(),
+                "peers:   0".to_string(),
+                "/connect brings the commune online".to_string(),
+            ],
+        });
+        app.error = Some("daemon went away".to_string());
+        app.status = "send failed: not connected".to_string();
+        let screen = render(&mut app);
+        assert!(screen.contains("status"), "{screen:?}");
+        assert!(screen.contains("network: offline"), "{screen:?}");
+        assert!(screen.contains("peers:   0"), "{screen:?}");
+        assert!(screen.contains("daemon went away"), "{screen:?}");
+        assert!(screen.contains("send failed: not connected"), "{screen:?}");
     }
 
     #[test]

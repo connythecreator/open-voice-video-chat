@@ -9,17 +9,15 @@
 
 use egui::text::LayoutJob;
 use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
-use ovvc_control::{PresenceStatus, now_ms};
+use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
-    AuthorId, ChannelKind, ChannelView, DirectConversation, GuildId, GuildMeta,
-    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_LINK_BYTES,
+    AuthorId, ChannelId, ChannelKind, ChannelView, DirectConversation, GuildId, GuildMeta,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
 };
 use ovvc_ipc::SearchHit;
 
 use crate::markdown;
-use crate::state::{
-    Action, AppState, Dialog, MessageView, SettingsTab, WizardStep, short_id,
-};
+use crate::state::{Action, AppState, Dialog, MessageView, SettingsTab, WizardStep, short_id};
 use crate::theme;
 
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
@@ -749,22 +747,26 @@ fn draw_central(
             }
             draw_channel_header(ui, state, t);
             section_header(ui, "", t);
-            if let Some(channel) = state.selected_channel_meta()
-                && matches!(channel.kind, ChannelKind::Voice | ChannelKind::Forum)
-            {
-                ui.label(
-                    RichText::new(format!(
-                        "-- {} channel: no {} UI yet, text below is still signed and stored --",
-                        channel.kind.label(),
-                        if channel.kind == ChannelKind::Voice {
-                            "call"
-                        } else {
-                            "thread"
-                        }
-                    ))
-                    .size(11.0)
-                    .color(t.yellow),
-                );
+            let selected = state
+                .selected_channel_meta()
+                .map(|channel| (channel.id, channel.name.clone(), channel.kind));
+            if let Some((channel_id, channel_name, kind)) = selected {
+                match kind {
+                    ChannelKind::Voice => {
+                        draw_voice_panel(ui, state, channel_id, &channel_name, actions, t);
+                        return;
+                    }
+                    ChannelKind::Forum => {
+                        ui.label(
+                            RichText::new(
+                                "-- forum channel: no thread UI yet, text below is still signed and stored --",
+                            )
+                            .size(11.0)
+                            .color(t.yellow),
+                        );
+                    }
+                    _ => {}
+                }
             }
 
             let query = state.search_query.trim().to_string();
@@ -967,9 +969,11 @@ fn onboarding(
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new("the daemon may still be creating it; retry, or pick another commune")
-                    .size(12.0)
-                    .color(t.muted),
+                RichText::new(
+                    "the daemon may still be creating it; retry, or pick another commune",
+                )
+                .size(12.0)
+                .color(t.muted),
             );
             ui.add_space(10.0);
             if ui.button("[ retry ]").clicked() {
@@ -979,6 +983,218 @@ fn onboarding(
             ui.label(RichText::new("pick a commune").size(14.0).color(t.bright));
         }
     });
+}
+
+/// Calls at or below this size are fully connected; above it the daemon
+/// forwards audio through a tree. Mirrors `ovvc_media::MESH_LIMIT` so the
+/// panel does not grow a media dependency to render one number.
+const VOICE_CAPACITY: usize = 6;
+
+/// The voice-channel panel: join/leave, the three local flags, the roster and
+/// the daemon's audio counters. It replaces the transcript, because a voice
+/// channel has no message history of its own.
+fn draw_voice_panel(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    channel_id: ChannelId,
+    channel_name: &str,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let joined_here = state.voice_joined_here();
+    let guild_id = state.selected_guild;
+    let snapshot = state.voice.snapshots.get(&channel_id).cloned();
+    let audio = state.voice.audio.clone();
+    let muted = state.voice.muted;
+    let deafened = state.voice.deafened;
+    let push_to_talk = state.voice.push_to_talk;
+    let can_join = guild_id.is_some();
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if joined_here {
+            if primary_button(ui, "[ leave call ]", t).clicked()
+                && let Some(guild_id) = guild_id
+            {
+                actions.push(Action::VoiceLeave {
+                    guild_id,
+                    channel_id,
+                });
+            }
+        } else if can_join
+            && primary_button(ui, "[ join call ]", t).clicked()
+            && let Some(guild_id) = guild_id
+        {
+            actions.push(Action::VoiceJoin {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+            });
+        }
+        let set_flag = |actions: &mut Vec<Action>, muted, deafened, push_to_talk| {
+            if let Some(guild_id) = guild_id {
+                actions.push(Action::SetVoiceState {
+                    guild_id,
+                    channel_id,
+                    muted,
+                    deafened,
+                    push_to_talk,
+                });
+            }
+        };
+        if voice_flag_button(ui, "mute", muted, t).clicked() {
+            set_flag(actions, !muted, deafened, push_to_talk);
+        }
+        if voice_flag_button(ui, "deafen", deafened, t).clicked() {
+            set_flag(actions, muted, !deafened, push_to_talk);
+        }
+        if voice_flag_button(ui, "ptt", push_to_talk, t).clicked() {
+            set_flag(actions, muted, deafened, !push_to_talk);
+        }
+        ui.label(
+            RichText::new(format!("#{channel_name}"))
+                .size(11.0)
+                .color(t.faint),
+        );
+    });
+
+    if !joined_here {
+        ui.label(
+            RichText::new(
+                "not in this call; the flags above are remembered and published when you join",
+            )
+            .size(10.0)
+            .color(t.faint),
+        );
+    } else if push_to_talk {
+        ui.label(
+            RichText::new("push-to-talk is on: hold F8 to transmit")
+                .size(10.0)
+                .color(t.faint),
+        );
+    }
+
+    ui.add_space(4.0);
+    let Some(snapshot) = snapshot else {
+        ui.label(
+            RichText::new("-- no call in progress --")
+                .size(t.small)
+                .color(t.muted),
+        );
+        return;
+    };
+
+    let capacity = format!("{}/{}", snapshot.members.len(), VOICE_CAPACITY);
+    let master = snapshot
+        .master
+        .map(|author| state.display_name(author))
+        .unwrap_or_else(|| "none".to_string());
+    let backup = snapshot
+        .backup
+        .map(|author| state.display_name(author))
+        .unwrap_or_else(|| "none".to_string());
+    ui.label(
+        RichText::new(format!(
+            "{capacity}  {}  master {master}  backup {backup}",
+            voice_topology(&snapshot)
+        ))
+        .size(11.0)
+        .color(t.muted),
+    );
+
+    if joined_here {
+        let line = match &audio {
+            Some(audio) => format!(
+                "audio: backend={}  peers={}  latency={}ms  xruns={}",
+                audio.backend, audio.peers, audio.latency_ms, audio.xruns
+            ),
+            None => "audio: waiting for the daemon's audio service".to_string(),
+        };
+        ui.label(RichText::new(line).size(10.0).color(t.faint));
+    }
+
+    ui.add_space(4.0);
+    section_header(ui, "members", t);
+    for member in &snapshot.members {
+        let markers = voice_markers(member.state);
+        let is_master = snapshot.master == Some(member.author);
+        let is_backup = snapshot.backup == Some(member.author);
+        let mut note = markers;
+        if is_master {
+            push_voice_marker(&mut note, "[master]");
+        } else if is_backup {
+            push_voice_marker(&mut note, "[backup]");
+        }
+        let color = if is_master {
+            t.yellow
+        } else if member.state.speaking {
+            t.bright
+        } else {
+            t.text
+        };
+        let name = state.display_name(member.author);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{note:<28}")).size(t.small).color(
+                if member.state.speaking {
+                    t.bright
+                } else {
+                    t.faint
+                },
+            ));
+            ui.label(RichText::new(name).size(t.body).color(color));
+        });
+    }
+}
+
+fn voice_flag_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    on: bool,
+    t: &theme::Palette,
+) -> egui::Response {
+    let text = format!("[ {label}: {} ]", if on { "on" } else { "off" });
+    ui.add(
+        egui::Button::new(RichText::new(text).size(11.0).color(if on {
+            t.bright
+        } else {
+            t.muted
+        }))
+        .frame(false),
+    )
+}
+
+fn voice_topology(snapshot: &VoiceSnapshot) -> &'static str {
+    match snapshot.topology {
+        ovvc_control::CallTopology::Mesh => "mesh",
+        ovvc_control::CallTopology::Forwarding { .. } => "forwarding",
+    }
+}
+
+fn voice_markers(state: VoiceMemberState) -> String {
+    let mut markers = String::new();
+    if state.speaking {
+        markers.push_str("[spk]");
+    }
+    if state.muted {
+        push_voice_marker(&mut markers, "[mute]");
+    }
+    if state.deafened {
+        push_voice_marker(&mut markers, "[deaf]");
+    }
+    if state.push_to_talk {
+        push_voice_marker(&mut markers, "[ptt]");
+    }
+    markers
+}
+
+fn push_voice_marker(markers: &mut String, marker: &str) {
+    if !markers.is_empty() {
+        markers.push(' ');
+    }
+    markers.push_str(marker);
 }
 
 fn draw_channel_header(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
@@ -1000,11 +1216,7 @@ fn draw_channel_header(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palet
         if let Some(channel) = channel {
             ui.label(
                 RichText::new(format!("{} {}", channel.kind.glyph(), channel.name))
-                    .size(if direct.is_some() {
-                        t.small
-                    } else {
-                        14.0
-                    })
+                    .size(if direct.is_some() { t.small } else { 14.0 })
                     .strong()
                     .color(if direct.is_some() { t.muted } else { t.bright }),
             );
@@ -1827,13 +2039,10 @@ fn draw_dialogs(
                             });
                         }
                     }
-                    if matches!(
-                        state.channel_kind,
-                        ChannelKind::Voice | ChannelKind::Forum
-                    ) {
+                    if state.channel_kind == ChannelKind::Forum {
                         ui.label(
                             RichText::new(
-                                "voice and forum channels exist in the tree but have no call or thread UI yet",
+                                "forum channels exist in the tree but have no thread UI yet",
                             )
                             .size(10.0)
                             .color(t.faint),
@@ -2134,7 +2343,11 @@ fn profile_panel(
     t: &theme::Palette,
 ) {
     let Some(author) = state.profile_author else {
-        ui.label(RichText::new("no profile selected").size(12.0).color(t.faint));
+        ui.label(
+            RichText::new("no profile selected")
+                .size(12.0)
+                .color(t.faint),
+        );
         return;
     };
     let is_self = state.is_self(author);
@@ -2268,9 +2481,7 @@ fn profile_panel(
             let save = if saving {
                 ui.add_enabled(
                     false,
-                    egui::Button::new(
-                        RichText::new("[ saving... ]").size(12.0).color(t.muted),
-                    ),
+                    egui::Button::new(RichText::new("[ saving... ]").size(12.0).color(t.muted)),
                 )
             } else {
                 primary_button(ui, "[ save ]", t)
@@ -2363,11 +2574,11 @@ fn profile_panel(
                 if ui
                     .add_enabled(
                         !opening,
-                        egui::Button::new(
-                            RichText::new(label)
-                                .size(12.0)
-                                .color(if opening { t.muted } else { t.bright }),
-                        ),
+                        egui::Button::new(RichText::new(label).size(12.0).color(if opening {
+                            t.muted
+                        } else {
+                            t.bright
+                        })),
                     )
                     .clicked()
                 {
@@ -2708,7 +2919,7 @@ fn settings_panel(
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "voice, forums, media playback and moderation have no backing yet; the UI shows them as placeholders",
+                    "forums, media playback and moderation have no backing yet; the UI shows them as placeholders",
                 )
                 .size(10.0)
                 .color(t.faint),

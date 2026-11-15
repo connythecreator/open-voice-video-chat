@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ovvc_core::{AuthorId, ChannelId, GuildId};
+use ovvc_media::{
+    MediaError, VoiceAction, VoiceChange, VoiceMemberState, VoicePlane, VoiceSnapshot, VoiceUpdate,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::election::{Election, ElectionConfig, ElectionView};
@@ -29,6 +32,8 @@ pub struct ControlSnapshot {
     pub topology: Topology,
     pub codec: Option<CodecDecision>,
     pub typing: Vec<TypingState>,
+    /// One entry per live voice call in this session.
+    pub voice: Vec<VoiceSnapshot>,
 }
 
 /// What the daemon should do after applying a frame.
@@ -57,6 +62,9 @@ pub enum SessionEffect {
     SendPong {
         nonce: u64,
     },
+    /// A voice call changed. The snapshot already carries the session's
+    /// elected coordinators, so the daemon can forward it as-is.
+    Voice(VoiceUpdate),
 }
 
 /// The authoritative, in-memory state of one control session.
@@ -74,6 +82,7 @@ pub struct ControlSession {
     pub codec: Option<CodecDecision>,
     pub members: BTreeSet<AuthorId>,
     typing: HashMap<(AuthorId, ChannelId), u64>,
+    voice: VoicePlane,
     replay: ReplayGuard,
     rate: RateLimiter,
 }
@@ -94,6 +103,7 @@ impl ControlSession {
             codec: None,
             members: members.into_iter().collect(),
             typing: HashMap::new(),
+            voice: VoicePlane::new(),
             replay: ReplayGuard::new(),
             rate: RateLimiter::default(),
         }
@@ -110,10 +120,57 @@ impl ControlSession {
                     .retain(|(typing_author, _), _| *typing_author != author);
             }
         }
+
+        // A member can be in a call without a roster entry, so reconcile from
+        // the voice plane rather than the roster alone. The returned updates
+        // are dropped: the membership snapshot is authoritative and the
+        // daemon rebroadcasts it wholesale.
+        let now_ms = crate::frame::now_ms();
+        let in_guild = self.members.clone();
+        let stale: BTreeSet<AuthorId> = self
+            .voice
+            .calls()
+            .flat_map(|call| call.members.keys().copied())
+            .filter(|author| !in_guild.contains(author))
+            .collect();
+        for author in stale {
+            self.voice.remove_author(author, now_ms);
+            // A member who left the guild cannot keep standing for the media
+            // coordinator role either.
+            self.election.remove(author, now_ms);
+        }
     }
 
     pub fn role_for(&self, author: AuthorId) -> Role {
         self.election.role_for(author)
+    }
+
+    /// Channels whose live call currently contains `author`.
+    pub fn voice_channels_with(&self, author: AuthorId) -> Vec<ChannelId> {
+        self.voice
+            .calls()
+            .filter(|call| call.members.contains_key(&author))
+            .map(|call| call.channel_id)
+            .collect()
+    }
+
+    /// A session is a voice session when it is not the guild-wide one. Claims
+    /// to coordinate one only make sense from inside the call.
+    fn is_voice_session(&self) -> bool {
+        self.session_id != SessionId::for_guild(self.guild_id)
+    }
+
+    fn is_in_a_call(&self, author: AuthorId) -> bool {
+        self.voice
+            .calls()
+            .any(|call| call.members.contains_key(&author))
+    }
+
+    /// Whether `author` may claim or heartbeat the media coordinator role in
+    /// this session. A voice session only allows call members; anything else
+    /// (the guild session) has no such restriction.
+    pub fn may_coordinate(&self, author: AuthorId) -> bool {
+        !self.is_voice_session() || self.is_in_a_call(author)
     }
 
     /// Verify and apply one frame. The caller has already checked that this
@@ -123,9 +180,33 @@ impl ControlSession {
     pub fn apply(&mut self, frame: &ControlFrame, now_ms: u64) -> Result<Vec<SessionEffect>> {
         frame.verify()?;
         frame.check_session(self.guild_id, self.session_id)?;
+        // A voice frame names its channel, and the channel derives the only
+        // session it may travel on. Without this a member could create a call
+        // in an arbitrary channel id on the guild session.
+        if let Some(channel_id) = frame.kind.voice_channel()
+            && SessionId::for_voice_channel(self.guild_id, channel_id) != self.session_id
+        {
+            return Err(ControlError::WrongSession);
+        }
         frame.check_freshness(now_ms)?;
         if !self.members.contains(&frame.from) {
             return Err(ControlError::NotAMember);
+        }
+        // Being in the guild roster is not enough to coordinate a call: a
+        // bystander must not be able to claim the media role for a call they
+        // never joined.
+        if !self.may_coordinate(frame.from) {
+            match &frame.kind {
+                ControlKind::Claim { .. }
+                | ControlKind::Heartbeat { .. }
+                | ControlKind::State { .. }
+                | ControlKind::Roster { .. } => {
+                    return Err(ControlError::Invalid(
+                        "voice coordinator frame from a member outside the call".to_string(),
+                    ));
+                }
+                _ => {}
+            }
         }
         self.rate.check(frame.from, now_ms)?;
         self.replay.check_and_record(frame, now_ms)?;
@@ -243,8 +324,100 @@ impl ControlSession {
                 effects.push(SessionEffect::SendPong { nonce: *nonce });
             }
             ControlKind::Pong { .. } => {}
+            ControlKind::VoiceJoin {
+                channel_id,
+                profiles,
+                muted,
+                deafened,
+                push_to_talk,
+                video,
+                screen_share,
+            } => {
+                let state = VoiceMemberState {
+                    muted: *muted,
+                    deafened: *deafened,
+                    push_to_talk: *push_to_talk,
+                    speaking: false,
+                    video: *video,
+                    screen_share: *screen_share,
+                };
+                let update = self.voice.apply(
+                    *channel_id,
+                    frame.from,
+                    VoiceAction::Join {
+                        profiles: *profiles,
+                        state,
+                    },
+                    now_ms,
+                )?;
+                effects.push(SessionEffect::Voice(self.stamp_voice(update)));
+            }
+            ControlKind::VoiceLeave { channel_id } => {
+                match self
+                    .voice
+                    .apply(*channel_id, frame.from, VoiceAction::Leave, now_ms)
+                {
+                    Ok(update) => effects.push(SessionEffect::Voice(self.stamp_voice(update))),
+                    // Leave is idempotent: a duplicate or racing leave is a
+                    // no-op, not an error.
+                    Err(MediaError::NotInCall) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                if self.election.remove(frame.from, now_ms).is_change() {
+                    effects.push(SessionEffect::ElectionChanged(self.election.view()));
+                }
+            }
+            ControlKind::VoiceState {
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+                speaking,
+                video,
+                screen_share,
+            } => {
+                let state = VoiceMemberState {
+                    muted: *muted,
+                    deafened: *deafened,
+                    push_to_talk: *push_to_talk,
+                    speaking: *speaking,
+                    video: *video,
+                    screen_share: *screen_share,
+                };
+                match self.voice.apply(
+                    *channel_id,
+                    frame.from,
+                    VoiceAction::Update { state },
+                    now_ms,
+                ) {
+                    Ok(update) => effects.push(SessionEffect::Voice(self.stamp_voice(update))),
+                    // A state update can overtake a leave on the wire; the
+                    // call is gone, so there is nothing to update.
+                    Err(MediaError::NotInCall) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            ControlKind::VoiceHeartbeat { channel_id } => {
+                match self.voice.touch(*channel_id, frame.from, now_ms) {
+                    Ok(()) | Err(MediaError::NotInCall) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
         }
         Ok(effects)
+    }
+
+    /// Fill the elected coordinator fields on a voice snapshot. The media
+    /// plane has no knowledge of the control election, and every consumer
+    /// expects a self-contained snapshot.
+    fn stamp_voice(&self, mut update: VoiceUpdate) -> VoiceUpdate {
+        let view = self.election.view();
+        update.snapshot.set_coordinators(
+            view.master.as_ref().map(|candidate| candidate.author),
+            view.backup.as_ref().map(|candidate| candidate.author),
+            view.term,
+        );
+        update
     }
 
     /// Expire leases and typing markers. Returns the visible changes.
@@ -283,15 +456,56 @@ impl ControlSession {
                 });
             }
         }
+        for update in self.voice.expire(now_ms) {
+            // A member who timed out of the call must not stay a candidate for
+            // its coordinator role.
+            if let VoiceChange::Expired(author) = &update.change
+                && self.election.remove(*author, now_ms).is_change()
+            {
+                effects.push(SessionEffect::ElectionChanged(self.election.view()));
+            }
+            effects.push(SessionEffect::Voice(self.stamp_voice(update)));
+        }
+        effects
+    }
+
+    /// Remove an author from every voice call in this session. The daemon
+    /// calls this when a guild-level leave arrives on the guild session, which
+    /// is a different session from the per-channel voice one.
+    pub fn remove_voice_author(&mut self, author: AuthorId, now_ms: u64) -> Vec<SessionEffect> {
+        let updates = self.voice.remove_author(author, now_ms);
+        let mut effects = Vec::new();
+        if !updates.is_empty() && self.election.remove(author, now_ms).is_change() {
+            effects.push(SessionEffect::ElectionChanged(self.election.view()));
+        }
+        effects.extend(
+            updates
+                .into_iter()
+                .map(|update| SessionEffect::Voice(self.stamp_voice(update))),
+        );
         effects
     }
 
     pub fn snapshot(&self, now_ms: u64) -> ControlSnapshot {
+        let election = self.election.view();
+        let voice = self
+            .voice
+            .calls()
+            .map(|call| {
+                let mut snapshot = call.snapshot();
+                snapshot.set_coordinators(
+                    election.master.as_ref().map(|candidate| candidate.author),
+                    election.backup.as_ref().map(|candidate| candidate.author),
+                    election.term,
+                );
+                snapshot
+            })
+            .collect();
         ControlSnapshot {
             guild_id: self.guild_id,
             session_id: self.session_id,
             roster: self.roster.values().cloned().collect(),
-            election: self.election.view(),
+            election,
             topology: self.topology.clone(),
             codec: self.codec.clone(),
             typing: self
@@ -304,6 +518,7 @@ impl ControlSession {
                     until_ms: *until_ms,
                 })
                 .collect(),
+            voice,
         }
     }
 }
@@ -425,5 +640,659 @@ mod tests {
         let snapshot = session.snapshot(now);
         assert_eq!(snapshot.election.master.unwrap().author, alice.author_id());
         assert_eq!(session.role_for(alice.author_id()), Role::Master);
+    }
+
+    use ovvc_media::{CallTopology, ProfileSet, VOICE_MEMBER_TIMEOUT_MS, VoiceChange};
+
+    fn voice_guild() -> GuildId {
+        GuildId([4; 32])
+    }
+
+    fn voice_channel() -> ChannelId {
+        ChannelId([9; 16])
+    }
+
+    fn voice_join(channel: ChannelId) -> ControlKind {
+        ControlKind::VoiceJoin {
+            channel_id: channel,
+            profiles: ProfileSet::ALL,
+            muted: false,
+            deafened: false,
+            push_to_talk: false,
+            video: false,
+            screen_share: false,
+        }
+    }
+
+    fn voice_state(channel: ChannelId, speaking: bool) -> ControlKind {
+        ControlKind::VoiceState {
+            channel_id: channel,
+            muted: false,
+            deafened: false,
+            push_to_talk: false,
+            speaking,
+            video: false,
+            screen_share: false,
+        }
+    }
+
+    fn sign_voice(
+        identity: &Identity,
+        guild: GuildId,
+        session_id: SessionId,
+        kind: ControlKind,
+        nonce: u64,
+        at: u64,
+    ) -> ControlFrame {
+        ControlFrame::sign_at(identity, guild, session_id, 0, kind, nonce, at).unwrap()
+    }
+
+    fn voice_members(count: usize) -> Vec<Identity> {
+        (0..count).map(|_| Identity::generate()).collect()
+    }
+
+    fn voice_session(
+        identities: &[Identity],
+        channel: ChannelId,
+    ) -> (ControlSession, GuildId, SessionId) {
+        let guild = voice_guild();
+        let session_id = SessionId::for_voice_channel(guild, channel);
+        let session = ControlSession::new(
+            guild,
+            session_id,
+            ElectionConfig::default(),
+            identities.iter().map(Identity::author_id),
+        );
+        (session, guild, session_id)
+    }
+
+    #[test]
+    fn two_members_join_one_voice_session() {
+        let channel = voice_channel();
+        let identities = voice_members(2);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let now = 1_000;
+
+        for (index, identity) in identities.iter().enumerate() {
+            let effects = session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        voice_join(channel),
+                        index as u64 + 1,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+            assert!(matches!(effects.as_slice(), [SessionEffect::Voice(_)]));
+        }
+
+        let snapshot = session.snapshot(now);
+        assert_eq!(snapshot.voice.len(), 1);
+        let call = &snapshot.voice[0];
+        assert_eq!(call.channel_id, channel);
+        assert_eq!(call.members.len(), 2);
+        assert_eq!(call.topology, CallTopology::Mesh);
+        let codec = call
+            .codec
+            .as_ref()
+            .expect("a common profile was negotiated");
+        assert_eq!(codec.audio, "opus");
+    }
+
+    #[test]
+    fn voice_state_updates_and_speaking_transitions_are_visible() {
+        let channel = voice_channel();
+        let identities = voice_members(2);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let now = 2_000;
+        for (index, identity) in identities.iter().enumerate() {
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        voice_join(channel),
+                        index as u64 + 1,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+        }
+
+        let alice = &identities[0];
+        let effects = session
+            .apply(
+                &sign_voice(
+                    alice,
+                    guild,
+                    session_id,
+                    voice_state(channel, true),
+                    10,
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+        match effects.as_slice() {
+            [SessionEffect::Voice(update)] => {
+                assert_eq!(
+                    update.change,
+                    VoiceChange::SpeakingChanged {
+                        author: alice.author_id(),
+                        speaking: true,
+                    }
+                );
+            }
+            other => panic!("expected one voice effect, got {other:?}"),
+        }
+
+        let snapshot = session.snapshot(now);
+        let member = snapshot.voice[0]
+            .members
+            .iter()
+            .find(|member| member.author == alice.author_id())
+            .expect("alice is in the call");
+        assert!(member.state.speaking);
+    }
+
+    #[test]
+    fn voice_leave_removes_members_and_the_last_leave_empties_the_call() {
+        let channel = voice_channel();
+        let identities = voice_members(2);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let now = 3_000;
+        for (index, identity) in identities.iter().enumerate() {
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        voice_join(channel),
+                        index as u64 + 1,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+        }
+
+        let alice = &identities[0];
+        let bob = &identities[1];
+        let effects = session
+            .apply(
+                &sign_voice(
+                    alice,
+                    guild,
+                    session_id,
+                    ControlKind::VoiceLeave {
+                        channel_id: channel,
+                    },
+                    10,
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+        match effects.as_slice() {
+            [SessionEffect::Voice(update)] => {
+                assert_eq!(update.change, VoiceChange::Left(alice.author_id()));
+                assert_eq!(update.snapshot.members.len(), 1);
+            }
+            other => panic!("expected one voice effect, got {other:?}"),
+        }
+        assert_eq!(session.snapshot(now).voice.len(), 1);
+
+        let effects = session
+            .apply(
+                &sign_voice(
+                    bob,
+                    guild,
+                    session_id,
+                    ControlKind::VoiceLeave {
+                        channel_id: channel,
+                    },
+                    11,
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+        match effects.as_slice() {
+            [SessionEffect::Voice(update)] => {
+                assert_eq!(update.change, VoiceChange::Left(bob.author_id()));
+                assert!(update.snapshot.members.is_empty());
+            }
+            other => panic!("expected one voice effect, got {other:?}"),
+        }
+        assert!(session.snapshot(now).voice.is_empty());
+    }
+
+    #[test]
+    fn a_non_members_voice_join_is_rejected() {
+        let channel = voice_channel();
+        let identities = voice_members(1);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let mallory = Identity::generate();
+        let now = crate::frame::now_ms();
+        assert!(matches!(
+            session.apply(
+                &sign_voice(&mallory, guild, session_id, voice_join(channel), 1, now),
+                now
+            ),
+            Err(ControlError::NotAMember)
+        ));
+    }
+
+    #[test]
+    fn expire_drops_a_silent_voice_member() {
+        let channel = voice_channel();
+        let identities = voice_members(1);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let now = 4_000;
+        let alice = &identities[0];
+        session
+            .apply(
+                &sign_voice(alice, guild, session_id, voice_join(channel), 1, now),
+                now,
+            )
+            .unwrap();
+
+        let later = now + VOICE_MEMBER_TIMEOUT_MS + 1;
+        let effects = session.expire(later);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            SessionEffect::Voice(update)
+                if update.change == VoiceChange::Expired(alice.author_id())
+        )));
+        assert!(session.snapshot(later).voice.is_empty());
+    }
+
+    #[test]
+    fn seven_members_forward_through_one_root() {
+        let channel = voice_channel();
+        let identities = voice_members(7);
+        let authors: Vec<AuthorId> = identities.iter().map(Identity::author_id).collect();
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let now = 5_000;
+        for (index, identity) in identities.iter().enumerate() {
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        voice_join(channel),
+                        index as u64 + 1,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+        }
+
+        let snapshot = session.snapshot(now);
+        let CallTopology::Forwarding { root, parents } = &snapshot.voice[0].topology else {
+            panic!("seven members must forward");
+        };
+        assert!(authors.contains(root));
+        assert_eq!(parents.len(), authors.len() - 1);
+        for author in authors.iter().filter(|author| *author != root) {
+            assert_eq!(
+                parents.iter().filter(|(child, _)| child == author).count(),
+                1,
+                "every non-root member has exactly one parent"
+            );
+        }
+        assert_eq!(
+            parents.iter().filter(|(child, _)| child == root).count(),
+            0,
+            "the root has no parent"
+        );
+    }
+
+    #[test]
+    fn voice_session_ids_are_deterministic_and_scoped() {
+        let guild = GuildId([4; 32]);
+        let other_guild = GuildId([5; 32]);
+        let channel = ChannelId([9; 16]);
+        let other_channel = ChannelId([8; 16]);
+
+        let id = SessionId::for_voice_channel(guild, channel);
+        assert_eq!(id, SessionId::for_voice_channel(guild, channel));
+        assert_ne!(id, SessionId::for_voice_channel(guild, other_channel));
+        assert_ne!(id, SessionId::for_voice_channel(other_guild, channel));
+        assert_eq!(id.to_hex().len(), 32);
+    }
+
+    #[test]
+    fn version_one_frames_are_rejected_after_the_bump() {
+        let guild = voice_guild();
+        let identity = Identity::generate();
+        let frame = ControlFrame::sign(
+            &identity,
+            guild,
+            SessionId::for_guild(guild),
+            0,
+            ControlKind::Leave,
+            1,
+        )
+        .unwrap();
+        let mut old = frame.clone();
+        old.version = 1;
+        assert!(matches!(
+            old.verify(),
+            Err(ControlError::UnsupportedVersion(1))
+        ));
+    }
+
+    #[test]
+    fn voice_frames_must_use_their_channel_session() {
+        let channel = voice_channel();
+        let other_channel = ChannelId([8; 16]);
+        let identities = voice_members(1);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let now = 7_000;
+
+        // A frame naming a different channel than the session derives is
+        // rejected even though the signature and guild are valid.
+        assert!(matches!(
+            session.apply(
+                &sign_voice(
+                    &identities[0],
+                    guild,
+                    session_id,
+                    voice_join(other_channel),
+                    1,
+                    now,
+                ),
+                now
+            ),
+            Err(ControlError::WrongSession)
+        ));
+
+        // A voice frame can never travel on the guild-wide session.
+        let mut guild_session = ControlSession::new(
+            guild,
+            SessionId::for_guild(guild),
+            ElectionConfig::default(),
+            identities.iter().map(Identity::author_id),
+        );
+        assert!(matches!(
+            guild_session.apply(
+                &sign_voice(
+                    &identities[0],
+                    guild,
+                    SessionId::for_guild(guild),
+                    voice_join(channel),
+                    2,
+                    now,
+                ),
+                now
+            ),
+            Err(ControlError::WrongSession)
+        ));
+    }
+
+    #[test]
+    fn a_bystander_cannot_claim_the_voice_coordinator_role() {
+        let channel = voice_channel();
+        let identities = voice_members(2);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let now = 8_000;
+        let alice = &identities[0];
+        let bob = &identities[1];
+
+        // Only Alice joins the call; Bob is a guild member, not a participant.
+        session
+            .apply(
+                &sign_voice(alice, guild, session_id, voice_join(channel), 1, now),
+                now,
+            )
+            .unwrap();
+        session
+            .apply(
+                &sign_voice(
+                    alice,
+                    guild,
+                    session_id,
+                    ControlKind::Claim {
+                        priority: Priority::local(),
+                    },
+                    2,
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+        assert_eq!(session.role_for(alice.author_id()), Role::Master);
+
+        assert!(matches!(
+            session.apply(
+                &sign_voice(
+                    bob,
+                    guild,
+                    session_id,
+                    ControlKind::Claim {
+                        priority: Priority {
+                            trust_tier: 255,
+                            ..Priority::local()
+                        },
+                    },
+                    3,
+                    now,
+                ),
+                now
+            ),
+            Err(ControlError::Invalid(_))
+        ));
+        assert!(matches!(
+            session.apply(
+                &sign_voice(
+                    bob,
+                    guild,
+                    session_id,
+                    ControlKind::Heartbeat {
+                        role: Role::Master,
+                        priority: Priority::local(),
+                    },
+                    4,
+                    now,
+                ),
+                now
+            ),
+            Err(ControlError::Invalid(_))
+        ));
+        assert_eq!(session.role_for(bob.author_id()), Role::Member);
+        assert_eq!(session.role_for(alice.author_id()), Role::Master);
+    }
+
+    #[test]
+    fn an_expired_member_leaves_the_election() {
+        let channel = voice_channel();
+        let identities = voice_members(2);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let now = 9_000;
+        for (index, identity) in identities.iter().enumerate() {
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        voice_join(channel),
+                        index as u64 + 1,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        ControlKind::Claim {
+                            priority: Priority::local(),
+                        },
+                        100 + index as u64,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+        }
+        assert_eq!(session.snapshot(now).election.candidates.len(), 2);
+
+        let later = now + VOICE_MEMBER_TIMEOUT_MS + 1;
+        session.expire(later);
+
+        let snapshot = session.snapshot(later);
+        assert!(snapshot.voice.is_empty(), "the call should be empty");
+        assert!(
+            snapshot.election.candidates.is_empty(),
+            "timed-out members are still coordinator candidates"
+        );
+        assert!(snapshot.election.master.is_none());
+        assert!(snapshot.election.backup.is_none());
+    }
+
+    #[test]
+    fn leaving_the_guild_drops_the_voice_claim() {
+        let channel = voice_channel();
+        let identities = voice_members(2);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let now = 9_500;
+        for (index, identity) in identities.iter().enumerate() {
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        voice_join(channel),
+                        index as u64 + 1,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        ControlKind::Claim {
+                            priority: Priority::local(),
+                        },
+                        100 + index as u64,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+        }
+        let departing = identities[1].author_id();
+
+        // The guild roster no longer contains the second member.
+        session.replace_members([identities[0].author_id()]);
+
+        let snapshot = session.snapshot(now);
+        assert!(
+            snapshot
+                .voice
+                .iter()
+                .flat_map(|call| call.members.iter().map(|member| member.author))
+                .all(|author| author != departing),
+            "the departing member is still in the call"
+        );
+        assert!(
+            snapshot
+                .election
+                .candidates
+                .iter()
+                .all(|candidate| candidate.author != departing),
+            "the departing member is still a coordinator candidate"
+        );
+    }
+
+    #[test]
+    fn removing_a_voice_author_drops_its_claim() {
+        let channel = voice_channel();
+        let identities = voice_members(2);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let now = 10_000;
+        for (index, identity) in identities.iter().enumerate() {
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        voice_join(channel),
+                        index as u64 + 1,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        ControlKind::Claim {
+                            priority: Priority::local(),
+                        },
+                        100 + index as u64,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+        }
+
+        let alice = identities[0].author_id();
+        let effects = session.remove_voice_author(alice, now + 1);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            SessionEffect::Voice(update)
+                if update.change == VoiceChange::Expired(alice)
+        )));
+
+        let snapshot = session.snapshot(now + 1);
+        assert!(
+            snapshot
+                .election
+                .candidates
+                .iter()
+                .all(|candidate| candidate.author != alice),
+            "a departed member is still a candidate"
+        );
+        assert_ne!(
+            snapshot
+                .election
+                .master
+                .as_ref()
+                .map(|candidate| candidate.author),
+            Some(alice)
+        );
+        assert_ne!(
+            snapshot
+                .election
+                .backup
+                .as_ref()
+                .map(|candidate| candidate.author),
+            Some(alice)
+        );
     }
 }

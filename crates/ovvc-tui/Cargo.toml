@@ -25,4 +25,5 @@ time = { workspace = true, features = ["macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
+ovvc-media = { path = "../ovvc-media" }
 tempfile.workspace = true

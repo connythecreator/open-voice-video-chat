@@ -12,9 +12,9 @@ use ovvc_core::{ChannelId, EventId, GuildId};
 use ovvc_ipc::{NetworkOptionsDto, Op};
 
 use crate::bridge::Bridge;
+use crate::state::{Action, AppState, RequestTag, WizardStep, address_problem, parse_addresses};
 #[cfg(test)]
 use crate::state::{Message, StagedAttachment};
-use crate::state::{Action, AppState, RequestTag, WizardStep, address_problem, parse_addresses};
 use crate::theme;
 use crate::ui;
 
@@ -73,6 +73,9 @@ pub struct App {
     /// A display name chosen in the getting-started window before a guild was
     /// selected. It is applied as soon as a guild is available.
     pending_display_name: Option<String>,
+    /// Whether the local push-to-talk key is held, so a transition can be
+    /// sent once instead of every frame.
+    ptt_held: bool,
     screenshot: Option<Screenshot>,
 }
 
@@ -217,6 +220,7 @@ impl App {
             notice_seen: None,
             notice_since: None,
             pending_display_name: None,
+            ptt_held: false,
             screenshot: None,
         }
     }
@@ -248,6 +252,7 @@ impl App {
             notice_seen: None,
             notice_since: None,
             pending_display_name: None,
+            ptt_held: false,
             screenshot: None,
         }
     }
@@ -275,6 +280,7 @@ impl App {
             // A fresh daemon connection may have new guilds or a new identity.
             self.reset_requests();
             self.state.control = None;
+            self.state.voice.clear_all();
             self.state.session_id = None;
             self.state.connection = None;
         }
@@ -282,6 +288,7 @@ impl App {
 
         self.expire_notice();
         self.sync_requests();
+        self.sync_push_to_talk(root.ctx());
 
         let mut actions = Vec::new();
         ui::draw(root, &mut self.state, &mut actions);
@@ -289,6 +296,30 @@ impl App {
             self.handle_action(action);
         }
         self.sync_typing();
+    }
+
+    /// Send a push-to-talk hold transition when the key or the call state
+    /// changes. The key is local device input, so it never becomes a roster
+    /// flag.
+    fn sync_push_to_talk(&mut self, ctx: &egui::Context) {
+        let key_down = ctx.input(|input| input.key_down(egui::Key::F8));
+        let wanted = key_down && self.state.voice.push_to_talk && self.state.voice.joined();
+        if wanted == self.ptt_held {
+            return;
+        }
+        if let (Some(guild_id), Some(channel_id)) =
+            (self.state.voice.guild, self.state.voice.channel)
+        {
+            self.bridge.send(
+                Op::SetPushToTalkHeld {
+                    guild_id,
+                    channel_id,
+                    held: wanted,
+                },
+                RequestTag::Other,
+            );
+        }
+        self.ptt_held = wanted;
     }
 
     fn capture_screenshot(&mut self, ui: &mut egui::Ui) {
@@ -658,6 +689,29 @@ impl App {
         );
     }
 
+    /// Tell the daemon to hang up the local call, then forget it here.
+    ///
+    /// A guild switch or a reconnect would otherwise leave the daemon holding
+    /// a call and an audio service for a guild the window no longer shows.
+    fn leave_voice_call(&mut self) {
+        let (Some(guild_id), Some(channel_id)) = (self.state.voice.guild, self.state.voice.channel)
+        else {
+            self.state.voice.clear_call();
+            return;
+        };
+        self.bridge.send(
+            Op::VoiceLeave {
+                guild_id,
+                channel_id,
+            },
+            RequestTag::VoiceLeave {
+                guild_id,
+                channel_id,
+            },
+        );
+        self.state.voice.clear_call();
+    }
+
     fn handle_action(&mut self, action: Action) {
         match action {
             Action::Refresh => {
@@ -667,6 +721,7 @@ impl App {
                 self.requested_direct_messages = false;
                 self.dm_unread_polled.clear();
                 self.state.control = None;
+                self.state.voice.clear_all();
                 self.state.connection = None;
                 self.state.connect_requested = None;
                 self.state.error = None;
@@ -682,6 +737,7 @@ impl App {
                 {
                     return;
                 }
+                self.leave_voice_call();
                 self.state.select_guild(guild_id);
                 self.loaded_guild = Some(guild_id);
                 self.requested_history = None;
@@ -712,6 +768,7 @@ impl App {
                 // going through the same switch as a guild click keeps the
                 // loaded-guild bookkeeping in one shape if it ever can.
                 if self.state.selected_guild != Some(guild_id) {
+                    self.leave_voice_call();
                     self.state.select_guild(guild_id);
                     self.loaded_guild = Some(guild_id);
                     self.requested_control = None;
@@ -721,6 +778,9 @@ impl App {
                 self.request_history(guild_id, channel_id);
             }
             Action::CreateGuild { name } => {
+                // The reply selects the new guild, so hang up the old call now
+                // rather than leaving its audio service running in the daemon.
+                self.leave_voice_call();
                 self.bridge
                     .send(Op::CreateGuild { name }, RequestTag::CreateGuild);
             }
@@ -1034,6 +1094,98 @@ impl App {
                     },
                 );
             }
+            Action::VoiceJoin {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+            } => {
+                // The daemon's voice sessions are per channel, so joining a
+                // second channel would leave the first call running with its
+                // own audio service. Hang up first when the selection moved.
+                if let Some(previous) = self.state.voice.channel
+                    && previous != channel_id
+                {
+                    let previous_guild = self.state.voice.guild.unwrap_or(guild_id);
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous,
+                        },
+                        RequestTag::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous,
+                        },
+                    );
+                    self.state.voice.clear_call();
+                }
+                self.state.voice.muted = muted;
+                self.state.voice.deafened = deafened;
+                self.state.voice.push_to_talk = push_to_talk;
+                self.bridge.send(
+                    Op::VoiceJoin {
+                        guild_id,
+                        channel_id,
+                        muted,
+                        deafened,
+                        push_to_talk,
+                    },
+                    RequestTag::VoiceJoin {
+                        guild_id,
+                        channel_id,
+                    },
+                );
+            }
+            Action::VoiceLeave {
+                guild_id,
+                channel_id,
+            } => {
+                self.bridge.send(
+                    Op::VoiceLeave {
+                        guild_id,
+                        channel_id,
+                    },
+                    RequestTag::VoiceLeave {
+                        guild_id,
+                        channel_id,
+                    },
+                );
+            }
+            Action::SetVoiceState {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+            } => {
+                self.state.voice.muted = muted;
+                self.state.voice.deafened = deafened;
+                self.state.voice.push_to_talk = push_to_talk;
+                // Before a join there is nothing to publish: the flags are
+                // remembered and sent with `VoiceJoin`.
+                if self.state.voice.channel == Some(channel_id) {
+                    let author = self.state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
+                    let previous = self.state.voice.local_state(author);
+                    let state = self.state.voice.member_state(previous);
+                    self.bridge.send(
+                        Op::SetVoiceState {
+                            guild_id,
+                            channel_id,
+                            muted: state.muted,
+                            deafened: state.deafened,
+                            push_to_talk: state.push_to_talk,
+                            speaking: state.speaking,
+                            video: state.video,
+                            screen_share: state.screen_share,
+                        },
+                        RequestTag::SetVoiceState {
+                            guild_id,
+                            channel_id,
+                        },
+                    );
+                }
+            }
             Action::SetDisplayName {
                 guild_id,
                 display_name,
@@ -1111,6 +1263,7 @@ impl App {
                     self.state.error = Some(problem);
                     return;
                 }
+                self.leave_voice_call();
                 self.take_the_other_guild_offline(None);
                 self.bridge.send(
                     Op::JoinGuild {

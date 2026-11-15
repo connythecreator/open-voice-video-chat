@@ -12,7 +12,7 @@ mod main {
     use ovvc_ipc::{default_data_dir, default_socket_path};
 
     #[derive(Debug, Parser)]
-    #[command(name = "ovvc-gui", about = "Desktop client for ovvc")]
+    #[command(name = "ovvc-gui", version, about = "Desktop client for ovvc")]
     struct Args {
         /// Data directory used by the daemon. The GUI never opens the store.
         #[arg(long, env = "OVVC_DATA_DIR")]
@@ -21,6 +21,16 @@ mod main {
         /// Daemon socket. Defaults to the per-user runtime path.
         #[arg(long, env = "OVVC_SOCKET")]
         socket: Option<PathBuf>,
+
+        /// Read configuration from this file instead of the user config file.
+        /// Forwarded to a daemon this process starts.
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+
+        /// Apply this named profile from <config-dir>/profiles. Forwarded to a
+        /// daemon this process starts.
+        #[arg(long, env = "OVVC_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
 
         /// Do not start `ovvc-daemon` when nothing is listening.
         #[arg(long)]
@@ -44,7 +54,12 @@ mod main {
             .unwrap_or_else(|| default_socket_path(&data_dir));
 
         if !args.no_spawn_daemon && !wait_for_socket(&socket, Duration::from_millis(600)) {
-            spawn_daemon(&data_dir, &socket);
+            spawn_daemon(
+                &data_dir,
+                &socket,
+                args.config.as_deref(),
+                args.profile.as_deref(),
+            );
         }
 
         let options = eframe::NativeOptions {
@@ -86,7 +101,7 @@ mod main {
 
     /// Start the sibling daemon binary. The GUI stays usable if this fails; it
     /// simply shows the offline onboarding screen instead.
-    fn spawn_daemon(data_dir: &Path, socket: &Path) {
+    fn spawn_daemon(data_dir: &Path, socket: &Path, config: Option<&Path>, profile: Option<&str>) {
         let sibling = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|parent| parent.join("ovvc-daemon")));
@@ -94,11 +109,21 @@ mod main {
             Some(path) => path,
             None => PathBuf::from("ovvc-daemon"),
         };
-        match std::process::Command::new(&binary)
+        let mut command = std::process::Command::new(&binary);
+        command
             .arg("--data-dir")
             .arg(data_dir)
             .arg("--socket")
-            .arg(socket)
+            .arg(socket);
+        // A daemon started from this window reads the same configuration and
+        // profile the window was given, so `--config` is not silently lost.
+        if let Some(config) = config {
+            command.arg("--config").arg(config);
+        }
+        if let Some(profile) = profile {
+            command.arg("--profile").arg(profile);
+        }
+        match command
             // Opening the GUI means the person wants to be reachable. The
             // daemon resumes whatever was online last time, and connects any
             // guild it has no record for on an ephemeral port, so the status

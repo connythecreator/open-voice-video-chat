@@ -7,5 +7,10 @@
 /fuzz/artifacts
 /fuzz/coverage
 
+# Coverage runs (llvm-cov and friends) leave these at the repo root.
+*.profraw
+*.profdata
+/coverage
+
 # Local design notes: trade-offs, not for version control.
 *.local.md
