@@ -131,12 +131,27 @@ fn every_frontend_operation_roundtrips_over_the_socket() {
 
     let general = app.default_channel(guild.id).unwrap();
     assert_eq!(general.name, "general");
-    assert_eq!(app.find_channel(guild.id, "#general").unwrap().id, general.id);
-    assert_eq!(app.find_channel(guild.id, &general.id.to_hex()[..8]).unwrap().id, general.id);
+    assert_eq!(
+        app.find_channel(guild.id, "#general").unwrap().id,
+        general.id
+    );
+    assert_eq!(
+        app.find_channel(guild.id, &general.id.to_hex()[..8])
+            .unwrap()
+            .id,
+        general.id
+    );
     assert!(app.find_channel(guild.id, "missing").is_err());
     assert!(!app.list_channels(guild.id).unwrap().is_empty());
-    assert_eq!(app.get_channel(guild.id, general.id).unwrap().unwrap().id, general.id);
-    assert!(app.get_channel(guild.id, ovvc_core::ChannelId([7u8; 16])).unwrap().is_none());
+    assert_eq!(
+        app.get_channel(guild.id, general.id).unwrap().unwrap().id,
+        general.id
+    );
+    assert!(
+        app.get_channel(guild.id, ovvc_core::ChannelId([7u8; 16]))
+            .unwrap()
+            .is_none()
+    );
 
     let category = app.create_category(guild.id, "Voice").unwrap();
     assert_eq!(category.name, "Voice");
@@ -145,7 +160,8 @@ fn every_frontend_operation_roundtrips_over_the_socket() {
         .unwrap();
     let text = app.create_channel(guild.id, "notes").unwrap();
     app.rename_channel(guild.id, text.id, "renamed").unwrap();
-    app.move_channel(guild.id, text.id, Some(category.id)).unwrap();
+    app.move_channel(guild.id, text.id, Some(category.id))
+        .unwrap();
     app.move_channel(guild.id, text.id, None).unwrap();
     assert_eq!(app.list_categories(guild.id).unwrap().len(), 1);
     let views = app.list_channel_views(guild.id).unwrap();
@@ -163,7 +179,11 @@ fn every_frontend_operation_roundtrips_over_the_socket() {
     assert_eq!(members.len(), 1);
     let me = members[0].author;
     assert_eq!(app.get_member(guild.id, me).unwrap().unwrap().author, me);
-    assert!(app.get_member(guild.id, AuthorId([7u8; 32])).unwrap().is_none());
+    assert!(
+        app.get_member(guild.id, AuthorId([7u8; 32]))
+            .unwrap()
+            .is_none()
+    );
 
     app.set_display_name(guild.id, "Ada").unwrap();
     let profile_event = app
@@ -204,13 +224,7 @@ fn every_frontend_operation_roundtrips_over_the_socket() {
         .unwrap();
     let first_id = first.id().unwrap();
     let reply = app
-        .post_message_full(
-            guild.id,
-            general.id,
-            "a reply",
-            Some(first_id),
-            &[me],
-        )
+        .post_message_full(guild.id, general.id, "a reply", Some(first_id), &[me])
         .unwrap();
     assert_eq!(reply.body.kind.reply_to(), Some(first_id));
 
@@ -235,7 +249,9 @@ fn every_frontend_operation_roundtrips_over_the_socket() {
         .unwrap();
     assert!(rich.body.kind.attachments().contains(&attachment));
 
-    let edited = app.edit_message(guild.id, first_id, "facade edited").unwrap();
+    let edited = app
+        .edit_message(guild.id, first_id, "facade edited")
+        .unwrap();
     assert!(edited.verify().is_ok());
     let reacted = app.add_reaction(guild.id, first_id, "👍").unwrap();
     assert!(reacted.verify().is_ok());
@@ -245,9 +261,18 @@ fn every_frontend_operation_roundtrips_over_the_socket() {
     let history = app.history(guild.id, general.id, 100).unwrap();
     assert!(history.iter().any(|event| event.id().unwrap() == first_id));
     let page = app
-        .history_before(guild.id, general.id, Some(SyncCursor::at(&first).unwrap()), 100)
+        .history_before(
+            guild.id,
+            general.id,
+            Some(SyncCursor::at(&first).unwrap()),
+            100,
+        )
         .unwrap();
-    assert!(page.events.iter().all(|event| event.id().unwrap() != first_id));
+    assert!(
+        page.events
+            .iter()
+            .all(|event| event.id().unwrap() != first_id)
+    );
     assert!(!page.more);
     let newest = app.history_before(guild.id, general.id, None, 100).unwrap();
     assert!(!newest.events.is_empty());

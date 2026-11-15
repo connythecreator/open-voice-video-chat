@@ -1504,6 +1504,16 @@ fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
         },
         RequestTag::SetProfile,
     );
+    // Wait for the save before asking for the derived profile, so the read
+    // cannot race the append on the daemon.
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+        state.notice.as_deref() == Some("profile saved")
+    }));
+    // The profile panel drops replies for a dialog it is not showing, so put
+    // the state in the same shape a click on "my profile" would.
+    state.profile_guild = Some(guild_id);
+    state.profile_author = Some(me);
+    state.profile_loading = true;
     bridge.send(
         Op::GetMember {
             guild_id,
@@ -1514,12 +1524,23 @@ fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
             author: me,
         },
     );
-    assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
+    let profile_ok = pump(&mut bridge, &mut state, BUDGET, |state| {
         state
             .profile
             .as_ref()
             .is_some_and(|profile| profile.about == "frontend tested")
-    }));
+    });
+    assert!(
+        profile_ok,
+        "error={:?} profile={:?} guild={:?} author={:?} loading={} stale={} notice={:?}",
+        state.error,
+        state.profile.as_ref().map(|profile| profile.about.clone()),
+        state.profile_guild,
+        state.profile_author,
+        state.profile_loading,
+        state.profile_stale,
+        state.notice
+    );
 
     bridge.send(Op::ListDirectMessages, RequestTag::DirectMessages);
     assert!(pump(&mut bridge, &mut state, BUDGET, |state| {

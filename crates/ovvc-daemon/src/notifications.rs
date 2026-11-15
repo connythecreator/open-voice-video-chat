@@ -392,6 +392,93 @@ mod tests {
         assert!(!filter.is_empty());
     }
 
+    #[cfg(feature = "notify")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desktop_notifications_reach_the_dbus_service() {
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use ovvc_core::{ChannelId, NotificationSettings};
+
+        // The session bus and the mock `org.freedesktop.Notifications`
+        // service are provided by `scripts/e2e-dbus-notifications.sh`. A plain
+        // `cargo test` has neither, so skip instead of failing.
+        let Ok(log) = std::env::var("OVVC_NOTIFY_LOG") else {
+            eprintln!("skipping DBus notification test; run scripts/e2e-dbus-notifications.sh");
+            return;
+        };
+        let log = PathBuf::from(log);
+
+        let (tx, rx) = broadcast::channel(16);
+        let settings = Arc::new(Mutex::new(NotificationSettings::default()));
+        let task = spawn_notifier(rx, Arc::clone(&settings));
+
+        fn note(author: AuthorId, body: &str, reason: NotificationReason) -> DaemonEvent {
+            DaemonEvent::Notification {
+                guild_id: guild(),
+                channel_id: ChannelId([2; 16]),
+                event_id: EventId([7; 32]),
+                author,
+                body: body.to_string(),
+                reason,
+            }
+        }
+
+        async fn wait_for(log: &std::path::Path, needles: &[&str]) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let text = std::fs::read_to_string(log).unwrap_or_default();
+                if needles.iter().all(|needle| text.contains(needle)) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {needles:?}; log so far:\n{text}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        let author = AuthorId([0xAB; 32]);
+        tx.send(note(author, "first body", NotificationReason::Mention))
+            .expect("send mention event");
+        wait_for(
+            &log,
+            &["ovvc: you were mentioned", &format!("{author}: first body")],
+        )
+        .await;
+
+        tx.send(note(author, "second body", NotificationReason::Reply))
+            .expect("send reply event");
+        wait_for(
+            &log,
+            &[
+                "ovvc: you were replied to",
+                &format!("{author}: second body"),
+            ],
+        )
+        .await;
+
+        // Turning the preference off is checked per event, so the next
+        // notification must never reach DBus.
+        let before = std::fs::read_to_string(&log).expect("read notification log");
+        let notes = before.matches("\"method\": \"Notify\"").count();
+        settings.lock().expect("settings mutex").desktop = false;
+        tx.send(note(author, "muted body", NotificationReason::Mention))
+            .expect("send muted event");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let after = std::fs::read_to_string(&log).expect("read notification log");
+        assert_eq!(
+            after.matches("\"method\": \"Notify\"").count(),
+            notes,
+            "a disabled desktop notification still reached DBus:\n{after}"
+        );
+        assert!(!after.contains("muted body"));
+
+        task.abort();
+    }
+
     #[test]
     fn dedupe_window_is_bounded_and_evicts_the_oldest() {
         let mut filter = NotificationFilter::new();
