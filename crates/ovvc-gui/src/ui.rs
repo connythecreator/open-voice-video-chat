@@ -1125,6 +1125,20 @@ fn draw_voice_panel(
                 t.green
             };
             ui.label(RichText::new(link).size(10.0).color(color));
+
+            // A call with no media key is not a quiet call: the daemon drops
+            // every frame it cannot seal or authenticate, so say the media is
+            // missing instead of leaving the panel looking healthy.
+            let e2ee = voice_e2ee_line(audio);
+            let e2ee_color = if audio.e2ee && audio.epoch > 0 {
+                t.green
+            } else {
+                t.red
+            };
+            ui.label(RichText::new(e2ee).size(10.0).color(e2ee_color));
+            if let Some(error) = voice_e2ee_error(audio) {
+                ui.label(RichText::new(error).size(10.0).color(t.red));
+            }
         }
         // A failed WebRTC transport still lets the control session run, so the
         // panel has to say why there is no media rather than only that the
@@ -1210,6 +1224,36 @@ fn voice_link_line(audio: &VoiceAudioStats) -> String {
         // claim the link is direct.
         format!("link: {}  rtt=-  lost=-  relay=unknown", audio.transport)
     }
+}
+
+/// The end-to-end encryption state for the VOICE panel.
+///
+/// A live call always has a keyring, so `e2ee = false` or `epoch = 0` means a
+/// peer has no usable key and the daemon is dropping its media, which the
+/// panel must not present as a working call.
+fn voice_e2ee_line(audio: &VoiceAudioStats) -> String {
+    if audio.e2ee && audio.epoch > 0 {
+        format!("e2ee: active  epoch={}", audio.epoch)
+    } else if audio.epoch == 0 {
+        "! e2ee: no media key for this call; media is not flowing  epoch=0".to_string()
+    } else {
+        format!(
+            "! e2ee: a peer has no usable media key; some media is dropped  epoch={}",
+            audio.epoch
+        )
+    }
+}
+
+/// A clear error when frames were dropped for a missing key, the wrong epoch,
+/// a replay or a failed authentication tag. `None` when the call is decrypting
+/// cleanly.
+fn voice_e2ee_error(audio: &VoiceAudioStats) -> Option<String> {
+    (audio.e2ee_errors > 0).then(|| {
+        format!(
+            "! e2ee: {} media frame(s) dropped for a missing key, wrong epoch, replay or failed tag",
+            audio.e2ee_errors
+        )
+    })
 }
 
 fn voice_markers(state: VoiceMemberState) -> String {
@@ -3438,6 +3482,9 @@ mod tests {
             rtt_ms,
             packets_lost,
             relayed,
+            e2ee: true,
+            epoch: 1,
+            e2ee_errors: 0,
         }
     }
 
@@ -3458,6 +3505,45 @@ mod tests {
         assert_eq!(
             voice_link_line(&stats("libp2p", 0, 0, false)),
             "link: libp2p  rtt=-  lost=-  relay=unknown"
+        );
+    }
+
+    #[test]
+    fn the_voice_e2ee_line_shows_the_epoch_and_names_a_missing_key() {
+        let audio = stats("webrtc", 35, 0, false);
+        assert_eq!(voice_e2ee_line(&audio), "e2ee: active  epoch=1");
+        assert_eq!(voice_e2ee_error(&audio), None);
+
+        // No keyring, or a peer key that is missing, means no media at all.
+        let missing = VoiceAudioStats {
+            e2ee: false,
+            epoch: 0,
+            ..stats("webrtc", 35, 0, false)
+        };
+        let line = voice_e2ee_line(&missing);
+        assert!(line.contains("no media key"), "{line}");
+        assert!(line.contains("epoch=0"), "{line}");
+
+        // A keyring exists but one peer has not published a key for this
+        // epoch, so the panel names the peer instead of the whole call.
+        let peer_missing = VoiceAudioStats {
+            e2ee: false,
+            epoch: 2,
+            ..stats("webrtc", 35, 0, false)
+        };
+        let line = voice_e2ee_line(&peer_missing);
+        assert!(line.contains("a peer has no usable media key"), "{line}");
+        assert!(line.contains("epoch=2"), "{line}");
+
+        let failing = VoiceAudioStats {
+            e2ee_errors: 3,
+            ..audio
+        };
+        assert_eq!(
+            voice_e2ee_error(&failing).as_deref(),
+            Some(
+                "! e2ee: 3 media frame(s) dropped for a missing key, wrong epoch, replay or failed tag"
+            )
         );
     }
 }

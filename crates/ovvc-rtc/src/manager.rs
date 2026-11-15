@@ -15,13 +15,14 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use ovvc_core::AuthorId;
+use ovvc_crypto::{CryptoError, MediaKeyring};
 use ovvc_media::call::CallId;
 use ovvc_media::packet::{MAX_MEDIA_PAYLOAD, MediaKind, MediaPacket};
 use rtc::media::Sample;
@@ -71,9 +72,6 @@ const MAX_PENDING_CANDIDATES: usize = 32;
 const UDP_BIND_ADDRS: [&str; 1] = ["0.0.0.0:0"];
 const UDP_BIND_ADDRS_WITH_LOOPBACK: [&str; 2] = ["0.0.0.0:0", "127.0.0.1:0"];
 
-/// Longest interval between rate-limited reports for one peer's invalid RTP.
-const INVALID_RTP_REPORT_INTERVAL: Duration = Duration::from_secs(5);
-
 /// Attempts after which the negotiation retry stops doubling.
 const NEGOTIATION_MAX_DOUBLINGS: u32 = 3;
 
@@ -113,6 +111,14 @@ pub struct RtcPeerStats {
     pub bytes_sent: u64,
     /// RTP payload bytes received.
     pub bytes_received: u64,
+    /// Whether a media key is installed for this peer, so a frame to or from
+    /// it is sealed end to end.
+    pub e2ee: bool,
+    /// The key epoch of the peer's installed media cipher, if any.
+    pub key_epoch: Option<u32>,
+    /// Frames from this peer dropped because they failed to decrypt, were
+    /// replayed, or were from the wrong epoch.
+    pub decrypt_errors: u64,
 }
 
 /// A snapshot of every live peer.
@@ -120,12 +126,20 @@ pub struct RtcPeerStats {
 pub struct RtcStats {
     /// One entry per live peer, ordered by author id.
     pub peers: Vec<RtcPeerStats>,
+    /// Frames dropped for decryption failure across the call, including peers
+    /// that have since been removed.
+    pub decrypt_errors: u64,
 }
 
 /// The state shared with a peer's event handler.
 struct PeerShared {
     state: Mutex<RTCPeerConnectionState>,
     failed: AtomicBool,
+    /// Frames from this peer that failed to authenticate or decrypt.
+    decrypt_errors: AtomicU64,
+    /// The most recent RTP payload read from this peer before decryption.
+    /// When E2EE is active this is ciphertext, never plaintext.
+    last_wire_payload: Mutex<Option<Vec<u8>>>,
 }
 
 impl PeerShared {
@@ -133,6 +147,8 @@ impl PeerShared {
         Self {
             state: Mutex::new(RTCPeerConnectionState::New),
             failed: AtomicBool::new(false),
+            decrypt_errors: AtomicU64::new(0),
+            last_wire_payload: Mutex::new(None),
         }
     }
 
@@ -142,6 +158,15 @@ impl PeerShared {
             .map(|state| *state)
             .unwrap_or(RTCPeerConnectionState::Unspecified)
     }
+}
+
+/// The end-to-end media encryption state shared by a manager and every peer
+/// connection it builds.
+#[derive(Clone)]
+struct MediaCrypto {
+    keys: Arc<RwLock<MediaKeyring>>,
+    /// Call-wide count of frames dropped for decryption failure.
+    decrypt_errors: Arc<AtomicU64>,
 }
 
 /// Everything one remote author needs.
@@ -188,6 +213,7 @@ struct PeerHandler {
     event_tx: Sender<RtcEvent>,
     shared: Arc<PeerShared>,
     peers: Weak<Mutex<PeerMap>>,
+    crypto: MediaCrypto,
 }
 
 impl PeerHandler {
@@ -256,23 +282,90 @@ impl PeerConnectionEventHandler for PeerHandler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        spawn_track_reader(track, self.call_id, self.remote, self.event_tx.clone());
+        let reader = TrackReader {
+            call_id: self.call_id,
+            from: self.remote,
+            event_tx: self.event_tx.clone(),
+            shared: Arc::clone(&self.shared),
+            crypto: self.crypto.clone(),
+        };
+        spawn_track_reader(track, reader);
     }
 }
 
-/// Read RTP from a remote track and turn each payload into a [`MediaPacket`].
-fn spawn_track_reader(
-    track: Arc<dyn TrackRemote>,
+/// What became of one received RTP payload.
+enum DeliverOutcome {
+    /// The frame decrypted and was handed to the event channel (or dropped
+    /// only because the channel was full, which is normal backpressure).
+    Delivered,
+    /// The frame was dropped and counted: no key, wrong epoch, replay,
+    /// tamper or a payload that cannot become a `MediaPacket`.
+    Failed,
+    /// The event channel is closed; the reader should stop.
+    Closed,
+}
+
+/// The receive path for one remote peer's media.
+///
+/// It owns no connection state beyond the shared peer counters, so the same
+/// logic serves the live remote track and [`RtcManager::ingest_rtp_payload`].
+#[derive(Clone)]
+struct TrackReader {
     call_id: CallId,
     from: AuthorId,
     event_tx: Sender<RtcEvent>,
-) {
-    tokio::spawn(async move {
-        // Invalid RTP is counted and reported at most once per interval. A
-        // remote peer controls the packet rate, so one error event per packet
-        // would let it flood the daemon and every attached frontend.
-        let mut invalid = 0u64;
-        let mut last_invalid_report = Instant::now();
+    shared: Arc<PeerShared>,
+    crypto: MediaCrypto,
+}
+
+impl TrackReader {
+    /// Decrypt one RTP payload and, when it authenticates, emit it.
+    ///
+    /// A missing key, a wrong epoch, a replay counter or a failed tag is a
+    /// frame drop, not a manager failure: it is counted and nothing is
+    /// emitted. Plaintext is never produced from a frame that failed to
+    /// authenticate.
+    fn deliver(&self, seq: u16, timestamp_ms: u64, payload: &[u8]) -> DeliverOutcome {
+        if let Ok(mut last) = self.shared.last_wire_payload.lock() {
+            *last = Some(payload.to_vec());
+        }
+        let plaintext = match self.crypto.keys.read() {
+            Ok(keyring) => keyring.decrypt_from(self.from, payload),
+            Err(_) => return self.drop_frame(),
+        };
+        let plaintext = match plaintext {
+            Ok(plaintext) => plaintext,
+            Err(_) => return self.drop_frame(),
+        };
+        let packet = match MediaPacket::new(
+            MediaKind::Audio,
+            self.call_id,
+            self.from,
+            seq,
+            timestamp_ms,
+            plaintext,
+        ) {
+            Ok(packet) => packet,
+            Err(_) => return self.drop_frame(),
+        };
+        // Media is lossy and replaces itself: drop the frame when the daemon
+        // is behind rather than growing an unbounded queue.
+        match self.event_tx.try_send(RtcEvent::Media {
+            from: self.from,
+            packet,
+        }) {
+            Ok(()) | Err(TrySendError::Full(_)) => DeliverOutcome::Delivered,
+            Err(TrySendError::Closed(_)) => DeliverOutcome::Closed,
+        }
+    }
+
+    fn drop_frame(&self) -> DeliverOutcome {
+        self.shared.decrypt_errors.fetch_add(1, Ordering::Relaxed);
+        self.crypto.decrypt_errors.fetch_add(1, Ordering::Relaxed);
+        DeliverOutcome::Failed
+    }
+
+    async fn run(self, track: Arc<dyn TrackRemote>) {
         while let Some(event) = track.poll().await {
             match event {
                 TrackRemoteEvent::OnRtpPacket(packet) => {
@@ -284,42 +377,23 @@ fn spawn_track_reader(
                     // 32-bit RTP timestamp wrap.
                     let timestamp_ms =
                         u64::from(packet.header.timestamp) * 1_000 / u64::from(CLOCK_RATE);
-                    match MediaPacket::new(
-                        MediaKind::Audio,
-                        call_id,
-                        from,
-                        packet.header.sequence_number,
-                        timestamp_ms,
-                        packet.payload.to_vec(),
-                    ) {
-                        Ok(packet) => {
-                            // Media is lossy and replaces itself: drop the
-                            // frame when the daemon is behind rather than
-                            // growing an unbounded queue.
-                            match event_tx.try_send(RtcEvent::Media { from, packet }) {
-                                Ok(()) | Err(TrySendError::Full(_)) => {}
-                                Err(TrySendError::Closed(_)) => break,
-                            }
-                        }
-                        Err(_) => {
-                            invalid = invalid.saturating_add(1);
-                            if last_invalid_report.elapsed() >= INVALID_RTP_REPORT_INTERVAL {
-                                let message = format!(
-                                    "dropped {invalid} invalid RTP packets from {}",
-                                    from.short()
-                                );
-                                let _ = event_tx.try_send(RtcEvent::Error(message));
-                                invalid = 0;
-                                last_invalid_report = Instant::now();
-                            }
-                        }
+                    match self.deliver(packet.header.sequence_number, timestamp_ms, &packet.payload)
+                    {
+                        DeliverOutcome::Closed => break,
+                        DeliverOutcome::Delivered | DeliverOutcome::Failed => {}
                     }
                 }
                 TrackRemoteEvent::OnEnded => break,
                 _ => {}
             }
         }
-    });
+    }
+}
+
+/// Read RTP from a remote track and turn each authenticated payload into a
+/// [`MediaPacket`].
+fn spawn_track_reader(track: Arc<dyn TrackRemote>, reader: TrackReader) {
+    tokio::spawn(reader.run(track));
 }
 
 /// How far one peer's negotiation has got, for the reconcile tick to re-drive.
@@ -342,6 +416,14 @@ pub struct RtcManager {
     config: RtcConfig,
     event_tx: Sender<RtcEvent>,
     peers: SharedPeers,
+    /// Per-call media keys. A frame is sealed for each remote author before it
+    /// is written as an RTP sample and opened again after it is read.
+    keys: Arc<RwLock<MediaKeyring>>,
+    /// Frames dropped for decryption failure across the whole call.
+    decrypt_errors: Arc<AtomicU64>,
+    /// The epoch in which a missing-key error was last reported for a peer, so
+    /// one broken peer cannot flood the daemon every frame.
+    missing_key_reported: Mutex<HashMap<AuthorId, u32>>,
     /// Candidates that arrived before the peer or its remote description
     /// existed. Drained when the description is applied.
     pending_candidates: HashMap<AuthorId, Vec<RTCIceCandidateInit>>,
@@ -354,7 +436,10 @@ impl RtcManager {
     /// Create a manager for `call_id`.
     ///
     /// The configuration is validated here, so a bad frame size or ICE URL
-    /// fails before any socket is opened.
+    /// fails before any socket is opened. A fresh media keyring is generated
+    /// at epoch one; publish [`public_key`](Self::public_key) and install each
+    /// peer's authenticated key with [`install_peer_key`](Self::install_peer_key)
+    /// before media can flow.
     pub fn new(
         local_author: AuthorId,
         call_id: CallId,
@@ -368,9 +453,85 @@ impl RtcManager {
             config,
             event_tx,
             peers: Arc::new(Mutex::new(PeerMap::new())),
+            keys: Arc::new(RwLock::new(MediaKeyring::generate(local_author, call_id))),
+            decrypt_errors: Arc::new(AtomicU64::new(0)),
+            missing_key_reported: Mutex::new(HashMap::new()),
             pending_candidates: HashMap::new(),
             negotiation: HashMap::new(),
         })
+    }
+
+    /// The keyring shared with the daemon, so it can install peer keys and
+    /// rotate keys without rebuilding the manager.
+    pub fn keyring(&self) -> Arc<RwLock<MediaKeyring>> {
+        Arc::clone(&self.keys)
+    }
+
+    /// Replace the keyring, for a daemon that constructs and owns one itself.
+    ///
+    /// Call this before the first peer is ensured: a receive task already
+    /// spawned keeps the keyring it was built with.
+    pub fn set_keyring(&mut self, keyring: Arc<RwLock<MediaKeyring>>) {
+        self.keys = keyring;
+    }
+
+    /// The local public key to publish in a signed control frame.
+    pub fn public_key(&self) -> Result<[u8; 32]> {
+        self.keys
+            .read()
+            .map(|keys| keys.public_key())
+            .map_err(|_| RtcError::Poisoned)
+    }
+
+    /// The current media key epoch.
+    pub fn key_epoch(&self) -> Result<u32> {
+        self.keys
+            .read()
+            .map(|keys| keys.epoch())
+            .map_err(|_| RtcError::Poisoned)
+    }
+
+    /// Install a peer's public key, authenticated by its signed control frame,
+    /// for the given epoch. Only the local epoch is accepted.
+    pub fn install_peer_key(
+        &mut self,
+        author: AuthorId,
+        epoch: u32,
+        public: [u8; 32],
+    ) -> Result<()> {
+        self.keys
+            .write()
+            .map_err(|_| RtcError::Poisoned)?
+            .install_peer(author, epoch, public)
+            .map_err(|err| RtcError::Crypto(err.to_string()))
+    }
+
+    /// Forget a peer's key. Media to and from that peer stops until a new key
+    /// is installed.
+    pub fn remove_peer_key(&mut self, author: AuthorId) -> Result<()> {
+        self.keys
+            .write()
+            .map_err(|_| RtcError::Poisoned)?
+            .remove_peer(author);
+        Ok(())
+    }
+
+    /// Move to the next epoch with a fresh local keypair. Every peer key is
+    /// cleared, so publish the new [`public_key`](Self::public_key) and install
+    /// each peer's new key before expecting media. Returns the new epoch.
+    pub fn rotate_keyring(&mut self) -> Result<u32> {
+        self.keys
+            .write()
+            .map(|mut keys| keys.rotate())
+            .map_err(|_| RtcError::Poisoned)
+    }
+
+    /// The crypto context handed to every peer connection this manager builds.
+    fn crypto(&self) -> MediaCrypto {
+        MediaCrypto {
+            keys: Arc::clone(&self.keys),
+            decrypt_errors: Arc::clone(&self.decrypt_errors),
+        }
     }
 
     /// Ensure a peer connection exists for `remote`.
@@ -421,6 +582,7 @@ impl RtcManager {
             &self.config,
             self.event_tx.clone(),
             Arc::downgrade(&self.peers),
+            self.crypto(),
         )
         .await?;
         self.insert_peer(remote, peer)?;
@@ -504,9 +666,12 @@ impl RtcManager {
     /// Write the Opus payload to every connected peer that has negotiated a
     /// payload type.
     ///
-    /// A write failure marks that peer failed, reports it and closes it; the
-    /// loop continues with the next peer, so one bad connection cannot stop the
-    /// call for everyone else.
+    /// The payload is sealed for each remote author first and the ciphertext is
+    /// what goes on the wire; plaintext is never written when a key is missing.
+    /// A peer without a usable key is skipped and reported at most once per
+    /// peer per epoch. A write failure marks that peer failed, reports it and
+    /// closes it; the loop continues with the next peer, so one bad connection
+    /// cannot stop the call for everyone else.
     pub async fn send_audio(&self, packet: &MediaPacket) -> Result<()> {
         if packet.kind != MediaKind::Audio {
             return Err(RtcError::Packet(
@@ -535,8 +700,17 @@ impl RtcManager {
                 // Negotiation has not exposed the Opus payload type yet.
                 continue;
             };
+            // The keyring guard lives only for this call; it is never held
+            // across an await.
+            let ciphertext = match self.encrypt_for_peer(remote, &packet.payload) {
+                Ok(ciphertext) => ciphertext,
+                Err(err) => {
+                    self.report_send_key_error(remote, err);
+                    continue;
+                }
+            };
             let sample = Sample {
-                data: Bytes::copy_from_slice(&packet.payload),
+                data: Bytes::from(ciphertext),
                 duration,
                 ..Sample::new(Instant::now())
             };
@@ -553,6 +727,46 @@ impl RtcManager {
         Ok(())
     }
 
+    /// Seal one Opus payload for `remote`, or explain why it cannot be sealed.
+    fn encrypt_for_peer(
+        &self,
+        remote: AuthorId,
+        plaintext: &[u8],
+    ) -> std::result::Result<Vec<u8>, CryptoError> {
+        match self.keys.read() {
+            Ok(keys) => keys.encrypt_for(remote, plaintext),
+            // A poisoned keyring is no better than a missing key: refuse to
+            // send rather than fall back to plaintext.
+            Err(_) => Err(CryptoError::NoPeerKey),
+        }
+    }
+
+    /// Report a send-side key failure, rate-limited to once per peer per
+    /// epoch for a missing or stale key.
+    fn report_send_key_error(&self, remote: AuthorId, err: CryptoError) {
+        match err {
+            CryptoError::NoPeerKey | CryptoError::WrongEpoch => {
+                let epoch = self.keys.read().map(|keys| keys.epoch()).unwrap_or(0);
+                let first_for_epoch = self
+                    .missing_key_reported
+                    .lock()
+                    .map(|mut reported| reported.insert(remote, epoch) != Some(epoch))
+                    .unwrap_or(false);
+                if !first_for_epoch {
+                    return;
+                }
+                self.emit_error(format!(
+                    "peer {} has no usable media key at epoch {epoch}; media not sent",
+                    remote.short()
+                ));
+            }
+            other => self.emit_error(format!(
+                "peer {} media encryption failed: {other}",
+                remote.short()
+            )),
+        }
+    }
+
     /// Read the connection statistics for every live peer.
     ///
     /// `rtt_ms` comes from the selected (nominated) ICE candidate pair. Until
@@ -565,9 +779,68 @@ impl RtcManager {
             if peer.shared.failed.load(Ordering::SeqCst) {
                 continue;
             }
-            out.push(peer_stats(author, &peer).await);
+            let (e2ee, key_epoch) = self.peer_key_state(author);
+            let decrypt_errors = peer.shared.decrypt_errors.load(Ordering::Relaxed);
+            let mut stats = peer_stats(author, &peer).await;
+            stats.e2ee = e2ee;
+            stats.key_epoch = key_epoch;
+            stats.decrypt_errors = decrypt_errors;
+            out.push(stats);
         }
-        RtcStats { peers: out }
+        RtcStats {
+            peers: out,
+            decrypt_errors: self.decrypt_errors.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Whether a key is installed for `author` and, if so, its epoch.
+    fn peer_key_state(&self, author: AuthorId) -> (bool, Option<u32>) {
+        match self.keys.read() {
+            Ok(keys) => {
+                let epoch = keys.peer_epoch(author);
+                (epoch.is_some(), epoch)
+            }
+            Err(_) => (false, None),
+        }
+    }
+
+    /// Feed one RTP payload through the same authenticate-and-emit path the
+    /// remote track uses.
+    ///
+    /// This exists so the media boundary can be exercised without a live
+    /// `PeerConnection`. A frame with no key, from the wrong epoch, replayed or
+    /// tampered with is counted and dropped; the call still returns `Ok`.
+    pub fn ingest_rtp_payload(
+        &self,
+        from: AuthorId,
+        seq: u16,
+        timestamp_ms: u64,
+        payload: &[u8],
+    ) -> Result<()> {
+        let peer = self.peer_opt(from).ok_or(RtcError::UnknownPeer(from))?;
+        let reader = TrackReader {
+            call_id: self.call_id,
+            from,
+            event_tx: self.event_tx.clone(),
+            shared: Arc::clone(&peer.shared),
+            crypto: self.crypto(),
+        };
+        let _ = reader.deliver(seq, timestamp_ms, payload);
+        Ok(())
+    }
+
+    /// The most recent RTP payload read from `remote` before decryption.
+    ///
+    /// When E2EE is active this is ciphertext, so it is safe to expose for
+    /// diagnostics. Returns `None` when no frame has been read yet.
+    pub fn last_wire_payload(&self, remote: AuthorId) -> Option<Vec<u8>> {
+        self.peer_opt(remote).and_then(|peer| {
+            peer.shared
+                .last_wire_payload
+                .lock()
+                .ok()
+                .and_then(|last| last.clone())
+        })
     }
 
     /// Close and forget the peer for `remote`. Safe to call when absent.
@@ -583,6 +856,9 @@ impl RtcManager {
         };
         self.pending_candidates.clear();
         self.negotiation.clear();
+        if let Ok(mut reported) = self.missing_key_reported.lock() {
+            reported.clear();
+        }
         for peer in peers {
             peer.shared.failed.store(true, Ordering::SeqCst);
             let _ = peer.pc.close().await;
@@ -671,6 +947,7 @@ impl RtcManager {
                 &self.config,
                 self.event_tx.clone(),
                 Arc::downgrade(&self.peers),
+                self.crypto(),
             )
             .await?;
             self.insert_peer(from, peer)?;
@@ -958,6 +1235,7 @@ async fn build_peer(
     config: &RtcConfig,
     event_tx: Sender<RtcEvent>,
     peers: Weak<Mutex<PeerMap>>,
+    crypto: MediaCrypto,
 ) -> Result<Peer> {
     let mut media = MediaEngine::default();
     media
@@ -996,6 +1274,7 @@ async fn build_peer(
         event_tx,
         shared: Arc::clone(&shared),
         peers,
+        crypto,
     });
 
     let udp_addrs = if config.allow_loopback_candidates {
@@ -1113,6 +1392,11 @@ async fn peer_stats(author: AuthorId, peer: &Peer) -> RtcPeerStats {
         relayed,
         bytes_sent,
         bytes_received,
+        // The caller fills these from the keyring and the shared counters;
+        // stats() has the crypto context, peer_stats() does not.
+        e2ee: false,
+        key_epoch: None,
+        decrypt_errors: 0,
     }
 }
 

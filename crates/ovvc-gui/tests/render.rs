@@ -354,6 +354,9 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
         rtt_ms: 35,
         packets_lost: 12,
         relayed: true,
+        e2ee: true,
+        epoch: 1,
+        e2ee_errors: 0,
     });
     state.voice.error = Some("could not connect WebRTC peer 3f2a: timed out".to_string());
     let local = me().author_id();
@@ -400,6 +403,17 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
         },
     );
 
+    for size in SIZES {
+        render(&ctx, &mut state, size);
+    }
+
+    // A call with no usable key and dropped frames takes the error branches of
+    // the E2EE line, which must still lay out at every window size.
+    if let Some(audio) = state.voice.audio.as_mut() {
+        audio.e2ee = false;
+        audio.epoch = 0;
+        audio.e2ee_errors = 2;
+    }
     for size in SIZES {
         render(&ctx, &mut state, size);
     }

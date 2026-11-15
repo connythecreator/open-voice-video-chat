@@ -2505,10 +2505,14 @@ pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
 /// Whether a daemon error describes a failure of the call's media path.
 ///
 /// The manager's runtime failures do not all say "WebRTC": a peer that dies
-/// mid-call reports `peer <id> connection failed`, and rejected candidates and
-/// invalid RTP use their own prefixes. Those belong in the VOICE panel too.
+/// mid-call reports `peer <id> connection failed`, rejected candidates and
+/// invalid RTP use their own prefixes, and a media-key or decryption failure
+/// explains why a connected call carries no audio. Those belong in the VOICE
+/// panel too.
 fn is_voice_media_error(message: &str) -> bool {
     message.contains("WebRTC")
+        || message.contains("media key")
+        || message.contains("decrypt")
         || message.starts_with("peer ")
         || message.starts_with("candidate from ")
         || (message.starts_with("dropped ") && message.contains("RTP packets"))
@@ -3802,6 +3806,9 @@ mod tests {
             rtt_ms: 35,
             packets_lost: 12,
             relayed: true,
+            e2ee: true,
+            epoch: 1,
+            e2ee_errors: 0,
         }
     }
 
@@ -4049,6 +4056,33 @@ mod tests {
         assert_eq!(
             state.voice.error.as_deref(),
             Some("candidate from 3f2a rejected: address is not permitted")
+        );
+
+        // A peer with no usable media key, and a frame that fails to decrypt,
+        // both mean the call has no media even though the control session is up.
+        state.apply_event(DaemonEvent::Error {
+            guild_id: Some(guild_id),
+            message: "peer 3f2a has no usable media key at epoch 2; media not sent".to_string(),
+        });
+        assert_eq!(
+            state.voice.error.as_deref(),
+            Some("peer 3f2a has no usable media key at epoch 2; media not sent")
+        );
+        state.apply_event(DaemonEvent::Error {
+            guild_id: Some(guild_id),
+            message: "could not publish the media key: channel not found".to_string(),
+        });
+        assert_eq!(
+            state.voice.error.as_deref(),
+            Some("could not publish the media key: channel not found")
+        );
+        state.apply_event(DaemonEvent::Error {
+            guild_id: Some(guild_id),
+            message: "media frame from 3f2a failed to decrypt".to_string(),
+        });
+        assert_eq!(
+            state.voice.error.as_deref(),
+            Some("media frame from 3f2a failed to decrypt")
         );
 
         // An error from another subsystem is not a media-path failure.

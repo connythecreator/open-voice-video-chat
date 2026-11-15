@@ -213,6 +213,11 @@ impl ControlSession {
                         "rtc signalling from a member outside the call".to_string(),
                     ));
                 }
+                ControlKind::VoiceKey { .. } => {
+                    return Err(ControlError::Invalid(
+                        "voice key from a member outside the call".to_string(),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -428,6 +433,11 @@ impl ControlSession {
             | ControlKind::RtcAnswer { .. }
             | ControlKind::RtcCandidate { .. }
             | ControlKind::RtcBye { .. } => {}
+            // A media key is broadcast to the call, verified and passed on. It
+            // is authenticated by the frame signature, but the session keeps no
+            // key state of its own: the media plane owns the keyring, and a
+            // rejoin starts from a fresh epoch rather than a remembered key.
+            ControlKind::VoiceKey { .. } => {}
         }
         Ok(effects)
     }
@@ -1023,6 +1033,13 @@ mod tests {
             old.verify(),
             Err(ControlError::UnsupportedVersion(2))
         ));
+
+        // The version 4 bump fences out version 3, which lacks `VoiceKey`.
+        old.version = 3;
+        assert!(matches!(
+            old.verify(),
+            Err(ControlError::UnsupportedVersion(3))
+        ));
     }
 
     #[test]
@@ -1486,6 +1503,123 @@ mod tests {
         };
         session
             .apply(&sign_voice(alice, guild, session_id, to_bob, 302, now), now)
+            .unwrap();
+    }
+
+    fn voice_key(channel: ChannelId, epoch: u32) -> ControlKind {
+        ControlKind::VoiceKey {
+            channel_id: channel,
+            epoch,
+            public_key: [9; 32],
+        }
+    }
+
+    #[test]
+    fn a_call_member_can_publish_a_media_key_without_changing_session_state() {
+        let now = 14_000;
+        let (mut session, guild, session_id, channel, identities) =
+            call_members_in_a_voice_session(2, now);
+        let alice = &identities[0];
+        let before = session.snapshot(now);
+
+        let effects = session
+            .apply(
+                &sign_voice(alice, guild, session_id, voice_key(channel, 1), 400, now),
+                now,
+            )
+            .unwrap();
+        assert!(effects.is_empty(), "a media key changes no session state");
+        assert_eq!(
+            session.snapshot(now),
+            before,
+            "the session must not store the key"
+        );
+    }
+
+    #[test]
+    fn a_media_key_requires_the_sender_to_be_in_the_call() {
+        let now = 15_000;
+        let channel = voice_channel();
+        let identities = voice_members(3);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let alice = &identities[0];
+        let bob = &identities[1];
+        session
+            .apply(
+                &sign_voice(alice, guild, session_id, voice_join(channel), 1, now),
+                now,
+            )
+            .unwrap();
+
+        // Bob is a guild member but never joined the call.
+        assert!(matches!(
+            session.apply(
+                &sign_voice(bob, guild, session_id, voice_key(channel, 1), 2, now),
+                now
+            ),
+            Err(ControlError::Invalid(_))
+        ));
+
+        // Mallory is not even a guild member.
+        let mallory = Identity::generate();
+        assert!(matches!(
+            session.apply(
+                &sign_voice(&mallory, guild, session_id, voice_key(channel, 1), 3, now),
+                now
+            ),
+            Err(ControlError::NotAMember)
+        ));
+    }
+
+    #[test]
+    fn a_media_key_from_another_guild_or_session_is_rejected() {
+        let now = 16_000;
+        let (mut session, guild, session_id, channel, identities) =
+            call_members_in_a_voice_session(1, now);
+        let alice = &identities[0];
+
+        // A frame built for another guild's call session.
+        let other_guild = GuildId([5; 32]);
+        let other_guild_session = SessionId::for_voice_channel(other_guild, channel);
+        assert!(matches!(
+            session.apply(
+                &sign_voice(
+                    alice,
+                    other_guild,
+                    other_guild_session,
+                    voice_key(channel, 1),
+                    500,
+                    now,
+                ),
+                now
+            ),
+            Err(ControlError::WrongSession)
+        ));
+
+        // The same guild, but a different call session.
+        let other_channel = ChannelId([8; 16]);
+        let other_channel_session = SessionId::for_voice_channel(guild, other_channel);
+        assert!(matches!(
+            session.apply(
+                &sign_voice(
+                    alice,
+                    guild,
+                    other_channel_session,
+                    voice_key(other_channel, 1),
+                    501,
+                    now,
+                ),
+                now
+            ),
+            Err(ControlError::WrongSession)
+        ));
+
+        // The valid frame on this session is still accepted.
+        session
+            .apply(
+                &sign_voice(alice, guild, session_id, voice_key(channel, 1), 502, now),
+                now,
+            )
             .unwrap();
     }
 }

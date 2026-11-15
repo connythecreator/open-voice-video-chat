@@ -610,14 +610,28 @@ async fn rtc_audio_crosses_two_real_daemons() {
             events,
             guild_id,
             voice_channel,
-            &format!("{label}'s engine to capture and encode audio"),
-            |stats| stats.backend == "null" && stats.captured > 0 && stats.packets > 0,
+            &format!("{label}'s engine to capture and encode sealed audio"),
+            |stats| {
+                stats.backend == "null"
+                    && stats.captured > 0
+                    && stats.packets > 0
+                    && stats.e2ee
+                    && stats.epoch >= 1
+            },
         )
         .await;
         assert_eq!(captured.backend, "null", "{label} opened the wrong backend");
         assert_eq!(
             captured.transport, "webrtc",
             "{label} reported the wrong media transport"
+        );
+        assert!(
+            captured.e2ee,
+            "{label} reported plaintext media: {captured:?}"
+        );
+        assert!(
+            captured.epoch >= 1,
+            "{label} reported no media key epoch: {captured:?}"
         );
 
         let played = wait_audio_event(
@@ -627,6 +641,8 @@ async fn rtc_audio_crosses_two_real_daemons() {
             &format!("{label} to play decoded RTP audio"),
             |stats| {
                 stats.transport == "webrtc"
+                    && stats.e2ee
+                    && stats.epoch >= 1
                     && stats.played > 0
                     && stats.peak > 0
                     && stats.rms > 100.0
@@ -636,6 +652,10 @@ async fn rtc_audio_crosses_two_real_daemons() {
         assert!(
             played.played > 0 && played.peak > 0 && played.rms > 100.0,
             "{label} never decoded the peer tone over RTP with real energy: {played:?}"
+        );
+        assert!(
+            played.e2ee && played.epoch >= 1,
+            "{label} played media without reporting E2EE: {played:?}"
         );
     }
 

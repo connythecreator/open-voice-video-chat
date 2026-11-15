@@ -19,6 +19,11 @@
 //! its author, but the session verifies and routes it without keeping any media
 //! state.
 //!
+//! Protocol version 4 adds `VoiceKey`: a call member broadcasts its ephemeral
+//! X25519 media public key for a key epoch. The frame signature binds the key
+//! to the sender's identity, and the session verifies and routes it like the
+//! RTC signals without storing the key.
+//!
 //! The crate deliberately contains no networking. The daemon decides how a
 //! frame reaches a peer, and [`session::ControlSession`] decides what it means.
 

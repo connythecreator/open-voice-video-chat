@@ -544,7 +544,7 @@ mod tests {
             let (mut reader, mut writer) = stream.into_split();
             // Read the client's Hello, then answer as a newer daemon.
             let _ = read_frame(&mut reader).await.unwrap();
-            write_frame(&mut writer, &Frame::Welcome(welcome("3.0")))
+            write_frame(&mut writer, &Frame::Welcome(welcome("4.0")))
                 .await
                 .unwrap();
             // Hold the connection open until the client gives up.

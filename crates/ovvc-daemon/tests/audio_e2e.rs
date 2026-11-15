@@ -692,23 +692,48 @@ async fn audio_media_crosses_two_real_daemons() {
             events,
             guild_id,
             voice_channel,
-            &format!("{label}'s engine to capture and encode audio"),
-            |stats| stats.backend == "null" && stats.captured > 0 && stats.packets > 0,
+            &format!("{label}'s engine to capture and encode sealed audio"),
+            |stats| {
+                stats.backend == "null"
+                    && stats.captured > 0
+                    && stats.packets > 0
+                    && stats.e2ee
+                    && stats.epoch >= 1
+            },
         )
         .await;
         assert_eq!(stats.backend, "null", "{label} opened the wrong backend");
+        assert_eq!(
+            stats.transport, "libp2p",
+            "{label} reported the wrong media transport"
+        );
+        assert!(stats.e2ee, "{label} reported plaintext media: {stats:?}");
+        assert!(
+            stats.epoch >= 1,
+            "{label} reported no media key epoch: {stats:?}"
+        );
 
         let played = wait_audio_event(
             events,
             guild_id,
             voice_channel,
             &format!("{label} to play decoded peer audio"),
-            |stats| stats.played > 0 && stats.peak > 0 && stats.rms > 100.0,
+            |stats| {
+                stats.e2ee
+                    && stats.epoch >= 1
+                    && stats.played > 0
+                    && stats.peak > 0
+                    && stats.rms > 100.0
+            },
         )
         .await;
         assert!(
             played.played > 0 && played.peak > 0 && played.rms > 100.0,
             "{label} never decoded the peer tone with real energy: {played:?}"
+        );
+        assert!(
+            played.e2ee && played.epoch >= 1,
+            "{label} played media without reporting E2EE: {played:?}"
         );
     }
 
@@ -796,6 +821,119 @@ async fn audio_media_crosses_two_real_daemons() {
     })
     .await;
 
+    shutdown(daemon_b, &client_b).await;
+    shutdown(daemon_a, &client_a).await;
+}
+
+/// A leave and rejoin rotates the call's key epoch, and audio only resumes once
+/// both peers are on the new epoch. A frame sealed under the old epoch cannot
+/// decrypt after the rotation, which is what the higher epoch in the resumed
+/// stats proves was exercised.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_rejoin_rotates_the_key_epoch_and_resumes_audio() {
+    let _guard = serial();
+    let mut daemon_a = DaemonProcess::start();
+    let mut daemon_b = DaemonProcess::start();
+    let client_a = connect_client(&mut daemon_a).await;
+    let client_b = connect_client(&mut daemon_b).await;
+
+    let guild_id = create_guild(&client_a, "audio-rotation").await;
+    let voice_channel = create_channel(&client_a, guild_id, "standup", ChannelKind::Voice).await;
+
+    connect(&client_a, guild_id, "/ip4/127.0.0.1/tcp/0", Vec::new()).await;
+    let state_a = wait_listening(&client_a, guild_id).await;
+    let peer_a = state_a.peer_id.clone().expect("A peer id");
+    let addr_a = state_a.listen_addresses[0].clone();
+    let invite = expect(
+        client_a
+            .call(Op::CreateInvite {
+                guild_id,
+                peers: vec![format!("{addr_a}/p2p/{peer_a}")],
+                expires_in_secs: Some(3600),
+            })
+            .await,
+        |reply| match reply {
+            Reply::Invite(invite) => Some(invite.encode().expect("invite encoding")),
+            _ => None,
+        },
+    );
+    expect(
+        client_b
+            .call(Op::JoinGuild {
+                invite,
+                options: NetworkOptionsDto {
+                    listen: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                    ..NetworkOptionsDto::default()
+                },
+            })
+            .await,
+        |reply| match reply {
+            Reply::Guild(Some(guild)) => Some(guild.id),
+            _ => None,
+        },
+    );
+    wait_listening(&client_b, guild_id).await;
+    wait_peers(&client_a, guild_id, 1).await;
+    wait_peers(&client_b, guild_id, 1).await;
+    wait_members(&client_a, guild_id, 2).await;
+    wait_members(&client_b, guild_id, 2).await;
+
+    let mut events_a = client_a.subscribe();
+    voice_join(&client_a, guild_id, voice_channel).await;
+    voice_join(&client_b, guild_id, voice_channel).await;
+    wait_for(BUDGET, "both call members", || async {
+        voice_snapshot(&client_a, guild_id, voice_channel)
+            .await
+            .filter(|snapshot| snapshot.members.len() == 2)
+            .map(|_| ())
+    })
+    .await;
+
+    let first = wait_audio_event(
+        &mut events_a,
+        guild_id,
+        voice_channel,
+        "A to play E2EE audio",
+        |stats| stats.e2ee && stats.epoch >= 1 && stats.played > 0 && stats.peak > 0,
+    )
+    .await;
+    assert!(first.e2ee && first.epoch >= 1, "{first:?}");
+
+    // B leaves; the roster change must rotate A's epoch even though A's own
+    // audio service keeps running.
+    voice_leave(&client_b, guild_id, voice_channel).await;
+    let after_leave = wait_for(BUDGET, "A to rotate after B left", || async {
+        let stats = audio_stats(&client_a, guild_id, voice_channel).await?;
+        (stats.epoch > first.epoch && stats.peers == 0).then_some(stats)
+    })
+    .await;
+
+    // B rejoins; A rotates again, B converges on the new epoch, and decoded
+    // peer audio climbs again. A replay of the old epoch could not be counted
+    // as played at this epoch because its AEAD key no longer exists.
+    voice_join(&client_b, guild_id, voice_channel).await;
+    let resumed = wait_for(BUDGET, "audio to resume on a newer epoch", || async {
+        let stats = audio_stats(&client_a, guild_id, voice_channel).await?;
+        (stats.epoch > after_leave.epoch && stats.e2ee && stats.played > after_leave.played)
+            .then_some(stats)
+    })
+    .await;
+    assert!(
+        resumed.epoch > after_leave.epoch,
+        "the rejoin did not advance the epoch: {} -> {}",
+        after_leave.epoch,
+        resumed.epoch
+    );
+    assert!(
+        resumed.played > after_leave.played,
+        "audio did not resume after the rejoin: played {} -> {}",
+        after_leave.played,
+        resumed.played
+    );
+    assert!(resumed.e2ee, "resumed media was not E2EE: {resumed:?}");
+
+    voice_leave(&client_b, guild_id, voice_channel).await;
+    voice_leave(&client_a, guild_id, voice_channel).await;
     shutdown(daemon_b, &client_b).await;
     shutdown(daemon_a, &client_a).await;
 }

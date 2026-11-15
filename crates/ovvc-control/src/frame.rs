@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ControlError, Result};
 
-pub const CONTROL_VERSION: u16 = 3;
+pub const CONTROL_VERSION: u16 = 4;
 /// Control frames carry a roster, a codec decision, a typing marker or an
 /// SDP/ICE signal, never media itself. A frame larger than this is a protocol
 /// error, not a big payload.
@@ -288,6 +288,17 @@ pub enum ControlKind {
         channel_id: ChannelId,
         to: AuthorId,
     },
+    /// A call member's ephemeral X25519 media public key for one key epoch.
+    ///
+    /// The control frame's signature is what binds the key to its author, so
+    /// peers can trust the key for as long as they trust the sender's identity.
+    /// The frame is broadcast to the members of the call; the control plane
+    /// verifies and routes it but never stores the key.
+    VoiceKey {
+        channel_id: ChannelId,
+        epoch: u32,
+        public_key: [u8; 32],
+    },
 }
 
 impl ControlKind {
@@ -304,7 +315,8 @@ impl ControlKind {
             | ControlKind::RtcOffer { channel_id, .. }
             | ControlKind::RtcAnswer { channel_id, .. }
             | ControlKind::RtcCandidate { channel_id, .. }
-            | ControlKind::RtcBye { channel_id, .. } => Some(*channel_id),
+            | ControlKind::RtcBye { channel_id, .. }
+            | ControlKind::VoiceKey { channel_id, .. } => Some(*channel_id),
             _ => None,
         }
     }
@@ -558,6 +570,20 @@ fn validate_kind(kind: &ControlKind) -> Result<()> {
             }
         }
         ControlKind::RtcBye { to, .. } => validate_rtc_target(to)?,
+        ControlKind::VoiceKey {
+            epoch, public_key, ..
+        } => {
+            if *epoch == 0 {
+                return Err(ControlError::Invalid(
+                    "media key epoch must be greater than zero".to_string(),
+                ));
+            }
+            if public_key.iter().all(|byte| *byte == 0) {
+                return Err(ControlError::Invalid(
+                    "media public key cannot be all zeros".to_string(),
+                ));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -790,5 +816,43 @@ mod tests {
             1,
         );
         assert!(matches!(result, Err(ControlError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_media_key_frame_signs_and_validates_its_shape() {
+        let identity = Identity::generate();
+        let sign = |kind| {
+            ControlFrame::sign(
+                &identity,
+                guild(),
+                SessionId::for_guild(guild()),
+                0,
+                kind,
+                1,
+            )
+        };
+
+        let valid = ControlKind::VoiceKey {
+            channel_id: ChannelId([2; 16]),
+            epoch: 1,
+            public_key: [9; 32],
+        };
+        let frame = sign(valid).unwrap();
+        frame.verify().unwrap();
+        assert_eq!(frame.kind.voice_channel(), Some(ChannelId([2; 16])));
+
+        let zero_epoch = ControlKind::VoiceKey {
+            channel_id: ChannelId([2; 16]),
+            epoch: 0,
+            public_key: [9; 32],
+        };
+        assert!(matches!(sign(zero_epoch), Err(ControlError::Invalid(_))));
+
+        let zero_key = ControlKind::VoiceKey {
+            channel_id: ChannelId([2; 16]),
+            epoch: 1,
+            public_key: [0; 32],
+        };
+        assert!(matches!(sign(zero_key), Err(ControlError::Invalid(_))));
     }
 }

@@ -56,7 +56,8 @@ impl VoiceUi {
         self.snapshot = None;
         self.guild = None;
         // The counters belong to the daemon's service for this call, so a
-        // leave or an ended call must not keep painting the old device.
+        // leave or an ended call must not keep painting the old device or its
+        // E2EE epoch.
         self.audio = None;
     }
 
@@ -262,8 +263,29 @@ pub fn status_line(
         ));
         text.push(' ');
         text.push_str(&media_quality(audio));
+        text.push(' ');
+        text.push_str(&e2ee_badge(audio));
     }
     text
+}
+
+/// The end-to-end encryption badge for the status line.
+///
+/// A call without a usable key is shown as no media rather than as a live call
+/// that silently carries nothing, because the daemon drops every frame it
+/// cannot seal or authenticate. Dropped-frame counters are shown beside the
+/// badge so a sealed call that is losing frames does not look healthy.
+fn e2ee_badge(audio: &VoiceAudioStats) -> String {
+    let badge = if audio.e2ee && audio.epoch > 0 {
+        format!("E2EE e{}", audio.epoch)
+    } else {
+        "E2EE none [no media]".to_string()
+    };
+    if audio.e2ee_errors > 0 {
+        format!("{badge} errs={}", audio.e2ee_errors)
+    } else {
+        badge
+    }
 }
 
 /// The transport and connection-quality suffix for the status line. RTT and
@@ -681,7 +703,7 @@ fn voice_help() -> Overlay {
             "/voice mute|unmute   microphone".to_string(),
             "/voice deafen|undeafen  incoming audio".to_string(),
             "/voice ptt on|off    push-to-talk; hold F8 while on".to_string(),
-            "/voice status        members, topology, coordinators and audio".to_string(),
+            "/voice status        members, topology, coordinators, E2EE and audio".to_string(),
             "/voice help          this list".to_string(),
             String::new(),
             "Markers: [spk] speaking · [mute] muted · [deaf] deafened".to_string(),
@@ -958,11 +980,14 @@ mod tests {
             rtt_ms: 35,
             packets_lost: 12,
             relayed: true,
+            e2ee: true,
+            epoch: 1,
+            e2ee_errors: 0,
         };
         assert_eq!(
             status_line(&negotiated, Some(&audio), "standup", true, false, false),
             "VOICE #standup 2/6 MUTED opus/64k pipewire 2p 20ms x0 \
-             webrtc rtt=35ms lost=12 [relayed]"
+             webrtc rtt=35ms lost=12 [relayed] E2EE e1"
         );
 
         // The interim path has no RTT or loss counter, so the line names the
@@ -977,8 +1002,94 @@ mod tests {
         assert_eq!(
             status_line(&negotiated, Some(&fallback), "standup", false, false, false),
             "VOICE #standup 2/6 opus/64k pipewire 2p 20ms x0 \
-             libp2p rtt=- lost=- relay=unknown"
+             libp2p rtt=- lost=- relay=unknown E2EE e1"
         );
+    }
+
+    #[test]
+    fn a_call_without_a_media_key_is_shown_as_no_media() {
+        let audio = VoiceAudioStats {
+            backend: "pipewire".to_string(),
+            captured: 0,
+            packets: 0,
+            played: 0,
+            concealed: 0,
+            lost: 0,
+            decode_errors: 0,
+            peers: 1,
+            xruns: 0,
+            latency_ms: 20,
+            peak: 0,
+            rms: 0.0,
+            transport: "webrtc".to_string(),
+            rtt_ms: 35,
+            packets_lost: 0,
+            relayed: false,
+            e2ee: false,
+            epoch: 0,
+            e2ee_errors: 0,
+        };
+        let line = status_line(
+            &snapshot_with(None),
+            Some(&audio),
+            "standup",
+            false,
+            false,
+            false,
+        );
+        assert!(line.contains("E2EE none [no media]"), "{line}");
+        assert!(!line.contains("E2EE e0"), "{line}");
+
+        // A stale epoch with a peer that has no key still has no media.
+        let stale = VoiceAudioStats {
+            e2ee: false,
+            epoch: 3,
+            ..audio
+        };
+        let line = status_line(
+            &snapshot_with(None),
+            Some(&stale),
+            "standup",
+            false,
+            false,
+            false,
+        );
+        assert!(line.contains("E2EE none [no media]"), "{line}");
+        assert!(!line.contains("E2EE e3"), "{line}");
+    }
+
+    #[test]
+    fn dropped_media_frames_are_shown_beside_the_e2ee_badge() {
+        let audio = VoiceAudioStats {
+            backend: "pipewire".to_string(),
+            captured: 0,
+            packets: 0,
+            played: 0,
+            concealed: 0,
+            lost: 0,
+            decode_errors: 0,
+            peers: 2,
+            xruns: 0,
+            latency_ms: 20,
+            peak: 0,
+            rms: 0.0,
+            transport: "libp2p".to_string(),
+            rtt_ms: 0,
+            packets_lost: 0,
+            relayed: false,
+            e2ee: true,
+            epoch: 4,
+            e2ee_errors: 7,
+        };
+        let line = status_line(
+            &snapshot_with(None),
+            Some(&audio),
+            "standup",
+            false,
+            false,
+            false,
+        );
+        assert!(line.contains("E2EE e4 errs=7"), "{line}");
     }
 
     fn app() -> (tempfile::TempDir, std::sync::Arc<Client>, App) {
@@ -1089,8 +1200,31 @@ mod tests {
         app.voice.snapshots.insert(channel, snapshot);
         app.voice.muted = true;
         app.voice.push_to_talk = true;
+        app.voice.audio = Some(VoiceAudioStats {
+            backend: "pipewire".to_string(),
+            captured: 0,
+            packets: 0,
+            played: 0,
+            concealed: 0,
+            lost: 0,
+            decode_errors: 0,
+            peers: 2,
+            xruns: 0,
+            latency_ms: 20,
+            peak: 0,
+            rms: 0.0,
+            transport: "webrtc".to_string(),
+            rtt_ms: 35,
+            packets_lost: 0,
+            relayed: false,
+            e2ee: true,
+            epoch: 1,
+            e2ee_errors: 0,
+        });
 
-        let backend = TestBackend::new(120, 30);
+        // Wide enough for the status bar to carry the call, media quality and
+        // E2EE badge without clipping the badge at the end.
+        let backend = TestBackend::new(220, 30);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
@@ -1103,7 +1237,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         let screen = cells
-            .chunks(120)
+            .chunks(220)
             .map(|row| row.concat())
             .collect::<Vec<_>>()
             .join("\n");
@@ -1117,6 +1251,8 @@ mod tests {
             screen.contains("VOICE #standup 2/6 MUTED PTT opus/64k"),
             "{screen}"
         );
+        // The status bar carries the media key epoch beside the call state.
+        assert!(screen.contains("E2EE e1"), "{screen}");
     }
 
     #[test]
@@ -1142,6 +1278,9 @@ mod tests {
                 rtt_ms: 35,
                 packets_lost: 12,
                 relayed: false,
+                e2ee: true,
+                epoch: 1,
+                e2ee_errors: 0,
             }),
             ..VoiceUi::default()
         };

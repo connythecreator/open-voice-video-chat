@@ -2181,7 +2181,10 @@ fn voice_audio_line(stats: &VoiceAudioStats) -> String {
         )
     };
     format!(
-        "audio: {quality} backend={} peers={} latency={}ms xruns={} captured={} packets={} played={} concealed={} lost={} decode_errors={} peak={} rms={:.3}",
+        "audio: {quality} e2ee={} epoch={} e2ee_errors={} backend={} peers={} latency={}ms xruns={} captured={} packets={} played={} concealed={} lost={} decode_errors={} peak={} rms={:.3}",
+        stats.e2ee,
+        stats.epoch,
+        stats.e2ee_errors,
         stats.backend,
         stats.peers,
         stats.latency_ms,
@@ -3113,12 +3116,18 @@ mod tests {
             rtt_ms: 35,
             packets_lost: 12,
             relayed: true,
+            e2ee: true,
+            epoch: 1,
+            e2ee_errors: 0,
         };
         let line = voice_audio_line(&stats);
         assert!(line.contains("transport=webrtc"), "{line}");
         assert!(line.contains("rtt=35ms"), "{line}");
         assert!(line.contains("packets_lost=12"), "{line}");
         assert!(line.contains("relayed=true"), "{line}");
+        assert!(line.contains("e2ee=true"), "{line}");
+        assert!(line.contains("epoch=1"), "{line}");
+        assert!(line.contains("e2ee_errors=0"), "{line}");
         // The existing audio counters are still on the same line.
         assert!(line.contains("backend=pipewire"), "{line}");
         assert!(line.contains("latency=20ms"), "{line}");
@@ -3128,12 +3137,25 @@ mod tests {
             rtt_ms: 0,
             packets_lost: 0,
             relayed: false,
-            ..stats
+            ..stats.clone()
         };
         let line = voice_audio_line(&fallback);
         assert!(line.contains("transport=libp2p"), "{line}");
         assert!(line.contains("rtt=-"), "{line}");
         assert!(line.contains("packets_lost=-"), "{line}");
         assert!(line.contains("relayed=-"), "{line}");
+
+        // A call without a keyring reports no E2EE and epoch zero, so status
+        // does not hide a call that is carrying no media.
+        let no_key = VoiceAudioStats {
+            e2ee: false,
+            epoch: 0,
+            e2ee_errors: 4,
+            ..stats
+        };
+        let line = voice_audio_line(&no_key);
+        assert!(line.contains("e2ee=false"), "{line}");
+        assert!(line.contains("epoch=0"), "{line}");
+        assert!(line.contains("e2ee_errors=4"), "{line}");
     }
 }

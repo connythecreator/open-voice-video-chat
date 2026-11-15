@@ -216,6 +216,16 @@ pub struct VoiceAudioStats {
     pub packets_lost: i64,
     /// Whether any selected WebRTC candidate pair is relayed through TURN.
     pub relayed: bool,
+    /// Whether call media is sealed end to end. Voice is always encrypted in
+    /// this phase, so this is true whenever the call has a media keyring.
+    pub e2ee: bool,
+    /// The media key epoch currently in use. Zero only when no keyring exists
+    /// for the call, which no frontend should see for a live call.
+    pub epoch: u32,
+    /// Frames dropped because a key was missing, the epoch was wrong, the
+    /// counter replayed or authentication failed. Also counts frames that
+    /// could not be encrypted for a peer.
+    pub e2ee_errors: u64,
 }
 
 // The counters are an exact snapshot apart from `rms`, whose partial equality

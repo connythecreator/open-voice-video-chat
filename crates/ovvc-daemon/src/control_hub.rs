@@ -203,6 +203,36 @@ impl ControlHub {
         self.apply_local(frame, members, now)
     }
 
+    /// Sign one media-key frame for the channel's voice session and apply it
+    /// locally, so the hub's own replay guard and membership checks see it
+    /// before it goes on the wire.
+    ///
+    /// The frame is broadcast to the call: every member installs the key for
+    /// its author. A non-member's session accepts it without effect, and the
+    /// daemon ignores a key for a call it is not in.
+    pub fn publish_voice_key(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        epoch: u32,
+        public_key: [u8; 32],
+        now: u64,
+    ) -> Result<HubOutcome, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let frame = self.sign(
+            guild_id,
+            session_id,
+            members,
+            ControlKind::VoiceKey {
+                channel_id,
+                epoch,
+                public_key,
+            },
+        )?;
+        self.apply_local(frame, members, now)
+    }
+
     pub fn set_voice_state(
         &mut self,
         guild_id: GuildId,

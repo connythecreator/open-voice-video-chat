@@ -15,6 +15,10 @@ path = "src/main.rs"
 # only decide whether the binaries are linked at all. Build with
 # `--no-default-features` for a lean daemon that never touches DBus.
 default = ["notify", "tray"]
+# The live audio device backend. Build with `--features pipewire` after
+# `source scripts/audio-dev-env.sh`. Without it the daemon uses the silent
+# null backend and a voice call has no live microphone or speaker.
+pipewire = ["ovvc-audio/pipewire"]
 # Desktop notifications through the freedesktop notification service.
 notify = ["dep:notify-rust"]
 # StatusNotifierItem system tray icon (KDE/freedesktop).
@@ -31,6 +35,7 @@ ovvc-client = { path = "../ovvc-client" }
 ovvc-config = { path = "../ovvc-config" }
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
+ovvc-crypto = { path = "../ovvc-crypto" }
 ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-media = { path = "../ovvc-media" }
 ovvc-rtc = { path = "../ovvc-rtc" }

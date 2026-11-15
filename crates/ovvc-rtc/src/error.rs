@@ -35,6 +35,10 @@ pub enum RtcError {
     #[error("webrtc: {0}")]
     WebRtc(String),
 
+    /// Media key agreement or encryption refused the operation.
+    #[error("media crypto: {0}")]
+    Crypto(String),
+
     /// The internal peer map was poisoned by a panic in another thread.
     #[error("RTC manager state is poisoned")]
     Poisoned,

@@ -247,6 +247,7 @@ async fn run() -> Result<()> {
     // The pumps are already gone, so the workers only have to observe `Stop`.
     daemon.stop_all_audio().await;
     daemon.stop_all_rtc().await;
+    daemon.clear_all_crypto().await;
     if let Some(notifier) = notifier {
         notifier.abort();
     }

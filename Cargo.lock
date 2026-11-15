@@ -4619,6 +4619,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ovvc-crypto"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305",
+ "ovvc-core",
+ "ovvc-media",
+ "rand 0.8.8",
+ "serde",
+ "thiserror 2.0.21",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "ovvc-daemon"
 version = "0.1.0"
 dependencies = [
@@ -4633,6 +4648,7 @@ dependencies = [
  "ovvc-config",
  "ovvc-control",
  "ovvc-core",
+ "ovvc-crypto",
  "ovvc-gui",
  "ovvc-ipc",
  "ovvc-media",
@@ -4735,6 +4751,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "ovvc-core",
+ "ovvc-crypto",
  "ovvc-media",
  "rtc",
  "serde",

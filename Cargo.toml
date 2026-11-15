@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/ovvc-core",
+    "crates/ovvc-crypto",
     "crates/ovvc-config",
     "crates/ovvc-store",
     "crates/ovvc-net",
@@ -74,6 +75,7 @@ lto = "thin"
 anyhow = "1"
 base64 = "0.22"
 blake3 = "1"
+chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
@@ -88,6 +90,8 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting", "macros"] }
 toml = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util", "signal", "process", "fs"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = "1"
 libc = "0.2"
 ksni = "0.3.7"
 notify-rust = "4.19"

@@ -5,10 +5,10 @@
 //! so a CLI, TUI, GUI and web shell can run side by side against one identity
 //! without fighting over the store lock.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use ovvc_audio::{
     AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
@@ -21,6 +21,7 @@ use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, EventKind, GuildId, GuildPolicy, SearchHit as CoreSearchHit,
     has_mention_syntax,
 };
+use ovvc_crypto::{CryptoError, MediaKeyring};
 use ovvc_ipc::{
     ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, NetworkOptionsDto,
     NotificationSettings, Op, PeerSnapshot, PolicyView, Reply, VoiceAudioStats,
@@ -45,6 +46,24 @@ const EVENT_CAPACITY: usize = 512;
 /// manager when this fills. A capacity well above the audio jitter buffer
 /// keeps a normal burst intact without letting a flooding peer grow memory.
 const RTC_EVENT_CAPACITY: usize = 256;
+
+/// How far ahead of an aligned local keyring a received `VoiceKey` epoch may
+/// be.
+///
+/// Epochs advance by one per roster change, so a gap bigger than this is a
+/// stale or hostile frame that would otherwise force a long rotation loop. A
+/// keyring that has not yet aligned with the call may adopt the first
+/// authenticated epoch it sees, however far ahead, so a joiner is not locked
+/// out of a long-lived call.
+const MAX_KEY_EPOCH_ADVANCE: u32 = 64;
+
+/// How often the current epoch key is republished while a call is live.
+///
+/// The control plane is best effort: a `VoiceKey` that is never delivered, or
+/// a publish the hub rate-limits, leaves the peer without a key until the
+/// roster changes again. A periodic republish costs one small signed frame
+/// every few seconds and recovers on its own.
+const KEY_REPUBLISH_INTERVAL_MS: u64 = 3_000;
 
 #[derive(Debug, Default)]
 struct GuildConnection {
@@ -126,6 +145,91 @@ pub struct RtcEventEnvelope {
     event: RtcEvent,
 }
 
+/// Per-call media encryption state shared by the libp2p and WebRTC paths.
+struct CallCrypto {
+    /// The one keyring every transport for this call uses. The RTC manager
+    /// holds a clone, so a rotation here is visible to its RTP path.
+    keyring: Arc<RwLock<MediaKeyring>>,
+    /// The call roster the current epoch key was published for.
+    roster: BTreeSet<AuthorId>,
+    /// Peer public keys already installed, so a repeated `VoiceKey` frame does
+    /// not rebuild a cipher and reset its send counter and replay window.
+    installed: HashMap<AuthorId, (u32, [u8; 32])>,
+    /// The epoch and public key last accepted by the hub, with the time it was
+    /// published. `None` means the publish failed or was lost before it could
+    /// be confirmed, so the reconcile tick must publish again.
+    published: Option<(u32, [u8; 32], u64)>,
+    /// Whether this keyring has ever converged with the call's epoch, either
+    /// by installing a peer key or by adopting a peer's epoch. A fresh keyring
+    /// may jump straight to the call's epoch once; after that the advance cap
+    /// applies.
+    aligned: bool,
+    /// Whether a remote `VoiceKey` has already forced an advance since the
+    /// last local roster rotation. One is enough to converge; accepting more
+    /// between roster changes lets a member spin the rotation forever.
+    advanced_since_rotation: bool,
+    /// Frames this daemon dropped for a missing key, wrong epoch, replay or
+    /// AEAD failure, plus frames it could not encrypt for a target.
+    errors: u64,
+}
+
+/// What a received `VoiceKey` epoch should do to the local keyring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EpochUpdate {
+    /// The epoch is stale, too far ahead of an aligned keyring, or this roster
+    /// term has already been advanced once.
+    Ignore,
+    /// Move straight to this epoch with a fresh local secret.
+    Advance(u32),
+}
+
+/// Decide how a received epoch relates to the local keyring.
+///
+/// A fresh keyring may adopt the first authenticated epoch it sees, however
+/// far ahead it is, because a joiner starts at epoch one while the call may
+/// have rotated hundreds of times. Once aligned, the advance cap applies and
+/// only one remote-driven advance is accepted per roster rotation; otherwise a
+/// member could send repeated `+1` keys and tear the media down every tick.
+fn plan_epoch_update(
+    current: u32,
+    observed: u32,
+    aligned: bool,
+    advanced_since_rotation: bool,
+) -> EpochUpdate {
+    if observed <= current {
+        return EpochUpdate::Ignore;
+    }
+    if !aligned {
+        return EpochUpdate::Advance(observed);
+    }
+    if advanced_since_rotation || observed - current > MAX_KEY_EPOCH_ADVANCE {
+        return EpochUpdate::Ignore;
+    }
+    EpochUpdate::Advance(observed)
+}
+
+/// Whether the current epoch key still needs publishing.
+///
+/// A missing record means the last publish was rejected or never confirmed. A
+/// changed epoch or key always needs a publish. Otherwise the key is
+/// republished after [`KEY_REPUBLISH_INTERVAL_MS`], which recovers from a
+/// frame the network dropped.
+fn key_publication_due(
+    published: Option<(u32, [u8; 32], u64)>,
+    epoch: u32,
+    public_key: [u8; 32],
+    now: u64,
+) -> bool {
+    match published {
+        None => true,
+        Some((published_epoch, published_key, published_at)) => {
+            published_epoch != epoch
+                || published_key != public_key
+                || now.saturating_sub(published_at) >= KEY_REPUBLISH_INTERVAL_MS
+        }
+    }
+}
+
 pub struct Daemon {
     pub client: Arc<Client>,
     /// The layered configuration this process started with.
@@ -146,6 +250,9 @@ pub struct Daemon {
     rtc: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), RtcCall>>,
     /// Next WebRTC generation, matching the audio service rule above.
     rtc_generation: AtomicU64,
+    /// Media keyrings keyed by the call they belong to. Voice media is always
+    /// encrypted, so a call without an entry has no usable media path.
+    crypto: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), CallCrypto>>,
     /// RTC events from every call's manager, drained by the RTC pump.
     rtc_events: mpsc::Sender<RtcEventEnvelope>,
     /// Taken once by the RTC pump at startup.
@@ -194,6 +301,7 @@ impl Daemon {
             audio_generation: AtomicU64::new(0),
             rtc: tokio::sync::Mutex::new(HashMap::new()),
             rtc_generation: AtomicU64::new(0),
+            crypto: tokio::sync::Mutex::new(HashMap::new()),
             rtc_events,
             rtc_event_rx: tokio::sync::Mutex::new(Some(rtc_event_rx)),
             network: Mutex::new(NetworkState::default()),
@@ -624,6 +732,333 @@ impl Daemon {
             .collect()
     }
 
+    // --- per-call media keys ---------------------------------------------
+
+    /// The keyring for one call, if media keys have been set up.
+    async fn call_keyring(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Option<Arc<RwLock<MediaKeyring>>> {
+        self.crypto
+            .lock()
+            .await
+            .get(&(guild_id, channel_id))
+            .map(|call| Arc::clone(&call.keyring))
+    }
+
+    /// Ensure the call has a keyring and rotate it when the roster changed or
+    /// `force_rotate` is set. Returns the shared keyring and whether a new
+    /// epoch key must be published.
+    ///
+    /// A fresh keyring starts at epoch one; a join request forces one rotation
+    /// so the first epoch published is tied to the roster the join produced.
+    async fn sync_call_crypto(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        roster: &[AuthorId],
+        force_rotate: bool,
+    ) -> Option<(Arc<RwLock<MediaKeyring>>, bool)> {
+        let roster: BTreeSet<AuthorId> = roster.iter().copied().collect();
+        let key = (guild_id, channel_id);
+        let mut crypto = self.crypto.lock().await;
+        let Some(entry) = crypto.get_mut(&key) else {
+            let mut keyring =
+                MediaKeyring::generate(self.client.author_id(), CallId::for_channel(channel_id));
+            if force_rotate {
+                keyring.rotate();
+            }
+            let keyring = Arc::new(RwLock::new(keyring));
+            crypto.insert(
+                key,
+                CallCrypto {
+                    keyring: Arc::clone(&keyring),
+                    roster,
+                    installed: HashMap::new(),
+                    published: None,
+                    aligned: false,
+                    advanced_since_rotation: false,
+                    errors: 0,
+                },
+            );
+            return Some((keyring, true));
+        };
+        let changed = force_rotate || entry.roster != roster;
+        if changed {
+            // A rotation clears every peer cipher; peers republish their keys
+            // for the new epoch when they see ours. The new epoch is a fresh
+            // roster term, so one remote advance is allowed again.
+            let mut keys = entry.keyring.write().ok()?;
+            keys.rotate();
+            drop(keys);
+            entry.roster = roster;
+            entry.installed.clear();
+            entry.published = None;
+            entry.advanced_since_rotation = false;
+        }
+        Some((Arc::clone(&entry.keyring), changed))
+    }
+
+    /// Publish the local media public key for the call's current epoch.
+    ///
+    /// Returns whether the hub accepted the frame. The acceptance is recorded
+    /// on the call so a rejected publish is retried on the next reconcile
+    /// tick; the periodic republish also recovers a frame the network lost
+    /// after the hub accepted it.
+    async fn publish_call_key(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        keyring: Arc<RwLock<MediaKeyring>>,
+    ) -> bool {
+        let published = match keyring.read() {
+            Ok(keys) => Some((keys.epoch(), keys.public_key())),
+            Err(_) => None,
+        };
+        let Some((epoch, public_key)) = published else {
+            return false;
+        };
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            hub.publish_voice_key(guild_id, channel_id, members, epoch, public_key, now_ms())
+        };
+        match outcome {
+            Ok(outcome) => {
+                self.broadcast_outcome(outcome);
+                if let Some(entry) = self.crypto.lock().await.get_mut(&(guild_id, channel_id)) {
+                    let still_current = match entry.keyring.read() {
+                        Ok(keys) => keys.epoch() == epoch && keys.public_key() == public_key,
+                        Err(_) => false,
+                    };
+                    if still_current {
+                        entry.published = Some((epoch, public_key, now_ms()));
+                    }
+                }
+                true
+            }
+            Err(error) => {
+                if let Some(entry) = self.crypto.lock().await.get_mut(&(guild_id, channel_id)) {
+                    entry.published = None;
+                }
+                self.emit(DaemonEvent::Error {
+                    guild_id: Some(guild_id),
+                    message: format!("could not publish the media key: {error}"),
+                });
+                false
+            }
+        }
+    }
+
+    /// Align the call's keyring with the voice roster and publish a new epoch
+    /// key when it changed, when the last publish was not confirmed, or when
+    /// the periodic republish is due.
+    ///
+    /// A local join forces a rotation; a remote join or leave rotates because
+    /// the roster changed. A call the local author is not in has no keyring at
+    /// all, so a stale key cannot keep a dead transport usable.
+    async fn refresh_call_keys(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        force_rotate: bool,
+    ) {
+        let members = self.members(guild_id);
+        let snapshot = {
+            let mut hub = self.control.lock().await;
+            hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
+        };
+        let local_author = self.client.author_id();
+        let Some(call) = voice_call(&snapshot, channel_id) else {
+            self.drop_call_crypto(guild_id, channel_id).await;
+            return;
+        };
+        if !call
+            .members
+            .iter()
+            .any(|member| member.author == local_author)
+        {
+            self.drop_call_crypto(guild_id, channel_id).await;
+            return;
+        }
+        let roster: Vec<AuthorId> = call.members.iter().map(|member| member.author).collect();
+        let Some((keyring, changed)) = self
+            .sync_call_crypto(guild_id, channel_id, &roster, force_rotate)
+            .await
+        else {
+            return;
+        };
+        let republish = {
+            let crypto = self.crypto.lock().await;
+            match crypto.get(&(guild_id, channel_id)) {
+                Some(entry) => match entry.keyring.read() {
+                    Ok(keys) => key_publication_due(
+                        entry.published,
+                        keys.epoch(),
+                        keys.public_key(),
+                        now_ms(),
+                    ),
+                    Err(_) => false,
+                },
+                None => false,
+            }
+        };
+        if changed || republish {
+            self.publish_call_key(guild_id, channel_id, &members, keyring)
+                .await;
+        }
+    }
+
+    /// Install a peer's authenticated media key and converge on its epoch.
+    ///
+    /// An older epoch is ignored. A newer epoch advances the local keyring and
+    /// republishes the local key, so the two sides meet on one epoch rather
+    /// than one silently keeping media for a past epoch. The session has
+    /// already verified the signature and that the sender is a call member.
+    async fn handle_remote_voice_key(&self, guild_id: GuildId, frame: &ControlFrame) {
+        let ControlKind::VoiceKey {
+            channel_id,
+            epoch,
+            public_key,
+        } = &frame.kind
+        else {
+            return;
+        };
+        let (channel_id, epoch, public_key) = (*channel_id, *epoch, *public_key);
+        let members = self.members(guild_id);
+        let snapshot = {
+            let mut hub = self.control.lock().await;
+            hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
+        };
+        let local_author = self.client.author_id();
+        let Some(call) = voice_call(&snapshot, channel_id) else {
+            return;
+        };
+        if !call
+            .members
+            .iter()
+            .any(|member| member.author == local_author)
+        {
+            return;
+        }
+        if !call
+            .members
+            .iter()
+            .any(|member| member.author == frame.from)
+        {
+            return;
+        }
+        let roster: Vec<AuthorId> = call.members.iter().map(|member| member.author).collect();
+        let Some((keyring, local_changed)) = self
+            .sync_call_crypto(guild_id, channel_id, &roster, false)
+            .await
+        else {
+            return;
+        };
+        let advanced = {
+            let mut crypto = self.crypto.lock().await;
+            let Some(entry) = crypto.get_mut(&(guild_id, channel_id)) else {
+                return;
+            };
+            if entry.installed.get(&frame.from) == Some(&(epoch, public_key)) {
+                return;
+            }
+            let mut keys = match entry.keyring.write() {
+                Ok(keys) => keys,
+                Err(_) => return,
+            };
+            let mut advanced = false;
+            let was_aligned = entry.aligned;
+            if let EpochUpdate::Advance(target) = plan_epoch_update(
+                keys.epoch(),
+                epoch,
+                entry.aligned,
+                entry.advanced_since_rotation,
+            ) && keys.rotate_to(target).is_ok()
+            {
+                advanced = true;
+                entry.aligned = true;
+                // Initial alignment does not use up this roster term's one
+                // remote advance; an already aligned keyring does.
+                entry.advanced_since_rotation = was_aligned;
+                entry.installed.clear();
+            }
+            if epoch == keys.epoch() {
+                match keys.install_peer(frame.from, epoch, public_key) {
+                    Ok(()) => {
+                        entry.installed.insert(frame.from, (epoch, public_key));
+                        entry.aligned = true;
+                    }
+                    Err(_) => entry.errors = entry.errors.saturating_add(1),
+                }
+            }
+            advanced
+        };
+        if advanced || local_changed {
+            self.publish_call_key(guild_id, channel_id, &members, keyring)
+                .await;
+        }
+    }
+
+    /// Decrypt one wire media packet for the local call.
+    ///
+    /// A packet with no keyring, no peer key, the wrong epoch, a replayed
+    /// counter or a bad tag returns `None` and is counted. Plaintext never
+    /// leaves this function for a frame that did not authenticate.
+    async fn decrypt_media(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: &ovvc_media::MediaPacket,
+    ) -> Option<ovvc_media::MediaPacket> {
+        let keyring = self.call_keyring(guild_id, channel_id).await?;
+        let plaintext = match keyring.read() {
+            Ok(keys) => keys.decrypt_from(packet.author, &packet.payload),
+            Err(_) => Err(CryptoError::NoPeerKey),
+        };
+        match plaintext {
+            Ok(payload) => ovvc_media::MediaPacket::new(
+                packet.kind,
+                packet.call_id,
+                packet.author,
+                packet.seq,
+                packet.timestamp_ms,
+                payload,
+            )
+            .ok(),
+            Err(_) => {
+                self.record_crypto_errors(guild_id, channel_id, 1).await;
+                None
+            }
+        }
+    }
+
+    /// Count dropped or unencryptable frames for one call.
+    async fn record_crypto_errors(&self, guild_id: GuildId, channel_id: ChannelId, count: u64) {
+        if let Some(call) = self.crypto.lock().await.get_mut(&(guild_id, channel_id)) {
+            call.errors = call.errors.saturating_add(count);
+        }
+    }
+
+    /// Forget one call's keyring and every peer key in it.
+    async fn drop_call_crypto(&self, guild_id: GuildId, channel_id: ChannelId) {
+        self.crypto.lock().await.remove(&(guild_id, channel_id));
+    }
+
+    /// Forget every call keyring in a guild, for disconnect and leaving.
+    async fn drop_guild_crypto(&self, guild_id: GuildId) {
+        self.crypto
+            .lock()
+            .await
+            .retain(|(call_guild, _), _| *call_guild != guild_id);
+    }
+
+    /// Forget every call keyring, for daemon shutdown.
+    pub async fn clear_all_crypto(&self) {
+        self.crypto.lock().await.clear();
+    }
+
     // --- WebRTC media -----------------------------------------------------
 
     /// Whether this daemon carries call media over WebRTC.
@@ -645,6 +1080,16 @@ impl Daemon {
         if !self.rtc_enabled() {
             return false;
         }
+        // The daemon owns the keyring so the same keys serve both transports.
+        // Without one there is no end-to-end key to publish, and starting a
+        // manager would silently create an unshared one.
+        let Some(keyring) = self.call_keyring(guild_id, channel_id).await else {
+            self.emit(DaemonEvent::Error {
+                guild_id: Some(guild_id),
+                message: "call media keys are not ready; WebRTC media was not started".to_string(),
+            });
+            return false;
+        };
         let mut rtc = self.rtc.lock().await;
         if rtc.contains_key(&(guild_id, channel_id)) {
             return true;
@@ -654,12 +1099,7 @@ impl Daemon {
             .unwrap_or(16);
         let config = ovvc_rtc::RtcConfig {
             ice_servers: self.config.media.ice_servers.clone(),
-            turn_username: self
-                .config
-                .media
-                .turn_username
-                .clone()
-                .unwrap_or_default(),
+            turn_username: self.config.media.turn_username.clone().unwrap_or_default(),
             turn_credential: self
                 .config
                 .media
@@ -681,7 +1121,12 @@ impl Daemon {
             config,
             tx,
         ) {
-            Ok(manager) => manager,
+            Ok(mut manager) => {
+                // Attach the call's shared keyring before any peer connection
+                // exists, so every track reader and sender sees the same keys.
+                manager.set_keyring(keyring);
+                manager
+            }
             Err(error) => {
                 self.emit(DaemonEvent::Error {
                     guild_id: Some(guild_id),
@@ -766,6 +1211,10 @@ impl Daemon {
     /// connection failed) is dialled again. When the local author is no longer
     /// in the call the whole transport is closed.
     async fn reconcile_rtc(&self, guild_id: GuildId, channel_id: ChannelId) {
+        // The roster drives both transports. This also creates the keyring on
+        // the first reconcile and rotates it after a membership change, so a
+        // rotation gap can never leave a transport running on old keys.
+        self.refresh_call_keys(guild_id, channel_id, false).await;
         if !self.rtc_enabled() {
             return;
         }
@@ -863,6 +1312,64 @@ impl Daemon {
             .fold(0i64, |total, peer| total.saturating_add(peer.packets_lost));
         let relayed = call.last_stats.peers.iter().any(|peer| peer.relayed);
         (transport, rtt_ms, packets_lost, relayed)
+    }
+
+    /// The end-to-end encryption fields for a `VoiceAudioStats` sample.
+    ///
+    /// `epoch` and the local error counter come from the call's keyring; the
+    /// WebRTC peer state and its decrypt counter come from the last transport
+    /// sample. On both transports `e2ee` is true only when every live call
+    /// peer has a key for the current epoch, so a keyless peer that causes
+    /// every frame to be dropped cannot be reported as a sealed call. A call
+    /// with no keyring reports `e2ee = false` rather than pretending the
+    /// plaintext it is dropping was secure.
+    async fn e2ee_metrics(&self, guild_id: GuildId, channel_id: ChannelId) -> (bool, u32, u64) {
+        let (keyring, roster, local_errors) = {
+            let crypto = self.crypto.lock().await;
+            match crypto.get(&(guild_id, channel_id)) {
+                Some(call) => (
+                    Some(Arc::clone(&call.keyring)),
+                    call.roster.clone(),
+                    call.errors,
+                ),
+                None => (None, BTreeSet::new(), 0),
+            }
+        };
+        let Some(keyring) = keyring else {
+            return (false, 0, local_errors);
+        };
+        let local_author = self.client.author_id();
+        let (epoch, peers_have_keys) = match keyring.read() {
+            Ok(keys) => {
+                let epoch = keys.epoch();
+                // Every live peer except this member must have a cipher for
+                // the current epoch. A peer that never published a key (or
+                // whose frame was lost) means the call is not sealed, even
+                // though this side still holds a keyring.
+                let peers_have_keys = roster
+                    .iter()
+                    .filter(|author| **author != local_author)
+                    .all(|author| keys.peer_epoch(*author) == Some(epoch));
+                (epoch, peers_have_keys)
+            }
+            Err(_) => (0, false),
+        };
+        if !self.rtc_enabled() {
+            return (epoch != 0 && peers_have_keys, epoch, local_errors);
+        }
+        let rtc = self.rtc.lock().await;
+        let stats = rtc
+            .get(&(guild_id, channel_id))
+            .map(|call| call.last_stats.clone())
+            .unwrap_or_default();
+        // A call with no peers yet is still encrypted. Once peers exist, every
+        // live one must have a key for the transport to count as sealed. The
+        // WebRTC transport reports each live peer's key state directly; the
+        // libp2p path has no such list, so its roster check above is the only
+        // signal that a member is still keyless.
+        let e2ee = epoch != 0 && stats.peers.iter().all(|peer| peer.e2ee);
+        let errors = stats.decrypt_errors.saturating_add(local_errors);
+        (e2ee, epoch, errors)
     }
 
     /// Poll every live transport once and fold the snapshot into its call.
@@ -1185,11 +1692,15 @@ impl Daemon {
         }
     }
 
-    /// Send one captured packet to the other members of the call.
+    /// Send one captured packet to the other members of the call, sealed for
+    /// each target author.
     ///
     /// The control hub is the source of truth for the roster, so a call that
     /// has ended, or a snapshot that does not name any other member, simply
-    /// drops the packet rather than dialling a stale peer.
+    /// drops the packet rather than dialling a stale peer. The packet's
+    /// payload is replaced with the per-author ciphertext before it is sent;
+    /// a target without an installed key is skipped and counted, never sent
+    /// plaintext.
     async fn forward_media(
         &self,
         guild_id: GuildId,
@@ -1214,11 +1725,49 @@ impl Daemon {
         if authors.is_empty() {
             return;
         }
-        // A frame that cannot be sent is superseded by the next one, so the
-        // error is dropped rather than turned into a per-packet frontend event.
-        let _ = self
-            .client
-            .send_media(guild_id, channel_id, packet, &authors);
+        let Some(keyring) = self.call_keyring(guild_id, channel_id).await else {
+            self.record_crypto_errors(guild_id, channel_id, authors.len() as u64)
+                .await;
+            return;
+        };
+        let mut sealed = Vec::with_capacity(authors.len());
+        let mut failed = 0u64;
+        match keyring.read() {
+            Ok(keys) => {
+                for author in &authors {
+                    match keys.encrypt_for(*author, &packet.payload) {
+                        Ok(ciphertext) => sealed.push((*author, ciphertext)),
+                        Err(_) => failed += 1,
+                    }
+                }
+            }
+            Err(_) => failed = authors.len() as u64,
+        }
+        if failed > 0 {
+            self.record_crypto_errors(guild_id, channel_id, failed)
+                .await;
+        }
+        for (author, ciphertext) in sealed {
+            let encrypted = match ovvc_media::MediaPacket::new(
+                packet.kind,
+                packet.call_id,
+                packet.author,
+                packet.seq,
+                packet.timestamp_ms,
+                ciphertext,
+            ) {
+                Ok(encrypted) => encrypted,
+                Err(_) => {
+                    self.record_crypto_errors(guild_id, channel_id, 1).await;
+                    continue;
+                }
+            };
+            // A frame that cannot be sent is superseded by the next one, so
+            // the error is dropped rather than a per-packet frontend event.
+            let _ = self
+                .client
+                .send_media(guild_id, channel_id, encrypted, &[author]);
+        }
     }
 
     /// Publish the local speaking indicator when the detector changes.
@@ -1270,6 +1819,7 @@ impl Daemon {
         let peers = stats.peers.min(roster_peers);
         let (transport, rtt_ms, packets_lost, relayed) =
             self.rtc_metrics(guild_id, channel_id).await;
+        let (e2ee, epoch, e2ee_errors) = self.e2ee_metrics(guild_id, channel_id).await;
         let stats = VoiceAudioStats {
             backend: stats.backend,
             captured: stats.captured,
@@ -1287,6 +1837,9 @@ impl Daemon {
             rtt_ms,
             packets_lost,
             relayed,
+            e2ee,
+            epoch,
+            e2ee_errors,
         };
         {
             let mut audio = self.audio.lock().await;
@@ -1358,6 +1911,12 @@ impl Daemon {
         if !in_call {
             return;
         }
+        // The payload is ciphertext on the wire. A missing key, wrong epoch,
+        // replay or bad tag drops the frame and is counted; it never reaches
+        // the decoder as plaintext.
+        let Some(packet) = self.decrypt_media(guild_id, channel_id, &packet).await else {
+            return;
+        };
         let audio = self.audio.lock().await;
         if let Some(call) = audio.get(&(guild_id, channel_id)) {
             let _ = call.handle.send(AudioCommand::Media(packet));
@@ -1507,6 +2066,7 @@ impl Daemon {
             Op::LeaveGuild { guild_id } => {
                 self.stop_audio_guild(guild_id).await;
                 self.stop_rtc_guild(guild_id).await;
+                self.drop_guild_crypto(guild_id).await;
                 self.client.leave_guild(guild_id).map_err(to_ipc)?;
                 self.client.disconnect(guild_id);
                 self.network
@@ -1717,6 +2277,7 @@ impl Daemon {
             Op::Disconnect { guild_id } => {
                 self.stop_audio_guild(guild_id).await;
                 self.stop_rtc_guild(guild_id).await;
+                self.drop_guild_crypto(guild_id).await;
                 self.client.disconnect(guild_id);
                 self.network
                     .lock()
@@ -1839,6 +2400,10 @@ impl Daemon {
                 };
                 let snapshot = voice_call(&outcome.snapshot, channel_id);
                 self.broadcast_outcome(outcome);
+                // Create the call's keyring and publish its first epoch before
+                // any media can flow. The join forces a rotation, so the first
+                // published epoch is tied to the roster the join produced.
+                self.refresh_call_keys(guild_id, channel_id, true).await;
                 // The call now exists locally, so start capturing and playing
                 // even if the only member is this one.
                 self.start_audio(guild_id, channel_id, muted, deafened, push_to_talk)
@@ -1872,6 +2437,7 @@ impl Daemon {
                 self.broadcast_outcome(outcome);
                 self.stop_audio(guild_id, channel_id).await;
                 self.stop_rtc(guild_id, channel_id).await;
+                self.drop_call_crypto(guild_id, channel_id).await;
                 Ok(Reply::Voice(snapshot))
             }
             Op::SetVoiceState {
@@ -2320,8 +2886,12 @@ impl Daemon {
             Ok(outcome) => {
                 self.broadcast_outcome(outcome);
                 // The hub verified the frame, so an RTC signal is authentic
-                // and may be handed to the media transport. A voice frame can
-                // have changed the roster, so the peer set is reconciled.
+                // and may be handed to the media transport. A media key is
+                // installed before the roster reconcile so the new epoch is
+                // usable as soon as the peer connection is dialled.
+                if matches!(&frame.kind, ControlKind::VoiceKey { .. }) {
+                    self.handle_remote_voice_key(guild_id, &frame).await;
+                }
                 if frame.kind.rtc_target().is_some() {
                     self.handle_rtc_control(guild_id, &frame).await;
                 } else if matches!(
@@ -2380,6 +2950,9 @@ impl Daemon {
         let mut keys: HashSet<(GuildId, ChannelId)> =
             self.audio.lock().await.keys().copied().collect();
         keys.extend(self.rtc.lock().await.keys().copied());
+        // A keyring can outlive both transports if the audio service failed to
+        // start, so it is a third source of calls that need reconciling.
+        keys.extend(self.crypto.lock().await.keys().copied());
         let local_author = self.client.author_id();
         for (guild_id, channel_id) in keys {
             let members = self.members(guild_id);
@@ -2395,6 +2968,7 @@ impl Daemon {
             if !still_in_call {
                 self.stop_audio(guild_id, channel_id).await;
                 self.stop_rtc(guild_id, channel_id).await;
+                self.drop_call_crypto(guild_id, channel_id).await;
             } else {
                 // A member lease that expired changes the call's peer set even
                 // though no control frame was produced.
@@ -2550,8 +3124,11 @@ mod tests {
     use tokio::sync::watch;
 
     fn test_daemon(dir: &std::path::Path) -> Daemon {
+        test_daemon_with_config(dir, ovvc_config::Config::default())
+    }
+
+    fn test_daemon_with_config(dir: &std::path::Path, config: ovvc_config::Config) -> Daemon {
         let client = Arc::new(Client::open_local(dir).expect("in-process client"));
-        let config = ovvc_config::Config::default();
         let (shutdown, _) = watch::channel(false);
         Daemon::new(
             client,
@@ -2748,5 +3325,325 @@ mod tests {
             stored.captured, 10,
             "a stale stats event replaced the live counters"
         );
+    }
+
+    #[tokio::test]
+    async fn plaintext_replayed_and_keyless_media_are_dropped_and_counted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id) = voice_call(&daemon);
+        let local = daemon.client.author_id();
+        let peer = AuthorId([9; 32]);
+        let call_id = CallId::for_channel(channel_id);
+
+        // Two keyrings for the same call, each with the other's public key.
+        let mut peer_keys = MediaKeyring::generate(peer, call_id);
+        let mut local_keys = MediaKeyring::generate(local, call_id);
+        local_keys
+            .install_peer(peer, local_keys.epoch(), peer_keys.public_key())
+            .expect("peer key installs");
+        peer_keys
+            .install_peer(local, peer_keys.epoch(), local_keys.public_key())
+            .expect("local key installs");
+        let epoch = local_keys.epoch();
+        daemon.crypto.lock().await.insert(
+            (guild_id, channel_id),
+            CallCrypto {
+                keyring: Arc::new(RwLock::new(local_keys)),
+                roster: [local, peer].into_iter().collect(),
+                installed: HashMap::from([(peer, (epoch, peer_keys.public_key()))]),
+                published: None,
+                aligned: true,
+                advanced_since_rotation: false,
+                errors: 0,
+            },
+        );
+
+        let ciphertext = peer_keys
+            .encrypt_for(local, b"opus frame")
+            .expect("peer encrypts");
+        let wire = ovvc_media::MediaPacket::new(
+            ovvc_media::MediaKind::Audio,
+            call_id,
+            peer,
+            1,
+            0,
+            ciphertext,
+        )
+        .expect("wire packet");
+        let decoded = daemon
+            .decrypt_media(guild_id, channel_id, &wire)
+            .await
+            .expect("authenticated ciphertext decrypts");
+        assert_eq!(decoded.payload, b"opus frame");
+        assert_eq!(decoded.author, peer);
+
+        // The same counter again is a replay and must not play twice.
+        assert!(
+            daemon
+                .decrypt_media(guild_id, channel_id, &wire)
+                .await
+                .is_none(),
+            "a replayed frame reached the decoder"
+        );
+
+        // A plaintext payload is not a valid sealed frame.
+        let plaintext = ovvc_media::MediaPacket::new(
+            ovvc_media::MediaKind::Audio,
+            call_id,
+            peer,
+            2,
+            0,
+            b"plaintext".to_vec(),
+        )
+        .expect("plaintext packet");
+        assert!(
+            daemon
+                .decrypt_media(guild_id, channel_id, &plaintext)
+                .await
+                .is_none(),
+            "a plaintext packet reached the decoder"
+        );
+
+        // A peer with no installed key cannot have its frame decrypted.
+        if let Some(keyring) = daemon.call_keyring(guild_id, channel_id).await {
+            keyring.write().expect("keyring").remove_peer(peer);
+        }
+        let ciphertext = peer_keys
+            .encrypt_for(local, b"another frame")
+            .expect("peer encrypts");
+        let keyless = ovvc_media::MediaPacket::new(
+            ovvc_media::MediaKind::Audio,
+            call_id,
+            peer,
+            3,
+            0,
+            ciphertext,
+        )
+        .expect("keyless packet");
+        assert!(
+            daemon
+                .decrypt_media(guild_id, channel_id, &keyless)
+                .await
+                .is_none(),
+            "a packet without a peer key reached the decoder"
+        );
+
+        let errors = daemon
+            .crypto
+            .lock()
+            .await
+            .get(&(guild_id, channel_id))
+            .expect("crypto entry")
+            .errors;
+        assert_eq!(errors, 3, "each dropped frame must be counted once");
+    }
+
+    async fn next_voice_key(
+        events: &mut broadcast::Receiver<DaemonEvent>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> (u32, [u8; 32]) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match events.recv().await.expect("event channel open") {
+                    DaemonEvent::Control {
+                        guild_id: event_guild,
+                        frame,
+                        ..
+                    } if event_guild == guild_id => {
+                        if let ControlKind::VoiceKey {
+                            channel_id: event_channel,
+                            epoch,
+                            public_key,
+                        } = &frame.kind
+                            && *event_channel == channel_id
+                        {
+                            return (*epoch, *public_key);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("a VoiceKey frame")
+    }
+
+    #[tokio::test]
+    async fn a_lost_voice_key_is_republished_on_the_next_reconcile() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id) = voice_call(&daemon);
+        let members = daemon.members(guild_id);
+        daemon
+            .control
+            .lock()
+            .await
+            .voice_join(
+                guild_id,
+                channel_id,
+                &members,
+                false,
+                false,
+                false,
+                now_ms(),
+            )
+            .expect("local join");
+        let mut events = daemon.events.subscribe();
+
+        daemon.refresh_call_keys(guild_id, channel_id, true).await;
+        let first = next_voice_key(&mut events, guild_id, channel_id).await;
+
+        // The first frame was never confirmed: either the hub rejected the
+        // publish or the network dropped it. The reconcile tick must send the
+        // same epoch key again even though the roster has not changed.
+        daemon
+            .crypto
+            .lock()
+            .await
+            .get_mut(&(guild_id, channel_id))
+            .expect("crypto entry")
+            .published = None;
+        daemon.refresh_call_keys(guild_id, channel_id, false).await;
+        let second = next_voice_key(&mut events, guild_id, channel_id).await;
+
+        assert_eq!(
+            first, second,
+            "the retry must republish the current epoch, not a different key"
+        );
+
+        // The republished frame is usable: a peer that missed the first one can
+        // install the same epoch key and decrypt media from this daemon.
+        let (epoch, daemon_public) = second;
+        let local = daemon.client.author_id();
+        let peer = AuthorId([0x42; 32]);
+        let call_id = CallId::for_channel(channel_id);
+        let mut peer_keys = MediaKeyring::generate(peer, call_id);
+        peer_keys
+            .rotate_to(epoch)
+            .expect("peer aligns to the epoch");
+        peer_keys
+            .install_peer(local, epoch, daemon_public)
+            .expect("peer installs the republished key");
+        {
+            let mut crypto = daemon.crypto.lock().await;
+            crypto
+                .get_mut(&(guild_id, channel_id))
+                .expect("crypto entry")
+                .keyring
+                .write()
+                .expect("keyring")
+                .install_peer(peer, epoch, peer_keys.public_key())
+                .expect("daemon installs the peer key");
+        }
+        let frame = daemon
+            .call_keyring(guild_id, channel_id)
+            .await
+            .expect("keyring")
+            .read()
+            .expect("keyring")
+            .encrypt_for(peer, b"opus frame")
+            .expect("daemon encrypts for the peer");
+        assert_eq!(
+            peer_keys
+                .decrypt_from(local, &frame)
+                .expect("peer decrypts"),
+            b"opus frame"
+        );
+    }
+
+    #[test]
+    fn an_aligned_keyring_takes_one_remote_advance_per_roster_rotation() {
+        // A fresh keyring adopts the call's observed epoch even from far away,
+        // which is what lets a joiner reach a call that has rotated for a long
+        // time.
+        assert_eq!(
+            plan_epoch_update(2, 101, false, false),
+            EpochUpdate::Advance(101)
+        );
+        // Once aligned, a normal one-step advance is still accepted.
+        assert_eq!(
+            plan_epoch_update(101, 102, true, false),
+            EpochUpdate::Advance(102)
+        );
+        // Repeated +1 frames between roster changes are ignored, so a member
+        // cannot spin the rotation forever.
+        assert_eq!(plan_epoch_update(101, 102, true, true), EpochUpdate::Ignore);
+        // A jump beyond the cap is refused once aligned.
+        assert_eq!(
+            plan_epoch_update(101, 102 + MAX_KEY_EPOCH_ADVANCE, true, false),
+            EpochUpdate::Ignore
+        );
+        // A stale epoch is always ignored.
+        assert_eq!(
+            plan_epoch_update(101, 100, true, false),
+            EpochUpdate::Ignore
+        );
+    }
+
+    #[test]
+    fn a_publish_is_due_when_unconfirmed_changed_or_after_the_interval() {
+        let key = [3u8; 32];
+        assert!(key_publication_due(None, 4, key, 10));
+        assert!(!key_publication_due(Some((4, key, 10)), 4, key, 10));
+        assert!(key_publication_due(
+            Some((4, key, 10)),
+            4,
+            key,
+            10 + KEY_REPUBLISH_INTERVAL_MS
+        ));
+        assert!(key_publication_due(Some((3, key, 10)), 4, key, 10));
+        assert!(key_publication_due(Some((4, [9u8; 32], 10)), 4, key, 10));
+    }
+
+    #[tokio::test]
+    async fn a_keyless_libp2p_peer_is_not_reported_as_e2ee() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = ovvc_config::Config::default();
+        config.media.transport = "libp2p".to_string();
+        let daemon = test_daemon_with_config(dir.path(), config);
+        let (guild_id, channel_id) = voice_call(&daemon);
+        let local = daemon.client.author_id();
+        let peer = AuthorId([7; 32]);
+        let call_id = CallId::for_channel(channel_id);
+        let local_keys = MediaKeyring::generate(local, call_id);
+        let epoch = local_keys.epoch();
+        daemon.crypto.lock().await.insert(
+            (guild_id, channel_id),
+            CallCrypto {
+                keyring: Arc::new(RwLock::new(local_keys)),
+                roster: [local, peer].into_iter().collect(),
+                installed: HashMap::new(),
+                published: None,
+                aligned: true,
+                advanced_since_rotation: false,
+                errors: 0,
+            },
+        );
+
+        let (e2ee, reported_epoch, _) = daemon.e2ee_metrics(guild_id, channel_id).await;
+        assert_eq!(reported_epoch, epoch);
+        assert!(
+            !e2ee,
+            "a peer with no key must not be reported as an encrypted call"
+        );
+
+        // Once the peer's authenticated key is installed, the call is sealed.
+        let peer_keys = MediaKeyring::generate(peer, call_id);
+        {
+            let mut crypto = daemon.crypto.lock().await;
+            let entry = crypto
+                .get_mut(&(guild_id, channel_id))
+                .expect("crypto entry");
+            entry
+                .keyring
+                .write()
+                .expect("keyring")
+                .install_peer(peer, epoch, peer_keys.public_key())
+                .expect("peer key");
+        }
+        let (e2ee, _, _) = daemon.e2ee_metrics(guild_id, channel_id).await;
+        assert!(e2ee, "a keyed peer pair must report E2EE");
     }
 }

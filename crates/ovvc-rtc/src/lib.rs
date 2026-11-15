@@ -13,6 +13,17 @@
 //! is expected to move them over libp2p request-response. Identity and control
 //! stay on libp2p.
 //!
+//! # Media encryption
+//!
+//! Every RTP payload is sealed end to end with
+//! [`ovvc_crypto::MediaKeyring`] before it is written, and opened again before
+//! it becomes a [`RtcEvent::Media`]. A peer with no installed key sends
+//! nothing and its received frames are dropped and counted; plaintext is never
+//! written or emitted. The daemon publishes [`RtcManager::public_key`] in the
+//! signed control frame, installs each authenticated peer key with
+//! [`RtcManager::install_peer_key`], and calls
+//! [`RtcManager::rotate_keyring`] to move epoch.
+//!
 //! # Offerer rule
 //!
 //! The lower [`AuthorId`](ovvc_core::AuthorId) creates the offer. Calling

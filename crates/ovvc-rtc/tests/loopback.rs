@@ -56,6 +56,23 @@ impl Harness {
         }
     }
 
+    /// Install each manager's current public key in the other, as the daemon
+    /// does after verifying the signed control frame that carried it.
+    fn install_matching_keys(&self) {
+        let a_keys = self.a.keyring();
+        let b_keys = self.b.keyring();
+        let mut a = a_keys.write().expect("a keyring");
+        let mut b = b_keys.write().expect("b keyring");
+        let a_public = a.public_key();
+        let a_epoch = a.epoch();
+        let b_public = b.public_key();
+        let b_epoch = b.epoch();
+        a.install_peer(self.b_id, b_epoch, b_public)
+            .expect("install b in a");
+        b.install_peer(self.a_id, a_epoch, a_public)
+            .expect("install a in b");
+    }
+
     /// Deliver one event to the manager it names, if this harness owns it.
     async fn route(&mut self, source: AuthorId, event: RtcEvent) {
         match event {
@@ -145,12 +162,13 @@ async fn two_managers_carry_an_opus_payload_over_rtp() {
     let b_id = author(2);
     let call_id = CallId([9; 16]);
     let mut harness = Harness::new(a_id, b_id, call_id);
+    harness.install_matching_keys();
 
     harness.a.ensure_peer(b_id).await.expect("ensure peer");
     harness.wait_connected(Duration::from_secs(30)).await;
 
     // A 64-byte payload stands in for one encoded Opus frame. The transport
-    // never decodes it, so the bytes must survive RTP packetisation untouched.
+    // never decodes it, so the bytes must survive decryption untouched.
     let payload: Vec<u8> = (0..64u8).map(|byte| byte ^ 0x5a).collect();
     let packet = MediaPacket::new(MediaKind::Audio, call_id, a_id, 42, 1_234, payload.clone())
         .expect("packet");
@@ -170,6 +188,29 @@ async fn two_managers_carry_an_opus_payload_over_rtp() {
         "unexpected errors: {:?}",
         harness.errors
     );
+
+    // The RTP payload B read before decryption is the sealed frame, not the
+    // Opus plaintext, and it carries the wire header and tag.
+    let wire = harness
+        .b
+        .last_wire_payload(a_id)
+        .expect("a received RTP payload was recorded");
+    assert_ne!(wire, payload, "the RTP payload must not be plaintext");
+    assert_eq!(
+        wire.len(),
+        payload.len() + ovvc_crypto::WIRE_OVERHEAD_BYTES,
+        "the wire payload carries the crypto header and tag"
+    );
+
+    // B can attribute the stream and reports E2EE for the peer.
+    let stats = harness.b.stats().await;
+    let peer = stats
+        .peers
+        .iter()
+        .find(|peer| peer.author == a_id)
+        .expect("peer stats");
+    assert!(peer.e2ee, "the peer has a media key installed");
+    assert_eq!(peer.key_epoch, Some(1));
 
     harness.close().await;
 }
@@ -235,6 +276,7 @@ async fn a_failed_peer_does_not_break_a_connected_one() {
     let c_id = author(3);
     let call_id = CallId([4; 16]);
     let mut harness = Harness::new(a_id, b_id, call_id);
+    harness.install_matching_keys();
 
     harness.a.ensure_peer(b_id).await.expect("ensure b");
     harness.wait_connected(Duration::from_secs(30)).await;
@@ -288,6 +330,194 @@ async fn a_failed_peer_does_not_break_a_connected_one() {
     let (from, received) = harness.wait_media(Duration::from_secs(15)).await;
     assert_eq!(from, a_id);
     assert_eq!(received.payload, payload);
+
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn a_peer_without_a_key_receives_no_media_and_the_sender_reports_once() {
+    let a_id = author(1);
+    let b_id = author(2);
+    let call_id = CallId([21; 16]);
+    let mut harness = Harness::new(a_id, b_id, call_id);
+
+    harness.a.ensure_peer(b_id).await.expect("ensure peer");
+    harness.wait_connected(Duration::from_secs(30)).await;
+
+    let payload = vec![1u8, 2, 3, 4, 5];
+    let packet = MediaPacket::new(MediaKind::Audio, call_id, a_id, 1, 0, payload).expect("packet");
+    for _ in 0..6 {
+        harness.a.send_audio(&packet).await.expect("send audio");
+    }
+    for _ in 0..10 {
+        harness.step(Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        harness.media.is_empty(),
+        "a peer without a key must receive no media: {:?}",
+        harness.media
+    );
+    let reports = harness
+        .errors
+        .iter()
+        .filter(|error| error.contains("media key"))
+        .count();
+    assert_eq!(
+        reports, 1,
+        "the missing key is reported once per peer per epoch: {:?}",
+        harness.errors
+    );
+
+    let stats = harness.a.stats().await;
+    let peer = stats
+        .peers
+        .iter()
+        .find(|peer| peer.author == b_id)
+        .expect("peer stats");
+    assert!(!peer.e2ee);
+    assert_eq!(peer.key_epoch, None);
+
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn tampered_and_replayed_rtp_payloads_are_dropped_and_counted() {
+    let a_id = author(1);
+    let b_id = author(2);
+    let call_id = CallId([22; 16]);
+    let mut harness = Harness::new(a_id, b_id, call_id);
+    harness.install_matching_keys();
+
+    harness.a.ensure_peer(b_id).await.expect("ensure peer");
+    harness.wait_connected(Duration::from_secs(30)).await;
+
+    // Two authentic frames from A's send direction for B. Counters one and
+    // two are both fresh to B.
+    let (first, tamper_source) = {
+        let keys = harness.a.keyring();
+        let keys = keys.read().expect("a keyring");
+        (
+            keys.encrypt_for(b_id, b"authentic").expect("encrypt"),
+            keys.encrypt_for(b_id, b"tamper me").expect("encrypt"),
+        )
+    };
+
+    // The first delivery is accepted; the identical wire payload replayed is
+    // a replay and is not emitted again.
+    harness
+        .b
+        .ingest_rtp_payload(a_id, 100, 1_000, &first)
+        .expect("ingest");
+    harness
+        .b
+        .ingest_rtp_payload(a_id, 100, 1_000, &first)
+        .expect("ingest replay");
+    harness.step(Duration::from_millis(10)).await;
+    assert_eq!(
+        harness.media.len(),
+        1,
+        "a replay must not be emitted: {:?}",
+        harness.media
+    );
+    assert_eq!(harness.media[0].1.payload, b"authentic");
+
+    // A fresh counter with a flipped tag byte fails authentication.
+    let mut tampered = tamper_source;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    harness
+        .b
+        .ingest_rtp_payload(a_id, 101, 1_020, &tampered)
+        .expect("ingest tampered");
+    harness.step(Duration::from_millis(10)).await;
+    assert_eq!(
+        harness.media.len(),
+        1,
+        "a tampered frame must not be emitted: {:?}",
+        harness.media
+    );
+
+    let stats = harness.b.stats().await;
+    assert_eq!(
+        stats.decrypt_errors, 2,
+        "the replay and the tamper are both counted: {stats:?}"
+    );
+    let peer = stats
+        .peers
+        .iter()
+        .find(|peer| peer.author == a_id)
+        .expect("peer stats");
+    assert_eq!(peer.decrypt_errors, 2);
+    assert!(peer.e2ee);
+    assert_eq!(peer.key_epoch, Some(1));
+
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn rotation_drops_old_epoch_media_and_carries_new_epoch_media() {
+    let a_id = author(1);
+    let b_id = author(2);
+    let call_id = CallId([23; 16]);
+    let mut harness = Harness::new(a_id, b_id, call_id);
+    harness.install_matching_keys();
+
+    harness.a.ensure_peer(b_id).await.expect("ensure peer");
+    harness.wait_connected(Duration::from_secs(30)).await;
+
+    // A frame sealed at epoch one, kept for the check after rotation.
+    let old_frame = {
+        let keys = harness.a.keyring();
+        keys.read()
+            .expect("a keyring")
+            .encrypt_for(b_id, b"epoch one")
+            .expect("encrypt")
+    };
+
+    let a_epoch = harness.a.rotate_keyring().expect("rotate a");
+    let b_epoch = harness.b.rotate_keyring().expect("rotate b");
+    assert_eq!((a_epoch, b_epoch), (2, 2));
+    // Peers must publish and install the new epoch's public keys.
+    harness.install_matching_keys();
+
+    // The old-epoch frame cannot be opened at the new epoch; it is a counted
+    // drop, not a manager failure.
+    harness
+        .b
+        .ingest_rtp_payload(a_id, 200, 2_000, &old_frame)
+        .expect("ingest old");
+    harness.step(Duration::from_millis(10)).await;
+    assert!(
+        harness.media.is_empty(),
+        "old-epoch media must be dropped: {:?}",
+        harness.media
+    );
+
+    // New-epoch media flows after both sides install the new keys.
+    let payload = b"epoch two".to_vec();
+    let packet = MediaPacket::new(MediaKind::Audio, call_id, a_id, 201, 2_020, payload.clone())
+        .expect("packet");
+    for _ in 0..12 {
+        harness.a.send_audio(&packet).await.expect("send audio");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (from, received) = harness.wait_media(Duration::from_secs(15)).await;
+    assert_eq!(from, a_id);
+    assert_eq!(received.payload, payload);
+
+    let stats = harness.b.stats().await;
+    assert_eq!(
+        stats.decrypt_errors, 1,
+        "the wrong-epoch frame is counted: {stats:?}"
+    );
+    let peer = stats
+        .peers
+        .iter()
+        .find(|peer| peer.author == a_id)
+        .expect("peer stats");
+    assert_eq!(peer.key_epoch, Some(2));
+    assert!(peer.e2ee);
 
     harness.close().await;
 }
