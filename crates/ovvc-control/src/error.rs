@@ -34,6 +34,11 @@ pub enum ControlError {
 
     #[error("invalid control frame: {0}")]
     Invalid(String),
+
+    /// A voice action was well-formed but the media state machine refused it,
+    /// for example a join whose profile sets do not intersect.
+    #[error(transparent)]
+    Media(#[from] ovvc_media::MediaError),
 }
 
 pub type Result<T> = std::result::Result<T, ControlError>;

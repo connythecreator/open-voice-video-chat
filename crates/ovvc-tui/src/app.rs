@@ -1,20 +1,30 @@
-//! Application state and input handling for the Discord-style TUI.
+//! Application state and input handling for the phosphor terminal TUI.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
 use ovvc_client::{
-    AuthorId, ChannelId, ChannelMeta, ClientEvent, EventId, EventKind, GuildId, GuildMeta, Invite,
-    MemberInfo, Multiaddr, NetworkOptions, PeerId, SignedEvent, parse_mentions, peer_id_for_author,
+    AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, ClientEvent, DirectConversation,
+    EventId, EventKind, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES,
+    MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo,
+    MemberProfile, Multiaddr, NetworkOptions, NotificationSettings, PeerId, QuietHours,
+    SignedEvent, SyncCursor, parse_mentions, peer_id_for_author,
 };
+use ovvc_control::{ControlKind, PresenceStatus};
 use ovvc_remote::Frontend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::broadcast;
 
+use crate::attach::{attachment_for, split_attach_args};
+use crate::history::{
+    first_unread, merge_newest_page, oldest_cursor, prepend_page, read_cursor_for,
+};
 use crate::input::Input;
 use crate::profile;
+
+mod voice;
 
 const MESSAGE_PAGE: usize = 200;
 const SCROLL_STEP: usize = 10;
@@ -34,6 +44,7 @@ pub enum Focus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     Name,
+    Privacy,
     Choice,
     CreateGuild,
     JoinGuild,
@@ -46,6 +57,8 @@ pub struct Onboarding {
     pub choice: usize,
     pub text: Input,
     pub error: Option<String>,
+    pub hide_ip: bool,
+    pub relay_only: bool,
 }
 
 impl Default for Onboarding {
@@ -56,6 +69,8 @@ impl Default for Onboarding {
             choice: 0,
             text: Input::default(),
             error: None,
+            hide_ip: false,
+            relay_only: false,
         }
     }
 }
@@ -63,6 +78,16 @@ impl Default for Onboarding {
 pub struct Overlay {
     pub title: String,
     pub body: Vec<String>,
+}
+
+/// A message the composer is currently answering. It mirrors the GUI's reply
+/// line above the input: the next send carries the target and the line stays
+/// visible until it is sent or cancelled.
+#[derive(Clone, Debug)]
+pub struct ReplyTarget {
+    pub target: EventId,
+    pub author: AuthorId,
+    pub body: String,
 }
 
 pub enum Action {
@@ -116,7 +141,18 @@ pub struct App {
 
     pub guilds: Vec<GuildMeta>,
     pub guild_index: usize,
-    pub channels: Vec<ChannelMeta>,
+    /// Direct conversations, newest first, as the daemon lists them. The
+    /// terminal sidebar keeps these apart from the commune tabs.
+    pub direct_messages: Vec<DirectConversation>,
+    /// Guild id to peer for every direct conversation, cached so drawing and
+    /// key handling can tell a DM from a commune without another daemon call.
+    direct_peers: HashMap<GuildId, AuthorId>,
+    /// The member whose profile the overlay last showed, so a profile event
+    /// can refresh the open panel.
+    profile_author: Option<AuthorId>,
+    direct_dirty: bool,
+    pub channels: Vec<ChannelView>,
+    pub categories: Vec<CategoryMeta>,
     pub channel_index: usize,
     pub messages: Vec<SignedEvent>,
     pub members: Vec<MemberInfo>,
@@ -124,6 +160,26 @@ pub struct App {
 
     pub input: Input,
     pub scroll_back: usize,
+    /// Whether `history_before` reported at least one older event.
+    pub history_more: bool,
+    /// Set once a backwards page has reached the beginning of the channel.
+    /// A later newest-page refresh must not make "load older" reappear.
+    history_complete: bool,
+    /// The "new messages" divider renders before this event and stays put
+    /// while older pages are prepended.
+    pub unread_divider: Option<EventId>,
+    /// Unread message counts per channel, derived from the channel history.
+    pub unread: HashMap<ChannelId, usize>,
+    /// Channel ids per guild, used to total a guild's badge.
+    pub(crate) channels_by_guild: HashMap<GuildId, Vec<ChannelId>>,
+    /// Read cursors advanced in this session, so a marker that could not be
+    /// persisted does not resurrect a divider when the channel is reopened.
+    session_read: HashMap<ChannelId, SyncCursor>,
+    unread_dirty: bool,
+    /// The first message visible in the last draw and the screen row it was
+    /// on. Consumed by the draw pass after a prepend to keep the reader still.
+    pub top_anchor: Option<(EventId, u16)>,
+    pub anchor_to: Option<(EventId, u16)>,
     /// A message the user asked to jump to. The draw pass consumes it: only
     /// the draw pass knows how the transcript wrapped at the current width, so
     /// it is the only place that can turn a message into a scroll offset.
@@ -141,9 +197,50 @@ pub struct App {
     messages_dirty: bool,
     members_dirty: bool,
     pub online_guild: Option<GuildId>,
+    /// Whether the daemon socket answered the last reload. The TUI always
+    /// talks to a daemon, so this is the equivalent of the GUI's top-bar
+    /// connection indicator.
+    pub daemon_online: bool,
+    /// The daemon's reported version, shown at the right of the status bar
+    /// like the GUI's status line.
+    pub daemon_version: Option<String>,
+    /// Presence frames from the control session, keyed by author.
+    pub presence: HashMap<AuthorId, PresenceStatus>,
+    pub own_presence: PresenceStatus,
+    /// When this window last announced its presence, in milliseconds since the
+    /// Unix epoch. The daemon expires a silent member after two three-second
+    /// lease windows, so a guild that stays online needs a frame every so
+    /// often, and this clock is what stops the tick from flooding it.
+    presence_sent_at_ms: u64,
+    /// The guild whose control session this window has joined. A TUI user is
+    /// only in the roster, and only expires, after a `Join` frame.
+    control_joined: Option<GuildId>,
+    /// Notification preferences, loaded from the daemon and written back when
+    /// `/dnd`, `/mute` or `/quiet` changes them.
+    pub notifications: NotificationSettings,
+    /// The most recent `/search` results, with `/open <n>` to jump to one.
+    pub search_hits: Vec<ovvc_ipc::SearchHit>,
+    /// Typing frames, keyed by channel and author, with the expiry in
+    /// milliseconds since the Unix epoch.
+    pub typing: HashMap<ChannelId, HashMap<AuthorId, u64>>,
+    /// Local voice-call state and the snapshots the sidebar renders.
+    pub(crate) voice: voice::VoiceUi,
+    /// The message the next send will answer, when reply mode is on.
+    pub reply: Option<ReplyTarget>,
     pub status: String,
+    /// The last error the daemon reported, shown on its own line so it does
+    /// not wipe the network status. Esc clears it once the input is empty.
+    pub error: Option<String>,
     pub overlay: Option<Overlay>,
     pub should_quit: bool,
+    /// Whether the push-to-talk key is currently held. Kept separately from
+    /// [`voice::VoiceUi::push_to_talk`], which is the roster flag.
+    ptt_held: bool,
+    /// Whether this terminal has delivered a key-release event. Terminals
+    /// without the enhanced keyboard protocol never do, so a second press
+    /// falls back to toggling the held state rather than leaving the
+    /// microphone hot.
+    ptt_release_seen: bool,
 
     options: AppOptions,
     action: Option<Action>,
@@ -152,6 +249,7 @@ pub struct App {
 impl App {
     pub fn new(client: Arc<dyn Frontend>, data_dir: PathBuf, options: AppOptions) -> Result<Self> {
         let existing_name = profile::load(&data_dir);
+        let daemon_version = client.daemon_status().ok().map(|status| status.version);
         let screen = if existing_name.is_some() {
             Screen::Chat
         } else {
@@ -167,13 +265,27 @@ impl App {
             focus: Focus::Composer,
             guilds: Vec::new(),
             guild_index: 0,
+            direct_messages: Vec::new(),
+            direct_peers: HashMap::new(),
+            profile_author: None,
+            direct_dirty: false,
             channels: Vec::new(),
+            categories: Vec::new(),
             channel_index: 0,
             messages: Vec::new(),
             members: Vec::new(),
             show_members: true,
             input: Input::default(),
             scroll_back: 0,
+            history_more: false,
+            history_complete: false,
+            unread_divider: None,
+            unread: HashMap::new(),
+            channels_by_guild: HashMap::new(),
+            session_read: HashMap::new(),
+            unread_dirty: false,
+            top_anchor: None,
+            anchor_to: None,
             jump_to: None,
             mention: None,
             bell: false,
@@ -184,9 +296,23 @@ impl App {
             messages_dirty: false,
             members_dirty: false,
             online_guild: None,
+            daemon_online: false,
+            daemon_version,
+            presence: HashMap::new(),
+            own_presence: PresenceStatus::Online,
+            presence_sent_at_ms: 0,
+            control_joined: None,
+            notifications: NotificationSettings::default(),
+            search_hits: Vec::new(),
+            typing: HashMap::new(),
+            voice: voice::VoiceUi::default(),
+            reply: None,
             status: String::new(),
+            error: None,
             overlay: None,
             should_quit: false,
+            ptt_held: false,
+            ptt_release_seen: false,
             options,
             action: None,
         };
@@ -199,8 +325,10 @@ impl App {
             .map(|guild| guild.id);
         app.reload_guilds(preferred);
         app.reload_channels();
-        app.reload_messages();
+        app.enter_current_channel();
         app.reload_members();
+        app.refresh_unread_counts();
+        app.unread_dirty = false;
 
         // An existing profile with no guilds goes straight to the create/join
         // choice instead of a dead chat screen.
@@ -226,7 +354,7 @@ impl App {
         self.guilds.get(self.guild_index)
     }
 
-    pub fn current_channel(&self) -> Option<&ChannelMeta> {
+    pub fn current_channel(&self) -> Option<&ChannelView> {
         self.channels.get(self.channel_index)
     }
 
@@ -238,11 +366,54 @@ impl App {
         Some((self.current_guild()?.id, self.current_channel()?.id))
     }
 
+    /// Whether `guild_id` is a direct conversation rather than a commune.
+    pub fn is_direct(&self, guild_id: GuildId) -> bool {
+        self.direct_peers.contains_key(&guild_id)
+    }
+
+    /// The peer's name for a direct conversation, when `guild_id` is one.
+    pub fn direct_peer_name(&self, guild_id: GuildId) -> Option<String> {
+        self.direct_messages
+            .iter()
+            .find(|conversation| conversation.guild.id == guild_id)
+            .map(|conversation| conversation.peer.display_name.clone())
+    }
+
+    /// The peer's name when the selected guild is a direct conversation.
+    pub fn current_direct(&self) -> Option<String> {
+        let guild = self.current_guild()?;
+        self.direct_peer_name(guild.id)
+    }
+
+    /// Indices of the real communes in `guilds`, in tab order.
+    ///
+    /// Direct conversations live in the same guild list because they are
+    /// ordinary guilds underneath, but the commune tabs, Ctrl+G and Alt+1..9
+    /// must skip them.
+    pub fn commune_indices(&self) -> Vec<usize> {
+        self.guilds
+            .iter()
+            .enumerate()
+            .filter(|(_, guild)| !self.is_direct(guild.id))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     // --- reloading -------------------------------------------------------
 
     fn reload_guilds(&mut self, preferred: Option<GuildId>) {
         let previous = preferred.or_else(|| self.current_guild().map(|guild| guild.id));
-        self.guilds = self.client.list_guilds().unwrap_or_default();
+        match self.client.list_guilds() {
+            Ok(guilds) => {
+                self.guilds = guilds;
+                self.daemon_online = true;
+            }
+            Err(error) => {
+                self.guilds = Vec::new();
+                self.daemon_online = false;
+                self.status = format!("daemon unavailable: {error}");
+            }
+        }
 
         self.guild_index = previous
             .and_then(|id| self.guilds.iter().position(|guild| guild.id == id))
@@ -250,14 +421,41 @@ impl App {
         if self.guild_index >= self.guilds.len() {
             self.guild_index = self.guilds.len().saturating_sub(1);
         }
+        self.reload_direct_messages();
     }
 
-    fn reload_channels(&mut self) {
+    /// Refresh the direct conversations and the guild-to-peer map.
+    ///
+    /// A failure only clears the cached list; it must not overwrite the
+    /// daemon-online flag that `reload_guilds` just set.
+    fn reload_direct_messages(&mut self) {
+        match self.client.list_direct_messages() {
+            Ok(conversations) => {
+                self.direct_peers = conversations
+                    .iter()
+                    .map(|conversation| (conversation.guild.id, conversation.peer.author))
+                    .collect();
+                self.direct_messages = conversations;
+            }
+            Err(_) => {
+                self.direct_messages.clear();
+                self.direct_peers.clear();
+            }
+        }
+    }
+
+    pub(crate) fn reload_channels(&mut self) {
         let previous = self.current_channel().map(|channel| channel.id);
-        self.channels = match self.current_guild() {
-            Some(guild) => self.client.list_channels(guild.id).unwrap_or_default(),
+        let guild = self.current_guild().map(|guild| guild.id);
+        self.channels = match guild {
+            Some(guild) => self.client.list_channel_views(guild).unwrap_or_default(),
             None => Vec::new(),
         };
+        self.categories = match guild {
+            Some(guild) => self.client.list_categories(guild).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.notifications = self.client.notification_settings().unwrap_or_default();
         self.channel_index = previous
             .and_then(|id| self.channels.iter().position(|channel| channel.id == id))
             .unwrap_or(0);
@@ -266,14 +464,173 @@ impl App {
         }
     }
 
+    /// Install the newest page without throwing away older pages the reader
+    /// already paged back to.
     fn reload_messages(&mut self) {
-        self.messages = match self.current_ids() {
-            Some((guild, channel)) => self
-                .client
-                .history(guild, channel, MESSAGE_PAGE)
-                .unwrap_or_default(),
-            None => Vec::new(),
+        let Some((guild, channel)) = self.current_ids() else {
+            self.messages.clear();
+            self.history_more = false;
+            return;
         };
+        match self
+            .client
+            .history_before(guild, channel, None, MESSAGE_PAGE)
+        {
+            Ok(page) => {
+                merge_newest_page(&mut self.messages, &page.events);
+                if !self.history_complete {
+                    self.history_more = page.more;
+                    if !page.more {
+                        self.history_complete = true;
+                    }
+                }
+            }
+            Err(error) => self.status = format!("could not load history: {error}"),
+        }
+    }
+
+    /// Clear the window and open the currently selected channel: load the
+    /// newest page, capture the read marker for the divider, then remember
+    /// that the bottom is on screen.
+    fn enter_current_channel(&mut self) {
+        self.messages.clear();
+        self.history_more = false;
+        self.history_complete = false;
+        self.unread_divider = None;
+        self.anchor_to = None;
+        self.top_anchor = None;
+        self.scroll_back = 0;
+        self.jump_to = None;
+        self.reload_messages();
+        self.capture_unread_divider();
+        self.mark_seen_if_at_bottom();
+        self.unread_dirty = true;
+    }
+
+    /// Capture the read marker for the open channel and locate the first
+    /// message after it.
+    fn capture_unread_divider(&mut self) {
+        let Some(channel) = self.current_channel().map(|channel| channel.id) else {
+            self.unread_divider = None;
+            return;
+        };
+        let me = self.client.author_id();
+        let cursor = read_cursor_for(&self.messages, me, self.session_read.get(&channel).copied());
+        self.unread_divider = first_unread(&self.messages, me, cursor);
+    }
+
+    /// While the newest message is on screen, record that the channel has been
+    /// read. The divider itself is left alone until the channel is reopened, so
+    /// the "new messages" marker stays where it was captured.
+    ///
+    /// The marker is a signed event, so it is only written when the newest
+    /// message is one this session has not recorded yet. Scrolling, resizing or
+    /// any other redraw that lands at the bottom must not append an event each
+    /// time.
+    fn mark_seen_if_at_bottom(&mut self) {
+        if self.scroll_back != 0 {
+            return;
+        }
+        let Some((guild, channel)) = self.current_ids() else {
+            return;
+        };
+        let newest = self
+            .messages
+            .iter()
+            .rev()
+            .find(|event| event.body.kind.is_message());
+        if let Some(event) = newest
+            && let Ok(cursor) = SyncCursor::at(event)
+            && self.session_read.get(&channel) != Some(&cursor)
+        {
+            self.session_read.insert(channel, cursor);
+            if let Ok(event_id) = event.id() {
+                let _ = self.client.mark_read(guild, channel, event_id);
+            }
+        }
+        self.unread.remove(&channel);
+    }
+
+    /// Load one older page from the oldest event in the window.
+    fn load_older(&mut self) {
+        let Some((guild, channel)) = self.current_ids() else {
+            return;
+        };
+        if !self.history_more {
+            self.status = "no older messages".to_string();
+            return;
+        }
+        let Some(cursor) = oldest_cursor(&self.messages) else {
+            self.history_more = false;
+            return;
+        };
+        match self
+            .client
+            .history_before(guild, channel, Some(cursor), MESSAGE_PAGE)
+        {
+            Ok(page) => {
+                if page.events.is_empty() {
+                    self.history_more = false;
+                    self.history_complete = true;
+                    return;
+                }
+                // Remember the top message so the draw pass can put it back on
+                // the same screen row after the prepend.
+                self.anchor_to = self.top_anchor.take();
+                prepend_page(&mut self.messages, &page.events);
+                self.history_more = page.more && !self.history_complete;
+                if !page.more {
+                    self.history_complete = true;
+                }
+                self.unread_dirty = true;
+                self.status = "loaded older messages".to_string();
+            }
+            Err(error) => self.status = format!("could not load older messages: {error}"),
+        }
+    }
+
+    /// Recompute unread counts for every guild from the signed read markers.
+    ///
+    /// The daemon answers from its `READ_STATE` table, so a count survives a
+    /// restart and is not limited to one page of history the way a client side
+    /// scan would be. The open channel reads as zero while its newest message
+    /// is on screen, because that is what the reader is looking at.
+    fn refresh_unread_counts(&mut self) {
+        let current = self.current_channel().map(|channel| channel.id);
+        let mut unread = HashMap::new();
+        let mut channels_by_guild = HashMap::new();
+
+        for guild in &self.guilds {
+            let channels = self.client.list_channel_views(guild.id).unwrap_or_default();
+            let ids: Vec<ChannelId> = channels.iter().map(|channel| channel.id).collect();
+            let counts = self.client.unread_counts(guild.id).unwrap_or_default();
+            for channel in &channels {
+                let mut count = counts.get(&channel.id).copied().unwrap_or(0);
+                if Some(channel.id) == current && self.scroll_back == 0 {
+                    count = 0;
+                }
+                if count > 0 {
+                    unread.insert(channel.id, count);
+                }
+            }
+            channels_by_guild.insert(guild.id, ids);
+        }
+
+        self.unread = unread;
+        self.channels_by_guild = channels_by_guild;
+    }
+
+    /// Total unread messages across one guild's channels.
+    pub fn guild_unread(&self, guild_id: GuildId) -> usize {
+        self.channels_by_guild
+            .get(&guild_id)
+            .map(|channels| {
+                channels
+                    .iter()
+                    .map(|channel| self.unread.get(channel).copied().unwrap_or(0))
+                    .sum()
+            })
+            .unwrap_or(0)
     }
 
     fn reload_members(&mut self) {
@@ -287,19 +644,40 @@ impl App {
         if index >= self.guilds.len() {
             return;
         }
+        let guild_id = self.guilds[index].id;
+        let guild_changed = self.current_guild().map(|guild| guild.id) != Some(guild_id);
+        // A call must never point at a channel in another guild, and the
+        // channel selection is reset below even when the guild is unchanged.
+        self.voice_leave_best_effort();
+        if guild_changed {
+            self.voice.clear_all();
+        }
+        let direct = self.direct_peers.contains_key(&guild_id);
         if let Some(online) = self.online_guild.take() {
             self.client.disconnect(online);
             self.listen_addrs.clear();
             self.online_peers.clear();
         }
+        self.presence_sent_at_ms = 0;
+        self.control_joined = None;
         self.guild_index = index;
         self.scroll_back = 0;
         self.jump_to = None;
         self.mention = None;
+        self.reply = None;
+        self.presence.clear();
+        self.typing.clear();
         self.reload_channels();
-        self.reload_messages();
+        self.enter_current_channel();
         self.reload_members();
-        if self.options.network_requested() {
+        if direct {
+            // The daemon opened and saved this conversation's node when the
+            // DM was created; reconnecting it as a commune would be wrong.
+            let name = self
+                .direct_peer_name(guild_id)
+                .unwrap_or_else(|| self.guilds[index].name.clone());
+            self.status = format!("dm:{name}");
+        } else if self.options.network_requested() {
             self.queue_connect();
         }
     }
@@ -308,11 +686,15 @@ impl App {
         if index >= self.channels.len() {
             return;
         }
+        if self.voice.channel != Some(self.channels[index].id) {
+            self.voice_leave_best_effort();
+        }
         self.channel_index = index;
         self.scroll_back = 0;
         self.jump_to = None;
         self.mention = None;
-        self.reload_messages();
+        self.reply = None;
+        self.enter_current_channel();
     }
 
     fn cycle_channel(&mut self, delta: isize) {
@@ -325,41 +707,103 @@ impl App {
     }
 
     fn cycle_guild(&mut self, delta: isize) {
-        if self.guilds.is_empty() {
+        let communes = self.commune_indices();
+        if communes.is_empty() {
             return;
         }
-        let len = self.guilds.len() as isize;
-        let next = (self.guild_index as isize + delta).rem_euclid(len);
-        self.select_guild(next as usize);
+        let len = communes.len() as isize;
+        let next = match communes.iter().position(|index| *index == self.guild_index) {
+            Some(position) => (position as isize + delta).rem_euclid(len) as usize,
+            // A direct conversation is not in the cycle, so start at the first
+            // commune rather than stepping relative to a guild that has no tab.
+            None => 0,
+        };
+        self.select_guild(communes[next]);
     }
 
     // --- networking ------------------------------------------------------
 
     fn queue_connect(&mut self) {
         let Some(guild) = self.current_guild().map(|guild| guild.id) else {
-            self.status = "create or join a guild before connecting".to_string();
+            self.status = "create or join a commune before connecting".to_string();
             return;
         };
         if self.online_guild == Some(guild) {
-            self.status = "already online in this guild".to_string();
+            self.status = "already online in this commune".to_string();
             return;
         }
         if let Some(other) = self.online_guild.take() {
             self.client.disconnect(other);
         }
         let options = self.options.network_options();
+        self.presence_sent_at_ms = 0;
         self.status = "connecting…".to_string();
         self.action = Some(Action::Connect(guild, options));
     }
 
     fn disconnect(&mut self) {
+        self.voice_leave_best_effort();
         if let Some(guild) = self.online_guild.take() {
             self.client.disconnect(guild);
             self.listen_addrs.clear();
             self.online_peers.clear();
+            self.presence_sent_at_ms = 0;
+            self.control_joined = None;
             self.status = "offline".to_string();
         } else {
             self.status = "not connected".to_string();
+        }
+    }
+
+    /// How often a networked guild re-announces presence, in milliseconds.
+    ///
+    /// A control-session lease expires after two three-second windows, so two
+    /// seconds leaves room for a missed frame without making the daemon carry
+    /// a stream of them.
+    pub const PRESENCE_KEEPALIVE_MS: u64 = 2_000;
+
+    /// The guild that needs a presence frame now, if any.
+    ///
+    /// Presence is a lease in the control session: a member that says nothing
+    /// for two three-second windows is marked offline, and that includes the
+    /// status this user picked, so a networked guild has to keep saying it.
+    pub fn presence_due(&mut self, now_ms: u64) -> Option<GuildId> {
+        let guild = self.online_guild?;
+        if self.presence_sent_at_ms > 0
+            && now_ms.saturating_sub(self.presence_sent_at_ms) < Self::PRESENCE_KEEPALIVE_MS
+        {
+            return None;
+        }
+        self.presence_sent_at_ms = now_ms;
+        Some(guild)
+    }
+
+    /// Re-announce presence for the guild that is online, silently.
+    ///
+    /// A daemon that has gone away should not rewrite the status line every
+    /// two seconds, so a failed frame only means the next tick tries again.
+    pub fn presence_tick(&mut self, now_ms: u64) {
+        if let Some(guild) = self.presence_due(now_ms) {
+            let _ = self.client.set_presence(guild, self.own_presence);
+        }
+    }
+
+    /// Join the control session for a guild that has just come online.
+    ///
+    /// Without the `Join` frame the daemon has no roster entry for this user,
+    /// so its presence frame is broadcast but no lease keeps it fresh, and the
+    /// member never shows a display name to the other frontends.
+    fn join_control_session(&mut self, guild: GuildId) {
+        if self.control_joined == Some(guild) || self.profile.is_empty() {
+            return;
+        }
+        let session = ovvc_control::SessionId::for_guild(guild);
+        if self
+            .client
+            .control_join(guild, session, &self.profile)
+            .is_ok()
+        {
+            self.control_joined = Some(guild);
         }
     }
 
@@ -380,17 +824,90 @@ impl App {
         peer_id_for_author(author).is_some_and(|peer| self.online_peers.contains(&peer))
     }
 
+    /// The presence the member panel and message headers paint. A control
+    /// frame wins when one has arrived; otherwise the transport connection is
+    /// the fallback, which is all a peer that has not joined a session sends.
+    pub fn presence_for(&self, author: AuthorId) -> PresenceStatus {
+        if let Some(status) = self.presence.get(&author) {
+            return *status;
+        }
+        if author == self.client.author_id() {
+            return if self.online_guild.is_some() {
+                PresenceStatus::Online
+            } else {
+                PresenceStatus::Offline
+            };
+        }
+        if self.is_author_online(author) {
+            PresenceStatus::Online
+        } else {
+            PresenceStatus::Offline
+        }
+    }
+
+    /// Authors whose typing indicator has not expired for `channel`.
+    pub fn typing_in(&self, channel: ChannelId) -> Vec<AuthorId> {
+        let now = now_ms();
+        let me = self.client.author_id();
+        let mut authors: Vec<AuthorId> = self
+            .typing
+            .get(&channel)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|(author, until)| **until > now && **author != me)
+                    .map(|(author, _)| *author)
+                    .collect()
+            })
+            .unwrap_or_default();
+        authors.sort();
+        authors
+    }
+
     // --- input events ----------------------------------------------------
 
     pub fn on_event(&mut self, event: ratatui::crossterm::event::Event) {
-        if let ratatui::crossterm::event::Event::Key(key) = event
-            && key.kind == ratatui::crossterm::event::KeyEventKind::Press
-        {
-            self.on_key(key);
+        let ratatui::crossterm::event::Event::Key(key) = event else {
+            return;
+        };
+        match key.kind {
+            ratatui::crossterm::event::KeyEventKind::Press
+            | ratatui::crossterm::event::KeyEventKind::Repeat => self.on_key(key),
+            ratatui::crossterm::event::KeyEventKind::Release => {
+                // Some terminals only report releases with the enhanced
+                // keyboard protocol. Remember that this one does, so a second
+                // discrete press is treated as a hold start rather than as a
+                // release fallback.
+                self.ptt_release_seen = true;
+                self.on_key_release(key);
+            }
+        }
+    }
+
+    fn on_key_release(&mut self, key: KeyEvent) {
+        if key.code == voice::PTT_KEY {
+            self.set_ptt_held(false);
         }
     }
 
     fn on_key(&mut self, key: KeyEvent) {
+        // Push-to-talk consumes its key while the call is live, so the key
+        // never leaks into the composer. The roster flag must be on and the
+        // person must be in a call for the key to mean anything.
+        if key.code == voice::PTT_KEY && self.voice.joined() && self.voice.push_to_talk {
+            if self.ptt_held {
+                // Key repeat keeps it held. If this terminal never sends a
+                // release, a second discrete press toggles it off instead of
+                // leaving the microphone hot forever.
+                if !self.ptt_release_seen {
+                    self.set_ptt_held(false);
+                }
+            } else {
+                self.set_ptt_held(true);
+            }
+            return;
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return;
@@ -406,6 +923,19 @@ impl App {
         let step = self.onboarding.step;
 
         if step == Step::Joining {
+            return;
+        }
+
+        if step == Step::Privacy {
+            match key.code {
+                KeyCode::Char('h') => self.onboarding.hide_ip = !self.onboarding.hide_ip,
+                KeyCode::Char('r') => self.onboarding.relay_only = !self.onboarding.relay_only,
+                KeyCode::Enter => self.onboarding.step = Step::Choice,
+                // `esc: back` in the footer has to go somewhere: this step's
+                // predecessor is the name step.
+                KeyCode::Esc => self.onboarding.step = Step::Name,
+                _ => {}
+            }
             return;
         }
 
@@ -433,7 +963,7 @@ impl App {
                     1 => self.onboarding.step = Step::JoinGuild,
                     _ => self.finish_onboarding(),
                 },
-                KeyCode::Esc => self.onboarding.step = Step::Name,
+                KeyCode::Esc => self.onboarding.step = Step::Privacy,
                 _ => {}
             }
             return;
@@ -457,13 +987,13 @@ impl App {
                         }
                         self.profile = name;
                         self.onboarding.error = None;
-                        self.onboarding.step = Step::Choice;
+                        self.onboarding.step = Step::Privacy;
                     }
                 }
                 Step::CreateGuild => {
                     let name = self.onboarding.text.text().trim().to_string();
                     if name.is_empty() {
-                        self.onboarding.error = Some("a guild name is required".to_string());
+                        self.onboarding.error = Some("a commune name is required".to_string());
                         return;
                     }
                     match self.client.create_guild(&name) {
@@ -471,14 +1001,15 @@ impl App {
                             let _ = self.client.set_display_name(guild.id, &self.profile);
                             self.reload_guilds(Some(guild.id));
                             self.reload_channels();
-                            self.reload_messages();
+                            self.enter_current_channel();
                             self.reload_members();
+                            self.refresh_unread_counts();
                             self.status = format!("created {}", guild.name);
                             self.finish_onboarding();
                         }
                         Err(error) => {
                             self.onboarding.error =
-                                Some(format!("could not create guild: {error}"));
+                                Some(format!("could not create commune: {error}"));
                         }
                     }
                 }
@@ -518,7 +1049,19 @@ impl App {
         if self.overlay.is_some() {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
                 self.overlay = None;
+                self.profile_author = None;
             }
+            return;
+        }
+
+        // Esc dismisses the error strip only when nothing else wants the key,
+        // so clearing a draft or cancelling a reply still comes first.
+        if key.code == KeyCode::Esc
+            && self.error.is_some()
+            && self.input.is_empty()
+            && self.reply.is_none()
+        {
+            self.error = None;
             return;
         }
 
@@ -536,6 +1079,20 @@ impl App {
             }
             KeyCode::F(5) => {
                 self.toggle_network();
+                return;
+            }
+            KeyCode::Char(digit @ '1'..='9')
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                let position = digit as usize - '1' as usize;
+                if let Some(index) = self.commune_indices().get(position).copied() {
+                    self.select_guild(index);
+                }
+                return;
+            }
+            KeyCode::PageUp if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.load_older();
                 return;
             }
             KeyCode::PageUp => {
@@ -577,7 +1134,13 @@ impl App {
 
                 match key.code {
                     KeyCode::Enter => self.submit(),
-                    KeyCode::Esc => self.input.clear(),
+                    KeyCode::Esc => {
+                        if self.reply.take().is_some() {
+                            self.status = "reply cancelled".to_string();
+                        } else {
+                            self.input.clear();
+                        }
+                    }
                     KeyCode::Backspace => self.input.backspace(),
                     KeyCode::Delete => self.input.delete(),
                     KeyCode::Left => self.input.left(),
@@ -665,26 +1228,37 @@ impl App {
         if let Some(command) = text.strip_prefix('/') {
             self.command(command);
         } else {
-            self.send_message(text);
+            let reply = self.reply.take();
+            if !self.send_message(text, reply.as_ref().map(|reply| reply.target)) {
+                // Keep the reply line up when the send failed, so the user can
+                // fix the text and press enter again.
+                self.reply = reply;
+            }
         }
     }
 
-    fn send_message(&mut self, body: &str) {
+    fn send_message(&mut self, body: &str, reply_to: Option<EventId>) -> bool {
         let Some((guild, channel)) = self.current_ids() else {
-            self.status = "create or join a guild before sending".to_string();
-            return;
+            self.status = "create or join a commune before sending".to_string();
+            return false;
         };
         let mentions = parse_mentions(body, &self.members);
         match self
             .client
-            .post_message_full(guild, channel, body, None, &mentions)
+            .post_message_full(guild, channel, body, reply_to, &mentions)
         {
             Ok(_) => {
                 self.scroll_back = 0;
                 self.reload_messages();
+                self.mark_seen_if_at_bottom();
                 self.reload_members();
+                self.unread_dirty = true;
+                true
             }
-            Err(error) => self.status = format!("send failed: {error}"),
+            Err(error) => {
+                self.status = format!("send failed: {error}");
+                false
+            }
         }
     }
 
@@ -704,7 +1278,7 @@ impl App {
             }
         };
         let Some((guild, channel)) = self.current_ids() else {
-            self.status = "create or join a guild before sending".to_string();
+            self.status = "create or join a commune before sending".to_string();
             return;
         };
         let mentions = parse_mentions(body, &self.members);
@@ -715,9 +1289,120 @@ impl App {
             Ok(_) => {
                 self.scroll_back = 0;
                 self.reload_messages();
+                self.mark_seen_if_at_bottom();
                 self.reload_members();
+                self.unread_dirty = true;
             }
             Err(error) => self.status = format!("reply failed: {error}"),
+        }
+    }
+
+    /// `/reply <id>` without text: hold the target above the composer until
+    /// the next send, the way the GUI's reply line works.
+    fn begin_reply(&mut self, needle: &str) {
+        if needle.trim().is_empty() {
+            self.status = "usage: /reply <message-id> [text]".to_string();
+            return;
+        }
+        let target = match self.find_message(needle) {
+            Ok(id) => id,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        let Some(event) = self
+            .messages
+            .iter()
+            .find(|event| event.id().ok() == Some(target))
+        else {
+            self.status = "that message is no longer loaded".to_string();
+            return;
+        };
+        let author = event.body.author;
+        let body = event
+            .body
+            .kind
+            .message_body()
+            .unwrap_or_default()
+            .to_string();
+        let name = self.display_name_of(author);
+        self.reply = Some(ReplyTarget {
+            target,
+            author,
+            body,
+        });
+        self.status = format!("replying to {name} — enter to send, esc to cancel");
+    }
+
+    fn display_name_of(&self, author: AuthorId) -> String {
+        if author == self.client.author_id() && !self.profile.is_empty() {
+            return self.profile.clone();
+        }
+        self.members
+            .iter()
+            .find(|member| member.author == author)
+            .map(|member| member.display_name.clone())
+            .unwrap_or_else(|| author.short())
+    }
+
+    /// `/attach <path> [caption]`: read a file, store it as a blob, then post
+    /// the message that announces it.
+    ///
+    /// Reading and hashing happen on this thread, so a very large file pauses
+    /// the interface for the moment it takes to hash it. That is the same pause
+    /// the store would cause on any other send, and it keeps the failure path a
+    /// single, honest status line.
+    fn attach_file(&mut self, rest: &str) {
+        let Some((path, caption)) = split_attach_args(rest) else {
+            self.status = "usage: /attach <file> [caption]".to_string();
+            return;
+        };
+        let Some((guild, channel)) = self.current_ids() else {
+            self.status = "create or join a commune before sending".to_string();
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.status = format!("could not read {}: {error}", path.display());
+                return;
+            }
+        };
+        if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+            self.status = format!(
+                "{} is {} bytes, the limit is {MAX_ATTACHMENT_BYTES}",
+                path.display(),
+                bytes.len()
+            );
+            return;
+        }
+        let attachment = match attachment_for(&path, &bytes) {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                self.status = format!("cannot attach {}: {error}", path.display());
+                return;
+            }
+        };
+        if let Err(error) = self.client.put_blob(&bytes) {
+            self.status = format!("could not store the file: {error}");
+            return;
+        }
+        let mentions = parse_mentions(&caption, &self.members);
+        let attachments = [attachment];
+        match self
+            .client
+            .post_message_rich(guild, channel, &caption, None, &mentions, &attachments)
+        {
+            Ok(_) => {
+                self.scroll_back = 0;
+                self.reload_messages();
+                self.mark_seen_if_at_bottom();
+                self.reload_members();
+                self.unread_dirty = true;
+                self.status = format!("attached {}", path.display());
+            }
+            Err(error) => self.status = format!("send failed: {error}"),
         }
     }
 
@@ -727,27 +1412,70 @@ impl App {
             None => (command, ""),
         };
 
+        // Any command replaces the overlay; only `/profile` keeps a member
+        // selected for event-driven refreshes.
+        self.profile_author = None;
+
         match name {
             "help" => {
                 self.overlay = Some(Overlay {
                     title: "commands".to_string(),
                     body: vec![
-                        "/connect            go online in the current guild".to_string(),
+                        "/connect            go online in the current commune".to_string(),
                         "/disconnect         stop networking".to_string(),
                         "/invite             create an invite code to share".to_string(),
-                        "/join <code>        verify and join a guild".to_string(),
-                        "/new <name>         create a guild".to_string(),
+                        "/join <code>        verify and join a commune".to_string(),
+                        "/new <name>         create a commune".to_string(),
+                        "/newchannel [kind] <name> [in <category>]  create a text, announcement, voice or forum channel"
+                            .to_string(),
+                        "/newcategory <name>  create a channel category".to_string(),
+                        "/renamechannel <channel> <name>".to_string(),
+                        "/movechannel <channel> <category|root>".to_string(),
+                        "/search <text>      search this commune".to_string(),
+                        "/open <n>           open the nth search result".to_string(),
+                        "/presence <status>  online, away, dnd or offline".to_string(),
+                        "/dnd <on|off>       do not disturb".to_string(),
+                        "/desktop <on|off>   desktop notifications".to_string(),
+                        "/quiet <from> <to>  quiet hours in UTC, or /quiet off".to_string(),
+                        "/mute [channel|guild]   mute (default: this channel)".to_string(),
+                        "/unmute [channel|guild]".to_string(),
+                        "/voice <sub>        voice calls: join, leave, mute, deafen, ptt, status"
+                            .to_string(),
+                        "/settings           show every preference".to_string(),
+                        "/profile [member]   show a profile (default: you)".to_string(),
+                        "/about <text>       set your about line, one line per command (empty clears)"
+                            .to_string(),
+                        "/pronouns <text>    set your pronouns (empty clears)".to_string(),
+                        "/links <url> [<url>...]  set up to 5 http(s) links (empty clears)"
+                            .to_string(),
+                        "/dm [member]        list direct messages, or open one with a member"
+                            .to_string(),
+                        "/guild|/commune <n|name>  switch commune".to_string(),
                         "/channel <name>     switch channel".to_string(),
-                        "/reply <id> <text>  reply to a message".to_string(),
+                        "/reply <id> [text]  reply now, or hold the target for the next send"
+                            .to_string(),
+                        "/edit <id> <text>   edit a message you wrote".to_string(),
+                        "/delete <id>        delete a message you wrote".to_string(),
+                        "/react <id> <emoji> add a reaction".to_string(),
+                        "/unreact <id> <emoji> remove your reaction".to_string(),
                         "/jump <id>          jump to a message".to_string(),
+                        "/history            load an older page".to_string(),
+                        "/attach <file> [cap] announce a file, quoting a path with spaces"
+                            .to_string(),
                         "/members            toggle the member list".to_string(),
-                        "/whoami             show your identity".to_string(),
+                        "/name <name>        change your display name".to_string(),
+                        "/config             show daemon, identity and theme".to_string(),
                         "/status             show network state".to_string(),
+                        "/cancel             clear the reply line or input".to_string(),
+                        "/whoami             show your identity".to_string(),
                         "/quit               exit".to_string(),
                         String::new(),
-                        "Keys: Ctrl+N/P channel · Ctrl+G guild · Ctrl+M latest mention".to_string(),
-                        "      PgUp/PgDn scroll · Tab focus · F2 members · F5 network".to_string(),
-                        "      Ctrl+C quit · mentions: type @name or @id-prefix".to_string(),
+                        "Keys: Ctrl+N/P channel · Ctrl+G commune · Alt+1..9 commune tab".to_string(),
+                        "      Ctrl+M latest mention · Ctrl+PgUp load older".to_string(),
+                        "      PgUp/PgDn scroll · Tab sidebar · F2 members · F5 network"
+                            .to_string(),
+                        "      Esc cancels a reply · Ctrl+C quit".to_string(),
+                        "      mentions: type @name or @id-prefix".to_string(),
                     ],
                 });
             }
@@ -768,7 +1496,7 @@ impl App {
             }
             "new" => {
                 if rest.is_empty() {
-                    self.status = "usage: /new <guild name>".to_string();
+                    self.status = "usage: /new <commune name>".to_string();
                     return;
                 }
                 match self.client.create_guild(rest) {
@@ -776,16 +1504,386 @@ impl App {
                         let _ = self.client.set_display_name(guild.id, &self.profile);
                         self.reload_guilds(Some(guild.id));
                         self.reload_channels();
-                        self.reload_messages();
+                        self.enter_current_channel();
                         self.reload_members();
+                        self.refresh_unread_counts();
                         self.status = format!("created {}", guild.name);
                     }
-                    Err(error) => self.status = format!("could not create guild: {error}"),
+                    Err(error) => self.status = format!("could not create commune: {error}"),
                 }
+            }
+            "newchannel" => {
+                let Some(guild) = self.current_guild().map(|guild| guild.id) else {
+                    self.status = "no commune selected".to_string();
+                    return;
+                };
+                let (kind, spec) = channel_spec(rest);
+                let (name, category) = split_in_category(spec);
+                if name.is_empty() {
+                    self.status =
+                        "usage: /newchannel [text|announcement|voice|forum] <name> [in <category>]"
+                            .to_string();
+                    return;
+                }
+                let parent = match category {
+                    Some(category) => match self
+                        .categories
+                        .iter()
+                        .find(|known| known.name.eq_ignore_ascii_case(category))
+                    {
+                        Some(known) => Some(known.id),
+                        None => {
+                            self.status =
+                                format!("no category named {category}; /newcategory makes one");
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                match self.client.create_channel_in(guild, name, kind, parent) {
+                    Ok(channel) => {
+                        self.reload_channels();
+                        if let Some(index) = self.channels.iter().position(|c| c.id == channel.id) {
+                            self.select_channel(index);
+                        }
+                        self.status = match parent {
+                            Some(_) => format!(
+                                "created {} {} in {category}",
+                                kind.glyph(),
+                                channel.name,
+                                category = category.unwrap_or_default()
+                            ),
+                            None => format!("created {} {}", kind.glyph(), channel.name),
+                        };
+                    }
+                    Err(error) => self.status = format!("could not create channel: {error}"),
+                }
+            }
+            "newcategory" | "category" => {
+                let Some(guild) = self.current_guild().map(|guild| guild.id) else {
+                    self.status = "no commune selected".to_string();
+                    return;
+                };
+                if rest.is_empty() {
+                    self.status = "usage: /newcategory <name>".to_string();
+                    return;
+                }
+                match self.client.create_category(guild, rest) {
+                    Ok(category) => {
+                        self.reload_channels();
+                        self.status = format!("created category {}", category.name);
+                    }
+                    Err(error) => self.status = format!("could not create category: {error}"),
+                }
+            }
+            "renamechannel" => {
+                let Some(guild) = self.current_guild().map(|guild| guild.id) else {
+                    self.status = "no commune selected".to_string();
+                    return;
+                };
+                let Some((target, name)) = rest.split_once(char::is_whitespace) else {
+                    self.status = "usage: /renamechannel <channel> <name>".to_string();
+                    return;
+                };
+                let name = name.trim();
+                if name.is_empty() {
+                    self.status = "usage: /renamechannel <channel> <name>".to_string();
+                    return;
+                }
+                match self.client.find_channel(guild, target) {
+                    Ok(channel) => match self.client.rename_channel(guild, channel.id, name) {
+                        Ok(()) => {
+                            self.reload_channels();
+                            self.status = format!(
+                                "renamed to {} {name}",
+                                channel_kind_of(&self.channels, channel.id).glyph()
+                            );
+                        }
+                        Err(error) => self.status = format!("rename failed: {error}"),
+                    },
+                    Err(error) => self.status = format!("{error}"),
+                }
+            }
+            "movechannel" => {
+                let Some(guild) = self.current_guild().map(|guild| guild.id) else {
+                    self.status = "no commune selected".to_string();
+                    return;
+                };
+                let Some((target, destination)) = rest.split_once(char::is_whitespace) else {
+                    self.status = "usage: /movechannel <channel> <category|root>".to_string();
+                    return;
+                };
+                let destination = destination.trim();
+                let parent = if destination.eq_ignore_ascii_case("root") {
+                    None
+                } else {
+                    match self
+                        .categories
+                        .iter()
+                        .find(|category| category.name.eq_ignore_ascii_case(destination))
+                    {
+                        Some(category) => Some(category.id),
+                        None => {
+                            self.status = format!("no category named {destination}");
+                            return;
+                        }
+                    }
+                };
+                match self.client.find_channel(guild, target) {
+                    Ok(channel) => match self.client.move_channel(guild, channel.id, parent) {
+                        Ok(()) => {
+                            self.reload_channels();
+                            self.status = format!("moved {}", channel.name);
+                        }
+                        Err(error) => self.status = format!("move failed: {error}"),
+                    },
+                    Err(error) => self.status = format!("{error}"),
+                }
+            }
+            "search" | "find" => {
+                let Some(guild) = self.current_guild().map(|guild| guild.id) else {
+                    self.status = "no commune selected".to_string();
+                    return;
+                };
+                if rest.is_empty() {
+                    self.status = "usage: /search <text>".to_string();
+                    return;
+                }
+                match self.client.search(guild, rest, 50) {
+                    Ok(hits) => {
+                        let mut body = Vec::new();
+                        for (index, hit) in hits.iter().enumerate() {
+                            let channel = self
+                                .channels
+                                .iter()
+                                .find(|channel| channel.id == hit.channel_id)
+                                .map(|channel| format!("{}{}", channel.kind.glyph(), channel.name))
+                                .unwrap_or_else(|| "?".to_string());
+                            body.push(format!(
+                                "[{}] {} <{}> {}",
+                                index + 1,
+                                channel,
+                                crate::ui::display_name(self, hit.event.body.author),
+                                crate::ui::elide(&ovvc_core::markdown::plain(&hit.body), 64)
+                            ));
+                        }
+                        if body.is_empty() {
+                            body.push("no matches".to_string());
+                        }
+                        self.status = format!("{} matches for {rest}", hits.len());
+                        self.search_hits = hits;
+                        self.overlay = Some(Overlay {
+                            title: format!("search: {rest}"),
+                            body,
+                        });
+                    }
+                    Err(error) => self.status = format!("search failed: {error}"),
+                }
+            }
+            "open" => {
+                let Ok(index) = rest.parse::<usize>() else {
+                    self.status = "usage: /open <number from /search>".to_string();
+                    return;
+                };
+                let Some(hit) = self.search_hits.get(index.saturating_sub(1)).cloned() else {
+                    self.status = format!("no search result {index}");
+                    return;
+                };
+                if let Some(position) = self
+                    .guilds
+                    .iter()
+                    .position(|guild| guild.id == hit.guild_id)
+                {
+                    self.select_guild(position);
+                }
+                self.reload_channels();
+                if let Some(position) = self
+                    .channels
+                    .iter()
+                    .position(|channel| channel.id == hit.channel_id)
+                {
+                    self.select_channel(position);
+                    if let Ok(id) = hit.event.id() {
+                        self.jump_to = Some(id);
+                    }
+                    self.overlay = None;
+                }
+            }
+            "presence" => {
+                let Some(status) = presence_from_name(rest) else {
+                    self.status = "usage: /presence <online|away|dnd|offline>".to_string();
+                    return;
+                };
+                let Some(guild) = self.current_guild().map(|guild| guild.id) else {
+                    self.status = "no commune selected".to_string();
+                    return;
+                };
+                match self.client.set_presence(guild, status) {
+                    Ok(()) => {
+                        self.own_presence = status;
+                        self.status = format!("presence: {rest}");
+                    }
+                    Err(error) => self.status = format!("presence failed: {error}"),
+                }
+            }
+            "dnd" | "desktop" => {
+                let on = match rest {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        self.status = format!("usage: /{name} <on|off>");
+                        return;
+                    }
+                };
+                let result = if name == "dnd" {
+                    self.client.set_do_not_disturb(on)
+                } else {
+                    self.client.set_desktop_notifications(on)
+                };
+                match result {
+                    Ok(()) => {
+                        if name == "dnd" {
+                            self.notifications.dnd = on;
+                        } else {
+                            self.notifications.desktop = on;
+                        }
+                        self.status = format!("{name}: {}", if on { "on" } else { "off" });
+                    }
+                    Err(error) => {
+                        self.refresh_notifications();
+                        self.status = format!("could not save preference: {error}");
+                    }
+                }
+            }
+            "quiet" => {
+                if rest == "off" {
+                    match self.client.set_quiet_hours(None) {
+                        Ok(()) => {
+                            self.notifications.quiet_hours = None;
+                            self.status = "quiet hours off".to_string();
+                        }
+                        Err(error) => {
+                            self.refresh_notifications();
+                            self.status = format!("could not save quiet hours: {error}");
+                        }
+                    }
+                    return;
+                }
+                let mut parts = rest.split_whitespace();
+                let (Some(start), Some(end), None) = (parts.next(), parts.next(), parts.next())
+                else {
+                    self.status = "usage: /quiet <HH:MM> <HH:MM> or /quiet off".to_string();
+                    return;
+                };
+                match (parse_minute(start), parse_minute(end)) {
+                    (Some(start), Some(end)) if start != end => {
+                        let quiet = QuietHours {
+                            start_minute: start,
+                            end_minute: end,
+                        };
+                        match self.client.set_quiet_hours(Some(quiet)) {
+                            Ok(()) => {
+                                self.notifications.quiet_hours = Some(quiet);
+                                self.status = format!("quiet hours {start}..{end} UTC");
+                            }
+                            Err(error) => {
+                                self.refresh_notifications();
+                                self.status = format!("could not save quiet hours: {error}");
+                            }
+                        }
+                    }
+                    _ => self.status = "usage: /quiet <HH:MM> <HH:MM> (UTC)".to_string(),
+                }
+            }
+            "voice" => self.voice_command(rest),
+            "mute" | "unmute" => {
+                let Some(guild) = self.current_guild().map(|guild| guild.id) else {
+                    self.status = "no commune selected".to_string();
+                    return;
+                };
+                let mute = name == "mute";
+                let (result, target) = if rest.eq_ignore_ascii_case("guild") {
+                    (self.client.set_guild_muted(guild, mute), "guild")
+                } else {
+                    let Some(channel) = self.current_channel().map(|channel| channel.id) else {
+                        self.status = "no channel selected".to_string();
+                        return;
+                    };
+                    (self.client.set_channel_muted(channel, mute), "channel")
+                };
+                match result {
+                    Ok(()) => {
+                        if target == "guild" {
+                            toggle_id(&mut self.notifications.muted_guilds, guild, mute);
+                        } else if let Some(channel) =
+                            self.current_channel().map(|channel| channel.id)
+                        {
+                            toggle_id(&mut self.notifications.muted_channels, channel, mute);
+                        }
+                        self.status = format!(
+                            "{name}d {}",
+                            if target == "guild" { "commune" } else { target }
+                        );
+                    }
+                    Err(error) => {
+                        self.refresh_notifications();
+                        self.status = format!("could not save mute: {error}");
+                    }
+                }
+            }
+            "settings" => {
+                let quiet = self
+                    .notifications
+                    .quiet_hours
+                    .map(|quiet| {
+                        format!(
+                            "{}..{} UTC",
+                            format_minute(quiet.start_minute),
+                            format_minute(quiet.end_minute)
+                        )
+                    })
+                    .unwrap_or_else(|| "off".to_string());
+                let mutes =
+                    self.notifications.muted_channels.len() + self.notifications.muted_guilds.len();
+                self.overlay = Some(Overlay {
+                    title: "settings".to_string(),
+                    body: vec![
+                        format!(
+                            "desktop notifications: {}",
+                            on_off(self.notifications.desktop)
+                        ),
+                        format!("do not disturb:       {}", on_off(self.notifications.dnd)),
+                        format!("quiet hours:          {quiet}"),
+                        format!(
+                            "muted channels:       {}",
+                            self.notifications.muted_channels.len()
+                        ),
+                        format!(
+                            "muted communes:       {}",
+                            self.notifications.muted_guilds.len()
+                        ),
+                        format!("mutes total:          {mutes}"),
+                        format!("presence:             {}", presence_name(self.own_presence)),
+                        format!("display name:         {}", self.profile),
+                        format!(
+                            "theme:                {}",
+                            crate::theme::theme_path()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| "built-in".to_string())
+                        ),
+                        format!("data:                 {}", self.data_dir.display()),
+                        String::new(),
+                        "/dnd on|off · /desktop on|off · /quiet 22:00 07:00 · /quiet off"
+                            .to_string(),
+                        "/mute [channel|guild] · /unmute [channel|guild] · /presence away"
+                            .to_string(),
+                        "forums, media and moderation are placeholders with no backing".to_string(),
+                    ],
+                });
             }
             "channel" => {
                 let Some(guild) = self.current_guild().map(|guild| guild.id) else {
-                    self.status = "no guild selected".to_string();
+                    self.status = "no commune selected".to_string();
                     return;
                 };
                 match self.client.find_channel(guild, rest) {
@@ -803,8 +1901,88 @@ impl App {
                     self.send_reply(target, body);
                     self.focus = Focus::Composer;
                 }
-                None => self.status = "usage: /reply <message-id> <text>".to_string(),
+                None => {
+                    self.begin_reply(rest);
+                    self.focus = Focus::Composer;
+                }
             },
+            "edit" => {
+                let Some((target, body)) = rest.split_once(char::is_whitespace) else {
+                    self.status = "usage: /edit <id> <text>".to_string();
+                    return;
+                };
+                let body = body.trim();
+                if body.is_empty() {
+                    self.status = "usage: /edit <id> <text>".to_string();
+                    return;
+                }
+                let Some(guild) = self.current_guild().map(|guild| guild.id) else {
+                    self.status = "no commune selected".to_string();
+                    return;
+                };
+                match self.find_message(target) {
+                    Ok(id) => match self.client.edit_message(guild, id, body) {
+                        Ok(_) => {
+                            self.reload_messages();
+                            self.status = "message edited".to_string();
+                        }
+                        Err(error) => self.status = format!("edit failed: {error}"),
+                    },
+                    Err(error) => self.status = error,
+                }
+            }
+            "delete" | "del" => {
+                let Some(guild) = self.current_guild().map(|guild| guild.id) else {
+                    self.status = "no commune selected".to_string();
+                    return;
+                };
+                match self.find_message(rest) {
+                    Ok(id) => match self.client.delete_message(guild, id) {
+                        Ok(_) => {
+                            self.reload_messages();
+                            self.status = "message deleted".to_string();
+                        }
+                        Err(error) => self.status = format!("delete failed: {error}"),
+                    },
+                    Err(error) => self.status = error,
+                }
+            }
+            "react" | "unreact" => {
+                let Some((target, emoji)) = rest.split_once(char::is_whitespace) else {
+                    self.status = format!("usage: /{name} <id> <emoji>");
+                    return;
+                };
+                let emoji = emoji.trim();
+                if emoji.is_empty() {
+                    self.status = format!("usage: /{name} <id> <emoji>");
+                    return;
+                }
+                let Some(guild) = self.current_guild().map(|guild| guild.id) else {
+                    self.status = "no commune selected".to_string();
+                    return;
+                };
+                match self.find_message(target) {
+                    Ok(id) => {
+                        let result = if name == "react" {
+                            self.client.add_reaction(guild, id, emoji)
+                        } else {
+                            self.client.remove_reaction(guild, id, emoji)
+                        };
+                        match result {
+                            Ok(_) => {
+                                self.reload_messages();
+                                self.status = if name == "react" {
+                                    format!("reacted with {emoji}")
+                                } else {
+                                    format!("removed {emoji}")
+                                };
+                            }
+                            Err(error) => self.status = format!("reaction failed: {error}"),
+                        }
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
             "jump" => match self.find_message(rest) {
                 Ok(id) => {
                     self.jump_to = Some(id);
@@ -813,7 +1991,100 @@ impl App {
                 }
                 Err(error) => self.status = error,
             },
+            "history" | "older" => self.load_older(),
+            "attach" => self.attach_file(rest),
             "members" => self.show_members = !self.show_members,
+            "profile" => self.show_profile(rest),
+            "about" | "pronouns" | "links" => self.edit_profile_field(name, rest),
+            "dm" => self.direct_message_command(rest),
+            "name" => {
+                let name = rest.trim();
+                if name.is_empty() {
+                    self.status = "usage: /name <display name>".to_string();
+                    return;
+                }
+                if let Err(error) = profile::save(&self.data_dir, name) {
+                    self.status = format!("could not save your name: {error}");
+                    return;
+                }
+                self.profile = name.to_string();
+                if let Some(guild) = self.current_guild().map(|guild| guild.id) {
+                    let _ = self.client.set_display_name(guild, name);
+                    self.reload_members();
+                }
+                self.status = format!("display name set to {name}");
+            }
+            "config" => {
+                let theme = crate::theme::theme_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "built-in".to_string());
+                let guild = self
+                    .current_guild()
+                    .map(|guild| guild.name.clone())
+                    .unwrap_or_else(|| "-".to_string());
+                self.overlay = Some(Overlay {
+                    title: "config".to_string(),
+                    body: vec![
+                        format!(
+                            "daemon:   {}",
+                            if self.daemon_online {
+                                "online"
+                            } else {
+                                "offline"
+                            }
+                        ),
+                        format!("identity: {}", self.client.author_id()),
+                        format!("name:     {}", self.profile),
+                        format!("commune:  {guild}"),
+                        format!("data:     {}", self.data_dir.display()),
+                        format!("theme:    {theme}"),
+                        String::new(),
+                        "set OVVC_THEME to a theme.toml path to restyle both".to_string(),
+                        "frontends · change your name with /name <name>".to_string(),
+                    ],
+                });
+            }
+            "cancel" => {
+                self.reply = None;
+                self.input.clear();
+                self.status.clear();
+            }
+            "guild" | "commune" => {
+                if rest.is_empty() {
+                    self.status = "usage: /guild|/commune <number|name>".to_string();
+                    return;
+                }
+                if let Ok(position) = rest.parse::<usize>() {
+                    // Numbers match the commune tabs, which do not count
+                    // direct conversations.
+                    if let Some(index) = self
+                        .commune_indices()
+                        .get(position.saturating_sub(1))
+                        .copied()
+                    {
+                        self.select_guild(index);
+                    }
+                } else {
+                    match self.client.find_guild(rest) {
+                        Ok(guild) if self.is_direct(guild.id) => {
+                            self.status = format!(
+                                "{} is a direct message; use /dm {}",
+                                guild.name, guild.name
+                            )
+                        }
+                        Ok(guild) => {
+                            if let Some(index) = self
+                                .guilds
+                                .iter()
+                                .position(|candidate| candidate.id == guild.id)
+                            {
+                                self.select_guild(index);
+                            }
+                        }
+                        Err(error) => self.status = format!("{error}"),
+                    }
+                }
+            }
             "whoami" => {
                 let peer = self
                     .current_guild()
@@ -843,7 +2114,10 @@ impl App {
                     }
                 )];
                 if let Some(guild) = self.current_guild() {
-                    body.push(format!("guild:   {} ({})", guild.name, guild.id.short()));
+                    body.push(match self.direct_peer_name(guild.id) {
+                        Some(name) => format!("dm: {name} ({})", guild.id.short()),
+                        None => format!("commune: {} ({})", guild.name, guild.id.short()),
+                    });
                 }
                 if let Some(channel) = self.current_channel() {
                     body.push(format!("#{}", channel.name));
@@ -866,9 +2140,223 @@ impl App {
         }
     }
 
+    /// `/profile [member]`: show your own profile, or a member picked by
+    /// display name or author-id prefix.
+    fn show_profile(&mut self, query: &str) {
+        let Some(guild) = self.current_guild().map(|guild| guild.id) else {
+            self.status = "no commune selected".to_string();
+            return;
+        };
+        let author = if query.trim().is_empty() {
+            self.client.author_id()
+        } else {
+            match resolve_member(&self.members, query) {
+                Ok(member) => member.author,
+                Err(error) => {
+                    self.status = error;
+                    return;
+                }
+            }
+        };
+        match self.client.member_profile(guild, author) {
+            Ok(profile) => {
+                self.profile_author = Some(author);
+                self.overlay = Some(profile_overlay(&profile, author == self.client.author_id()));
+            }
+            Err(error) => self.status = format!("could not load profile: {error}"),
+        }
+    }
+
+    /// Refetch the open profile panel after a `MemberProfileUpdated` event.
+    fn refresh_profile_overlay(&mut self) {
+        let (Some(author), Some(guild)) = (
+            self.profile_author,
+            self.current_guild().map(|guild| guild.id),
+        ) else {
+            return;
+        };
+        if let Ok(profile) = self.client.member_profile(guild, author) {
+            self.overlay = Some(profile_overlay(&profile, author == self.client.author_id()));
+        }
+    }
+
+    /// `/about`, `/pronouns` and `/links`: read the current profile first so
+    /// fields the command does not touch are preserved, validate before
+    /// sending, then publish one complete profile event.
+    fn edit_profile_field(&mut self, field: &str, rest: &str) {
+        let Some(guild) = self.current_guild().map(|guild| guild.id) else {
+            self.error = Some("no commune selected".to_string());
+            return;
+        };
+        let me = self.client.author_id();
+        let current = match self.client.member_profile(guild, me) {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.error = Some(format!("could not read your profile: {error}"));
+                return;
+            }
+        };
+        let (about, pronouns, links) = match field {
+            "about" => {
+                let about = rest.trim();
+                if let Err(error) = check_about(about) {
+                    self.error = Some(error);
+                    return;
+                }
+                (about.to_string(), current.pronouns, current.links)
+            }
+            "pronouns" => {
+                let pronouns = rest.trim();
+                if let Err(error) = check_pronouns(pronouns) {
+                    self.error = Some(error);
+                    return;
+                }
+                (current.about, pronouns.to_string(), current.links)
+            }
+            "links" => {
+                let links = match parse_profile_links(rest) {
+                    Ok(links) => links,
+                    Err(error) => {
+                        self.error = Some(error);
+                        return;
+                    }
+                };
+                (current.about, current.pronouns, links)
+            }
+            _ => return,
+        };
+        match self.client.set_profile(guild, &about, &pronouns, &links) {
+            Ok(_) => {
+                self.error = None;
+                self.status = match field {
+                    "about" if about.is_empty() => "about cleared".to_string(),
+                    "about" => "about updated".to_string(),
+                    "pronouns" if pronouns.is_empty() => "pronouns cleared".to_string(),
+                    "pronouns" => "pronouns updated".to_string(),
+                    _ if links.is_empty() => "links cleared".to_string(),
+                    _ => format!("{} link(s) saved", links.len()),
+                };
+            }
+            Err(error) => {
+                self.error = Some(format!("could not update your profile: {error}"));
+            }
+        }
+    }
+
+    /// `/dm [member]`: without an argument list the conversations; with one,
+    /// reuse the conversation if it exists, otherwise ask the daemon to open
+    /// it from the current commune.
+    fn direct_message_command(&mut self, rest: &str) {
+        if rest.trim().is_empty() {
+            self.show_direct_messages();
+            return;
+        }
+        let Some(guild) = self.current_guild().cloned() else {
+            self.status = "no commune selected".to_string();
+            return;
+        };
+        if self.is_direct(guild.id) {
+            self.status = "switch to a commune before starting a direct message".to_string();
+            return;
+        }
+        let member = match resolve_member(&self.members, rest) {
+            Ok(member) => member,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        if member.author == self.client.author_id() {
+            self.status = "cannot open a direct message with yourself".to_string();
+            return;
+        }
+        // Reusing a known conversation keeps the common path local and avoids
+        // asking the daemon to reopen something it already opened.
+        let existing = self
+            .direct_messages
+            .iter()
+            .find(|conversation| conversation.peer.author == member.author)
+            .map(|conversation| {
+                (
+                    conversation.guild.id,
+                    conversation.peer.display_name.clone(),
+                )
+            });
+        if let Some((dm_id, name)) = existing {
+            match self
+                .guilds
+                .iter()
+                .position(|candidate| candidate.id == dm_id)
+            {
+                Some(index) => {
+                    self.select_guild(index);
+                    self.status = format!("dm:{name}");
+                }
+                None => {
+                    // The announcement names a conversation whose guild has
+                    // not synced yet. `open_direct_message` creates the guild
+                    // when it is missing, which on the recipient side would
+                    // make a second founder for the same deterministic id.
+                    // Wait for the normal guild-sync event instead.
+                    self.status = format!("dm:{name} is still syncing; try again in a moment");
+                    self.direct_dirty = true;
+                }
+            }
+            self.focus = Focus::Composer;
+            return;
+        }
+
+        match self.client.open_direct_message(guild.id, member.author) {
+            Ok(dm) => {
+                let name = dm.name.clone();
+                self.reload_guilds(Some(dm.id));
+                if let Some(index) = self.guilds.iter().position(|guild| guild.id == dm.id) {
+                    self.select_guild(index);
+                }
+                let name = self.direct_peer_name(dm.id).unwrap_or(name);
+                self.status = format!("dm:{name}");
+                self.focus = Focus::Composer;
+            }
+            Err(error) => self.status = format!("could not open direct message: {error}"),
+        }
+    }
+
+    fn show_direct_messages(&mut self) {
+        self.reload_direct_messages();
+        self.direct_dirty = false;
+        if self.direct_messages.is_empty() {
+            self.status = "no direct messages; /dm <member> starts one".to_string();
+            return;
+        }
+        let body = self
+            .direct_messages
+            .iter()
+            .enumerate()
+            .map(|(index, conversation)| {
+                format!(
+                    "[{}] dm:{} <{}>",
+                    index + 1,
+                    conversation.peer.display_name,
+                    conversation.peer.author.short()
+                )
+            })
+            .collect();
+        self.status = format!("{} direct message(s)", self.direct_messages.len());
+        self.overlay = Some(Overlay {
+            title: "direct messages".to_string(),
+            body,
+        });
+    }
+
+    fn refresh_notifications(&mut self) {
+        if let Ok(settings) = self.client.notification_settings() {
+            self.notifications = settings;
+        }
+    }
+
     fn show_invite(&mut self) {
         let Some(guild) = self.current_guild().map(|guild| guild.id) else {
-            self.status = "no guild selected".to_string();
+            self.status = "no commune selected".to_string();
             return;
         };
         let Some(peer) = self.client.peer_id(guild) else {
@@ -927,9 +2415,12 @@ impl App {
                 let _ = self.client.set_display_name(guild.id, &self.profile);
                 self.reload_guilds(Some(guild.id));
                 self.reload_channels();
-                self.reload_messages();
+                self.enter_current_channel();
                 self.reload_members();
+                self.refresh_unread_counts();
                 self.online_guild = Some(guild.id);
+                self.presence_sent_at_ms = 0;
+                self.join_control_session(guild.id);
                 self.status = format!("joined {} ({})", guild.name, guild.id.short());
                 self.finish_onboarding();
             }
@@ -971,6 +2462,8 @@ impl App {
                 }
                 if Some(guild_id) == current {
                     self.online_guild = Some(guild_id);
+                    self.presence_sent_at_ms = 0;
+                    self.join_control_session(guild_id);
                     self.status = format!("listening on {address}");
                 }
             }
@@ -985,12 +2478,28 @@ impl App {
             ClientEvent::PeerConnected { guild_id, peer } => {
                 if Some(guild_id) == current {
                     self.online_peers.insert(peer);
+                    if let Some(author) = self
+                        .presence
+                        .keys()
+                        .copied()
+                        .find(|author| peer_id_for_author(*author) == Some(peer))
+                    {
+                        self.presence.insert(author, PresenceStatus::Online);
+                    }
                     self.status = format!("peer connected: {}", short_peer(peer));
                 }
             }
             ClientEvent::PeerDisconnected { guild_id, peer } => {
                 if Some(guild_id) == current {
                     self.online_peers.remove(&peer);
+                    if let Some(author) = self
+                        .presence
+                        .keys()
+                        .copied()
+                        .find(|author| peer_id_for_author(*author) == Some(peer))
+                    {
+                        self.presence.insert(author, PresenceStatus::Offline);
+                    }
                     self.status = format!("peer disconnected: {}", short_peer(peer));
                 }
             }
@@ -1007,10 +2516,22 @@ impl App {
                     self.channels_dirty = true;
                     self.messages_dirty = true;
                     self.members_dirty = true;
+                    self.unread_dirty = true;
                     self.status = format!("synced with {}", short_peer(peer));
                 }
             }
             ClientEvent::Event { guild_id, event } => {
+                // A DM is a guild the user may not be looking at, and the
+                // announcement that opens one is written to the context
+                // commune, so these two refresh the sidebar even when the
+                // event's guild is not on screen.
+                match &event.body.kind {
+                    EventKind::DirectMessageOpened { .. } | EventKind::GuildCreated { .. } => {
+                        self.guilds_dirty = true;
+                        self.direct_dirty = true;
+                    }
+                    _ => {}
+                }
                 if Some(guild_id) != current {
                     return;
                 }
@@ -1022,33 +2543,76 @@ impl App {
                 match event.body.kind {
                     EventKind::Message { .. }
                     | EventKind::MessageV2 { .. }
+                    | EventKind::MessageV3 { .. }
                     | EventKind::MessageEdited { .. }
                     | EventKind::MessageDeleted { .. } => {
                         if in_current_channel {
                             self.messages_dirty = true;
                         }
+                        self.unread_dirty = true;
                         if mentioned {
-                            self.notice_mention(event.body.author, event_id, in_current_channel);
+                            // Mutes, dnd and quiet hours apply to the alert the
+                            // TUI raises itself, not only to the daemon's
+                            // notification events. The daemon holds the copy
+                            // that counts, and another frontend can change it
+                            // while this window is open, so read it back first.
+                            self.refresh_notifications();
+                            let now = ovvc_control::now_ms() / 1000;
+                            let suppressed = event.body.channel_id.map_or_else(
+                                || self.notifications.suppresses_guild(guild_id, now),
+                                |channel_id| {
+                                    self.notifications.suppresses(guild_id, channel_id, now)
+                                },
+                            );
+                            if !suppressed {
+                                self.notice_mention(
+                                    event.body.author,
+                                    event_id,
+                                    in_current_channel,
+                                );
+                            }
                         }
                     }
                     EventKind::MemberJoined { .. }
                     | EventKind::MemberRenamed { .. }
                     | EventKind::MemberLeft => {
                         self.members_dirty = true;
+                        // A DM peer's name comes from the conversation list,
+                        // not only from the current roster.
+                        self.direct_dirty = true;
                     }
                     EventKind::ReactionAdded { .. } | EventKind::ReactionRemoved { .. } => {
                         if in_current_channel {
                             self.messages_dirty = true;
                         }
                     }
-                    EventKind::ReadUpTo { .. } => {}
-                    EventKind::ChannelCreated { .. } => {
+                    EventKind::ReadUpTo { .. } => {
+                        self.unread_dirty = true;
+                    }
+                    EventKind::ChannelCreated { .. }
+                    | EventKind::ChannelCreatedV2 { .. }
+                    | EventKind::CategoryCreated { .. }
+                    | EventKind::ChannelRenamed { .. }
+                    | EventKind::ChannelMoved { .. } => {
                         self.channels_dirty = true;
+                        self.unread_dirty = true;
                     }
                     EventKind::GuildCreated { .. } => {
                         self.guilds_dirty = true;
+                        self.direct_dirty = true;
                         self.channels_dirty = true;
                         self.members_dirty = true;
+                        self.unread_dirty = true;
+                    }
+                    EventKind::MemberProfileUpdated { .. } => {
+                        if self.profile_author == Some(event.body.author) {
+                            self.refresh_profile_overlay();
+                        }
+                    }
+                    EventKind::DirectMessageOpened { .. } => {
+                        // Already marked before the guild check; an
+                        // announcement in this guild also belongs in the list.
+                        self.direct_dirty = true;
                     }
                     // An event kind from a newer peer. It is stored in the log,
                     // but this binary has nothing to render or apply for it.
@@ -1066,29 +2630,136 @@ impl App {
             ClientEvent::LookupFailed { author, reason, .. } => {
                 self.status = format!("lookup for {} failed: {reason}", author.short());
             }
-            ClientEvent::Error { message, .. } => self.status = message,
-            ClientEvent::Control { .. } => {}
+            ClientEvent::Error { message, .. } => self.error = Some(message),
+            ClientEvent::Control { guild_id, frame } => {
+                if Some(guild_id) != current {
+                    return;
+                }
+                match frame.kind {
+                    ControlKind::Join { .. } => {
+                        self.presence.insert(frame.from, PresenceStatus::Online);
+                    }
+                    ControlKind::Leave => {
+                        self.presence.insert(frame.from, PresenceStatus::Offline);
+                        for channel in self.typing.values_mut() {
+                            channel.remove(&frame.from);
+                        }
+                    }
+                    ControlKind::Presence { status, .. } => {
+                        self.presence.insert(frame.from, status);
+                    }
+                    ControlKind::Typing {
+                        channel_id,
+                        until_ms,
+                    } => {
+                        self.typing
+                            .entry(channel_id)
+                            .or_default()
+                            .insert(frame.from, until_ms);
+                    }
+                    _ => {}
+                }
+            }
+            // Lease expiry and local changes arrive as their own events, with
+            // no control frame to carry them.
+            ClientEvent::Presence {
+                guild_id,
+                author,
+                status,
+            } => {
+                if Some(guild_id) == current {
+                    self.presence.insert(author, status);
+                }
+            }
+            ClientEvent::Typing {
+                guild_id,
+                channel_id,
+                author,
+                until_ms,
+            } => {
+                if Some(guild_id) == current {
+                    self.typing
+                        .entry(channel_id)
+                        .or_default()
+                        .insert(author, until_ms);
+                }
+            }
+            ClientEvent::TypingEnded {
+                guild_id,
+                channel_id,
+                author,
+            } if Some(guild_id) == current => {
+                if let Some(channel) = self.typing.get_mut(&channel_id) {
+                    channel.remove(&author);
+                }
+            }
+            ClientEvent::Voice {
+                guild_id,
+                channel_id,
+                change,
+                snapshot,
+            } => self.voice_on_event(guild_id, channel_id, change, snapshot),
+            ClientEvent::VoiceAudio {
+                guild_id,
+                channel_id,
+                stats,
+            } => self.voice_on_audio(guild_id, channel_id, stats),
+            // `ClientEvent` is non-exhaustive so a newer daemon can add an
+            // event this binary has nothing to render for.
+            _ => {}
         }
     }
 
     /// Apply every reload requested by events received since the last draw.
     pub fn flush_dirty(&mut self) {
+        let previous_guild = self.current_guild().map(|guild| guild.id);
+        let previous_channel = self.current_channel().map(|channel| channel.id);
+
         if self.guilds_dirty {
             let preferred = self.current_guild().map(|guild| guild.id);
             self.reload_guilds(preferred);
             self.guilds_dirty = false;
+            self.direct_dirty = false;
+        } else if self.direct_dirty {
+            self.reload_direct_messages();
+            self.direct_dirty = false;
         }
-        if self.channels_dirty {
+
+        let guild_changed = self.current_guild().map(|guild| guild.id) != previous_guild;
+        if guild_changed {
+            // A guild can change under the user through a sync or a DM event.
+            self.voice_leave_best_effort();
+            self.voice.clear_all();
+        }
+        if self.channels_dirty || guild_changed {
             self.reload_channels();
             self.channels_dirty = false;
         }
-        if self.messages_dirty {
+
+        let channel_changed = self.current_channel().map(|channel| channel.id) != previous_channel;
+        if channel_changed {
+            // A different channel needs a fresh window and read marker.
+            if self.voice.channel != self.current_channel().map(|channel| channel.id) {
+                self.voice_leave_best_effort();
+            }
+            self.enter_current_channel();
+            self.messages_dirty = false;
+        } else if self.messages_dirty {
+            // Merge the newest page so older pages already loaded survive, and
+            // advance the session read cursor when the bottom is on screen.
             self.reload_messages();
             self.messages_dirty = false;
+            self.mark_seen_if_at_bottom();
         }
+
         if self.members_dirty {
             self.reload_members();
             self.members_dirty = false;
+        }
+
+        if self.unread_dirty {
+            self.refresh_unread_counts();
+            self.unread_dirty = false;
         }
     }
 
@@ -1102,9 +2773,249 @@ impl App {
     }
 }
 
+/// Resolve a member by display name, or by full author id or unique prefix.
+///
+/// Names win over id prefixes so a two-word display name does not have to be
+/// escaped, and ambiguity is reported instead of picking the first match.
+fn resolve_member(members: &[MemberInfo], query: &str) -> std::result::Result<MemberInfo, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("no member given".to_string());
+    }
+    let by_name: Vec<&MemberInfo> = members
+        .iter()
+        .filter(|member| member.display_name.eq_ignore_ascii_case(query))
+        .collect();
+    match by_name.len() {
+        1 => return Ok(by_name[0].clone()),
+        0 => {}
+        count => return Err(format!("{query} matches {count} members by name")),
+    }
+    let prefix = query.to_ascii_lowercase();
+    let by_id: Vec<&MemberInfo> = members
+        .iter()
+        .filter(|member| {
+            member
+                .author
+                .to_string()
+                .to_ascii_lowercase()
+                .starts_with(&prefix)
+        })
+        .collect();
+    match by_id.len() {
+        1 => Ok(by_id[0].clone()),
+        0 => Err(format!("no member matches {query}")),
+        count => Err(format!(
+            "{query} matches {count} members; give more of the author id"
+        )),
+    }
+}
+
+fn check_about(about: &str) -> std::result::Result<(), String> {
+    if about.len() > MAX_PROFILE_ABOUT_BYTES {
+        return Err(format!(
+            "about is {} bytes; the limit is {MAX_PROFILE_ABOUT_BYTES}",
+            about.len()
+        ));
+    }
+    Ok(())
+}
+
+fn check_pronouns(pronouns: &str) -> std::result::Result<(), String> {
+    if pronouns.len() > MAX_PROFILE_PRONOUNS_BYTES {
+        return Err(format!(
+            "pronouns are {} bytes; the limit is {MAX_PROFILE_PRONOUNS_BYTES}",
+            pronouns.len()
+        ));
+    }
+    Ok(())
+}
+
+fn check_links(links: &[String]) -> std::result::Result<(), String> {
+    if links.len() > MAX_PROFILE_LINKS {
+        return Err(format!(
+            "{} links given; a profile carries at most {MAX_PROFILE_LINKS}",
+            links.len()
+        ));
+    }
+    for link in links {
+        if link.len() > MAX_PROFILE_LINK_BYTES {
+            return Err(format!(
+                "link is {} bytes; the limit is {MAX_PROFILE_LINK_BYTES}",
+                link.len()
+            ));
+        }
+        if !(link.starts_with("http://") || link.starts_with("https://")) {
+            return Err(format!("{link} is not an http(s) link"));
+        }
+    }
+    Ok(())
+}
+
+/// Split `/links` arguments on whitespace, validating the whole set before
+/// any of it is sent.
+fn parse_profile_links(rest: &str) -> std::result::Result<Vec<String>, String> {
+    let links: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+    check_links(&links)?;
+    Ok(links)
+}
+
+fn dash_if_empty(text: &str) -> &str {
+    if text.trim().is_empty() { "-" } else { text }
+}
+
+/// The profile overlay body. Field labels stay lowercase to match the rest of
+/// the terminal frontend, and the self marker is explicit so an empty display
+/// name cannot make your own page look like someone else's.
+fn profile_overlay(profile: &MemberProfile, is_self: bool) -> Overlay {
+    let mut body = vec![
+        format!("name      {}", profile.display_name),
+        format!("author    {}", profile.author.short()),
+        format!("joined    {}", format_day(profile.joined_at)),
+        format!("messages  {}", profile.message_count),
+        format!("active    {}", format_day(profile.last_activity)),
+        format!("pronouns  {}", dash_if_empty(&profile.pronouns)),
+        format!("you       {}", if is_self { "yes" } else { "no" }),
+        String::new(),
+        "about".to_string(),
+    ];
+    if profile.about.trim().is_empty() {
+        body.push("  (not set)".to_string());
+    } else {
+        body.extend(profile.about.lines().map(|line| format!("  {line}")));
+    }
+    body.push(String::new());
+    body.push("links".to_string());
+    if profile.links.is_empty() {
+        body.push("  (none)".to_string());
+    } else {
+        body.extend(profile.links.iter().map(|link| format!("  {link}")));
+    }
+    Overlay {
+        title: format!("profile: {}", profile.display_name),
+        body,
+    }
+}
+
+fn format_day(timestamp: u64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(timestamp as i64) {
+        Ok(time) => format!(
+            "{:04}-{:02}-{:02}",
+            time.year(),
+            u8::from(time.month()),
+            time.day()
+        ),
+        Err(_) => "---- -- --".to_string(),
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default()
+}
+
 fn short_peer(peer: PeerId) -> String {
     let text = peer.to_string();
     text.chars().take(8).collect()
+}
+
+fn channel_spec(rest: &str) -> (ChannelKind, &str) {
+    let rest = rest.trim();
+    if let Some((first, tail)) = rest.split_once(char::is_whitespace) {
+        let kind = match first {
+            "#" => Some(ChannelKind::Text),
+            "!" => Some(ChannelKind::Announcement),
+            "~" => Some(ChannelKind::Voice),
+            "?" => Some(ChannelKind::Forum),
+            other => ChannelKind::from_name(other),
+        };
+        let tail = tail.trim();
+        if let Some(kind) = kind
+            && !tail.is_empty()
+        {
+            return (kind, tail);
+        }
+    }
+    (ChannelKind::Text, rest)
+}
+
+/// Split a trailing `in <category>` from a channel name.
+///
+/// The split is taken from the right, so a channel called `stand in` keeps its
+/// full name unless a real category follows it, and the category is matched by
+/// name later because the command line has no ids to offer.
+fn split_in_category(spec: &str) -> (&str, Option<&str>) {
+    let spec = spec.trim();
+    // The category lookup ignores case, so the separator does too. Lower
+    // casing ASCII keeps the byte offsets, which lets the split use the
+    // original text and keep the caller's capitals in the names.
+    let lowered = spec.to_ascii_lowercase();
+    match lowered.rfind(" in ") {
+        Some(index) => {
+            let name = &spec[..index];
+            let category = &spec[index + " in ".len()..];
+            if name.trim().is_empty() || category.trim().is_empty() {
+                (spec, None)
+            } else {
+                (name.trim(), Some(category.trim()))
+            }
+        }
+        None => (spec, None),
+    }
+}
+
+fn channel_kind_of(channels: &[ChannelView], channel_id: ChannelId) -> ChannelKind {
+    channels
+        .iter()
+        .find(|channel| channel.id == channel_id)
+        .map(|channel| channel.kind)
+        .unwrap_or_default()
+}
+
+fn presence_from_name(name: &str) -> Option<PresenceStatus> {
+    match name.trim().to_lowercase().as_str() {
+        "online" => Some(PresenceStatus::Online),
+        "away" => Some(PresenceStatus::Away),
+        "dnd" | "busy" | "do-not-disturb" => Some(PresenceStatus::DoNotDisturb),
+        "offline" | "invisible" => Some(PresenceStatus::Offline),
+        _ => None,
+    }
+}
+
+fn presence_name(status: PresenceStatus) -> &'static str {
+    match status {
+        PresenceStatus::Online => "online",
+        PresenceStatus::Away => "away",
+        PresenceStatus::DoNotDisturb => "dnd",
+        PresenceStatus::Offline => "offline",
+    }
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+fn toggle_id<T: PartialEq + Copy>(list: &mut Vec<T>, id: T, mute: bool) {
+    if mute {
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    } else {
+        list.retain(|item| *item != id);
+    }
+}
+
+fn format_minute(minute: u16) -> String {
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
+fn parse_minute(text: &str) -> Option<u16> {
+    let (hours, minutes) = text.trim().split_once(':')?;
+    let hours: u16 = hours.trim().parse().ok()?;
+    let minutes: u16 = minutes.trim().parse().ok()?;
+    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
 }
 
 fn is_dialable(address: &str) -> bool {
@@ -1117,4 +3028,820 @@ pub fn parse_invite(code: &str) -> Result<Invite> {
         .verify()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     Ok(invite)
+}
+
+#[cfg(test)]
+mod tests {
+    use ovvc_client::{Client, TimelineEntry, direct_guild_id, timeline};
+    use ovvc_core::Identity;
+
+    use super::*;
+
+    fn app_with_message() -> (tempfile::TempDir, Arc<Client>, App, EventId) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(Client::open_local(dir.path()).expect("client"));
+        let guild = client.create_guild("terminal").expect("guild");
+        let channel = client.default_channel(guild.id).expect("channel");
+        let message = client
+            .post_message(guild.id, channel.id, "hello")
+            .expect("message");
+        // An existing profile takes the app straight to the chat screen.
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+        let mut app = App::new(
+            client.clone(),
+            dir.path().to_path_buf(),
+            AppOptions::default(),
+        )
+        .expect("app");
+        app.reload_messages();
+        (dir, client, app, message.id().expect("id"))
+    }
+
+    #[test]
+    fn edit_delete_and_reactions_reach_the_folded_timeline() {
+        let (_dir, client, mut app, id) = app_with_message();
+        let full = id.to_hex();
+        let needle = &full[..8];
+
+        app.command(&format!("edit {needle} goodbye"));
+        let folded = timeline(&app.messages).expect("timeline");
+        let (body, edited) = folded
+            .iter()
+            .find_map(|entry| match entry {
+                TimelineEntry::Message {
+                    event,
+                    body,
+                    edited,
+                    ..
+                } if event.id().ok() == Some(id) => Some((body.clone(), *edited)),
+                _ => None,
+            })
+            .expect("the edited message is still in the window");
+        assert_eq!(body, "goodbye");
+        assert!(edited, "the edit marker was not folded in");
+
+        app.command(&format!("react {needle} 👍"));
+        let reacted =
+            timeline(&app.messages)
+                .expect("timeline")
+                .into_iter()
+                .any(|entry| match entry {
+                    TimelineEntry::Message {
+                        event, reactions, ..
+                    } if event.id().ok() == Some(id) => reactions.iter().any(|reaction| {
+                        reaction.emoji == "👍" && reaction.authors.contains(&client.author_id())
+                    }),
+                    _ => false,
+                });
+        assert!(reacted, "the reaction was not folded into the message");
+
+        app.command(&format!("delete {needle}"));
+        let deleted = timeline(&app.messages)
+            .expect("timeline")
+            .iter()
+            .any(|entry| match entry {
+                TimelineEntry::Deleted { event } => event.id().ok() == Some(id),
+                _ => false,
+            });
+        assert!(deleted, "the deleted message still renders as content");
+    }
+
+    #[test]
+    fn channels_get_kinds_categories_and_renames() {
+        let (_dir, _client, mut app, _id) = app_with_message();
+        app.command("newcategory projects");
+        app.command("newchannel voice standup");
+        let standup = app
+            .channels
+            .iter()
+            .find(|channel| channel.name == "standup")
+            .cloned()
+            .expect("the voice channel exists");
+        assert_eq!(standup.kind, ChannelKind::Voice);
+        assert_eq!(
+            app.current_channel().map(|channel| channel.kind),
+            Some(ChannelKind::Voice)
+        );
+
+        app.command("movechannel standup projects");
+        let moved = app
+            .channels
+            .iter()
+            .find(|channel| channel.id == standup.id)
+            .cloned()
+            .expect("still there");
+        let category = app.categories.first().expect("category");
+        assert_eq!(moved.parent, Some(category.id));
+
+        app.command("renamechannel standup daily");
+        assert!(
+            app.channels
+                .iter()
+                .any(|channel| channel.name == "daily" && channel.kind == ChannelKind::Voice)
+        );
+    }
+
+    #[test]
+    fn search_opens_a_hit_and_notification_commands_are_saved() {
+        let (_dir, _client, mut app, id) = app_with_message();
+        app.command("search hello");
+        assert_eq!(app.search_hits.len(), 1);
+        app.command("open 1");
+        assert_eq!(app.jump_to, Some(id));
+
+        app.command("dnd on");
+        assert!(app.notifications.dnd);
+        app.command("quiet 22:00 07:00");
+        assert_eq!(
+            app.notifications.quiet_hours,
+            Some(QuietHours {
+                start_minute: 22 * 60,
+                end_minute: 7 * 60,
+            })
+        );
+        let channel = app
+            .current_channel()
+            .map(|channel| channel.id)
+            .expect("channel");
+        app.command("mute");
+        assert!(app.notifications.muted_channels.contains(&channel));
+        app.command("unmute");
+        assert!(!app.notifications.muted_channels.contains(&channel));
+        app.command("quiet off");
+        assert!(app.notifications.quiet_hours.is_none());
+    }
+
+    #[test]
+    fn newchannel_creates_and_selects_the_channel() {
+        let (_dir, _client, mut app, _id) = app_with_message();
+        app.command("newchannel Random");
+        assert!(app.channels.iter().any(|channel| channel.name == "Random"));
+        assert_eq!(
+            app.current_channel().map(|channel| channel.name.as_str()),
+            Some("Random")
+        );
+    }
+
+    #[test]
+    fn newchannel_can_place_the_channel_in_a_category() {
+        let (_dir, _client, mut app, _id) = app_with_message();
+        app.command("newcategory projects");
+        let category = app.categories.first().cloned().expect("category");
+        app.command("newchannel voice standup in projects");
+        let channel = app
+            .channels
+            .iter()
+            .find(|channel| channel.name == "standup")
+            .cloned()
+            .expect("the channel exists");
+        assert_eq!(channel.kind, ChannelKind::Voice);
+        assert_eq!(channel.parent, Some(category.id));
+        assert!(app.status.contains("in projects"), "{}", app.status);
+
+        let before = app.channels.len();
+        app.command("newchannel lounge in missing");
+        assert_eq!(app.channels.len(), before);
+        assert!(app.status.contains("no category named missing"));
+    }
+
+    #[test]
+    fn a_trailing_in_category_is_split_from_the_right() {
+        assert_eq!(
+            split_in_category("standup in projects"),
+            ("standup", Some("projects"))
+        );
+        assert_eq!(split_in_category("stand in"), ("stand in", None));
+        assert_eq!(split_in_category("  general  "), ("general", None));
+        assert_eq!(split_in_category("a in b in c"), ("a in b", Some("c")));
+        // The category lookup ignores case, so the separator has to as well,
+        // and the names keep the capitals the reader typed.
+        assert_eq!(
+            split_in_category("Standup IN Projects"),
+            ("Standup", Some("Projects"))
+        );
+        assert_eq!(split_in_category("in projects"), ("in projects", None));
+        assert_eq!(split_in_category("x in "), ("x in", None));
+        assert_eq!(split_in_category(""), ("", None));
+    }
+
+    #[test]
+    fn a_daemon_error_gets_its_own_line_and_esc_dismisses_it() {
+        let (_dir, _client, mut app, _id) = app_with_message();
+        app.status = "listening on /ip4/127.0.0.1/tcp/40000".to_string();
+        app.on_client_event(ClientEvent::Error {
+            guild_id: app.current_guild().map(|guild| guild.id),
+            message: "publishing peer announcement failed: the quorum failed".to_string(),
+        });
+        assert_eq!(
+            app.status, "listening on /ip4/127.0.0.1/tcp/40000",
+            "a daemon error must not overwrite the network status"
+        );
+        assert_eq!(
+            app.error.as_deref(),
+            Some("publishing peer announcement failed: the quorum failed")
+        );
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.error.is_none(), "esc should dismiss the error strip");
+    }
+
+    #[test]
+    fn presence_and_typing_events_reach_the_panels() {
+        let (_dir, _client, mut app, _id) = app_with_message();
+        let guild = app.current_guild().expect("guild").id;
+        let channel = app.current_channel().expect("channel").id;
+        let other = ovvc_core::Identity::from_seed([7u8; 32]).author_id();
+
+        app.on_client_event(ClientEvent::Presence {
+            guild_id: guild,
+            author: other,
+            status: PresenceStatus::Away,
+        });
+        assert_eq!(
+            app.presence_for(other),
+            PresenceStatus::Away,
+            "a presence event must paint the member panel"
+        );
+
+        app.on_client_event(ClientEvent::Typing {
+            guild_id: guild,
+            channel_id: channel,
+            author: other,
+            until_ms: now_ms() + 10_000,
+        });
+        assert!(
+            app.typing_in(channel).contains(&other),
+            "a typing event must paint the typing line"
+        );
+
+        app.on_client_event(ClientEvent::TypingEnded {
+            guild_id: guild,
+            channel_id: channel,
+            author: other,
+        });
+        assert!(!app.typing_in(channel).contains(&other));
+    }
+
+    /// A mentioning message signed by a second author. It goes through the same
+    /// `on_client_event` path as one that arrived over the network, without
+    /// needing a second daemon.
+    fn mention_event(app: &App, lamport: u64, channel: Option<ChannelId>) -> ClientEvent {
+        let guild_id = app.current_guild().expect("guild").id;
+        let other = ovvc_core::Identity::from_seed([9u8; 32]);
+        let event = other
+            .sign_body(ovvc_core::model::EventBody {
+                version: ovvc_core::model::EVENT_VERSION,
+                guild_id,
+                channel_id: channel,
+                author: other.author_id(),
+                seq: lamport,
+                lamport,
+                timestamp: 0,
+                prev: None,
+                kind: EventKind::MessageV2 {
+                    body: "hey".to_string(),
+                    reply_to: None,
+                    mentions: vec![app.client.author_id()],
+                },
+            })
+            .expect("sign");
+        ClientEvent::Event { guild_id, event }
+    }
+
+    #[test]
+    fn a_mute_or_quiet_hours_keeps_the_tui_bell_quiet() {
+        let (_dir, client, mut app, _id) = app_with_message();
+        let guild = app.current_guild().expect("guild").id;
+        let channel = app.current_channel().expect("channel").id;
+
+        let ring = |app: &mut App, lamport: u64| {
+            app.bell = false;
+            app.status.clear();
+            app.on_client_event(mention_event(app, lamport, Some(channel)));
+            (app.bell, app.status.clone())
+        };
+
+        let (bell, status) = ring(&mut app, 10);
+        assert!(bell, "an unmuted mention should ring the bell");
+        assert!(status.contains("mentioned you"), "{status}");
+
+        client.set_do_not_disturb(true);
+        app.refresh_notifications();
+        let (bell, status) = ring(&mut app, 11);
+        assert!(!bell, "dnd kept the bell quiet but it still rang");
+        assert!(!status.contains("mentioned"), "{status}");
+
+        client.set_do_not_disturb(false);
+        client.set_guild_muted(guild, true);
+        app.refresh_notifications();
+        assert!(!ring(&mut app, 12).0, "a muted guild still rang the bell");
+
+        client.set_guild_muted(guild, false);
+        client.set_channel_muted(channel, true);
+        app.refresh_notifications();
+        assert!(!ring(&mut app, 13).0, "a muted channel still rang the bell");
+
+        // Quiet hours are evaluated in UTC; put the window around the clock.
+        client.set_channel_muted(channel, false);
+        client.set_quiet_hours(Some(QuietHours {
+            start_minute: 0,
+            end_minute: 1440,
+        }));
+        app.refresh_notifications();
+        assert!(!ring(&mut app, 14).0, "quiet hours still rang the bell");
+
+        // An older wire event carries no channel: the guild-wide reasons still
+        // have to apply even though no channel mute can match.
+        client.set_quiet_hours(None);
+        client.set_do_not_disturb(true);
+        app.refresh_notifications();
+        app.bell = false;
+        app.on_client_event(mention_event(&app, 15, None));
+        assert!(!app.bell, "dnd did not silence a channel-less mention");
+    }
+
+    #[test]
+    fn presence_is_re_announced_while_online_and_stops_when_offline() {
+        let (_dir, _client, mut app, _id) = app_with_message();
+        let guild = app.current_guild().expect("guild").id;
+
+        assert_eq!(
+            app.presence_due(1_000),
+            None,
+            "a guild that is not networked must not announce presence"
+        );
+
+        app.online_guild = Some(guild);
+        assert_eq!(
+            app.presence_due(10_000),
+            Some(guild),
+            "the first frame after coming online was not due"
+        );
+        assert_eq!(
+            app.presence_due(11_999),
+            None,
+            "a second frame inside the window would flood the daemon"
+        );
+        assert_eq!(
+            app.presence_due(12_000),
+            Some(guild),
+            "the lease was not refreshed after the window elapsed"
+        );
+
+        app.disconnect();
+        assert_eq!(
+            app.presence_due(30_000),
+            None,
+            "presence kept announcing after the guild went offline"
+        );
+    }
+
+    #[test]
+    fn a_mute_set_in_another_window_silences_this_bell() {
+        let (_dir, client, mut app, _id) = app_with_message();
+        let channel = app.current_channel().expect("channel").id;
+
+        assert!(
+            !app.notifications.muted_channels.contains(&channel),
+            "the app did not start from the daemon's defaults"
+        );
+
+        // A GUI window (or the CLI) writes the mute through the daemon while
+        // this TUI is already running, so the TUI's cached copy is stale.
+        client.set_channel_muted(channel, true);
+
+        app.bell = false;
+        app.on_client_event(mention_event(&app, 20, Some(channel)));
+        assert!(
+            !app.bell,
+            "a channel muted in another window still rang this bell"
+        );
+    }
+
+    /// Put a second person on the guild roster without networking.
+    fn add_member(client: &Client, guild: GuildId, name: &str, seed: u8) -> Identity {
+        let identity = Identity::from_seed([seed; 32]);
+        client
+            .storage()
+            .lock()
+            .expect("storage")
+            .append_member_joined(guild, name, &identity)
+            .expect("roster row")
+            .expect("a new member");
+        identity
+    }
+
+    /// Create a two-member DM guild the way the daemon would, so the listing
+    /// and selection paths can be tested without a network or a runtime.
+    fn add_direct(client: &Client, guild: GuildId, peer_name: &str, seed: u8) -> GuildId {
+        let identity = add_member(client, guild, peer_name, seed);
+        let dm = direct_guild_id(&client.author_id(), &identity.author_id());
+        {
+            let storage = client.storage();
+            let mut storage = storage.lock().expect("storage");
+            storage
+                .create_guild_with_id(dm, peer_name, "ada", client.identity())
+                .expect("dm guild");
+            storage
+                .append_member_joined(dm, peer_name, &identity)
+                .expect("peer joined")
+                .expect("a new member");
+        }
+        dm
+    }
+
+    fn overlay_text(app: &App) -> String {
+        app.overlay
+            .as_ref()
+            .expect("an overlay is open")
+            .body
+            .join("\n")
+    }
+
+    #[test]
+    fn profile_overlay_shows_self_and_another_member() {
+        let (_dir, client, mut app, _id) = app_with_message();
+        let guild = app.current_guild().expect("guild").id;
+        client
+            .set_profile(
+                guild,
+                "about me",
+                "they/them",
+                &["https://example.com".into()],
+            )
+            .expect("own profile");
+        let bob = add_member(&client, guild, "bob", 7).author_id();
+        app.reload_members();
+
+        app.command("profile");
+        let body = overlay_text(&app);
+        assert!(body.contains("you       yes"), "{body}");
+        assert!(body.contains("about me"), "{body}");
+        assert!(body.contains("they/them"), "{body}");
+        assert!(body.contains("https://example.com"), "{body}");
+        assert!(body.contains("messages"), "{body}");
+
+        // A name picks the other member, and the id-prefix path resolves the
+        // same person.
+        app.command("profile bob");
+        let body = overlay_text(&app);
+        assert!(body.contains("bob"), "{body}");
+        assert!(body.contains("you       no"), "{body}");
+        assert!(!body.contains("about me"), "{body}");
+
+        let prefix = &bob.short()[..4];
+        app.command(&format!("profile {prefix}"));
+        let body = overlay_text(&app);
+        assert!(body.contains("you       no"), "{body}");
+        assert!(
+            body.contains(&format!("author    {}", bob.short())),
+            "{body}"
+        );
+
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none(), "esc did not dismiss the profile");
+        assert!(
+            app.profile_author.is_none(),
+            "a dismissed profile was still armed for event refreshes"
+        );
+    }
+
+    #[test]
+    fn profile_events_refresh_an_open_overlay() {
+        let (_dir, client, mut app, _id) = app_with_message();
+        let guild = app.current_guild().expect("guild").id;
+        app.command("profile");
+        assert!(overlay_text(&app).contains("(not set)"));
+
+        let event = client
+            .set_profile(guild, "written elsewhere", "", &[])
+            .expect("profile");
+        app.on_client_event(ClientEvent::Event {
+            guild_id: guild,
+            event,
+        });
+        let body = overlay_text(&app);
+        assert!(
+            body.contains("written elsewhere"),
+            "the open profile did not refetch on its event: {body}"
+        );
+    }
+
+    #[test]
+    fn profile_edit_commands_validate_before_sending() {
+        let (_dir, client, mut app, _id) = app_with_message();
+        let guild = app.current_guild().expect("guild").id;
+        let me = client.author_id();
+
+        app.command("about hello there");
+        assert_eq!(
+            client.member_profile(guild, me).expect("profile").about,
+            "hello there"
+        );
+        app.command("pronouns she/her");
+        assert_eq!(
+            client.member_profile(guild, me).expect("profile").pronouns,
+            "she/her"
+        );
+        app.command("links https://a.example https://b.example");
+        assert_eq!(
+            client.member_profile(guild, me).expect("profile").links,
+            vec!["https://a.example", "https://b.example"]
+        );
+        assert!(app.error.is_none(), "unexpected error: {:?}", app.error);
+
+        // Clearing one field leaves the others alone.
+        app.command("about");
+        let profile = client.member_profile(guild, me).expect("profile");
+        assert!(profile.about.is_empty());
+        assert_eq!(profile.pronouns, "she/her");
+        assert_eq!(profile.links.len(), 2);
+
+        // An over-long about line and too many links are rejected before any
+        // event is written, so the stored profile is neither half-updated nor
+        // truncated.
+        let long = "x".repeat(MAX_PROFILE_ABOUT_BYTES + 1);
+        app.command(&format!("about {long}"));
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("limit"))
+        );
+        let profile = client.member_profile(guild, me).expect("profile");
+        assert!(profile.about.is_empty(), "a rejected about was sent");
+
+        app.command("links https://1 https://2 https://3 https://4 https://5 https://6");
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("at most"))
+        );
+        let profile = client.member_profile(guild, me).expect("profile");
+        assert_eq!(profile.links.len(), 2, "a rejected link list was sent");
+
+        app.command("links ftp://example.com");
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("http"))
+        );
+        assert_eq!(
+            client
+                .member_profile(guild, me)
+                .expect("profile")
+                .links
+                .len(),
+            2
+        );
+
+        // A later success clears the error strip.
+        app.command("about fine");
+        assert!(app.error.is_none());
+        assert_eq!(app.status, "about updated");
+    }
+
+    #[test]
+    fn direct_messages_are_a_separate_selectable_group() {
+        let (_dir, client, mut app, _id) = app_with_message();
+        let commune = app.current_guild().expect("guild").id;
+        let dm = add_direct(&client, commune, "bob", 9);
+        app.reload_guilds(Some(commune));
+        app.reload_members();
+
+        assert_eq!(app.direct_messages.len(), 1);
+        assert_eq!(
+            app.commune_indices(),
+            vec![
+                app.guilds
+                    .iter()
+                    .position(|guild| guild.id == commune)
+                    .expect("commune")
+            ],
+            "the DM must not appear in the commune tabs"
+        );
+        assert!(app.is_direct(dm));
+
+        app.command("dm");
+        let body = overlay_text(&app);
+        assert!(body.starts_with("[1] dm:bob "), "{body}");
+        assert!(body.contains(&format!("<{}>", app.direct_messages[0].peer.author.short())));
+
+        // Reusing a known conversation selects it without needing the async
+        // daemon open path.
+        app.command("dm bob");
+        assert_eq!(app.current_guild().map(|guild| guild.id), Some(dm));
+        assert_eq!(app.current_direct().as_deref(), Some("bob"));
+        assert_eq!(app.status, "dm:bob");
+
+        // `/commune` is a visible alias for `/guild`, and both count only
+        // communes.
+        app.command("commune 1");
+        assert_eq!(app.current_guild().map(|guild| guild.id), Some(commune));
+        app.command("guild 1");
+        assert_eq!(app.current_guild().map(|guild| guild.id), Some(commune));
+
+        // Cycling communes from a DM goes to the first commune, never to the
+        // direct conversation.
+        app.select_guild(
+            app.guilds
+                .iter()
+                .position(|guild| guild.id == dm)
+                .expect("dm"),
+        );
+        app.cycle_guild(1);
+        assert_eq!(app.current_guild().map(|guild| guild.id), Some(commune));
+    }
+
+    /// The TUI is synchronous, but opening a new direct conversation needs the
+    /// async client to start a node. The frontend bridge must drive that on the
+    /// multi-thread runtime the real binary already runs under. Under a plain
+    /// `#[test]` there is no runtime and the bridge correctly returns an error,
+    /// so this test lives inside one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opening_a_new_direct_message_drives_the_tuis_runtime() {
+        let (_dir, client, mut app, _id) = app_with_message();
+        let commune = app.current_guild().expect("guild").id;
+        let bob = add_member(&client, commune, "bob", 61);
+        app.reload_members();
+
+        app.command("dm bob");
+
+        let dm = direct_guild_id(&client.author_id(), &bob.author_id());
+        assert!(
+            client.get_guild(dm).expect("lookup").is_some(),
+            "the DM guild was not created: {}",
+            app.status
+        );
+        assert_eq!(app.status, "dm:bob");
+        assert_eq!(app.current_guild().map(|guild| guild.id), Some(dm));
+        client.shutdown();
+    }
+
+    #[test]
+    fn direct_message_waits_for_an_unsynced_conversation() {
+        let (_dir, client, mut app, _id) = app_with_message();
+        let commune = app.current_guild().expect("guild").id;
+        let bob = add_member(&client, commune, "bob", 11);
+        app.reload_members();
+        let dm = direct_guild_id(&client.author_id(), &bob.author_id());
+
+        // The announcement has reached the sidebar, but the opener's guild
+        // log has not synced: there is a conversation and no local guild yet.
+        let peer = app
+            .members
+            .iter()
+            .find(|member| member.author == bob.author_id())
+            .expect("bob on the roster")
+            .clone();
+        app.direct_messages.push(DirectConversation {
+            guild: GuildMeta {
+                id: dm,
+                name: "bob".to_string(),
+                founder: bob.author_id(),
+                created_at: 1,
+            },
+            peer,
+        });
+
+        app.command("dm bob");
+        assert!(
+            app.status.contains("still syncing"),
+            "an unsynced conversation should wait, not open: {}",
+            app.status
+        );
+        assert_eq!(
+            app.current_guild().map(|guild| guild.id),
+            Some(commune),
+            "an unsynced DM must not become the selected guild"
+        );
+        assert!(
+            client
+                .list_guilds()
+                .expect("guilds")
+                .iter()
+                .all(|guild| guild.id != dm),
+            "the recipient created a second founder for the DM id"
+        );
+    }
+
+    #[test]
+    fn help_lists_the_profile_dm_and_commune_commands() {
+        let (_dir, _client, mut app, _id) = app_with_message();
+        app.command("help");
+        let body = overlay_text(&app);
+        for needle in [
+            "/profile",
+            "/about",
+            "/pronouns",
+            "/links",
+            "/dm",
+            "/guild|/commune",
+        ] {
+            assert!(body.contains(needle), "help does not mention {needle}");
+        }
+    }
+
+    #[test]
+    fn local_overlays_identity_and_navigation_commands_work() {
+        let (_dir, client, mut app, _id) = app_with_message();
+
+        app.command("help");
+        assert_eq!(app.overlay.as_ref().unwrap().title, "commands");
+
+        app.command("settings");
+        let body = overlay_text(&app);
+        assert!(body.contains("desktop notifications:"));
+        assert!(body.contains("data:"));
+
+        app.command("config");
+        let body = overlay_text(&app);
+        assert_eq!(app.overlay.as_ref().unwrap().title, "config");
+        assert!(body.contains(&client.author_id().to_string()));
+        assert!(body.contains("theme:"));
+
+        app.command("whoami");
+        let body = overlay_text(&app);
+        assert_eq!(app.overlay.as_ref().unwrap().title, "identity");
+        assert!(body.contains("peer id:  offline"));
+
+        app.command("status");
+        let body = overlay_text(&app);
+        assert_eq!(app.overlay.as_ref().unwrap().title, "status");
+        assert!(body.contains("network: offline"));
+        assert!(body.contains("#general"));
+
+        let initial_members = app.show_members;
+        app.command("members");
+        assert_eq!(app.show_members, !initial_members);
+        app.command("members");
+        assert_eq!(app.show_members, initial_members);
+
+        app.input = crate::input::Input::with_text("draft");
+        app.status = "notice".to_string();
+        app.command("cancel");
+        assert!(app.input.is_empty());
+        assert!(app.status.is_empty());
+
+        app.command("commune");
+        assert!(app.status.contains("usage"));
+        app.command("channel");
+        assert!(app.status.contains("usage") || app.status.contains("no commune"));
+
+        app.command("name");
+        assert!(app.status.contains("usage: /name"));
+
+        app.command("mystery");
+        assert!(app.status.contains("unknown command"));
+    }
+
+    #[test]
+    fn attach_unreact_and_argument_errors_are_reported() {
+        let (dir, client, mut app, id) = app_with_message();
+        let full = id.to_hex();
+        let needle = &full[..8];
+
+        app.command(&format!("react {needle} 👍"));
+        app.command(&format!("unreact {needle} 👍"));
+        let still_reacted = timeline(&app.messages)
+            .expect("timeline")
+            .into_iter()
+            .any(|entry| match entry {
+                TimelineEntry::Message {
+                    event, reactions, ..
+                } if event.id().ok() == Some(id) => reactions
+                    .iter()
+                    .any(|reaction| reaction.authors.contains(&client.author_id())),
+                _ => false,
+            });
+        assert!(!still_reacted, "the reaction was not removed");
+
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, b"attached from the terminal").unwrap();
+        app.command(&format!("attach {} a note", file.display()));
+        let attached = app
+            .messages
+            .iter()
+            .any(|event| !event.body.kind.attachments().is_empty());
+        assert!(attached, "the attachment event is missing: {}", app.status);
+
+        app.command("attach /nonexistent/ovvc-note");
+        assert!(app.status.contains("could not read"), "{}", app.status);
+
+        app.command("jump not-an-id");
+        assert!(!app.status.is_empty());
+
+        app.command("newcategory");
+        assert!(app.status.contains("usage: /newcategory"));
+
+        app.command("quiet 99:99 00:00");
+        assert!(app.status.contains("usage") || app.status.contains("UTC"));
+
+        app.command("dnd maybe");
+        assert!(app.status.contains("usage"));
+
+        app.command("presence sideways");
+        assert!(app.status.contains("usage"));
+
+        app.command("open 99");
+        assert!(app.status.contains("no search result") || app.status.contains("usage"));
+    }
 }

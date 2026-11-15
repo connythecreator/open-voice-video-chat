@@ -1,38 +1,23 @@
-//! Discord-flavoured rendering for the TUI.
+//! Phosphor terminal rendering for the TUI.
 //!
-//! The palette mirrors Discord's dark theme closely enough to feel familiar:
-//! a dark rail, a slightly lighter channel sidebar, and a warm chat surface.
+//! This is the same layout language as the GUI: a top bar, guild tabs, a
+//! channel sidebar, a member panel, a status bar, square hairline boxes,
+//! bracketed controls and reverse-video selections. The palette comes from
+//! `ovvc-theme`, so `theme.toml` and `OVVC_THEME` restyle both frontends.
+//! Markdown, dates, presence glyphs, attachment chips and unread rules are
+//! shared with the GUI as well, which keeps the two transcripts agreeing about
+//! the same signed event.
 
+use ovvc_core::markdown;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use crate::app::{App, Focus, Screen, Step};
-
-pub const BG_RAIL: Color = Color::Rgb(0x1E, 0x1F, 0x22);
-pub const BG_SIDEBAR: Color = Color::Rgb(0x2B, 0x2D, 0x31);
-pub const BG_CHAT: Color = Color::Rgb(0x31, 0x33, 0x38);
-pub const BG_INPUT: Color = Color::Rgb(0x38, 0x3A, 0x40);
-pub const BG_SELECTED: Color = Color::Rgb(0x40, 0x42, 0x49);
-pub const TEXT: Color = Color::Rgb(0xF2, 0xF3, 0xF5);
-pub const MUTED: Color = Color::Rgb(0x94, 0x9B, 0xA4);
-pub const FAINT: Color = Color::Rgb(0x6D, 0x6F, 0x78);
-pub const ACCENT: Color = Color::Rgb(0x58, 0x65, 0xF2);
-pub const ONLINE: Color = Color::Rgb(0x23, 0xA5, 0x5A);
-pub const DANGER: Color = Color::Rgb(0xED, 0x42, 0x45);
-
-const NAME_COLORS: [Color; 8] = [
-    Color::Rgb(0xF2, 0x8B, 0x82),
-    Color::Rgb(0xF4, 0xC2, 0x5F),
-    Color::Rgb(0x8F, 0xD1, 0x8B),
-    Color::Rgb(0x6F, 0xD0, 0xC8),
-    Color::Rgb(0x7A, 0xB8, 0xF5),
-    Color::Rgb(0xB5, 0x9B, 0xF2),
-    Color::Rgb(0xF0, 0x9B, 0xD0),
-    Color::Rgb(0xE8, 0xA8, 0x6F),
-];
+use crate::app::{App, Focus, Overlay, Screen, Step};
+use crate::history::{anchored_scroll_back, badge};
+use crate::theme::{self, Palette};
 
 const CLOCK: &[time::format_description::FormatItem<'static>] =
     time::macros::format_description!("[hour]:[minute]");
@@ -41,8 +26,12 @@ fn surface(color: Color) -> Style {
     Style::new().bg(color)
 }
 
-fn muted() -> Style {
-    Style::new().fg(MUTED)
+fn muted(t: &Palette) -> Style {
+    Style::new().fg(t.muted)
+}
+
+fn faint(t: &Palette) -> Style {
+    Style::new().fg(t.faint)
 }
 
 /// Draw a frame.
@@ -64,154 +53,460 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 // --- chat ---------------------------------------------------------------
 
 fn draw_chat(frame: &mut Frame, app: &mut App) {
+    let t = theme::palette();
+    // The error strip only takes a row while it has something to say.
+    let status_height = if app.error.is_some() { 3 } else { 2 };
+    let [top, tabs, body, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Min(8),
+        Constraint::Length(status_height),
+    ])
+    .areas(frame.area());
+
+    draw_top_bar(frame, app, top, t);
+    draw_guild_tabs(frame, app, tabs, t);
+
     let show_members = app.show_members;
-    let mut constraints = vec![
-        Constraint::Length(6),
-        Constraint::Length(22),
-        Constraint::Min(24),
-    ];
+    let columns = Layout::horizontal([
+        Constraint::Length(26),
+        Constraint::Min(30),
+        Constraint::Length(if show_members { 22 } else { 0 }),
+    ])
+    .split(body);
+
+    draw_channel_sidebar(frame, app, columns[0], t);
     if show_members {
-        constraints.push(Constraint::Length(24));
+        draw_members(frame, app, columns[2], t);
     }
-    let columns = Layout::horizontal(constraints).split(frame.area());
 
-    draw_guild_rail(frame, app, columns[0]);
-    draw_channel_sidebar(frame, app, columns[1]);
-
-    let [header, messages, status, composer] = Layout::vertical([
+    let typing = app
+        .current_channel()
+        .map(|channel| app.typing_in(channel.id))
+        .unwrap_or_default();
+    let composer_height = 4 + u16::from(app.reply.is_some()) + u16::from(!typing.is_empty());
+    let [header, header_rule, messages, composer] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(3),
-        Constraint::Length(1),
-        Constraint::Length(3),
+        Constraint::Length(composer_height),
     ])
-    .areas(columns[2]);
+    .areas(columns[1]);
 
-    draw_header(frame, app, header);
+    draw_channel_header(frame, app, header, t);
+    draw_hairline(frame, header_rule, t);
     draw_messages(frame, app, messages);
-    draw_status(frame, app, status);
-    draw_composer(frame, app, composer);
+    draw_composer(frame, app, composer, t, &typing);
 
-    if show_members {
-        draw_members(frame, app, columns[3]);
-    }
+    draw_status(frame, app, status, t);
 }
 
-fn draw_guild_rail(frame: &mut Frame, app: &App, area: Rect) {
-    let mut lines = vec![Line::raw("")];
-    for (index, guild) in app.guilds.iter().enumerate() {
-        let initial = guild
-            .name
-            .chars()
-            .next()
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_else(|| "#".to_string());
-        let style = if index == app.guild_index {
-            Style::new().fg(Color::White).bg(ACCENT)
-        } else {
-            Style::new().fg(TEXT).bg(BG_SELECTED)
-        };
-        lines.push(Line::from(Span::styled(format!(" {initial} "), style)));
-        lines.push(Line::raw(""));
-    }
+fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
+    let left = Line::from(vec![
+        Span::styled(
+            " ovvc",
+            Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" // ", Style::new().fg(t.faint)),
+        Span::styled(
+            if app.daemon_online {
+                "daemon:online"
+            } else {
+                "daemon:offline"
+            },
+            Style::new().fg(if app.daemon_online { t.green } else { t.red }),
+        ),
+    ]);
+    let right = Line::from(vec![
+        Span::styled(
+            "[members]",
+            if app.show_members {
+                Style::new().fg(t.select_fg).bg(t.accent_dim)
+            } else {
+                Style::new().fg(t.muted)
+            },
+        ),
+        Span::raw(" "),
+        Span::styled("[config]", Style::new().fg(t.muted)),
+        Span::raw(" "),
+    ]);
 
-    if app.guilds.is_empty() {
-        lines.push(Line::from(Span::styled(" + ", Style::new().fg(MUTED))));
-    }
-
+    let [left_area, right_area] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(20)]).areas(area);
+    frame.render_widget(Paragraph::new(left).style(surface(t.panel)), left_area);
     frame.render_widget(
-        Paragraph::new(lines)
-            .alignment(Alignment::Center)
-            .style(surface(BG_RAIL)),
-        area,
+        Paragraph::new(right)
+            .alignment(Alignment::Right)
+            .style(surface(t.panel)),
+        right_area,
     );
 }
 
-fn draw_channel_sidebar(frame: &mut Frame, app: &App, area: Rect) {
-    let width = area.width.saturating_sub(1) as usize;
-    let mut lines = Vec::new();
+fn draw_guild_tabs(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
+    let [content, rule] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    let mut spans = vec![Span::raw(" ")];
+    let communes = app.commune_indices();
+    for (position, index) in communes.iter().enumerate() {
+        let guild = &app.guilds[*index];
+        let unread = app.guild_unread(guild.id);
+        let mut label = format!("[{}] {}", position + 1, guild.name);
+        if unread > 0 {
+            label.push_str(&format!(" ({unread})"));
+        }
+        let style = if *index == app.guild_index {
+            Style::new().fg(t.bright).bg(t.accent_dim)
+        } else if unread > 0 {
+            Style::new().fg(t.bright)
+        } else {
+            Style::new().fg(t.text)
+        };
+        spans.push(Span::styled(label, style));
+        spans.push(Span::raw(" "));
+    }
+    if communes.is_empty() {
+        spans.push(Span::styled("-- no communes --", faint(t)));
+    }
+    spans.push(Span::styled("[+]", muted(t)));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled("[join]", muted(t)));
 
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(surface(t.bg)),
+        content,
+    );
+    frame.render_widget(
+        Paragraph::new("─".repeat(rule.width as usize)).style(Style::new().fg(t.border).bg(t.bg)),
+        rule,
+    );
+}
+
+fn draw_channel_sidebar(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
+    let block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(Style::new().fg(t.border))
+        .style(surface(t.panel));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [content, footer] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
+    let width = content.width as usize;
+
+    let direct = app.current_direct();
     let guild_name = app
         .current_guild()
-        .map(|guild| guild.name.clone())
-        .unwrap_or_else(|| "no guild".to_string());
-    lines.push(Line::from(Span::styled(
-        format!(" {guild_name}"),
-        Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
-    )));
+        .map(|guild| guild.name.to_lowercase())
+        .unwrap_or_else(|| "commune".to_string());
+    let title = match &direct {
+        Some(name) => format!(" -- dm:{} --", name.to_lowercase()),
+        None => format!(" -- {guild_name} --"),
+    };
+    let mut lines = vec![Line::from(Span::styled(title, Style::new().fg(t.muted)))];
+    if direct.is_some() {
+        lines.push(Line::from(Span::styled(
+            " direct conversation",
+            Style::new().fg(t.faint),
+        )));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(" [invite]", muted(t)),
+            Span::raw(" "),
+            Span::styled("[join]", muted(t)),
+        ]));
+    }
     lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled("  TEXT CHANNELS", muted())));
-    lines.push(Line::raw(""));
+    lines.push(section_header(width, "channels", t));
 
     if app.channels.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  none yet — /new <name>",
-            muted(),
-        )));
+        lines.push(Line::from(Span::styled(" -- no channels --", faint(t))));
     }
-
+    let mut parent = None;
     for (index, channel) in app.channels.iter().enumerate() {
-        let label = format!(" # {}", channel.name);
-        let padded = format!("{label:<width$}");
-        let style = if index == app.channel_index {
-            Style::new().fg(TEXT).bg(BG_SELECTED)
+        if channel.parent != parent {
+            parent = channel.parent;
+            if let Some(parent) = parent {
+                let name = app
+                    .categories
+                    .iter()
+                    .find(|category| category.id == parent)
+                    .map(|category| category.name.to_lowercase())
+                    .unwrap_or_else(|| "category".to_string());
+                lines.push(Line::from(Span::styled(
+                    format!("  -- {name} --"),
+                    Style::new().fg(t.muted),
+                )));
+            }
+        }
+        let selected = index == app.channel_index;
+        let unread = app.unread.get(&channel.id).copied().unwrap_or(0);
+        let muted = app.notifications.muted_channels.contains(&channel.id);
+        let base = if selected {
+            Style::new().fg(t.select_fg).bg(t.select_bg)
+        } else if unread > 0 {
+            Style::new().fg(t.bright)
+        } else if muted {
+            Style::new().fg(t.faint)
         } else {
-            Style::new().fg(MUTED)
+            Style::new().fg(t.muted)
         };
-        lines.push(Line::from(Span::styled(padded, style)));
+        let badge_style = if selected {
+            base
+        } else {
+            Style::new().fg(t.yellow)
+        };
+        let glyph = channel.kind.glyph();
+        let indent = if channel.parent.is_some() { "   " } else { " " };
+        let mut name = channel.name.clone();
+        if muted {
+            name.push_str(" [m]");
+        }
+        if channel.kind == ovvc_client::ChannelKind::Voice
+            && let Some(count) = app.voice_sidebar_hint(channel.id)
+        {
+            name.push_str(&format!(" [{count}]"));
+        }
+        lines.push(row_line(
+            format!("{indent}{glyph} {name}"),
+            badge(unread),
+            width,
+            base,
+            badge_style,
+        ));
     }
 
+    // Direct conversations keep their own group so they are never mistaken
+    // for communes in the tab strip or the channel list above.
     lines.push(Line::raw(""));
-    let online = app.online_guild.is_some();
-    let (dot, label, color) = if online {
-        ("●", "online · p2p", ONLINE)
+    lines.push(section_header(width, "direct messages", t));
+    if app.direct_messages.is_empty() {
+        lines.push(Line::from(Span::styled(" -- none --", faint(t))));
     } else {
-        ("○", "offline · F5", FAINT)
-    };
-    lines.push(Line::from(vec![
-        Span::styled(format!("  {dot} "), Style::new().fg(color)),
-        Span::styled(label, Style::new().fg(color)),
-    ]));
+        for conversation in &app.direct_messages {
+            let selected = app.current_guild().map(|guild| guild.id) == Some(conversation.guild.id);
+            let unread = app.guild_unread(conversation.guild.id);
+            let base = if selected {
+                Style::new().fg(t.select_fg).bg(t.select_bg)
+            } else if unread > 0 {
+                Style::new().fg(t.bright)
+            } else {
+                Style::new().fg(t.muted)
+            };
+            let badge_style = if selected {
+                base
+            } else {
+                Style::new().fg(t.yellow)
+            };
+            lines.push(row_line(
+                format!(" dm:{}", conversation.peer.display_name),
+                badge(unread),
+                width,
+                base,
+                badge_style,
+            ));
+        }
+    }
 
+    frame.render_widget(Paragraph::new(lines).style(surface(t.panel)), content);
+
+    let name = if app.profile.is_empty() {
+        "anonymous".to_string()
+    } else {
+        app.profile.clone()
+    };
+    let footer_lines = vec![
+        Line::from(Span::styled(format!(" @{name}"), Style::new().fg(t.bright))),
+        Line::from(Span::styled(
+            if app.daemon_online {
+                format!(
+                    " {} {}",
+                    theme::presence_glyph(app.own_presence),
+                    presence_name(app.own_presence)
+                )
+            } else {
+                " offline".to_string()
+            },
+            Style::new().fg(if app.daemon_online {
+                t.presence_color(app.own_presence)
+            } else {
+                t.red
+            }),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(footer_lines).style(surface(t.panel)), footer);
+}
+
+fn draw_members(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::new().fg(t.border))
+        .style(surface(t.panel));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // A selected voice channel with a live call shows the call roster instead
+    // of the guild roster; selecting a text channel keeps the panel it had.
+    if let Some(roster) = app.voice_roster() {
+        let width = inner.width as usize;
+        let mut lines = vec![section_header(
+            width,
+            &format!("call {}", roster.capacity),
+            t,
+        )];
+        lines.push(Line::from(Span::styled(
+            format!(" {}", roster.topology),
+            faint(t),
+        )));
+        if roster.rows.is_empty() {
+            lines.push(Line::from(Span::styled(" -- empty --", faint(t))));
+        }
+        for row in &roster.rows {
+            let color = if row.master {
+                t.yellow
+            } else if row.speaking {
+                t.bright
+            } else {
+                t.text
+            };
+            let mut spans = vec![Span::raw(" ")];
+            if !row.markers.is_empty() {
+                spans.push(Span::styled(
+                    format!("{} ", row.markers),
+                    Style::new().fg(if row.speaking { t.bright } else { t.faint }),
+                ));
+            }
+            spans.push(Span::styled(
+                display_name(app, row.author),
+                Style::new().fg(color),
+            ));
+            lines.push(Line::from(spans));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(surface(t.panel))
+                .wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+
+    let mut lines = vec![section_header(
+        inner.width as usize,
+        &format!("members {}", app.members.len()),
+        t,
+    )];
+    for member in &app.members {
+        let status = app.presence_for(member.author);
+        let color = if status == ovvc_control::PresenceStatus::Offline {
+            t.faint
+        } else {
+            t.text
+        };
+        let name = member_name(app, member);
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                theme::presence_glyph(status),
+                Style::new().fg(t.presence_color(status)),
+            ),
+            Span::raw(" "),
+            Span::styled(name, Style::new().fg(color)),
+        ]));
+    }
     frame.render_widget(
         Paragraph::new(lines)
-            .style(surface(BG_SIDEBAR))
-            .wrap(Wrap { trim: false }),
-        area,
+            .style(surface(t.panel))
+            .wrap(Wrap { trim: true }),
+        inner,
     );
 }
 
-fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
-    let [left, right] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(22)]).areas(area);
+fn presence_name(status: ovvc_control::PresenceStatus) -> &'static str {
+    match status {
+        ovvc_control::PresenceStatus::Online => "online",
+        ovvc_control::PresenceStatus::Away => "away",
+        ovvc_control::PresenceStatus::DoNotDisturb => "dnd",
+        ovvc_control::PresenceStatus::Offline => "offline",
+    }
+}
 
-    let title = app
-        .current_channel()
-        .map(|channel| format!(" # {} ", channel.name))
-        .unwrap_or_else(|| " # welcome ".to_string());
+fn member_name(app: &App, member: &ovvc_client::MemberInfo) -> String {
+    let mut name = if member.author == app.client.author_id() && !app.profile.is_empty() {
+        app.profile.clone()
+    } else {
+        member.display_name.clone()
+    };
+    if member.author == app.client.author_id() {
+        name.push_str(" (you)");
+    }
+    name
+}
+
+fn draw_channel_header(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
+    let [left, right] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(18)]).areas(area);
+    let mut spans = vec![Span::raw(" ")];
+    if let Some(name) = app.current_direct() {
+        spans.push(Span::styled(
+            format!("dm:{name}"),
+            Style::new().fg(t.bright).add_modifier(Modifier::BOLD),
+        ));
+        if let Some(channel) = app.current_channel() {
+            spans.push(Span::styled(
+                format!("  {} {}", channel.kind.glyph(), channel.name),
+                muted(t),
+            ));
+        }
+    } else if let Some(channel) = app.current_channel() {
+        spans.push(Span::styled(
+            format!("{} {}", channel.kind.glyph(), channel.name),
+            Style::new().fg(t.bright).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        spans.push(Span::styled("# welcome", faint(t)));
+    }
+    let online = app
+        .members
+        .iter()
+        .filter(|member| app.presence_for(member.author) != ovvc_control::PresenceStatus::Offline)
+        .count();
+    if online > 1 {
+        spans.push(Span::styled(format!("  // {online} online"), muted(t)));
+    }
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            title,
-            Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
-        )))
-        .style(surface(BG_CHAT)),
+        Paragraph::new(Line::from(spans)).style(surface(t.chat)),
         left,
     );
 
-    let hint = if app.online_guild.is_some() {
-        " p2p · encrypted  "
+    let unread = app
+        .current_channel()
+        .map(|channel| app.unread.get(&channel.id).copied().unwrap_or(0))
+        .unwrap_or(0);
+    let right_line = if unread > 0 {
+        Line::from(vec![
+            Span::styled(format!("[{unread} unread]"), Style::new().fg(t.yellow)),
+            Span::raw(" "),
+        ])
     } else {
-        " local only  "
+        Line::raw("")
     };
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(hint, muted())))
+        Paragraph::new(right_line)
             .alignment(Alignment::Right)
-            .style(surface(BG_CHAT)),
+            .style(surface(t.chat)),
         right,
     );
 }
 
+fn draw_hairline(frame: &mut Frame, area: Rect, t: &Palette) {
+    frame.render_widget(
+        Paragraph::new("─".repeat(area.width as usize)).style(Style::new().fg(t.border).bg(t.chat)),
+        area,
+    );
+}
+
 fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
-    frame.render_widget(Block::default().style(surface(BG_CHAT)), area);
+    let t = theme::palette();
+    frame.render_widget(Block::default().style(surface(t.chat)), area);
     let inner = Rect {
         x: area.x + 1,
         y: area.y,
@@ -242,6 +537,16 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
+    // After prepending older history, put the message that was at the top of
+    // the window back on the same row. `scroll_back` is measured from the
+    // bottom, so without this the view would drift when the reader is at the
+    // very top.
+    if let Some((id, row)) = app.anchor_to.take()
+        && let Some((_, line)) = rendered.anchors.iter().find(|(anchor, _)| *anchor == id)
+    {
+        app.scroll_back = anchored_scroll_back(total, height, *line, row as usize);
+    }
+
     let end = total.saturating_sub(app.scroll_back.min(total));
     let start = end.saturating_sub(height);
 
@@ -251,13 +556,22 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
         .skip(start)
         .take(height)
         .collect();
+    let mut pad = 0;
     if visible.len() < height && start == 0 {
-        let mut padded = vec![Line::raw(""); height - visible.len()];
+        pad = height - visible.len();
+        let mut padded = vec![Line::raw(""); pad];
         padded.append(&mut visible);
         visible = padded;
     }
 
-    frame.render_widget(Paragraph::new(visible).style(surface(BG_CHAT)), inner);
+    // Remember the first message on screen so a prepend can anchor on it.
+    app.top_anchor = rendered
+        .anchors
+        .iter()
+        .find(|(_, line)| *line >= start)
+        .map(|(id, line)| (*id, (line - start + pad) as u16));
+
+    frame.render_widget(Paragraph::new(visible).style(surface(t.chat)), inner);
 }
 
 struct Rendered {
@@ -268,9 +582,33 @@ struct Rendered {
 }
 
 fn message_lines(app: &App, width: usize) -> Rendered {
+    let t = theme::palette();
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut anchors: Vec<(ovvc_client::EventId, usize)> = Vec::new();
     let me = app.client.author_id();
+    let mut previous_day: Option<String> = None;
+
+    if let Some(channel) = app.current_channel()
+        && !channel.kind.is_textual()
+    {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  -- {} channel: no {} UI yet, text below is still signed and stored --",
+                channel.kind.label(),
+                if channel.kind == ovvc_client::ChannelKind::Voice {
+                    "call"
+                } else {
+                    "thread"
+                }
+            ),
+            Style::new().fg(t.yellow),
+        )));
+        lines.push(Line::raw(""));
+    }
+    if app.history_more {
+        lines.push(center_line("[ load older ]", muted(t), width));
+        lines.push(Line::raw(""));
+    }
 
     // Edits and deletes are separate events; fold them so the transcript shows
     // the same final state on every peer.
@@ -285,6 +623,17 @@ fn message_lines(app: &App, width: usize) -> Rendered {
                 mentions,
                 reactions,
             } => {
+                let day = format_date(event.body.timestamp);
+                if previous_day.as_deref() != Some(day.as_str()) {
+                    lines.push(day_rule(width, &day, t));
+                    previous_day = Some(day);
+                }
+                if let Ok(id) = event.id()
+                    && app.unread_divider == Some(id)
+                    && !lines.is_empty()
+                {
+                    lines.push(new_messages_line(width, t));
+                }
                 let entry_start = lines.len();
                 if let Ok(id) = event.id() {
                     anchors.push((id, entry_start));
@@ -293,274 +642,420 @@ fn message_lines(app: &App, width: usize) -> Rendered {
                     let target_name = display_name(app, reply.event.body.author);
                     let snippet = match &reply.body {
                         Some(target_body) => {
-                            let available =
-                                width.saturating_sub(8 + target_name.chars().count()).max(8);
-                            wrap(target_body, available)
-                                .into_iter()
-                                .next()
-                                .unwrap_or_default()
+                            let available = width
+                                .saturating_sub(12 + target_name.chars().count())
+                                .max(8);
+                            elide(&markdown::plain(target_body).replace('\n', " "), available)
                         }
-                        None => "<message deleted>".to_string(),
+                        None => "deleted message".to_string(),
                     };
                     lines.push(Line::from(Span::styled(
-                        format!("    ↳ {target_name}: {snippet}"),
-                        muted(),
+                        format!("  | re <{target_name}>: {snippet}"),
+                        muted(t),
                     )));
                 }
-                let name = display_name(app, event.body.author);
-                let color = author_color(event.body.author);
-                let stamp = clock(event.body.timestamp);
-                let suffix = if edited { " (edited)" } else { "" };
                 let mentioned_me = mentions.contains(&me);
-                let prefix_width = 2 + 6 + 1 + name.chars().count() + 2;
-                let available = width.saturating_sub(prefix_width).max(8);
-                for (index, chunk) in wrap(&body, available).into_iter().enumerate() {
-                    if index == 0 {
-                        let mut spans = vec![
-                            Span::styled(format!("  {stamp} "), muted()),
-                            Span::styled(format!("{name}  "), Style::new().fg(color)),
-                            Span::styled(chunk, Style::new().fg(TEXT)),
-                            Span::styled(suffix, muted()),
-                        ];
-                        if mentioned_me {
-                            spans.push(Span::styled(
-                                " @you",
-                                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-                            ));
-                        }
-                        lines.push(Line::from(spans));
-                    } else {
-                        lines.push(Line::from(vec![
-                            Span::raw(" ".repeat(prefix_width)),
-                            Span::styled(chunk, Style::new().fg(TEXT)),
-                        ]));
-                    }
+                lines.push(message_header(
+                    app,
+                    width,
+                    event.body.author,
+                    event.body.timestamp,
+                    edited,
+                    mentioned_me,
+                    t,
+                ));
+                for line in render_body(&body, width.saturating_sub(2)) {
+                    lines.push(indent(line, "  "));
+                }
+                for attachment in event.body.kind.attachments() {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  [file: {}  {}]",
+                            attachment.name,
+                            crate::attach::human_size(attachment.size)
+                        ),
+                        muted(t),
+                    )));
                 }
                 if !reactions.is_empty() {
-                    let summary: Vec<String> = reactions
-                        .iter()
-                        .map(|reaction| format!("{} {}", reaction.emoji, reaction.authors.len()))
-                        .collect();
-                    lines.push(Line::from(Span::styled(
-                        format!("    {}", summary.join("  ")),
-                        muted(),
-                    )));
+                    let mut spans = vec![Span::raw("  ")];
+                    for (index, reaction) in reactions.iter().enumerate() {
+                        if index > 0 {
+                            spans.push(Span::raw(" "));
+                        }
+                        let mine = reaction.authors.contains(&me);
+                        let style = if mine {
+                            Style::new().fg(t.bright).bg(t.accent_dim)
+                        } else {
+                            muted(t)
+                        };
+                        spans.push(Span::styled(
+                            format!(
+                                "[{} {}]",
+                                reaction_label(&reaction.emoji),
+                                reaction.authors.len()
+                            ),
+                            style,
+                        ));
+                    }
+                    lines.push(Line::from(spans));
                 }
                 lines.push(Line::raw(""));
             }
             ovvc_client::TimelineEntry::Deleted { event } => {
+                let day = format_date(event.body.timestamp);
+                if previous_day.as_deref() != Some(day.as_str()) {
+                    lines.push(day_rule(width, &day, t));
+                    previous_day = Some(day);
+                }
+                if let Ok(id) = event.id()
+                    && app.unread_divider == Some(id)
+                    && !lines.is_empty()
+                {
+                    lines.push(new_messages_line(width, t));
+                }
                 if let Ok(id) = event.id() {
                     anchors.push((id, lines.len()));
                 }
-                let name = display_name(app, event.body.author);
-                let stamp = clock(event.body.timestamp);
-                lines.push(Line::from(vec![
-                    Span::styled(format!("  {stamp} "), muted()),
-                    Span::styled(
-                        format!("{name}  "),
-                        Style::new().fg(author_color(event.body.author)),
-                    ),
-                    Span::styled("<message deleted>", muted()),
-                ]));
+                lines.push(message_header(
+                    app,
+                    width,
+                    event.body.author,
+                    event.body.timestamp,
+                    false,
+                    false,
+                    t,
+                ));
+                lines.push(Line::from(Span::styled(
+                    "  [message deleted]",
+                    Style::new().fg(t.faint).add_modifier(Modifier::ITALIC),
+                )));
                 lines.push(Line::raw(""));
             }
-            ovvc_client::TimelineEntry::Other(event) => match &event.body.kind {
-                ovvc_client::EventKind::GuildCreated { name } => {
-                    lines.push(system_line(format!("guild “{name}” was created")));
+            ovvc_client::TimelineEntry::Other(event) => {
+                let day = format_date(event.body.timestamp);
+                if previous_day.as_deref() != Some(day.as_str()) {
+                    lines.push(day_rule(width, &day, t));
+                    previous_day = Some(day);
                 }
-                ovvc_client::EventKind::ChannelCreated { name } => {
-                    lines.push(system_line(format!("channel #{name} was created")));
+                match &event.body.kind {
+                    ovvc_client::EventKind::GuildCreated { name } => {
+                        lines.push(system_line(format!("commune \"{name}\" was created"), t));
+                    }
+                    ovvc_client::EventKind::ChannelCreated { name } => {
+                        lines.push(system_line(format!("channel #{name} was created"), t));
+                    }
+                    ovvc_client::EventKind::MemberJoined { display_name } => {
+                        lines.push(system_line(format!("{display_name} joined"), t));
+                    }
+                    ovvc_client::EventKind::MemberRenamed { display_name } => {
+                        lines.push(system_line(format!("{display_name} changed their name"), t));
+                    }
+                    ovvc_client::EventKind::MemberLeft => {
+                        lines.push(system_line(
+                            format!("{} left", event.body.author.short()),
+                            t,
+                        ));
+                    }
+                    // Message and modification kinds are handled above.
+                    _ => {}
                 }
-                ovvc_client::EventKind::MemberJoined { display_name } => {
-                    lines.push(system_line(format!("{display_name} joined")));
-                }
-                ovvc_client::EventKind::MemberRenamed { display_name } => {
-                    lines.push(system_line(format!("{display_name} changed their name")));
-                }
-                ovvc_client::EventKind::MemberLeft => {
-                    lines.push(system_line(format!("{} left", event.body.author.short())));
-                }
-                // Message and modification kinds are handled above.
-                _ => {}
-            },
+            }
         }
     }
 
     if lines.is_empty() {
         lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            "  no messages yet — say hello",
-            muted(),
-        )));
+        lines.push(center_line("-- no messages --", muted(t), width));
+        lines.push(center_line(
+            "say something to start the channel",
+            faint(t),
+            width,
+        ));
     }
 
     Rendered { lines, anchors }
 }
 
-fn system_line(text: String) -> Line<'static> {
+/// The header line of one message: presence, author, its id, edit and mention
+/// markers on the left, clock on the right. This mirrors the GUI row, where the
+/// avatar carries presence and the clock sits at the far edge.
+fn message_header(
+    app: &App,
+    width: usize,
+    author: ovvc_client::AuthorId,
+    timestamp: u64,
+    edited: bool,
+    mentioned_me: bool,
+    t: &Palette,
+) -> Line<'static> {
+    let name = display_name(app, author);
+    let is_self = author == app.client.author_id();
+    let color = if is_self {
+        t.accent
+    } else {
+        t.author_color(author.as_bytes())
+    };
+    let status = app.presence_for(author);
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled(
+            theme::presence_glyph(status),
+            Style::new().fg(t.presence_color(status)),
+        ),
+        Span::raw(" "),
+        Span::styled(name, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+    ];
+    if edited {
+        spans.push(Span::styled(" [edited]", faint(t)));
+    }
+    if mentioned_me {
+        spans.push(Span::styled(" [mention]", Style::new().fg(t.yellow)));
+    }
+
+    let stamp = clock(timestamp);
+    let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+    let pad = width.saturating_sub(used + stamp.chars().count()).max(1);
+    spans.push(Span::raw(" ".repeat(pad)));
+    spans.push(Span::styled(stamp, muted(t)));
+    Line::from(spans)
+}
+
+fn system_line(text: String, t: &Palette) -> Line<'static> {
     Line::from(Span::styled(
         format!("  {text}"),
-        Style::new().fg(FAINT).add_modifier(Modifier::ITALIC),
+        Style::new().fg(t.faint).add_modifier(Modifier::ITALIC),
     ))
 }
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
-    let text = if app.status.is_empty() {
-        "Enter send · /help · F5 net".to_string()
-    } else {
-        app.status.clone()
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(format!("  {text}"), muted())))
-            .style(surface(BG_CHAT)),
-        area,
-    );
+fn day_rule(width: usize, day: &str, t: &Palette) -> Line<'static> {
+    let label = format!(" {day} ");
+    let remaining = width.saturating_sub(label.chars().count());
+    let left = remaining / 2;
+    let right = remaining - left;
+    Line::from(vec![
+        Span::styled("─".repeat(left), Style::new().fg(t.border)),
+        Span::styled(label, Style::new().fg(t.faint)),
+        Span::styled("─".repeat(right), Style::new().fg(t.border)),
+    ])
 }
 
-fn draw_composer(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus == Focus::Composer;
-    let border = if focused { ACCENT } else { BG_SELECTED };
+fn new_messages_line(width: usize, t: &Palette) -> Line<'static> {
+    let label = " new messages ";
+    let remaining = width.saturating_sub(label.chars().count() + 1);
+    Line::from(vec![
+        Span::styled(label, Style::new().fg(t.yellow)),
+        Span::styled("─".repeat(remaining), Style::new().fg(t.yellow)),
+    ])
+}
 
+fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
     let block = Block::default()
-        .borders(ratatui::widgets::Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(border))
-        .style(surface(BG_INPUT));
-
+        .borders(Borders::TOP)
+        .border_style(Style::new().fg(t.border))
+        .style(surface(t.panel));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if app.current_channel().is_none() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " join or create a guild to start chatting",
-                muted(),
-            )))
-            .style(surface(BG_INPUT)),
-            inner,
-        );
-        return;
-    }
-
-    let line = if app.input.is_empty() {
-        let mut spans = vec![Span::styled(" ▏", Style::new().fg(ACCENT))];
-        spans.push(Span::styled("message #", Style::new().fg(FAINT)));
-        if let Some(channel) = app.current_channel() {
-            spans.push(Span::styled(channel.name.clone(), Style::new().fg(FAINT)));
+    // A daemon error gets its own row so it cannot overwrite "listening on"
+    // or the last command result, the way the GUI keeps its alerts strip
+    // separate from the connection line.
+    let status_area = match &app.error {
+        Some(message) => {
+            let [error_row, status_row] =
+                Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" ! error ", Style::new().fg(t.red)),
+                    Span::styled(message.clone(), Style::new().fg(t.text)),
+                ]))
+                .style(surface(t.panel)),
+                error_row,
+            );
+            status_row
         }
-        Line::from(spans)
-    } else {
-        app.input.line()
+        None => inner,
     };
 
-    frame.render_widget(Paragraph::new(line).style(surface(BG_INPUT)), inner);
-}
+    let [left, right] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(24)]).areas(status_area);
+    let identity = if app.profile.is_empty() {
+        "anonymous".to_string()
+    } else {
+        app.profile.clone()
+    };
 
-fn draw_members(frame: &mut Frame, app: &App, area: Rect) {
-    let mut lines = vec![
-        Line::from(Span::styled(
-            " MEMBERS",
-            Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
-        )),
-        Line::raw(""),
+    let (place, place_color) = match app.current_guild() {
+        Some(guild) => match app.direct_peer_name(guild.id) {
+            Some(name) => (format!(" dm:{name} "), t.muted),
+            None => (format!(" commune:{} ", guild.name), t.muted),
+        },
+        None => (" commune:- ".to_string(), t.faint),
+    };
+    let mut left_spans = vec![
+        Span::styled(
+            " online ",
+            Style::new().fg(if app.daemon_online { t.green } else { t.red }),
+        ),
+        Span::styled("|", Style::new().fg(t.border)),
+        Span::styled(place, Style::new().fg(place_color)),
+        Span::styled("|", Style::new().fg(t.border)),
+        Span::styled(
+            match app.current_channel() {
+                Some(channel) => format!(" {}{} ", channel.kind.glyph(), channel.name),
+                None => " channel:- ".to_string(),
+            },
+            Style::new().fg(if app.current_channel().is_some() {
+                t.muted
+            } else {
+                t.faint
+            }),
+        ),
     ];
-
-    let local = app.client.author_id();
-    let mut online: Vec<_> = app
-        .members
-        .iter()
-        .filter(|member| member.author == local || app.is_author_online(member.author))
-        .collect();
-    let mut offline: Vec<_> = app
-        .members
-        .iter()
-        .filter(|member| member.author != local && !app.is_author_online(member.author))
-        .collect();
-    online.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-    offline.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-
-    let count = online.len();
-    lines.push(Line::from(Span::styled(
-        format!(" ONLINE — {}", count),
-        Style::new().fg(FAINT),
-    )));
-    for member in &online {
-        let name = member_name(app, member);
-        lines.push(Line::from(vec![
-            Span::styled("  ● ", Style::new().fg(ONLINE)),
-            Span::styled(name, Style::new().fg(TEXT)),
-        ]));
+    if let Some(voice) = app.voice_status_line() {
+        left_spans.push(Span::styled("|", Style::new().fg(t.border)));
+        left_spans.push(Span::styled(
+            format!(" {voice} "),
+            Style::new().fg(t.bright),
+        ));
     }
-
-    if !offline.is_empty() {
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(" OFFLINE", Style::new().fg(FAINT))));
-        for member in &offline {
-            lines.push(Line::from(vec![
-                Span::styled("  ○ ", Style::new().fg(FAINT)),
-                Span::styled(member_name(app, member), muted()),
-            ]));
-        }
+    if !app.status.is_empty() {
+        left_spans.push(Span::styled("|", Style::new().fg(t.border)));
+        left_spans.push(Span::styled(
+            format!(" {} ", app.status),
+            Style::new().fg(t.text),
+        ));
     }
-
     frame.render_widget(
-        Paragraph::new(lines)
-            .style(surface(BG_SIDEBAR))
-            .wrap(Wrap { trim: false }),
-        area,
+        Paragraph::new(Line::from(left_spans)).style(surface(t.panel)),
+        left,
+    );
+
+    let mut right_spans = vec![Span::styled(
+        format!("@{identity} "),
+        Style::new().fg(t.faint),
+    )];
+    if let Some(version) = &app.daemon_version {
+        right_spans.push(Span::styled("|", Style::new().fg(t.border)));
+        right_spans.push(Span::styled(
+            format!(" daemon {version} "),
+            Style::new().fg(t.faint),
+        ));
+    }
+    let right_line = Line::from(right_spans);
+    frame.render_widget(
+        Paragraph::new(right_line)
+            .alignment(Alignment::Right)
+            .style(surface(t.panel)),
+        right,
     );
 }
 
-fn member_name(app: &App, member: &ovvc_client::MemberInfo) -> String {
-    let mut name = if member.author == app.client.author_id() && !app.profile.is_empty() {
-        app.profile.clone()
+fn draw_composer(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    t: &Palette,
+    typing: &[ovvc_client::AuthorId],
+) {
+    let focused = app.focus == Focus::Composer;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(if focused { t.accent } else { t.border }))
+        .style(surface(t.bg));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut constraints = Vec::new();
+    if !typing.is_empty() {
+        constraints.push(Constraint::Length(1));
+    }
+    if app.reply.is_some() {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Min(1));
+    constraints.push(Constraint::Length(1));
+    let rows = Layout::vertical(constraints).split(inner);
+    let mut row = 0;
+
+    if !typing.is_empty() {
+        let names: Vec<String> = typing
+            .iter()
+            .map(|author| display_name(app, *author))
+            .collect();
+        let text = match names.len() {
+            1 => format!("-- {} is typing", names[0]),
+            2 => format!("-- {} and {} are typing", names[0], names[1]),
+            _ => format!("-- {} others are typing", names.len()),
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(text, muted(t)))).style(surface(t.bg)),
+            rows[row],
+        );
+        row += 1;
+    }
+
+    if let Some(reply) = &app.reply {
+        let preview = elide(&markdown::plain(&reply.body).replace('\n', " "), 70);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(
+                    "| re <{}>: {preview}  (esc: cancel)",
+                    display_name(app, reply.author)
+                ),
+                muted(t),
+            )))
+            .style(surface(t.bg)),
+            rows[row],
+        );
+        row += 1;
+    }
+
+    let input = if app.current_channel().is_none() {
+        Line::from(Span::styled(
+            " join or create a commune to start chatting",
+            muted(t),
+        ))
+    } else if app.input.is_empty() {
+        Line::from(vec![
+            Span::styled("> ", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("message", Style::new().fg(t.faint)),
+        ])
     } else {
-        member.display_name.clone()
+        let mut spans = vec![Span::styled(
+            "> ",
+            Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
+        )];
+        spans.extend(app.input.line().spans);
+        Line::from(spans)
     };
-    if member.author == app.client.author_id() {
-        name.push_str(" (you)");
-    }
-    name
-}
+    frame.render_widget(Paragraph::new(input).style(surface(t.bg)), rows[row]);
+    row += 1;
 
-fn display_name(app: &App, author: ovvc_client::AuthorId) -> String {
-    if author == app.client.author_id() && !app.profile.is_empty() {
-        return app.profile.clone();
-    }
-    app.members
-        .iter()
-        .find(|member| member.author == author)
-        .map(|member| member.display_name.clone())
-        .unwrap_or_else(|| author.short())
-}
-
-fn author_color(author: ovvc_client::AuthorId) -> Color {
-    NAME_COLORS[author.0[0] as usize % NAME_COLORS.len()]
-}
-
-fn clock(timestamp: u64) -> String {
-    time::OffsetDateTime::from_unix_timestamp(timestamp as i64)
-        .ok()
-        .and_then(|time| time.format(CLOCK).ok())
-        .unwrap_or_else(|| "--:--".to_string())
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "enter: send   esc: clear   /help",
+            Style::new().fg(t.faint),
+        )))
+        .style(surface(t.bg)),
+        rows[row],
+    );
 }
 
 // --- onboarding ---------------------------------------------------------
 
 fn draw_onboarding(frame: &mut Frame, app: &App) {
+    let t = theme::palette();
     let area = frame.area();
-    frame.render_widget(Block::default().style(surface(BG_CHAT)), area);
+    frame.render_widget(Block::default().style(surface(t.bg)), area);
 
     let mut lines: Vec<Line<'static>> = vec![
         Line::raw(""),
         Line::from(Span::styled(
             "  ovvc",
-            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
         )),
-        Line::from(Span::styled(
-            "  open voice & video chat — peer to peer, no servers",
-            muted(),
-        )),
+        Line::from(Span::styled("  a terminal for peers", faint(t))),
         Line::raw(""),
     ];
 
@@ -568,95 +1063,150 @@ fn draw_onboarding(frame: &mut Frame, app: &App) {
         Step::Name => {
             lines.push(Line::from(Span::styled(
                 "  What should people call you?",
-                Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
+                Style::new().fg(t.bright).add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::raw(""));
-            lines.push(prompt_line(&app.onboarding.name, ""));
+            lines.push(prompt_line(&app.onboarding.name, "", t));
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
-                "  Enter to continue · saved locally, change it any time",
-                muted(),
+                "  enter: continue · saved locally, change it any time",
+                muted(t),
+            )));
+        }
+        Step::Privacy => {
+            lines.push(Line::from(Span::styled(
+                "  Privacy and security",
+                Style::new().fg(t.bright).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if app.onboarding.hide_ip {
+                        "  [x] "
+                    } else {
+                        "  [ ] "
+                    },
+                    Style::new().fg(t.accent),
+                ),
+                Span::styled("hide my IP from peers", Style::new().fg(t.text)),
+            ]));
+            lines.push(Line::from(Span::styled(
+                "      no backing yet: the daemon advertises and dials direct addresses",
+                Style::new().fg(t.yellow),
+            )));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if app.onboarding.relay_only {
+                        "  [x] "
+                    } else {
+                        "  [ ] "
+                    },
+                    Style::new().fg(t.accent),
+                ),
+                Span::styled("relay only", Style::new().fg(t.text)),
+            ]));
+            lines.push(Line::from(Span::styled(
+                "      no relay service exists yet, and this choice is not saved past this window",
+                Style::new().fg(t.yellow),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                "  block list: not implemented · telemetry: ovvc collects none",
+                muted(t),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  invites are bearer codes: anyone holding one can join",
+                muted(t),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                "  h: hide ip · r: relay only · enter: continue · esc: back",
+                muted(t),
             )));
         }
         Step::Choice => {
             lines.push(Line::from(Span::styled(
                 format!("  Hi {}. How do you want to start?", app.profile),
-                Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
+                Style::new().fg(t.bright).add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::raw(""));
 
             let options = [
-                ("Create a guild", "start fresh, invite friends"),
-                ("Join a guild", "paste an invite code"),
-                ("Skip for now", "set up later with /new"),
+                ("create commune", "start fresh, invite friends"),
+                ("join commune", "paste an invite code"),
+                ("skip for now", "set up later with /new"),
             ];
             for (index, (title, subtitle)) in options.iter().enumerate() {
                 let selected = index == app.onboarding.choice;
-                let cursor = if selected { "❯" } else { " " };
-                let style = if selected {
-                    Style::new().fg(Color::White).bg(ACCENT)
+                let base = if selected {
+                    Style::new().fg(t.select_fg).bg(t.select_bg)
                 } else {
-                    Style::new().fg(TEXT)
+                    Style::new().fg(t.text)
                 };
-                let sub_style = if selected {
-                    Style::new().fg(Color::White)
+                let sub = if selected {
+                    Style::new().fg(t.select_fg).bg(t.select_bg)
                 } else {
-                    muted()
+                    muted(t)
                 };
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {cursor} {}  ", index + 1), style),
-                    Span::styled(format!("{title:<16}"), style),
-                    Span::styled((*subtitle).to_string(), sub_style),
+                    Span::styled(
+                        if selected { "  > " } else { "    " },
+                        Style::new().fg(t.accent),
+                    ),
+                    Span::styled(format!("[{}] ", index + 1), base),
+                    Span::styled(format!("{title:<16}"), base),
+                    Span::styled((*subtitle).to_string(), sub),
                 ]));
                 lines.push(Line::raw(""));
             }
             lines.push(Line::from(Span::styled(
-                "  ↑/↓ then Enter · or press 1, 2, 3",
-                muted(),
+                "  up/down then enter · or press 1, 2, 3",
+                muted(t),
             )));
         }
         Step::CreateGuild => {
             lines.push(Line::from(Span::styled(
-                "  Name your guild",
-                Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
+                "  Name your commune",
+                Style::new().fg(t.bright).add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::raw(""));
-            lines.push(prompt_line(&app.onboarding.text, "e.g. late night devs"));
+            lines.push(prompt_line(&app.onboarding.text, "e.g. late night devs", t));
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
-                "  Enter to create · Esc to go back",
-                muted(),
+                "  enter: create · esc: back",
+                muted(t),
             )));
         }
         Step::JoinGuild => {
             lines.push(Line::from(Span::styled(
                 "  Paste an invite code",
-                Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
+                Style::new().fg(t.bright).add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::raw(""));
             lines.push(prompt_line(
                 &app.onboarding.text,
                 "the long code from a friend",
+                t,
             ));
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
-                "  Enter to verify and join · Esc to go back",
-                muted(),
+                "  enter: verify and join · esc: back",
+                muted(t),
             )));
         }
         Step::Joining => {
             lines.push(Line::from(Span::styled(
-                "  Verifying the invite…",
-                Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
+                "  Verifying the invite...",
+                Style::new().fg(t.bright).add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
-                "  connecting to the guild host and syncing history.",
-                muted(),
+                "  connecting to the commune host and syncing history.",
+                muted(t),
             )));
             lines.push(Line::from(Span::styled(
                 "  this can take a few seconds on the first join.",
-                muted(),
+                muted(t),
             )));
         }
     }
@@ -665,7 +1215,7 @@ fn draw_onboarding(frame: &mut Frame, app: &App) {
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
             format!("  {error}"),
-            Style::new().fg(DANGER),
+            Style::new().fg(t.red),
         )));
     }
 
@@ -676,33 +1226,35 @@ fn draw_onboarding(frame: &mut Frame, app: &App) {
     let box_area = centered(area, width, height);
 
     let block = Block::default()
-        .borders(ratatui::widgets::Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(t.accent))
         .title(Span::styled(
-            " welcome ",
-            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            "-- welcome --",
+            Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
         ))
-        .style(surface(BG_SIDEBAR));
+        .style(surface(t.panel));
     let inner = block.inner(box_area);
     frame.render_widget(block, box_area);
 
     frame.render_widget(
         Paragraph::new(lines)
-            .style(surface(BG_SIDEBAR))
+            .style(surface(t.panel))
             .wrap(Wrap { trim: false }),
         inner,
     );
 }
 
-fn prompt_line(input: &crate::input::Input, placeholder: &str) -> Line<'static> {
-    let mut spans = vec![Span::styled("  > ", Style::new().fg(ACCENT))];
+fn prompt_line(input: &crate::input::Input, placeholder: &str, t: &Palette) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        "  > ",
+        Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
+    )];
     if input.is_empty() {
-        spans.push(Span::styled("▏", Style::new().fg(ACCENT)));
+        spans.push(Span::styled("▏", Style::new().fg(t.accent)));
         if !placeholder.is_empty() {
             spans.push(Span::styled(
                 format!(" {placeholder}"),
-                Style::new().fg(FAINT),
+                Style::new().fg(t.faint),
             ));
         }
     } else {
@@ -713,42 +1265,227 @@ fn prompt_line(input: &crate::input::Input, placeholder: &str) -> Line<'static> 
 
 // --- overlay ------------------------------------------------------------
 
-fn draw_overlay(frame: &mut Frame, overlay: &crate::app::Overlay) {
+fn draw_overlay(frame: &mut Frame, overlay: &Overlay) {
+    let t = theme::palette();
     let area = frame.area();
     let width = area.width.saturating_sub(6).min(76);
-    let height = (overlay.body.len() as u16 + 4)
+    let content_width = (width as usize).saturating_sub(3).max(1);
+    let body_lines: usize = overlay
+        .body
+        .iter()
+        .map(|line| wrap(line, content_width).len())
+        .sum();
+    let height = (body_lines as u16 + 4)
         .min(area.height.saturating_sub(2))
-        .max(5);
+        .max(6);
     let rect = centered(area, width, height);
 
     frame.render_widget(Clear, rect);
     let block = Block::default()
-        .borders(ratatui::widgets::Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(t.accent))
         .title(Span::styled(
-            format!(" {} ", overlay.title),
-            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+            format!("-- {} --", overlay.title),
+            Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
         ))
-        .style(surface(BG_SIDEBAR));
+        .style(surface(t.panel));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    let lines: Vec<Line> = overlay
+    let mut lines: Vec<Line> = overlay
         .body
         .iter()
-        .map(|line| Line::from(Span::styled(format!(" {line}"), Style::new().fg(TEXT))))
+        .map(|line| Line::from(Span::styled(format!(" {line}"), Style::new().fg(t.text))))
         .collect();
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(" [ esc: close ]", muted(t))));
 
     frame.render_widget(
         Paragraph::new(lines)
-            .style(surface(BG_SIDEBAR))
+            .style(surface(t.panel))
             .wrap(Wrap { trim: false }),
         inner,
     );
 }
 
+// --- message body -------------------------------------------------------
+
+fn render_body(body: &str, width: usize) -> Vec<Line<'static>> {
+    let t = theme::palette();
+    let mut out = Vec::new();
+    for line in markdown::parse(body) {
+        if line.spans.iter().all(|span| span.text.is_empty()) {
+            out.push(Line::raw(""));
+            continue;
+        }
+        for spans in wrap_spans(&line.spans, width.max(1), line.code_block, t) {
+            out.push(Line::from(spans));
+        }
+    }
+    if out.is_empty() {
+        out.push(Line::raw(""));
+    }
+    out
+}
+
+fn markdown_style(style: markdown::Style, code_block: bool, t: &Palette) -> Style {
+    let mut out = Style::new().fg(t.text);
+    if style.code || code_block {
+        out = out.bg(t.code_bg);
+    }
+    if style.bold {
+        out = out.fg(t.bright).add_modifier(Modifier::BOLD);
+    }
+    if style.italic {
+        out = out.add_modifier(Modifier::ITALIC);
+    }
+    if style.link {
+        out = out.fg(t.cyan).add_modifier(Modifier::UNDERLINED);
+    }
+    if style.mention {
+        out = out.fg(t.accent);
+    }
+    if style.strike {
+        out = out.fg(t.muted).add_modifier(Modifier::CROSSED_OUT);
+    }
+    if style.spoiler {
+        // No per-span hover in a terminal, so the text is dimmed rather than
+        // pretending to be hidden.
+        out = out.fg(t.faint).bg(t.code_bg);
+    }
+    if style.channel {
+        out = out.fg(t.cyan).add_modifier(Modifier::UNDERLINED);
+    }
+    out
+}
+
+/// Wrap styled spans to `width` columns, splitting tokens that are too long
+/// and keeping each run's style attached to its characters.
+fn wrap_spans(
+    spans: &[markdown::Span],
+    width: usize,
+    code_block: bool,
+    t: &Palette,
+) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(1);
+    let mut words: Vec<Vec<(char, Style)>> = Vec::new();
+    let mut word: Vec<(char, Style)> = Vec::new();
+    for span in spans {
+        let style = markdown_style(span.style, code_block, t);
+        for character in span.text.chars() {
+            if character.is_whitespace() {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            } else {
+                word.push((character, style));
+            }
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    if words.is_empty() {
+        return vec![Vec::new()];
+    }
+
+    let mut lines: Vec<Vec<(char, Style)>> = Vec::new();
+    let mut current: Vec<(char, Style)> = Vec::new();
+    for mut candidate in words {
+        let separator = usize::from(!current.is_empty());
+        if !current.is_empty() && current.len() + separator + candidate.len() <= width {
+            current.push((' ', candidate[0].1));
+            current.extend(candidate);
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        while candidate.len() > width {
+            let rest = candidate.split_off(width);
+            lines.push(std::mem::take(&mut candidate));
+            candidate = rest;
+        }
+        current = candidate;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+
+    lines.into_iter().map(merge_styles).collect()
+}
+
+fn merge_styles(chars: Vec<(char, Style)>) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut text = String::new();
+    let mut current = Style::default();
+    for (character, style) in chars {
+        if style != current {
+            if !text.is_empty() {
+                spans.push(Span::styled(std::mem::take(&mut text), current));
+            }
+            current = style;
+        }
+        text.push(character);
+    }
+    if !text.is_empty() {
+        spans.push(Span::styled(text, current));
+    }
+    spans
+}
+
+fn indent(line: Line<'static>, prefix: &str) -> Line<'static> {
+    let mut spans = vec![Span::raw(prefix.to_string())];
+    spans.extend(line.spans);
+    Line::from(spans)
+}
+
 // --- helpers ------------------------------------------------------------
+
+pub(crate) fn display_name(app: &App, author: ovvc_client::AuthorId) -> String {
+    if author == app.client.author_id() && !app.profile.is_empty() {
+        return app.profile.clone();
+    }
+    app.members
+        .iter()
+        .find(|member| member.author == author)
+        .map(|member| member.display_name.clone())
+        .unwrap_or_else(|| author.short())
+}
+
+/// The GUI's short reaction labels, so an emoji that the terminal font cannot
+/// draw still reads as something.
+fn reaction_label(emoji: &str) -> String {
+    match emoji {
+        "\u{1f44d}" => "+1".to_string(),
+        "\u{1f44e}" => "-1".to_string(),
+        "\u{1f602}" => ":joy:".to_string(),
+        "\u{1f389}" => ":tada:".to_string(),
+        "\u{2764}\u{fe0f}" | "\u{2764}" => "<3".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn clock(timestamp: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(timestamp as i64)
+        .ok()
+        .and_then(|time| time.format(CLOCK).ok())
+        .unwrap_or_else(|| "--:--".to_string())
+}
+
+/// The date part of the transcript's day rules. UTC on purpose: every peer
+/// sees the same rule for the same signed timestamp.
+fn format_date(timestamp: u64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(timestamp as i64) {
+        Ok(time) => format!(
+            "{:04}-{:02}-{:02}",
+            time.year(),
+            u8::from(time.month()),
+            time.day()
+        ),
+        Err(_) => "---- -- --".to_string(),
+    }
+}
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width);
@@ -761,7 +1498,74 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
-/// Wrap `text` to `width` columns, splitting words that are too long.
+/// A muted title followed by a hairline rule to the end of the row.
+fn section_header(width: usize, title: &str, t: &Palette) -> Line<'static> {
+    let label = format!(" {} ", title.to_lowercase());
+    let remaining = width.saturating_sub(label.chars().count());
+    Line::from(vec![
+        Span::styled(label, Style::new().fg(t.muted)),
+        Span::styled("─".repeat(remaining), Style::new().fg(t.border)),
+    ])
+}
+
+/// A left label and an optional right badge, padded to fill the row so a
+/// reverse-video selection covers the whole width.
+fn row_line(
+    left: String,
+    right: Option<String>,
+    width: usize,
+    left_style: Style,
+    right_style: Style,
+) -> Line<'static> {
+    let left = clamp(left, width);
+    let left_len = left.chars().count();
+    let right = right.map(|right| clamp(right, width.saturating_sub(left_len + 1)));
+    let right_len = right
+        .as_ref()
+        .map(|right| right.chars().count())
+        .unwrap_or(0);
+    let gap = width.saturating_sub(left_len + right_len);
+    let mut spans = vec![Span::styled(left, left_style)];
+    spans.push(Span::styled(" ".repeat(gap), left_style));
+    if let Some(right) = right
+        && !right.is_empty()
+    {
+        spans.push(Span::styled(right, right_style));
+    }
+    Line::from(spans)
+}
+
+fn center_line(text: &str, style: Style, width: usize) -> Line<'static> {
+    let len = text.chars().count().min(width);
+    let left = width.saturating_sub(len) / 2;
+    Line::from(vec![
+        Span::raw(" ".repeat(left)),
+        Span::styled(text.to_string(), style),
+    ])
+}
+
+fn clamp(text: String, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text;
+    }
+    text.chars().take(width).collect()
+}
+
+pub(crate) fn elide(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    if max <= 3 {
+        return text.chars().take(max).collect();
+    }
+    let mut out: String = text.chars().take(max - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// Wrap `text` to `width` columns, splitting words that are too long. Used for
+/// dialog heights (so a long identity line does not hide the footer); the
+/// message body uses [`wrap_spans`] so styling survives wrapping.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
@@ -817,8 +1621,8 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
 
-    use super::{centered, draw, message_lines, wrap};
-    use crate::app::{App, AppOptions};
+    use super::{centered, draw, format_date, message_lines, wrap};
+    use crate::app::{App, AppOptions, Overlay};
 
     fn render(app: &mut App) -> String {
         let backend = TestBackend::new(90, 28);
@@ -841,6 +1645,32 @@ mod tests {
     }
 
     #[test]
+    fn renders_the_overlay_and_the_error_strip() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        client.create_guild("terminal").expect("guild");
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+        let mut app =
+            App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+        app.overlay = Some(Overlay {
+            title: "status".to_string(),
+            body: vec![
+                "network: offline".to_string(),
+                "peers:   0".to_string(),
+                "/connect brings the commune online".to_string(),
+            ],
+        });
+        app.error = Some("daemon went away".to_string());
+        app.status = "send failed: not connected".to_string();
+        let screen = render(&mut app);
+        assert!(screen.contains("status"), "{screen:?}");
+        assert!(screen.contains("network: offline"), "{screen:?}");
+        assert!(screen.contains("peers:   0"), "{screen:?}");
+        assert!(screen.contains("daemon went away"), "{screen:?}");
+        assert!(screen.contains("send failed: not connected"), "{screen:?}");
+    }
+
+    #[test]
     fn renders_the_onboarding_prompt() {
         let dir = tempfile::tempdir().expect("temp dir");
         let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
@@ -850,9 +1680,53 @@ mod tests {
         let screen = render(&mut app);
         assert!(screen.contains("ovvc"), "title missing from {screen:?}");
         assert!(
+            screen.contains("a terminal for peers"),
+            "subtitle missing from {screen:?}"
+        );
+        assert!(
             screen.contains("What should people call you?"),
             "prompt missing from {screen:?}"
         );
+    }
+
+    #[test]
+    fn renders_the_privacy_step() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        let mut app =
+            App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+        app.onboarding.step = crate::app::Step::Privacy;
+        let screen = render(&mut app);
+        assert!(screen.contains("Privacy and security"), "{screen:?}");
+        assert!(screen.contains("hide my IP from peers"), "{screen:?}");
+        assert!(screen.contains("no backing yet"), "{screen:?}");
+    }
+
+    #[test]
+    fn renders_categories_kinds_and_mutes_in_the_sidebar() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        let guild = client.create_guild("terminal").expect("guild");
+        let category = client
+            .create_category(guild.id, "projects")
+            .expect("category");
+        let channel = client
+            .create_channel_in(
+                guild.id,
+                "standup",
+                ovvc_client::ChannelKind::Voice,
+                Some(category.id),
+            )
+            .expect("channel");
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+        let mut app =
+            App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+        app.reload_channels();
+        app.notifications.muted_channels.push(channel.id);
+        let screen = render(&mut app);
+        assert!(screen.contains("-- projects --"), "{screen:?}");
+        assert!(screen.contains("~ standup"), "{screen:?}");
+        assert!(screen.contains("~ standup [m]"), "{screen:?}");
     }
 
     #[test]
@@ -875,8 +1749,12 @@ mod tests {
             "channel missing from {screen:?}"
         );
         assert!(
-            screen.contains("MEMBERS"),
+            screen.contains("members 1"),
             "members panel missing from {screen:?}"
+        );
+        assert!(
+            screen.contains("daemon:online"),
+            "top bar missing from {screen:?}"
         );
     }
 
@@ -893,7 +1771,21 @@ mod tests {
         .expect("app");
         println!("--- onboarding ---\n{}", render(&mut app));
 
-        client.create_guild("Lan Party").expect("guild");
+        let guild = client.create_guild("Lan Party").expect("guild");
+        let channel = client.default_channel(guild.id).expect("channel");
+        let question = client
+            .post_message(guild.id, channel.id, "is the daemon up?")
+            .expect("message");
+        let me = client.author_id();
+        client
+            .post_message_full(
+                guild.id,
+                channel.id,
+                "it is, **all green** from here",
+                Some(question.id().unwrap()),
+                &[me],
+            )
+            .expect("reply");
         std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
         let mut app =
             App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
@@ -949,7 +1841,7 @@ mod tests {
             App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
         let screen = render(&mut app);
         assert!(
-            screen.contains("↳"),
+            screen.contains("| re <"),
             "reply context missing from {screen:?}"
         );
         assert!(
@@ -957,7 +1849,7 @@ mod tests {
             "reply target missing from {screen:?}"
         );
         assert!(
-            screen.contains("@you"),
+            screen.contains("[mention]"),
             "mention marker missing from {screen:?}"
         );
 
@@ -978,6 +1870,88 @@ mod tests {
             anchor_text.contains("the question"),
             "anchor text was {anchor_text:?}"
         );
+    }
+
+    #[test]
+    fn renders_the_unread_divider_load_older_and_guild_badge() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let shared =
+            ovvc_client::shared_storage(ovvc_client::Store::open(dir.path()).expect("store"));
+        let client = Arc::new(
+            ovvc_client::Client::with_storage(ovvc_client::Identity::generate(), shared.clone())
+                .expect("reader"),
+        );
+        let other = ovvc_client::Client::with_storage(ovvc_client::Identity::generate(), shared)
+            .expect("author");
+
+        let guild = client.create_guild("Lan Party").expect("guild");
+        let channel = client.default_channel(guild.id).expect("channel");
+        let first = other
+            .post_message(guild.id, channel.id, "first")
+            .expect("message");
+        client
+            .mark_read(guild.id, channel.id, first.id().unwrap())
+            .expect("read marker");
+        other
+            .post_message(guild.id, channel.id, "unread one")
+            .expect("message");
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+
+        let mut app = App::new(
+            client.clone(),
+            dir.path().to_path_buf(),
+            AppOptions::default(),
+        )
+        .expect("app");
+
+        let screen = render(&mut app);
+        assert!(
+            screen.contains("new messages"),
+            "divider missing from {screen:?}"
+        );
+
+        app.history_more = true;
+        let screen = render(&mut app);
+        assert!(
+            screen.contains("[ load older ]"),
+            "load-older line missing from {screen:?}"
+        );
+
+        app.unread.insert(channel.id, 2);
+        let screen = render(&mut app);
+        assert!(
+            screen.contains("[2]"),
+            "unread badge missing from {screen:?}"
+        );
+    }
+
+    #[test]
+    fn renders_day_rules_file_chips_and_markdown() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        let guild = client.create_guild("files").expect("guild");
+        let channel = client.default_channel(guild.id).expect("channel");
+        let message = client
+            .post_message(guild.id, channel.id, "**bold** and `code`")
+            .expect("message");
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+
+        let mut app =
+            App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+        let screen = render(&mut app);
+        assert!(
+            screen.contains("bold and code"),
+            "markdown was not flattened: {screen:?}"
+        );
+        let rendered = message_lines(&app, 80);
+        let text: String = rendered
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect();
+        let day = format_date(message.body.timestamp);
+        assert!(text.contains(&day), "day rule {day} missing: {text:?}");
     }
 
     #[test]

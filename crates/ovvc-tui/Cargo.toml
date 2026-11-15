@@ -1,6 +1,6 @@
 [package]
 name = "ovvc-tui"
-description = "Discord-style terminal frontend for ovvc"
+description = "Terminal frontend for ovvc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,10 +15,15 @@ anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
 ovvc-client = { path = "../ovvc-client" }
+ovvc-control = { path = "../ovvc-control" }
+ovvc-core = { path = "../ovvc-core" }
+ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-remote = { path = "../ovvc-remote" }
+ovvc-theme = { path = "../ovvc-theme" }
 ratatui = "0.30"
 time = { workspace = true, features = ["macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
+ovvc-media = { path = "../ovvc-media" }
 tempfile.workspace = true

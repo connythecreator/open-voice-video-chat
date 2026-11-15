@@ -229,6 +229,18 @@ impl Machine {
         self.ok(&["guild", "create", guild]);
     }
 
+    /// This machine's author id, printed as the first line of `ovvc id`.
+    fn author_id(&self) -> String {
+        self.ok(&["id"])
+            .stdout
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .unwrap_or_else(|| panic!("[{}] `id` printed no author id", self.label))
+            .to_string()
+    }
+
     /// The transport peer id for this machine's identity, read offline with
     /// `ovvc id`.
     fn peer_id(&self) -> String {
@@ -538,6 +550,30 @@ fn message_bodies(history: &str) -> Vec<String> {
 fn sorted(mut values: Vec<String>) -> Vec<String> {
     values.sort();
     values
+}
+
+/// Re-run a CLI command until its stdout contains `needle`.
+///
+/// Profile and direct-message changes cross the network as ordinary events,
+/// so a command run immediately after a peer's change can legitimately see the
+/// old state for a moment.
+fn wait_for_cli(machine: &Machine, args: &[&str], timeout: Duration, needle: &str) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let output = machine.run(args);
+        if output.status.success() && output.stdout.contains(needle) {
+            return output.stdout;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "[{}] timed out after {timeout:?} waiting for {needle:?} in `{}`\n{}",
+                machine.label,
+                args.join(" "),
+                output.describe()
+            );
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -905,7 +941,7 @@ fn bad_invite_is_inline_error() {
     // The failed join must not have created a guild.
     let list = a.ok(&["guild", "list"]);
     assert!(
-        list.stdout.contains("no guilds"),
+        list.stdout.contains("no communes"),
         "a failed join created a guild:\n{}",
         list.describe()
     );
@@ -1084,7 +1120,7 @@ fn join_fails_when_the_inviter_is_offline() {
 
     let list = b.ok(&["guild", "list"]);
     assert!(
-        list.stdout.contains("no guilds"),
+        list.stdout.contains("no communes"),
         "a failed join left a guild behind:\n{}",
         list.describe()
     );
@@ -1211,4 +1247,362 @@ fn networked_replies_and_mentions_propagate() {
         history.contains("answer for @bob"),
         "reply body did not propagate to B:\n{history}"
     );
+}
+
+#[test]
+fn search_presence_theme_and_attachments_work_through_the_cli() {
+    let _guard = serial();
+    let machine = Machine::new("e2e-cli-features", IP_A);
+    machine.create_guild("Features");
+    machine.send("Features", "general", "the quick brown fox");
+
+    // --- search -----------------------------------------------------------
+    let search = machine.ok(&["search", "Features", "quick"]);
+    assert!(
+        search.stdout.contains("quick brown fox"),
+        "search did not print the matching message:\n{}",
+        search.describe()
+    );
+    assert!(
+        search.stdout.contains("general"),
+        "search did not name the channel:\n{}",
+        search.describe()
+    );
+    let missing = machine.ok(&["search", "Features", "zebra"]);
+    assert!(
+        missing.stdout.contains("no matches"),
+        "an empty search should say so:\n{}",
+        missing.describe()
+    );
+
+    // --- attach, history and download ------------------------------------
+    let source = machine.path().join("note.txt");
+    std::fs::write(&source, b"attachment bytes\n").expect("write the attachment");
+    let source_arg = source.display().to_string();
+    let attach = machine.ok(&[
+        "attach",
+        "Features",
+        "general",
+        source_arg.as_str(),
+        "see this",
+    ]);
+    assert!(
+        attach.stdout.contains("sent ") && attach.stdout.contains("note.txt"),
+        "attach did not report the sent file:\n{}",
+        attach.describe()
+    );
+    let hash = attach
+        .stdout
+        .split_whitespace()
+        .last()
+        .expect("the attach output ends with a hash")
+        .to_string();
+    assert_eq!(hash.len(), 64, "attach printed {hash:?}, not a full hash");
+    let prefix = hash[..8].to_string();
+
+    let history = machine.history("Features", "general", 20);
+    assert!(
+        history.contains("see this") && history.contains("file: note.txt"),
+        "history did not show the attachment:\n{history}"
+    );
+    assert!(
+        history.contains(prefix.as_str()),
+        "history did not show the attachment id:\n{history}"
+    );
+
+    let target = machine.path().join("downloaded.txt");
+    let target_arg = target.display().to_string();
+    let download = machine.ok(&[
+        "download",
+        "Features",
+        prefix.as_str(),
+        "--out",
+        target_arg.as_str(),
+    ]);
+    assert!(
+        download.stdout.contains("saved note.txt"),
+        "download did not report the saved file:\n{}",
+        download.describe()
+    );
+    assert_eq!(
+        std::fs::read(&target).expect("read the downloaded file"),
+        b"attachment bytes\n"
+    );
+
+    let again = machine.run(&[
+        "download",
+        "Features",
+        prefix.as_str(),
+        "--out",
+        target_arg.as_str(),
+    ]);
+    assert!(
+        !again.status.success(),
+        "download must not overwrite an existing file:\n{}",
+        again.describe()
+    );
+
+    // The same file can also be named by its announced name or by the full
+    // hash, not just a prefix, and an existing target is refused either way.
+    let by_name = machine.path().join("by-name.txt");
+    let by_name_arg = by_name.display().to_string();
+    let download = machine.ok(&[
+        "download",
+        "Features",
+        "note.txt",
+        "--out",
+        by_name_arg.as_str(),
+    ]);
+    assert!(
+        download.stdout.contains("saved note.txt"),
+        "download by announced name did not work:\n{}",
+        download.describe()
+    );
+    let by_hash = machine.path().join("by-hash.txt");
+    let by_hash_arg = by_hash.display().to_string();
+    let download = machine.ok(&[
+        "download",
+        "Features",
+        hash.as_str(),
+        "--out",
+        by_hash_arg.as_str(),
+    ]);
+    assert!(
+        download.stdout.contains("saved note.txt"),
+        "download by full hash did not work:\n{}",
+        download.describe()
+    );
+    assert_eq!(
+        std::fs::read(&by_hash).expect("read the file saved by hash"),
+        b"attachment bytes\n"
+    );
+
+    // --- presence ---------------------------------------------------------
+    let presence = machine.ok(&["presence", "Features", "away"]);
+    assert!(
+        presence.stdout.contains("presence away"),
+        "presence did not report the new status:\n{}",
+        presence.describe()
+    );
+    // A short hold should announce the status, keep it up for the requested
+    // time and then clear it, all in one process.
+    let held = machine.ok(&["presence", "Features", "dnd", "--hold", "2"]);
+    assert!(
+        held.stdout.contains("presence dnd for 2s") && held.stdout.contains("presence offline"),
+        "a held presence did not announce and clear itself:\n{}",
+        held.describe()
+    );
+    let unknown = machine.run(&["presence", "Features", "sleepy"]);
+    assert!(
+        !unknown.status.success(),
+        "an unknown presence must be an error:\n{}",
+        unknown.describe()
+    );
+
+    // --- theme ------------------------------------------------------------
+    let theme_file = machine.path().join("theme.toml");
+    let set = Command::new(BIN)
+        .arg("--data-dir")
+        .arg(machine.path())
+        .args(["theme", "amber"])
+        .env("OVVC_THEME", &theme_file)
+        .output()
+        .expect("run ovvc theme amber");
+    assert!(
+        set.status.success(),
+        "theme amber failed:\n{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let written = std::fs::read_to_string(&theme_file).expect("read the theme file");
+    assert!(
+        written.contains("preset = \"amber\""),
+        "theme.toml does not select amber:\n{written}"
+    );
+    let list = Command::new(BIN)
+        .arg("--data-dir")
+        .arg(machine.path())
+        .args(["theme", "--list"])
+        .env("OVVC_THEME", &theme_file)
+        .output()
+        .expect("run ovvc theme --list");
+    let listing = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        listing.contains("* amber"),
+        "the chosen preset is not marked in the list:\n{listing}"
+    );
+}
+
+#[test]
+fn member_profiles_and_direct_messages_work_through_the_cli() {
+    let _guard = serial();
+    let mut pair = connect_pair("e2e-profiles-dms");
+    let a_author = pair.a.author_id();
+    let b_author = pair.b.author_id();
+    let a_short = &a_author[..8];
+    let b_short = &b_author[..8];
+
+    // `guild join` does not announce the joiner's roster membership by
+    // itself; the TUI names itself after `/join`, and the positional form of
+    // `profile` is the CLI equivalent. This is also the first real network
+    // check: A must learn both the name and the profile from B's signed
+    // events.
+    let b_profile = pair.b.ok(&["profile", &pair.guild, "bea", "--about", "peer person"]);
+    assert!(
+        b_profile.stdout.contains("display name set to bea")
+            && b_profile.stdout.contains("about 11 byte(s)"),
+        "B could not name and profile itself after joining:\n{}",
+        b_profile.describe()
+    );
+    let b_member = wait_for_cli(
+        &pair.a,
+        &["member", &pair.guild, b_short],
+        NET,
+        "peer person",
+    );
+    assert!(
+        b_member.contains("name:       bea") && b_member.contains("you:        no"),
+        "A did not render B's profile correctly:\n{b_member}"
+    );
+
+    // --- profile publishing and member lookup ----------------------------
+    let profile = pair.a.ok(&[
+        "profile",
+        &pair.guild,
+        "ada",
+        "--about",
+        "terminal person",
+        "--pronouns",
+        "she/her",
+        "--link",
+        "https://example.com",
+        "--link",
+        "https://second.example",
+    ]);
+    assert!(
+        profile.stdout.contains("display name set to ada"),
+        "profile did not set the display name:\n{}",
+        profile.describe()
+    );
+    assert!(
+        profile.stdout.contains("about 15 byte(s)") && profile.stdout.contains("2 link(s)"),
+        "profile did not report the saved fields:\n{}",
+        profile.describe()
+    );
+
+    let member = pair.a.ok(&["member", &pair.guild, a_short]);
+    for needle in [
+        "name:       ada",
+        "joined:     ",
+        "messages:   ",
+        "activity:   ",
+        "pronouns:   she/her",
+        "you:        yes",
+        "  terminal person",
+        "  https://example.com",
+        "  https://second.example",
+    ] {
+        assert!(
+            member.stdout.contains(needle),
+            "member output is missing {needle:?}:\n{}",
+            member.describe()
+        );
+    }
+
+    // B reads the same profile through the daemon once the signed profile
+    // event has synced over the real connection.
+    let member = wait_for_cli(
+        &pair.b,
+        &["member", &pair.guild, a_short],
+        NET,
+        "terminal person",
+    );
+    assert!(
+        member.contains("you:        no"),
+        "B rendered A's profile as its own:\n{member}"
+    );
+
+    let unknown = pair.a.run(&["member", &pair.guild, "nobody-here"]);
+    assert!(
+        !unknown.status.success() && unknown.stderr.contains("no member matches"),
+        "an unknown member must be an error:\n{}",
+        unknown.describe()
+    );
+
+    // --- direct messages --------------------------------------------------
+    let opened = pair.a.ok(&["dm", &pair.guild, "bea"]);
+    assert!(
+        opened.stdout.contains("opened direct message with"),
+        "A did not open a direct message:\n{}",
+        opened.describe()
+    );
+    let dm_id = field(&opened.stdout, "id: ")
+        .unwrap_or_else(|| panic!("no id in the dm output:\n{}", opened.describe()))
+        .to_string();
+    assert_eq!(dm_id.len(), 64, "dm printed {dm_id:?}, not a guild id");
+    let dm_short = &dm_id[..8];
+
+    let again = pair.a.ok(&["dm", &pair.guild, "bea"]);
+    assert!(
+        again.stdout.contains("already exists") && again.stdout.contains(&dm_id),
+        "reopening the same conversation did not reuse it:\n{}",
+        again.describe()
+    );
+
+    let dms = pair.a.ok(&["dms"]);
+    assert!(
+        dms.stdout.contains(dm_short) && dms.stdout.contains("dm:"),
+        "dms did not list the new conversation:\n{}",
+        dms.describe()
+    );
+
+    // B learns about the conversation from the announcement in the commune,
+    // then derives the same id when opening it.
+    let b_dms = wait_for_cli(&pair.b, &["dms"], NET, dm_short);
+    assert!(
+        b_dms.contains("dm:"),
+        "B's dms output has no peer name:\n{b_dms}"
+    );
+    // B knows the conversation from the announcement. Reopening it must not
+    // create a second founder; if the guild has not synced yet, the command
+    // reports it as existing and leaves the guild to the normal sync path.
+    let b_open = pair.b.ok(&["dm", &pair.guild, a_short]);
+    assert!(
+        b_open.stdout.contains("already exists") && b_open.stdout.contains(&dm_id),
+        "B derived a different direct-message id:\n{}",
+        b_open.describe()
+    );
+
+    // The DM guild itself is needed before B can send into its channel.
+    wait_for_cli(&pair.b, &["guild", "list"], NET, dm_short);
+
+    // A message in the DM is a normal signed event; both sides see it once
+    // the DM nodes sync.
+    let sent = pair.b.ok(&["send", dm_short, "general", "hello in dm"]);
+    assert!(
+        sent.stdout.contains("sent "),
+        "B could not send into the conversation:\n{}",
+        sent.describe()
+    );
+    wait_for_cli(
+        &pair.a,
+        &["history", dm_short, "general", "--limit", "20"],
+        NET,
+        "hello in dm",
+    );
+
+    let reply = pair.a.ok(&["send", dm_short, "general", "reply in dm"]);
+    assert!(
+        reply.stdout.contains("sent "),
+        "A could not reply in the conversation:\n{}",
+        reply.describe()
+    );
+    wait_for_cli(
+        &pair.b,
+        &["history", dm_short, "general", "--limit", "20"],
+        NET,
+        "reply in dm",
+    );
+
+    pair.a_chat.quit_and_wait();
+    pair.b_chat.quit_and_wait();
 }

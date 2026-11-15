@@ -4,7 +4,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ovvc_core::error::CoreError;
 use ovvc_core::model::{
-    ChannelId, EVENT_VERSION, EventBody, EventId, EventKind, GuildId, SignedEvent,
+    ChannelId, ChannelKind, EVENT_VERSION, EventBody, EventId, EventKind, GuildId, SignedEvent,
 };
 use ovvc_core::{Identity, Invite};
 
@@ -187,4 +187,175 @@ fn reply_and_mention_payloads_roundtrip_and_verify() {
     assert_ne!(plain.kind, kind);
     assert!(plain.kind.mentions().is_empty());
     assert_eq!(plain.kind.reply_to(), None);
+}
+
+#[test]
+fn attachment_metadata_roundtrips_and_verifies() {
+    let identity = Identity::from_seed([18u8; 32]);
+    let mentioned = Identity::from_seed([19u8; 32]).author_id();
+    let bytes = b"a small file";
+    let attachment = ovvc_core::Attachment {
+        hash: ovvc_core::hash_bytes(bytes),
+        size: bytes.len() as u64,
+        mime: "text/plain".to_string(),
+        name: "note.txt".to_string(),
+    };
+    let kind = EventKind::MessageV3 {
+        body: "see attached".to_string(),
+        reply_to: Some(EventId([20u8; 32])),
+        mentions: vec![mentioned],
+        attachments: vec![attachment.clone()],
+    };
+    let event = identity
+        .sign_body(EventBody {
+            version: EVENT_VERSION,
+            guild_id: GuildId([21u8; 32]),
+            channel_id: Some(ChannelId([22u8; 16])),
+            author: identity.author_id(),
+            seq: 1,
+            lamport: 1,
+            timestamp: 0,
+            prev: None,
+            kind: kind.clone(),
+        })
+        .unwrap();
+
+    let encoded = event.to_bytes().unwrap();
+    let decoded = SignedEvent::from_bytes(&encoded).unwrap();
+    assert_eq!(decoded.body.kind, kind);
+    assert!(decoded.body.kind.is_message());
+    assert_eq!(decoded.body.kind.message_body(), Some("see attached"));
+    assert_eq!(decoded.body.kind.mentions(), [mentioned]);
+    assert_eq!(decoded.body.kind.attachments(), [attachment]);
+    assert_eq!(decoded.to_bytes().unwrap(), encoded);
+    assert!(decoded.verify().is_ok());
+
+    // Only a V3 message announces files; older kinds answer with an empty
+    // slice rather than making every caller special-case them.
+    let plain = EventKind::Message {
+        body: "no files".to_string(),
+    };
+    assert!(plain.attachments().is_empty());
+}
+
+/// Channel organisation events must roundtrip byte-for-byte and verify, so a
+/// peer running the previous binary can store them as `Unknown` and a peer
+/// running this one applies them.
+#[test]
+fn channel_organisation_events_roundtrip_and_verify() {
+    let identity = Identity::from_seed([21u8; 32]);
+    let guild = GuildId([22u8; 32]);
+    let channel = ChannelId([23u8; 16]);
+    let category = ChannelId([24u8; 16]);
+    let kinds = [
+        EventKind::CategoryCreated {
+            name: "projects".to_string(),
+        },
+        EventKind::ChannelCreatedV2 {
+            name: "standup".to_string(),
+            kind: ChannelKind::Voice,
+            parent: Some(category),
+        },
+        EventKind::ChannelRenamed {
+            target: channel,
+            name: "daily-standup".to_string(),
+        },
+        EventKind::ChannelMoved {
+            target: channel,
+            parent: Some(category),
+        },
+    ];
+    for (index, kind) in kinds.into_iter().enumerate() {
+        let body = EventBody {
+            version: EVENT_VERSION,
+            guild_id: guild,
+            channel_id: Some(channel),
+            author: identity.author_id(),
+            seq: index as u64,
+            lamport: index as u64 + 1,
+            timestamp: 0,
+            prev: (index > 0).then_some(EventId([25u8; 32])),
+            kind: kind.clone(),
+        };
+        let event = identity.sign_body(body).unwrap();
+        let bytes = event.to_bytes().unwrap();
+        let decoded = SignedEvent::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.body.kind, kind);
+        assert_eq!(decoded.to_bytes().unwrap(), bytes);
+        assert!(decoded.verify().is_ok());
+    }
+
+    assert_eq!(ChannelKind::from_name("voice"), Some(ChannelKind::Voice));
+    assert_eq!(ChannelKind::from_name("Forum"), Some(ChannelKind::Forum));
+    assert_eq!(ChannelKind::from_name("nope"), None);
+    assert!(ChannelKind::Announcement.is_textual());
+    assert!(!ChannelKind::Forum.is_textual());
+}
+
+/// The direct-message guild id has to be identical on both sides, so argument
+/// order must not matter, and two different pairs must not collide in
+/// practice. The pinned vector catches an accidental change to the domain
+/// separator or the sort order, which would silently split existing DMs into
+/// two guilds.
+#[test]
+fn direct_guild_id_is_order_independent_stable_and_pair_specific() {
+    use ovvc_core::direct_guild_id;
+
+    let alice = Identity::from_seed([1u8; 32]).author_id();
+    let bob = Identity::from_seed([2u8; 32]).author_id();
+    let carol = Identity::from_seed([3u8; 32]).author_id();
+
+    assert_eq!(direct_guild_id(&alice, &bob), direct_guild_id(&bob, &alice));
+    assert_ne!(direct_guild_id(&alice, &bob), direct_guild_id(&alice, &carol));
+    assert_ne!(direct_guild_id(&alice, &bob), direct_guild_id(&bob, &carol));
+    assert_ne!(direct_guild_id(&alice, &alice), direct_guild_id(&alice, &bob));
+
+    assert_eq!(
+        direct_guild_id(&alice, &bob).to_hex(),
+        "b7dcbc6e7c704c0542a7ad26533eaa29fb707b6829ee98475b646f54179aac13"
+    );
+}
+
+/// The two new event kinds use the tagged version-2 envelope, so they must
+/// round-trip byte-for-byte and verify like every existing kind.
+#[test]
+fn profile_and_direct_message_events_roundtrip_and_verify() {
+    let identity = Identity::from_seed([11u8; 32]);
+    let peer = Identity::from_seed([12u8; 32]).author_id();
+    let kinds = vec![
+        EventKind::MemberProfileUpdated {
+            about: "builds things".to_string(),
+            pronouns: "they/them".to_string(),
+            links: vec!["https://example.com".to_string()],
+        },
+        EventKind::DirectMessageOpened {
+            peer,
+            dm: direct_guild_id_for_test(&identity.author_id(), &peer),
+        },
+    ];
+
+    for (index, kind) in kinds.into_iter().enumerate() {
+        let event = identity
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id: GuildId([13u8; 32]),
+                channel_id: Some(ChannelId([14u8; 16])),
+                author: identity.author_id(),
+                seq: index as u64,
+                lamport: index as u64 + 1,
+                timestamp: 0,
+                prev: (index > 0).then_some(EventId([15u8; 32])),
+                kind: kind.clone(),
+            })
+            .unwrap();
+        let bytes = event.to_bytes().unwrap();
+        let decoded = SignedEvent::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.body.kind, kind);
+        assert_eq!(decoded.to_bytes().unwrap(), bytes);
+        assert!(decoded.verify().is_ok());
+    }
+}
+
+fn direct_guild_id_for_test(a: &ovvc_core::AuthorId, b: &ovvc_core::AuthorId) -> GuildId {
+    ovvc_core::direct_guild_id(a, b)
 }

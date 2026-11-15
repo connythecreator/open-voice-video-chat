@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,11 +7,21 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use directories::ProjectDirs;
 use ovvc_client::{
-    AuthorId, ChannelId, ChannelMeta, ClientEvent, EventKind, GuildId, GuildMeta, Invite,
-    Multiaddr, NetworkOptions, SignedEvent, TimelineEntry, parse_mentions, peer_id_for_author,
-    timeline,
+    Attachment, AttachmentId, AuthorId, ChannelId, ChannelKind, ChannelMeta, ClientEvent,
+    EventKind, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES,
+    MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberProfile,
+    Multiaddr, NetworkOptions, SignedEvent, TimelineEntry, direct_guild_id, hash_bytes, human_size,
+    parse_mentions, peer_id_for_author, timeline,
 };
+use ovvc_config::{
+    Config, ConfigLayer, ConfigPaths, LoadedConfig, Overrides, init as config_init,
+    load as config_load,
+};
+use ovvc_control::{CallTopology, PresenceStatus, VoiceMember, VoiceMemberState, VoiceSnapshot};
+use ovvc_ipc::{VoiceAudioStats, default_socket_path, read_daemon_info};
 use ovvc_remote::{ConnectOptions, RemoteClient};
+use ovvc_theme::{Preset, Theme};
+use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -75,6 +86,14 @@ struct Cli {
     #[arg(long, global = true, env = "OVVC_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
+    /// Read configuration from this file instead of the user config file.
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
+
+    /// Apply this named profile from <config-dir>/profiles.
+    #[arg(long, global = true, env = "OVVC_PROFILE", value_name = "NAME")]
+    profile: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -83,9 +102,21 @@ struct Cli {
 enum Command {
     /// Create the local identity and data directory.
     Init,
+    /// Show, validate or create the layered configuration.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Run local health checks.
+    Doctor {
+        /// Print a stable JSON object instead of the check lines.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the local identity.
     Id,
-    /// Manage guilds.
+    /// Manage communes.
+    #[command(visible_alias = "commune")]
     Guild {
         #[command(subcommand)]
         command: GuildCommand,
@@ -125,9 +156,33 @@ enum Command {
         channel: String,
         target: String,
     },
-    /// Set the display name other members see for you in a guild.
-    Profile { guild: String, name: String },
-    /// Leave a guild's roster; local history stays on disk.
+    /// Show one member's profile, counts and activity.
+    Member {
+        guild: String,
+        /// Display name, full author id, or a unique prefix.
+        member: String,
+    },
+    /// Set the display name other members see for you in a commune, and
+    /// optionally the rest of your profile.
+    Profile {
+        guild: String,
+        name: String,
+        /// About text, one paragraph; an empty value clears it.
+        #[arg(long, value_name = "TEXT")]
+        about: Option<String>,
+        /// Pronouns; an empty value clears them.
+        #[arg(long, value_name = "TEXT")]
+        pronouns: Option<String>,
+        /// An http(s) link. Repeatable, up to five; omit to keep the current
+        /// links.
+        #[arg(long = "link", value_name = "URL")]
+        link: Vec<String>,
+    },
+    /// Open or reuse a direct conversation with a commune member.
+    Dm { guild: String, member: String },
+    /// List direct conversations.
+    Dms,
+    /// Leave a commune's roster; local history stays on disk.
     Leave { guild: String },
     /// Show recent messages in a channel.
     History {
@@ -135,6 +190,63 @@ enum Command {
         channel: String,
         #[arg(short, long, default_value_t = 50)]
         limit: usize,
+    },
+    /// Search a commune's message history.
+    Search {
+        guild: String,
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Set your presence in a commune. Presence expires after 60 seconds unless
+    /// something keeps refreshing it, so --hold stays online for a while.
+    Presence {
+        guild: String,
+        /// online, away, dnd or offline.
+        status: String,
+        /// Keep refreshing for this many seconds, up to an hour. 0 sets it once.
+        #[arg(long, default_value_t = 0)]
+        hold: u64,
+    },
+    /// Join a voice call, change your call flags, or read the call state.
+    ///
+    /// Voice runs through the daemon's control session, so the commune must
+    /// have a live control session and the selected channel must be a voice
+    /// channel. The daemon owns the audio device; `voice status` also prints
+    /// the local audio counters when one is running.
+    Voice {
+        guild: String,
+        #[command(subcommand)]
+        command: VoiceCommand,
+    },
+    /// Show or choose the theme preset written to theme.toml.
+    Theme {
+        /// phosphor, amber, ice or paper. Omit to print the current setting.
+        preset: Option<String>,
+        #[arg(long)]
+        list: bool,
+    },
+    /// Send a file as an attachment.
+    Attach {
+        guild: String,
+        channel: String,
+        path: PathBuf,
+        #[arg(num_args = 0..)]
+        caption: Vec<String>,
+    },
+    /// Fetch an attachment into the local filesystem.
+    Download {
+        guild: String,
+        /// Attachment id hex, an id prefix, or the file name shown in history.
+        attachment: String,
+        /// Channel to resolve a prefix or name in. Defaults to every channel.
+        #[arg(long)]
+        channel: Option<String>,
+        /// Where to write the file. Defaults to its announced name in the
+        /// current directory.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
     },
     /// Open a chat session. Add --listen/--dial for peer-to-peer mode.
     Chat {
@@ -162,14 +274,79 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Print the system, user and profiles paths and whether they exist.
+    Path,
+    /// Load the layered configuration and print it with its provenance.
+    Show {
+        /// Print the effective configuration as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Load and validate every layer, naming each source.
+    Validate,
+    /// Write a default configuration file.
+    Init {
+        /// Replace an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print only values that differ from the built-in defaults.
+    Diff,
+}
+
+#[derive(Debug, Subcommand)]
+enum VoiceCommand {
+    /// Join the call on a voice channel.
+    Join {
+        /// Voice channel name, full channel id, or a unique prefix.
+        channel: String,
+    },
+    /// Leave the call on a voice channel.
+    Leave {
+        /// Voice channel name, full channel id, or a unique prefix.
+        channel: String,
+    },
+    /// Mute or unmute yourself in a call.
+    Mute {
+        /// Voice channel name, full channel id, or a unique prefix.
+        channel: String,
+        /// on/true mutes, off/false unmutes.
+        #[arg(value_name = "on|off", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new())]
+        on: bool,
+    },
+    /// Deafen or undeafen yourself in a call.
+    Deafen {
+        /// Voice channel name, full channel id, or a unique prefix.
+        channel: String,
+        /// on/true deafens, off/false undeafens.
+        #[arg(value_name = "on|off", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new())]
+        on: bool,
+    },
+    /// Turn push-to-talk on or off in a call.
+    Ptt {
+        /// Voice channel name, full channel id, or a unique prefix.
+        channel: String,
+        /// on/true enables push-to-talk, off/false disables it.
+        #[arg(value_name = "on|off", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new())]
+        on: bool,
+    },
+    /// Show members, topology, coordinators and audio counters.
+    Status {
+        /// Voice channel name, full channel id, or a unique prefix.
+        channel: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum GuildCommand {
-    /// Create a guild with a default #general channel.
+    /// Create a commune with a default #general channel.
     Create { name: String },
-    /// List local guilds.
+    /// List local communes.
     List,
-    /// Show guild details.
+    /// Show commune details.
     Show { guild: String },
-    /// Create a signed invite for a guild.
+    /// Create a signed invite for a commune.
     Invite {
         guild: String,
         /// Peer multiaddr to include in the invite. Repeatable.
@@ -179,15 +356,15 @@ enum GuildCommand {
         #[arg(long)]
         expires_in: Option<u64>,
     },
-    /// Join an existing guild using a signed invite.
+    /// Join an existing commune using a signed invite.
     Join { invite: String },
 }
 
 #[derive(Debug, Subcommand)]
 enum ChannelCommand {
-    /// Create a channel in a guild.
+    /// Create a channel in a commune.
     Create { guild: String, name: String },
-    /// List channels in a guild.
+    /// List channels in a commune.
     List { guild: String },
 }
 
@@ -200,12 +377,39 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let data_dir = resolve_data_dir(&cli)?;
+    let globals = Globals {
+        data_dir: cli.data_dir,
+        config: cli.config,
+        profile: cli.profile,
+    };
 
     match cli.command {
-        Command::Init => init(&data_dir),
+        Command::Config { command } => config_command(&globals, command),
+        Command::Doctor { json } => doctor_command(&globals, json),
+        command => {
+            // Load once, then reuse the configuration for the whole command,
+            // so every subcommand sees the same data directory and socket.
+            let loaded = load_effective_config(&globals)?;
+            let data_dir = resolve_data_dir(&globals, &loaded.config)?;
+            let session = Session::new(
+                data_dir,
+                &loaded.config,
+                globals.config.clone(),
+                globals.profile.clone(),
+            );
+            run_command(&session, command)
+        }
+    }
+}
+
+fn run_command(session: &Session, command: Command) -> Result<()> {
+    match command {
+        Command::Config { .. } | Command::Doctor { .. } => {
+            bail!("configuration commands are handled before the configuration is loaded")
+        }
+        Command::Init => init(session),
         Command::Id => {
-            let client = open_client(&data_dir)?;
+            let client = session.open()?;
             outln!("{}", client.public_key_hex());
             outln!("short: {}", client.author_id().short());
             if let Some(peer) = peer_id_for_author(client.author_id()) {
@@ -213,14 +417,14 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Command::Guild { command } => guild_command(&data_dir, command),
-        Command::Channel { command } => channel_command(&data_dir, command),
+        Command::Guild { command } => guild_command(session, command),
+        Command::Channel { command } => channel_command(session, command),
         Command::Send {
             guild,
             channel,
             message,
         } => {
-            let client = open_client(&data_dir)?;
+            let client = session.open()?;
             let guild = client.find_guild(&guild)?;
             let channel = client.find_channel(guild.id, &channel)?;
             let body = message.join(" ");
@@ -235,7 +439,7 @@ fn run() -> Result<()> {
             target,
             message,
         } => {
-            let client = open_client(&data_dir)?;
+            let client = session.open()?;
             let guild = client.find_guild(&guild)?;
             let channel = client.find_channel(guild.id, &channel)?;
             let target = resolve_message(&client, guild.id, channel.id, &target)?;
@@ -257,7 +461,7 @@ fn run() -> Result<()> {
             target,
             message,
         } => {
-            let client = open_client(&data_dir)?;
+            let client = session.open()?;
             let guild = client.find_guild(&guild)?;
             let channel = client.find_channel(guild.id, &channel)?;
             let target = resolve_message(&client, guild.id, channel.id, &target)?;
@@ -271,7 +475,7 @@ fn run() -> Result<()> {
             channel,
             target,
         } => {
-            let client = open_client(&data_dir)?;
+            let client = session.open()?;
             let guild = client.find_guild(&guild)?;
             let channel = client.find_channel(guild.id, &channel)?;
             let target = resolve_message(&client, guild.id, channel.id, &target)?;
@@ -279,18 +483,138 @@ fn run() -> Result<()> {
             outln!("deleted {}", target.id()?);
             Ok(())
         }
-        Command::Profile { guild, name } => {
-            let client = open_client(&data_dir)?;
+        Command::Member { guild, member } => {
+            let client = session.open()?;
             let guild = client.find_guild(&guild)?;
+            let author = resolve_member(&client, guild.id, &member)?;
+            let profile = client.member_profile(guild.id, author)?;
+            for line in profile_lines(&profile, client.author_id()) {
+                outln!("{line}");
+            }
+            Ok(())
+        }
+        Command::Profile {
+            guild,
+            name,
+            about,
+            pronouns,
+            link,
+        } => {
+            let client = session.open()?;
+            let guild = client.find_guild(&guild)?;
+            let touched = about.is_some() || pronouns.is_some() || !link.is_empty();
+            // A member that has just joined may not be on the local roster
+            // yet. Naming them is the event that adds the row, so the existing
+            // positional-only form must not require a profile first. With
+            // flags, missing fields inherit from the current profile when one
+            // exists and stay empty otherwise.
+            let current = if touched {
+                client.member_profile(guild.id, client.author_id()).ok()
+            } else {
+                None
+            };
+            let about = about.unwrap_or_else(|| {
+                current
+                    .as_ref()
+                    .map(|profile| profile.about.clone())
+                    .unwrap_or_default()
+            });
+            let pronouns = pronouns.unwrap_or_else(|| {
+                current
+                    .as_ref()
+                    .map(|profile| profile.pronouns.clone())
+                    .unwrap_or_default()
+            });
+            let links = if link.is_empty() {
+                current.map(|profile| profile.links).unwrap_or_default()
+            } else {
+                link
+            };
+            // Validate the complete profile before the first write, so a bad
+            // flag cannot leave the display name changed and the profile not.
+            if touched {
+                validate_profile_fields(&about, &pronouns, &links)?;
+            }
             client.set_display_name(guild.id, &name)?;
             outln!("display name set to {}", safe(&name));
+            if touched {
+                client.set_profile(guild.id, &about, &pronouns, &links)?;
+                outln!(
+                    "profile updated: about {} byte(s), pronouns {}, {} link(s)",
+                    about.len(),
+                    if pronouns.is_empty() {
+                        "none".to_string()
+                    } else {
+                        safe(&pronouns)
+                    },
+                    links.len()
+                );
+            }
+            Ok(())
+        }
+        Command::Dm { guild, member } => {
+            let client = session.open()?;
+            let guild = client.find_guild(&guild)?;
+            let peer = resolve_member(&client, guild.id, &member)?;
+            if peer == client.author_id() {
+                bail!("cannot open a direct message with yourself");
+            }
+            let peer_name = member_name(&client, guild.id, peer)?;
+            let dm_id = direct_guild_id(&client.author_id(), &peer);
+            // `open_direct_message` is idempotent, but checking first lets the
+            // command say plainly that it reused the conversation.
+            if let Some(existing) = client.get_guild(dm_id)? {
+                outln!("direct message with {} already exists", safe(&peer_name));
+                outln!("id: {}", existing.id);
+                outln!("name: {}", safe(&existing.name));
+                return Ok(());
+            }
+            // The other side may have opened this conversation already: its
+            // announcement is in the commune, but the deterministic DM guild
+            // itself has not synced yet. Treat it as existing and leave the
+            // guild to the normal sync path. Calling `open_direct_message`
+            // here would create a second founder for the same id.
+            if let Some(existing) = client
+                .list_direct_messages()?
+                .into_iter()
+                .find(|conversation| conversation.guild.id == dm_id)
+            {
+                outln!(
+                    "direct message with {} already exists",
+                    safe(&existing.peer.display_name)
+                );
+                outln!("id: {}", dm_id);
+                outln!("name: {}", safe(&existing.guild.name));
+                return Ok(());
+            }
+            let dm = client.open_direct_message(guild.id, peer)?;
+            outln!("opened direct message with {}", safe(&peer_name));
+            outln!("id: {}", dm.id);
+            outln!("name: {}", safe(&dm.name));
+            Ok(())
+        }
+        Command::Dms => {
+            let client = session.open()?;
+            let conversations = client.list_direct_messages()?;
+            if conversations.is_empty() {
+                outln!("no direct messages");
+                return Ok(());
+            }
+            for conversation in conversations {
+                outln!(
+                    "{}  dm:{}  <{}>",
+                    conversation.guild.id.short(),
+                    safe(&conversation.peer.display_name),
+                    conversation.peer.author.short()
+                );
+            }
             Ok(())
         }
         Command::Leave { guild } => {
-            let client = open_client(&data_dir)?;
+            let client = session.open()?;
             let guild = client.find_guild(&guild)?;
             client.leave_guild(guild.id)?;
-            outln!("left guild {}", guild.id.short());
+            outln!("left commune {}", guild.id.short());
             Ok(())
         }
         Command::History {
@@ -298,10 +622,214 @@ fn run() -> Result<()> {
             channel,
             limit,
         } => {
-            let client = open_client(&data_dir)?;
+            let client = session.open()?;
             let guild = client.find_guild(&guild)?;
             let channel = client.find_channel(guild.id, &channel)?;
             print_history(&client, guild.id, channel.id, limit)
+        }
+        Command::Search {
+            guild,
+            query,
+            limit,
+        } => {
+            let client = session.open()?;
+            let guild = client.find_guild(&guild)?;
+            let query = query.join(" ");
+            let hits = client.search(guild.id, &query, limit)?;
+            if hits.is_empty() {
+                outln!("no matches");
+                return Ok(());
+            }
+            let channels = client.list_channel_views(guild.id)?;
+            for hit in &hits {
+                let channel = channels
+                    .iter()
+                    .find(|channel| channel.id == hit.channel_id)
+                    .map(|channel| format!("{}{}", channel.kind.glyph(), safe(&channel.name)))
+                    .unwrap_or_else(|| hit.channel_id.short());
+                outln!(
+                    "{}  {}  <{}>  {}",
+                    message_id(&hit.event),
+                    channel,
+                    hit.event.body.author.short(),
+                    safe(&preview(&hit.body, 120))
+                );
+            }
+            Ok(())
+        }
+        Command::Presence {
+            guild,
+            status,
+            hold,
+        } => {
+            let client = session.open()?;
+            let guild = client.find_guild(&guild)?;
+            let Some(status) = presence_from_name(&status) else {
+                bail!("unknown presence {status:?}; try online, away, dnd or offline");
+            };
+            client.set_presence(guild.id, status)?;
+            if hold == 0 || status == PresenceStatus::Offline {
+                outln!(
+                    "presence {} (visible for up to 60 seconds unless refreshed)",
+                    presence_name(status)
+                );
+                return Ok(());
+            }
+            outln!(
+                "presence {} for {}s; ctrl-c stops refreshing",
+                presence_name(status),
+                hold.min(MAX_PRESENCE_HOLD_SECS)
+            );
+            if hold > MAX_PRESENCE_HOLD_SECS {
+                outln!(
+                    "  holding for at most {}s, the longest refresh this command supports",
+                    MAX_PRESENCE_HOLD_SECS
+                );
+            }
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(hold.min(MAX_PRESENCE_HOLD_SECS));
+            let mut refresh_error = None;
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_secs(20)));
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                if let Err(error) = client.set_presence(guild.id, status) {
+                    refresh_error = Some(error);
+                    break;
+                }
+            }
+            // The frame expires on its own after a minute, but clearing it now
+            // means a peer does not show this author online after the hold ran
+            // out. That matters most after a failed refresh, when the frame is
+            // the only thing still saying otherwise.
+            let cleared = client.set_presence(guild.id, PresenceStatus::Offline);
+            if let Some(error) = refresh_error {
+                return Err(anyhow::Error::new(error).context("refreshing presence"));
+            }
+            cleared.context("clearing presence")?;
+            outln!("presence offline");
+            Ok(())
+        }
+        Command::Voice { guild, command } => voice_command(session, &guild, command),
+        Command::Theme { preset, list } => theme_command(preset, list),
+        Command::Attach {
+            guild,
+            channel,
+            path,
+            caption,
+        } => {
+            let client = session.open()?;
+            let guild = client.find_guild(&guild)?;
+            let channel = client.find_channel(guild.id, &channel)?;
+            let metadata =
+                std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?;
+            if !metadata.is_file() {
+                bail!("{} is not a regular file", path.display());
+            }
+            if metadata.len() > MAX_ATTACHMENT_BYTES {
+                bail!(
+                    "{} is {}, over the {} limit",
+                    path.display(),
+                    human_size(metadata.len()),
+                    human_size(MAX_ATTACHMENT_BYTES)
+                );
+            }
+            let bytes =
+                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+                bail!(
+                    "{} grew past the {} limit while it was being read",
+                    path.display(),
+                    human_size(MAX_ATTACHMENT_BYTES)
+                );
+            }
+            let attachment = ovvc_core::attachment_for_file(&path, &bytes)?;
+            let stored = client.put_blob(&bytes)?;
+            if stored != attachment.hash {
+                bail!(
+                    "the daemon stored the file as {stored}, expected {}",
+                    attachment.hash
+                );
+            }
+            let body = caption.join(" ");
+            let mentions = mentions_for(&client, guild.id, &body)?;
+            let event = client.post_message_rich(
+                guild.id,
+                channel.id,
+                &body,
+                None,
+                &mentions,
+                std::slice::from_ref(&attachment),
+            )?;
+            outln!("sent {} with {}", event.id()?, safe(&attachment.name));
+            outln!(
+                "  {}  {}  {}",
+                human_size(attachment.size),
+                attachment.mime,
+                attachment.hash
+            );
+            Ok(())
+        }
+        Command::Download {
+            guild,
+            attachment,
+            channel,
+            out,
+        } => {
+            let client = session.open()?;
+            let guild = client.find_guild(&guild)?;
+            let attachment =
+                resolve_attachment(&client, guild.id, &attachment, channel.as_deref())?;
+            let bytes = client.fetch_blob(guild.id, attachment.hash)?;
+            if hash_bytes(&bytes) != attachment.hash {
+                bail!(
+                    "the bytes the daemon returned do not match {}",
+                    attachment.hash
+                );
+            }
+            let target = out.unwrap_or_else(|| PathBuf::from(safe_download_name(&attachment.name)));
+            if let Some(parent) = target.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            // `create_new` refuses an existing file and creates the new one in
+            // the same step, so two downloads racing for one name cannot both
+            // win, and a partial write is removed instead of looking complete.
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    bail!(
+                        "{} already exists; pass --out to write somewhere else",
+                        target.display()
+                    );
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("creating {}", target.display()));
+                }
+            };
+            if let Err(error) = file.write_all(&bytes) {
+                drop(file);
+                let _ = std::fs::remove_file(&target);
+                return Err(error).with_context(|| format!("writing {}", target.display()));
+            }
+            outln!(
+                "saved {} ({}) to {}",
+                safe(&attachment.name),
+                human_size(bytes.len() as u64),
+                target.display()
+            );
+            Ok(())
         }
         Command::Chat {
             guild,
@@ -313,7 +841,7 @@ fn run() -> Result<()> {
             natpmp,
             relay,
         } => {
-            let client = open_client(&data_dir)?;
+            let client = session.open()?;
             let guild = client.find_guild(&guild)?;
             let channel = match channel {
                 Some(channel) => client.find_channel(guild.id, &channel)?,
@@ -356,12 +884,12 @@ fn run() -> Result<()> {
     }
 }
 
-fn guild_command(data_dir: &Path, command: GuildCommand) -> Result<()> {
-    let client = open_client(data_dir)?;
+fn guild_command(session: &Session, command: GuildCommand) -> Result<()> {
+    let client = session.open()?;
     match command {
         GuildCommand::Create { name } => {
             let guild = client.create_guild(&name)?;
-            outln!("created guild {}", guild.id);
+            outln!("created commune {}", guild.id);
             outln!("name: {}", safe(&guild.name));
             for channel in client.list_channels(guild.id)? {
                 outln!("default channel: #{} ({})", safe(&channel.name), channel.id);
@@ -371,7 +899,7 @@ fn guild_command(data_dir: &Path, command: GuildCommand) -> Result<()> {
         GuildCommand::List => {
             let guilds = client.list_guilds()?;
             if guilds.is_empty() {
-                outln!("no guilds");
+                outln!("no communes");
                 return Ok(());
             }
             for guild in guilds {
@@ -404,7 +932,7 @@ fn guild_command(data_dir: &Path, command: GuildCommand) -> Result<()> {
         GuildCommand::Join { invite } => {
             let invite = Invite::decode(&invite)?;
             let guild = client.join_guild(&invite, NetworkOptions::default())?;
-            outln!("joined guild {} ({})", safe(&guild.name), guild.id);
+            outln!("joined commune {} ({})", safe(&guild.name), guild.id);
             for channel in client.list_channels(guild.id)? {
                 outln!("#{}  {}", safe(&channel.name), channel.id);
             }
@@ -413,8 +941,8 @@ fn guild_command(data_dir: &Path, command: GuildCommand) -> Result<()> {
     }
 }
 
-fn channel_command(data_dir: &Path, command: ChannelCommand) -> Result<()> {
-    let client = open_client(data_dir)?;
+fn channel_command(session: &Session, command: ChannelCommand) -> Result<()> {
+    let client = session.open()?;
     match command {
         ChannelCommand::Create { guild, name } => {
             let guild = client.find_guild(&guild)?;
@@ -429,26 +957,79 @@ fn channel_command(data_dir: &Path, command: ChannelCommand) -> Result<()> {
     }
 }
 
-fn init(data_dir: &Path) -> Result<()> {
-    let existed = data_dir.join("identity.key").exists();
-    // The daemon creates the identity when it opens a fresh data directory.
-    // The CLI never opens the store itself, so `init` starts (or joins) the
-    // daemon and reads the identity back over the socket.
-    let client = RemoteClient::attach(data_dir, ConnectOptions::default())
-        .with_context(|| format!("initializing data directory {}", data_dir.display()))?;
-
-    if existed {
-        outln!("already initialized");
-    } else {
-        outln!("initialized ovvc");
-    }
-    outln!("data: {}", data_dir.display());
-    outln!("identity: {}", client.public_key_hex());
-    Ok(())
+/// The global arguments shared by every command.
+struct Globals {
+    data_dir: Option<PathBuf>,
+    config: Option<PathBuf>,
+    profile: Option<String>,
 }
 
-fn resolve_data_dir(cli: &Cli) -> Result<PathBuf> {
-    if let Some(path) = &cli.data_dir {
+impl Globals {
+    fn paths(&self) -> Result<ConfigPaths> {
+        ConfigPaths::discover().context("locating configuration")
+    }
+
+    fn overrides(&self) -> Overrides {
+        Overrides {
+            config: self.config.clone(),
+            profile: self.profile.clone(),
+            data_dir: self.data_dir.clone(),
+            socket: None,
+            theme: None,
+        }
+    }
+}
+
+/// Everything a command needs to reach the daemon.
+struct Session {
+    data_dir: PathBuf,
+    connect: ConnectOptions,
+}
+
+impl Session {
+    fn new(
+        data_dir: PathBuf,
+        config: &Config,
+        config_path: Option<PathBuf>,
+        profile: Option<String>,
+    ) -> Self {
+        let connect = ConnectOptions {
+            socket: config.socket.clone(),
+            // A daemon this command starts must read the same layered
+            // configuration and profile the command itself did, otherwise
+            // `--config` would silently stop applying once the daemon is
+            // running.
+            config: config_path,
+            profile,
+            ..ConnectOptions::default()
+        };
+        Self { data_dir, connect }
+    }
+
+    fn open(&self) -> Result<RemoteClient> {
+        let path = self.data_dir.join("identity.key");
+        if !path.exists() {
+            bail!(
+                "identity not found; run `ovvc --data-dir {} init`",
+                self.data_dir.display()
+            );
+        }
+        RemoteClient::attach(&self.data_dir, self.connect.clone())
+            .context("attaching to the local daemon")
+    }
+}
+
+fn load_effective_config(globals: &Globals) -> Result<LoadedConfig> {
+    let paths = globals.paths()?;
+    config_load(&paths, globals.overrides()).context("loading configuration")
+}
+
+/// CLI --data-dir, then the configuration, then the per-user default.
+fn resolve_data_dir(globals: &Globals, config: &Config) -> Result<PathBuf> {
+    if let Some(path) = &globals.data_dir {
+        return Ok(path.clone());
+    }
+    if let Some(path) = &config.data_dir {
         return Ok(path.clone());
     }
     ProjectDirs::from("org", "ovvc", "ovvc")
@@ -456,16 +1037,562 @@ fn resolve_data_dir(cli: &Cli) -> Result<PathBuf> {
         .context("could not determine a data directory; pass --data-dir")
 }
 
-fn open_client(data_dir: &Path) -> Result<RemoteClient> {
-    let path = data_dir.join("identity.key");
-    if !path.exists() {
-        bail!(
-            "identity not found; run `ovvc --data-dir {} init`",
-            data_dir.display()
+fn init(session: &Session) -> Result<()> {
+    let existed = session.data_dir.join("identity.key").exists();
+    // The daemon creates the identity when it opens a fresh data directory.
+    // The CLI never opens the store itself, so `init` starts (or joins) the
+    // daemon and reads the identity back over the socket.
+    let client = RemoteClient::attach(&session.data_dir, session.connect.clone())
+        .with_context(|| format!("initializing data directory {}", session.data_dir.display()))?;
+
+    if existed {
+        outln!("already initialized");
+    } else {
+        outln!("initialized ovvc");
+    }
+    outln!("data: {}", session.data_dir.display());
+    outln!("identity: {}", client.public_key_hex());
+    Ok(())
+}
+
+fn presence(exists: bool) -> &'static str {
+    if exists { "present" } else { "missing" }
+}
+
+fn layer_name(layer: ConfigLayer) -> &'static str {
+    match layer {
+        ConfigLayer::System => "system",
+        ConfigLayer::User => "user",
+        ConfigLayer::Profile => "profile",
+        ConfigLayer::Explicit => "explicit",
+    }
+}
+
+fn profile_chain(chain: &[String]) -> String {
+    if chain.is_empty() {
+        "default".to_string()
+    } else {
+        chain.join(" -> ")
+    }
+}
+
+fn print_sources(sources: &[ovvc_config::ConfigSource]) {
+    outln!("sources:");
+    for source in sources {
+        outln!(
+            "  {:<8} {} ({})",
+            layer_name(source.layer),
+            source.path.display(),
+            presence(source.present)
         );
     }
-    RemoteClient::attach(data_dir, ConnectOptions::default())
-        .context("attaching to the local daemon")
+}
+
+fn config_command(globals: &Globals, command: ConfigCommand) -> Result<()> {
+    match command {
+        ConfigCommand::Path => config_path(globals),
+        ConfigCommand::Show { json } => config_show(globals, json),
+        ConfigCommand::Validate => config_validate(globals),
+        ConfigCommand::Init { force } => config_write(globals, force),
+        ConfigCommand::Diff => config_diff(globals),
+    }
+}
+
+fn config_path(globals: &Globals) -> Result<()> {
+    let paths = globals.paths()?;
+    outln!(
+        "system:   {} ({})",
+        paths.system.display(),
+        presence(paths.system.is_file())
+    );
+    if let Some(explicit) = &globals.config {
+        outln!(
+            "explicit: {} ({})",
+            explicit.display(),
+            presence(explicit.is_file())
+        );
+    }
+    outln!(
+        "user:     {} ({})",
+        paths.user.display(),
+        presence(paths.user.is_file())
+    );
+    outln!(
+        "profiles: {} ({})",
+        paths.profiles.display(),
+        presence(paths.profiles.is_dir())
+    );
+    Ok(())
+}
+
+fn config_show(globals: &Globals, json: bool) -> Result<()> {
+    let loaded = load_effective_config(globals)?;
+    if json {
+        outln!(
+            "{}",
+            serde_json::to_string_pretty(&loaded.config)
+                .context("rendering the configuration as JSON")?
+        );
+        return Ok(());
+    }
+    outp!("{}", loaded.config.to_toml()?);
+    outln!();
+    print_sources(&loaded.sources);
+    outln!("profile chain: {}", profile_chain(&loaded.profile_chain));
+    Ok(())
+}
+
+fn config_validate(globals: &Globals) -> Result<()> {
+    let paths = globals.paths()?;
+    // Record the files considered before loading, so a parse or validation
+    // error still says where ovvc looked.
+    let primary = match &globals.config {
+        Some(path) => ovvc_config::ConfigSource {
+            path: path.clone(),
+            layer: ConfigLayer::Explicit,
+            present: path.is_file(),
+        },
+        None => ovvc_config::ConfigSource {
+            path: paths.user.clone(),
+            layer: ConfigLayer::User,
+            present: paths.user.is_file(),
+        },
+    };
+    print_sources(&[
+        ovvc_config::ConfigSource {
+            path: paths.system.clone(),
+            layer: ConfigLayer::System,
+            present: paths.system.is_file(),
+        },
+        primary,
+    ]);
+    let loaded = config_load(&paths, globals.overrides()).context("validating configuration")?;
+    for source in loaded
+        .sources
+        .iter()
+        .filter(|source| source.layer == ConfigLayer::Profile)
+    {
+        outln!(
+            "  {:<8} {} ({})",
+            layer_name(source.layer),
+            source.path.display(),
+            presence(source.present)
+        );
+    }
+    outln!("profile chain: {}", profile_chain(&loaded.profile_chain));
+    outln!("configuration ok");
+    Ok(())
+}
+
+fn config_write(globals: &Globals, force: bool) -> Result<()> {
+    let target = match &globals.config {
+        Some(path) => path.clone(),
+        None => globals.paths()?.user,
+    };
+    let written = config_init(&target, force).map_err(anyhow::Error::new)?;
+    outln!("wrote {}", written.display());
+    Ok(())
+}
+
+fn config_diff(globals: &Globals) -> Result<()> {
+    let loaded = load_effective_config(globals)?;
+    let diff = loaded.diff();
+    if diff.is_empty() {
+        outln!("no differences from the built-in defaults");
+        return Ok(());
+    }
+    for (key, value) in diff {
+        outln!("{key} = {value}");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct DoctorCheck {
+    name: String,
+    level: &'static str,
+    detail: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DoctorSource {
+    path: String,
+    layer: &'static str,
+    present: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DoctorReport {
+    ok: bool,
+    checks: Vec<DoctorCheck>,
+    config_sources: Vec<DoctorSource>,
+}
+
+fn check(name: &str, level: &'static str, detail: impl Into<String>) -> DoctorCheck {
+    DoctorCheck {
+        name: name.to_string(),
+        level,
+        detail: detail.into(),
+    }
+}
+
+fn doctor_sources(sources: &[ovvc_config::ConfigSource]) -> Vec<DoctorSource> {
+    sources
+        .iter()
+        .map(|source| DoctorSource {
+            path: source.path.display().to_string(),
+            layer: layer_name(source.layer),
+            present: source.present,
+        })
+        .collect()
+}
+
+fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
+    let mut checks = Vec::new();
+    let mut sources = Vec::new();
+    let loaded = match globals.paths() {
+        Ok(paths) => match config_load(&paths, globals.overrides()) {
+            Ok(loaded) => {
+                checks.push(check(
+                    "configuration",
+                    "ok",
+                    format!("loaded and validated profile {:?}", loaded.config.profile),
+                ));
+                sources = doctor_sources(&loaded.sources);
+                Some(loaded)
+            }
+            Err(error) => {
+                checks.push(check("configuration", "fail", format!("{error}")));
+                let primary = match &globals.config {
+                    Some(path) => ovvc_config::ConfigSource {
+                        path: path.clone(),
+                        layer: ConfigLayer::Explicit,
+                        present: path.is_file(),
+                    },
+                    None => ovvc_config::ConfigSource {
+                        path: paths.user.clone(),
+                        layer: ConfigLayer::User,
+                        present: paths.user.is_file(),
+                    },
+                };
+                sources = doctor_sources(&[
+                    ovvc_config::ConfigSource {
+                        path: paths.system.clone(),
+                        layer: ConfigLayer::System,
+                        present: paths.system.is_file(),
+                    },
+                    primary,
+                ]);
+                None
+            }
+        },
+        Err(error) => {
+            checks.push(check("configuration", "fail", format!("{error:#}")));
+            None
+        }
+    };
+    let config = loaded.as_ref().map(|loaded| &loaded.config);
+
+    let data_dir = globals
+        .data_dir
+        .clone()
+        .or_else(|| config.and_then(|config| config.data_dir.clone()))
+        .or_else(|| {
+            ProjectDirs::from("org", "ovvc", "ovvc").map(|dirs| dirs.data_dir().to_path_buf())
+        });
+    let data_dir = match data_dir {
+        Some(dir) => {
+            let existed = dir.exists();
+            match check_data_dir(&dir) {
+                Ok(()) if existed => checks.push(check(
+                    "data-dir",
+                    "ok",
+                    format!("{} exists and is writable", dir.display()),
+                )),
+                Ok(()) => checks.push(check(
+                    "data-dir",
+                    "ok",
+                    format!("{} can be created", dir.display()),
+                )),
+                Err(detail) => checks.push(check("data-dir", "fail", detail)),
+            }
+            Some(dir)
+        }
+        None => {
+            checks.push(check(
+                "data-dir",
+                "fail",
+                "could not determine a data directory; pass --data-dir",
+            ));
+            None
+        }
+    };
+
+    let socket = config
+        .and_then(|config| config.socket.clone())
+        .or_else(|| data_dir.as_ref().map(|dir| default_socket_path(dir)));
+    match &socket {
+        Some(socket) => match socket.parent() {
+            Some(parent) => match check_data_dir(parent) {
+                Ok(()) if parent.exists() => checks.push(check(
+                    "socket",
+                    "ok",
+                    format!("{} is writable", parent.display()),
+                )),
+                Ok(()) => checks.push(check(
+                    "socket",
+                    "ok",
+                    format!("{} can be created", parent.display()),
+                )),
+                Err(detail) => checks.push(check("socket", "fail", detail)),
+            },
+            None => checks.push(check(
+                "socket",
+                "warn",
+                "socket path has no parent directory",
+            )),
+        },
+        None => checks.push(check(
+            "socket",
+            "warn",
+            "no socket path could be determined",
+        )),
+    }
+
+    // A daemon check never fails: a CLI-only install has no daemon, and a
+    // daemon that is merely stopped is a warning rather than a broken setup.
+    if let Some(dir) = &data_dir {
+        let identity = dir.join("identity.key").exists();
+        let info = read_daemon_info(dir);
+        if !identity {
+            checks.push(check("daemon", "warn", "no identity yet; run `ovvc init`"));
+        } else {
+            match &socket {
+                Some(socket) => {
+                    let options = ConnectOptions {
+                        spawn_daemon: false,
+                        online: false,
+                        socket: Some(socket.clone()),
+                        config: globals.config.clone(),
+                        profile: globals.profile.clone(),
+                        timeout: std::time::Duration::from_secs(2),
+                    };
+                    let status = RemoteClient::attach(dir, options)
+                        .map_err(|error| error.to_string())
+                        .and_then(|client| {
+                            client.daemon_status().map_err(|error| error.to_string())
+                        });
+                    match status {
+                        Ok(status) => checks.push(check(
+                            "daemon",
+                            "ok",
+                            format!("reachable: version {} on {}", status.version, status.socket),
+                        )),
+                        Err(error) => {
+                            let state = match &info {
+                                Ok(Some(info)) => format!("stale record from pid {}", info.pid),
+                                Ok(None) => "no discovery record".to_string(),
+                                Err(error) => format!("unreadable discovery record: {error}"),
+                            };
+                            checks.push(check(
+                                "daemon",
+                                "warn",
+                                format!("not reachable at {} ({state}): {error}", socket.display()),
+                            ));
+                        }
+                    }
+                }
+                None => checks.push(check("daemon", "warn", "no socket path to probe")),
+            }
+        }
+    } else {
+        checks.push(check("daemon", "warn", "no data directory to inspect"));
+    }
+
+    match ovvc_theme::theme_path() {
+        None => checks.push(check(
+            "theme",
+            "warn",
+            "no theme file path; the built-in phosphor palette is used",
+        )),
+        Some(path) => match ovvc_theme::load_from(&path) {
+            Ok(Some(_)) => checks.push(check("theme", "ok", format!("loaded {}", path.display()))),
+            Ok(None) => checks.push(check(
+                "theme",
+                "ok",
+                format!(
+                    "{} is absent; the built-in phosphor palette is used",
+                    path.display()
+                ),
+            )),
+            Err(error) => checks.push(check("theme", "warn", format!("{error:#}"))),
+        },
+    }
+
+    let audio_engine = config
+        .map(|config| config.audio.engine.as_str())
+        .unwrap_or("unknown");
+    let video_engine = config
+        .map(|config| config.video.engine.as_str())
+        .unwrap_or("unknown");
+    audio_check(&mut checks, audio_engine);
+    video_check(&mut checks, video_engine);
+
+    let failed = checks.iter().filter(|check| check.level == "fail").count();
+    let warned = checks.iter().filter(|check| check.level == "warn").count();
+
+    if json {
+        let report = DoctorReport {
+            ok: failed == 0,
+            checks,
+            config_sources: sources,
+        };
+        outln!(
+            "{}",
+            serde_json::to_string_pretty(&report).context("rendering doctor output as JSON")?
+        );
+    } else {
+        let profile = config
+            .map(|config| config.profile.as_str())
+            .unwrap_or("<unavailable>");
+        outln!("profile: {profile}");
+        outln!("ovvc-config version: {}", env!("CARGO_PKG_VERSION"));
+        for check in &checks {
+            outln!("{}: {}: {}", check.level, check.name, check.detail);
+        }
+        if failed == 0 {
+            outln!("summary: ok ({warned} warning(s))");
+        } else {
+            outln!("summary: {failed} failed, {warned} warning(s)");
+        }
+    }
+    if failed > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn audio_check(checks: &mut Vec<DoctorCheck>, engine: &str) {
+    let mut found = Vec::new();
+    if command_on_path("pw-cli") {
+        found.push("pw-cli");
+    }
+    if command_on_path("pactl") {
+        found.push("pactl");
+    }
+    if Path::new("/dev/snd").exists() {
+        found.push("/dev/snd");
+    }
+    if found.is_empty() {
+        checks.push(check(
+            "audio",
+            "warn",
+            format!("no pw-cli, pactl or /dev/snd found (engine {engine})"),
+        ));
+    } else {
+        checks.push(check(
+            "audio",
+            "ok",
+            format!("{} found (engine {engine})", found.join(", ")),
+        ));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn audio_check(checks: &mut Vec<DoctorCheck>, engine: &str) {
+    checks.push(check("audio", "ok", format!("configured engine {engine}")));
+}
+
+fn video_check(checks: &mut Vec<DoctorCheck>, engine: &str) {
+    // ffmpeg is the file transcode, recording and thumbnail tool, not the RTP
+    // engine. The shipped `webrtc` engine does not need it for live calls, so
+    // its absence is only a warning when a file-based engine is configured.
+    let engine_needs_ffmpeg = matches!(engine, "ffmpeg" | "file");
+    if command_on_path("ffmpeg") {
+        checks.push(check(
+            "video",
+            "ok",
+            format!("ffmpeg found on PATH (engine {engine})"),
+        ));
+    } else if engine_needs_ffmpeg {
+        checks.push(check(
+            "video",
+            "warn",
+            format!("ffmpeg not found on PATH but engine {engine} requires it"),
+        ));
+    } else {
+        checks.push(check(
+            "video",
+            "ok",
+            format!(
+                "engine {engine} does not require ffmpeg; ffmpeg is absent, so file transcode, recording and thumbnails are unavailable"
+            ),
+        ));
+    }
+}
+
+fn command_on_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+        .unwrap_or(false)
+}
+
+fn check_data_dir(dir: &Path) -> std::result::Result<(), String> {
+    // Resolve a relative path against this process's working directory once,
+    // so the ancestor walk below sees the same path `create_dir_all` would use.
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    if absolute.exists() {
+        if !absolute.is_dir() {
+            return Err(format!("{} exists but is not a directory", dir.display()));
+        }
+        return probe_writable(&absolute)
+            .map_err(|error| format!("{} is not writable: {error}", dir.display()));
+    }
+    // The daemon creates the whole chain with `create_dir_all`, so a nested
+    // path is fine as long as its nearest existing ancestor is writable.
+    let ancestor = absolute
+        .ancestors()
+        .skip(1)
+        .find(|candidate| candidate.exists())
+        .ok_or_else(|| format!("{} has no existing ancestor", dir.display()))?;
+    if !ancestor.is_dir() {
+        return Err(format!(
+            "{} is not a directory, so {} cannot be created",
+            ancestor.display(),
+            dir.display()
+        ));
+    }
+    probe_writable(ancestor).map_err(|error| {
+        format!(
+            "cannot create {}: {} is not writable: {error}",
+            dir.display(),
+            ancestor.display()
+        )
+    })
+}
+
+/// Write and remove a uniquely named probe file, which is the only portable
+/// way to answer "can this process create a file here?" without trusting
+/// permission bits alone.
+fn probe_writable(dir: &Path) -> std::io::Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    let probe = dir.join(format!(".ovvc-doctor-{}-{nonce}", std::process::id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
 }
 
 fn tokio_runtime() -> Result<tokio::runtime::Runtime> {
@@ -497,6 +1624,130 @@ fn print_guild(client: &RemoteClient, guild: &GuildMeta) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Resolve a member by display name, full author id or unique id prefix.
+///
+/// A name match wins over an id prefix, and ambiguity is an error rather than
+/// a guess, because naming the wrong person changes whose profile is shown or
+/// which conversation is opened.
+fn resolve_member(client: &RemoteClient, guild_id: GuildId, needle: &str) -> Result<AuthorId> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        bail!("no member given");
+    }
+    let members = client.list_members(guild_id)?;
+    let by_name: Vec<_> = members
+        .iter()
+        .filter(|member| member.display_name.eq_ignore_ascii_case(needle))
+        .collect();
+    match by_name.len() {
+        1 => return Ok(by_name[0].author),
+        0 => {}
+        count => bail!("{needle} matches {count} members by name; give an author id"),
+    }
+    let prefix = needle.to_ascii_lowercase();
+    let by_id: Vec<_> = members
+        .iter()
+        .filter(|member| {
+            member
+                .author
+                .to_string()
+                .to_ascii_lowercase()
+                .starts_with(&prefix)
+        })
+        .collect();
+    match by_id.len() {
+        1 => Ok(by_id[0].author),
+        0 => bail!("no member matches {needle}"),
+        count => bail!("{needle} matches {count} members; give more of the author id"),
+    }
+}
+
+fn member_name(client: &RemoteClient, guild_id: GuildId, author: AuthorId) -> Result<String> {
+    Ok(client
+        .list_members(guild_id)?
+        .into_iter()
+        .find(|member| member.author == author)
+        .map(|member| member.display_name)
+        .unwrap_or_else(|| author.short()))
+}
+
+/// Validate the same profile limits the store enforces, before writing.
+fn validate_profile_fields(about: &str, pronouns: &str, links: &[String]) -> Result<()> {
+    if about.len() > MAX_PROFILE_ABOUT_BYTES {
+        bail!(
+            "about is {} bytes; the limit is {MAX_PROFILE_ABOUT_BYTES}",
+            about.len()
+        );
+    }
+    if pronouns.len() > MAX_PROFILE_PRONOUNS_BYTES {
+        bail!(
+            "pronouns are {} bytes; the limit is {MAX_PROFILE_PRONOUNS_BYTES}",
+            pronouns.len()
+        );
+    }
+    if links.len() > MAX_PROFILE_LINKS {
+        bail!(
+            "{} links given; a profile carries at most {MAX_PROFILE_LINKS}",
+            links.len()
+        );
+    }
+    for link in links {
+        if link.len() > MAX_PROFILE_LINK_BYTES {
+            bail!(
+                "a profile link is {} bytes; the limit is {MAX_PROFILE_LINK_BYTES}",
+                link.len()
+            );
+        }
+        if !(link.starts_with("http://") || link.starts_with("https://")) {
+            bail!("profile link {} is not an http(s) URL", safe(link));
+        }
+    }
+    Ok(())
+}
+
+/// The lines `ovvc member` prints. Kept separate so the formatting is tested
+/// without a daemon.
+fn profile_lines(profile: &MemberProfile, me: AuthorId) -> Vec<String> {
+    let mut lines = vec![
+        format!("name:       {}", safe(&profile.display_name)),
+        format!("author:     {}", profile.author.short()),
+        format!("commune:    {}", profile.guild_id.short()),
+        format!("joined:     {}", format_time(profile.joined_at)),
+        format!("messages:   {}", profile.message_count),
+        format!("activity:   {}", format_time(profile.last_activity)),
+        format!(
+            "you:        {}",
+            if profile.author == me { "yes" } else { "no" }
+        ),
+        format!(
+            "pronouns:   {}",
+            if profile.pronouns.is_empty() {
+                "(none)".to_string()
+            } else {
+                safe(&profile.pronouns)
+            }
+        ),
+        "about:".to_string(),
+    ];
+    if profile.about.trim().is_empty() {
+        lines.push("  (not set)".to_string());
+    } else {
+        lines.extend(
+            profile
+                .about
+                .lines()
+                .map(|line| format!("  {}", safe(line))),
+        );
+    }
+    lines.push("links:".to_string());
+    if profile.links.is_empty() {
+        lines.push("  (none)".to_string());
+    } else {
+        lines.extend(profile.links.iter().map(|link| format!("  {}", safe(link))));
+    }
+    lines
 }
 
 fn print_channels(client: &RemoteClient, guild_id: GuildId) -> Result<()> {
@@ -580,6 +1831,15 @@ fn print_timeline_entry(entry: &TimelineEntry<'_>) {
                 event.body.author.short(),
                 safe(body)
             );
+            for attachment in event.body.kind.attachments() {
+                outln!(
+                    "    file: {} ({}, {}, {})",
+                    safe(&attachment.name),
+                    attachment.mime,
+                    readable_size(attachment.size),
+                    attachment.hash.short()
+                );
+            }
         }
         TimelineEntry::Deleted { event } => {
             outln!(
@@ -609,6 +1869,20 @@ fn print_message(event: &SignedEvent) {
         event.body.author.short(),
         safe(body)
     );
+    for attachment in event.body.kind.attachments() {
+        outln!(
+            "    file: {} ({}, {})",
+            safe(&attachment.name),
+            attachment.mime,
+            readable_size(attachment.size)
+        );
+    }
+}
+
+/// Human readable file size for a CLI attachment line, shared with the other
+/// frontends.
+fn readable_size(bytes: u64) -> String {
+    human_size(bytes)
 }
 
 /// Resolve `@name` / `@id-prefix` tokens in `text` against the guild roster.
@@ -617,6 +1891,425 @@ fn mentions_for(client: &RemoteClient, guild_id: GuildId, text: &str) -> Result<
         return Ok(Vec::new());
     }
     Ok(parse_mentions(text, &client.list_members(guild_id)?))
+}
+
+/// The longest `presence --hold` this command accepts, so a typo cannot pin a
+/// presence for days.
+const MAX_PRESENCE_HOLD_SECS: u64 = 3600;
+
+fn presence_from_name(name: &str) -> Option<PresenceStatus> {
+    match name.trim().to_lowercase().as_str() {
+        "online" => Some(PresenceStatus::Online),
+        "away" => Some(PresenceStatus::Away),
+        "dnd" | "busy" | "do-not-disturb" => Some(PresenceStatus::DoNotDisturb),
+        "offline" | "invisible" => Some(PresenceStatus::Offline),
+        _ => None,
+    }
+}
+
+fn presence_name(status: PresenceStatus) -> &'static str {
+    match status {
+        PresenceStatus::Online => "online",
+        PresenceStatus::Away => "away",
+        PresenceStatus::DoNotDisturb => "dnd",
+        PresenceStatus::Offline => "offline",
+    }
+}
+
+/// Run one `ovvc voice` subcommand against the daemon.
+fn voice_command(session: &Session, guild: &str, command: VoiceCommand) -> Result<()> {
+    let client = session.open()?;
+    let guild = client.find_guild(guild)?;
+    match command {
+        VoiceCommand::Join { channel } => {
+            let channel = voice_channel(&client, guild.id, &channel)?;
+            // Each channel's call has its own audio service, so a stale call
+            // left by another frontend would keep a second device open.
+            leave_other_voice_calls(&client, guild.id, channel.id)?;
+            let snapshot = client.voice_join(guild.id, channel.id, false, false, false)?;
+            outln!("joined ~ #{}", safe(&channel.name));
+            print_voice_snapshot(&client, guild.id, &snapshot)?;
+        }
+        VoiceCommand::Leave { channel } => {
+            let channel = voice_channel(&client, guild.id, &channel)?;
+            match client.voice_leave(guild.id, channel.id)? {
+                Some(snapshot) => {
+                    outln!("left ~ #{}", safe(&channel.name));
+                    print_voice_snapshot(&client, guild.id, &snapshot)?;
+                }
+                None => outln!("left ~ #{} (the call ended)", safe(&channel.name)),
+            }
+        }
+        VoiceCommand::Mute { channel, on } => {
+            let channel = voice_channel(&client, guild.id, &channel)?;
+            let snapshot = voice_set_flag(&client, guild.id, channel.id, |state| {
+                state.muted = on;
+            })?;
+            outln!("mute {} in ~ #{}", on_word(on), safe(&channel.name));
+            print_voice_snapshot(&client, guild.id, &snapshot)?;
+        }
+        VoiceCommand::Deafen { channel, on } => {
+            let channel = voice_channel(&client, guild.id, &channel)?;
+            let snapshot = voice_set_flag(&client, guild.id, channel.id, |state| {
+                state.deafened = on;
+            })?;
+            outln!("deafen {} in ~ #{}", on_word(on), safe(&channel.name));
+            print_voice_snapshot(&client, guild.id, &snapshot)?;
+        }
+        VoiceCommand::Ptt { channel, on } => {
+            let channel = voice_channel(&client, guild.id, &channel)?;
+            let snapshot = voice_set_flag(&client, guild.id, channel.id, |state| {
+                state.push_to_talk = on;
+            })?;
+            outln!("push-to-talk {} in ~ #{}", on_word(on), safe(&channel.name));
+            print_voice_snapshot(&client, guild.id, &snapshot)?;
+        }
+        VoiceCommand::Status { channel } => {
+            let channel = voice_channel(&client, guild.id, &channel)?;
+            match client.voice_snapshot(guild.id, channel.id)? {
+                Some(snapshot) => print_voice_snapshot(&client, guild.id, &snapshot)?,
+                None => outln!("no call in ~ #{}", safe(&channel.name)),
+            }
+            match client.voice_audio(guild.id, channel.id)? {
+                Some(stats) => outln!("{}", voice_audio_line(&stats)),
+                None => outln!("audio: no local audio service for this call"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn on_word(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+/// Leave any call in this guild that still contains the local member, apart
+/// from `keep`.
+fn leave_other_voice_calls(
+    client: &RemoteClient,
+    guild_id: GuildId,
+    keep: ChannelId,
+) -> Result<()> {
+    let local = client.author_id();
+    for view in client.list_channel_views(guild_id)? {
+        if view.kind != ChannelKind::Voice || view.id == keep {
+            continue;
+        }
+        if let Some(snapshot) = client.voice_snapshot(guild_id, view.id)?
+            && snapshot.members.iter().any(|member| member.author == local)
+        {
+            client.voice_leave(guild_id, view.id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a channel and refuse one that cannot carry a call.
+fn voice_channel(client: &RemoteClient, guild_id: GuildId, needle: &str) -> Result<ChannelMeta> {
+    let channel = client.find_channel(guild_id, needle)?;
+    // `find_channel` returns the stored metadata, which does not carry the
+    // channel kind. The channel tree does, so resolve the same id there.
+    let kind = client
+        .list_channel_views(guild_id)?
+        .into_iter()
+        .find(|view| view.id == channel.id)
+        .map(|view| view.kind)
+        .unwrap_or(ChannelKind::Text);
+    if kind != ChannelKind::Voice {
+        bail!(
+            "#{} is a {} channel, not a voice channel",
+            safe(&channel.name),
+            kind.label()
+        );
+    }
+    Ok(channel)
+}
+
+/// Read the local member's published state, apply `change`, then publish it.
+///
+/// The previous state is copied from the live snapshot so speaking, video and
+/// screen share are not cleared by a flag this command does not own.
+fn voice_set_flag(
+    client: &RemoteClient,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    change: impl FnOnce(&mut VoiceMemberState),
+) -> Result<VoiceSnapshot> {
+    let previous = client
+        .voice_snapshot(guild_id, channel_id)?
+        .and_then(|snapshot| {
+            snapshot
+                .members
+                .iter()
+                .find(|member| member.author == client.author_id())
+                .map(|member| member.state)
+        })
+        .unwrap_or_default();
+    let mut state = previous;
+    change(&mut state);
+    Ok(client.set_voice_state(guild_id, channel_id, state)?)
+}
+
+/// Print one call: header, coordinators, then every member with markers.
+fn print_voice_snapshot(
+    client: &RemoteClient,
+    guild_id: GuildId,
+    snapshot: &VoiceSnapshot,
+) -> Result<()> {
+    let names: HashMap<AuthorId, String> = client
+        .list_members(guild_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|member| (member.author, member.display_name))
+        .collect();
+    let topology = match snapshot.topology {
+        CallTopology::Mesh => "mesh",
+        CallTopology::Forwarding { .. } => "forwarding",
+    };
+    outln!(
+        "call #{}  {} member(s)  topology {}",
+        channels_name(client, guild_id, snapshot.channel_id),
+        snapshot.members.len(),
+        topology
+    );
+    outln!(
+        "master {}  backup {}",
+        voice_author_name(&names, snapshot.master),
+        voice_author_name(&names, snapshot.backup)
+    );
+    for member in &snapshot.members {
+        let mut markers = voice_member_markers(member);
+        if snapshot.master == Some(member.author) {
+            push_marker(&mut markers, "[master]");
+        } else if snapshot.backup == Some(member.author) {
+            push_marker(&mut markers, "[backup]");
+        }
+        let name = names
+            .get(&member.author)
+            .cloned()
+            .unwrap_or_else(|| member.author.short());
+        outln!("  {:<28} {}", markers, safe(&name));
+    }
+    Ok(())
+}
+
+fn channels_name(client: &RemoteClient, guild_id: GuildId, channel_id: ChannelId) -> String {
+    client
+        .get_channel(guild_id, channel_id)
+        .ok()
+        .flatten()
+        .map(|channel| safe(&channel.name))
+        .unwrap_or_else(|| channel_id.short())
+}
+
+fn voice_author_name(names: &HashMap<AuthorId, String>, author: Option<AuthorId>) -> String {
+    match author {
+        Some(author) => names
+            .get(&author)
+            .cloned()
+            .map(|name| safe(&name))
+            .unwrap_or_else(|| author.short()),
+        None => "none".to_string(),
+    }
+}
+
+/// The bracketed state markers for one member, in a stable ASCII order.
+fn voice_member_markers(member: &VoiceMember) -> String {
+    let mut markers = String::new();
+    if member.state.speaking {
+        markers.push_str("[spk]");
+    }
+    if member.state.muted {
+        push_marker(&mut markers, "[mute]");
+    }
+    if member.state.deafened {
+        push_marker(&mut markers, "[deaf]");
+    }
+    if member.state.push_to_talk {
+        push_marker(&mut markers, "[ptt]");
+    }
+    markers
+}
+
+fn push_marker(markers: &mut String, marker: &str) {
+    if !markers.is_empty() {
+        markers.push(' ');
+    }
+    markers.push_str(marker);
+}
+
+/// One line with every counter the daemon reports for the local audio engine.
+fn voice_audio_line(stats: &VoiceAudioStats) -> String {
+    format!(
+        "audio: backend={} peers={} latency={}ms xruns={} captured={} packets={} played={} concealed={} lost={} decode_errors={} peak={} rms={:.3}",
+        stats.backend,
+        stats.peers,
+        stats.latency_ms,
+        stats.xruns,
+        stats.captured,
+        stats.packets,
+        stats.played,
+        stats.concealed,
+        stats.lost,
+        stats.decode_errors,
+        stats.peak,
+        stats.rms
+    )
+}
+
+fn theme_command(preset: Option<String>, list: bool) -> Result<()> {
+    let active = match active_theme_preset() {
+        Ok(active) => active,
+        Err(error) => {
+            errln!("warning: {error}");
+            None
+        }
+    };
+    if list {
+        for candidate in Preset::all().iter().copied() {
+            let marker = if Some(candidate) == active { "*" } else { " " };
+            outln!(
+                "{marker} {:<9} {:<9} {}",
+                candidate.name(),
+                candidate.label(),
+                candidate.description()
+            );
+        }
+        match ovvc_theme::theme_path() {
+            Some(path) => outln!("file: {}", path.display()),
+            None => outln!("no config directory; set OVVC_THEME to choose a file"),
+        }
+        return Ok(());
+    }
+    match preset {
+        Some(name) => {
+            let Some(preset) = Preset::from_name(&name) else {
+                bail!("unknown theme preset {name:?}; try phosphor, amber, ice or paper");
+            };
+            let path = ovvc_theme::save_preset(preset)?;
+            outln!("theme set to {} ({})", preset.label(), path.display());
+            outln!("running frontends keep their current palette until restarted");
+        }
+        None => match ovvc_theme::theme_path() {
+            Some(path) => {
+                outln!("file: {}", path.display());
+                match active {
+                    Some(preset) => outln!("preset: {} ({})", preset.name(), preset.label()),
+                    None if path.exists() => outln!("preset: custom"),
+                    None => outln!("preset: phosphor (built in; no file yet)"),
+                }
+            }
+            None => outln!("no config directory; set OVVC_THEME to choose a file"),
+        },
+    }
+    Ok(())
+}
+
+/// Which preset the theme file selects, if it matches one exactly.
+///
+/// A hand-edited file with any changed colour reports no preset, because the
+/// list should not claim a palette it is not showing.
+fn active_theme_preset() -> Result<Option<Preset>> {
+    let Some(path) = ovvc_theme::theme_path() else {
+        return Ok(None);
+    };
+    let Some(theme) = ovvc_theme::load_from(&path)? else {
+        return Ok(None);
+    };
+    Ok(Preset::all()
+        .iter()
+        .copied()
+        .find(|preset| Theme::preset(*preset) == theme))
+}
+
+/// Find the attachment a download command names, by full id, id prefix or the
+/// file name shown in history.
+fn resolve_attachment(
+    client: &RemoteClient,
+    guild_id: GuildId,
+    needle: &str,
+    channel: Option<&str>,
+) -> Result<Attachment> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        bail!("no attachment given");
+    }
+    if let Ok(id) = needle.parse::<AttachmentId>() {
+        if let Some(named) = collect_attachments(client, guild_id, channel)?
+            .into_iter()
+            .find(|attachment| attachment.hash == id)
+        {
+            return Ok(named);
+        }
+        return Ok(Attachment {
+            hash: id,
+            size: 0,
+            mime: "application/octet-stream".to_string(),
+            name: format!("attachment-{}", id.short()),
+        });
+    }
+    let prefix = needle.to_ascii_lowercase();
+    let matches: Vec<Attachment> = collect_attachments(client, guild_id, channel)?
+        .into_iter()
+        .filter(|attachment| {
+            attachment.hash.to_hex().starts_with(&prefix) || attachment.name == needle
+        })
+        .collect();
+    match matches.len() {
+        1 => Ok(matches.into_iter().next().expect("exactly one match")),
+        0 => bail!("no attachment matches {needle}; history shows each file's id"),
+        count => bail!("{needle} matches {count} attachments; give more of the id"),
+    }
+}
+
+/// Every attachment announced in the chosen channel, or in every channel when
+/// none is named, newest message first.
+fn collect_attachments(
+    client: &RemoteClient,
+    guild_id: GuildId,
+    channel: Option<&str>,
+) -> Result<Vec<Attachment>> {
+    let channels = match channel {
+        Some(name) => vec![client.find_channel(guild_id, name)?],
+        None => client.list_channels(guild_id)?,
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for channel in channels {
+        for event in client.history(guild_id, channel.id, 500)? {
+            for attachment in event.body.kind.attachments() {
+                if seen.insert(attachment.hash) {
+                    found.push(attachment.clone());
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A file name a download can use without escaping the current directory.
+///
+/// The announced name comes from a peer, so path separators and leading dots
+/// are replaced rather than trusted.
+fn safe_download_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .take(80)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | ' ') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while out.starts_with('.') {
+        out.remove(0);
+    }
+    if out.trim().is_empty() {
+        out = "attachment".to_string();
+    }
+    out
 }
 
 /// The short event id shown in history, so `/reply`, `/edit` and `/delete`
@@ -890,7 +2583,7 @@ fn print_members(client: &RemoteClient, guild_id: GuildId) -> Result<()> {
 fn print_help() {
     outln!("/channels          list channels");
     outln!("/channel <name>    switch channel");
-    outln!("/members           list guild members");
+    outln!("/members           list commune members");
     outln!("/name <name>       set your display name (for @mentions)");
     outln!("/history           show recent messages");
     outln!("/reply <id> <text> reply to a message");
@@ -1018,7 +2711,9 @@ async fn networked_chat(
                             && event.body.author != client.author_id()
                         {
                             match &event.body.kind {
-                                EventKind::Message { .. } | EventKind::MessageV2 { .. } => {
+                                EventKind::Message { .. }
+                                | EventKind::MessageV2 { .. }
+                                | EventKind::MessageV3 { .. } => {
                                     print_message(&event);
                                     if event.body.kind.mentions_author(client.author_id()) {
                                         // Terminal bell plus a line that cannot
@@ -1044,6 +2739,10 @@ async fn networked_chat(
                     }
                     Ok(ClientEvent::Error { message, .. }) => errln!("network: {}", safe(&message)),
                     Ok(ClientEvent::Control { .. }) => {}
+                    // `ClientEvent` is non-exhaustive, so a variant added by a
+                    // newer build is ignored here rather than failing to
+                    // compile. Nothing in this loop needs to hear every event.
+                    Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         errln!("network events skipped: {skipped}");
                     }
@@ -1090,6 +2789,9 @@ fn format_time(timestamp: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+    use ovvc_core::Identity;
+
     use super::*;
 
     #[test]
@@ -1100,5 +2802,134 @@ mod tests {
         );
         assert_eq!(safe("a\u{202e}b"), "a\\u{202e}b");
         assert_eq!(safe("plain text"), "plain text");
+    }
+
+    #[test]
+    fn commune_alias_and_profile_dm_commands_parse() {
+        let guild = Cli::try_parse_from(["ovvc", "commune", "list"]).expect("commune alias");
+        assert!(matches!(guild.command, Command::Guild { .. }));
+
+        let profile = Cli::try_parse_from([
+            "ovvc",
+            "profile",
+            "terminal",
+            "ada",
+            "--about",
+            "hello",
+            "--pronouns",
+            "they/them",
+            "--link",
+            "https://a.example",
+            "--link",
+            "https://b.example",
+        ])
+        .expect("profile flags");
+        match profile.command {
+            Command::Profile {
+                guild,
+                name,
+                about,
+                pronouns,
+                link,
+            } => {
+                assert_eq!(guild, "terminal");
+                assert_eq!(name, "ada");
+                assert_eq!(about.as_deref(), Some("hello"));
+                assert_eq!(pronouns.as_deref(), Some("they/them"));
+                assert_eq!(link, ["https://a.example", "https://b.example"]);
+            }
+            other => panic!("not a profile command: {other:?}"),
+        }
+
+        let dm = Cli::try_parse_from(["ovvc", "dm", "terminal", "bob"]).expect("dm");
+        assert!(matches!(dm.command, Command::Dm { .. }));
+        let dms = Cli::try_parse_from(["ovvc", "dms"]).expect("dms");
+        assert!(matches!(dms.command, Command::Dms));
+        let member = Cli::try_parse_from(["ovvc", "member", "terminal", "bob"]).expect("member");
+        assert!(matches!(member.command, Command::Member { .. }));
+    }
+
+    #[test]
+    fn profile_validation_matches_the_store_limits() {
+        let about = "a".repeat(MAX_PROFILE_ABOUT_BYTES);
+        assert!(validate_profile_fields(&about, "", &[]).is_ok());
+        let long_about = "a".repeat(MAX_PROFILE_ABOUT_BYTES + 1);
+        assert!(validate_profile_fields(&long_about, "", &[]).is_err());
+
+        let pronouns = "p".repeat(MAX_PROFILE_PRONOUNS_BYTES);
+        assert!(validate_profile_fields("", &pronouns, &[]).is_ok());
+        let long_pronouns = "p".repeat(MAX_PROFILE_PRONOUNS_BYTES + 1);
+        assert!(validate_profile_fields("", &long_pronouns, &[]).is_err());
+
+        let five: Vec<String> = (0..MAX_PROFILE_LINKS)
+            .map(|index| format!("https://example.com/{index}"))
+            .collect();
+        assert!(validate_profile_fields("", "", &five).is_ok());
+        let mut six = five.clone();
+        six.push("https://example.com/5".to_string());
+        assert!(validate_profile_fields("", "", &six).is_err());
+
+        let prefix = "https://example.com/";
+        let link = format!(
+            "{prefix}{}",
+            "a".repeat(MAX_PROFILE_LINK_BYTES - prefix.len())
+        );
+        assert_eq!(link.len(), MAX_PROFILE_LINK_BYTES);
+        assert!(validate_profile_fields("", "", &[link]).is_ok());
+        let long_link = format!(
+            "{prefix}{}",
+            "a".repeat(MAX_PROFILE_LINK_BYTES - prefix.len() + 1)
+        );
+        assert!(validate_profile_fields("", "", &[long_link]).is_err());
+
+        assert!(validate_profile_fields("", "", &["ftp://example.com".to_string()]).is_err());
+        assert!(validate_profile_fields("", "", &["https://example.com".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn profile_lines_show_counts_activity_and_a_self_marker() {
+        let me = Identity::from_seed([3u8; 32]).author_id();
+        let other = Identity::from_seed([4u8; 32]).author_id();
+        let profile = MemberProfile {
+            guild_id: GuildId([1; 32]),
+            author: me,
+            display_name: "Ada".to_string(),
+            about: "first\nsecond".to_string(),
+            pronouns: "she/her".to_string(),
+            links: vec!["https://example.com".to_string()],
+            joined_at: 0,
+            updated_at: 10,
+            message_count: 3,
+            last_activity: 0,
+        };
+        let lines = profile_lines(&profile, me).join("\n");
+        assert!(lines.contains("name:       Ada"), "{lines}");
+        assert!(
+            lines.contains(&format!("author:     {}", me.short())),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("joined:     1970-01-01T00:00:00Z"),
+            "{lines}"
+        );
+        assert!(lines.contains("messages:   3"), "{lines}");
+        assert!(lines.contains("you:        yes"), "{lines}");
+        assert!(lines.contains("pronouns:   she/her"), "{lines}");
+        assert!(lines.contains("  first\n  second"), "{lines}");
+        assert!(lines.contains("  https://example.com"), "{lines}");
+
+        let lines = profile_lines(&profile, other).join("\n");
+        assert!(lines.contains("you:        no"), "{lines}");
+
+        let empty = MemberProfile {
+            about: String::new(),
+            pronouns: String::new(),
+            links: Vec::new(),
+            ..profile
+        };
+        let lines = profile_lines(&empty, me).join("\n");
+        assert!(lines.contains("pronouns:   (none)"), "{lines}");
+        assert!(lines.contains("about:\n  (not set)"), "{lines}");
+        assert!(lines.contains("links:\n  (none)"), "{lines}");
     }
 }

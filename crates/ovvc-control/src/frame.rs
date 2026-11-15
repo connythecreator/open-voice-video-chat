@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ControlError, Result};
 
-pub const CONTROL_VERSION: u16 = 1;
+pub const CONTROL_VERSION: u16 = 2;
 /// Control frames carry a roster, a codec decision or a typing marker, never
 /// media. A frame larger than this is a protocol error, not a big payload.
 pub const MAX_CONTROL_BYTES: usize = 64 * 1024;
@@ -16,10 +16,12 @@ pub const MAX_CONTROL_BYTES: usize = 64 * 1024;
 /// assumed, but a frame cannot be replayed hours later either.
 const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
 const CONTROL_SIGNING_DOMAIN: &[u8] = b"ovvc/control/v1\0";
+const VOICE_SESSION_DOMAIN: &[u8] = b"ovvc/voice-session/v1\0";
 pub const MAX_DISPLAY_NAME_BYTES: usize = 100;
 
 /// A media/control session. For guild-wide presence and typing this is derived
-/// from the guild id; a future voice call creates a fresh random one per call.
+/// from the guild id; a voice call uses [`SessionId::for_voice_channel`] so
+/// both peers derive the same per-channel session without signalling.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SessionId(pub [u8; 16]);
 
@@ -32,6 +34,20 @@ impl SessionId {
             out[index] = guild_id.0[index];
             index += 1;
         }
+        Self(out)
+    }
+
+    /// The session for one voice channel. Deriving it from the guild and
+    /// channel ids means every peer computes the same call session without a
+    /// round trip, and two channels never share a replay namespace.
+    pub fn for_voice_channel(guild_id: GuildId, channel_id: ChannelId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(VOICE_SESSION_DOMAIN);
+        hasher.update(&guild_id.0);
+        hasher.update(&channel_id.0);
+        let digest = hasher.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest.as_bytes()[..16]);
         Self(out)
     }
 
@@ -207,6 +223,51 @@ pub enum ControlKind {
     Pong {
         nonce: u64,
     },
+    /// Join (or refresh the profiles of) a voice call. The media plane keys
+    /// calls by channel, so the session id is the channel's derived one.
+    VoiceJoin {
+        channel_id: ChannelId,
+        profiles: ovvc_media::ProfileSet,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+        video: bool,
+        screen_share: bool,
+    },
+    VoiceLeave {
+        channel_id: ChannelId,
+    },
+    /// A member's own audio/video flags. The media plane decides whether the
+    /// change is a speaking transition or a plain update.
+    VoiceState {
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+        speaking: bool,
+        video: bool,
+        screen_share: bool,
+    },
+    /// Presence within the call; the media plane times members out without one.
+    VoiceHeartbeat {
+        channel_id: ChannelId,
+    },
+}
+
+impl ControlKind {
+    /// The call channel a voice frame belongs to, if it is a voice frame.
+    ///
+    /// Voice frames are only meaningful on the channel's derived session, so
+    /// both the session and the daemon use this to bind the two together.
+    pub fn voice_channel(&self) -> Option<ChannelId> {
+        match self {
+            ControlKind::VoiceJoin { channel_id, .. }
+            | ControlKind::VoiceLeave { channel_id }
+            | ControlKind::VoiceState { channel_id, .. }
+            | ControlKind::VoiceHeartbeat { channel_id } => Some(*channel_id),
+            _ => None,
+        }
+    }
 }
 
 /// A signed, ephemeral control message.

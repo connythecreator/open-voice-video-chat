@@ -17,13 +17,14 @@
 use std::collections::HashMap;
 
 use egui::{Context, RawInput, Rect, pos2, vec2};
-use ovvc_control::{PresenceStatus, now_ms};
+use ovvc_control::{CallTopology, PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelMeta, EventBody, EventKind, GuildId, GuildMeta, Identity,
-    MemberInfo, SignedEvent,
+    AuthorId, ChannelId, ChannelKind, ChannelMeta, DirectConversation, EventBody, EventId,
+    EventKind, GuildId, GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
 };
-use ovvc_gui::state::{Action, AppState, Dialog, RequestTag};
-use ovvc_ipc::{ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit};
+use ovvc_gui::state::{Action, AppState, Dialog, RequestTag, SettingsTab, WizardStep};
+use ovvc_ipc::{ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit, VoiceAudioStats};
+use ovvc_media::{CallId, ProfileSet, VoiceMember};
 
 const GUILD: GuildId = GuildId([1; 32]);
 const GENERAL: ChannelId = ChannelId([2; 16]);
@@ -93,6 +94,24 @@ fn member(identity: &Identity, name: &str) -> MemberInfo {
         author: identity.author_id(),
         display_name: name.to_string(),
         joined_at: 1_700_000_000,
+    }
+}
+
+fn profile(identity: &Identity, name: &str) -> MemberProfile {
+    MemberProfile {
+        guild_id: GUILD,
+        author: identity.author_id(),
+        display_name: name.to_string(),
+        about: "builds small tools and reads logs".to_string(),
+        pronouns: "they/them".to_string(),
+        links: vec![
+            "https://example.com/~ada".to_string(),
+            "https://example.com/notes".to_string(),
+        ],
+        joined_at: 1_700_000_000,
+        updated_at: 1_700_000_100,
+        message_count: 42,
+        last_activity: 1_700_000_200,
     }
 }
 
@@ -283,6 +302,105 @@ fn populated_chat_renders_at_every_size() {
 }
 
 #[test]
+fn paging_controls_and_transcript_dividers_render() {
+    let ctx = context();
+    for size in SIZES {
+        let mut state = populated_state();
+        state.history_more = true;
+        state.unread_marker = Some(2);
+        state.anchor_to = state.messages.first().map(|message| message.event_id);
+        render(&ctx, &mut state, size);
+    }
+
+    let mut loading = populated_state();
+    loading.history_more = true;
+    loading.history_loading = true;
+    render(&ctx, &mut loading, [1180.0, 760.0]);
+
+    let mut stale_marker = populated_state();
+    stale_marker.unread_marker = Some(50);
+    render(&ctx, &mut stale_marker, [1180.0, 760.0]);
+}
+
+#[test]
+fn the_voice_panel_renders_the_call_roster_and_audio() {
+    let ctx = context();
+    let mut state = populated_state();
+    let voice_id = ChannelId([5; 16]);
+    let mut voice_channel = state.channels[0].clone();
+    voice_channel.id = voice_id;
+    voice_channel.name = "standup".to_string();
+    voice_channel.kind = ChannelKind::Voice;
+    state.channels.push(voice_channel);
+    state.selected_channel = Some(voice_id);
+    state.voice.guild = state.selected_guild;
+    state.voice.channel = Some(voice_id);
+    state.voice.muted = true;
+    state.voice.push_to_talk = true;
+    state.voice.audio = Some(VoiceAudioStats {
+        backend: "pipewire".to_string(),
+        captured: 480,
+        packets: 24,
+        played: 480,
+        concealed: 0,
+        lost: 0,
+        decode_errors: 0,
+        peers: 2,
+        xruns: 0,
+        latency_ms: 20,
+        peak: 300,
+        rms: 0.125,
+    });
+    let local = me().author_id();
+    let peer = other().author_id();
+    state.voice.snapshots.insert(
+        voice_id,
+        VoiceSnapshot {
+            channel_id: voice_id,
+            call_id: CallId::for_channel(voice_id),
+            members: vec![
+                VoiceMember {
+                    author: local,
+                    joined_at_ms: 10,
+                    last_seen_ms: 20,
+                    state: VoiceMemberState {
+                        speaking: true,
+                        muted: true,
+                        push_to_talk: true,
+                        ..VoiceMemberState::default()
+                    },
+                    profiles: ProfileSet::STANDARD,
+                },
+                VoiceMember {
+                    author: peer,
+                    joined_at_ms: 11,
+                    last_seen_ms: 21,
+                    state: VoiceMemberState {
+                        deafened: true,
+                        ..VoiceMemberState::default()
+                    },
+                    profiles: ProfileSet::STANDARD,
+                },
+            ],
+            topology: CallTopology::Forwarding {
+                root: local,
+                parents: vec![(peer, local)],
+            },
+            codec: None,
+            started_at_ms: 10,
+            updated_at_ms: 20,
+            master: Some(local),
+            backup: Some(peer),
+            term: 1,
+        },
+    );
+
+    for size in SIZES {
+        render(&ctx, &mut state, size);
+    }
+}
+
+#[test]
 fn member_panel_can_be_hidden_and_shown() {
     let ctx = context();
     for show in [true, false] {
@@ -298,6 +416,8 @@ fn dialogs_render() {
     for dialog in [
         Dialog::CreateGuild,
         Dialog::CreateChannel,
+        Dialog::CreateCategory,
+        Dialog::ChannelSettings,
         Dialog::Join,
         Dialog::Invite,
         Dialog::Settings,
@@ -305,8 +425,102 @@ fn dialogs_render() {
         for size in SIZES {
             let mut state = populated_state();
             state.dialog = dialog;
+            if dialog == Dialog::ChannelSettings {
+                state.begin_channel_settings(GENERAL);
+            }
             render(&ctx, &mut state, size);
         }
+    }
+}
+
+#[test]
+fn every_settings_tab_renders() {
+    let ctx = context();
+    for tab in SettingsTab::ALL {
+        let mut state = populated_state();
+        state.dialog = Dialog::Settings;
+        state.settings_tab = tab;
+        render(&ctx, &mut state, [1180.0, 760.0]);
+        render(&ctx, &mut state, [320.0, 240.0]);
+    }
+}
+
+#[test]
+fn every_wizard_step_renders() {
+    let ctx = context();
+    for step in [
+        WizardStep::Welcome,
+        WizardStep::Profile,
+        WizardStep::Privacy,
+        WizardStep::Done,
+    ] {
+        for size in SIZES {
+            let mut state = populated_state();
+            state.wizard_step = Some(step);
+            state.wizard_name = "Conleth".to_string();
+            render(&ctx, &mut state, size);
+        }
+    }
+}
+
+#[test]
+fn categories_and_kinds_render_in_the_sidebar() {
+    let ctx = context();
+    let mut state = with_guilds();
+    let category = ovvc_core::CategoryMeta {
+        id: ChannelId([8; 16]),
+        guild_id: GUILD,
+        name: "projects".to_string(),
+        created_by: me().author_id(),
+        created_at: 1_700_000_000,
+    };
+    let view = |id: ChannelId, name: &str, kind, parent| ovvc_core::ChannelView {
+        id,
+        guild_id: GUILD,
+        name: name.to_string(),
+        created_by: me().author_id(),
+        created_at: 1_700_000_000,
+        kind,
+        parent,
+    };
+    state.apply_reply(
+        RequestTag::ChannelTree(GUILD),
+        Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+            categories: vec![category.clone()],
+            channels: vec![
+                view(GENERAL, "general", ovvc_core::ChannelKind::Text, None),
+                view(
+                    ChannelId([9; 16]),
+                    "announcements",
+                    ovvc_core::ChannelKind::Announcement,
+                    None,
+                ),
+                view(
+                    ChannelId([10; 16]),
+                    "standup",
+                    ovvc_core::ChannelKind::Voice,
+                    Some(category.id),
+                ),
+                view(
+                    ChannelId([11; 16]),
+                    "help",
+                    ovvc_core::ChannelKind::Forum,
+                    Some(category.id),
+                ),
+            ],
+        })),
+    );
+    state.apply_reply(
+        RequestTag::NotificationSettings,
+        Ok(Reply::NotificationSettings(
+            ovvc_core::NotificationSettings {
+                muted_channels: vec![ChannelId([10; 16])],
+                ..Default::default()
+            },
+        )),
+    );
+    for size in SIZES {
+        render(&ctx, &mut state, size);
     }
 }
 
@@ -472,4 +686,257 @@ fn author_colours_are_deterministic() {
         .map(|seed| ovvc_gui::ui::author_color(Identity::from_seed([seed; 32]).author_id()))
         .collect::<std::collections::HashSet<_>>();
     assert!(distinct.len() > 1, "every author got the same colour");
+}
+
+#[test]
+fn every_preset_renders_and_the_switch_takes_effect() {
+    use ovvc_gui::theme::{Palette, Preset};
+
+    for preset in Preset::all() {
+        let ctx = Context::default();
+        ovvc_gui::theme::install(&ctx);
+        // The same call the settings tab and the wizard make on a click.
+        ovvc_gui::theme::apply(&ctx, *preset);
+        assert_eq!(ovvc_gui::theme::active(&ctx), *preset);
+
+        let mut state = populated_state();
+        state.dialog = Dialog::Settings;
+        state.settings_tab = SettingsTab::Appearance;
+        render(&ctx, &mut state, [1180.0, 760.0]);
+        render(&ctx, &mut state, [320.0, 240.0]);
+
+        // The drawing code reads the palette from the context, so the frame
+        // above painted with the preset that was just installed.
+        assert_eq!(
+            ovvc_gui::theme::palette(&ctx),
+            Palette::from(&preset.theme())
+        );
+    }
+}
+
+#[test]
+fn switching_back_to_phosphor_restores_the_default_palette() {
+    let ctx = Context::default();
+    ovvc_gui::theme::install(&ctx);
+    let phosphor = ovvc_gui::theme::palette(&ctx);
+
+    ovvc_gui::theme::apply(&ctx, ovvc_gui::theme::Preset::Paper);
+    assert_ne!(ovvc_gui::theme::palette(&ctx), phosphor);
+
+    ovvc_gui::theme::apply(&ctx, ovvc_gui::theme::Preset::Phosphor);
+    assert_eq!(ovvc_gui::theme::palette(&ctx), phosphor);
+}
+
+#[test]
+fn a_search_jump_lands_on_the_hit_or_points_to_older_history() {
+    let ctx = context();
+    let mut state = populated_state();
+    let target = state.messages[1].event_id;
+    state.jump_to = Some(target);
+    state.notice = None;
+    render(&ctx, &mut state, SIZES[0]);
+    assert_eq!(state.jump_to, None, "the jump was not consumed");
+    assert!(
+        state.notice.is_none(),
+        "a hit that is loaded should not warn: {:?}",
+        state.notice
+    );
+
+    // A hit older than the page kept in memory must clear itself and tell the
+    // reader how to reach it, instead of pinning every later frame to a
+    // message that is not there.
+    state.jump_to = Some(EventId([0xEE; 32]));
+    state.notice = None;
+    render(&ctx, &mut state, SIZES[0]);
+    assert_eq!(state.jump_to, None, "an unfound jump was not cleared");
+    assert!(
+        state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("older than the loaded history"),
+        "the missing hit was not explained: {:?}",
+        state.notice
+    );
+}
+
+// --- profiles and direct messages -----------------------------------------
+
+#[test]
+fn profile_dialogs_render_for_another_member_and_self_editing() {
+    let ctx = context();
+    let mut state = populated_state();
+
+    // Another member's read-only profile, with the daemon-resolved counts.
+    state.open_profile(GUILD, other().author_id());
+    state.apply_reply(
+        RequestTag::MemberProfile {
+            guild_id: GUILD,
+            author: other().author_id(),
+        },
+        Ok(Reply::Member(profile(&other(), "Ada"))),
+    );
+    for size in SIZES {
+        render(&ctx, &mut state, size);
+    }
+    assert!(!state.profile_editing);
+    assert_eq!(
+        state
+            .profile
+            .as_ref()
+            .map(|profile| profile.display_name.as_str()),
+        Some("Ada")
+    );
+
+    // Your own profile can be switched into edit mode and saved.
+    state.open_profile(GUILD, me().author_id());
+    state.apply_reply(
+        RequestTag::MemberProfile {
+            guild_id: GUILD,
+            author: me().author_id(),
+        },
+        Ok(Reply::Member(profile(&me(), "Conleth"))),
+    );
+    state.begin_profile_edit();
+    state.profile_about = "  a draft about  ".to_string();
+    state.profile_pronouns = " they/them ".to_string();
+    state.profile_links = " https://example.com/new \n".to_string();
+    for size in SIZES {
+        render(&ctx, &mut state, size);
+    }
+    let save = state.profile_save_request().expect("a valid draft");
+    assert_eq!(
+        save,
+        Action::SaveProfile {
+            guild_id: GUILD,
+            about: "a draft about".to_string(),
+            pronouns: "they/them".to_string(),
+            links: vec!["https://example.com/new".to_string()],
+        }
+    );
+}
+
+#[test]
+fn the_direct_message_list_and_header_render() {
+    let ctx = context();
+    let dm = GuildMeta {
+        id: GuildId([6; 32]),
+        name: "ada, conleth".to_string(),
+        founder: me().author_id(),
+        created_at: 1_700_000_100,
+    };
+    let dm_channel = ChannelId([7; 16]);
+    let peer = MemberInfo {
+        guild_id: dm.id,
+        author: other().author_id(),
+        display_name: "Ada".to_string(),
+        joined_at: 1_700_000_000,
+    };
+    let mut state = populated_state();
+    state.apply_reply(
+        RequestTag::DirectMessages,
+        Ok(Reply::DirectMessages(vec![DirectConversation {
+            guild: dm.clone(),
+            peer: peer.clone(),
+        }])),
+    );
+    state.dm_unread.insert(dm.id, 2);
+
+    // The DM row renders next to the commune channels without being selected.
+    for size in SIZES {
+        render(&ctx, &mut state, size);
+    }
+    assert_eq!(state.direct_messages.len(), 1);
+    assert_eq!(state.dm_unread_for(dm.id), 2);
+
+    // Selecting it switches the header and status bar to `dm:Ada` and loads
+    // its one channel and two-person roster.
+    state.select_guild(dm.id);
+    state.apply_reply(
+        RequestTag::ChannelTree(dm.id),
+        Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+            categories: Vec::new(),
+            channels: vec![ovvc_core::ChannelView {
+                id: dm_channel,
+                guild_id: dm.id,
+                name: "direct".to_string(),
+                created_by: me().author_id(),
+                created_at: 1_700_000_100,
+                kind: ovvc_core::ChannelKind::Text,
+                parent: None,
+            }],
+        })),
+    );
+    state.apply_reply(
+        RequestTag::Members(dm.id),
+        Ok(Reply::Members(vec![
+            member(&me(), "Conleth"),
+            MemberInfo {
+                guild_id: dm.id,
+                ..peer
+            },
+        ])),
+    );
+    state.apply_event(DaemonEvent::Presence {
+        guild_id: dm.id,
+        author: other().author_id(),
+        status: PresenceStatus::Online,
+    });
+    for size in SIZES {
+        render(&ctx, &mut state, size);
+    }
+    assert_eq!(
+        state
+            .selected_dm()
+            .map(|conversation| conversation.guild.id),
+        Some(dm.id)
+    );
+    assert!(!state.members.is_empty());
+}
+
+#[test]
+fn a_late_profile_reply_for_a_closed_dialog_renders() {
+    let ctx = context();
+    let mut state = populated_state();
+    state.open_profile(GUILD, other().author_id());
+    state.close_profile();
+    state.apply_reply(
+        RequestTag::MemberProfile {
+            guild_id: GUILD,
+            author: other().author_id(),
+        },
+        Ok(Reply::Member(profile(&other(), "Ada"))),
+    );
+    assert!(
+        state.profile.is_none(),
+        "the closed dialog kept a late reply"
+    );
+    assert_eq!(state.dialog, Dialog::None);
+    render(&ctx, &mut state, SIZES[0]);
+}
+
+#[test]
+fn a_failed_profile_read_renders_the_unavailable_state() {
+    let ctx = context();
+    let mut state = populated_state();
+    let unknown = Identity::from_seed([200u8; 32]);
+    state.open_profile(GUILD, unknown.author_id());
+    state.profile_loading = true;
+    state.profile_stale = false;
+    state.apply_reply(
+        RequestTag::MemberProfile {
+            guild_id: GUILD,
+            author: unknown.author_id(),
+        },
+        Err(ovvc_ipc::IpcError::not_found("member not found")),
+    );
+    assert!(!state.profile_loading);
+    assert!(
+        !state.profile_stale,
+        "a failed read must not retry by itself"
+    );
+    assert_eq!(state.error.as_deref(), Some("member not found"));
+    for size in SIZES {
+        render(&ctx, &mut state, size);
+    }
 }

@@ -8,6 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 ovvc-core = { path = "../ovvc-core" }
+ovvc-media = { path = "../ovvc-media" }
+blake3.workspace = true
 postcard.workspace = true
 serde.workspace = true
 thiserror.workspace = true

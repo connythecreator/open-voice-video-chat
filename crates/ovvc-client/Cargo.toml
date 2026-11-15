@@ -16,6 +16,7 @@ store = ["dep:ovvc-store"]
 anyhow.workspace = true
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
+ovvc-media = { path = "../ovvc-media" }
 ovvc-net = { path = "../ovvc-net" }
 ovvc-store = { path = "../ovvc-store", optional = true }
 thiserror.workspace = true

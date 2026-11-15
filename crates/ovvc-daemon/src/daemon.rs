@@ -5,21 +5,33 @@
 //! so a CLI, TUI, GUI and web shell can run side by side against one identity
 //! without fighting over the store lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use ovvc_audio::{
+    AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
+    BackendKind, EngineConfig,
+};
 use ovvc_client::{Client, ClientError, ClientEvent, Invite, NetworkOptions};
 use ovvc_control::{ControlFrame, SessionId, now_ms};
 use ovvc_core::model::now_unix;
-use ovvc_core::{AuthorId, GuildId, SearchHit as CoreSearchHit};
-use ovvc_ipc::{
-    ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, NetworkOptionsDto, Op,
-    PeerSnapshot, Reply,
+use ovvc_core::{
+    AuthorId, ChannelId, ChannelKind, EventKind, GuildId, SearchHit as CoreSearchHit,
+    has_mention_syntax,
 };
+use ovvc_ipc::{
+    ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, NetworkOptionsDto,
+    NotificationSettings, Op, PeerSnapshot, Reply, VoiceAudioStats,
+};
+use ovvc_media::call::CallId;
 use tokio::sync::{broadcast, watch};
 
 use crate::control_hub::{ControlHub, HubOutcome};
+use crate::network_state::{self, SavedNetwork};
+use crate::notifications::{NotificationFilter, notification_reason};
+use crate::settings;
 
 /// How many events a slow frontend may fall behind before it sees a lag
 /// notification. Events are best-effort by design: a frontend that needs an
@@ -78,36 +90,111 @@ fn push_unique(list: &mut Vec<String>, value: String) {
     }
 }
 
+/// One running audio service and the last counters it reported.
+struct AudioCall {
+    handle: AudioHandle,
+    /// Distinguishes this service from a replacement on the same call key, so
+    /// a late `Stopped` or `Error` from the old thread cannot retire the new
+    /// one.
+    generation: u64,
+    last_stats: Option<VoiceAudioStats>,
+}
+
 pub struct Daemon {
     pub client: Arc<Client>,
+    /// The layered configuration this process started with.
+    pub config: Arc<ovvc_config::Config>,
     pub data_dir: PathBuf,
     pub socket: PathBuf,
     pub started_at: u64,
     pub events: broadcast::Sender<DaemonEvent>,
+    /// Audio service events, consumed by the audio pump.
+    audio_events: broadcast::Sender<AudioEventEnvelope>,
+    /// Audio services keyed by the call they carry.
+    audio: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), AudioCall>>,
+    /// Next audio service generation, so events can be matched to the thread
+    /// that produced them.
+    audio_generation: AtomicU64,
     network: Mutex<NetworkState>,
     control: tokio::sync::Mutex<ControlHub>,
+    /// Event ids already raised as notifications, bounded so a resync does not
+    /// notify twice and memory stays flat.
+    notifications: Mutex<NotificationFilter>,
+    /// Notification preferences, shared with the desktop notifier so a mute
+    /// applies to both the in-app alert and the popup.
+    settings: Arc<Mutex<NotificationSettings>>,
+    /// Which guilds were online when the daemon last stopped, so a restart
+    /// rejoins the peer network instead of silently going offline.
+    saved_network: Mutex<Vec<SavedNetwork>>,
+    /// Guilds a frontend took offline in this session. Resume must not bring
+    /// one of these back while it is still working through its list: the click
+    /// wins over the saved intent, and the intent is kept for the next start.
+    session_offline: Mutex<HashSet<GuildId>>,
     shutdown: watch::Sender<bool>,
 }
 
 impl Daemon {
     pub fn new(
         client: Arc<Client>,
+        config: Arc<ovvc_config::Config>,
         data_dir: PathBuf,
         socket: PathBuf,
         shutdown: watch::Sender<bool>,
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (audio_events, _) = broadcast::channel(EVENT_CAPACITY);
         let control = ControlHub::new(client.identity().clone());
+        let settings = Arc::new(Mutex::new(settings::load(&data_dir)));
+        let saved_network = Mutex::new(network_state::load(&data_dir));
         Self {
             client,
+            config,
             data_dir,
             socket,
             started_at: now_unix(),
             events,
+            audio_events,
+            audio: tokio::sync::Mutex::new(HashMap::new()),
+            audio_generation: AtomicU64::new(0),
             network: Mutex::new(NetworkState::default()),
             control: tokio::sync::Mutex::new(control),
+            notifications: Mutex::new(NotificationFilter::new()),
+            settings,
+            saved_network,
+            session_offline: Mutex::new(HashSet::new()),
             shutdown,
         }
+    }
+
+    /// The shared settings handle, for the desktop notifier.
+    pub fn settings_handle(&self) -> Arc<Mutex<NotificationSettings>> {
+        Arc::clone(&self.settings)
+    }
+
+    pub fn notification_settings(&self) -> NotificationSettings {
+        self.settings
+            .lock()
+            .expect("settings mutex poisoned")
+            .clone()
+    }
+
+    /// Apply one preference change to the daemon's copy and persist it.
+    ///
+    /// The read, the change and the write happen under the same lock, so two
+    /// frontends changing different fields cannot clobber one another with a
+    /// stale whole-struct copy. If the write fails the in-memory copy is left
+    /// untouched, so the daemon never reports a setting it has not saved.
+    fn update_notification_settings(
+        &self,
+        change: impl FnOnce(&mut NotificationSettings),
+    ) -> Result<(), IpcError> {
+        let mut current = self.settings.lock().expect("settings mutex poisoned");
+        let mut next = current.clone();
+        change(&mut next);
+        settings::save(&self.data_dir, &next)
+            .map_err(|error| IpcError::internal(format!("save notification settings: {error}")))?;
+        *current = next;
+        Ok(())
     }
 
     pub fn emit(&self, event: DaemonEvent) {
@@ -118,8 +205,667 @@ impl Daemon {
         let _ = self.shutdown.send(true);
     }
 
+    // --- peer-network intent ----------------------------------------------
+
+    /// Remember that this guild should be online, and with which addresses.
+    ///
+    /// Called only after the client accepted the request, so a refused listen
+    /// address is never written into the next start. The lock is held across
+    /// the write: two frontends connecting at once must not overwrite each
+    /// other with a stale whole-file snapshot, the same rule the settings file
+    /// follows.
+    fn remember_online(&self, intent: SavedNetwork) {
+        let mut saved = self
+            .saved_network
+            .lock()
+            .expect("network intent mutex poisoned");
+        saved.retain(|existing| existing.guild_id != intent.guild_id);
+        saved.push(intent);
+        persist_network_intent(&self.data_dir, &saved);
+    }
+
+    /// Drop a guild's record, for a guild the person left.
+    ///
+    /// [ go offline ] is deliberately not recorded: it stops the node for this
+    /// session, but the intent that the guild belongs online stays, so the next
+    /// start rejoins it. Otherwise a frontend that disconnects on exit (the CLI
+    /// chat does) would quietly strand the machine.
+    fn forget_guild(&self, guild_id: GuildId) {
+        let hex = guild_id.to_hex();
+        let mut saved = self
+            .saved_network
+            .lock()
+            .expect("network intent mutex poisoned");
+        saved.retain(|existing| existing.guild_id != hex);
+        persist_network_intent(&self.data_dir, &saved);
+    }
+
+    /// Take a guild offline for the rest of this session, without forgetting
+    /// that it belongs online next time.
+    fn mark_session_offline(&self, guild_id: GuildId) {
+        self.session_offline
+            .lock()
+            .expect("session offline mutex poisoned")
+            .insert(guild_id);
+    }
+
+    /// A frontend asked for the guild again, so resume may connect it.
+    fn mark_session_online(&self, guild_id: GuildId) {
+        self.session_offline
+            .lock()
+            .expect("session offline mutex poisoned")
+            .remove(&guild_id);
+    }
+
+    fn is_session_offline(&self, guild_id: GuildId) -> bool {
+        self.session_offline
+            .lock()
+            .expect("session offline mutex poisoned")
+            .contains(&guild_id)
+    }
+
+    /// Rejoin the guilds this daemon was online in before it last stopped.
+    ///
+    /// `online_by_default` is set by an interactive frontend that spawned the
+    /// daemon (the GUI or TUI). It means "I opened the app, bring my guilds
+    /// up", so guilds with no saved intent are connected on an ephemeral port.
+    /// A daemon started by a one-shot CLI command leaves guilds it has never
+    /// seen online alone, because `ovvc history` should not open a socket.
+    pub async fn resume_network(&self, online_by_default: bool) {
+        let guilds = match self.client.list_guilds() {
+            Ok(guilds) => guilds,
+            Err(error) => {
+                eprintln!("ovvc-daemon: could not list guilds to resume the network: {error}");
+                return;
+            }
+        };
+
+        // Prune, merge and persist under one lock. Holding it across the write
+        // stops a concurrent connect from being overwritten by this task's
+        // older snapshot.
+        let targets: Vec<SavedNetwork> = {
+            let mut saved = self
+                .saved_network
+                .lock()
+                .expect("network intent mutex poisoned");
+            let before = (
+                saved.len(),
+                saved
+                    .iter()
+                    .map(|entry| entry.guild_id.clone())
+                    .collect::<Vec<_>>(),
+            );
+            // A guild that was left, or whose store was reset, must not keep a
+            // record that makes every future start try to rejoin it.
+            saved.retain(|entry| {
+                entry
+                    .guild_id()
+                    .is_some_and(|guild_id| guilds.iter().any(|guild| guild.id == guild_id))
+            });
+            if online_by_default {
+                for guild in &guilds {
+                    if !saved
+                        .iter()
+                        .any(|entry| entry.guild_id == guild.id.to_hex())
+                    {
+                        saved.push(SavedNetwork::new(
+                            guild.id,
+                            true,
+                            &NetworkOptionsDto {
+                                listen: vec!["/ip4/0.0.0.0/tcp/0".to_string()],
+                                ..NetworkOptionsDto::default()
+                            },
+                        ));
+                    }
+                }
+            }
+            let after = (
+                saved.len(),
+                saved
+                    .iter()
+                    .map(|entry| entry.guild_id.clone())
+                    .collect::<Vec<_>>(),
+            );
+            if before != after {
+                persist_network_intent(&self.data_dir, &saved);
+            }
+            saved.iter().filter(|entry| entry.online).cloned().collect()
+        };
+
+        for intent in targets {
+            let Some(guild_id) = intent.guild_id() else {
+                continue;
+            };
+            // A frontend can attach and take the guild offline while this
+            // task is still working through the list. The click wins.
+            if self.is_session_offline(guild_id) {
+                continue;
+            }
+            let still_online = self
+                .saved_network
+                .lock()
+                .expect("network intent mutex poisoned")
+                .iter()
+                .any(|entry| entry.guild_id == intent.guild_id && entry.online);
+            if !still_online {
+                continue;
+            }
+            let options = match network_options(intent.options()) {
+                Ok(options) => options,
+                Err(error) => {
+                    self.emit(DaemonEvent::Error {
+                        guild_id: Some(guild_id),
+                        message: format!("could not rejoin commune {}: {error}", guild_id.short()),
+                    });
+                    continue;
+                }
+            };
+            match self.client.connect(guild_id, options).await {
+                Ok(()) => {
+                    // The connect itself takes time. A frontend may have sent
+                    // [ go offline ] or left the guild while it was starting;
+                    // in that case undo the node rather than leave it running.
+                    let cancelled = self.is_session_offline(guild_id);
+                    if cancelled {
+                        self.client.disconnect(guild_id);
+                        self.network
+                            .lock()
+                            .expect("network state mutex poisoned")
+                            .remove(guild_id);
+                        continue;
+                    }
+                    self.network
+                        .lock()
+                        .expect("network state mutex poisoned")
+                        .entry(guild_id);
+                }
+                Err(error) => {
+                    // A frontend may not be attached yet, and the event
+                    // broadcast has no replay, so a failed resume would
+                    // otherwise leave no trace at all. The repair pass retries
+                    // it; this line is what tells an operator why.
+                    eprintln!(
+                        "ovvc-daemon: could not rejoin the peer network for guild {}: {error}",
+                        guild_id.short()
+                    );
+                    self.emit(DaemonEvent::Error {
+                        guild_id: Some(guild_id),
+                        message: format!(
+                            "could not rejoin the peer network for commune {}: {error}",
+                            guild_id.short()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Bring back any guild that is meant to be online but whose node is gone.
+    ///
+    /// A start can fail because a saved port was busy, and a node loop can
+    /// exit on its own. Without this the guild stays offline until the daemon
+    /// is restarted or a person clicks, so the ticker retries every
+    /// `NETWORK_REPAIR_INTERVAL`. A guild a frontend took offline in this
+    /// session is left alone, and a connect that finishes after such a click
+    /// is undone, so the retry can never resurrect it.
+    pub async fn repair_network(&self) {
+        let targets: Vec<SavedNetwork> = self
+            .saved_network
+            .lock()
+            .expect("network intent mutex poisoned")
+            .iter()
+            .filter(|entry| entry.online)
+            .cloned()
+            .collect();
+        for intent in targets {
+            let Some(guild_id) = intent.guild_id() else {
+                continue;
+            };
+            if self.is_session_offline(guild_id) || self.client.is_connected(guild_id) {
+                continue;
+            }
+            let options = match network_options(intent.options()) {
+                Ok(options) => options,
+                Err(error) => {
+                    eprintln!(
+                        "ovvc-daemon: could not retry guild {}: {error}",
+                        guild_id.short()
+                    );
+                    continue;
+                }
+            };
+            match self.client.connect(guild_id, options).await {
+                Ok(()) => {
+                    if self.is_session_offline(guild_id) {
+                        self.client.disconnect(guild_id);
+                        self.network
+                            .lock()
+                            .expect("network state mutex poisoned")
+                            .remove(guild_id);
+                    } else {
+                        self.network
+                            .lock()
+                            .expect("network state mutex poisoned")
+                            .entry(guild_id);
+                    }
+                }
+                Err(error) => eprintln!(
+                    "ovvc-daemon: could not bring guild {} back online: {error}",
+                    guild_id.short()
+                ),
+            }
+        }
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<DaemonEvent> {
         self.events.subscribe()
+    }
+
+    // --- call audio ------------------------------------------------------
+
+    /// Subscribe to the audio services' media, speaking and stats events.
+    pub fn subscribe_audio(&self) -> broadcast::Receiver<AudioEventEnvelope> {
+        self.audio_events.subscribe()
+    }
+
+    /// Start the audio service for a call, idempotently.
+    ///
+    /// The service thread builds its own backend, which is required for the
+    /// `!Send` PipeWire backend. This function only stores the command handle;
+    /// the central pump turns the service's events into network traffic and
+    /// frontend events.
+    pub async fn start_audio(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    ) {
+        let mut audio = self.audio.lock().await;
+        if audio.contains_key(&(guild_id, channel_id)) {
+            return;
+        }
+
+        let settings = &self.config.audio;
+        let bitrate_kbps = ovvc_media::VoiceProfile::from_name(&settings.profile)
+            .map(ovvc_media::VoiceProfile::bitrate_kbps)
+            .unwrap_or(16);
+        let mut engine = EngineConfig {
+            sample_rate: settings.sample_rate,
+            frame_ms: settings.frame_ms,
+            bitrate_kbps,
+            jitter_depth: 3,
+            ..EngineConfig::default()
+        };
+        let pipelines = match &settings.pipeline {
+            Some(path) => match ovvc_audio::pipeline_config::load(path) {
+                Ok(pipelines) => pipelines,
+                Err(error) => {
+                    self.emit(DaemonEvent::Error {
+                        guild_id: Some(guild_id),
+                        message: format!(
+                            "could not load the audio pipeline from {}: {error}",
+                            path.display()
+                        ),
+                    });
+                    return;
+                }
+            },
+            None => ovvc_audio::default_pipelines(),
+        };
+        engine.capture_pipeline = pipelines.capture;
+        engine.playback_pipeline = pipelines.playback;
+
+        let backend = BackendKind::parse(&settings.backend).unwrap_or_default();
+        let generation = self.audio_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let config = AudioCallConfig {
+            guild_id,
+            channel_id,
+            call_id: CallId::for_channel(channel_id),
+            local_author: self.client.author_id(),
+            engine,
+            backend,
+            muted,
+            deafened,
+            push_to_talk,
+            events: self.audio_events.clone(),
+            generation,
+        };
+        match ovvc_audio::spawn(config) {
+            Ok((handle, _thread)) => {
+                audio.insert(
+                    (guild_id, channel_id),
+                    AudioCall {
+                        handle,
+                        generation,
+                        last_stats: None,
+                    },
+                );
+            }
+            Err(error) => self.emit(DaemonEvent::Error {
+                guild_id: Some(guild_id),
+                message: format!("could not start call audio: {error}"),
+            }),
+        }
+    }
+
+    /// Stop the audio service for a call, if one is running.
+    pub async fn stop_audio(&self, guild_id: GuildId, channel_id: ChannelId) {
+        let call = self.audio.lock().await.remove(&(guild_id, channel_id));
+        if let Some(call) = call {
+            let _ = call.handle.send(AudioCommand::Stop);
+        }
+    }
+
+    /// Stop every call running in a guild, for disconnect and leaving.
+    pub async fn stop_audio_guild(&self, guild_id: GuildId) {
+        let keys = self.audio_keys(guild_id).await;
+        for (guild_id, channel_id) in keys {
+            self.stop_audio(guild_id, channel_id).await;
+        }
+    }
+
+    /// Stop every audio service, for daemon shutdown.
+    pub async fn stop_all_audio(&self) {
+        let keys: Vec<(GuildId, ChannelId)> = self.audio.lock().await.keys().copied().collect();
+        for (guild_id, channel_id) in keys {
+            self.stop_audio(guild_id, channel_id).await;
+        }
+    }
+
+    async fn audio_keys(&self, guild_id: GuildId) -> Vec<(GuildId, ChannelId)> {
+        self.audio
+            .lock()
+            .await
+            .keys()
+            .filter(|(call_guild, _)| *call_guild == guild_id)
+            .copied()
+            .collect()
+    }
+
+    /// Pass new mute/deafen/push-to-talk gates to a running call.
+    async fn set_audio_state(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    ) {
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::SetState {
+                muted,
+                deafened,
+                push_to_talk,
+            });
+        }
+    }
+
+    /// Tell a running call whether the push-to-talk key is held.
+    async fn set_push_to_talk_held(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        held: bool,
+    ) {
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::PushToTalkHeld(held));
+        }
+    }
+
+    /// Whether the stored service for this call is the one that emitted an
+    /// event. A stale event from a stopped thread must be ignored, or a late
+    /// `Stopped` could retire the replacement service started by a rejoin.
+    async fn audio_generation_matches(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        generation: u64,
+    ) -> bool {
+        self.audio
+            .lock()
+            .await
+            .get(&(guild_id, channel_id))
+            .is_some_and(|call| call.generation == generation)
+    }
+
+    /// Remove the call's service if it is still `generation`, returning
+    /// whether it was removed.
+    async fn remove_audio_if_generation(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        generation: u64,
+    ) -> bool {
+        let mut audio = self.audio.lock().await;
+        if audio
+            .get(&(guild_id, channel_id))
+            .is_some_and(|call| call.generation == generation)
+        {
+            audio.remove(&(guild_id, channel_id));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handle one event from a call's audio service.
+    pub async fn handle_audio_event(&self, envelope: AudioEventEnvelope) {
+        let AudioEventEnvelope {
+            guild_id,
+            channel_id,
+            generation,
+            event,
+        } = envelope;
+        match event {
+            AudioEvent::Media(packet) => {
+                if self
+                    .audio_generation_matches(guild_id, channel_id, generation)
+                    .await
+                {
+                    self.forward_media(guild_id, channel_id, packet).await;
+                }
+            }
+            AudioEvent::Speaking(speaking) => {
+                if self
+                    .audio_generation_matches(guild_id, channel_id, generation)
+                    .await
+                {
+                    self.apply_local_speaking(guild_id, channel_id, speaking)
+                        .await;
+                }
+            }
+            AudioEvent::Stats(stats) => {
+                self.apply_audio_stats(guild_id, channel_id, generation, stats)
+                    .await;
+            }
+            AudioEvent::Error(message) => {
+                if self
+                    .remove_audio_if_generation(guild_id, channel_id, generation)
+                    .await
+                {
+                    self.emit(DaemonEvent::Error {
+                        guild_id: Some(guild_id),
+                        message,
+                    });
+                }
+            }
+            AudioEvent::Stopped => {
+                self.remove_audio_if_generation(guild_id, channel_id, generation)
+                    .await;
+            }
+        }
+    }
+
+    /// Send one captured packet to the other members of the call.
+    ///
+    /// The control hub is the source of truth for the roster, so a call that
+    /// has ended, or a snapshot that does not name any other member, simply
+    /// drops the packet rather than dialling a stale peer.
+    async fn forward_media(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: ovvc_media::MediaPacket,
+    ) {
+        let members = self.members(guild_id);
+        let snapshot = {
+            let mut hub = self.control.lock().await;
+            hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
+        };
+        let Some(call) = voice_call(&snapshot, channel_id) else {
+            return;
+        };
+        let local_author = self.client.author_id();
+        let authors: Vec<AuthorId> = call
+            .members
+            .iter()
+            .map(|member| member.author)
+            .filter(|author| *author != local_author)
+            .collect();
+        if authors.is_empty() {
+            return;
+        }
+        // A frame that cannot be sent is superseded by the next one, so the
+        // error is dropped rather than turned into a per-packet frontend event.
+        let _ = self
+            .client
+            .send_media(guild_id, channel_id, packet, &authors);
+    }
+
+    /// Publish the local speaking indicator when the detector changes.
+    ///
+    /// Only a change is signed and broadcast, so a steady microphone does not
+    /// flood the control session with identical frames.
+    async fn apply_local_speaking(&self, guild_id: GuildId, channel_id: ChannelId, speaking: bool) {
+        let local_author = self.client.author_id();
+        let members = self.members(guild_id);
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            let snapshot = hub.voice_snapshot(guild_id, channel_id, &members, now_ms());
+            let Some(mut state) = voice_call(&snapshot, channel_id).and_then(|call| {
+                call.members
+                    .iter()
+                    .find(|member| member.author == local_author)
+                    .map(|member| member.state)
+            }) else {
+                return;
+            };
+            if state.speaking == speaking {
+                return;
+            }
+            state.speaking = speaking;
+            hub.set_voice_state(guild_id, channel_id, &members, state, now_ms())
+        };
+        match outcome {
+            Ok(outcome) => self.broadcast_outcome(outcome),
+            Err(error) => self.emit(DaemonEvent::Error {
+                guild_id: Some(guild_id),
+                message: format!("could not publish the speaking state: {error}"),
+            }),
+        }
+    }
+
+    /// Store and publish one stats sample from a call's audio service.
+    async fn apply_audio_stats(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        generation: u64,
+        stats: AudioStats,
+    ) {
+        // The engine keeps a decoder per author it has ever heard, so its own
+        // `peers` counter cannot fall when a member leaves. Cap it by the live
+        // call roster, which keeps the value meaning "mixed streams" while
+        // letting it drop as members leave.
+        let roster_peers = self.voice_peer_count(guild_id, channel_id).await;
+        let peers = stats.peers.min(roster_peers);
+        let stats = VoiceAudioStats {
+            backend: stats.backend,
+            captured: stats.captured,
+            packets: stats.packets,
+            played: stats.played,
+            concealed: stats.concealed,
+            lost: stats.lost,
+            decode_errors: stats.decode_errors,
+            peers,
+            xruns: stats.xruns,
+            latency_ms: stats.latency_ms,
+            peak: stats.peak,
+            rms: stats.rms,
+        };
+        {
+            let mut audio = self.audio.lock().await;
+            let Some(call) = audio.get_mut(&(guild_id, channel_id)) else {
+                return;
+            };
+            if call.generation != generation {
+                // A stopped service's last sample must not overwrite the
+                // counters of the service that replaced it.
+                return;
+            }
+            call.last_stats = Some(stats.clone());
+        }
+        self.emit(DaemonEvent::VoiceAudio {
+            guild_id,
+            channel_id,
+            stats,
+        });
+    }
+
+    /// Other members named by the call's current voice snapshot.
+    async fn voice_peer_count(&self, guild_id: GuildId, channel_id: ChannelId) -> usize {
+        let local_author = self.client.author_id();
+        let members = self.members(guild_id);
+        let snapshot = {
+            let mut hub = self.control.lock().await;
+            hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
+        };
+        voice_call(&snapshot, channel_id)
+            .map(|call| {
+                call.members
+                    .iter()
+                    .filter(|member| member.author != local_author)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Accept a media frame from the network and hand it to the local engine.
+    async fn handle_incoming_media(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: ovvc_media::MediaPacket,
+        from: &str,
+    ) {
+        let members = self.client.list_members(guild_id).unwrap_or_default();
+        let Some(author) = author_for_peer(from, &members) else {
+            return;
+        };
+        // The transport proves who sent the frame; the packet's own author
+        // field is not trusted unless the two agree.
+        if author != packet.author {
+            return;
+        }
+        // A guild member outside the call cannot inject audio into it.
+        let authors: Vec<AuthorId> = members.iter().map(|member| member.author).collect();
+        let in_call = {
+            let mut hub = self.control.lock().await;
+            let snapshot = hub.voice_snapshot(guild_id, channel_id, &authors, now_ms());
+            voice_call(&snapshot, channel_id)
+                .is_some_and(|call| call.members.iter().any(|member| member.author == author))
+        };
+        if !in_call {
+            return;
+        }
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::Media(packet));
+        }
     }
 
     // --- request dispatch ------------------------------------------------
@@ -143,6 +889,72 @@ impl Daemon {
                     .create_channel(guild_id, &name)
                     .map_err(to_ipc)?,
             )),
+            Op::CreateChannelIn {
+                guild_id,
+                name,
+                kind,
+                parent,
+            } => Ok(Reply::Channel(
+                self.client
+                    .create_channel_in(guild_id, &name, kind, parent)
+                    .map_err(to_ipc)?,
+            )),
+            Op::CreateCategory { guild_id, name } => Ok(Reply::Category(
+                self.client
+                    .create_category(guild_id, &name)
+                    .map_err(to_ipc)?,
+            )),
+            Op::RenameChannel {
+                guild_id,
+                channel_id,
+                name,
+            } => {
+                self.client
+                    .rename_channel(guild_id, channel_id, &name)
+                    .map_err(to_ipc)?;
+                Ok(Reply::Unit)
+            }
+            Op::MoveChannel {
+                guild_id,
+                channel_id,
+                parent,
+            } => {
+                self.client
+                    .move_channel(guild_id, channel_id, parent)
+                    .map_err(to_ipc)?;
+                Ok(Reply::Unit)
+            }
+            Op::ChannelTree { guild_id } => Ok(Reply::ChannelTree(ChannelTreeDto {
+                categories: self.client.list_categories(guild_id).map_err(to_ipc)?,
+                channels: self.client.list_channel_views(guild_id).map_err(to_ipc)?,
+            })),
+            Op::NotificationSettings => {
+                Ok(Reply::NotificationSettings(self.notification_settings()))
+            }
+            Op::SetDesktopNotifications { enabled } => {
+                self.update_notification_settings(|settings| settings.desktop = enabled)?;
+                Ok(Reply::Unit)
+            }
+            Op::SetDoNotDisturb { enabled } => {
+                self.update_notification_settings(|settings| settings.dnd = enabled)?;
+                Ok(Reply::Unit)
+            }
+            Op::SetQuietHours { quiet_hours } => {
+                self.update_notification_settings(|settings| settings.quiet_hours = quiet_hours)?;
+                Ok(Reply::Unit)
+            }
+            Op::SetChannelMuted { channel_id, muted } => {
+                self.update_notification_settings(|settings| {
+                    toggle_id(&mut settings.muted_channels, channel_id, muted);
+                })?;
+                Ok(Reply::Unit)
+            }
+            Op::SetGuildMuted { guild_id, muted } => {
+                self.update_notification_settings(|settings| {
+                    toggle_id(&mut settings.muted_guilds, guild_id, muted);
+                })?;
+                Ok(Reply::Unit)
+            }
             Op::ListMembers { guild_id } => Ok(Reply::Members(
                 self.client.list_members(guild_id).map_err(to_ipc)?,
             )),
@@ -155,13 +967,58 @@ impl Daemon {
                     .map_err(to_ipc)?;
                 Ok(Reply::Unit)
             }
+            Op::SetProfile {
+                guild_id,
+                about,
+                pronouns,
+                links,
+            } => Ok(Reply::Event(
+                self.client
+                    .set_profile(guild_id, &about, &pronouns, &links)
+                    .map_err(to_ipc)?,
+            )),
+            Op::GetMember { guild_id, author } => Ok(Reply::Member(
+                self.client.member_profile(guild_id, author).map_err(to_ipc)?,
+            )),
+            Op::OpenDirectMessage { context, peer } => {
+                let guild = self
+                    .client
+                    .open_direct_message(context, peer)
+                    .await
+                    .map_err(to_ipc)?;
+                // The client started the DM node with the addresses it knew
+                // in the context guild. Remember the guild as online so a
+                // daemon restart resumes it on the default bind; mDNS and the
+                // guild's DHT record are how it finds the peer again.
+                let guild_id = guild.id;
+                self.network
+                    .lock()
+                    .expect("network state mutex poisoned")
+                    .entry(guild_id);
+                self.mark_session_online(guild_id);
+                self.remember_online(SavedNetwork::new(
+                    guild_id,
+                    true,
+                    &NetworkOptionsDto::default(),
+                ));
+                Ok(Reply::GuildCreated(guild))
+            }
+            Op::ListDirectMessages => Ok(Reply::DirectMessages(
+                self.client.list_direct_messages().map_err(to_ipc)?,
+            )),
             Op::LeaveGuild { guild_id } => {
+                self.stop_audio_guild(guild_id).await;
                 self.client.leave_guild(guild_id).map_err(to_ipc)?;
                 self.client.disconnect(guild_id);
                 self.network
                     .lock()
                     .expect("network state mutex poisoned")
                     .remove(guild_id);
+                // A guild that was left must not be dialled again on the next
+                // start just because it was online when the person left it,
+                // nor by a resume that is still running right now.
+                self.forget_guild(guild_id);
+                self.mark_session_offline(guild_id);
                 Ok(Reply::Unit)
             }
             Op::History {
@@ -171,6 +1028,16 @@ impl Daemon {
             } => Ok(Reply::Events(
                 self.client
                     .history(guild_id, channel_id, limit)
+                    .map_err(to_ipc)?,
+            )),
+            Op::HistoryBefore {
+                guild_id,
+                channel_id,
+                cursor,
+                limit,
+            } => Ok(Reply::HistoryPage(
+                self.client
+                    .history_before(guild_id, channel_id, cursor, limit)
                     .map_err(to_ipc)?,
             )),
             Op::GetEvent { guild_id, event_id } => Ok(Reply::OptionalEvent(
@@ -196,6 +1063,36 @@ impl Daemon {
                     .post_message_full(guild_id, channel_id, &body, reply_to, &mentions)
                     .map_err(to_ipc)?,
             )),
+            Op::PostMessageRich {
+                guild_id,
+                channel_id,
+                body,
+                reply_to,
+                mentions,
+                attachments,
+            } => Ok(Reply::Event(
+                self.client
+                    .post_message_rich(
+                        guild_id,
+                        channel_id,
+                        &body,
+                        reply_to,
+                        &mentions,
+                        &attachments,
+                    )
+                    .map_err(to_ipc)?,
+            )),
+            Op::PutBlob { bytes } => {
+                Ok(Reply::BlobId(self.client.put_blob(&bytes).map_err(to_ipc)?))
+            }
+            Op::GetBlob { hash } => Ok(Reply::Blob(self.client.get_blob(hash).map_err(to_ipc)?)),
+            Op::HasBlob { hash } => Ok(Reply::Bool(self.client.has_blob(hash).map_err(to_ipc)?)),
+            Op::FetchBlob { guild_id, hash } => Ok(Reply::Blob(Some(
+                self.client
+                    .fetch_blob(guild_id, hash)
+                    .await
+                    .map_err(to_ipc)?,
+            ))),
             Op::EditMessage {
                 guild_id,
                 target,
@@ -256,13 +1153,38 @@ impl Daemon {
                 guild_id,
                 peers,
                 expires_in_secs,
-            } => Ok(Reply::Invite(
-                self.client
-                    .create_invite(guild_id, peers, expires_in_secs)
-                    .map_err(to_ipc)?,
-            )),
+            } => {
+                // An invite with no address cannot be dialled by anyone, so
+                // minting one only hands the user a dead code. Refuse here as
+                // well as in the GUI, because the CLI talks to this op too.
+                let dialable: Vec<String> = peers
+                    .into_iter()
+                    .filter(|address| {
+                        !address.contains("/ip4/0.0.0.0/") && !address.contains("/ip6/::/")
+                    })
+                    .collect();
+                if dialable.is_empty() {
+                    return Err(IpcError::invalid(
+                        "an invite needs at least one dialable address; go online first",
+                    ));
+                }
+                Ok(Reply::Invite(
+                    self.client
+                        .create_invite(guild_id, dialable, expires_in_secs)
+                        .map_err(to_ipc)?,
+                ))
+            }
             Op::JoinGuild { invite, options } => {
                 let invite = Invite::decode(&invite).map_err(IpcError::from)?;
+                // The invite's addresses are appended to `options` by the
+                // client for this call only; save the union so a restart can
+                // dial the inviter again without a fresh code.
+                let mut intent = SavedNetwork::new(invite.body.guild_id, true, &options);
+                for address in &invite.body.addresses {
+                    if !intent.dial.contains(address) {
+                        intent.dial.push(address.clone());
+                    }
+                }
                 let options = network_options(options)?;
                 let guild = self
                     .client
@@ -274,9 +1196,12 @@ impl Daemon {
                     .lock()
                     .expect("network state mutex poisoned")
                     .entry(guild_id);
+                self.mark_session_online(guild_id);
+                self.remember_online(intent);
                 Ok(Reply::Guild(Some(guild)))
             }
             Op::Connect { guild_id, options } => {
+                let intent = SavedNetwork::new(guild_id, true, &options);
                 let options = network_options(options)?;
                 self.client
                     .connect(guild_id, options)
@@ -286,14 +1211,20 @@ impl Daemon {
                     .lock()
                     .expect("network state mutex poisoned")
                     .entry(guild_id);
+                self.mark_session_online(guild_id);
+                self.remember_online(intent);
                 Ok(Reply::Unit)
             }
             Op::Disconnect { guild_id } => {
+                self.stop_audio_guild(guild_id).await;
                 self.client.disconnect(guild_id);
                 self.network
                     .lock()
                     .expect("network state mutex poisoned")
                     .remove(guild_id);
+                // The saved intent stays (the next start rejoins), but resume
+                // must not put this guild back up during this session.
+                self.mark_session_offline(guild_id);
                 Ok(Reply::Unit)
             }
             Op::ConnectionState { guild_id } => {
@@ -382,6 +1313,142 @@ impl Daemon {
                 self.broadcast_outcome(outcome);
                 Ok(Reply::Control(snapshot))
             }
+            Op::VoiceJoin {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                let members = self.members(guild_id);
+                let outcome = {
+                    let mut hub = self.control.lock().await;
+                    hub.voice_join(
+                        guild_id,
+                        channel_id,
+                        &members,
+                        muted,
+                        deafened,
+                        push_to_talk,
+                        now_ms(),
+                    )
+                    .map_err(control_error)?
+                };
+                let snapshot = voice_call(&outcome.snapshot, channel_id);
+                self.broadcast_outcome(outcome);
+                // The call now exists locally, so start capturing and playing
+                // even if the only member is this one.
+                self.start_audio(
+                    guild_id,
+                    channel_id,
+                    muted,
+                    deafened,
+                    push_to_talk,
+                )
+                .await;
+                // The roster join already carries these flags, but the audio
+                // engine starts with them off. Apply them to the new service
+                // (or an existing one, since start_audio is idempotent) so a
+                // member who was muted, deafened or on push-to-talk before
+                // this call does not transmit or play until they change it.
+                self.set_audio_state(guild_id, channel_id, muted, deafened, push_to_talk)
+                    .await;
+                Ok(Reply::Voice(snapshot))
+            }
+            Op::VoiceLeave {
+                guild_id,
+                channel_id,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                let members = self.members(guild_id);
+                let outcome = {
+                    let mut hub = self.control.lock().await;
+                    hub.voice_leave(guild_id, channel_id, &members, now_ms())
+                        .map_err(control_error)?
+                };
+                let snapshot = voice_call(&outcome.snapshot, channel_id);
+                self.broadcast_outcome(outcome);
+                self.stop_audio(guild_id, channel_id).await;
+                Ok(Reply::Voice(snapshot))
+            }
+            Op::SetVoiceState {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+                speaking,
+                video,
+                screen_share,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                let members = self.members(guild_id);
+                let state = ovvc_control::VoiceMemberState {
+                    muted,
+                    deafened,
+                    push_to_talk,
+                    speaking,
+                    video,
+                    screen_share,
+                };
+                let outcome = {
+                    let mut hub = self.control.lock().await;
+                    hub.set_voice_state(guild_id, channel_id, &members, state, now_ms())
+                        .map_err(control_error)?
+                };
+                let snapshot = voice_call(&outcome.snapshot, channel_id);
+                self.broadcast_outcome(outcome);
+                self.set_audio_state(guild_id, channel_id, muted, deafened, push_to_talk)
+                    .await;
+                Ok(Reply::Voice(snapshot))
+            }
+            Op::SetPushToTalkHeld {
+                guild_id,
+                channel_id,
+                held,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                self.set_push_to_talk_held(guild_id, channel_id, held)
+                    .await;
+                Ok(Reply::Unit)
+            }
+            Op::VoiceSnapshot {
+                guild_id,
+                channel_id,
+            } => {
+                // A text channel never carries a call; report that rather than
+                // creating a session for it.
+                if !self.is_voice_channel(guild_id, channel_id).unwrap_or(false) {
+                    return Ok(Reply::Voice(None));
+                }
+                let members = self.members(guild_id);
+                let snapshot = {
+                    let mut hub = self.control.lock().await;
+                    hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
+                };
+                Ok(Reply::Voice(voice_call(&snapshot, channel_id)))
+            }
+            Op::VoiceAudio {
+                guild_id,
+                channel_id,
+            } => {
+                let stats = self
+                    .audio
+                    .lock()
+                    .await
+                    .get(&(guild_id, channel_id))
+                    .and_then(|call| call.last_stats.clone());
+                Ok(Reply::VoiceAudio(stats))
+            }
             Op::ShutdownDaemon => Ok(Reply::Unit),
         }
     }
@@ -422,6 +1489,17 @@ impl Daemon {
         }
     }
 
+    /// Connected peers across every guild, for the tray status line.
+    #[cfg(feature = "tray")]
+    pub fn peer_count(&self) -> usize {
+        self.client
+            .list_guilds()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|guild| self.client.connection_state(guild.id).peers.len())
+            .sum()
+    }
+
     fn members(&self, guild_id: GuildId) -> Vec<AuthorId> {
         self.client
             .list_members(guild_id)
@@ -431,34 +1509,57 @@ impl Daemon {
             .collect()
     }
 
+    /// Whether `channel_id` is a voice channel in this guild. Voice ops refuse
+    /// a text channel rather than creating a control session that can never
+    /// carry audio.
+    fn is_voice_channel(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Result<bool, IpcError> {
+        Ok(self
+            .client
+            .list_channel_views(guild_id)
+            .map_err(to_ipc)?
+            .into_iter()
+            .any(|view| view.id == channel_id && view.kind == ChannelKind::Voice))
+    }
+
     pub fn connection_state(&self, guild_id: GuildId) -> ConnectionStateDto {
         let members = self.client.list_members(guild_id).unwrap_or_default();
-        let (listen, external, peers) = {
-            let network = self.network.lock().expect("network state mutex poisoned");
-            match network.guilds.get(&guild_id) {
-                Some(connection) => (
-                    connection.listen.clone(),
-                    connection.external.clone(),
-                    connection.peers.clone(),
-                ),
-                None => (Vec::new(), Vec::new(), Vec::new()),
-            }
-        };
-        let peers = peers
+        // Read the node's own snapshot rather than the daemon's event-fed
+        // copy. The event stream is best effort: a PeerConnected that lands
+        // before the pump subscribes, or a burst that overflows the broadcast
+        // channel, used to leave this reply saying 0 peers beside a perfectly
+        // healthy connection for the rest of the daemon's life.
+        let live = self.client.connection_state(guild_id);
+        let peers = live
+            .peers
             .into_iter()
-            .map(|peer| PeerSnapshot {
-                author: author_for_peer(&peer, &members),
-                peer,
-                connected: true,
-                addresses: Vec::new(),
+            .map(|peer| {
+                let peer = peer.to_string();
+                PeerSnapshot {
+                    author: author_for_peer(&peer, &members),
+                    peer,
+                    connected: true,
+                    addresses: Vec::new(),
+                }
             })
             .collect();
         ConnectionStateDto {
             guild_id,
-            connected: self.client.is_connected(guild_id),
-            peer_id: self.client.peer_id(guild_id).map(|peer| peer.to_string()),
-            listen_addresses: listen,
-            external_addresses: external,
+            connected: live.connected,
+            peer_id: live.peer_id.map(|peer| peer.to_string()),
+            listen_addresses: live
+                .listen_addresses
+                .into_iter()
+                .map(|address| address.to_string())
+                .collect(),
+            external_addresses: live
+                .external_addresses
+                .into_iter()
+                .map(|address| address.to_string())
+                .collect(),
             peers,
         }
     }
@@ -537,15 +1638,41 @@ impl Daemon {
                 peer: peer.to_string(),
             }),
             ClientEvent::Event { guild_id, event } => {
+                // The client has already created the DM guild and started its
+                // node. Record the guild as online here so a daemon restart
+                // resumes it even though the person never opened it from this
+                // frontend, and the status bar can show it.
+                if let EventKind::DirectMessageOpened { dm, .. } = &event.body.kind {
+                    self.network
+                        .lock()
+                        .expect("network state mutex poisoned")
+                        .entry(*dm);
+                    self.mark_session_online(*dm);
+                    self.remember_online(SavedNetwork::new(
+                        *dm,
+                        true,
+                        &NetworkOptionsDto::default(),
+                    ));
+                }
                 let local = event.body.author == self.client.author_id();
                 self.emit(DaemonEvent::Event {
                     guild_id,
-                    event,
+                    event: event.clone(),
                     local,
                 });
+                self.maybe_notify(guild_id, &event);
             }
             ClientEvent::Control { guild_id, frame } => {
                 self.apply_remote_control(guild_id, frame).await;
+            }
+            ClientEvent::Media {
+                guild_id,
+                channel_id,
+                packet,
+                from,
+            } => {
+                self.handle_incoming_media(guild_id, channel_id, packet, &from)
+                    .await;
             }
             ClientEvent::LookingUp { .. } | ClientEvent::PeerFound { .. } => {}
             ClientEvent::LookupFailed {
@@ -559,10 +1686,110 @@ impl Daemon {
             ClientEvent::Error { guild_id, message } => {
                 self.emit(DaemonEvent::Error { guild_id, message })
             }
+            // `ClientEvent` is non-exhaustive; a newer client event that this
+            // daemon does not understand is ignored rather than fatal.
+            _ => {}
         }
     }
 
+    /// Broadcast a notification when a newly imported message mentions the
+    /// local author or replies to one of their messages.
+    fn maybe_notify(&self, guild_id: GuildId, event: &ovvc_core::SignedEvent) {
+        let local_author = self.client.author_id();
+        if event.body.author == local_author {
+            return;
+        }
+        let Some(body) = event.body.kind.message_body() else {
+            return;
+        };
+        let Some(channel_id) = event.body.channel_id else {
+            return;
+        };
+        let Ok(event_id) = event.id() else {
+            return;
+        };
+
+        // A muted channel, a muted guild, do-not-disturb or quiet hours all
+        // stop here: no frontend learns about it, so the in-app badge and the
+        // desktop popup stay silent together.
+        if settings::suppresses(
+            &self.notification_settings(),
+            guild_id,
+            channel_id,
+            now_unix(),
+        ) {
+            return;
+        }
+
+        // Only touch the roster when the text could actually name someone.
+        let roster = if has_mention_syntax(body) {
+            self.client.list_members(guild_id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let local_display_name = roster
+            .iter()
+            .find(|member| member.author == local_author)
+            .map(|member| member.display_name.clone())
+            .unwrap_or_default();
+        let reply_author = event.body.kind.reply_to().and_then(|target| {
+            self.client
+                .get_event(guild_id, target)
+                .ok()
+                .flatten()
+                .map(|target| target.body.author)
+        });
+
+        let Some(reason) = notification_reason(
+            event,
+            local_author,
+            &local_display_name,
+            &roster,
+            reply_author,
+        ) else {
+            return;
+        };
+
+        let first_time = self
+            .notifications
+            .lock()
+            .expect("notification filter mutex poisoned")
+            .first_time(event_id);
+        if !first_time {
+            return;
+        }
+
+        self.emit(DaemonEvent::Notification {
+            guild_id,
+            channel_id,
+            event_id,
+            author: event.body.author,
+            body: body.to_string(),
+            reason,
+        });
+    }
+
     async fn apply_remote_control(&self, guild_id: GuildId, frame: ControlFrame) {
+        // Voice frames must name an existing voice channel in this guild and
+        // travel on that channel's derived session. The session layer also
+        // binds the two, but rejecting here avoids creating a session for a
+        // channel id that does not exist.
+        if let Some(channel_id) = frame.kind.voice_channel() {
+            if SessionId::for_voice_channel(guild_id, channel_id) != frame.session_id {
+                self.emit(DaemonEvent::Error {
+                    guild_id: Some(guild_id),
+                    message: "rejected voice control frame on the wrong session".to_string(),
+                });
+                return;
+            }
+            if !self.is_voice_channel(guild_id, channel_id).unwrap_or(false) {
+                self.emit(DaemonEvent::Error {
+                    guild_id: Some(guild_id),
+                    message: "rejected voice control frame for a non-voice channel".to_string(),
+                });
+                return;
+            }
+        }
         let members = self.members(guild_id);
         let outcome = {
             let mut hub = self.control.lock().await;
@@ -579,9 +1806,53 @@ impl Daemon {
 
     pub async fn expire_control(&self) {
         let now = now_ms();
-        let mut hub = self.control.lock().await;
-        for event in hub.expire(now) {
-            self.emit(event);
+        {
+            let mut hub = self.control.lock().await;
+            // Renew the local heartbeats first: the lease and the member
+            // last-seen stamps must be current before the expiry pass
+            // considers dropping anything. A call with no user input then
+            // stays up indefinitely.
+            match hub.heartbeat(now) {
+                Ok(outgoing) => {
+                    for frame in outgoing {
+                        self.client.broadcast_control(&frame);
+                    }
+                }
+                Err(error) => {
+                    self.emit(DaemonEvent::Error {
+                        guild_id: None,
+                        message: format!("could not sign control heartbeat: {error}"),
+                    });
+                }
+            }
+            for event in hub.expire(now) {
+                self.emit(event);
+            }
+        }
+        // A member lease can expire while the daemon still has an audio
+        // service running for that call. The snapshot, not the engine, decides
+        // whether this identity is still a member.
+        self.reconcile_audio(now).await;
+    }
+
+    /// Stop audio services whose call no longer contains the local author.
+    async fn reconcile_audio(&self, now: u64) {
+        let keys: Vec<(GuildId, ChannelId)> = self.audio.lock().await.keys().copied().collect();
+        let local_author = self.client.author_id();
+        for (guild_id, channel_id) in keys {
+            let members = self.members(guild_id);
+            let snapshot = {
+                let mut hub = self.control.lock().await;
+                hub.voice_snapshot(guild_id, channel_id, &members, now)
+            };
+            let still_in_call = voice_call(&snapshot, channel_id).is_some_and(|call| {
+                call.members
+                    .iter()
+                    .any(|member| member.author == local_author)
+            });
+            if !still_in_call {
+                self.stop_audio(guild_id, channel_id).await;
+            }
         }
     }
 
@@ -595,6 +1866,17 @@ impl Daemon {
     }
 }
 
+fn voice_call(
+    snapshot: &ovvc_control::ControlSnapshot,
+    channel_id: ChannelId,
+) -> Option<ovvc_control::VoiceSnapshot> {
+    snapshot
+        .voice
+        .iter()
+        .find(|call| call.channel_id == channel_id)
+        .cloned()
+}
+
 fn search_hit(guild_id: GuildId, hit: CoreSearchHit) -> Option<ovvc_ipc::SearchHit> {
     let channel_id = hit.event.body.channel_id?;
     Some(ovvc_ipc::SearchHit {
@@ -603,6 +1885,14 @@ fn search_hit(guild_id: GuildId, hit: CoreSearchHit) -> Option<ovvc_ipc::SearchH
         event: hit.event,
         body: hit.body,
     })
+}
+
+/// Write the intent file, logging rather than failing the request: a full disk
+/// must not turn a working [ go online ] into an error the person cannot fix.
+fn persist_network_intent(data_dir: &std::path::Path, saved: &[SavedNetwork]) {
+    if let Err(error) = network_state::save_all(data_dir, saved) {
+        eprintln!("ovvc-daemon: could not record the peer-network intent: {error}");
+    }
 }
 
 fn network_options(options: NetworkOptionsDto) -> Result<NetworkOptions, IpcError> {
@@ -641,12 +1931,26 @@ fn author_for_peer(peer: &str, members: &[ovvc_core::MemberInfo]) -> Option<Auth
         .map(|member| member.author)
 }
 
+/// Add an id to a preference list, or remove it, without duplicating it.
+///
+/// A frontend that sends the op twice (a double click, or a retry after a
+/// dropped connection) must not leave two copies in the file.
+fn toggle_id<T: PartialEq>(list: &mut Vec<T>, id: T, present: bool) {
+    if present {
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    } else if let Some(index) = list.iter().position(|item| *item == id) {
+        list.remove(index);
+    }
+}
+
 fn to_ipc(error: ClientError) -> IpcError {
     match error {
         ClientError::Core(core) => IpcError::from(core),
         ClientError::Network(error) => IpcError::network(error.to_string()),
         ClientError::NotConnected(guild_id) => {
-            IpcError::not_connected(format!("guild {guild_id} is not connected"))
+            IpcError::not_connected(format!("commune {guild_id} is not connected"))
         }
         ClientError::Timeout(duration) => {
             IpcError::timeout(format!("timed out after {duration:?}"))
@@ -656,4 +1960,162 @@ fn to_ipc(error: ClientError) -> IpcError {
 
 fn control_error(error: ovvc_control::ControlError) -> IpcError {
     IpcError::invalid(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::watch;
+
+    fn test_daemon(dir: &std::path::Path) -> Daemon {
+        let client = Arc::new(Client::open_local(dir).expect("in-process client"));
+        let config = ovvc_config::Config::default();
+        let (shutdown, _) = watch::channel(false);
+        Daemon::new(
+            client,
+            Arc::new(config),
+            dir.to_path_buf(),
+            dir.join("daemon.sock"),
+            shutdown,
+        )
+    }
+
+    fn voice_call(daemon: &Daemon) -> (GuildId, ChannelId) {
+        let guild = daemon.client.create_guild("audio-test").expect("guild");
+        let channel = daemon
+            .client
+            .create_channel_in(guild.id, "standup", ChannelKind::Voice, None)
+            .expect("voice channel");
+        (guild.id, channel.id)
+    }
+
+    async fn start(daemon: &Daemon) -> (GuildId, ChannelId, u64) {
+        let (guild_id, channel_id) = voice_call(daemon);
+        daemon
+            .start_audio(guild_id, channel_id, false, false, false)
+            .await;
+        let generation = daemon
+            .audio
+            .lock()
+            .await
+            .get(&(guild_id, channel_id))
+            .expect("the audio service was not stored")
+            .generation;
+        (guild_id, channel_id, generation)
+    }
+
+    #[tokio::test]
+    async fn a_stale_stopped_event_does_not_remove_a_replacement_service() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id, generation) = start(&daemon).await;
+
+        // A late Stopped from a service that has already been replaced must
+        // leave the live entry alone.
+        daemon
+            .handle_audio_event(AudioEventEnvelope {
+                guild_id,
+                channel_id,
+                generation: generation.wrapping_add(1),
+                event: AudioEvent::Stopped,
+            })
+            .await;
+        assert!(
+            daemon.audio.lock().await.contains_key(&(guild_id, channel_id)),
+            "a stale Stopped retired the live service"
+        );
+
+        daemon
+            .handle_audio_event(AudioEventEnvelope {
+                guild_id,
+                channel_id,
+                generation,
+                event: AudioEvent::Stopped,
+            })
+            .await;
+        assert!(
+            !daemon.audio.lock().await.contains_key(&(guild_id, channel_id)),
+            "the matching Stopped did not retire the service"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_event_removes_the_dead_service_and_clears_its_stats() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id, generation) = start(&daemon).await;
+
+        daemon
+            .handle_audio_event(AudioEventEnvelope {
+                guild_id,
+                channel_id,
+                generation,
+                event: AudioEvent::Error("device unplugged".to_string()),
+            })
+            .await;
+
+        assert!(
+            !daemon.audio.lock().await.contains_key(&(guild_id, channel_id)),
+            "an error left a handle to the exited service in the map"
+        );
+        assert!(
+            daemon
+                .audio
+                .lock()
+                .await
+                .get(&(guild_id, channel_id))
+                .is_none(),
+            "the old stats must not outlive the service"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_stats_event_does_not_overwrite_the_new_service() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id, generation) = start(&daemon).await;
+
+        let stats = |captured: u64| AudioStats {
+            backend: "null".to_string(),
+            captured,
+            packets: captured,
+            played: 0,
+            concealed: 0,
+            lost: 0,
+            decode_errors: 0,
+            peers: 0,
+            xruns: 0,
+            latency_ms: 20,
+            peak: 0,
+            rms: 0.0,
+        };
+        daemon
+            .handle_audio_event(AudioEventEnvelope {
+                guild_id,
+                channel_id,
+                generation,
+                event: AudioEvent::Stats(stats(10)),
+            })
+            .await;
+        daemon
+            .handle_audio_event(AudioEventEnvelope {
+                guild_id,
+                channel_id,
+                generation: generation.wrapping_add(1),
+                event: AudioEvent::Stats(stats(99)),
+            })
+            .await;
+
+        let stored = daemon
+            .audio
+            .lock()
+            .await
+            .get(&(guild_id, channel_id))
+            .and_then(|call| call.last_stats.clone())
+            .expect("stats");
+        assert_eq!(
+            stored.captured, 10,
+            "a stale stats event replaced the live counters"
+        );
+    }
 }

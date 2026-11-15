@@ -6,6 +6,10 @@
 
 mod control_hub;
 mod daemon;
+mod network_state;
+mod notifications;
+mod settings;
+mod tray;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 use ovvc_client::Client;
+use ovvc_config::{ConfigPaths, LoadedConfig, Overrides, load};
 use ovvc_ipc::server::{bind_socket, peer_uid_allowed, remove_socket};
 use ovvc_ipc::{
     DaemonEvent, DaemonInfo, Frame, Hello, IPC_VERSION, Op, Welcome, default_data_dir,
@@ -28,6 +33,8 @@ use crate::daemon::Daemon;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_QUEUE: usize = 256;
 const CONTROL_TICK: Duration = Duration::from_secs(1);
+/// How often a guild that should be online but is not gets another try.
+const NETWORK_REPAIR_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Parser)]
 #[command(name = "ovvc-daemon", about = "Local ovvc storage and network daemon")]
@@ -40,6 +47,51 @@ struct Args {
     /// from the data directory.
     #[arg(long, env = "OVVC_SOCKET")]
     socket: Option<PathBuf>,
+
+    /// Read configuration from this file instead of the user config file.
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+
+    /// Apply this named profile from <config-dir>/profiles.
+    #[arg(long, env = "OVVC_PROFILE", value_name = "NAME")]
+    profile: Option<String>,
+
+    /// Show a desktop notification when a message mentions or replies to you.
+    /// Failures (no DBus, no notification service) are logged, never fatal.
+    #[arg(long)]
+    notify: bool,
+
+    /// Show a StatusNotifierItem system tray icon. Without a tray host the
+    /// daemon logs and keeps running normally.
+    #[arg(long)]
+    tray: bool,
+
+    /// Bring the peer network up on start. Guilds that were online when the
+    /// daemon last stopped are always resumed; this flag additionally connects
+    /// guilds with no saved record, on an ephemeral port. Interactive
+    /// frontends (the GUI and TUI) pass it when they spawn the daemon, so
+    /// opening the app puts you back online without another click.
+    #[arg(long)]
+    online: bool,
+}
+
+/// Load the layered configuration, naming the file in a failure.
+#[cfg(unix)]
+fn load_config(args: &Args) -> Result<LoadedConfig> {
+    let paths = ConfigPaths::discover().context("locating configuration")?;
+    let origin = args
+        .config
+        .clone()
+        .unwrap_or_else(|| paths.user.clone());
+    let overrides = Overrides {
+        config: args.config.clone(),
+        profile: args.profile.clone(),
+        data_dir: args.data_dir.clone(),
+        socket: args.socket.clone(),
+        theme: None,
+    };
+    load(&paths, overrides)
+        .with_context(|| format!("loading configuration from {}", origin.display()))
 }
 
 #[cfg(unix)]
@@ -59,9 +111,20 @@ fn main() -> Result<()> {
 #[cfg(unix)]
 async fn run() -> Result<()> {
     let args = Args::parse();
-    let data_dir = match args.data_dir {
+    // Load before choosing the data directory and socket: an explicit --config
+    // can point both of them somewhere else, and a broken file must stop the
+    // daemon rather than silently falling back to defaults.
+    let loaded = load_config(&args)?;
+
+    // CLI/env (the clap bindings above) > configuration > built-in default.
+    let data_dir = match args.data_dir.clone() {
         Some(dir) => dir,
-        None => default_data_dir().context("could not determine a per-user data directory")?,
+        None => match loaded.config.data_dir.clone() {
+            Some(dir) => dir,
+            None => {
+                default_data_dir().context("could not determine a per-user data directory")?
+            }
+        },
     };
     std::fs::create_dir_all(&data_dir).context("creating data directory")?;
     #[cfg(unix)]
@@ -70,9 +133,19 @@ async fn run() -> Result<()> {
         let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    let socket = args
-        .socket
-        .unwrap_or_else(|| default_socket_path(&data_dir));
+    let socket = match args.socket.clone() {
+        Some(socket) => socket,
+        None => loaded
+            .config
+            .socket
+            .clone()
+            .unwrap_or_else(|| default_socket_path(&data_dir)),
+    };
+
+    // Either the flag or the configuration can turn an integration on.
+    let notify = args.notify || loaded.config.daemon.notify;
+    let tray_enabled = args.tray || loaded.config.daemon.tray;
+    let online = args.online || loaded.config.daemon.online;
 
     // Bind first: if another daemon already owns this socket, it is still
     // holding the redb write lock and opening the store would only produce a
@@ -95,9 +168,10 @@ async fn run() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let daemon = Arc::new(Daemon::new(
         Arc::clone(&client),
+        Arc::new(loaded.config.clone()),
         data_dir.clone(),
         socket.clone(),
-        shutdown_tx,
+        shutdown_tx.clone(),
     ));
 
     let info = DaemonInfo {
@@ -115,20 +189,73 @@ async fn run() -> Result<()> {
         socket.display(),
         data_dir.display()
     );
+    let present: Vec<String> = loaded
+        .sources
+        .iter()
+        .filter(|source| source.present)
+        .map(|source| source.path.display().to_string())
+        .collect();
+    let sources = if present.is_empty() {
+        "built-in defaults".to_string()
+    } else {
+        present.join(", ")
+    };
+    eprintln!(
+        "profile: {} (config: {sources})",
+        loaded.config.profile
+    );
 
     let pump = tokio::spawn(pump_client_events(Arc::clone(&daemon)));
+    let audio = tokio::spawn(audio_pump(Arc::clone(&daemon)));
     let ticker = tokio::spawn(expiry_tick(Arc::clone(&daemon), shutdown_rx.clone()));
     let accept = tokio::spawn(accept_loop(
         listener,
         Arc::clone(&daemon),
         shutdown_rx.clone(),
     ));
+    // The daemon starts serving first, then rejoins the guilds that were
+    // online last time. Running it in a task keeps a slow network start from
+    // delaying the socket a frontend is already waiting on.
+    let resume = tokio::spawn({
+        let daemon = Arc::clone(&daemon);
+        async move { daemon.resume_network(online).await }
+    });
+
+    // Both integrations are opt-in. `start` returns immediately (the tray and
+    // the notifier each run as their own task) and logs if this build lacks
+    // the feature, so a headless daemon is unaffected.
+    let notifier = if notify {
+        notifications::start(daemon.subscribe(), daemon.settings_handle())
+    } else {
+        None
+    };
+    let tray = if tray_enabled {
+        tray::start(
+            data_dir.clone(),
+            socket.clone(),
+            shutdown_tx.clone(),
+            Arc::clone(&daemon),
+        )
+    } else {
+        None
+    };
 
     wait_for_shutdown(shutdown_rx).await;
 
     accept.abort();
     ticker.abort();
     pump.abort();
+    audio.abort();
+    resume.abort();
+    // Close every audio device before the process exits. The pump is already
+    // gone, so the service threads only have to observe `Stop`.
+    daemon.stop_all_audio().await;
+    if let Some(notifier) = notifier {
+        notifier.abort();
+    }
+    if let Some(tray) = tray {
+        tray.abort();
+    }
 
     // Give already-queued responses and the shutdown reply a moment to reach
     // the socket before the process tears the runtime down.
@@ -188,11 +315,47 @@ async fn pump_client_events(daemon: Arc<Daemon>) {
     }
 }
 
+/// Turn audio service events into network traffic and frontend events.
+async fn audio_pump(daemon: Arc<Daemon>) {
+    let mut events = daemon.subscribe_audio();
+    loop {
+        match events.recv().await {
+            Ok(envelope) => daemon.handle_audio_event(envelope).await,
+            Err(broadcast::error::RecvError::Lagged(dropped)) => daemon.emit(DaemonEvent::Error {
+                guild_id: None,
+                message: format!("dropped {dropped} audio events"),
+            }),
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// The retry cadence for a guild that should be online but is not. The
+/// environment override exists so a test can prove the retry without waiting
+/// half a minute; production leaves it unset.
+fn repair_interval() -> Duration {
+    std::env::var("OVVC_NETWORK_REPAIR_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(NETWORK_REPAIR_INTERVAL)
+}
+
 async fn expiry_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(CONTROL_TICK);
+    let mut repair = tokio::time::interval(repair_interval());
+    repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first interval tick is immediate. Hold it back briefly so the
+    // startup resume is the only thing starting nodes during boot, then let
+    // the first repair run soon after. A saved listen port can still be held
+    // for a moment by a daemon that is shutting down, and without this early
+    // pass a failed resume would stay dark until the next full interval.
+    tokio::time::sleep(repair_interval().min(Duration::from_secs(5))).await;
     loop {
         tokio::select! {
             _ = interval.tick() => daemon.expire_control().await,
+            _ = repair.tick() => daemon.repair_network().await,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow_and_update() {
                     return;

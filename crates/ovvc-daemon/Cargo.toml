@@ -10,14 +10,29 @@ rust-version.workspace = true
 name = "ovvc-daemon"
 path = "src/main.rs"
 
+[features]
+# Both integrations are runtime opt-in (`--notify`, `--tray`); the features
+# only decide whether the binaries are linked at all. Build with
+# `--no-default-features` for a lean daemon that never touches DBus.
+default = ["notify", "tray"]
+# Desktop notifications through the freedesktop notification service.
+notify = ["dep:notify-rust"]
+# StatusNotifierItem system tray icon (KDE/freedesktop).
+tray = ["dep:ksni"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
+ksni = { workspace = true, optional = true }
+notify-rust = { workspace = true, optional = true }
+ovvc-audio = { path = "../ovvc-audio" }
 ovvc-client = { path = "../ovvc-client" }
+ovvc-config = { path = "../ovvc-config" }
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
 ovvc-ipc = { path = "../ovvc-ipc" }
+ovvc-media = { path = "../ovvc-media" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -27,4 +42,5 @@ tokio = { workspace = true }
 [dev-dependencies]
 egui.workspace = true
 ovvc-gui = { path = "../ovvc-gui", default-features = false, features = ["ui"] }
+ovvc-remote = { path = "../ovvc-remote" }
 tempfile.workspace = true

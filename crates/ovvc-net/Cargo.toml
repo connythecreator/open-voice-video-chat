@@ -30,6 +30,7 @@ libp2p = { version = "0.56", features = [
 natpmp = "0.5"
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
+ovvc-media = { path = "../ovvc-media" }
 postcard.workspace = true
 serde.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

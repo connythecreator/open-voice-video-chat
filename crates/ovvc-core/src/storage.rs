@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::attachment::{Attachment, AttachmentId};
+use crate::error::{CoreError, Result};
 use crate::identity::Identity;
 use crate::model::{
     AuthorId, ChannelId, ChannelMeta, EventId, GuildId, GuildMeta, MemberInfo, SearchHit,
@@ -41,7 +42,7 @@ pub struct CreatedGuild {
 /// the tie deterministically.
 ///
 /// The default value is the position before the first event of a guild.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct SyncCursor {
     pub lamport: u64,
     /// `None` means "before every event"; otherwise only events strictly after
@@ -66,6 +67,12 @@ impl SyncCursor {
         })
     }
 
+    /// The cursor at `event`. Paging backwards returns events strictly older
+    /// than this position.
+    pub fn at(event: &SignedEvent) -> Result<Self> {
+        Self::after(event)
+    }
+
     /// True when `(lamport, event_id)` sorts strictly after this cursor.
     pub fn is_before(&self, lamport: u64, event_id: EventId) -> bool {
         match self.event_id {
@@ -75,10 +82,21 @@ impl SyncCursor {
             }
         }
     }
+
+    /// True when `(lamport, event_id)` sorts strictly before this cursor. The
+    /// start cursor has no preceding position, so it returns `false`.
+    pub fn is_strictly_before(&self, lamport: u64, event_id: EventId) -> bool {
+        match self.event_id {
+            None => false,
+            Some(cursor_id) => {
+                lamport < self.lamport || (lamport == self.lamport && event_id < cursor_id)
+            }
+        }
+    }
 }
 
 /// One page of a guild's event stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventPage {
     pub events: Vec<SignedEvent>,
     /// Whether at least one event exists after the last returned event.
@@ -106,6 +124,27 @@ pub fn shared_storage<S: Storage + 'static>(storage: S) -> SharedStorage {
 pub trait Storage: Send {
     // --- guild lifecycle -------------------------------------------------
     fn create_guild(&mut self, name: &str, identity: &Identity) -> Result<CreatedGuild>;
+
+    /// Create a guild under a caller-chosen id.
+    ///
+    /// Direct messages need this because both sides derive the same id from
+    /// their two keys with [`crate::direct_guild_id`]; a random id would give
+    /// them two unrelated logs. The backend records the same creation events
+    /// as [`Self::create_guild`], plus `MemberJoined` for `display_name`, and
+    /// must refuse to overwrite a guild that already exists.
+    fn create_guild_with_id(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        display_name: &str,
+        identity: &Identity,
+    ) -> Result<CreatedGuild> {
+        let _ = (guild_id, name, display_name, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend cannot create a commune with a chosen id".to_string(),
+        ))
+    }
+
     fn list_guilds(&self) -> Result<Vec<GuildMeta>>;
     fn get_guild(&self, guild_id: GuildId) -> Result<Option<GuildMeta>>;
 
@@ -135,6 +174,95 @@ pub trait Storage: Send {
     fn list_channels(&self, guild_id: GuildId) -> Result<Vec<ChannelMeta>>;
     fn get_channel(&self, guild_id: GuildId, channel_id: ChannelId) -> Result<Option<ChannelMeta>>;
 
+    /// Create a channel with a kind and an optional parent category.
+    ///
+    /// Returns the channel and the signed event when the backend records one,
+    /// so the facade can broadcast it to peers that are already online.
+    fn create_channel_in(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        kind: crate::model::ChannelKind,
+        parent: Option<ChannelId>,
+        identity: &Identity,
+    ) -> Result<(ChannelMeta, Option<SignedEvent>)> {
+        if kind == crate::model::ChannelKind::Text && parent.is_none() {
+            let (channel, event) = self.create_channel_with_event(guild_id, name, identity)?;
+            return Ok((channel, event));
+        }
+        let _ = (guild_id, name, kind, parent, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support channel kinds or categories".to_string(),
+        ))
+    }
+
+    /// Rename a channel. Returns the signed event when the backend records one.
+    fn rename_channel(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        name: &str,
+        identity: &Identity,
+    ) -> Result<Option<SignedEvent>> {
+        let _ = (guild_id, channel_id, name, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support channel renaming".to_string(),
+        ))
+    }
+
+    /// Move a channel into `parent`, or back to the root with `None`.
+    fn move_channel(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        parent: Option<ChannelId>,
+        identity: &Identity,
+    ) -> Result<Option<SignedEvent>> {
+        let _ = (guild_id, channel_id, parent, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support moving channels".to_string(),
+        ))
+    }
+
+    /// Create a named category for grouping channels.
+    fn create_category(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        identity: &Identity,
+    ) -> Result<(crate::model::CategoryMeta, Option<SignedEvent>)> {
+        let _ = (guild_id, name, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support categories".to_string(),
+        ))
+    }
+
+    /// Every category in a guild, in name order.
+    fn list_categories(&self, guild_id: GuildId) -> Result<Vec<crate::model::CategoryMeta>> {
+        let _ = guild_id;
+        Ok(Vec::new())
+    }
+
+    /// Channels with their kind and category resolved, in sidebar order.
+    ///
+    /// The default builds plain text channels from [`Self::list_channels`], so
+    /// a backend that has not modelled channel metadata still works.
+    fn list_channel_views(&self, guild_id: GuildId) -> Result<Vec<crate::model::ChannelView>> {
+        Ok(self
+            .list_channels(guild_id)?
+            .into_iter()
+            .map(|channel| crate::model::ChannelView {
+                id: channel.id,
+                guild_id: channel.guild_id,
+                name: channel.name,
+                created_by: channel.created_by,
+                created_at: channel.created_at,
+                kind: crate::model::ChannelKind::Text,
+                parent: None,
+            })
+            .collect())
+    }
+
     // --- messages and events --------------------------------------------
     fn post_message(
         &mut self,
@@ -160,11 +288,45 @@ pub trait Storage: Send {
         mentions: &[AuthorId],
         identity: &Identity,
     ) -> Result<SignedEvent> {
-        if reply_to.is_none() && mentions.is_empty() {
+        self.post_message_rich(
+            guild_id,
+            channel_id,
+            body,
+            reply_to,
+            mentions,
+            &[],
+            identity,
+        )
+    }
+
+    /// Append a message with any combination of reply, mentions and files.
+    ///
+    /// This is the one method a backend implements; the two narrower posting
+    /// methods route here with the fields they do not carry left empty. A call
+    /// with nothing set is exactly [`Self::post_message`] and is routed there
+    /// so the common case keeps its compact event kind. Attachment entries are
+    /// metadata only: the bytes go to the blob store through
+    /// [`Self::put_blob`] and are fetched by hash.
+    ///
+    /// The argument list is long on purpose: each one is a field of the signed
+    /// event, and bundling them into a struct would make every backend
+    /// construct and destructure it for no gain.
+    #[allow(clippy::too_many_arguments)]
+    fn post_message_rich(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        body: &str,
+        reply_to: Option<EventId>,
+        mentions: &[AuthorId],
+        attachments: &[Attachment],
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        if reply_to.is_none() && mentions.is_empty() && attachments.is_empty() {
             return self.post_message(guild_id, channel_id, body, identity);
         }
         Err(crate::error::CoreError::InvalidInput(
-            "this storage backend does not support replies or mentions".to_string(),
+            "this storage backend does not support replies or attachments".to_string(),
         ))
     }
 
@@ -322,7 +484,55 @@ pub trait Storage: Send {
         limit: usize,
     ) -> Result<Vec<SignedEvent>>;
 
+    /// Return up to `limit` events of one channel strictly before `cursor`,
+    /// oldest first.
+    ///
+    /// `cursor = None` means the newest events. A `Some` cursor is usually
+    /// [`SyncCursor::at`] of the oldest event already loaded, so repeated
+    /// calls walk backwards without overlapping or skipping a Lamport tie.
+    /// `EventPage::more` is true only when at least one older event exists.
+    fn history_before(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    ) -> Result<EventPage>;
+
     fn get_event(&self, guild_id: GuildId, event_id: EventId) -> Result<Option<SignedEvent>>;
+
+    // --- content-addressed blobs -----------------------------------------
+    //
+    // Attachments are announced in messages but stored outside the event log.
+    // A backend that does not persist blobs may keep the defaults, which
+    // report that the feature is unavailable rather than pretending the blob
+    // is absent, so a caller can tell "not downloaded yet" from "this backend
+    // cannot hold it".
+
+    /// Store bytes under the id their hash names.
+    ///
+    /// Implementations must reject a blob when `hash_bytes(bytes)` is not
+    /// `id`, when it exceeds [`crate::MAX_ATTACHMENT_BYTES`], and must not
+    /// leave a partially written blob visible.
+    fn put_blob(&mut self, id: AttachmentId, bytes: &[u8]) -> Result<()> {
+        let _ = (id, bytes);
+        Err(CoreError::Backend(
+            "this storage backend does not support blobs".to_string(),
+        ))
+    }
+
+    /// Read a blob, or `None` when it has not been downloaded.
+    fn get_blob(&self, id: AttachmentId) -> Result<Option<Vec<u8>>> {
+        let _ = id;
+        Err(CoreError::Backend(
+            "this storage backend does not support blobs".to_string(),
+        ))
+    }
+
+    /// Whether a blob is already local.
+    fn has_blob(&self, id: AttachmentId) -> Result<bool> {
+        Ok(self.get_blob(id)?.is_some())
+    }
 
     fn guild_lamport(&self, guild_id: GuildId) -> Result<u64>;
 
@@ -342,6 +552,72 @@ pub trait Storage: Send {
         display_name: &str,
         identity: &Identity,
     ) -> Result<Option<SignedEvent>>;
+
+    /// Append a signed `MemberJoined` for `identity` when it is not on the
+    /// roster yet.
+    ///
+    /// Returns the new event, or `None` when the identity is already a member.
+    /// A recipient that imports a `DirectMessageOpened` uses this to put its
+    /// own member row into the freshly created DM guild.
+    fn append_member_joined(
+        &mut self,
+        guild_id: GuildId,
+        display_name: &str,
+        identity: &Identity,
+    ) -> Result<Option<SignedEvent>> {
+        let _ = (guild_id, display_name, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support event-backed membership".to_string(),
+        ))
+    }
+
+    /// Publish `identity`'s profile in a guild.
+    ///
+    /// Appends a signed `MemberProfileUpdated`. The display name is not part of
+    /// this event: it stays on `MemberRenamed`, so a peer that predates
+    /// profiles still sees renames.
+    fn set_profile(
+        &mut self,
+        guild_id: GuildId,
+        identity: &Identity,
+        about: &str,
+        pronouns: &str,
+        links: &[String],
+    ) -> Result<SignedEvent> {
+        let _ = (guild_id, identity, about, pronouns, links);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support profiles".to_string(),
+        ))
+    }
+
+    /// Resolve a member's profile and derived activity.
+    ///
+    /// Fails with [`CoreError::NotFound`] when `author` is not on the roster.
+    fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> Result<crate::MemberProfile> {
+        let _ = (guild_id, author);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support profiles".to_string(),
+        ))
+    }
+
+    /// Append a signed `DirectMessageOpened` to `channel_id`.
+    ///
+    /// The event lives in the shared `guild_id`; `dm` is the deterministic DM
+    /// guild id and `peer` the other member. The backend must reject a `dm`
+    /// that is not [`crate::direct_guild_id`] of the author and `peer`.
+    fn announce_direct_message(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        peer: AuthorId,
+        dm: GuildId,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        let _ = (guild_id, channel_id, peer, dm, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support direct messages".to_string(),
+        ))
+    }
 
     /// Append a signed `MemberLeft` for `identity` in a guild.
     ///
@@ -369,7 +645,7 @@ pub trait Storage: Send {
             .into_iter()
             .filter(|guild| guild.name == needle || guild.id.to_hex().starts_with(needle))
             .collect();
-        choose_one(matches, "guild", needle)
+        choose_one(matches, "commune", needle)
     }
 
     /// Resolve a channel inside a guild by exact name or hex id prefix.

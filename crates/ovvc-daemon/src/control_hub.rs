@@ -10,9 +10,10 @@ use std::collections::HashMap;
 
 use ovvc_control::{
     Capabilities, ControlError, ControlFrame, ControlKind, ControlSession, ControlSnapshot,
-    ElectionConfig, NonceSource, PresenceStatus, SessionEffect, SessionId,
+    ElectionConfig, NonceSource, PresenceStatus, Priority, ProfileSet, SessionEffect, SessionId,
+    VoiceMemberState,
 };
-use ovvc_core::{AuthorId, GuildId, Identity};
+use ovvc_core::{AuthorId, ChannelId, GuildId, Identity};
 use ovvc_ipc::DaemonEvent;
 
 pub struct HubOutcome {
@@ -100,7 +101,161 @@ impl ControlHub {
         now: u64,
     ) -> Result<HubOutcome, ControlError> {
         let frame = self.sign(guild_id, session_id, members, ControlKind::Leave)?;
+        let mut outcome = self.apply_local(frame, members, now)?;
+        // A guild-level Leave also drops the author from every call in this
+        // guild. The voice plane lives in per-channel sessions, so without
+        // this pass a person who left the guild would linger in a call until
+        // the 20 s member lease expired.
+        let author = self.identity.author_id();
+        let mut voice_events = self.remove_voice_author(guild_id, author, now);
+        outcome.events.append(&mut voice_events);
+        Ok(outcome)
+    }
+
+    /// Join the call on `channel_id`. The first member to arrive also claims
+    /// the voice session, which gives the media master/backup election its
+    /// candidates; later joins merge their own claim into the same outcome.
+    // The call's own flags are deliberately separate arguments: the IPC op and
+    // this method mirror the frame fields one for one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn voice_join(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+        now: u64,
+    ) -> Result<HubOutcome, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let frame = self.sign(
+            guild_id,
+            session_id,
+            members,
+            ControlKind::VoiceJoin {
+                channel_id,
+                profiles: ProfileSet::ALL,
+                muted,
+                deafened,
+                push_to_talk,
+                video: false,
+                screen_share: false,
+            },
+        )?;
+        let joined = self.apply_local(frame, members, now)?;
+        // The claim is only useful if the join actually landed this identity
+        // in the call; a snapshot check proves that, where a roster check
+        // proved nothing.
+        let local = self.identity.author_id();
+        let in_call = joined.snapshot.voice.iter().any(|call| {
+            call.channel_id == channel_id
+                && call.members.iter().any(|member| member.author == local)
+        });
+        if !in_call {
+            return Ok(joined);
+        }
+        let claim = self.sign(
+            guild_id,
+            session_id,
+            members,
+            ControlKind::Claim {
+                priority: Priority::local(),
+            },
+        )?;
+        let claimed = self.apply_local(claim, members, now)?;
+        Ok(merge_outcomes(joined, claimed))
+    }
+
+    pub fn voice_leave(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        now: u64,
+    ) -> Result<HubOutcome, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let frame = self.sign(
+            guild_id,
+            session_id,
+            members,
+            ControlKind::VoiceLeave { channel_id },
+        )?;
         self.apply_local(frame, members, now)
+    }
+
+    pub fn set_voice_state(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        state: VoiceMemberState,
+        now: u64,
+    ) -> Result<HubOutcome, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let frame = self.sign(
+            guild_id,
+            session_id,
+            members,
+            ControlKind::VoiceState {
+                channel_id,
+                muted: state.muted,
+                deafened: state.deafened,
+                push_to_talk: state.push_to_talk,
+                speaking: state.speaking,
+                video: state.video,
+                screen_share: state.screen_share,
+            },
+        )?;
+        self.apply_local(frame, members, now)
+    }
+
+    /// The control snapshot for the channel's voice session. Its `voice` list
+    /// is empty once the call is removed, which the daemon reports as `None`.
+    pub fn voice_snapshot(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        now: u64,
+    ) -> ControlSnapshot {
+        self.snapshot(
+            guild_id,
+            SessionId::for_voice_channel(guild_id, channel_id),
+            members,
+            now,
+        )
+    }
+
+    /// Remove `author` from every voice call in `guild_id` and turn the
+    /// resulting media changes into frontend events.
+    fn remove_voice_author(
+        &mut self,
+        guild_id: GuildId,
+        author: AuthorId,
+        now: u64,
+    ) -> Vec<DaemonEvent> {
+        let identity = self.identity.clone();
+        let keys: Vec<(GuildId, SessionId)> = self
+            .sessions
+            .keys()
+            .copied()
+            .filter(|(session_guild, _)| *session_guild == guild_id)
+            .collect();
+        let mut events = Vec::new();
+        for key in keys {
+            let state = self
+                .sessions
+                .get_mut(&key)
+                .expect("session key came from this map");
+            let effects = state.session.remove_voice_author(author, now);
+            if effects.is_empty() {
+                continue;
+            }
+            let (mut produced, _) = effects_for(&identity, state, key.0, key.1, effects, now);
+            events.append(&mut produced);
+        }
+        events
     }
 
     pub fn set_presence(
@@ -190,6 +345,57 @@ impl ControlHub {
         events
     }
 
+    /// Sign and apply the periodic heartbeats this daemon owes, returning the
+    /// frames the caller must put on the wire.
+    ///
+    /// A `VoiceHeartbeat` keeps every call the local identity is in from being
+    /// timed out by the media plane. A coordinator `Heartbeat` renews the
+    /// election lease, so a live master is not replaced by its backup every
+    /// `lease_ms + takeover_grace_ms`.
+    pub fn heartbeat(&mut self, now: u64) -> Result<Vec<ControlFrame>, ControlError> {
+        let identity = self.identity.clone();
+        let author = identity.author_id();
+        let keys: Vec<(GuildId, SessionId)> = self.sessions.keys().copied().collect();
+        let mut outgoing = Vec::new();
+        for key in keys {
+            let state = self
+                .sessions
+                .get_mut(&key)
+                .expect("session key came from this map");
+            for channel_id in state.session.voice_channels_with(author) {
+                let frame = ControlFrame::sign(
+                    &identity,
+                    key.0,
+                    key.1,
+                    state.session.election.term(),
+                    ControlKind::VoiceHeartbeat { channel_id },
+                    state.nonce.next(),
+                )?;
+                // Applying it locally refreshes this daemon's own member
+                // lease as well.
+                state.session.apply(&frame, now)?;
+                outgoing.push(frame);
+            }
+            let role = state.session.role_for(author);
+            if role.is_coordinator() && state.session.may_coordinate(author) {
+                let frame = ControlFrame::sign(
+                    &identity,
+                    key.0,
+                    key.1,
+                    state.session.election.term(),
+                    ControlKind::Heartbeat {
+                        role,
+                        priority: Priority::local(),
+                    },
+                    state.nonce.next(),
+                )?;
+                state.session.apply(&frame, now)?;
+                outgoing.push(frame);
+            }
+        }
+        Ok(outgoing)
+    }
+
     fn sign(
         &mut self,
         guild_id: GuildId,
@@ -239,6 +445,13 @@ impl ControlHub {
     }
 }
 
+fn merge_outcomes(mut first: HubOutcome, second: HubOutcome) -> HubOutcome {
+    first.events.extend(second.events);
+    first.outgoing.extend(second.outgoing);
+    first.snapshot = second.snapshot;
+    first
+}
+
 fn effects_for(
     identity: &Identity,
     state: &SessionState,
@@ -281,6 +494,14 @@ fn effects_for(
                     author,
                 });
             }
+            SessionEffect::Voice(update) => {
+                events.push(DaemonEvent::Voice {
+                    guild_id,
+                    channel_id: update.channel_id,
+                    change: update.change,
+                    snapshot: Some(update.snapshot),
+                });
+            }
             SessionEffect::SendPong { nonce } => {
                 if let Ok(frame) = ControlFrame::sign(
                     identity,
@@ -302,4 +523,77 @@ fn effects_for(
         });
     }
     (events, outgoing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ovvc_control::now_ms;
+
+    #[test]
+    fn heartbeats_keep_a_call_and_its_coordinator_alive() {
+        let identity = Identity::generate();
+        let guild = GuildId([7; 32]);
+        let channel = ChannelId([3; 16]);
+        let session_id = SessionId::for_voice_channel(guild, channel);
+        let members = vec![identity.author_id()];
+        let mut hub = ControlHub::new(identity.clone());
+        let start = now_ms();
+
+        let joined = hub
+            .voice_join(guild, channel, &members, false, false, false, start)
+            .expect("the local identity joins its own call");
+        assert_eq!(joined.snapshot.voice.len(), 1);
+        let term = joined.snapshot.election.term;
+        assert_eq!(
+            joined.snapshot.election.master.as_ref().map(|c| c.author),
+            Some(identity.author_id())
+        );
+
+        // Advance well past both the 3 s lease and the 20 s member timeout,
+        // running the same heartbeat-then-expire pair the daemon tick uses.
+        for step in 1..=25u64 {
+            let now = start + step * 1_000;
+            let frames = hub.heartbeat(now).expect("heartbeats sign");
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| matches!(frame.kind, ControlKind::VoiceHeartbeat { .. })),
+                "no voice heartbeat at step {step}"
+            );
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| matches!(frame.kind, ControlKind::Heartbeat { .. })),
+                "the coordinator stopped heartbeating at step {step}"
+            );
+            let events = hub.expire(now);
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, DaemonEvent::Voice { .. })),
+                "the call changed at step {step}"
+            );
+            let snapshot = hub.snapshot(guild, session_id, &members, now);
+            assert_eq!(
+                snapshot.voice.len(),
+                1,
+                "the call was dropped at step {step}"
+            );
+            assert_eq!(
+                snapshot.voice[0].members.len(),
+                1,
+                "the member expired at step {step}"
+            );
+            assert_eq!(
+                snapshot.election.master.as_ref().map(|c| c.author),
+                Some(identity.author_id()),
+                "the master rotated at step {step}"
+            );
+            assert_eq!(
+                snapshot.election.term, term,
+                "the election term churned at step {step}"
+            );
+        }
+    }
 }

@@ -1,11 +1,14 @@
-//! Discord-style terminal frontend for ovvc.
+//! Terminal frontend for ovvc, styled like the GUI's phosphor terminal.
 //!
-//! Runs against the same identity and event store as `ovvc-cli`, so the two can
-//! be mixed freely.
+//! Runs against the same daemon, identity and event store as the GUI and
+//! `ovvc-cli`, so the three can be mixed freely.
 
 mod app;
+mod attach;
+mod history;
 mod input;
 mod profile;
+mod theme;
 mod ui;
 
 use std::path::PathBuf;
@@ -24,17 +27,21 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::app::{Action, App, AppOptions, Notice};
 
 #[derive(Parser)]
-#[command(
-    name = "ovvc-tui",
-    about = "Discord-style terminal client for ovvc",
-    version
-)]
+#[command(name = "ovvc-tui", about = "Terminal client for ovvc", version)]
 struct Cli {
     /// Data directory (defaults to the platform data directory)
     #[arg(long, env = "OVVC_DATA")]
     data: Option<PathBuf>,
 
-    /// Guild to open: name, name prefix, or id prefix
+    /// Read configuration from this file instead of the user config file.
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+
+    /// Apply this named profile from <config-dir>/profiles.
+    #[arg(long, env = "OVVC_PROFILE", value_name = "NAME")]
+    profile: Option<String>,
+
+    /// Commune to open: name, name prefix, or id prefix
     #[arg(long)]
     guild: Option<String>,
 
@@ -83,11 +90,30 @@ fn default_data_dir() -> Result<PathBuf> {
 }
 
 async fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
+    // The palette is shared with the GUI, so a `theme.toml` or `OVVC_THEME`
+    // restyles both frontends from one file.
+    theme::install(theme::load());
+
     // The daemon owns the store; the TUI only ever talks to it over the
     // socket. It is started on demand when nothing is listening.
+    // The TUI is an interactive frontend, so a daemon it starts comes up with
+    // the peer network on: the guilds that were online last time are resumed,
+    // and the rest are connected on an ephemeral port. Without this, closing
+    // and reopening the client quietly left the machine unreachable.
     let client: Arc<dyn Frontend> = Arc::new(
-        RemoteClient::attach(&data_dir, ConnectOptions::default())
-            .with_context(|| format!("attaching to the daemon for {}", data_dir.display()))?,
+        RemoteClient::attach(
+            &data_dir,
+            ConnectOptions {
+                online: true,
+                // A daemon the TUI starts must read the same configuration and
+                // profile the TUI was given, so the auto-spawn path does not
+                // quietly fall back to the user defaults.
+                config: cli.config.clone(),
+                profile: cli.profile.clone(),
+                ..ConnectOptions::default()
+            },
+        )
+        .with_context(|| format!("attaching to the daemon for {}", data_dir.display()))?,
     );
 
     let options = AppOptions {
@@ -110,15 +136,22 @@ async fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
     let (input_tx, mut input_rx) = unbounded_channel();
     spawn_input_thread(input_tx);
 
+    // Push-to-talk needs key-release events. They only arrive when the
+    // terminal understands the enhanced keyboard protocol, so ask for it when
+    // available and let the app fall back to press-to-toggle otherwise.
+    let key_releases = ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+
     // Restore the terminal before a panic message is printed; otherwise a
     // panic leaves the user's shell in raw mode with a hidden cursor.
     let panic_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        pop_keyboard_enhancement(key_releases);
         let _ = try_restore();
         panic_hook(info);
     }));
 
     let mut terminal = ratatui::try_init().context("initializing the terminal")?;
+    push_keyboard_enhancement(key_releases);
     let result = event_loop(
         &mut terminal,
         &mut app,
@@ -129,9 +162,33 @@ async fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
         notice_tx,
     )
     .await;
+    pop_keyboard_enhancement(key_releases);
     try_restore().context("restoring the terminal")?;
 
     result
+}
+
+/// Ask the terminal to report key-release events, which push-to-talk needs.
+fn push_keyboard_enhancement(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    use ratatui::crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+    );
+}
+
+/// Undo [`push_keyboard_enhancement`] so the shell keeps normal key handling.
+fn pop_keyboard_enhancement(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::PopKeyboardEnhancementFlags
+    );
 }
 
 async fn event_loop(
@@ -143,6 +200,11 @@ async fn event_loop(
     client: Arc<dyn Frontend>,
     notice_tx: UnboundedSender<Notice>,
 ) -> Result<()> {
+    // Presence is a lease in the daemon's control session, so a guild that
+    // stays online has to re-announce itself even when nothing happens.
+    let mut presence = tokio::time::interval(Duration::from_millis(App::PRESENCE_KEEPALIVE_MS));
+    presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         // Drain every client event that is already queued before drawing, so a
         // burst (joining a guild with a long history, or several peers syncing
@@ -183,6 +245,7 @@ async fn event_loop(
         }
 
         tokio::select! {
+            _ = presence.tick() => app.presence_tick(ovvc_control::now_ms()),
             Some(event) = input_rx.recv() => app.on_event(event),
             Some(notice) = notice_rx.recv() => app.on_notice(notice),
             result = events.recv() => app.on_client_event_result(result),
