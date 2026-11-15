@@ -1589,6 +1589,26 @@ impl Client {
         self.runtime.broadcast_control(frame);
     }
 
+    /// Send an ephemeral control frame to one guild member.
+    ///
+    /// WebRTC signalling names a target author. Resolving it to the peer's
+    /// libp2p identity and sending only there keeps SDP and ICE candidates
+    /// (which carry private addresses) away from the rest of the guild.
+    pub fn send_control_to(
+        &self,
+        guild_id: GuildId,
+        to: AuthorId,
+        frame: &ovvc_control::ControlFrame,
+    ) {
+        let Some(peer) = peer_id_for_author(to) else {
+            return;
+        };
+        let nodes = self.runtime.nodes.lock().expect("node map mutex poisoned");
+        if let Some(node) = nodes.get(&guild_id) {
+            node.send_control_to(peer, frame.clone());
+        }
+    }
+
     /// Send one media frame for `channel_id` to the call members in `authors`.
     ///
     /// `authors` is the call roster; the local author is skipped, duplicates

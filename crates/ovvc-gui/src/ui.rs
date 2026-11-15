@@ -14,7 +14,7 @@ use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, ChannelView, DirectConversation, GuildId, GuildMeta,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
 };
-use ovvc_ipc::{PolicyView, SearchHit};
+use ovvc_ipc::{PolicyView, SearchHit, VoiceAudioStats};
 
 use crate::markdown;
 use crate::state::{Action, AppState, Dialog, MessageView, SettingsTab, WizardStep, short_id};
@@ -1114,6 +1114,28 @@ fn draw_voice_panel(
             None => "audio: waiting for the daemon's audio service".to_string(),
         };
         ui.label(RichText::new(line).size(10.0).color(t.faint));
+
+        if let Some(audio) = &audio {
+            let link = voice_link_line(audio);
+            let color = if audio.transport != "webrtc" {
+                t.muted
+            } else if audio.relayed {
+                t.yellow
+            } else {
+                t.green
+            };
+            ui.label(RichText::new(link).size(10.0).color(color));
+        }
+        // A failed WebRTC transport still lets the control session run, so the
+        // panel has to say why there is no media rather than only that the
+        // audio service is waiting.
+        if let Some(error) = &state.voice.error {
+            ui.label(
+                RichText::new(format!("! media: {error}"))
+                    .size(10.0)
+                    .color(t.red),
+            );
+        }
     }
 
     ui.add_space(4.0);
@@ -1170,6 +1192,23 @@ fn voice_topology(snapshot: &VoiceSnapshot) -> &'static str {
     match snapshot.topology {
         ovvc_control::CallTopology::Mesh => "mesh",
         ovvc_control::CallTopology::Forwarding { .. } => "forwarding",
+    }
+}
+
+/// The media path and connection quality for the VOICE panel. RTT and loss
+/// belong to the WebRTC transport, so the libp2p fallback marks them as
+/// unavailable rather than showing zeroes that were never measured.
+fn voice_link_line(audio: &VoiceAudioStats) -> String {
+    if audio.transport == "webrtc" {
+        let link = if audio.relayed { "relayed" } else { "direct" };
+        format!(
+            "link: webrtc  rtt={}ms  lost={}  {link}",
+            audio.rtt_ms, audio.packets_lost
+        )
+    } else {
+        // The libp2p fallback never measures relay state, so it must not
+        // claim the link is direct.
+        format!("link: {}  rtt=-  lost=-  relay=unknown", audio.transport)
     }
 }
 
@@ -3375,4 +3414,50 @@ fn new_messages_rule(ui: &mut egui::Ui, t: &theme::Palette) {
 /// palette in one place. The UI itself uses the installed palette.
 pub fn author_color(author: AuthorId) -> Color32 {
     theme::Palette::default().author_color(author.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(transport: &str, rtt_ms: u32, packets_lost: i64, relayed: bool) -> VoiceAudioStats {
+        VoiceAudioStats {
+            backend: "pipewire".to_string(),
+            captured: 480,
+            packets: 24,
+            played: 480,
+            concealed: 0,
+            lost: 0,
+            decode_errors: 0,
+            peers: 2,
+            xruns: 0,
+            latency_ms: 20,
+            peak: 300,
+            rms: 0.125,
+            transport: transport.to_string(),
+            rtt_ms,
+            packets_lost,
+            relayed,
+        }
+    }
+
+    #[test]
+    fn the_voice_link_line_shows_transport_quality_and_relay_state() {
+        assert_eq!(
+            voice_link_line(&stats("webrtc", 35, 12, false)),
+            "link: webrtc  rtt=35ms  lost=12  direct"
+        );
+        assert_eq!(
+            voice_link_line(&stats("webrtc", 80, 3, true)),
+            "link: webrtc  rtt=80ms  lost=3  relayed"
+        );
+    }
+
+    #[test]
+    fn the_libp2p_fallback_marks_rtp_counters_and_relay_state_unavailable() {
+        assert_eq!(
+            voice_link_line(&stats("libp2p", 0, 0, false)),
+            "link: libp2p  rtt=-  lost=-  relay=unknown"
+        );
+    }
 }

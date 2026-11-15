@@ -9,6 +9,7 @@ members = [
     "crates/ovvc-control",
     "crates/ovvc-media",
     "crates/ovvc-audio",
+    "crates/ovvc-rtc",
     "crates/ovvc-ipc",
     "crates/ovvc-remote",
     "crates/ovvc-theme",

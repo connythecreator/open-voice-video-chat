@@ -81,10 +81,7 @@ struct Args {
 #[cfg(unix)]
 fn load_config(args: &Args) -> Result<LoadedConfig> {
     let paths = ConfigPaths::discover().context("locating configuration")?;
-    let origin = args
-        .config
-        .clone()
-        .unwrap_or_else(|| paths.user.clone());
+    let origin = args.config.clone().unwrap_or_else(|| paths.user.clone());
     let overrides = Overrides {
         config: args.config.clone(),
         profile: args.profile.clone(),
@@ -123,9 +120,7 @@ async fn run() -> Result<()> {
         Some(dir) => dir,
         None => match loaded.config.data_dir.clone() {
             Some(dir) => dir,
-            None => {
-                default_data_dir().context("could not determine a per-user data directory")?
-            }
+            None => default_data_dir().context("could not determine a per-user data directory")?,
         },
     };
     std::fs::create_dir_all(&data_dir).context("creating data directory")?;
@@ -202,13 +197,11 @@ async fn run() -> Result<()> {
     } else {
         present.join(", ")
     };
-    eprintln!(
-        "profile: {} (config: {sources})",
-        loaded.config.profile
-    );
+    eprintln!("profile: {} (config: {sources})", loaded.config.profile);
 
     let pump = tokio::spawn(pump_client_events(Arc::clone(&daemon)));
     let audio = tokio::spawn(audio_pump(Arc::clone(&daemon)));
+    let rtc = tokio::spawn(rtc_pump(Arc::clone(&daemon)));
     let ticker = tokio::spawn(expiry_tick(Arc::clone(&daemon), shutdown_rx.clone()));
     let accept = tokio::spawn(accept_loop(
         listener,
@@ -248,10 +241,12 @@ async fn run() -> Result<()> {
     ticker.abort();
     pump.abort();
     audio.abort();
+    rtc.abort();
     resume.abort();
-    // Close every audio device before the process exits. The pump is already
-    // gone, so the service threads only have to observe `Stop`.
+    // Close every audio device and peer connection before the process exits.
+    // The pumps are already gone, so the workers only have to observe `Stop`.
     daemon.stop_all_audio().await;
+    daemon.stop_all_rtc().await;
     if let Some(notifier) = notifier {
         notifier.abort();
     }
@@ -328,6 +323,31 @@ async fn audio_pump(daemon: Arc<Daemon>) {
                 message: format!("dropped {dropped} audio events"),
             }),
             Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// Turn WebRTC transport events into daemon actions.
+///
+/// Signals go back over the control session, incoming RTP payloads go to the
+/// call's audio service, and a one-second tick samples each peer for the
+/// transport fields in `VoiceAudioStats`. The channel is bounded so a burst of
+/// RTP cannot grow memory: full RTP is dropped by the manager, while
+/// signalling and stats wait for capacity and stay lossless.
+async fn rtc_pump(daemon: Arc<Daemon>) {
+    let Some(mut events) = daemon.take_rtc_events().await else {
+        return;
+    };
+    let mut stats = tokio::time::interval(Duration::from_secs(1));
+    stats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    stats.tick().await;
+    loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Some(envelope) => daemon.handle_rtc_event(envelope).await,
+                None => return,
+            },
+            _ = stats.tick() => daemon.sample_rtc_stats().await,
         }
     }
 }
@@ -456,13 +476,9 @@ async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Re
     let client_capabilities = hello.capabilities;
 
     let welcome = make_welcome(&daemon);
-    write_frame_limited(
-        &mut writer,
-        &Frame::Welcome(welcome),
-        MAX_HANDSHAKE_BYTES,
-    )
-    .await
-    .context("sending Welcome")?;
+    write_frame_limited(&mut writer, &Frame::Welcome(welcome), MAX_HANDSHAKE_BYTES)
+        .await
+        .context("sending Welcome")?;
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Frame>(WRITE_QUEUE);
     let writer_task = tokio::spawn(async move {

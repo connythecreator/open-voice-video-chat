@@ -8,10 +8,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ControlError, Result};
 
-pub const CONTROL_VERSION: u16 = 2;
-/// Control frames carry a roster, a codec decision or a typing marker, never
-/// media. A frame larger than this is a protocol error, not a big payload.
+pub const CONTROL_VERSION: u16 = 3;
+/// Control frames carry a roster, a codec decision, a typing marker or an
+/// SDP/ICE signal, never media itself. A frame larger than this is a protocol
+/// error, not a big payload.
 pub const MAX_CONTROL_BYTES: usize = 64 * 1024;
+/// An SDP offer or answer is text, but it is still a control payload: it must
+/// fit through the same bounded frame path as everything else.
+pub const MAX_SDP_BYTES: usize = 48 * 1024;
+/// An ICE candidate line (and any trailing attributes) is far smaller than an
+/// SDP body.
+pub const MAX_CANDIDATE_BYTES: usize = 2 * 1024;
+/// The media stream identification tag from the SDP.
+pub const MAX_RTC_MID_BYTES: usize = 64;
 /// Frames older or newer than this window are refused. A correct clock is not
 /// assumed, but a frame cannot be replayed hours later either.
 const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
@@ -252,19 +261,64 @@ pub enum ControlKind {
     VoiceHeartbeat {
         channel_id: ChannelId,
     },
+    /// WebRTC signalling for the call on `channel_id`, addressed to one peer.
+    ///
+    /// The frame is signed, so the SDP (and the fingerprint inside it) is
+    /// authenticated by its author rather than trusted from the transport. The
+    /// control plane verifies and routes these frames; it never stores the SDP
+    /// or ICE state.
+    RtcOffer {
+        channel_id: ChannelId,
+        to: AuthorId,
+        sdp: String,
+    },
+    RtcAnswer {
+        channel_id: ChannelId,
+        to: AuthorId,
+        sdp: String,
+    },
+    RtcCandidate {
+        channel_id: ChannelId,
+        to: AuthorId,
+        candidate: String,
+        mid: Option<String>,
+    },
+    /// End the media session with one peer for this call.
+    RtcBye {
+        channel_id: ChannelId,
+        to: AuthorId,
+    },
 }
 
 impl ControlKind {
-    /// The call channel a voice frame belongs to, if it is a voice frame.
+    /// The call channel a voice or RTC frame belongs to, if it is one.
     ///
-    /// Voice frames are only meaningful on the channel's derived session, so
+    /// These frames are only meaningful on the channel's derived session, so
     /// both the session and the daemon use this to bind the two together.
     pub fn voice_channel(&self) -> Option<ChannelId> {
         match self {
             ControlKind::VoiceJoin { channel_id, .. }
             | ControlKind::VoiceLeave { channel_id }
             | ControlKind::VoiceState { channel_id, .. }
-            | ControlKind::VoiceHeartbeat { channel_id } => Some(*channel_id),
+            | ControlKind::VoiceHeartbeat { channel_id }
+            | ControlKind::RtcOffer { channel_id, .. }
+            | ControlKind::RtcAnswer { channel_id, .. }
+            | ControlKind::RtcCandidate { channel_id, .. }
+            | ControlKind::RtcBye { channel_id, .. } => Some(*channel_id),
+            _ => None,
+        }
+    }
+
+    /// The call and peer an RTC signal is addressed to, if this is one.
+    ///
+    /// The daemon routes an RTC frame to exactly one peer; the session has
+    /// already checked that the target is another member of the guild.
+    pub fn rtc_target(&self) -> Option<(ChannelId, AuthorId)> {
+        match self {
+            ControlKind::RtcOffer { channel_id, to, .. }
+            | ControlKind::RtcAnswer { channel_id, to, .. }
+            | ControlKind::RtcCandidate { channel_id, to, .. }
+            | ControlKind::RtcBye { channel_id, to } => Some((*channel_id, *to)),
             _ => None,
         }
     }
@@ -475,7 +529,46 @@ fn validate_kind(kind: &ControlKind) -> Result<()> {
         ControlKind::Roster { members } if members.len() > 4096 => {
             return Err(ControlError::Invalid("roster is too large".to_string()));
         }
+        ControlKind::RtcOffer { to, sdp, .. } | ControlKind::RtcAnswer { to, sdp, .. } => {
+            validate_rtc_target(to)?;
+            if !(1..=MAX_SDP_BYTES).contains(&sdp.len()) {
+                return Err(ControlError::Invalid(format!(
+                    "rtc sdp must be 1 to {MAX_SDP_BYTES} bytes, got {}",
+                    sdp.len()
+                )));
+            }
+        }
+        ControlKind::RtcCandidate {
+            to, candidate, mid, ..
+        } => {
+            validate_rtc_target(to)?;
+            if !(1..=MAX_CANDIDATE_BYTES).contains(&candidate.len()) {
+                return Err(ControlError::Invalid(format!(
+                    "rtc candidate must be 1 to {MAX_CANDIDATE_BYTES} bytes, got {}",
+                    candidate.len()
+                )));
+            }
+            if let Some(mid) = mid
+                && mid.len() > MAX_RTC_MID_BYTES
+            {
+                return Err(ControlError::Invalid(format!(
+                    "rtc mid must be at most {MAX_RTC_MID_BYTES} bytes, got {}",
+                    mid.len()
+                )));
+            }
+        }
+        ControlKind::RtcBye { to, .. } => validate_rtc_target(to)?,
         _ => {}
+    }
+    Ok(())
+}
+
+/// An RTC signal cannot be addressed to the all-zero author.
+fn validate_rtc_target(to: &AuthorId) -> Result<()> {
+    if to.0.iter().all(|byte| *byte == 0) {
+        return Err(ControlError::Invalid(
+            "rtc signal has an empty target".to_string(),
+        ));
     }
     Ok(())
 }
@@ -609,5 +702,93 @@ mod tests {
         let first = source.next();
         let second = source.next();
         assert!(second > first);
+    }
+
+    fn rtc_offer(sdp: String, to: AuthorId) -> ControlKind {
+        ControlKind::RtcOffer {
+            channel_id: ChannelId([2; 16]),
+            to,
+            sdp,
+        }
+    }
+
+    #[test]
+    fn valid_rtc_signals_sign_and_verify() {
+        let identity = Identity::generate();
+        let target = Identity::generate().author_id();
+        for kind in [
+            rtc_offer("v=0\r\n".to_string(), target),
+            ControlKind::RtcAnswer {
+                channel_id: ChannelId([2; 16]),
+                to: target,
+                sdp: "v=0\r\na=answer\r\n".to_string(),
+            },
+            ControlKind::RtcCandidate {
+                channel_id: ChannelId([2; 16]),
+                to: target,
+                candidate: "candidate:1 1 udp 1 127.0.0.1 5000 typ host".to_string(),
+                mid: Some("audio".to_string()),
+            },
+            ControlKind::RtcBye {
+                channel_id: ChannelId([2; 16]),
+                to: target,
+            },
+        ] {
+            let frame = ControlFrame::sign(
+                &identity,
+                guild(),
+                SessionId::for_guild(guild()),
+                0,
+                kind,
+                1,
+            )
+            .unwrap();
+            frame.verify().unwrap();
+        }
+    }
+
+    #[test]
+    fn oversized_sdp_and_candidate_are_refused_before_signing() {
+        let identity = Identity::generate();
+        let target = Identity::generate().author_id();
+        let sign = |kind| {
+            ControlFrame::sign(
+                &identity,
+                guild(),
+                SessionId::for_guild(guild()),
+                0,
+                kind,
+                1,
+            )
+        };
+
+        let too_big = rtc_offer("x".repeat(MAX_SDP_BYTES + 1), target);
+        assert!(matches!(sign(too_big), Err(ControlError::Invalid(_))));
+        assert!(matches!(
+            sign(rtc_offer(String::new(), target)),
+            Err(ControlError::Invalid(_))
+        ));
+
+        let too_big = ControlKind::RtcCandidate {
+            channel_id: ChannelId([2; 16]),
+            to: target,
+            candidate: "x".repeat(MAX_CANDIDATE_BYTES + 1),
+            mid: None,
+        };
+        assert!(matches!(sign(too_big), Err(ControlError::Invalid(_))));
+    }
+
+    #[test]
+    fn an_rtc_signal_to_the_zero_author_is_refused() {
+        let identity = Identity::generate();
+        let result = ControlFrame::sign(
+            &identity,
+            guild(),
+            SessionId::for_guild(guild()),
+            0,
+            rtc_offer("v=0\r\n".to_string(), AuthorId([0; 32])),
+            1,
+        );
+        assert!(matches!(result, Err(ControlError::Invalid(_))));
     }
 }

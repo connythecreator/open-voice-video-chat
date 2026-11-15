@@ -178,8 +178,8 @@ impl VoiceSnapshot {
 ///
 /// The daemon samples these from its audio service once a second, so a
 /// frontend can show capture, playback and device health without owning a
-/// device itself. They are transport-free: the counters say nothing about how
-/// a packet reached the daemon.
+/// device itself. The counters describe the engine; the transport fields say
+/// which media path carried the call and, for WebRTC, how healthy it is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceAudioStats {
     /// The backend that was actually opened: `"null"` or `"pipewire"`.
@@ -206,6 +206,16 @@ pub struct VoiceAudioStats {
     pub peak: i16,
     /// Root-mean-square level of the mixed samples since the previous sample.
     pub rms: f32,
+    /// Transport that carried this call: `"webrtc"` or `"libp2p"`.
+    pub transport: String,
+    /// Worst round-trip time across the WebRTC peers, in milliseconds. Zero
+    /// on the libp2p transport and until ICE has measured a candidate pair.
+    pub rtt_ms: u32,
+    /// RTP packets the inbound WebRTC streams reported lost. Zero on the
+    /// libp2p transport, which does not expose a loss counter here.
+    pub packets_lost: i64,
+    /// Whether any selected WebRTC candidate pair is relayed through TURN.
+    pub relayed: bool,
 }
 
 // The counters are an exact snapshot apart from `rms`, whose partial equality

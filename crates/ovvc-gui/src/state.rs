@@ -469,6 +469,10 @@ pub struct VoiceUi {
     pub snapshots: HashMap<ChannelId, VoiceSnapshot>,
     /// The daemon's counters for the local member's audio device.
     pub audio: Option<VoiceAudioStats>,
+    /// The last WebRTC failure the daemon reported for the local call. It is
+    /// kept here so the VOICE panel can show the media path's own error even
+    /// when the window has moved on to another channel.
+    pub error: Option<String>,
     pub muted: bool,
     pub deafened: bool,
     pub push_to_talk: bool,
@@ -485,6 +489,7 @@ impl VoiceUi {
         self.guild = None;
         self.channel = None;
         self.audio = None;
+        self.error = None;
     }
 
     /// Forget the local call and every cached snapshot, for a guild switch.
@@ -1576,8 +1581,10 @@ impl AppState {
                             self.voice.guild = Some(guild_id);
                             self.voice.channel = Some(channel_id);
                             // Fresh call, so the previous service's counters
-                            // would describe a device that is already gone.
+                            // and any media error would describe a transport
+                            // that is already gone.
                             self.voice.audio = None;
+                            self.voice.error = None;
                             self.voice.snapshots.insert(channel_id, snapshot);
                         }
                         None => {
@@ -1989,6 +1996,15 @@ impl AppState {
             DaemonEvent::Error { guild_id, message }
                 if guild_id.is_none() || guild_id == self.selected_guild =>
             {
+                // The daemon names media failures with several prefixes: the
+                // start-up path says WebRTC, while the manager reports
+                // `peer <id> connection failed` and rejects candidates and
+                // invalid RTP. Keep one for the VOICE panel, because the
+                // generic alert strip is dismissed too easily to explain a
+                // call that connected the control session but no audio.
+                if is_voice_media_error(&message) && self.voice.channel.is_some() {
+                    self.voice.error = Some(message.clone());
+                }
                 self.error = Some(message);
             }
             // `DaemonEvent` is non-exhaustive; a newer daemon may send a
@@ -2484,6 +2500,18 @@ pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map(|_| ())
+}
+
+/// Whether a daemon error describes a failure of the call's media path.
+///
+/// The manager's runtime failures do not all say "WebRTC": a peer that dies
+/// mid-call reports `peer <id> connection failed`, and rejected candidates and
+/// invalid RTP use their own prefixes. Those belong in the VOICE panel too.
+fn is_voice_media_error(message: &str) -> bool {
+    message.contains("WebRTC")
+        || message.starts_with("peer ")
+        || message.starts_with("candidate from ")
+        || (message.starts_with("dropped ") && message.contains("RTP packets"))
 }
 
 #[cfg(test)]
@@ -3770,6 +3798,10 @@ mod tests {
             latency_ms,
             peak: 300,
             rms: 0.125,
+            transport: "webrtc".to_string(),
+            rtt_ms: 35,
+            packets_lost: 12,
+            relayed: true,
         }
     }
 
@@ -3929,6 +3961,22 @@ mod tests {
             state.voice.audio.as_ref().map(|stats| stats.latency_ms),
             Some(20)
         );
+        assert_eq!(
+            state.voice.audio.as_ref().map(|stats| (
+                stats.transport.as_str(),
+                stats.rtt_ms,
+                stats.packets_lost
+            )),
+            Some(("webrtc", 35, 12))
+        );
+        assert!(
+            state
+                .voice
+                .audio
+                .as_ref()
+                .is_some_and(|stats| stats.relayed),
+            "the relayed marker was dropped"
+        );
 
         // A sample for another call must not paint this window's device.
         state.apply_event(DaemonEvent::VoiceAudio {
@@ -3954,5 +4002,65 @@ mod tests {
         });
         assert!(!state.voice.joined());
         assert!(state.voice.audio.is_none());
+    }
+
+    #[test]
+    fn webrtc_errors_stay_with_the_voice_panel_until_the_call_ends() {
+        let mut state = AppState::new();
+        let guild_id = guild().id;
+        let channel_id = ChannelId([3; 16]);
+        state.selected_guild = Some(guild_id);
+        state.selected_channel = Some(channel_id);
+
+        // Not in a call: there is no panel to annotate, so only the generic
+        // alert strip carries the error.
+        state.apply_event(DaemonEvent::Error {
+            guild_id: Some(guild_id),
+            message: "could not connect WebRTC peer 3f2a: timed out".to_string(),
+        });
+        assert!(state.voice.error.is_none());
+        assert!(state.error.is_some());
+
+        state.voice.guild = Some(guild_id);
+        state.voice.channel = Some(channel_id);
+        state.apply_event(DaemonEvent::Error {
+            guild_id: Some(guild_id),
+            message: "could not connect WebRTC peer 3f2a: timed out".to_string(),
+        });
+        assert_eq!(
+            state.voice.error.as_deref(),
+            Some("could not connect WebRTC peer 3f2a: timed out")
+        );
+
+        // Runtime manager failures do not carry the word WebRTC.
+        state.apply_event(DaemonEvent::Error {
+            guild_id: Some(guild_id),
+            message: "peer 3f2a connection failed".to_string(),
+        });
+        assert_eq!(
+            state.voice.error.as_deref(),
+            Some("peer 3f2a connection failed")
+        );
+
+        state.apply_event(DaemonEvent::Error {
+            guild_id: Some(guild_id),
+            message: "candidate from 3f2a rejected: address is not permitted".to_string(),
+        });
+        assert_eq!(
+            state.voice.error.as_deref(),
+            Some("candidate from 3f2a rejected: address is not permitted")
+        );
+
+        // An error from another subsystem is not a media-path failure.
+        state.voice.error = None;
+        state.apply_event(DaemonEvent::Error {
+            guild_id: Some(guild_id),
+            message: "member not found".to_string(),
+        });
+        assert!(state.voice.error.is_none());
+
+        state.voice.error = Some("could not start WebRTC media".to_string());
+        state.voice.clear_call();
+        assert!(state.voice.error.is_none());
     }
 }

@@ -250,6 +250,12 @@ pub enum NodeEvent {
 enum NodeCommand {
     Broadcast(SignedEvent),
     Control(ControlFrame),
+    /// Send a control frame to one peer. Used for targeted WebRTC signalling,
+    /// which must not fan out to the whole guild.
+    ControlTo {
+        target: PeerId,
+        frame: ControlFrame,
+    },
     /// Send one media frame to exactly these peers. Media is lossy and is
     /// never retried; the next frame replaces it.
     Media {
@@ -390,6 +396,17 @@ impl NodeHandle {
     /// Send an ephemeral control frame to every connected peer in this guild.
     pub fn send_control(&self, frame: ControlFrame) {
         let _ = self.command_tx.send(NodeCommand::Control(frame));
+    }
+
+    /// Send an ephemeral control frame to one peer.
+    ///
+    /// WebRTC SDP and ICE candidates name a single target author, so they must
+    /// not travel to every guild member. libp2p will dial the peer if it is
+    /// not connected yet.
+    pub fn send_control_to(&self, target: PeerId, frame: ControlFrame) {
+        let _ = self
+            .command_tx
+            .send(NodeCommand::ControlTo { target, frame });
     }
 
     /// Send one media frame to `targets`, which must be the call's members.
@@ -658,6 +675,9 @@ async fn run(
                     }
                     Some(NodeCommand::Control(frame)) => {
                         forward_control(&mut swarm, &state, guild_id, &frame, None);
+                    }
+                    Some(NodeCommand::ControlTo { target, frame }) => {
+                        send_control_to(&mut swarm, target, frame);
                     }
                     Some(NodeCommand::Media {
                         channel_id,
@@ -1578,6 +1598,45 @@ fn forward_event(
     }
 }
 
+/// Where one control frame should go.
+#[derive(Debug, PartialEq, Eq)]
+enum ControlRoute {
+    /// Deliver only to this peer. A relayed targeted frame produces an empty
+    /// broadcast instead, so it is never fanned out again.
+    Targeted(PeerId),
+    /// Deliver to every peer in the guild except the source.
+    Broadcast(Vec<PeerId>),
+}
+
+/// Decide the peers for a control frame without touching the swarm.
+fn control_route(
+    state: &NodeState,
+    guild_id: GuildId,
+    frame: &ControlFrame,
+    source: Option<PeerId>,
+) -> ControlRoute {
+    // WebRTC signalling names one author. A relay that receives it has already
+    // delivered it to its own daemon, so it must not fan it out to the guild.
+    if let Some((_, to)) = frame.kind.rtc_target() {
+        if source.is_none()
+            && let Some(peer) = peer_id_for_author(to)
+            && state.peer_guilds.get(&peer) == Some(&guild_id)
+        {
+            return ControlRoute::Targeted(peer);
+        }
+        return ControlRoute::Broadcast(Vec::new());
+    }
+
+    let mut targets: Vec<PeerId> = state
+        .peer_guilds
+        .iter()
+        .filter(|(peer, guild)| **guild == guild_id && Some(**peer) != source)
+        .map(|(peer, _)| *peer)
+        .collect();
+    targets.sort();
+    ControlRoute::Broadcast(targets)
+}
+
 fn forward_control(
     swarm: &mut Swarm<Behaviour>,
     state: &NodeState,
@@ -1585,20 +1644,28 @@ fn forward_control(
     frame: &ControlFrame,
     source: Option<PeerId>,
 ) {
-    let targets: Vec<PeerId> = state
-        .peer_guilds
-        .iter()
-        .filter(|(peer, guild)| **guild == guild_id && Some(**peer) != source)
-        .map(|(peer, _)| *peer)
-        .collect();
-    for peer in targets {
-        let request = WireRequest::Control {
-            frame: frame.clone(),
-        };
-        // Control frames are ephemeral: a lost one is replaced by the next
-        // heartbeat, typing tick or roster snapshot, so there is no retry.
-        swarm.behaviour_mut().rr.send_request(&peer, request);
+    match control_route(state, guild_id, frame, source) {
+        ControlRoute::Targeted(peer) => send_control_to(swarm, peer, frame.clone()),
+        ControlRoute::Broadcast(targets) => {
+            for peer in targets {
+                let request = WireRequest::Control {
+                    frame: frame.clone(),
+                };
+                // Control frames are ephemeral: a lost one is replaced by the
+                // next heartbeat, typing tick or roster snapshot, so there is
+                // no retry.
+                swarm.behaviour_mut().rr.send_request(&peer, request);
+            }
+        }
     }
+}
+
+/// Send one control frame to exactly one peer, with no forwarding.
+fn send_control_to(swarm: &mut Swarm<Behaviour>, target: PeerId, frame: ControlFrame) {
+    let request = WireRequest::Control { frame };
+    // Signalling has its own restart path in the RTC manager, so a lost frame
+    // is recovered by the next reconcile rather than an unbounded retry here.
+    swarm.behaviour_mut().rr.send_request(&target, request);
 }
 
 /// Send one media frame to each target, with no retry and no bookkeeping.
@@ -3978,6 +4045,114 @@ mod address_tests {
         assert!(!benign_dial_error(&DialError::LocalPeerId {
             address: "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
         }));
+    }
+}
+
+#[cfg(test)]
+mod control_routing_tests {
+    use super::*;
+    use ovvc_control::ControlKind;
+
+    fn signed(identity: &Identity, guild_id: GuildId, kind: ControlKind) -> ControlFrame {
+        ControlFrame::sign(
+            identity,
+            guild_id,
+            ovvc_control::SessionId::for_guild(guild_id),
+            0,
+            kind,
+            1,
+        )
+        .expect("sign the control frame")
+    }
+
+    fn guild_with_peers() -> (
+        GuildId,
+        Identity,
+        PeerId,
+        PeerId,
+        PeerId,
+        AuthorId,
+        AuthorId,
+    ) {
+        let guild_id = GuildId([7; 32]);
+        let identity = Identity::generate();
+        let local = peer_id_for_author(identity.author_id()).expect("local peer id");
+        let b_identity = Identity::generate();
+        let c_identity = Identity::generate();
+        let b_author = b_identity.author_id();
+        let c_author = c_identity.author_id();
+        let b = peer_id_for_author(b_author).expect("peer b");
+        let c = peer_id_for_author(c_author).expect("peer c");
+        (guild_id, identity, local, b, c, b_author, c_author)
+    }
+
+    fn state_with(b: PeerId, c: PeerId, guild_id: GuildId) -> NodeState {
+        let mut state = NodeState::default();
+        state.peer_guilds.insert(b, guild_id);
+        state.peer_guilds.insert(c, guild_id);
+        state
+    }
+
+    #[test]
+    fn rtc_signalling_is_targeted_and_never_reforwarded() {
+        let (guild_id, identity, local, b, c, b_author, _) = guild_with_peers();
+        let state = state_with(b, c, guild_id);
+        let offer = signed(
+            &identity,
+            guild_id,
+            ControlKind::RtcOffer {
+                channel_id: ChannelId([1; 16]),
+                to: b_author,
+                sdp: "v=0\r\n".to_owned(),
+            },
+        );
+
+        // Locally originated: only the named author gets it.
+        assert_eq!(
+            control_route(&state, guild_id, &offer, None),
+            ControlRoute::Targeted(b)
+        );
+        // Received from a relay: deliver locally, fan out nowhere.
+        assert_eq!(
+            control_route(&state, guild_id, &offer, Some(local)),
+            ControlRoute::Broadcast(Vec::new())
+        );
+        // A target known only in another guild gets nothing.
+        let other = GuildId([9; 32]);
+        assert_eq!(
+            control_route(&state, other, &offer, None),
+            ControlRoute::Broadcast(Vec::new())
+        );
+    }
+
+    #[test]
+    fn non_rtc_control_still_broadcasts_to_the_guild() {
+        let (guild_id, identity, local, b, c, _, _) = guild_with_peers();
+        let state = state_with(b, c, guild_id);
+        let typing = signed(
+            &identity,
+            guild_id,
+            ControlKind::Typing {
+                channel_id: ChannelId([1; 16]),
+                until_ms: 10,
+            },
+        );
+
+        let mut expected = vec![b, c];
+        expected.sort();
+        assert_eq!(
+            control_route(&state, guild_id, &typing, None),
+            ControlRoute::Broadcast(expected.clone())
+        );
+        // The source never receives its own broadcast back.
+        assert_eq!(
+            control_route(&state, guild_id, &typing, Some(b)),
+            ControlRoute::Broadcast(vec![c])
+        );
+        assert_eq!(
+            control_route(&state, guild_id, &typing, Some(local)),
+            ControlRoute::Broadcast(expected)
+        );
     }
 }
 

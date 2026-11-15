@@ -2163,10 +2163,25 @@ fn push_marker(markers: &mut String, marker: &str) {
     markers.push_str(marker);
 }
 
-/// One line with every counter the daemon reports for the local audio engine.
+/// One line with every counter the daemon reports for the local audio engine,
+/// including which media transport carried the call and, for WebRTC, its
+/// connection quality.
 fn voice_audio_line(stats: &VoiceAudioStats) -> String {
+    // RTT, loss and relay state are WebRTC-only counters. Printing zeroes for
+    // the libp2p fallback would present values that were never measured.
+    let quality = if stats.transport == "webrtc" {
+        format!(
+            "transport={} rtt={}ms packets_lost={} relayed={}",
+            stats.transport, stats.rtt_ms, stats.packets_lost, stats.relayed
+        )
+    } else {
+        format!(
+            "transport={} rtt=- packets_lost=- relayed=-",
+            stats.transport
+        )
+    };
     format!(
-        "audio: backend={} peers={} latency={}ms xruns={} captured={} packets={} played={} concealed={} lost={} decode_errors={} peak={} rms={:.3}",
+        "audio: {quality} backend={} peers={} latency={}ms xruns={} captured={} packets={} played={} concealed={} lost={} decode_errors={} peak={} rms={:.3}",
         stats.backend,
         stats.peers,
         stats.latency_ms,
@@ -2232,9 +2247,7 @@ fn policy_command(session: &Session, guild: &str) -> Result<()> {
 /// `None` in the floor means the member has no opinion on that axis. The
 /// debug spelling is the enum variant name, which is compact enough for the
 /// terminal and stable across builds.
-fn policy_axis_rows(
-    view: &PolicyView,
-) -> Vec<(&'static str, String, String, String)> {
+fn policy_axis_rows(view: &PolicyView) -> Vec<(&'static str, String, String, String)> {
     let guild = &view.guild;
     let floor = &view.client_floor;
     let effective = &view.effective;
@@ -3079,5 +3092,48 @@ mod tests {
         assert!(lines.contains("pronouns:   (none)"), "{lines}");
         assert!(lines.contains("about:\n  (not set)"), "{lines}");
         assert!(lines.contains("links:\n  (none)"), "{lines}");
+    }
+
+    #[test]
+    fn voice_status_names_the_media_transport_and_connection_quality() {
+        let stats = VoiceAudioStats {
+            backend: "pipewire".to_string(),
+            captured: 480,
+            packets: 24,
+            played: 480,
+            concealed: 0,
+            lost: 0,
+            decode_errors: 0,
+            peers: 2,
+            xruns: 0,
+            latency_ms: 20,
+            peak: 300,
+            rms: 0.125,
+            transport: "webrtc".to_string(),
+            rtt_ms: 35,
+            packets_lost: 12,
+            relayed: true,
+        };
+        let line = voice_audio_line(&stats);
+        assert!(line.contains("transport=webrtc"), "{line}");
+        assert!(line.contains("rtt=35ms"), "{line}");
+        assert!(line.contains("packets_lost=12"), "{line}");
+        assert!(line.contains("relayed=true"), "{line}");
+        // The existing audio counters are still on the same line.
+        assert!(line.contains("backend=pipewire"), "{line}");
+        assert!(line.contains("latency=20ms"), "{line}");
+
+        let fallback = VoiceAudioStats {
+            transport: "libp2p".to_string(),
+            rtt_ms: 0,
+            packets_lost: 0,
+            relayed: false,
+            ..stats
+        };
+        let line = voice_audio_line(&fallback);
+        assert!(line.contains("transport=libp2p"), "{line}");
+        assert!(line.contains("rtt=-"), "{line}");
+        assert!(line.contains("packets_lost=-"), "{line}");
+        assert!(line.contains("relayed=-"), "{line}");
     }
 }

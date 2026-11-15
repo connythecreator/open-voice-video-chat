@@ -20,7 +20,7 @@ pub mod error;
 pub mod load;
 
 pub use config::{
-    AudioConfig, CONFIG_VERSION, ClientConfig, Config, DEFAULT_PROFILE, DaemonConfig,
+    AudioConfig, CONFIG_VERSION, ClientConfig, Config, DEFAULT_PROFILE, DaemonConfig, MediaConfig,
     NetworkDefaults, PluginsConfig, PolicyDefaults, VideoConfig,
 };
 pub use error::{ConfigError, Result};

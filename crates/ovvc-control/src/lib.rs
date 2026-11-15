@@ -1,9 +1,9 @@
 //! `ovvc-c`, the ephemeral control plane.
 //!
 //! Durable guild state belongs in the signed event log. Call signalling,
-//! presence, typing, codec negotiation and the media master/backup election do
-//! not: they are latency-sensitive, expire on their own, and would bloat a log
-//! that is replicated to every member forever.
+//! presence, typing, codec negotiation, WebRTC SDP/ICE exchange and the media
+//! master/backup election do not: they are latency-sensitive, expire on their
+//! own, and would bloat a log that is replicated to every member forever.
 //!
 //! Every frame here is:
 //!
@@ -13,6 +13,11 @@
 //!   detectable;
 //! * **transport agnostic** — the encoding has no assumption about TCP, QUIC,
 //!   or a store-and-forward medium.
+//!
+//! Protocol version 3 adds the `Rtc*` signalling kinds. The SDP is carried in a
+//! signed control frame, so the fingerprint it advertises is authenticated by
+//! its author, but the session verifies and routes it without keeping any media
+//! state.
 //!
 //! The crate deliberately contains no networking. The daemon decides how a
 //! frame reaches a peer, and [`session::ControlSession`] decides what it means.
@@ -26,8 +31,9 @@ pub mod session;
 pub use election::{Candidate, Election, ElectionConfig, ElectionView, Priority};
 pub use error::{ControlError, Result};
 pub use frame::{
-    CONTROL_VERSION, Capabilities, CodecDecision, ControlFrame, ControlKind, MAX_CONTROL_BYTES,
-    NonceSource, PresenceStatus, Role, RosterMember, SessionId, Topology, now_ms,
+    CONTROL_VERSION, Capabilities, CodecDecision, ControlFrame, ControlKind, MAX_CANDIDATE_BYTES,
+    MAX_CONTROL_BYTES, MAX_RTC_MID_BYTES, MAX_SDP_BYTES, NonceSource, PresenceStatus, Role,
+    RosterMember, SessionId, Topology, now_ms,
 };
 pub use replay::{RateLimiter, ReplayGuard};
 pub use session::{ControlSession, ControlSnapshot, SessionEffect, TypingState};

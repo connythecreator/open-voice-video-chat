@@ -69,7 +69,9 @@ impl DaemonProcess {
                  backend = \"null\"\n\
                  sample_rate = 48000\n\
                  frame_ms = 20\n\
-                 profile = \"voice-standard\"\n",
+                 profile = \"voice-standard\"\n\
+                 [media]\n\
+                 transport = \"libp2p\"\n",
                 data_dir.display().to_string(),
                 socket.display().to_string()
             ),
@@ -593,13 +595,8 @@ async fn voice_join_applies_mute_and_push_to_talk_to_the_engine() {
             .await,
         |reply| matches!(reply, Reply::Unit).then_some(()),
     );
-    let released = wait_packets_stable(
-        &client,
-        guild_id,
-        channel_id,
-        Duration::from_millis(1_500),
-    )
-    .await;
+    let released =
+        wait_packets_stable(&client, guild_id, channel_id, Duration::from_millis(1_500)).await;
     assert!(
         released >= held.packets,
         "releasing the key must stop encoding more packets"

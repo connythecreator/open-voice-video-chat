@@ -260,8 +260,31 @@ pub fn status_line(
             " {} {}p {}ms x{}",
             audio.backend, audio.peers, audio.latency_ms, audio.xruns
         ));
+        text.push(' ');
+        text.push_str(&media_quality(audio));
     }
     text
+}
+
+/// The transport and connection-quality suffix for the status line. RTT and
+/// loss are WebRTC-only counters, so the libp2p fallback shows them as
+/// unavailable instead of painting zeroes as a measurement.
+fn media_quality(audio: &VoiceAudioStats) -> String {
+    if audio.transport == "webrtc" {
+        let link = if audio.relayed {
+            "[relayed]"
+        } else {
+            "[direct]"
+        };
+        format!(
+            "{} rtt={}ms lost={} {link}",
+            audio.transport, audio.rtt_ms, audio.packets_lost
+        )
+    } else {
+        // The libp2p path never measures relay state, so it must not claim
+        // the link is direct.
+        format!("{} rtt=- lost=- relay=unknown", audio.transport)
+    }
 }
 
 // --- App wiring ---------------------------------------------------------
@@ -931,10 +954,30 @@ mod tests {
             latency_ms: 20,
             peak: 0,
             rms: 0.0,
+            transport: "webrtc".to_string(),
+            rtt_ms: 35,
+            packets_lost: 12,
+            relayed: true,
         };
         assert_eq!(
             status_line(&negotiated, Some(&audio), "standup", true, false, false),
-            "VOICE #standup 2/6 MUTED opus/64k pipewire 2p 20ms x0"
+            "VOICE #standup 2/6 MUTED opus/64k pipewire 2p 20ms x0 \
+             webrtc rtt=35ms lost=12 [relayed]"
+        );
+
+        // The interim path has no RTT or loss counter, so the line names the
+        // transport and shows the values as unavailable rather than zero.
+        let fallback = VoiceAudioStats {
+            transport: "libp2p".to_string(),
+            rtt_ms: 0,
+            packets_lost: 0,
+            relayed: false,
+            ..audio.clone()
+        };
+        assert_eq!(
+            status_line(&negotiated, Some(&fallback), "standup", false, false, false),
+            "VOICE #standup 2/6 opus/64k pipewire 2p 20ms x0 \
+             libp2p rtt=- lost=- relay=unknown"
         );
     }
 
@@ -1082,6 +1125,24 @@ mod tests {
             guild: Some(GuildId([4; 32])),
             channel: Some(ChannelId([9; 16])),
             snapshot: Some(snapshot_with(None)),
+            audio: Some(VoiceAudioStats {
+                backend: "pipewire".to_string(),
+                captured: 0,
+                packets: 0,
+                played: 0,
+                concealed: 0,
+                lost: 0,
+                decode_errors: 0,
+                peers: 1,
+                xruns: 0,
+                latency_ms: 20,
+                peak: 0,
+                rms: 0.0,
+                transport: "webrtc".to_string(),
+                rtt_ms: 35,
+                packets_lost: 12,
+                relayed: false,
+            }),
             ..VoiceUi::default()
         };
         voice
@@ -1093,6 +1154,10 @@ mod tests {
 
         voice.clear_call();
         assert!(voice.channel.is_none() && voice.snapshot.is_none());
+        assert!(
+            voice.audio.is_none(),
+            "the transport fields outlived the call"
+        );
         assert_eq!(voice.snapshots.len(), 2, "clear_call dropped snapshots");
 
         voice.clear_all();

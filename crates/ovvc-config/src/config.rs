@@ -18,7 +18,10 @@ use crate::error::{ConfigError, Result};
 /// Version 2 follows the core policy bump: the media policy has separate audio
 /// and video bitrate caps rather than one `max_bitrate_kbps`, `client` has a
 /// `theme_file` path alongside the `theme` preset name, and the loader reads
-/// system drop-ins from `config.d` before the user file.
+/// system drop-ins from `config.d` before the user file. The `[media]` transport
+/// and ICE section was added later in the same version: because it is additive,
+/// an existing version 2 file without it loads with the defaults and is not
+/// rewritten to a new version.
 pub const CONFIG_VERSION: u16 = 2;
 
 /// The built-in profile, which needs no file on disk.
@@ -42,6 +45,18 @@ const AUDIO_ENGINES: [&str; 1] = ["opus"];
 
 /// Frame sizes the audio pipeline accepts, in milliseconds.
 const FRAME_SIZES: [u16; 3] = [10, 20, 40];
+
+/// Media transports the daemon can build.
+const MEDIA_TRANSPORTS: [&str; 2] = ["webrtc", "libp2p"];
+
+/// The most ICE servers a single call will be handed.
+const MAX_ICE_SERVERS: usize = 8;
+
+/// Longest ICE server URL, which accommodates a TURN URL with credentials.
+const MAX_ICE_SERVER_BYTES: usize = 256;
+
+/// Longest TURN username or credential accepted, in bytes.
+const MAX_TURN_CREDENTIAL_BYTES: usize = 512;
 
 /// Whether a string is usable as a profile name.
 ///
@@ -77,6 +92,7 @@ pub struct Config {
     pub client: ClientConfig,
     pub audio: AudioConfig,
     pub video: VideoConfig,
+    pub media: MediaConfig,
     pub plugins: PluginsConfig,
     pub policy: PolicyDefaults,
 }
@@ -92,6 +108,7 @@ impl Default for Config {
             client: ClientConfig::default(),
             audio: AudioConfig::default(),
             video: VideoConfig::default(),
+            media: MediaConfig::default(),
             plugins: PluginsConfig::default(),
             policy: PolicyDefaults::default(),
         }
@@ -121,6 +138,7 @@ impl Config {
         self.client.validate()?;
         self.audio.validate()?;
         self.video.validate()?;
+        self.media.validate()?;
         self.plugins.validate()?;
         self.policy
             .media
@@ -390,6 +408,130 @@ impl VideoConfig {
     }
 }
 
+/// Media transport and ICE configuration.
+///
+/// This section is additive in configuration version 2: a file written before
+/// it existed simply gets the defaults, so no version bump is needed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MediaConfig {
+    /// How media is carried: `"webrtc"` or `"libp2p"`.
+    pub transport: String,
+    /// STUN/TURN URLs handed to the media engine. Empty means host candidates
+    /// only.
+    pub ice_servers: Vec<String>,
+    /// Username for every `turn:`/`turns:` server. Both this and
+    /// `turn_credential` are required when a TURN URL is configured, because
+    /// the WebRTC stack refuses to build a peer without them.
+    pub turn_username: Option<String>,
+    /// Credential for every `turn:`/`turns:` server.
+    pub turn_credential: Option<String>,
+    /// Gather and accept loopback candidates. Off in production; a test or a
+    /// same-machine pair sets it so two peers on one host can connect.
+    pub allow_loopback_candidates: bool,
+    /// Accept private LAN candidates. On by default because a LAN call is the
+    /// supported direct path; a relay-only deployment turns it off.
+    pub allow_lan_candidates: bool,
+    /// Refuse to pair host or server-reflexive candidates and relay everything.
+    pub force_relay: bool,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            transport: "webrtc".to_string(),
+            ice_servers: Vec::new(),
+            turn_username: None,
+            turn_credential: None,
+            allow_loopback_candidates: false,
+            allow_lan_candidates: true,
+            force_relay: false,
+        }
+    }
+}
+
+impl MediaConfig {
+    fn validate(&self) -> Result<()> {
+        if !MEDIA_TRANSPORTS.contains(&self.transport.as_str()) {
+            return Err(ConfigError::Invalid(format!(
+                "media.transport: {:?} is not one of {MEDIA_TRANSPORTS:?}",
+                self.transport
+            )));
+        }
+        if self.ice_servers.len() > MAX_ICE_SERVERS {
+            return Err(ConfigError::Invalid(format!(
+                "media.ice_servers: at most {MAX_ICE_SERVERS} servers, got {}",
+                self.ice_servers.len()
+            )));
+        }
+        for server in &self.ice_servers {
+            if !(1..=MAX_ICE_SERVER_BYTES).contains(&server.len()) {
+                return Err(ConfigError::Invalid(format!(
+                    "media.ice_servers: each server must be 1 to {MAX_ICE_SERVER_BYTES} bytes, got {}",
+                    server.len()
+                )));
+            }
+            if !is_ice_server_url(server) {
+                return Err(ConfigError::Invalid(format!(
+                    "media.ice_servers: {server:?} must start with stun:, turn: or turns:"
+                )));
+            }
+        }
+        // `rtc` refuses a TURN URL without a username and credential while it
+        // builds the peer connection, which would fail one second after the
+        // call starts. Refuse the file up front instead.
+        let has_turn = self.ice_servers.iter().any(|server| is_turn_url(server));
+        if has_turn && !valid_turn_credential(&self.turn_username) {
+            return Err(ConfigError::Invalid(
+                "media.turn_username is required and must not be empty when a turn: or turns: server is configured"
+                    .to_string(),
+            ));
+        }
+        if has_turn && !valid_turn_credential(&self.turn_credential) {
+            return Err(ConfigError::Invalid(
+                "media.turn_credential is required and must not be empty when a turn: or turns: server is configured"
+                    .to_string(),
+            ));
+        }
+        for (field, value) in [
+            ("media.turn_username", &self.turn_username),
+            ("media.turn_credential", &self.turn_credential),
+        ] {
+            if let Some(value) = value
+                && value.len() > MAX_TURN_CREDENTIAL_BYTES
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "{field}: at most {MAX_TURN_CREDENTIAL_BYTES} bytes, got {}",
+                    value.len()
+                )));
+            }
+        }
+        // Forcing a relay without a relay server can only produce a call that
+        // never connects, so refuse the combination up front.
+        if self.force_relay && !self.ice_servers.iter().any(|server| is_turn_url(server)) {
+            return Err(ConfigError::Invalid(
+                "media.force_relay requires a turn: or turns: server".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether an optional TURN credential is present and non-empty.
+fn valid_turn_credential(value: &Option<String>) -> bool {
+    value.as_deref().is_some_and(|value| !value.is_empty())
+}
+
+/// Whether a string is a STUN or TURN URL the media engine will accept.
+fn is_ice_server_url(server: &str) -> bool {
+    server.starts_with("stun:") || server.starts_with("turn:") || server.starts_with("turns:")
+}
+
+/// Whether a string asks the media engine to relay through a TURN server.
+fn is_turn_url(server: &str) -> bool {
+    server.starts_with("turn:") || server.starts_with("turns:")
+}
+
 /// Plugin loading policy and search paths.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -624,5 +766,117 @@ mod tests {
 
         config.audio.ptt_only = true;
         assert!(config.validate().is_err(), "ptt_only is not applied");
+    }
+
+    #[test]
+    fn media_defaults_are_webrtc_with_no_ice_servers() {
+        let config = Config::default();
+        assert_eq!(config.media.transport, "webrtc");
+        assert!(config.media.ice_servers.is_empty());
+        assert!(config.media.turn_username.is_none());
+        assert!(config.media.turn_credential.is_none());
+        assert!(!config.media.allow_loopback_candidates);
+        assert!(config.media.allow_lan_candidates);
+        assert!(!config.media.force_relay);
+        config.validate().unwrap();
+
+        let text = Config::default_toml();
+        assert!(text.contains("[media]"), "{text}");
+        assert!(text.contains("transport = \"webrtc\""), "{text}");
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.media, config.media);
+    }
+
+    #[test]
+    fn a_custom_stun_server_validates() {
+        let mut config = Config::default();
+        config.media.ice_servers = vec!["stun:stun.example.org:3478".to_string()];
+        config.validate().unwrap();
+
+        for transport in ["webrtc", "libp2p"] {
+            config.media.transport = transport.to_string();
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unknown_media_transport_fails() {
+        let mut config = Config::default();
+        config.media.transport = "carrier-pigeon".to_string();
+        match config.validate() {
+            Err(ConfigError::Invalid(message)) => assert!(message.contains("media.transport")),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn force_relay_without_a_turn_server_fails() {
+        let mut config = Config::default();
+        config.media.force_relay = true;
+        assert!(config.validate().is_err());
+
+        // A STUN server cannot relay, so it does not satisfy force_relay.
+        config.media.ice_servers = vec!["stun:stun.example.org:3478".to_string()];
+        assert!(config.validate().is_err());
+
+        config.media.ice_servers = vec!["turn:turn.example.org:3478".to_string()];
+        // A TURN URL needs credentials before it can be valid.
+        config.media.turn_username = Some("alice".to_string());
+        config.media.turn_credential = Some("secret".to_string());
+        config.validate().unwrap();
+
+        config.media.ice_servers = vec!["turns:turn.example.org:5349".to_string()];
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn turn_servers_require_username_and_credential() {
+        let mut config = Config::default();
+        config.media.ice_servers = vec!["turn:turn.example.org:3478".to_string()];
+        assert!(
+            config.validate().is_err(),
+            "a TURN URL without credentials must be refused at load"
+        );
+
+        config.media.turn_username = Some("alice".to_string());
+        assert!(config.validate().is_err(), "the credential is still missing");
+
+        config.media.turn_credential = Some(String::new());
+        assert!(config.validate().is_err(), "an empty credential is not usable");
+
+        config.media.turn_credential = Some("secret".to_string());
+        config.validate().unwrap();
+
+        // STUN alone does not need credentials even if empty values linger.
+        config.media.ice_servers = vec!["stun:stun.example.org:3478".to_string()];
+        config.media.turn_username = None;
+        config.media.turn_credential = None;
+        config.validate().unwrap();
+
+        config.media.turn_credential = Some("x".repeat(MAX_TURN_CREDENTIAL_BYTES + 1));
+        assert!(config.validate().is_err(), "oversized credentials are refused");
+    }
+
+    #[test]
+    fn loopback_candidates_are_refused_by_default() {
+        let mut config = Config::default();
+        assert!(!config.media.allow_loopback_candidates);
+        assert!(config.media.allow_lan_candidates);
+        config.media.allow_loopback_candidates = true;
+        config.media.allow_lan_candidates = false;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn ice_servers_are_bounded_and_must_be_stun_or_turn_urls() {
+        let mut config = Config::default();
+        config.media.ice_servers = vec!["http://example.org".to_string()];
+        assert!(config.validate().is_err(), "only stun/turn urls are usable");
+
+        config.media.ice_servers = vec!["".to_string()];
+        assert!(config.validate().is_err(), "an empty url is not usable");
+
+        config.media.ice_servers = vec!["stun:x".to_string(); MAX_ICE_SERVERS + 1];
+        assert!(config.validate().is_err(), "at most eight servers");
     }
 }

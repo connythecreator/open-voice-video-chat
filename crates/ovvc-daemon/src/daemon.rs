@@ -15,18 +15,19 @@ use ovvc_audio::{
     BackendKind, EngineConfig,
 };
 use ovvc_client::{Client, ClientError, ClientEvent, Invite, NetworkOptions};
-use ovvc_control::{ControlFrame, SessionId, now_ms};
+use ovvc_control::{ControlFrame, ControlKind, SessionId, now_ms};
 use ovvc_core::model::now_unix;
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelKind, EventKind, GuildId, GuildPolicy,
-    SearchHit as CoreSearchHit, has_mention_syntax,
+    AuthorId, ChannelId, ChannelKind, EventKind, GuildId, GuildPolicy, SearchHit as CoreSearchHit,
+    has_mention_syntax,
 };
 use ovvc_ipc::{
     ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, NetworkOptionsDto,
     NotificationSettings, Op, PeerSnapshot, PolicyView, Reply, VoiceAudioStats,
 };
 use ovvc_media::call::CallId;
-use tokio::sync::{broadcast, watch};
+use ovvc_rtc::{RtcEvent, RtcManager, RtcSignal, RtcStats};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::control_hub::{ControlHub, HubOutcome};
 use crate::network_state::{self, SavedNetwork};
@@ -37,6 +38,13 @@ use crate::settings;
 /// notification. Events are best-effort by design: a frontend that needs an
 /// exact history reloads it from storage.
 const EVENT_CAPACITY: usize = 512;
+
+/// How many RTC events one call or the shared pump may buffer.
+///
+/// Signalling and stats are delivered in order, while RTP is dropped by the
+/// manager when this fills. A capacity well above the audio jitter buffer
+/// keeps a normal burst intact without letting a flooding peer grow memory.
+const RTC_EVENT_CAPACITY: usize = 256;
 
 #[derive(Debug, Default)]
 struct GuildConnection {
@@ -100,6 +108,24 @@ struct AudioCall {
     last_stats: Option<VoiceAudioStats>,
 }
 
+/// One running WebRTC transport and the last peer snapshot sampled from it.
+struct RtcCall {
+    manager: RtcManager,
+    /// Matches `AudioCall::generation`'s purpose: a late event from a closed
+    /// manager must not act on the transport that replaced it.
+    generation: u64,
+    last_stats: RtcStats,
+}
+
+/// An RTC event tagged with the call that produced it, carried to the pump.
+#[derive(Debug, Clone)]
+pub struct RtcEventEnvelope {
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    generation: u64,
+    event: RtcEvent,
+}
+
 pub struct Daemon {
     pub client: Arc<Client>,
     /// The layered configuration this process started with.
@@ -115,6 +141,15 @@ pub struct Daemon {
     /// Next audio service generation, so events can be matched to the thread
     /// that produced them.
     audio_generation: AtomicU64,
+    /// WebRTC transports keyed by the call they carry. Empty unless
+    /// `media.transport` is `"webrtc"`.
+    rtc: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), RtcCall>>,
+    /// Next WebRTC generation, matching the audio service rule above.
+    rtc_generation: AtomicU64,
+    /// RTC events from every call's manager, drained by the RTC pump.
+    rtc_events: mpsc::Sender<RtcEventEnvelope>,
+    /// Taken once by the RTC pump at startup.
+    rtc_event_rx: tokio::sync::Mutex<Option<mpsc::Receiver<RtcEventEnvelope>>>,
     network: Mutex<NetworkState>,
     control: tokio::sync::Mutex<ControlHub>,
     /// Event ids already raised as notifications, bounded so a resync does not
@@ -143,6 +178,7 @@ impl Daemon {
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (audio_events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (rtc_events, rtc_event_rx) = mpsc::channel(RTC_EVENT_CAPACITY);
         let control = ControlHub::new(client.identity().clone());
         let settings = Arc::new(Mutex::new(settings::load(&data_dir)));
         let saved_network = Mutex::new(network_state::load(&data_dir));
@@ -156,6 +192,10 @@ impl Daemon {
             audio_events,
             audio: tokio::sync::Mutex::new(HashMap::new()),
             audio_generation: AtomicU64::new(0),
+            rtc: tokio::sync::Mutex::new(HashMap::new()),
+            rtc_generation: AtomicU64::new(0),
+            rtc_events,
+            rtc_event_rx: tokio::sync::Mutex::new(Some(rtc_event_rx)),
             network: Mutex::new(NetworkState::default()),
             control: tokio::sync::Mutex::new(control),
             notifications: Mutex::new(NotificationFilter::new()),
@@ -584,6 +624,452 @@ impl Daemon {
             .collect()
     }
 
+    // --- WebRTC media -----------------------------------------------------
+
+    /// Whether this daemon carries call media over WebRTC.
+    fn rtc_enabled(&self) -> bool {
+        self.config.media.transport == "webrtc"
+    }
+
+    /// Hand the RTC event receiver to the pump. Called once at startup.
+    pub async fn take_rtc_events(&self) -> Option<mpsc::Receiver<RtcEventEnvelope>> {
+        self.rtc_event_rx.lock().await.take()
+    }
+
+    /// Start the WebRTC transport for a call, idempotently.
+    ///
+    /// The manager needs the call, the local author and the media settings; the
+    /// per-call event stream is forwarded to the central pump so the manager
+    /// itself stays free of daemon types.
+    async fn start_rtc(&self, guild_id: GuildId, channel_id: ChannelId) -> bool {
+        if !self.rtc_enabled() {
+            return false;
+        }
+        let mut rtc = self.rtc.lock().await;
+        if rtc.contains_key(&(guild_id, channel_id)) {
+            return true;
+        }
+        let bitrate_kbps = ovvc_media::VoiceProfile::from_name(&self.config.audio.profile)
+            .map(ovvc_media::VoiceProfile::bitrate_kbps)
+            .unwrap_or(16);
+        let config = ovvc_rtc::RtcConfig {
+            ice_servers: self.config.media.ice_servers.clone(),
+            turn_username: self
+                .config
+                .media
+                .turn_username
+                .clone()
+                .unwrap_or_default(),
+            turn_credential: self
+                .config
+                .media
+                .turn_credential
+                .clone()
+                .unwrap_or_default(),
+            force_relay: self.config.media.force_relay,
+            allow_loopback_candidates: self.config.media.allow_loopback_candidates,
+            allow_lan_candidates: self.config.media.allow_lan_candidates,
+            audio_frame_ms: self.config.audio.frame_ms,
+            audio_bitrate_kbps: bitrate_kbps,
+            negotiation_timeout_ms: 5_000,
+        };
+        let generation = self.rtc_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, mut rx) = mpsc::channel(RTC_EVENT_CAPACITY);
+        let manager = match RtcManager::new(
+            self.client.author_id(),
+            CallId::for_channel(channel_id),
+            config,
+            tx,
+        ) {
+            Ok(manager) => manager,
+            Err(error) => {
+                self.emit(DaemonEvent::Error {
+                    guild_id: Some(guild_id),
+                    message: format!("could not start WebRTC media: {error}"),
+                });
+                return false;
+            }
+        };
+        rtc.insert(
+            (guild_id, channel_id),
+            RtcCall {
+                manager,
+                generation,
+                last_stats: RtcStats::default(),
+            },
+        );
+        let events = self.rtc_events.clone();
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                let envelope = RtcEventEnvelope {
+                    guild_id,
+                    channel_id,
+                    generation,
+                    event,
+                };
+                // RTP and the (rate-limited) error reports may be dropped when
+                // the pump is behind; they replace themselves or are already
+                // summarised. SDP/ICE and stats are awaited so a full queue
+                // cannot lose the negotiation.
+                let sent = match &envelope.event {
+                    RtcEvent::Signal { .. } | RtcEvent::Stats(_) => {
+                        events.send(envelope).await.is_ok()
+                    }
+                    RtcEvent::Media { .. } | RtcEvent::Error(_) => matches!(
+                        events.try_send(envelope),
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_))
+                    ),
+                };
+                if !sent {
+                    return;
+                }
+            }
+        });
+        true
+    }
+
+    /// Close the WebRTC transport for one call, if one is running.
+    async fn stop_rtc(&self, guild_id: GuildId, channel_id: ChannelId) {
+        let call = self.rtc.lock().await.remove(&(guild_id, channel_id));
+        if let Some(mut call) = call {
+            call.manager.close().await;
+        }
+    }
+
+    /// Close every WebRTC transport in a guild, for disconnect and leaving.
+    async fn stop_rtc_guild(&self, guild_id: GuildId) {
+        let keys: Vec<(GuildId, ChannelId)> = self
+            .rtc
+            .lock()
+            .await
+            .keys()
+            .filter(|(call_guild, _)| *call_guild == guild_id)
+            .copied()
+            .collect();
+        for (call_guild, channel_id) in keys {
+            self.stop_rtc(call_guild, channel_id).await;
+        }
+    }
+
+    /// Close every WebRTC transport, for daemon shutdown.
+    pub async fn stop_all_rtc(&self) {
+        let keys: Vec<(GuildId, ChannelId)> = self.rtc.lock().await.keys().copied().collect();
+        for (guild_id, channel_id) in keys {
+            self.stop_rtc(guild_id, channel_id).await;
+        }
+    }
+
+    /// Align the call's peer connections with its current voice roster.
+    ///
+    /// The lower author offers, which [`RtcManager::ensure_peer`] handles. A
+    /// member who left is closed; a member who joined (or whose previous
+    /// connection failed) is dialled again. When the local author is no longer
+    /// in the call the whole transport is closed.
+    async fn reconcile_rtc(&self, guild_id: GuildId, channel_id: ChannelId) {
+        if !self.rtc_enabled() {
+            return;
+        }
+        let local_author = self.client.author_id();
+        let members = self.members(guild_id);
+        let snapshot = {
+            let mut hub = self.control.lock().await;
+            hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
+        };
+        let Some(call) = voice_call(&snapshot, channel_id) else {
+            self.stop_rtc(guild_id, channel_id).await;
+            return;
+        };
+        if !call
+            .members
+            .iter()
+            .any(|member| member.author == local_author)
+        {
+            self.stop_rtc(guild_id, channel_id).await;
+            return;
+        }
+        if !self.start_rtc(guild_id, channel_id).await {
+            return;
+        }
+        let remotes: HashSet<AuthorId> = call
+            .members
+            .iter()
+            .map(|member| member.author)
+            .filter(|author| *author != local_author)
+            .collect();
+
+        let mut failure = None;
+        {
+            let mut rtc = self.rtc.lock().await;
+            let Some(rtc_call) = rtc.get_mut(&(guild_id, channel_id)) else {
+                return;
+            };
+            // `stats` names every live peer; a failed one is already gone from
+            // the manager's map, so this is the truthful current set.
+            let live: Vec<AuthorId> = rtc_call
+                .manager
+                .stats()
+                .await
+                .peers
+                .iter()
+                .map(|peer| peer.author)
+                .collect();
+            for author in live {
+                if !remotes.contains(&author) {
+                    rtc_call.manager.remove_peer(author).await;
+                }
+            }
+            for author in remotes {
+                if let Err(error) = rtc_call.manager.ensure_peer(author).await {
+                    failure = Some(format!(
+                        "could not connect WebRTC peer {}: {error}",
+                        author.short()
+                    ));
+                }
+            }
+        }
+        if let Some(message) = failure {
+            self.emit(DaemonEvent::Error {
+                guild_id: Some(guild_id),
+                message,
+            });
+        }
+    }
+
+    /// The transport fields for a `VoiceAudioStats` sample.
+    async fn rtc_metrics(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> (String, u32, i64, bool) {
+        let transport = self.config.media.transport.clone();
+        if transport != "webrtc" {
+            return (transport, 0, 0, false);
+        }
+        let rtc = self.rtc.lock().await;
+        let Some(call) = rtc.get(&(guild_id, channel_id)) else {
+            return (transport, 0, 0, false);
+        };
+        let rtt_ms = call
+            .last_stats
+            .peers
+            .iter()
+            .map(|peer| peer.rtt_ms)
+            .max()
+            .unwrap_or(0);
+        let packets_lost = call
+            .last_stats
+            .peers
+            .iter()
+            .fold(0i64, |total, peer| total.saturating_add(peer.packets_lost));
+        let relayed = call.last_stats.peers.iter().any(|peer| peer.relayed);
+        (transport, rtt_ms, packets_lost, relayed)
+    }
+
+    /// Poll every live transport once and fold the snapshot into its call.
+    pub async fn sample_rtc_stats(&self) {
+        let mut samples = Vec::new();
+        {
+            let rtc = self.rtc.lock().await;
+            for ((guild_id, channel_id), call) in rtc.iter() {
+                samples.push((
+                    *guild_id,
+                    *channel_id,
+                    call.generation,
+                    call.manager.stats().await,
+                ));
+            }
+        }
+        for (guild_id, channel_id, generation, stats) in samples {
+            self.handle_rtc_event(RtcEventEnvelope {
+                guild_id,
+                channel_id,
+                generation,
+                event: RtcEvent::Stats(stats),
+            })
+            .await;
+        }
+    }
+
+    /// Apply one WebRTC event from a call's manager.
+    pub async fn handle_rtc_event(&self, envelope: RtcEventEnvelope) {
+        let RtcEventEnvelope {
+            guild_id,
+            channel_id,
+            generation,
+            event,
+        } = envelope;
+        let current = self
+            .rtc
+            .lock()
+            .await
+            .get(&(guild_id, channel_id))
+            .is_some_and(|call| call.generation == generation);
+        if !current {
+            return;
+        }
+        match event {
+            RtcEvent::Signal { to, signal } => {
+                self.send_rtc_signal(guild_id, channel_id, to, signal).await;
+            }
+            RtcEvent::Media { from: _, packet } => {
+                self.deliver_rtc_media(guild_id, channel_id, packet).await;
+            }
+            RtcEvent::Stats(stats) => {
+                let mut rtc = self.rtc.lock().await;
+                if let Some(call) = rtc.get_mut(&(guild_id, channel_id))
+                    && call.generation == generation
+                {
+                    call.last_stats = stats;
+                }
+            }
+            RtcEvent::Error(message) => {
+                // The manager has already closed the failed peer by the time
+                // this lands. The call and every other peer keep running.
+                self.emit(DaemonEvent::Error {
+                    guild_id: Some(guild_id),
+                    message,
+                });
+            }
+        }
+    }
+
+    /// Write a captured Opus payload to every connected RTC peer.
+    async fn send_rtc_audio(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: ovvc_media::MediaPacket,
+    ) {
+        let rtc = self.rtc.lock().await;
+        let Some(call) = rtc.get(&(guild_id, channel_id)) else {
+            return;
+        };
+        // A rejected packet is an encoder bug and superseded by the next
+        // frame, so it is dropped rather than turned into a frontend event.
+        let _ = call.manager.send_audio(&packet).await;
+    }
+
+    /// Hand a decoded RTP payload to the call's audio service.
+    async fn deliver_rtc_media(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: ovvc_media::MediaPacket,
+    ) {
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::Media(packet));
+        }
+    }
+
+    /// Sign one RTC signalling frame for `to` and send it to that peer only.
+    async fn send_rtc_signal(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        to: AuthorId,
+        signal: RtcSignal,
+    ) {
+        let kind = match signal {
+            RtcSignal::Offer { sdp } => ControlKind::RtcOffer {
+                channel_id,
+                to,
+                sdp,
+            },
+            RtcSignal::Answer { sdp } => ControlKind::RtcAnswer {
+                channel_id,
+                to,
+                sdp,
+            },
+            RtcSignal::Candidate { candidate, mid } => ControlKind::RtcCandidate {
+                channel_id,
+                to,
+                candidate,
+                mid,
+            },
+        };
+        let members = self.members(guild_id);
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            hub.rtc_signal(guild_id, channel_id, &members, kind, now_ms())
+        };
+        match outcome {
+            Ok(outcome) => self.broadcast_outcome(outcome),
+            Err(error) => self.emit(DaemonEvent::Error {
+                guild_id: Some(guild_id),
+                message: format!("could not sign RTC signalling: {error}"),
+            }),
+        }
+    }
+
+    /// Route an authenticated RTC control frame to the call's manager.
+    ///
+    /// The control hub has already verified the signature, session, freshness,
+    /// membership and replay nonce. This only filters by target and translates
+    /// the frame into the transport's signalling type.
+    async fn handle_rtc_control(&self, guild_id: GuildId, frame: &ControlFrame) {
+        if !self.rtc_enabled() {
+            return;
+        }
+        let Some((channel_id, to)) = frame.kind.rtc_target() else {
+            return;
+        };
+        if to != self.client.author_id() {
+            return;
+        }
+        let key = (guild_id, channel_id);
+        if !self.rtc.lock().await.contains_key(&key) {
+            self.reconcile_rtc(guild_id, channel_id).await;
+        }
+        let mut failure = None;
+        {
+            let mut rtc = self.rtc.lock().await;
+            let Some(call) = rtc.get_mut(&key) else {
+                return;
+            };
+            let result = match &frame.kind {
+                ControlKind::RtcOffer { sdp, .. } => {
+                    call.manager
+                        .on_signal(frame.from, RtcSignal::Offer { sdp: sdp.clone() })
+                        .await
+                }
+                ControlKind::RtcAnswer { sdp, .. } => {
+                    call.manager
+                        .on_signal(frame.from, RtcSignal::Answer { sdp: sdp.clone() })
+                        .await
+                }
+                ControlKind::RtcCandidate { candidate, mid, .. } => {
+                    call.manager
+                        .on_signal(
+                            frame.from,
+                            RtcSignal::Candidate {
+                                candidate: candidate.clone(),
+                                mid: mid.clone(),
+                            },
+                        )
+                        .await
+                }
+                ControlKind::RtcBye { .. } => {
+                    call.manager.remove_peer(frame.from).await;
+                    Ok(())
+                }
+                _ => return,
+            };
+            if let Err(error) = result {
+                failure = Some(format!(
+                    "WebRTC signal from {} failed: {error}",
+                    frame.from.short()
+                ));
+            }
+        }
+        if let Some(message) = failure {
+            self.emit(DaemonEvent::Error {
+                guild_id: Some(guild_id),
+                message,
+            });
+        }
+    }
+
     /// Pass new mute/deafen/push-to-talk gates to a running call.
     async fn set_audio_state(
         &self,
@@ -604,12 +1090,7 @@ impl Daemon {
     }
 
     /// Tell a running call whether the push-to-talk key is held.
-    async fn set_push_to_talk_held(
-        &self,
-        guild_id: GuildId,
-        channel_id: ChannelId,
-        held: bool,
-    ) {
+    async fn set_push_to_talk_held(&self, guild_id: GuildId, channel_id: ChannelId, held: bool) {
         let audio = self.audio.lock().await;
         if let Some(call) = audio.get(&(guild_id, channel_id)) {
             let _ = call.handle.send(AudioCommand::PushToTalkHeld(held));
@@ -666,7 +1147,11 @@ impl Daemon {
                     .audio_generation_matches(guild_id, channel_id, generation)
                     .await
                 {
-                    self.forward_media(guild_id, channel_id, packet).await;
+                    if self.rtc_enabled() {
+                        self.send_rtc_audio(guild_id, channel_id, packet).await;
+                    } else {
+                        self.forward_media(guild_id, channel_id, packet).await;
+                    }
                 }
             }
             AudioEvent::Speaking(speaking) => {
@@ -783,6 +1268,8 @@ impl Daemon {
         // letting it drop as members leave.
         let roster_peers = self.voice_peer_count(guild_id, channel_id).await;
         let peers = stats.peers.min(roster_peers);
+        let (transport, rtt_ms, packets_lost, relayed) =
+            self.rtc_metrics(guild_id, channel_id).await;
         let stats = VoiceAudioStats {
             backend: stats.backend,
             captured: stats.captured,
@@ -796,6 +1283,10 @@ impl Daemon {
             latency_ms: stats.latency_ms,
             peak: stats.peak,
             rms: stats.rms,
+            transport,
+            rtt_ms,
+            packets_lost,
+            relayed,
         };
         {
             let mut audio = self.audio.lock().await;
@@ -842,6 +1333,11 @@ impl Daemon {
         packet: ovvc_media::MediaPacket,
         from: &str,
     ) {
+        // With WebRTC selected the libp2p media path is closed: an incoming
+        // frame could only be a stale sender and must not enter the call.
+        if self.rtc_enabled() {
+            return;
+        }
         let members = self.client.list_members(guild_id).unwrap_or_default();
         let Some(author) = author_for_peer(from, &members) else {
             return;
@@ -978,7 +1474,9 @@ impl Daemon {
                     .map_err(to_ipc)?,
             )),
             Op::GetMember { guild_id, author } => Ok(Reply::Member(
-                self.client.member_profile(guild_id, author).map_err(to_ipc)?,
+                self.client
+                    .member_profile(guild_id, author)
+                    .map_err(to_ipc)?,
             )),
             Op::OpenDirectMessage { context, peer } => {
                 let guild = self
@@ -1008,6 +1506,7 @@ impl Daemon {
             )),
             Op::LeaveGuild { guild_id } => {
                 self.stop_audio_guild(guild_id).await;
+                self.stop_rtc_guild(guild_id).await;
                 self.client.leave_guild(guild_id).map_err(to_ipc)?;
                 self.client.disconnect(guild_id);
                 self.network
@@ -1217,6 +1716,7 @@ impl Daemon {
             }
             Op::Disconnect { guild_id } => {
                 self.stop_audio_guild(guild_id).await;
+                self.stop_rtc_guild(guild_id).await;
                 self.client.disconnect(guild_id);
                 self.network
                     .lock()
@@ -1341,14 +1841,8 @@ impl Daemon {
                 self.broadcast_outcome(outcome);
                 // The call now exists locally, so start capturing and playing
                 // even if the only member is this one.
-                self.start_audio(
-                    guild_id,
-                    channel_id,
-                    muted,
-                    deafened,
-                    push_to_talk,
-                )
-                .await;
+                self.start_audio(guild_id, channel_id, muted, deafened, push_to_talk)
+                    .await;
                 // The roster join already carries these flags, but the audio
                 // engine starts with them off. Apply them to the new service
                 // (or an existing one, since start_audio is idempotent) so a
@@ -1356,6 +1850,9 @@ impl Daemon {
                 // this call does not transmit or play until they change it.
                 self.set_audio_state(guild_id, channel_id, muted, deafened, push_to_talk)
                     .await;
+                // The call exists now, so build the WebRTC transport and dial
+                // every remote member already in it.
+                self.reconcile_rtc(guild_id, channel_id).await;
                 Ok(Reply::Voice(snapshot))
             }
             Op::VoiceLeave {
@@ -1374,6 +1871,7 @@ impl Daemon {
                 let snapshot = voice_call(&outcome.snapshot, channel_id);
                 self.broadcast_outcome(outcome);
                 self.stop_audio(guild_id, channel_id).await;
+                self.stop_rtc(guild_id, channel_id).await;
                 Ok(Reply::Voice(snapshot))
             }
             Op::SetVoiceState {
@@ -1417,8 +1915,7 @@ impl Daemon {
                 if !self.is_voice_channel(guild_id, channel_id)? {
                     return Err(IpcError::invalid("not a voice channel"));
                 }
-                self.set_push_to_talk_held(guild_id, channel_id, held)
-                    .await;
+                self.set_push_to_talk_held(guild_id, channel_id, held).await;
                 Ok(Reply::Unit)
             }
             Op::VoiceSnapshot {
@@ -1540,11 +2037,7 @@ impl Daemon {
     /// Whether `channel_id` is a voice channel in this guild. Voice ops refuse
     /// a text channel rather than creating a control session that can never
     /// carry audio.
-    fn is_voice_channel(
-        &self,
-        guild_id: GuildId,
-        channel_id: ChannelId,
-    ) -> Result<bool, IpcError> {
+    fn is_voice_channel(&self, guild_id: GuildId, channel_id: ChannelId) -> Result<bool, IpcError> {
         Ok(self
             .client
             .list_channel_views(guild_id)
@@ -1824,7 +2317,23 @@ impl Daemon {
             hub.on_remote(&frame, &members, now_ms())
         };
         match outcome {
-            Ok(outcome) => self.broadcast_outcome(outcome),
+            Ok(outcome) => {
+                self.broadcast_outcome(outcome);
+                // The hub verified the frame, so an RTC signal is authentic
+                // and may be handed to the media transport. A voice frame can
+                // have changed the roster, so the peer set is reconciled.
+                if frame.kind.rtc_target().is_some() {
+                    self.handle_rtc_control(guild_id, &frame).await;
+                } else if matches!(
+                    frame.kind,
+                    ControlKind::VoiceJoin { .. } | ControlKind::VoiceLeave { .. }
+                ) && let Some(channel_id) = frame.kind.voice_channel()
+                {
+                    // Only a join or leave changes the peer set; heartbeats and
+                    // state updates arrive every second and need no redial.
+                    self.reconcile_rtc(guild_id, channel_id).await;
+                }
+            }
             Err(error) => self.emit(DaemonEvent::Error {
                 guild_id: Some(guild_id),
                 message: format!("rejected control frame: {error}"),
@@ -1863,9 +2372,14 @@ impl Daemon {
         self.reconcile_audio(now).await;
     }
 
-    /// Stop audio services whose call no longer contains the local author.
+    /// Stop transports whose call no longer contains the local author.
     async fn reconcile_audio(&self, now: u64) {
-        let keys: Vec<(GuildId, ChannelId)> = self.audio.lock().await.keys().copied().collect();
+        // The RTC manager exists even when the audio service failed to start,
+        // so its calls must be reconciled from both maps. Iterating only
+        // `self.audio` left a manager and its sockets alive until shutdown.
+        let mut keys: HashSet<(GuildId, ChannelId)> =
+            self.audio.lock().await.keys().copied().collect();
+        keys.extend(self.rtc.lock().await.keys().copied());
         let local_author = self.client.author_id();
         for (guild_id, channel_id) in keys {
             let members = self.members(guild_id);
@@ -1880,6 +2394,11 @@ impl Daemon {
             });
             if !still_in_call {
                 self.stop_audio(guild_id, channel_id).await;
+                self.stop_rtc(guild_id, channel_id).await;
+            } else {
+                // A member lease that expired changes the call's peer set even
+                // though no control frame was produced.
+                self.reconcile_rtc(guild_id, channel_id).await;
             }
         }
     }
@@ -1889,7 +2408,12 @@ impl Daemon {
             self.emit(event);
         }
         for frame in outcome.outgoing {
-            self.client.broadcast_control(&frame);
+            match frame.kind.rtc_target() {
+                // SDP and ICE candidates are addressed to one author and
+                // carry private addresses, so they never go to the guild.
+                Some((_, to)) => self.client.send_control_to(frame.guild_id, to, &frame),
+                None => self.client.broadcast_control(&frame),
+            }
         }
     }
 }
@@ -1984,9 +2508,15 @@ fn raised_axes(guild: &GuildPolicy, effective: &GuildPolicy) -> Vec<String> {
         ("discovery", guild.discovery != effective.discovery),
         ("transport", guild.transport != effective.transport),
         ("padding", guild.padding != effective.padding),
-        ("author_identity", guild.author_identity != effective.author_identity),
+        (
+            "author_identity",
+            guild.author_identity != effective.author_identity,
+        ),
         ("timestamps", guild.timestamps != effective.timestamps),
-        ("hardware_keys", guild.hardware_keys != effective.hardware_keys),
+        (
+            "hardware_keys",
+            guild.hardware_keys != effective.hardware_keys,
+        ),
         ("plugins", guild.plugins != effective.plugins),
     ];
     for (name, differs) in axes {
@@ -2057,6 +2587,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rtc_teardown_does_not_depend_on_an_audio_service() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id) = voice_call(&daemon);
+
+        // A call whose audio service failed to start still has an RTC manager.
+        let (tx, _rx) = mpsc::channel(8);
+        let manager = RtcManager::new(
+            daemon.client.author_id(),
+            CallId::for_channel(channel_id),
+            ovvc_rtc::RtcConfig::default(),
+            tx,
+        )
+        .expect("RTC manager");
+        daemon.rtc.lock().await.insert(
+            (guild_id, channel_id),
+            RtcCall {
+                manager,
+                generation: 1,
+                last_stats: RtcStats::default(),
+            },
+        );
+        assert!(
+            daemon.audio.lock().await.is_empty(),
+            "the premise is a call with no audio service"
+        );
+
+        // The local author is not in the call snapshot, so the transport must
+        // be closed even though it is absent from the audio map.
+        daemon.reconcile_audio(now_ms()).await;
+        assert!(
+            daemon.rtc.lock().await.is_empty(),
+            "the RTC manager outlived the local member's call"
+        );
+    }
+
+    #[tokio::test]
     async fn a_stale_stopped_event_does_not_remove_a_replacement_service() {
         let dir = tempfile::tempdir().expect("temp dir");
         let daemon = test_daemon(dir.path());
@@ -2073,7 +2640,11 @@ mod tests {
             })
             .await;
         assert!(
-            daemon.audio.lock().await.contains_key(&(guild_id, channel_id)),
+            daemon
+                .audio
+                .lock()
+                .await
+                .contains_key(&(guild_id, channel_id)),
             "a stale Stopped retired the live service"
         );
 
@@ -2086,7 +2657,11 @@ mod tests {
             })
             .await;
         assert!(
-            !daemon.audio.lock().await.contains_key(&(guild_id, channel_id)),
+            !daemon
+                .audio
+                .lock()
+                .await
+                .contains_key(&(guild_id, channel_id)),
             "the matching Stopped did not retire the service"
         );
     }
@@ -2107,7 +2682,11 @@ mod tests {
             .await;
 
         assert!(
-            !daemon.audio.lock().await.contains_key(&(guild_id, channel_id)),
+            !daemon
+                .audio
+                .lock()
+                .await
+                .contains_key(&(guild_id, channel_id)),
             "an error left a handle to the exited service in the map"
         );
         assert!(

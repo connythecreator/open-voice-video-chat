@@ -4,22 +4,24 @@ use ovvc_control::{ControlFrame, ControlSnapshot, SessionId};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
     ChannelView, ClientPolicyFloor, DirectConversation, EventId, EventPage, GuildId, GuildMeta,
-    GuildPolicy, Invite, MAX_ATTACHMENT_BYTES, MemberInfo, MemberProfile, SignedEvent, SyncCursor,
+    GuildPolicy, Invite, MemberInfo, MemberProfile, SignedEvent, SyncCursor, MAX_ATTACHMENT_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
 /// The protocol version exchanged in `Hello` and `Welcome`, as `major.minor`.
 ///
-/// The flat `IPC_VERSION` counter reached 9. Version 1.0 is the first handshake
-/// where both ends exchange capability lists, a `Rejected` frame exists, and
-/// the daemon advertises a per-connection frame cap. Carrying a tagged pair
-/// instead of continuing the flat counter is what lets an old daemon see an
-/// unknown shape and refuse it, and lets a 1.x client and a 1.y daemon keep
-/// talking when only additive frames changed, because compatibility is decided
-/// on the major number alone.
-pub const IPC_PROTOCOL: &str = "1.0";
-/// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 1.0
-/// is 10.
+/// The flat counter in [`IPC_VERSION`] records each shape change but is not
+/// itself sent. Version 2.0 is the first handshake after `VoiceAudioStats`
+/// gained the media transport fields. Postcard is not self-describing, so an
+/// old daemon's `DaemonEvent::VoiceAudio` cannot be read by a new client; the
+/// major bump makes the existing handshake refuse that daemon instead of
+/// failing later on the first audio event.
+///
+/// Compatibility is decided on the major number alone, so a 2.x client and a
+/// 2.y daemon keep talking when only additive frames changed.
+pub const IPC_PROTOCOL: &str = "2.0";
+/// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 2.0
+/// is 20.
 ///
 /// A daemon and a client that disagree on the major refuse the handshake
 /// instead of misreading a request.
@@ -48,7 +50,12 @@ pub const IPC_PROTOCOL: &str = "1.0";
 ///    read model. The flat counter is not continued because an old daemon
 ///    must refuse the new `Hello` rather than parse its capabilities as the
 ///    version-9 fields.
-pub const IPC_VERSION: u16 = 10;
+/// 11: `VoiceAudioStats` gained the media transport fields `transport`,
+///    `rtt_ms`, `packets_lost` and `relayed`.
+/// 12: protocol 2.0. The `VoiceAudioStats` change above is not wire-compatible
+///    in postcard, so the major number is bumped to refuse an old daemon at
+///    the handshake rather than fail on the first audio event.
+pub const IPC_VERSION: u16 = 12;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -958,6 +965,16 @@ mod tests {
         );
         assert_eq!(welcome.max_frame_bytes as usize, MAX_FRAME_BYTES);
         assert!(welcome.max_frame_bytes > MAX_HANDSHAKE_BYTES as u32);
+    }
+
+    #[test]
+    fn the_voice_audio_shape_change_is_fenced_by_protocol_2_0() {
+        assert_eq!(IPC_PROTOCOL, "2.0");
+        assert_eq!(IPC_VERSION, 12);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(2));
+        // A 1.x daemon is the pre-transport-stats shape and must be refused
+        // before it can send a VoiceAudio event this build cannot decode.
+        assert_ne!(protocol_major("1.0"), protocol_major(IPC_PROTOCOL));
     }
 
     #[test]

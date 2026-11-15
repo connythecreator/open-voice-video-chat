@@ -33,6 +33,7 @@ ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
 ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-media = { path = "../ovvc-media" }
+ovvc-rtc = { path = "../ovvc-rtc" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

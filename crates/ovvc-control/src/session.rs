@@ -205,8 +205,26 @@ impl ControlSession {
                         "voice coordinator frame from a member outside the call".to_string(),
                     ));
                 }
+                ControlKind::RtcOffer { .. }
+                | ControlKind::RtcAnswer { .. }
+                | ControlKind::RtcCandidate { .. }
+                | ControlKind::RtcBye { .. } => {
+                    return Err(ControlError::Invalid(
+                        "rtc signalling from a member outside the call".to_string(),
+                    ));
+                }
                 _ => {}
             }
+        }
+        // An RTC signal is addressed to one peer. The control plane only
+        // routes it, so it must at least name another member of this guild:
+        // signalling yourself or a non-member is a malformed frame.
+        if let Some((_, target)) = frame.kind.rtc_target()
+            && (target == frame.from || !self.members.contains(&target))
+        {
+            return Err(ControlError::Invalid(
+                "rtc target must be another guild member".to_string(),
+            ));
         }
         self.rate.check(frame.from, now_ms)?;
         self.replay.check_and_record(frame, now_ms)?;
@@ -403,6 +421,13 @@ impl ControlSession {
                     Err(error) => return Err(error.into()),
                 }
             }
+            // RTC signalling is verified and routed, never stored. The session
+            // keeps no SDP or ICE state, and a signal does not change the call
+            // membership or the election, so there is nothing to emit.
+            ControlKind::RtcOffer { .. }
+            | ControlKind::RtcAnswer { .. }
+            | ControlKind::RtcCandidate { .. }
+            | ControlKind::RtcBye { .. } => {}
         }
         Ok(effects)
     }
@@ -990,6 +1015,14 @@ mod tests {
             old.verify(),
             Err(ControlError::UnsupportedVersion(1))
         ));
+
+        // The version 3 bump also fences out version 2, which lacks the RTC
+        // signalling kinds.
+        old.version = 2;
+        assert!(matches!(
+            old.verify(),
+            Err(ControlError::UnsupportedVersion(2))
+        ));
     }
 
     #[test]
@@ -1294,5 +1327,165 @@ mod tests {
                 .map(|candidate| candidate.author),
             Some(alice)
         );
+    }
+
+    fn call_members_in_a_voice_session(
+        count: usize,
+        now: u64,
+    ) -> (ControlSession, GuildId, SessionId, ChannelId, Vec<Identity>) {
+        let channel = voice_channel();
+        let identities = voice_members(count);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        for (index, identity) in identities.iter().enumerate() {
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        voice_join(channel),
+                        index as u64 + 1,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+        }
+        (session, guild, session_id, channel, identities)
+    }
+
+    #[test]
+    fn call_members_can_exchange_rtc_signals_without_changing_session_state() {
+        let now = 11_000;
+        let (mut session, guild, session_id, channel, identities) =
+            call_members_in_a_voice_session(2, now);
+        let alice = &identities[0];
+        let bob = identities[1].author_id();
+        let before = session.snapshot(now);
+
+        let kinds = [
+            ControlKind::RtcOffer {
+                channel_id: channel,
+                to: bob,
+                sdp: "v=0\r\na=fingerprint:sha-256 AA:BB\r\n".to_string(),
+            },
+            ControlKind::RtcAnswer {
+                channel_id: channel,
+                to: bob,
+                sdp: "v=0\r\n".to_string(),
+            },
+            ControlKind::RtcCandidate {
+                channel_id: channel,
+                to: bob,
+                candidate: "candidate:1 1 udp 1 127.0.0.1 5000 typ host".to_string(),
+                mid: Some("audio".to_string()),
+            },
+            ControlKind::RtcBye {
+                channel_id: channel,
+                to: bob,
+            },
+        ];
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let effects = session
+                .apply(
+                    &sign_voice(alice, guild, session_id, kind, 200 + index as u64, now),
+                    now,
+                )
+                .unwrap();
+            assert!(
+                effects.is_empty(),
+                "an RTC signal must not change session state"
+            );
+        }
+
+        assert_eq!(
+            session.snapshot(now),
+            before,
+            "the session keeps no SDP or ICE state"
+        );
+    }
+
+    #[test]
+    fn rtc_signalling_requires_the_sender_to_be_in_the_call() {
+        let now = 12_000;
+        // Three guild members; only the first joins the call.
+        let channel = voice_channel();
+        let identities = voice_members(3);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let alice = &identities[0];
+        let bob = &identities[1];
+        session
+            .apply(
+                &sign_voice(alice, guild, session_id, voice_join(channel), 1, now),
+                now,
+            )
+            .unwrap();
+
+        let offer = ControlKind::RtcOffer {
+            channel_id: channel,
+            to: alice.author_id(),
+            sdp: "v=0\r\n".to_string(),
+        };
+        // Bob is a guild member but is not in the call.
+        assert!(matches!(
+            session.apply(
+                &sign_voice(bob, guild, session_id, offer.clone(), 2, now),
+                now
+            ),
+            Err(ControlError::Invalid(_))
+        ));
+
+        // Mallory is not even a guild member.
+        let mallory = Identity::generate();
+        assert!(matches!(
+            session.apply(&sign_voice(&mallory, guild, session_id, offer, 3, now), now),
+            Err(ControlError::NotAMember)
+        ));
+    }
+
+    #[test]
+    fn an_rtc_signal_must_target_another_guild_member() {
+        let now = 13_000;
+        let (mut session, guild, session_id, channel, identities) =
+            call_members_in_a_voice_session(2, now);
+        let alice = &identities[0];
+        let bob = identities[1].author_id();
+        let outside = Identity::generate().author_id();
+
+        let to_stranger = ControlKind::RtcOffer {
+            channel_id: channel,
+            to: outside,
+            sdp: "v=0\r\n".to_string(),
+        };
+        assert!(matches!(
+            session.apply(
+                &sign_voice(alice, guild, session_id, to_stranger, 300, now),
+                now
+            ),
+            Err(ControlError::Invalid(_))
+        ));
+
+        let to_self = ControlKind::RtcCandidate {
+            channel_id: channel,
+            to: alice.author_id(),
+            candidate: "candidate:1 1 udp 1 127.0.0.1 5000 typ host".to_string(),
+            mid: None,
+        };
+        assert!(matches!(
+            session.apply(
+                &sign_voice(alice, guild, session_id, to_self, 301, now),
+                now
+            ),
+            Err(ControlError::Invalid(_))
+        ));
+
+        // The same signal to the other call member is accepted.
+        let to_bob = ControlKind::RtcBye {
+            channel_id: channel,
+            to: bob,
+        };
+        session
+            .apply(&sign_voice(alice, guild, session_id, to_bob, 302, now), now)
+            .unwrap();
     }
 }

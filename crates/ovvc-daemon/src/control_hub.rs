@@ -184,6 +184,25 @@ impl ControlHub {
         self.apply_local(frame, members, now)
     }
 
+    /// Sign one RTC signalling frame on the channel's voice session and apply
+    /// it locally, so the hub's own replay guard and membership checks see it
+    /// before it goes on the wire.
+    ///
+    /// The caller has already built an `Rtc*` kind addressed to one peer; the
+    /// session layer rejects a target that is not another guild member.
+    pub fn rtc_signal(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        kind: ControlKind,
+        now: u64,
+    ) -> Result<HubOutcome, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let frame = self.sign(guild_id, session_id, members, kind)?;
+        self.apply_local(frame, members, now)
+    }
+
     pub fn set_voice_state(
         &mut self,
         guild_id: GuildId,

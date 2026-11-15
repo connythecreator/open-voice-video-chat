@@ -1588,4 +1588,66 @@ mod tests {
             other => panic!("expected Invalid, got {other:?}"),
         }
     }
+
+    #[test]
+    fn a_version_two_file_without_media_gets_the_defaults_without_a_version_bump() {
+        let _lock = env_lock();
+        let _env = clean_env();
+        let fixture = Fixture::new();
+        fixture.write_user("version = 2\n[audio]\nframe_ms = 20\n");
+
+        let loaded = load_default(&fixture.paths());
+        assert_eq!(
+            loaded.config.version, 2,
+            "an additive section is not a bump"
+        );
+        assert_eq!(loaded.config.media, crate::config::MediaConfig::default());
+        assert_eq!(loaded.config.media.transport, "webrtc");
+        assert!(loaded.config.media.ice_servers.is_empty());
+        assert!(!loaded.config.media.force_relay);
+
+        // Nothing was set in [media], so nothing there is reported as changed.
+        let diff = loaded.diff();
+        assert!(
+            !diff.keys().any(|key| key.starts_with("media.")),
+            "{diff:?}"
+        );
+    }
+
+    #[test]
+    fn media_overrides_reach_the_diff_and_are_validated() {
+        let _lock = env_lock();
+        let _env = clean_env();
+        let fixture = Fixture::new();
+        fixture.write_user(
+            "[media]\n\
+             transport = \"libp2p\"\n\
+             ice_servers = [\"stun:stun.example.org:3478\"]\n",
+        );
+        let loaded = load_default(&fixture.paths());
+        assert_eq!(loaded.config.media.transport, "libp2p");
+        let diff = loaded.diff();
+        assert_eq!(
+            diff.get("media.transport").map(String::as_str),
+            Some("libp2p")
+        );
+        assert_eq!(
+            diff.get("media.ice_servers").map(String::as_str),
+            Some("[stun:stun.example.org:3478]")
+        );
+
+        fixture.write_user("[media]\ntransport = \"carrier-pigeon\"\n");
+        let error = load(&fixture.paths(), Overrides::default()).unwrap_err();
+        match error {
+            ConfigError::Invalid(message) => assert!(message.contains("media.transport")),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+
+        fixture.write_user("[media]\nforce_relay = true\n");
+        let error = load(&fixture.paths(), Overrides::default()).unwrap_err();
+        match error {
+            ConfigError::Invalid(message) => assert!(message.contains("force_relay")),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
 }

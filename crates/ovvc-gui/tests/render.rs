@@ -350,7 +350,12 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
         latency_ms: 20,
         peak: 300,
         rms: 0.125,
+        transport: "webrtc".to_string(),
+        rtt_ms: 35,
+        packets_lost: 12,
+        relayed: true,
     });
+    state.voice.error = Some("could not connect WebRTC peer 3f2a: timed out".to_string());
     let local = me().author_id();
     let peer = other().author_id();
     state.voice.snapshots.insert(
