@@ -19,7 +19,10 @@ pub mod types;
 
 #[cfg(unix)]
 pub use client::DaemonClient;
-pub use codec::{FrameError, read_frame, write_frame};
+pub use codec::{
+    FrameError, encode_frame, encode_frame_limited, read_frame, read_frame_limited, write_frame,
+    write_frame_limited,
+};
 pub use paths::{
     DAEMON_INFO_FILE, DaemonInfo, default_data_dir, default_socket_path, read_daemon_info,
     remove_daemon_info, write_daemon_info,

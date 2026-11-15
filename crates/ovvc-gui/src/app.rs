@@ -51,6 +51,8 @@ pub struct App {
     loaded_guild: Option<GuildId>,
     requested_history: Option<(GuildId, ChannelId)>,
     requested_control: Option<(GuildId, SessionId)>,
+    /// The guild whose policy this connection last asked for.
+    requested_policy: Option<GuildId>,
     marked_read: HashMap<ChannelId, EventId>,
     last_typing: Option<Instant>,
     typing_sent: bool,
@@ -184,8 +186,18 @@ impl Backend for SilentBackend {
 }
 
 impl App {
-    pub fn new(context: &eframe::CreationContext<'_>, socket: PathBuf) -> Self {
-        theme::install_with(&context.egui_ctx, theme::load());
+    pub fn new(
+        context: &eframe::CreationContext<'_>,
+        socket: PathBuf,
+        client_config: Option<ovvc_config::ClientConfig>,
+    ) -> Self {
+        // The palette is shared with the terminal frontend. The layered
+        // `client.theme_file` and `client.theme` win, and otherwise
+        // `theme.toml` or `OVVC_THEME` restyles both windows.
+        theme::install_with(
+            &context.egui_ctx,
+            theme::load_configured(client_config.as_ref()),
+        );
         let mut state = AppState::new();
         if !wizard_seen() {
             state.wizard_step = Some(WizardStep::Welcome);
@@ -208,6 +220,7 @@ impl App {
             loaded_guild: None,
             requested_history: None,
             requested_control: None,
+            requested_policy: None,
             marked_read: HashMap::new(),
             last_typing: None,
             typing_sent: false,
@@ -240,6 +253,7 @@ impl App {
             loaded_guild: None,
             requested_history: None,
             requested_control: None,
+            requested_policy: None,
             marked_read: HashMap::new(),
             last_typing: None,
             typing_sent: false,
@@ -374,6 +388,7 @@ impl App {
         self.loaded_guild = None;
         self.requested_history = None;
         self.requested_control = None;
+        self.requested_policy = None;
         self.connection_polled_at = None;
     }
 
@@ -481,6 +496,11 @@ impl App {
         }
         if self.loaded_guild != Some(guild_id) {
             self.loaded_guild = Some(guild_id);
+            // A selection can change twice before this runs (a guild joined and
+            // then switched back), so drop the remembered request and let
+            // `load_guild` ask again rather than leaving the policy tab on "not
+            // loaded yet" with a stale id.
+            self.requested_policy = None;
             self.load_guild(guild_id);
         }
         if self.state.members_stale {
@@ -593,6 +613,13 @@ impl App {
             Op::ConnectionState { guild_id },
             RequestTag::Connection(guild_id),
         );
+        if self.requested_policy != Some(guild_id) {
+            self.requested_policy = Some(guild_id);
+            self.bridge.send(
+                Op::Policy { guild_id },
+                RequestTag::Policy(guild_id),
+            );
+        }
     }
 
     fn request_history(&mut self, guild_id: GuildId, channel_id: ChannelId) {

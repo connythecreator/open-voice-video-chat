@@ -13,6 +13,7 @@ use ovvc_client::{
     SignedEvent, SyncCursor, parse_mentions, peer_id_for_author,
 };
 use ovvc_control::{ControlKind, PresenceStatus};
+use ovvc_ipc::PolicyView;
 use ovvc_remote::Frontend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::broadcast;
@@ -1442,6 +1443,8 @@ impl App {
                         "/voice <sub>        voice calls: join, leave, mute, deafen, ptt, status"
                             .to_string(),
                         "/settings           show every preference".to_string(),
+                        "/policy             show this commune's policy and client floor"
+                            .to_string(),
                         "/profile [member]   show a profile (default: you)".to_string(),
                         "/about <text>       set your about line, one line per command (empty clears)"
                             .to_string(),
@@ -2013,6 +2016,21 @@ impl App {
                     self.reload_members();
                 }
                 self.status = format!("display name set to {name}");
+            }
+            "policy" => {
+                let Some(guild_id) = self.current_guild().map(|guild| guild.id) else {
+                    self.status = "no commune selected".to_string();
+                    return;
+                };
+                match self.client.policy(guild_id) {
+                    Ok(view) => {
+                        self.overlay = Some(Overlay {
+                            title: "policy".to_string(),
+                            body: policy_lines(&view),
+                        });
+                    }
+                    Err(error) => self.status = format!("could not read policy: {error}"),
+                }
             }
             "config" => {
                 let theme = crate::theme::theme_path()
@@ -2997,6 +3015,110 @@ fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
 
+/// The policy overlay body: one row per axis with the raised marker.
+fn policy_lines(view: &PolicyView) -> Vec<String> {
+    let guild = &view.guild;
+    let floor = &view.client_floor;
+    let effective = &view.effective;
+    let mut lines = vec![
+        format!(
+            "commune policy: {} ({})",
+            guild.profile.name(),
+            guild.topology.name()
+        ),
+        String::new(),
+        format!(
+            "{:<16} {:<21} {:<21} {:<21} {}",
+            "axis", "guild", "client floor", "effective", "raised"
+        ),
+    ];
+    let rows = [
+        (
+            "discovery",
+            format!("{:?}", guild.discovery),
+            floor
+                .discovery
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.discovery),
+        ),
+        (
+            "transport",
+            format!("{:?}", guild.transport),
+            floor
+                .transport
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.transport),
+        ),
+        (
+            "padding",
+            format!("{:?}", guild.padding),
+            floor
+                .padding
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.padding),
+        ),
+        (
+            "author_identity",
+            format!("{:?}", guild.author_identity),
+            floor
+                .author_identity
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.author_identity),
+        ),
+        (
+            "timestamps",
+            format!("{:?}", guild.timestamps),
+            floor
+                .timestamps
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.timestamps),
+        ),
+        (
+            "hardware_keys",
+            format!("{:?}", guild.hardware_keys),
+            floor
+                .hardware_keys
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.hardware_keys),
+        ),
+        (
+            "plugins",
+            format!("{:?}", guild.plugins),
+            floor
+                .plugins
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.plugins),
+        ),
+    ];
+    for (axis, published, client, effective) in rows {
+        let raised = if view.raised_by_client.iter().any(|name| name == axis) {
+            "*"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "{:<16} {:<21} {:<21} {:<21} {}",
+            axis, published, client, effective, raised
+        ));
+    }
+    lines.push(String::new());
+    let raised = if view.raised_by_client.is_empty() {
+        "none".to_string()
+    } else {
+        view.raised_by_client.join(", ")
+    };
+    lines.push(format!("raised by client: {raised}"));
+    lines.push("read model only; policy enforcement is not implemented".to_string());
+    lines
+}
+
 fn toggle_id<T: PartialEq + Copy>(list: &mut Vec<T>, id: T, mute: bool) {
     if mute {
         if !list.contains(&id) {
@@ -3843,5 +3965,32 @@ mod tests {
 
         app.command("open 99");
         assert!(app.status.contains("no search result") || app.status.contains("usage"));
+    }
+
+    #[test]
+    fn the_policy_table_keeps_its_columns_aligned_for_long_names() {
+        use ovvc_core::{ClientPolicyFloor, GuildPolicy, IdentityPolicy};
+        let guild = GuildPolicy {
+            author_identity: IdentityPolicy::AnonymousCredentials,
+            ..GuildPolicy::standard()
+        };
+        let view = PolicyView {
+            guild: guild.clone(),
+            client_floor: ClientPolicyFloor::default(),
+            effective: guild,
+            raised_by_client: vec!["author_identity".to_string()],
+        };
+
+        let lines = policy_lines(&view);
+        let header_raised = lines[2].find("raised").expect("header");
+        let row = lines
+            .iter()
+            .find(|line| line.starts_with("author_identity"))
+            .expect("author identity row");
+        let marker = row.find('*').expect("the raised marker");
+        assert_eq!(
+            marker, header_raised,
+            "the raised marker must sit under the header for a 20 character value"
+        );
     }
 }

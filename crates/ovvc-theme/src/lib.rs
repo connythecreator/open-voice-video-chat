@@ -385,6 +385,17 @@ impl Theme {
         let file: ThemeFile = toml::from_str(text).context("invalid theme TOML")?;
         file.into_theme()
     }
+
+    /// Parse a theme file on top of `base`.
+    ///
+    /// Every explicit colour, font and author list overrides `base`; a file
+    /// that names its own `preset` uses that instead. This is what
+    /// `client.theme_file` means: a file layered over the configured preset,
+    /// not a replacement that silently drops the preset's other colours.
+    pub fn parse_over(text: &str, base: Theme) -> Result<Self> {
+        let file: ThemeFile = toml::from_str(text).context("invalid theme TOML")?;
+        file.overlay(base)
+    }
 }
 
 /// Where the theme file lives unless `OVVC_THEME` overrides it.
@@ -407,6 +418,19 @@ pub fn load_from(path: &Path) -> Result<Option<Theme>> {
         Ok(text) => {
             let theme =
                 Theme::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
+            Ok(Some(theme))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Load `path` as an overlay on `base`. A missing file returns `Ok(None)`.
+pub fn load_from_over(path: &Path, base: Theme) -> Result<Option<Theme>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let theme = Theme::parse_over(&text, base)
+                .with_context(|| format!("parsing {}", path.display()))?;
             Ok(Some(theme))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -490,6 +514,11 @@ struct AuthorsFile {
 
 impl ThemeFile {
     fn into_theme(self) -> Result<Theme> {
+        self.overlay(Theme::default())
+    }
+
+    /// Merge this file over `fallback` (or over its own `preset` key).
+    fn overlay(self, fallback: Theme) -> Result<Theme> {
         let base = match self.preset.as_deref() {
             Some(name) => {
                 let preset = Preset::from_name(name).ok_or_else(|| {
@@ -502,7 +531,7 @@ impl ThemeFile {
                 })?;
                 Theme::preset(preset)
             }
-            None => Theme::default(),
+            None => fallback,
         };
         let c = self.colors;
         let d = base.colors;
@@ -639,6 +668,22 @@ mod tests {
         assert_eq!(theme.authors[0], theme.colors.accent);
         // Untouched keys still come from the default.
         assert_eq!(theme.colors.chat, Colors::default().chat);
+    }
+
+    #[test]
+    fn a_file_layers_over_the_given_base() {
+        let ice = Theme::preset(Preset::Ice);
+        let theme = Theme::parse_over("[colors]\naccent = \"#ffb000\"\n", ice.clone()).unwrap();
+        assert_eq!(theme.colors.accent, Rgb::new(0xff, 0xb0, 0x00));
+        assert_eq!(
+            theme.colors.background, ice.colors.background,
+            "unset colours keep the base preset"
+        );
+        assert_eq!(theme.colors.text, ice.colors.text);
+
+        // A preset named inside the file still wins over the caller's base.
+        let amber = Theme::parse_over("preset = \"amber\"\n", ice).unwrap();
+        assert_eq!(amber, Theme::preset(Preset::Amber));
     }
 
     #[test]

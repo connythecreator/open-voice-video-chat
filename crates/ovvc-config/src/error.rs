@@ -24,6 +24,15 @@ pub enum ConfigError {
         source: toml::de::Error,
     },
 
+    /// A merged document that draws on more than one file cannot be blamed on
+    /// the most specific one, so name every contributor instead.
+    #[error("could not parse the merged configuration from {sources}: {source}")]
+    ParseMerged {
+        sources: String,
+        #[source]
+        source: toml::de::Error,
+    },
+
     #[error("could not serialize the merged configuration: {0}")]
     Serialize(String),
 

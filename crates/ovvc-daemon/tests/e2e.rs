@@ -116,7 +116,8 @@ async fn daemon_serves_a_full_frontend_session() {
         .await
         .expect("daemon handshake");
     let welcome = connected.daemon.expect("daemon info in the handshake");
-    assert_eq!(welcome.version, ovvc_ipc::IPC_VERSION);
+    assert_eq!(welcome.protocol, ovvc_ipc::IPC_PROTOCOL);
+    assert!(welcome.max_frame_bytes > 0);
     assert_eq!(welcome.data_dir, daemon.data_dir().display().to_string());
 
     let identity = expect(client.call(Op::Identity).await, |reply| match reply {

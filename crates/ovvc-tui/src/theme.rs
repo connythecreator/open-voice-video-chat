@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
-use ovvc_theme::{Rgb, Theme};
+use ovvc_theme::{Preset, Rgb, Theme};
 use ratatui::style::Color;
 
 #[cfg(test)]
@@ -140,6 +140,55 @@ pub fn load() -> Palette {
     }
 }
 
+/// Parse a preset name, reporting an unknown one but still allowing the
+/// caller to fall back to the legacy `theme.toml` path.
+fn configured_preset(client: Option<&ovvc_config::ClientConfig>) -> Option<Preset> {
+    let name = client?.theme.as_deref()?;
+    match Preset::from_name(name) {
+        Some(preset) => Some(preset),
+        None => {
+            eprintln!("ovvc-tui: unknown client.theme {name:?} (using theme.toml or the built-in theme)");
+            None
+        }
+    }
+}
+
+/// Load the client theme named by the layered configuration.
+///
+/// `client.theme_file` is layered on top of `client.theme`: a file that sets
+/// only the accent colour keeps the preset's other colours. When the file is
+/// missing or broken the configured preset is used, rather than the legacy
+/// `theme.toml`, so a config typo does not silently pick a different palette.
+/// With neither key set the existing `theme.toml`/`OVVC_THEME` path applies.
+pub fn load_configured(client: Option<&ovvc_config::ClientConfig>) -> Palette {
+    let preset = configured_preset(client);
+    if let Some(path) = client.and_then(|client| client.theme_file.as_deref()) {
+        let base = preset.map(|preset| preset.theme()).unwrap_or_default();
+        match ovvc_theme::load_from_over(path, base) {
+            Ok(Some(theme)) => return Palette::from(&theme),
+            Ok(None) => {
+                eprintln!(
+                    "ovvc-tui: client.theme_file {} does not exist (using the configured fallback)",
+                    path.display()
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "ovvc-tui: client.theme_file: {error:#} (using the configured fallback)"
+                );
+            }
+        }
+        if let Some(preset) = preset {
+            return Palette::from(&preset.theme());
+        }
+        return load();
+    }
+    if let Some(preset) = preset {
+        return Palette::from(&preset.theme());
+    }
+    load()
+}
+
 pub fn load_from(path: &Path) -> Result<Option<Palette>> {
     ovvc_theme::load_from(path)
         .with_context(|| format!("loading {}", path.display()))
@@ -177,6 +226,38 @@ mod tests {
         let palette = load_from(&path).unwrap().unwrap();
         assert_eq!(palette.accent, Color::Rgb(0xff, 0xb0, 0x00));
         assert_eq!(palette.text, Palette::default().text);
+    }
+
+    #[test]
+    fn a_theme_file_layers_over_the_configured_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.toml");
+        std::fs::write(&path, "[colors]\naccent = \"#ffb000\"\n").unwrap();
+        let client = ovvc_config::ClientConfig {
+            theme: Some("ice".to_string()),
+            theme_file: Some(path),
+            keybindings: Default::default(),
+        };
+
+        let palette = load_configured(Some(&client));
+        let ice = Palette::from(&Preset::Ice.theme());
+        assert_eq!(palette.accent, Color::Rgb(0xff, 0xb0, 0x00));
+        assert_eq!(palette.bg, ice.bg, "unset colours stay from the preset");
+        assert_eq!(palette.text, ice.text);
+    }
+
+    #[test]
+    fn a_missing_theme_file_falls_back_to_the_configured_preset() {
+        let client = ovvc_config::ClientConfig {
+            theme: Some("amber".to_string()),
+            theme_file: Some(PathBuf::from("/definitely/missing/theme.toml")),
+            keybindings: Default::default(),
+        };
+
+        assert_eq!(
+            load_configured(Some(&client)),
+            Palette::from(&Preset::Amber.theme())
+        );
     }
 
     #[test]

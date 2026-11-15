@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 
 use ovvc_client::{Attachment, Identity, QuietHours, hash_bytes};
 use ovvc_control::{PresenceStatus, SessionId};
-use ovvc_core::{AuthorId, ChannelKind, GuildId, SyncCursor};
+use ovvc_core::{
+    AuthorId, ChannelKind, ClientPolicyFloor, GuildId, GuildPolicy, PaddingPolicy, SyncCursor,
+    TransportPolicy,
+};
 use ovvc_remote::{Frontend, RemoteClient};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
@@ -36,13 +39,35 @@ struct DaemonProcess {
 
 impl DaemonProcess {
     fn start() -> Self {
+        Self::start_with_config(None)
+    }
+
+    /// Start a daemon whose layered configuration contains `config_toml`.
+    ///
+    /// The config directory, system file and `HOME` all point into the temp
+    /// directory, so a developer's real `~/.config/ovvc/config.toml` or
+    /// `OVVC_PROFILE` cannot change what these assertions see.
+    fn start_with_config(config_toml: Option<&str>) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        if let Some(text) = config_toml {
+            std::fs::write(config_dir.join("config.toml"), text).expect("config file");
+        }
         let socket = dir.path().join("daemon.sock");
         let child = Command::new(BIN)
             .arg("--data-dir")
             .arg(dir.path())
             .arg("--socket")
             .arg(&socket)
+            .env("OVVC_CONFIG_DIR", &config_dir)
+            .env("OVVC_SYSTEM_CONFIG", dir.path().join("system.toml"))
+            .env("OVVC_SYSTEM_CONFIG_DIR", dir.path().join("system.d"))
+            .env("HOME", dir.path())
+            .env_remove("OVVC_PROFILE")
+            .env_remove("OVVC_THEME")
+            .env_remove("OVVC_DATA_DIR")
+            .env_remove("OVVC_SOCKET")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -128,6 +153,19 @@ fn every_frontend_operation_roundtrips_over_the_socket() {
     assert!(app.find_guild("missing").is_err());
     assert_eq!(client.get_guild(guild.id).unwrap().unwrap().id, guild.id);
     assert!(client.get_guild(GuildId([9u8; 32])).unwrap().is_none());
+
+    // The policy read model defaults to the standard guild preset until signed
+    // policy events land, and no floor is configured in this test.
+    let policy = app.policy(guild.id).unwrap();
+    assert_eq!(policy.guild, GuildPolicy::standard());
+    assert_eq!(policy.effective, GuildPolicy::standard());
+    assert!(policy.raised_by_client.is_empty());
+
+    // An id the daemon does not have is an error, not the standard preset.
+    match app.policy(GuildId([9u8; 32])) {
+        Err(ovvc_client::ClientError::Core(ovvc_core::CoreError::NotFound(_))) => {}
+        other => panic!("an unknown guild must return NotFound, got {other:?}"),
+    }
 
     let general = app.default_channel(guild.id).unwrap();
     assert_eq!(general.name, "general");
@@ -329,4 +367,37 @@ fn every_frontend_operation_roundtrips_over_the_socket() {
             .all(|member| member.author != me),
         "leaving removes the local roster row"
     );
+}
+
+#[test]
+fn a_configured_client_floor_raises_the_effective_policy() {
+    let _serial = serial();
+    let daemon = DaemonProcess::start_with_config(Some(
+        "[policy.client_floor]\n\
+         transport = \"tor\"\n\
+         padding = \"buckets\"\n",
+    ));
+    assert!(daemon.wait_ready(), "daemon did not become ready");
+    let client = attach_remote(daemon.socket(), daemon.dir.path());
+
+    let guild = client.create_guild("floor").unwrap();
+    let view = client.policy(guild.id).unwrap();
+    assert_eq!(view.guild, GuildPolicy::standard());
+    assert_eq!(
+        view.client_floor.transport,
+        Some(TransportPolicy::Tor),
+        "the floor must come from the isolated configuration"
+    );
+    assert_eq!(view.client_floor.padding, Some(PaddingPolicy::Buckets));
+    assert_eq!(view.effective.transport, TransportPolicy::Tor);
+    assert_eq!(view.effective.padding, PaddingPolicy::Buckets);
+    assert_eq!(
+        view.raised_by_client,
+        vec!["transport".to_string(), "padding".to_string()]
+    );
+    assert_eq!(view.client_floor, ClientPolicyFloor {
+        transport: Some(TransportPolicy::Tor),
+        padding: Some(PaddingPolicy::Buckets),
+        ..ClientPolicyFloor::default()
+    });
 }

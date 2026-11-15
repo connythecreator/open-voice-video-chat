@@ -18,7 +18,7 @@ use ovvc_config::{
     load as config_load,
 };
 use ovvc_control::{CallTopology, PresenceStatus, VoiceMember, VoiceMemberState, VoiceSnapshot};
-use ovvc_ipc::{VoiceAudioStats, default_socket_path, read_daemon_info};
+use ovvc_ipc::{PolicyView, VoiceAudioStats, default_socket_path, read_daemon_info};
 use ovvc_remote::{ConnectOptions, RemoteClient};
 use ovvc_theme::{Preset, Theme};
 use serde::Serialize;
@@ -220,6 +220,12 @@ enum Command {
         #[command(subcommand)]
         command: VoiceCommand,
     },
+    /// Show the policy a commune applies to this client.
+    ///
+    /// Prints the guild policy, the local client floor, the effective policy
+    /// for each axis and which axes the floor raised. This is a read model;
+    /// none of it is enforced yet.
+    Policy { guild: String },
     /// Show or choose the theme preset written to theme.toml.
     Theme {
         /// phosphor, amber, ice or paper. Omit to print the current setting.
@@ -716,6 +722,7 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
             Ok(())
         }
         Command::Voice { guild, command } => voice_command(session, &guild, command),
+        Command::Policy { guild } => policy_command(session, &guild),
         Command::Theme { preset, list } => theme_command(preset, list),
         Command::Attach {
             guild,
@@ -1062,6 +1069,7 @@ fn presence(exists: bool) -> &'static str {
 fn layer_name(layer: ConfigLayer) -> &'static str {
     match layer {
         ConfigLayer::System => "system",
+        ConfigLayer::SystemDropin => "dropin",
         ConfigLayer::User => "user",
         ConfigLayer::Profile => "profile",
         ConfigLayer::Explicit => "explicit",
@@ -1104,6 +1112,11 @@ fn config_path(globals: &Globals) -> Result<()> {
         "system:   {} ({})",
         paths.system.display(),
         presence(paths.system.is_file())
+    );
+    outln!(
+        "drop-ins: {} ({})",
+        paths.system_dropins.display(),
+        presence(paths.system_dropins.is_dir())
     );
     if let Some(explicit) = &globals.config {
         outln!(
@@ -1158,14 +1171,26 @@ fn config_validate(globals: &Globals) -> Result<()> {
             present: paths.user.is_file(),
         },
     };
-    print_sources(&[
-        ovvc_config::ConfigSource {
-            path: paths.system.clone(),
-            layer: ConfigLayer::System,
-            present: paths.system.is_file(),
-        },
-        primary,
-    ]);
+    let mut sources = vec![ovvc_config::ConfigSource {
+        path: paths.system.clone(),
+        layer: ConfigLayer::System,
+        present: paths.system.is_file(),
+    }];
+    // Drop-ins sit between the system file and the user file, so name them here
+    // too; otherwise a parse error introduced by one points at the user file
+    // and the drop-in that caused it never appears.
+    match ovvc_config::system_dropin_files(&paths.system_dropins) {
+        Ok(dropins) => {
+            sources.extend(dropins.into_iter().map(|path| ovvc_config::ConfigSource {
+                path,
+                layer: ConfigLayer::SystemDropin,
+                present: true,
+            }));
+        }
+        Err(error) => outln!("  drop-ins: {error}"),
+    }
+    sources.push(primary);
+    print_sources(&sources);
     let loaded = config_load(&paths, globals.overrides()).context("validating configuration")?;
     for source in loaded
         .sources
@@ -2155,6 +2180,129 @@ fn voice_audio_line(stats: &VoiceAudioStats) -> String {
         stats.peak,
         stats.rms
     )
+}
+
+fn policy_command(session: &Session, guild: &str) -> Result<()> {
+    let client = session.open()?;
+    let guild = client.find_guild(guild)?;
+    let view = client.policy(guild.id)?;
+    outln!("commune: {} ({})", safe(&guild.name), guild.id.short());
+    outln!(
+        "guild:   {} / {}",
+        view.guild.profile.name(),
+        view.guild.topology.name()
+    );
+    outln!();
+    outln!(
+        "{:<16} {:<21} {:<21} {:<21} {}",
+        "axis",
+        "guild",
+        "client floor",
+        "effective",
+        "raised"
+    );
+    for (axis, published, floor, effective) in policy_axis_rows(&view) {
+        let raised = if view.raised_by_client.iter().any(|name| name == axis) {
+            "*"
+        } else {
+            ""
+        };
+        outln!(
+            "{:<16} {:<21} {:<21} {:<21} {}",
+            axis,
+            published,
+            floor,
+            effective,
+            raised
+        );
+    }
+    outln!();
+    let raised = if view.raised_by_client.is_empty() {
+        "none".to_string()
+    } else {
+        view.raised_by_client.join(", ")
+    };
+    outln!("raised by client: {raised}");
+    outln!("read model only; policy enforcement is not implemented");
+    Ok(())
+}
+
+/// One row per axis: guild value, client floor, effective value.
+///
+/// `None` in the floor means the member has no opinion on that axis. The
+/// debug spelling is the enum variant name, which is compact enough for the
+/// terminal and stable across builds.
+fn policy_axis_rows(
+    view: &PolicyView,
+) -> Vec<(&'static str, String, String, String)> {
+    let guild = &view.guild;
+    let floor = &view.client_floor;
+    let effective = &view.effective;
+    vec![
+        (
+            "discovery",
+            format!("{:?}", guild.discovery),
+            floor
+                .discovery
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.discovery),
+        ),
+        (
+            "transport",
+            format!("{:?}", guild.transport),
+            floor
+                .transport
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.transport),
+        ),
+        (
+            "padding",
+            format!("{:?}", guild.padding),
+            floor
+                .padding
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.padding),
+        ),
+        (
+            "author_identity",
+            format!("{:?}", guild.author_identity),
+            floor
+                .author_identity
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.author_identity),
+        ),
+        (
+            "timestamps",
+            format!("{:?}", guild.timestamps),
+            floor
+                .timestamps
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.timestamps),
+        ),
+        (
+            "hardware_keys",
+            format!("{:?}", guild.hardware_keys),
+            floor
+                .hardware_keys
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.hardware_keys),
+        ),
+        (
+            "plugins",
+            format!("{:?}", guild.plugins),
+            floor
+                .plugins
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.plugins),
+        ),
+    ]
 }
 
 fn theme_command(preset: Option<String>, list: bool) -> Result<()> {

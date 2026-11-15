@@ -14,7 +14,7 @@ use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, ChannelView, DirectConversation, GuildId, GuildMeta,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
 };
-use ovvc_ipc::SearchHit;
+use ovvc_ipc::{PolicyView, SearchHit};
 
 use crate::markdown;
 use crate::state::{Action, AppState, Dialog, MessageView, SettingsTab, WizardStep, short_id};
@@ -2596,6 +2596,98 @@ fn profile_panel(
     });
 }
 
+fn floor_is_empty(view: &PolicyView) -> bool {
+    let floor = &view.client_floor;
+    floor.discovery.is_none()
+        && floor.transport.is_none()
+        && floor.padding.is_none()
+        && floor.author_identity.is_none()
+        && floor.timestamps.is_none()
+        && floor.hardware_keys.is_none()
+        && floor.plugins.is_none()
+}
+
+/// One row per policy axis: guild value, client floor, effective value and
+/// whether the client floor raised it.
+fn policy_rows(view: &PolicyView) -> Vec<(&'static str, String, String, String, bool)> {
+    let guild = &view.guild;
+    let floor = &view.client_floor;
+    let effective = &view.effective;
+    let raised = |axis: &str| view.raised_by_client.iter().any(|name| name == axis);
+    vec![
+        (
+            "discovery",
+            format!("{:?}", guild.discovery),
+            floor
+                .discovery
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.discovery),
+            raised("discovery"),
+        ),
+        (
+            "transport",
+            format!("{:?}", guild.transport),
+            floor
+                .transport
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.transport),
+            raised("transport"),
+        ),
+        (
+            "padding",
+            format!("{:?}", guild.padding),
+            floor
+                .padding
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.padding),
+            raised("padding"),
+        ),
+        (
+            "author_identity",
+            format!("{:?}", guild.author_identity),
+            floor
+                .author_identity
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.author_identity),
+            raised("author_identity"),
+        ),
+        (
+            "timestamps",
+            format!("{:?}", guild.timestamps),
+            floor
+                .timestamps
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.timestamps),
+            raised("timestamps"),
+        ),
+        (
+            "hardware_keys",
+            format!("{:?}", guild.hardware_keys),
+            floor
+                .hardware_keys
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.hardware_keys),
+            raised("hardware_keys"),
+        ),
+        (
+            "plugins",
+            format!("{:?}", guild.plugins),
+            floor
+                .plugins
+                .map(|value| format!("{value:?}"))
+                .unwrap_or_else(|| "-".to_string()),
+            format!("{:?}", effective.plugins),
+            raised("plugins"),
+        ),
+    ]
+}
+
 fn settings_panel(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -2790,6 +2882,81 @@ fn settings_panel(
                     .size(10.0)
                     .color(t.faint),
             );
+        }
+        SettingsTab::Policy => {
+            section_header(ui, "policy", t);
+            match &state.policy {
+                None => {
+                    ui.label(
+                        RichText::new("not loaded yet; select a commune and reopen this panel")
+                            .size(10.0)
+                            .color(t.faint),
+                    );
+                }
+                Some(view) => {
+                    ui.label(
+                        RichText::new(format!(
+                            "guild    {} / {}",
+                            view.guild.profile.name(),
+                            view.guild.topology.name()
+                        ))
+                        .size(10.0)
+                        .color(t.text),
+                    );
+                    let floor = if floor_is_empty(view) {
+                        "none".to_string()
+                    } else {
+                        "set (see axes)".to_string()
+                    };
+                    ui.label(
+                        RichText::new(format!("client   floor {floor}"))
+                            .size(10.0)
+                            .color(t.muted),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{:<16} {:<21} {:<21} {:<21} {}",
+                            "axis", "guild", "client floor", "effective", "raised"
+                        ))
+                        .size(10.0)
+                        .color(t.muted),
+                    );
+                    for (axis, guild, client, effective, raised) in policy_rows(view) {
+                        let color = if raised { t.yellow } else { t.text };
+                        ui.label(
+                            RichText::new(format!(
+                                "{:<16} {:<21} {:<21} {:<21} {}",
+                                axis,
+                                guild,
+                                client,
+                                effective,
+                                if raised { "*" } else { "" }
+                            ))
+                            .size(10.0)
+                            .color(color),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    let raised = if view.raised_by_client.is_empty() {
+                        "none".to_string()
+                    } else {
+                        view.raised_by_client.join(", ")
+                    };
+                    ui.label(
+                        RichText::new(format!("raised by client: {raised}"))
+                            .size(10.0)
+                            .color(t.muted),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "read model only; policy enforcement, signed policy events and media keys are not implemented",
+                        )
+                        .size(10.0)
+                        .color(t.yellow),
+                    );
+                }
+            }
         }
         SettingsTab::Network => {
             ui.label(

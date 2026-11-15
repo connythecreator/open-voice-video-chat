@@ -30,6 +30,7 @@ eframe = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 ovvc-control = { path = "../ovvc-control" }
+ovvc-config = { path = "../ovvc-config" }
 ovvc-core = { path = "../ovvc-core" }
 ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-theme = { path = "../ovvc-theme" }

@@ -18,12 +18,12 @@ use ovvc_client::{Client, ClientError, ClientEvent, Invite, NetworkOptions};
 use ovvc_control::{ControlFrame, SessionId, now_ms};
 use ovvc_core::model::now_unix;
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelKind, EventKind, GuildId, SearchHit as CoreSearchHit,
-    has_mention_syntax,
+    AuthorId, ChannelId, ChannelKind, EventKind, GuildId, GuildPolicy,
+    SearchHit as CoreSearchHit, has_mention_syntax,
 };
 use ovvc_ipc::{
     ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, NetworkOptionsDto,
-    NotificationSettings, Op, PeerSnapshot, Reply, VoiceAudioStats,
+    NotificationSettings, Op, PeerSnapshot, PolicyView, Reply, VoiceAudioStats,
 };
 use ovvc_media::call::CallId;
 use tokio::sync::{broadcast, watch};
@@ -1450,6 +1450,34 @@ impl Daemon {
                 Ok(Reply::VoiceAudio(stats))
             }
             Op::ShutdownDaemon => Ok(Reply::Unit),
+            Op::Policy { guild_id } => {
+                // A stale or invented guild id must be distinguishable from a
+                // guild that is present and using the default policy.
+                if self.client.get_guild(guild_id).map_err(to_ipc)?.is_none() {
+                    return Err(IpcError::not_found(format!("commune {guild_id}")));
+                }
+                Ok(Reply::Policy(self.policy_view()))
+            }
+        }
+    }
+
+    /// The guild policy read model for one guild.
+    ///
+    /// Signed policy events do not exist yet, so the guild half is the shipped
+    /// `standard()` preset, documented here as the default until they land.
+    /// The client floor and the effective policy are real: they come from this
+    /// daemon's configuration and the same `with_client_floor` the rest of the
+    /// code uses. This only reports values, it does not enforce them.
+    fn policy_view(&self) -> PolicyView {
+        let guild = GuildPolicy::standard();
+        let client_floor = self.config.policy.client_floor;
+        let effective = guild.with_client_floor(&client_floor);
+        let raised_by_client = raised_axes(&guild, &effective);
+        PolicyView {
+            guild,
+            client_floor,
+            effective,
+            raised_by_client,
         }
     }
 
@@ -1943,6 +1971,30 @@ fn toggle_id<T: PartialEq>(list: &mut Vec<T>, id: T, present: bool) {
     } else if let Some(index) = list.iter().position(|item| *item == id) {
         list.remove(index);
     }
+}
+
+/// Axis names the client floor raised, in a stable display order.
+///
+/// `with_client_floor` can only raise an axis, so comparing the effective
+/// policy against the guild policy is enough to name what changed. The order
+/// is fixed so a frontend can render the list without sorting it.
+fn raised_axes(guild: &GuildPolicy, effective: &GuildPolicy) -> Vec<String> {
+    let mut raised = Vec::new();
+    let axes: [(&str, bool); 7] = [
+        ("discovery", guild.discovery != effective.discovery),
+        ("transport", guild.transport != effective.transport),
+        ("padding", guild.padding != effective.padding),
+        ("author_identity", guild.author_identity != effective.author_identity),
+        ("timestamps", guild.timestamps != effective.timestamps),
+        ("hardware_keys", guild.hardware_keys != effective.hardware_keys),
+        ("plugins", guild.plugins != effective.plugins),
+    ];
+    for (name, differs) in axes {
+        if differs {
+            raised.push(name.to_string());
+        }
+    }
+    raised
 }
 
 fn to_ipc(error: ClientError) -> IpcError {

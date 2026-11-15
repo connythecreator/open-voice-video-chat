@@ -67,6 +67,38 @@ fn switching_back_and_forth_keeps_the_selected_preset() {
 }
 
 #[test]
+fn a_configured_theme_file_layers_over_its_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("custom.toml");
+    std::fs::write(&path, "[colors]\naccent = \"#ffb000\"\n").unwrap();
+    let client = ovvc_config::ClientConfig {
+        theme: Some("ice".to_string()),
+        theme_file: Some(path),
+        keybindings: Default::default(),
+    };
+
+    let palette = theme::load_configured(Some(&client));
+    let ice = Palette::from(&Theme::preset(Preset::Ice));
+    assert_eq!(palette.accent, Color32::from_rgb(0xff, 0xb0, 0x00));
+    assert_eq!(palette.bg, ice.bg, "unset colours stay from the preset");
+    assert_eq!(palette.text, ice.text);
+}
+
+#[test]
+fn a_missing_configured_theme_file_falls_back_to_the_preset() {
+    let client = ovvc_config::ClientConfig {
+        theme: Some("amber".to_string()),
+        theme_file: Some(std::path::PathBuf::from("/definitely/missing/theme.toml")),
+        keybindings: Default::default(),
+    };
+
+    assert_eq!(
+        theme::load_configured(Some(&client)),
+        expected(Preset::Amber)
+    );
+}
+
+#[test]
 fn a_palette_installed_from_the_file_maps_back_to_its_preset() {
     let ctx = Context::default();
     for preset in Preset::all() {

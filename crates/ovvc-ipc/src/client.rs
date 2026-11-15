@@ -6,10 +6,10 @@ use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use crate::codec::{FrameError, read_frame, write_frame};
+use crate::codec::{FrameError, read_frame_limited, write_frame, write_frame_limited};
 use crate::types::{
-    CLIENT_NAME, ConnectionState, DaemonEvent, EVENT_CHANNEL_CAPACITY, Frame, Hello, IPC_VERSION,
-    IpcError, Op, Reply,
+    CLIENT_NAME, ConnectionState, DaemonEvent, EVENT_CHANNEL_CAPACITY, Frame, Hello, IPC_PROTOCOL,
+    IpcError, MAX_FRAME_BYTES, MAX_HANDSHAKE_BYTES, Op, Reply, protocol_major,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -38,6 +38,9 @@ enum Inbound {
 enum SessionEnd {
     Shutdown,
     Disconnected { reason: String, was_connected: bool },
+    /// The daemon refused this client for a reason another retry will not
+    /// change, such as a rejected handshake or a protocol major mismatch.
+    Rejected { reason: String },
 }
 
 /// A reconnecting client for the local daemon.
@@ -92,6 +95,9 @@ impl DaemonClient {
     }
 
     /// Wait until the first handshake completes.
+    ///
+    /// A definitive rejection fails as soon as the supervisor records it,
+    /// rather than waiting out the timeout for a reason it already knows.
     pub async fn wait_connected(&self, timeout: Duration) -> Result<ConnectionState, IpcError> {
         if self.state.borrow().connected {
             return Ok(self.state());
@@ -99,17 +105,35 @@ impl DaemonClient {
         let mut state = self.state.clone();
         let wait = async {
             loop {
-                if state.borrow().connected {
-                    return;
+                {
+                    let current = state.borrow_and_update();
+                    if current.connected {
+                        return Ok(current.clone());
+                    }
+                    if current.terminal {
+                        return Err(IpcError::not_connected(
+                            current
+                                .last_error
+                                .clone()
+                                .unwrap_or_else(|| "daemon rejected the connection".to_string()),
+                        ));
+                    }
                 }
                 if state.changed().await.is_err() {
-                    return;
+                    // The supervisor ended. Report the reason it recorded, if
+                    // any, instead of a bare "client stopped".
+                    let current = state.borrow();
+                    return Err(IpcError::not_connected(
+                        current
+                            .last_error
+                            .clone()
+                            .unwrap_or_else(|| "daemon client stopped".to_string()),
+                    ));
                 }
             }
         };
         match tokio::time::timeout(timeout, wait).await {
-            Ok(()) if self.state.borrow().connected => Ok(self.state()),
-            Ok(()) => Err(IpcError::not_connected("daemon client stopped")),
+            Ok(result) => result,
             Err(_) => Err(IpcError::timeout(format!(
                 "daemon did not become reachable within {timeout:?}"
             ))),
@@ -176,6 +200,21 @@ async fn supervisor(
 
         match connect_once(&socket, &mut commands, &events, &state_tx, attempts).await {
             SessionEnd::Shutdown => return,
+            SessionEnd::Rejected { reason } => {
+                let _ = state_tx.send(ConnectionState {
+                    connected: false,
+                    daemon: None,
+                    capabilities: Vec::new(),
+                    max_frame_bytes: 0,
+                    last_error: Some(reason.clone()),
+                    reconnect_attempts: attempts,
+                    terminal: true,
+                });
+                let _ = events.send(DaemonEvent::Disconnected { reason });
+                // The daemon's refusal will not change until one side is
+                // upgraded or reconfigured, so stop retrying for this client.
+                return;
+            }
             SessionEnd::Disconnected {
                 reason,
                 was_connected,
@@ -189,8 +228,11 @@ async fn supervisor(
                 let _ = state_tx.send(ConnectionState {
                     connected: false,
                     daemon: None,
+                    capabilities: Vec::new(),
+                    max_frame_bytes: 0,
                     last_error: Some(reason.clone()),
                     reconnect_attempts: attempts,
+                    terminal: false,
                 });
                 let _ = events.send(DaemonEvent::Disconnected { reason });
                 tokio::time::sleep(backoff).await;
@@ -225,14 +267,30 @@ async fn connect_once(
     };
     let (mut reader, mut writer) = stream.into_split();
 
+    // `Hello::new` advertises `CLIENT_CAPABILITIES`; the daemon replies within
+    // the small pre-auth cap, so an unauthenticated peer cannot make the
+    // client allocate a full-size frame before it has proved anything.
     if let Err(error) = write_frame(&mut writer, &Frame::Hello(Hello::new(CLIENT_NAME))).await {
         return SessionEnd::Disconnected {
             reason: error.to_string(),
             was_connected: false,
         };
     }
-    let welcome = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader)).await {
+    let welcome = match tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        read_frame_limited(&mut reader, MAX_HANDSHAKE_BYTES),
+    )
+    .await
+    {
         Ok(Ok(Frame::Welcome(welcome))) => welcome,
+        Ok(Ok(Frame::Rejected { protocol, reason })) => {
+            // The daemon understood us well enough to say why it will not
+            // continue. Surface that instead of retrying blindly; the
+            // connection closes when this session returns.
+            return SessionEnd::Rejected {
+                reason: format!("daemon rejected the handshake for protocol {protocol}: {reason}"),
+            };
+        }
         Ok(Ok(_)) => {
             return SessionEnd::Disconnected {
                 reason: "daemon sent an unexpected handshake frame".to_string(),
@@ -240,7 +298,7 @@ async fn connect_once(
             };
         }
         Ok(Err(error)) => {
-            // A daemon with a different IPC version closes the connection
+            // A daemon with a different IPC protocol closes the connection
             // instead of completing the handshake, which surfaces here as an
             // unexpected EOF. Say what that usually means instead of leaving
             // the user with "early eof".
@@ -265,21 +323,36 @@ async fn connect_once(
             };
         }
     };
-    if welcome.version != IPC_VERSION {
-        return SessionEnd::Disconnected {
+    if protocol_major(&welcome.protocol) != protocol_major(IPC_PROTOCOL) {
+        return SessionEnd::Rejected {
             reason: format!(
-                "daemon speaks IPC version {}, this client speaks {IPC_VERSION}",
-                welcome.version
+                "daemon speaks IPC protocol {:?}, this client speaks {IPC_PROTOCOL}",
+                welcome.protocol
             ),
-            was_connected: false,
         };
     }
+    if welcome.max_frame_bytes == 0 || welcome.max_frame_bytes as usize > MAX_FRAME_BYTES {
+        return SessionEnd::Rejected {
+            reason: format!(
+                "daemon advertised an invalid max_frame_bytes {} (this client accepts 1..={MAX_FRAME_BYTES})",
+                welcome.max_frame_bytes
+            ),
+        };
+    }
+
+    // The daemon may advertise a smaller cap than this crate's maximum. The
+    // session must honour the negotiated value in both directions, or a request
+    // the daemon will refuse is sent and the whole connection drops.
+    let frame_cap = (welcome.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
 
     let _ = state_tx.send(ConnectionState {
         connected: true,
         daemon: Some(welcome.clone()),
+        capabilities: welcome.capabilities.clone(),
+        max_frame_bytes: welcome.max_frame_bytes,
         last_error: None,
         reconnect_attempts: attempts,
+        terminal: false,
     });
     let _ = events.send(DaemonEvent::Connected {
         daemon_version: welcome.daemon_version.clone(),
@@ -287,7 +360,7 @@ async fn connect_once(
     });
 
     let (inbound_tx, mut inbound_rx) = mpsc::channel(256);
-    tokio::spawn(reader_loop(reader, inbound_tx));
+    tokio::spawn(reader_loop(reader, inbound_tx, frame_cap));
 
     let mut pending: HashMap<u64, oneshot::Sender<std::result::Result<Reply, IpcError>>> =
         HashMap::new();
@@ -311,7 +384,7 @@ async fn connect_once(
                         }
                         let id = next_id;
                         next_id = next_id.wrapping_add(1);
-                        if let Err(error) = write_frame(&mut writer, &Frame::Request { id, op }).await {
+                        if let Err(error) = write_frame_limited(&mut writer, &Frame::Request { id, op }, frame_cap).await {
                             let _ = reply.send(Err(IpcError::not_connected(error.to_string())));
                             fail_pending(&mut pending, "connection lost");
                             return SessionEnd::Disconnected {
@@ -341,7 +414,7 @@ async fn connect_once(
                         let _ = events.send(event);
                     }
                     Some(Inbound::Ping(nonce)) => {
-                        if let Err(error) = write_frame(&mut writer, &Frame::Pong(nonce)).await {
+                        if let Err(error) = write_frame_limited(&mut writer, &Frame::Pong(nonce), frame_cap).await {
                             fail_pending(&mut pending, "connection lost");
                             return SessionEnd::Disconnected {
                                 reason: error.to_string(),
@@ -371,9 +444,9 @@ fn fail_pending(
     }
 }
 
-async fn reader_loop(mut reader: OwnedReadHalf, inbound: mpsc::Sender<Inbound>) {
+async fn reader_loop(mut reader: OwnedReadHalf, inbound: mpsc::Sender<Inbound>, max_frame_bytes: usize) {
     loop {
-        match read_frame(&mut reader).await {
+        match read_frame_limited(&mut reader, max_frame_bytes).await {
             Ok(Frame::Response { id, result }) => {
                 if inbound
                     .send(Inbound::Response { id, result })
@@ -422,21 +495,22 @@ mod tests {
     use super::*;
     use crate::codec::{read_frame, write_frame};
     use crate::types::{
-        DaemonEvent, ErrorKind, Frame, IPC_VERSION, Op, Reply, Welcome,
+        DaemonEvent, ErrorKind, Frame, IPC_PROTOCOL, MAX_FRAME_BYTES, Op, Reply, Welcome,
     };
     use ovvc_core::AuthorId;
     use tokio::net::UnixListener;
 
-    fn welcome(version: u16) -> Welcome {
-        Welcome {
-            version,
-            daemon_version: "0.1.0".to_string(),
-            author_id: AuthorId([7u8; 32]),
-            public_key_hex: "00".to_string(),
-            peer_id: None,
-            data_dir: "/tmp/ovvc".to_string(),
-            socket: "/tmp/ovvc/daemon.sock".to_string(),
-        }
+    fn welcome(protocol: &str) -> Welcome {
+        let mut welcome = Welcome::for_daemon(
+            "0.1.0",
+            AuthorId([7u8; 32]),
+            "00",
+            None,
+            "/tmp/ovvc",
+            "/tmp/ovvc/daemon.sock",
+        );
+        welcome.protocol = protocol.to_string();
+        welcome
     }
 
     #[tokio::test]
@@ -468,13 +542,13 @@ mod tests {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (mut reader, mut writer) = stream.into_split();
-                // Read the client's Hello, then answer with a newer daemon.
-                let _ = read_frame(&mut reader).await.unwrap();
-                write_frame(&mut writer, &Frame::Welcome(welcome(IPC_VERSION + 1)))
-                    .await
-                    .unwrap();
-                // Hold the connection open until the client gives up.
-                let _ = read_frame(&mut reader).await;
+            // Read the client's Hello, then answer as a newer daemon.
+            let _ = read_frame(&mut reader).await.unwrap();
+            write_frame(&mut writer, &Frame::Welcome(welcome("2.0")))
+                .await
+                .unwrap();
+            // Hold the connection open until the client gives up.
+            let _ = read_frame(&mut reader).await;
         });
 
         let client = DaemonClient::new(&socket);
@@ -486,7 +560,7 @@ mod tests {
             && !state
                 .last_error
                 .as_deref()
-                .is_some_and(|error| error.contains("IPC version"))
+                .is_some_and(|error| error.contains("IPC protocol"))
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
             state = client.state();
@@ -496,8 +570,196 @@ mod tests {
             state
                 .last_error
                 .as_deref()
-                .is_some_and(|error| error.contains("IPC version")),
+                .is_some_and(|error| error.contains("IPC protocol")),
             "unexpected state: {state:?}"
+        );
+        drop(client);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_rejected_handshake_is_surfaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            // Answer several retries so a later "connection refused" does not
+            // overwrite the rejection before the test sees it.
+            for _ in 0..8 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (mut reader, mut writer) = stream.into_split();
+                let _ = read_frame(&mut reader).await;
+                let _ = write_frame(
+                    &mut writer,
+                    &Frame::Rejected {
+                        protocol: IPC_PROTOCOL.to_string(),
+                        reason: "missing capability: policy".to_string(),
+                    },
+                )
+                .await;
+            }
+        });
+
+        let client = DaemonClient::new(&socket);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut state = client.state();
+        while tokio::time::Instant::now() < deadline
+            && !state
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("rejected the handshake"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            state = client.state();
+        }
+        assert!(!state.connected);
+        let error = state.last_error.expect("a rejection error");
+        assert!(
+            error.contains("missing capability: policy"),
+            "the daemon's reason must reach the user: {error}"
+        );
+        drop(client);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_invalid_frame_cap_is_reported_instead_of_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut reader, mut writer) = stream.into_split();
+            let _ = read_frame(&mut reader).await.unwrap();
+            let mut welcome = welcome(IPC_PROTOCOL);
+            welcome.max_frame_bytes = 0;
+            write_frame(&mut writer, &Frame::Welcome(welcome))
+                .await
+                .unwrap();
+            let _ = read_frame(&mut reader).await;
+        });
+
+        let client = DaemonClient::new(&socket);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut state = client.state();
+        while tokio::time::Instant::now() < deadline
+            && !state
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("max_frame_bytes"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            state = client.state();
+        }
+        assert!(!state.connected);
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("max_frame_bytes")),
+            "unexpected state: {state:?}"
+        );
+        drop(client);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_rejection_fails_wait_connected_without_waiting_for_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut reader, mut writer) = stream.into_split();
+            let _ = read_frame(&mut reader).await;
+            let _ = write_frame(
+                &mut writer,
+                &Frame::Rejected {
+                    protocol: IPC_PROTOCOL.to_string(),
+                    reason: "missing capability: policy".to_string(),
+                },
+            )
+            .await;
+            let _ = read_frame(&mut reader).await;
+        });
+
+        let client = DaemonClient::new(&socket);
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.wait_connected(Duration::from_secs(10)),
+        )
+        .await
+        .expect("a rejection must not wait for the 10 second default timeout")
+        .unwrap_err();
+        assert!(
+            error.message.contains("rejected the handshake"),
+            "the daemon's reason must reach the caller: {error:?}"
+        );
+        assert!(client.state().terminal, "a rejection is terminal");
+        drop(client);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_smaller_advertised_frame_cap_limits_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut reader, mut writer) = stream.into_split();
+            let _ = read_frame(&mut reader).await.unwrap();
+            let mut welcome = welcome(IPC_PROTOCOL);
+            welcome.max_frame_bytes = 256;
+            write_frame(&mut writer, &Frame::Welcome(welcome))
+                .await
+                .unwrap();
+            let id = match read_frame(&mut reader).await.unwrap() {
+                Frame::Request { id, op } => {
+                    assert_eq!(op, Op::Identity);
+                    id
+                }
+                other => panic!("expected Request, got {other:?}"),
+            };
+            write_frame(
+                &mut writer,
+                &Frame::Response {
+                    id,
+                    result: Ok(Reply::Unit),
+                },
+            )
+            .await
+            .unwrap();
+            // The oversize PutBlob must never arrive: the client refuses it at
+            // the negotiated cap rather than writing a frame the daemon would
+            // reject, which would drop every request in flight.
+            let next = tokio::time::timeout(Duration::from_secs(1), read_frame(&mut reader)).await;
+            assert!(
+                matches!(next, Err(_) | Ok(Err(_))),
+                "the client sent a frame above the negotiated cap"
+            );
+        });
+
+        let client = DaemonClient::new(&socket);
+        client
+            .wait_connected(Duration::from_secs(2))
+            .await
+            .expect("connected");
+        assert_eq!(client.state().max_frame_bytes, 256);
+        assert_eq!(client.call(Op::Identity).await.unwrap(), Reply::Unit);
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.call(Op::PutBlob {
+                bytes: vec![0u8; 4096],
+            }),
+        )
+        .await
+        .expect("the oversize request must fail locally, not wait for a reply")
+        .unwrap_err();
+        assert!(
+            error.message.contains("too large"),
+            "expected a local frame-size refusal, got {error:?}"
         );
         drop(client);
         server.abort();
@@ -517,7 +779,7 @@ mod tests {
                 Frame::Hello(_) => {}
                 other => panic!("expected Hello, got {other:?}"),
             }
-            write_frame(&mut writer, &Frame::Welcome(welcome(IPC_VERSION)))
+            write_frame(&mut writer, &Frame::Welcome(welcome(IPC_PROTOCOL)))
                 .await
                 .unwrap();
             // One successful request.
@@ -559,7 +821,12 @@ mod tests {
             .await
             .expect("connected");
         assert!(client.is_connected());
-        assert_eq!(client.state().daemon.unwrap().version, IPC_VERSION);
+        let state = client.state();
+        let welcome = state.daemon.expect("welcome");
+        assert_eq!(welcome.protocol, IPC_PROTOCOL);
+        assert_eq!(state.max_frame_bytes, MAX_FRAME_BYTES as u32);
+        assert_eq!(state.capabilities, welcome.capabilities);
+        assert!(!state.capabilities.is_empty());
 
         assert_eq!(client.call(Op::Identity).await.unwrap(), Reply::Unit);
         event_gate.send(()).unwrap();

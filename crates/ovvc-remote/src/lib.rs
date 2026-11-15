@@ -25,8 +25,8 @@ use ovvc_client::{
 use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::CoreError;
 use ovvc_ipc::{
-    DaemonClient, DaemonEvent, DaemonStatusDto, ErrorKind, NotificationSettings, Op, Reply,
-    VoiceAudioStats, default_socket_path, read_daemon_info,
+    DaemonClient, DaemonEvent, DaemonStatusDto, ErrorKind, IPC_PROTOCOL, NotificationSettings, Op,
+    PolicyView, Reply, VoiceAudioStats, default_socket_path, protocol_major, read_daemon_info,
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -131,6 +131,12 @@ pub trait Frontend: Send + Sync + 'static {
         guild_id: GuildId,
         channel_id: ChannelId,
     ) -> ClientResult<Option<VoiceAudioStats>>;
+    /// The guild policy read model: what the guild published, this client's
+    /// floor, the effective axes and which axes the floor raised.
+    ///
+    /// This is a read model only. Policy enforcement, signed policy events and
+    /// media keys are not implemented yet.
+    fn policy(&self, guild_id: GuildId) -> ClientResult<PolicyView>;
     fn notification_settings(&self) -> ClientResult<NotificationSettings>;
     /// Change one preference through the daemon, so another frontend's save
     /// cannot replace the rest of the file with a stale copy.
@@ -404,6 +410,10 @@ impl Frontend for RemoteClient {
         channel_id: ChannelId,
     ) -> ClientResult<Option<VoiceAudioStats>> {
         RemoteClient::voice_audio(self, guild_id, channel_id)
+    }
+
+    fn policy(&self, guild_id: GuildId) -> ClientResult<PolicyView> {
+        RemoteClient::policy(self, guild_id)
     }
 
     fn notification_settings(&self) -> ClientResult<NotificationSettings> {
@@ -828,6 +838,13 @@ impl Frontend for Client {
         )))
     }
 
+    fn policy(&self, guild_id: GuildId) -> ClientResult<PolicyView> {
+        let _ = guild_id;
+        Err(ClientError::Network(anyhow!(
+            "the guild policy read model needs the daemon's configuration; attach through ovvc-remote"
+        )))
+    }
+
     fn notification_settings(&self) -> ClientResult<NotificationSettings> {
         Ok(Client::notification_settings(self))
     }
@@ -1164,8 +1181,21 @@ impl RemoteClient {
             let _enter = runtime.enter();
             DaemonClient::new(&socket)
         };
-        let connection =
-            drive(&runtime, client.wait_connected(options.timeout)).map_err(to_client_error)?;
+        let connection = match drive(&runtime, client.wait_connected(options.timeout)) {
+            Ok(connection) => connection,
+            Err(error) => {
+                // A rejected handshake and a protocol major mismatch both end
+                // the connection before it is ever marked connected. Surface
+                // the supervisor's last reason, which names what the daemon
+                // refused, instead of a bare timeout.
+                let state = client.state();
+                let reason = state.last_error.unwrap_or(error.message);
+                return Err(ClientError::Network(anyhow!(
+                    "daemon at {} could not be attached: {reason}",
+                    socket.display()
+                )));
+            }
+        };
         let welcome = match connection.daemon {
             Some(welcome) => welcome,
             None => {
@@ -1175,6 +1205,13 @@ impl RemoteClient {
                 )));
             }
         };
+        if protocol_major(&welcome.protocol) != protocol_major(IPC_PROTOCOL) {
+            return Err(ClientError::Network(anyhow!(
+                "daemon at {} speaks IPC protocol {:?}, this client speaks {IPC_PROTOCOL}",
+                socket.display(),
+                welcome.protocol
+            )));
+        }
 
         let (events, _) = broadcast::channel(1024);
         let mut daemon_events = client.subscribe();
@@ -1538,6 +1575,14 @@ impl RemoteClient {
             channel_id,
         })? {
             Reply::VoiceAudio(stats) => Ok(stats),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The guild policy read model from the daemon.
+    pub fn policy(&self, guild_id: GuildId) -> ClientResult<PolicyView> {
+        match self.call(Op::Policy { guild_id })? {
+            Reply::Policy(view) => Ok(view),
             other => Err(unexpected(other)),
         }
     }

@@ -43,8 +43,36 @@ mod main {
         screenshot: Option<PathBuf>,
     }
 
+    /// Read the client presentation settings, which choose the theme.
+    ///
+    /// A configuration problem is not fatal for the window: it prints a
+    /// warning and the theme falls back to `theme.toml` or the built-in palette.
+    fn load_client_config(args: &Args) -> Option<ovvc_config::ClientConfig> {
+        let paths = match ovvc_config::ConfigPaths::discover() {
+            Ok(paths) => paths,
+            Err(error) => {
+                eprintln!("ovvc-gui: locating configuration: {error} (using theme.toml)");
+                return None;
+            }
+        };
+        let overrides = ovvc_config::Overrides {
+            config: args.config.clone(),
+            profile: args.profile.clone(),
+            ..ovvc_config::Overrides::default()
+        };
+        match ovvc_config::load(&paths, overrides) {
+            Ok(loaded) => Some(loaded.config.client),
+            Err(error) => {
+                eprintln!("ovvc-gui: configuration: {error} (using theme.toml)");
+                None
+            }
+        }
+    }
+
     pub fn run() -> Result<()> {
         let args = Args::parse();
+        // Read the presentation settings before any arg field is moved.
+        let client_config = load_client_config(&args);
         let data_dir = match args.data_dir {
             Some(dir) => dir,
             None => default_data_dir().context("could not determine a per-user data directory")?,
@@ -76,7 +104,7 @@ mod main {
             "ovvc",
             options,
             Box::new(move |context| {
-                let mut app = App::new(context, socket_for_app);
+                let mut app = App::new(context, socket_for_app, client_config);
                 if let Some(path) = screenshot {
                     app.screenshot_to(path);
                 }

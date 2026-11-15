@@ -14,7 +14,12 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ConfigError, Result};
 
 /// The configuration format version written into every generated file.
-pub const CONFIG_VERSION: u16 = 1;
+///
+/// Version 2 follows the core policy bump: the media policy has separate audio
+/// and video bitrate caps rather than one `max_bitrate_kbps`, `client` has a
+/// `theme_file` path alongside the `theme` preset name, and the loader reads
+/// system drop-ins from `config.d` before the user file.
+pub const CONFIG_VERSION: u16 = 2;
 
 /// The built-in profile, which needs no file on disk.
 pub const DEFAULT_PROFILE: &str = "default";
@@ -130,7 +135,7 @@ impl Config {
         let body = Self::default().to_toml().unwrap_or_default();
         format!(
             "# ovvc configuration (version {CONFIG_VERSION}).\n\
-             # Layers, weakest first: built-in defaults < system file < user file < profile < environment < flags.\n\
+             # Layers, weakest first: built-in defaults < system file < system drop-ins (config.d/*.toml, name order) < user file < profile < environment < flags.\n\
              # Every value below is the built-in default.\n\n{body}"
         )
     }
@@ -199,7 +204,11 @@ impl NetworkDefaults {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientConfig {
+    /// A named preset, such as `"phosphor"`. The preset is a starting point
+    /// rather than a file path.
     pub theme: Option<String>,
+    /// An absolute theme file to load on top of the preset.
+    pub theme_file: Option<PathBuf>,
     pub keybindings: BTreeMap<String, String>,
 }
 
@@ -213,6 +222,11 @@ impl ClientConfig {
                 theme.len()
             )));
         }
+        validate_optional_nonempty("client.theme_file", &self.theme_file)?;
+        // A relative theme file would resolve against each frontend process's
+        // working directory, so the same config could pick a different theme
+        // depending on where `ovvc-tui` or `ovvc-gui` was launched.
+        validate_absolute("client.theme_file", &self.theme_file)?;
         if self.keybindings.len() > 128 {
             return Err(ConfigError::Invalid(format!(
                 "client.keybindings: at most 128 entries, got {}",
@@ -464,6 +478,30 @@ mod tests {
         let text = Config::default_toml();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed, defaults);
+    }
+
+    #[test]
+    fn client_theme_preset_and_theme_file_are_separate() {
+        let mut config = Config::default();
+        config.client.theme = Some("phosphor".to_string());
+        config.client.theme_file = Some(PathBuf::from("/home/user/themes/custom.toml"));
+        config.validate().unwrap();
+
+        config.client.theme = Some("x".repeat(65));
+        assert!(config.validate().is_err(), "theme is capped at 64 bytes");
+
+        config.client.theme = Some("phosphor".to_string());
+        config.client.theme_file = Some(PathBuf::new());
+        assert!(config.validate().is_err(), "theme_file must not be empty");
+
+        config.client.theme_file = Some(PathBuf::from("relative/theme.toml"));
+        assert!(
+            config.validate().is_err(),
+            "a relative theme_file would resolve against each process's cwd"
+        );
+
+        config.client.theme_file = None;
+        config.validate().unwrap();
     }
 
     #[test]

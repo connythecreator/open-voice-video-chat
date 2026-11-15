@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
 ovvc-client = { path = "../ovvc-client" }
+ovvc-config = { path = "../ovvc-config" }
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
 ovvc-ipc = { path = "../ovvc-ipc" }

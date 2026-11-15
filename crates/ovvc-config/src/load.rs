@@ -1,9 +1,14 @@
 //! Finding and layering configuration files.
 //!
-//! The load order is fixed: built-in defaults, the system file, the user file,
-//! the active profile (including anything it extends), the environment and
-//! finally explicit command-line overrides. Everything is merged as TOML
-//! tables, so a profile only needs to name the keys it changes.
+//! The load order is fixed: built-in defaults, the system file, every system
+//! drop-in in name order, the user file, the active profile (including anything
+//! it extends), the environment and finally explicit command-line overrides.
+//! Everything is merged as TOML tables, so a profile only needs to name the
+//! keys it changes.
+//!
+//! A version 1 document is migrated to version 2 before deserialisation: the
+//! old single `policy.media.max_bitrate_kbps` becomes the audio cap, a video
+//! cap is derived from the codec list, and `client.theme` stays the preset.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -25,6 +30,8 @@ const MAX_PROFILE_DEPTH: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigPaths {
     pub system: PathBuf,
+    /// Directory of system drop-ins, merged in lexicographic file-name order.
+    pub system_dropins: PathBuf,
     pub user: PathBuf,
     pub profiles: PathBuf,
 }
@@ -49,16 +56,43 @@ impl ConfigPaths {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/etc/ovvc/config.toml"));
 
-        Ok(Self::with_roots(config_dir, system))
+        // `OVVC_SYSTEM_CONFIG_DIR` names the drop-in directory directly, which
+        // is useful when the system file is redirected somewhere unusual.
+        let system_dropins = std::env::var_os("OVVC_SYSTEM_CONFIG_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dropin_dir_for(&system));
+
+        Ok(Self::with_roots_and_dropins(
+            config_dir,
+            system,
+            system_dropins,
+        ))
     }
 
     /// Build the paths for an explicit configuration directory and system
     /// file. Used by tests and by a portable install.
+    ///
+    /// The drop-in directory is derived from the system file's parent, so
+    /// `/etc/ovvc/config.toml` gets `/etc/ovvc/config.d`.
     pub fn with_roots(config_dir: PathBuf, system: PathBuf) -> Self {
+        let dropins = dropin_dir_for(&system);
+        Self::with_roots_and_dropins(config_dir, system, dropins)
+    }
+
+    /// Build the paths for an explicit configuration directory, system file
+    /// and drop-in directory. Used by tests that need to keep the drop-ins
+    /// somewhere they control.
+    pub fn with_roots_and_dropins(
+        config_dir: PathBuf,
+        system: PathBuf,
+        system_dropins: PathBuf,
+    ) -> Self {
         let profiles = config_dir.join("profiles");
         let user = config_dir.join("config.toml");
         Self {
             system,
+            system_dropins,
             user,
             profiles,
         }
@@ -68,6 +102,14 @@ impl ConfigPaths {
     pub fn profile(&self, name: &str) -> PathBuf {
         self.profiles.join(format!("{name}.toml"))
     }
+}
+
+/// The drop-in directory that sits beside a system configuration file.
+fn dropin_dir_for(system: &Path) -> PathBuf {
+    system
+        .parent()
+        .map(|parent| parent.join("config.d"))
+        .unwrap_or_else(|| PathBuf::from("config.d"))
 }
 
 /// Values supplied on the command line, which beat every file and the
@@ -90,6 +132,8 @@ pub struct Overrides {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigLayer {
     System,
+    /// One file from the system drop-in directory.
+    SystemDropin,
     User,
     Profile,
     Explicit,
@@ -144,6 +188,20 @@ pub fn load(paths: &ConfigPaths, overrides: Overrides) -> Result<LoadedConfig> {
     });
     if system_present {
         let value = read_toml(&paths.system)?;
+        merge(&mut merged, value);
+    }
+
+    // System drop-ins sit just above the system file and just below the user
+    // file. Name order is the documented merge order, so an administrator can
+    // number files and reason about the result without reading directory
+    // timestamps.
+    for path in system_dropin_files(&paths.system_dropins)? {
+        sources.push(ConfigSource {
+            path: path.clone(),
+            layer: ConfigLayer::SystemDropin,
+            present: true,
+        });
+        let value = read_toml(&path)?;
         merge(&mut merged, value);
     }
 
@@ -265,18 +323,32 @@ pub fn load(paths: &ConfigPaths, overrides: Overrides) -> Result<LoadedConfig> {
         );
     }
 
-    // Name the most specific file that contributed, so an unknown key or a
-    // wrong type points a user at something they can edit.
-    let origin = sources
-        .iter()
-        .rev()
-        .find(|source| source.present)
-        .map(|source| source.path.clone())
-        .unwrap_or_else(|| paths.user.clone());
-    let config: Config = merged.try_into().map_err(|source| ConfigError::Parse {
-        path: origin,
-        source,
-    })?;
+    // Migrate the merged document before deserialising. A version 1 file is
+    // rewritten in place so the rest of the loader only ever sees version 2.
+    migrate(&mut merged)?;
+
+    // Name every file that contributed, so an unknown key or a wrong type in a
+    // drop-in is not blamed on a correct user file that happened to be the most
+    // specific source. A single source still gets the exact-file error.
+    let present: Vec<&ConfigSource> = sources.iter().filter(|source| source.present).collect();
+    let config: Config = match merged.try_into() {
+        Ok(config) => config,
+        Err(source) => {
+            if present.len() <= 1 {
+                let path = present
+                    .first()
+                    .map(|source| source.path.clone())
+                    .unwrap_or_else(|| paths.user.clone());
+                return Err(ConfigError::Parse { path, source });
+            }
+            let sources = present
+                .iter()
+                .map(|source| source.path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(ConfigError::ParseMerged { sources, source });
+        }
+    };
     config.validate()?;
 
     Ok(LoadedConfig {
@@ -442,6 +514,153 @@ fn read_toml(path: &Path) -> Result<Value> {
     })
 }
 
+/// List the `.toml` files in a drop-in directory, sorted lexicographically by
+/// file name.
+///
+/// A missing directory is not an error, because most installs have no
+/// drop-ins. Entries that are not regular files are skipped: `file_type` does
+/// not follow symlinks, so a symlinked directory (or a symlinked file) is
+/// ignored rather than followed out of the directory. Subdirectories are not
+/// recursed into.
+///
+/// Public so `ovvc config validate` can name the drop-ins it considered before
+/// a merged-document error is reported.
+pub fn system_dropin_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| ConfigError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let file_type = entry.file_type().map_err(|source| ConfigError::Io {
+            path: entry.path(),
+            source,
+        })?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("toml") {
+            continue;
+        }
+        files.push(path);
+    }
+    files.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+    Ok(files)
+}
+
+/// Migrate a raw merged TOML document to the current configuration version.
+///
+/// This runs after every layer has merged and before deserialisation. The
+/// built-in defaults already carry the version 2 keys, so a version 1 document
+/// only needs its old media bitrate renamed and a video cap derived from
+/// whichever codec list won the merge.
+fn migrate(raw: &mut Value) -> Result<()> {
+    // The built-in defaults already carry `version = 2`, so the merged
+    // document's top-level version is 2 even when a user file omits it. Read
+    // the declared version to reject a newer file, but decide whether this is
+    // a version 1 document from the media keys too, otherwise a partial v1
+    // file that names only `max_bitrate_kbps` never reaches the migration.
+    match raw.get("version") {
+        None | Some(Value::Integer(1)) | Some(Value::Integer(2)) => {}
+        Some(Value::Integer(version)) if *version > 2 => {
+            return Err(ConfigError::Invalid(format!(
+                "version: {version} is newer than the supported version 2"
+            )));
+        }
+        Some(Value::Integer(version)) => {
+            return Err(ConfigError::Invalid(format!(
+                "version: unsupported configuration version {version}"
+            )));
+        }
+        Some(_) => {
+            return Err(ConfigError::Invalid(
+                "version: must be an integer".to_string(),
+            ));
+        }
+    }
+
+    let media_version = raw
+        .get("policy")
+        .and_then(|policy| policy.get("media"))
+        .and_then(|media| media.get("version"))
+        .and_then(Value::as_integer);
+    if let Some(version) = media_version
+        && version > 2
+    {
+        return Err(ConfigError::Invalid(format!(
+            "policy.media.version: {version} is newer than the supported version 2"
+        )));
+    }
+    let legacy_media = raw
+        .get("policy")
+        .and_then(|policy| policy.get("media"))
+        .and_then(Value::as_table)
+        .is_some_and(|media| media.contains_key("max_bitrate_kbps"));
+    let is_v1 = matches!(raw.get("version"), Some(Value::Integer(1)))
+        || media_version == Some(1)
+        || legacy_media;
+    if is_v1 {
+        migrate_v1_media(raw);
+    }
+    set_key(raw, &["version"], Value::Integer(2));
+    Ok(())
+}
+
+/// Rewrite the version 1 media bitrate into the split audio and video caps.
+fn migrate_v1_media(raw: &mut Value) {
+    let Some(media) = raw
+        .get_mut("policy")
+        .and_then(|policy| policy.get_mut("media"))
+        .and_then(Value::as_table_mut)
+    else {
+        return;
+    };
+
+    // The old cap was a voice cap, so it becomes the audio cap. Version 1
+    // allowed up to 20000 kbps while the split audio cap tops out at 512, so
+    // clamp it rather than migrating a valid v1 file into an invalid v2 one.
+    if let Some(Value::Integer(old)) = media.remove("max_bitrate_kbps") {
+        media.insert(
+            "max_audio_bitrate_kbps".to_string(),
+            Value::Integer(old.min(512)),
+        );
+    }
+
+    let has_video = media
+        .get("codecs")
+        .and_then(Value::as_array)
+        .map(|codecs| {
+            codecs
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|codec| matches!(codec, "vp8" | "vp9" | "av1" | "h264"))
+        })
+        .unwrap_or(false);
+    media.insert(
+        "max_video_bitrate_kbps".to_string(),
+        Value::Integer(if has_video { 4000 } else { 0 }),
+    );
+    // A canonical v1 file carries `[policy.media] version = 1`. Bump it with
+    // the top-level version, otherwise MediaPolicy::validate rejects the file
+    // that `ovvc config init` itself wrote.
+    media.insert(
+        "version".to_string(),
+        Value::Integer(ovvc_core::POLICY_VERSION as i64),
+    );
+}
+
 /// Deep merge: tables recurse, every other value replaces.
 fn merge(base: &mut Value, overlay: Value) {
     match (base, overlay) {
@@ -601,6 +820,7 @@ mod tests {
         [
             "OVVC_CONFIG_DIR",
             "OVVC_SYSTEM_CONFIG",
+            "OVVC_SYSTEM_CONFIG_DIR",
             "OVVC_PROFILE",
             "OVVC_DATA_DIR",
             "OVVC_SOCKET",
@@ -614,6 +834,7 @@ mod tests {
         _dir: tempfile::TempDir,
         config_dir: PathBuf,
         system: PathBuf,
+        dropins: PathBuf,
     }
 
     impl Fixture {
@@ -621,16 +842,22 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let config_dir = dir.path().join("config");
             let system = dir.path().join("system.toml");
+            let dropins = dir.path().join("dropins");
             fs::create_dir_all(&config_dir).unwrap();
             Self {
                 _dir: dir,
                 config_dir,
                 system,
+                dropins,
             }
         }
 
         fn paths(&self) -> ConfigPaths {
-            ConfigPaths::with_roots(self.config_dir.clone(), self.system.clone())
+            ConfigPaths::with_roots_and_dropins(
+                self.config_dir.clone(),
+                self.system.clone(),
+                self.dropins.clone(),
+            )
         }
 
         fn write_user(&self, text: &str) {
@@ -639,6 +866,11 @@ mod tests {
 
         fn write_system(&self, text: &str) {
             fs::write(&self.system, text).unwrap();
+        }
+
+        fn write_dropin(&self, name: &str, text: &str) {
+            fs::create_dir_all(&self.dropins).unwrap();
+            fs::write(self.dropins.join(name), text).unwrap();
         }
 
         fn write_profile(&self, name: &str, text: &str) {
@@ -829,10 +1061,17 @@ mod tests {
         )
         .unwrap_err();
         match error {
-            ConfigError::Parse { path, .. } => {
-                assert_eq!(path, fixture.config_dir.join("profiles").join("child.toml"))
+            ConfigError::ParseMerged { sources, .. } => {
+                assert!(
+                    sources.contains("child.toml"),
+                    "the child that set the key must be named: {sources}"
+                );
+                assert!(
+                    sources.contains("base.toml"),
+                    "the merged sources are all named: {sources}"
+                );
             }
-            other => panic!("expected Parse naming the child profile, got {other:?}"),
+            other => panic!("expected ParseMerged naming the profiles, got {other:?}"),
         }
     }
 
@@ -947,6 +1186,31 @@ mod tests {
         match error {
             ConfigError::Invalid(message) => assert!(message.contains("audio.frame_ms")),
             other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_dropin_key_error_names_every_contributing_source() {
+        let _lock = env_lock();
+        let _env = clean_env();
+        let fixture = Fixture::new();
+        fixture.write_user("[audio]\nframe_ms = 20\n");
+        fixture.write_dropin("50-bad.toml", "[audio]\nframe_size = 20\n");
+
+        let error = load(&fixture.paths(), Overrides::default()).unwrap_err();
+        match error {
+            ConfigError::ParseMerged { sources, source } => {
+                assert!(
+                    sources.contains("50-bad.toml"),
+                    "the offending drop-in must be named: {sources}"
+                );
+                assert!(
+                    sources.contains("config.toml"),
+                    "every contributor is named rather than blaming one: {sources}"
+                );
+                assert!(source.to_string().contains("frame_size"), "{source}");
+            }
+            other => panic!("expected ParseMerged, got {other:?}"),
         }
     }
 
@@ -1073,6 +1337,18 @@ mod tests {
         );
         assert_eq!(paths.user, PathBuf::from("/tmp/ovvc-test/config.toml"));
         assert_eq!(paths.system, PathBuf::from("/etc/ovvc/config.toml"));
+        assert_eq!(
+            paths.system_dropins,
+            PathBuf::from("/etc/ovvc/config.d"),
+            "the drop-in directory is derived from the system file's parent"
+        );
+
+        let explicit = ConfigPaths::with_roots_and_dropins(
+            PathBuf::from("/tmp/ovvc-test"),
+            PathBuf::from("/etc/ovvc/config.toml"),
+            PathBuf::from("/tmp/ovvc-dropins"),
+        );
+        assert_eq!(explicit.system_dropins, PathBuf::from("/tmp/ovvc-dropins"));
     }
 
     #[test]
@@ -1086,5 +1362,230 @@ mod tests {
         assert_eq!(paths.user, PathBuf::from("/tmp/ovvc-discover/config.toml"));
         assert_eq!(paths.profiles, PathBuf::from("/tmp/ovvc-discover/profiles"));
         assert_eq!(paths.system, PathBuf::from("/tmp/ovvc-system.toml"));
+        assert_eq!(
+            paths.system_dropins,
+            PathBuf::from("/tmp/config.d"),
+            "without an override the drop-ins sit beside the system file"
+        );
+
+        let _dropins = EnvVar::set("OVVC_SYSTEM_CONFIG_DIR", "/tmp/ovvc-dropins");
+        let paths = ConfigPaths::discover().unwrap();
+        assert_eq!(paths.system_dropins, PathBuf::from("/tmp/ovvc-dropins"));
+    }
+
+    #[test]
+    fn a_version_one_document_migrates_to_split_media_caps() {
+        let _lock = env_lock();
+        let _env = clean_env();
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+
+        fixture.write_user(
+            "version = 1\n\
+             [policy.media]\n\
+             codecs = [\"opus\"]\n\
+             max_bitrate_kbps = 128\n",
+        );
+        let loaded = load_default(&paths);
+        assert_eq!(loaded.config.version, 2);
+        assert_eq!(loaded.config.policy.media.version, 2);
+        assert_eq!(loaded.config.policy.media.max_audio_bitrate_kbps, 128);
+        assert_eq!(loaded.config.policy.media.max_video_bitrate_kbps, 0);
+        assert!(!loaded.config.policy.media.video_enabled());
+
+        // With a video codec the old cap still becomes the audio cap, and the
+        // documented standard video cap is filled in.
+        fixture.write_user(
+            "version = 1\n\
+             [policy.media]\n\
+             codecs = [\"opus\", \"vp9\"]\n\
+             max_bitrate_kbps = 256\n",
+        );
+        let loaded = load_default(&paths);
+        assert_eq!(loaded.config.version, 2);
+        assert_eq!(loaded.config.policy.media.max_audio_bitrate_kbps, 256);
+        assert_eq!(loaded.config.policy.media.max_video_bitrate_kbps, 4000);
+        assert!(loaded.config.policy.media.video_enabled());
+
+        // A partial v1 file that names only the old key and no `version`: the
+        // defaults contribute `version = 2`, which used to hide it from the
+        // migration and then fail as an unknown field.
+        fixture.write_user("[policy.media]\nmax_bitrate_kbps = 128\n");
+        let loaded = load_default(&paths);
+        assert_eq!(loaded.config.version, 2);
+        assert_eq!(loaded.config.policy.media.max_audio_bitrate_kbps, 128);
+
+        // A canonical v1 file as `ovvc config init` wrote it: both the
+        // top-level and the media version are 1, and the media version must be
+        // bumped or MediaPolicy::validate refuses it.
+        fixture.write_user(
+            "version = 1\n\
+             profile = \"default\"\n\
+             \n\
+             [daemon]\nnotify = false\ntray = false\nonline = false\n\
+             [audio]\nengine = \"opus\"\nbackend = \"auto\"\nsample_rate = 48000\nframe_ms = 20\nprofile = \"voice-standard\"\nptt_only = false\nplugins = []\n\
+             [policy.media]\nversion = 1\ne2ee = true\ntransport = \"direct\"\ntopology = \"mesh\"\ncodecs = [\"opus\", \"vp9\"]\nmax_bitrate_kbps = 128\nallow_video_over_tor = false\n",
+        );
+        let loaded = load_default(&paths);
+        assert_eq!(loaded.config.version, 2);
+        assert_eq!(loaded.config.policy.media.version, 2);
+        assert_eq!(loaded.config.policy.media.max_audio_bitrate_kbps, 128);
+        assert_eq!(loaded.config.policy.media.max_video_bitrate_kbps, 4000);
+
+        // Version 1 allowed up to 20000 kbps; the split audio cap stops at
+        // 512, so a valid v1 file must not migrate into an invalid v2 one.
+        fixture.write_user("version = 1\n[policy.media]\nmax_bitrate_kbps = 1080\n");
+        let loaded = load_default(&paths);
+        assert_eq!(loaded.config.version, 2);
+        assert_eq!(
+            loaded.config.policy.media.max_audio_bitrate_kbps, 512,
+            "the migrated audio cap is clamped to the v2 ceiling"
+        );
+    }
+
+    #[test]
+    fn a_newer_configuration_version_is_rejected_with_the_version() {
+        let _lock = env_lock();
+        let _env = clean_env();
+        let fixture = Fixture::new();
+        fixture.write_user("version = 3\n");
+
+        let error = load(&fixture.paths(), Overrides::default()).unwrap_err();
+        match error {
+            ConfigError::Invalid(message) => {
+                assert!(message.contains("version"), "{message}");
+                assert!(message.contains('3'), "{message}");
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn system_dropins_merge_in_name_order_and_the_user_file_wins() {
+        let _lock = env_lock();
+        let _env = clean_env();
+        let fixture = Fixture::new();
+        fixture.write_dropin("10-low.toml", "[audio]\nframe_ms = 10\n");
+        fixture.write_dropin("20-high.toml", "[audio]\nframe_ms = 40\n");
+        fixture.write_user("[audio]\nframe_ms = 20\n");
+        let paths = fixture.paths();
+
+        let loaded = load_default(&paths);
+        assert_eq!(
+            loaded.config.audio.frame_ms, 20,
+            "the user file beats every drop-in"
+        );
+
+        fs::remove_file(fixture.config_dir.join("config.toml")).unwrap();
+        let loaded = load_default(&paths);
+        assert_eq!(
+            loaded.config.audio.frame_ms, 40,
+            "later file names win within the drop-in layer"
+        );
+
+        let dropins: Vec<_> = loaded
+            .sources
+            .iter()
+            .filter(|source| source.layer == ConfigLayer::SystemDropin)
+            .collect();
+        assert_eq!(dropins.len(), 2);
+        assert!(dropins.iter().all(|source| source.present));
+        assert!(dropins[0].path.ends_with("10-low.toml"));
+        assert!(dropins[1].path.ends_with("20-high.toml"));
+    }
+
+    #[test]
+    fn a_missing_dropin_directory_is_not_an_error() {
+        let _lock = env_lock();
+        let _env = clean_env();
+        let fixture = Fixture::new();
+        assert!(!fixture.dropins.exists());
+
+        let loaded = load_default(&fixture.paths());
+        assert_eq!(loaded.config, Config::default());
+        assert!(
+            !loaded
+                .sources
+                .iter()
+                .any(|source| source.layer == ConfigLayer::SystemDropin)
+        );
+    }
+
+    #[test]
+    fn a_dropin_entry_that_is_not_a_toml_file_is_ignored() {
+        let _lock = env_lock();
+        let _env = clean_env();
+        let fixture = Fixture::new();
+        fixture.write_dropin("README", "[audio]\nframe_ms = 40\n");
+        fixture.write_dropin("notes.txt", "[audio]\nframe_ms = 40\n");
+        fs::create_dir_all(fixture.dropins.join("nested")).unwrap();
+        fs::write(
+            fixture.dropins.join("nested").join("inner.toml"),
+            "[audio]\nframe_ms = 40\n",
+        )
+        .unwrap();
+
+        let loaded = load_default(&fixture.paths());
+        assert_eq!(loaded.config.audio.frame_ms, 20);
+        assert!(
+            !loaded
+                .sources
+                .iter()
+                .any(|source| source.layer == ConfigLayer::SystemDropin)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_dropin_entry_is_not_followed() {
+        let _lock = env_lock();
+        let _env = clean_env();
+        let fixture = Fixture::new();
+        let outside = fixture._dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        // A version 3 file would fail the load if the symlinked directory were
+        // followed, so a successful load proves it was skipped.
+        fs::write(outside.join("newer.toml"), "version = 3\n").unwrap();
+        fs::create_dir_all(&fixture.dropins).unwrap();
+        std::os::unix::fs::symlink(&outside, fixture.dropins.join("linked")).unwrap();
+
+        let loaded = load_default(&fixture.paths());
+        assert_eq!(loaded.config, Config::default());
+    }
+
+    #[test]
+    fn theme_file_validates_and_appears_in_the_diff() {
+        let _lock = env_lock();
+        let _env = clean_env();
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+
+        fixture.write_user(
+            "[client]\n\
+             theme = \"phosphor\"\n\
+             theme_file = \"/tmp/custom-theme.toml\"\n",
+        );
+        let loaded = load_default(&paths);
+        assert_eq!(loaded.config.client.theme.as_deref(), Some("phosphor"));
+        assert_eq!(
+            loaded.config.client.theme_file,
+            Some(PathBuf::from("/tmp/custom-theme.toml"))
+        );
+        let diff = loaded.diff();
+        assert_eq!(
+            diff.get("client.theme").map(String::as_str),
+            Some("phosphor")
+        );
+        assert_eq!(
+            diff.get("client.theme_file").map(String::as_str),
+            Some("/tmp/custom-theme.toml")
+        );
+
+        fixture.write_user("[client]\ntheme_file = \"\"\n");
+        let error = load(&paths, Overrides::default()).unwrap_err();
+        match error {
+            ConfigError::Invalid(message) => assert!(message.contains("client.theme_file")),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
     }
 }

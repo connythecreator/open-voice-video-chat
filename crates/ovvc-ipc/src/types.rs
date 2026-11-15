@@ -3,13 +3,26 @@ use std::collections::HashMap;
 use ovvc_control::{ControlFrame, ControlSnapshot, SessionId};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
-    ChannelView, DirectConversation, EventId, EventPage, GuildId, GuildMeta, Invite,
-    MAX_ATTACHMENT_BYTES, MemberInfo, MemberProfile, SignedEvent, SyncCursor,
+    ChannelView, ClientPolicyFloor, DirectConversation, EventId, EventPage, GuildId, GuildMeta,
+    GuildPolicy, Invite, MAX_ATTACHMENT_BYTES, MemberInfo, MemberProfile, SignedEvent, SyncCursor,
 };
 use serde::{Deserialize, Serialize};
 
-/// Bumped whenever a frame's meaning changes. A daemon and a client that
-/// disagree refuse the handshake instead of misreading a request.
+/// The protocol version exchanged in `Hello` and `Welcome`, as `major.minor`.
+///
+/// The flat `IPC_VERSION` counter reached 9. Version 1.0 is the first handshake
+/// where both ends exchange capability lists, a `Rejected` frame exists, and
+/// the daemon advertises a per-connection frame cap. Carrying a tagged pair
+/// instead of continuing the flat counter is what lets an old daemon see an
+/// unknown shape and refuse it, and lets a 1.x client and a 1.y daemon keep
+/// talking when only additive frames changed, because compatibility is decided
+/// on the major number alone.
+pub const IPC_PROTOCOL: &str = "1.0";
+/// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 1.0
+/// is 10.
+///
+/// A daemon and a client that disagree on the major refuse the handshake
+/// instead of misreading a request.
 ///
 /// 2: `HistoryBefore` and `Reply::HistoryPage` were added.
 /// 3: `DaemonEvent::Notification` and `NotificationReason` were added.
@@ -29,40 +42,215 @@ use serde::{Deserialize, Serialize};
 /// 9: call audio counters (`VoiceAudio`) and the `VoiceAudioStats` payload,
 ///    plus the `Reply::VoiceAudio` and `DaemonEvent::VoiceAudio` variants,
 ///    were added.
-pub const IPC_VERSION: u16 = 9;
+/// 10: protocol 1.0. `Hello`/`Welcome` carry a `protocol` string and
+///    capability lists, `Welcome` advertises `max_frame_bytes`, `Rejected`
+///    was added, and `Op::Policy`/`Reply::Policy` expose the guild policy
+///    read model. The flat counter is not continued because an old daemon
+///    must refuse the new `Hello` rather than parse its capabilities as the
+///    version-9 fields.
+pub const IPC_VERSION: u16 = 10;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
 pub const MAX_FRAME_BYTES: usize = MAX_ATTACHMENT_BYTES as usize + 1024 * 1024;
+/// The largest frame either end may accept before the handshake completes.
+///
+/// An unauthenticated peer on the socket could otherwise announce a huge frame
+/// and make the daemon allocate it. `Hello`, `Welcome` and `Rejected` are all
+/// far below this, so the handshake is read with the small cap and only the
+/// post-handshake reader uses [`MAX_FRAME_BYTES`].
+pub const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
 pub const EVENT_CHANNEL_CAPACITY: usize = 512;
 pub const CLIENT_NAME: &str = "ovvc-client";
 
+// The capability registry is closed: both ends only advertise these names, and
+// an unknown string in a handshake is a peer bug rather than a negotiation
+// point. Adding a capability is a protocol change and belongs with a minor
+// bump, because an old peer that does not know the name must not assume it.
+
+/// Voice signalling: join, leave, roster and call state.
+pub const CAP_VOICE: &str = "voice";
+/// Local audio engine counters for an active call.
+pub const CAP_VOICE_AUDIO: &str = "voice-audio";
+/// Control sessions and snapshots.
+pub const CAP_CONTROL: &str = "control";
+/// Presence status.
+pub const CAP_PRESENCE: &str = "presence";
+/// Typing indicators.
+pub const CAP_TYPING: &str = "typing";
+/// Direct conversations.
+pub const CAP_DM: &str = "dm";
+/// Attachment upload, fetch and caching.
+pub const CAP_ATTACHMENTS: &str = "attachments";
+/// Notification settings and notification events.
+pub const CAP_NOTIFICATIONS: &str = "notifications";
+/// The guild policy read model.
+pub const CAP_POLICY: &str = "policy";
+/// A frontend can apply a theme or colour scheme.
+pub const CAP_THEME: &str = "theme";
+
+/// Everything this build's daemon can serve.
+pub const DAEMON_CAPABILITIES: &[&str] = &[
+    CAP_VOICE,
+    CAP_VOICE_AUDIO,
+    CAP_CONTROL,
+    CAP_PRESENCE,
+    CAP_TYPING,
+    CAP_DM,
+    CAP_ATTACHMENTS,
+    CAP_NOTIFICATIONS,
+    CAP_POLICY,
+];
+
+/// Everything this build's client can render, including capabilities only a
+/// frontend has an opinion about, such as `theme`.
+///
+/// Voice and voice-audio are listed because the daemon gates those event
+/// classes on this list; a frontend that cannot show a call can send its own
+/// narrower `Hello` with [`Hello::with_capabilities`].
+pub const CLIENT_CAPABILITIES: &[&str] = &[
+    CAP_VOICE,
+    CAP_VOICE_AUDIO,
+    CAP_CONTROL,
+    CAP_PRESENCE,
+    CAP_TYPING,
+    CAP_DM,
+    CAP_ATTACHMENTS,
+    CAP_NOTIFICATIONS,
+    CAP_POLICY,
+    CAP_THEME,
+];
+
+/// The major number of a `major.minor` protocol string, `None` when it is not
+/// exactly two dot-separated decimal numbers.
+///
+/// Only the major decides wire compatibility. A minor difference is additive
+/// and is left to the capability lists to settle.
+pub fn protocol_major(protocol: &str) -> Option<u32> {
+    let (major, minor) = protocol.split_once('.')?;
+    if major.is_empty()
+        || minor.is_empty()
+        || minor.contains('.')
+        || !major.bytes().all(|byte| byte.is_ascii_digit())
+        || !minor.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let major = major.parse().ok()?;
+    minor.parse::<u32>().ok()?;
+    Some(major)
+}
+
+/// True when every name in `required` appears in `have`.
+///
+/// The names are compared exactly. An empty `required` is satisfied by any
+/// list, including an empty one.
+pub fn capabilities_ok(have: &[String], required: &[&str]) -> bool {
+    required
+        .iter()
+        .all(|needed| have.iter().any(|capability| capability == needed))
+}
+
+/// Names in `advertised` that are not in the closed `registry`.
+///
+/// A typo such as `voice_audio` would otherwise be silently ignored by
+/// [`capabilities_ok`], so a peer would stop receiving the events it expects
+/// with no error on either side.
+pub fn unknown_capabilities<'a>(advertised: &'a [String], registry: &[&str]) -> Vec<&'a str> {
+    advertised
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !registry.contains(name))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
-    pub version: u16,
+    /// `major.minor`, for example [`IPC_PROTOCOL`].
+    pub protocol: String,
     pub client_name: String,
     pub client_version: String,
+    /// Names drawn from the closed registry; see [`CAP_VOICE`] and friends.
+    pub capabilities: Vec<String>,
 }
 
 impl Hello {
+    /// A hello advertising [`CLIENT_CAPABILITIES`].
     pub fn new(client_name: impl Into<String>) -> Self {
+        Self::with_capabilities(client_name, CLIENT_CAPABILITIES)
+    }
+
+    /// A hello advertising exactly `capabilities`.
+    pub fn with_capabilities(client_name: impl Into<String>, capabilities: &[&str]) -> Self {
         Self {
-            version: IPC_VERSION,
+            protocol: IPC_PROTOCOL.to_string(),
             client_name: client_name.into(),
             client_version: env!("CARGO_PKG_VERSION").to_string(),
+            capabilities: capabilities
+                .iter()
+                .map(|capability| (*capability).to_string())
+                .collect(),
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Welcome {
-    pub version: u16,
+    /// `major.minor`, for example [`IPC_PROTOCOL`].
+    pub protocol: String,
     pub daemon_version: String,
+    /// Names drawn from the closed registry; see [`DAEMON_CAPABILITIES`].
+    pub capabilities: Vec<String>,
+    /// The largest frame this daemon will accept or send after the handshake.
+    /// A client must validate it before it trusts the connection.
+    pub max_frame_bytes: u32,
     pub author_id: AuthorId,
     pub public_key_hex: String,
     pub peer_id: Option<String>,
     pub data_dir: String,
     pub socket: String,
+}
+
+impl Welcome {
+    /// The welcome this build's daemon sends.
+    pub fn for_daemon(
+        daemon_version: impl Into<String>,
+        author_id: AuthorId,
+        public_key_hex: impl Into<String>,
+        peer_id: Option<String>,
+        data_dir: impl Into<String>,
+        socket: impl Into<String>,
+    ) -> Self {
+        Self {
+            protocol: IPC_PROTOCOL.to_string(),
+            daemon_version: daemon_version.into(),
+            capabilities: DAEMON_CAPABILITIES
+                .iter()
+                .map(|capability| (*capability).to_string())
+                .collect(),
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            author_id,
+            public_key_hex: public_key_hex.into(),
+            peer_id,
+            data_dir: data_dir.into(),
+            socket: socket.into(),
+        }
+    }
+}
+
+/// A guild's policy as the daemon resolved it for this member.
+///
+/// `guild` is what the guild published, `client_floor` is this member's local
+/// minimum, and `effective` is `guild.with_client_floor(&client_floor)`, the
+/// policy actually in force. `raised_by_client` names the axes the floor
+/// raised, so a frontend can say why an operation is stricter than the guild
+/// alone would require. It is empty when the floor changed nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyView {
+    pub guild: GuildPolicy,
+    pub client_floor: ClientPolicyFloor,
+    pub effective: GuildPolicy,
+    pub raised_by_client: Vec<String>,
 }
 
 /// Network settings for one guild. Multiaddrs stay strings on this boundary so
@@ -408,6 +596,11 @@ pub enum Op {
         guild_id: GuildId,
         channel_id: ChannelId,
     },
+    /// Read the guild's durable policy together with the local client floor
+    /// and the effective policy they resolve to.
+    Policy {
+        guild_id: GuildId,
+    },
     ShutdownDaemon,
 }
 
@@ -452,6 +645,8 @@ pub enum Reply {
     Member(MemberProfile),
     /// Direct conversations, newest first.
     DirectMessages(Vec<DirectConversation>),
+    /// The guild policy read model for one guild.
+    Policy(PolicyView),
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -572,6 +767,14 @@ pub enum DaemonEvent {
 pub enum Frame {
     Hello(Hello),
     Welcome(Welcome),
+    /// The daemon refused the handshake. It names the protocol it was
+    /// answering and gives a human-readable reason, then closes the
+    /// connection, so a client records this as the connection error instead of
+    /// retrying against a daemon it cannot talk to.
+    Rejected {
+        protocol: String,
+        reason: String,
+    },
     Request {
         id: u64,
         op: Op,
@@ -674,8 +877,19 @@ impl From<ovvc_core::CoreError> for IpcError {
 pub struct ConnectionState {
     pub connected: bool,
     pub daemon: Option<Welcome>,
+    /// The daemon's advertised capability names, empty until a handshake
+    /// completes. Kept here as well as in `daemon` so a caller can check
+    /// support without unwrapping the welcome.
+    pub capabilities: Vec<String>,
+    /// The daemon's advertised frame cap, `0` until a handshake completes.
+    pub max_frame_bytes: u32,
     pub last_error: Option<String>,
     pub reconnect_attempts: u32,
+    /// The daemon gave a definitive answer that retrying this process cannot
+    /// change, such as a rejected handshake or a protocol major mismatch.
+    /// `wait_connected` fails immediately with `last_error` instead of waiting
+    /// for the timeout, and the supervisor stops reconnecting.
+    pub terminal: bool,
 }
 
 #[cfg(test)]
@@ -691,11 +905,117 @@ mod tests {
     }
 
     #[test]
+    fn unknown_capability_names_are_reported() {
+        let hello = Hello::with_capabilities("tui", &[CAP_VOICE, CAP_POLICY]);
+        assert!(unknown_capabilities(&hello.capabilities, CLIENT_CAPABILITIES).is_empty());
+
+        let typo = Hello::with_capabilities("tui", &["voice_audio"]);
+        assert_eq!(
+            unknown_capabilities(&typo.capabilities, CLIENT_CAPABILITIES),
+            vec!["voice_audio"]
+        );
+    }
+
+    #[test]
     fn hello_carries_the_protocol_and_package_versions() {
         let hello = Hello::new("frontend");
-        assert_eq!(hello.version, IPC_VERSION);
+        assert_eq!(hello.protocol, IPC_PROTOCOL);
         assert_eq!(hello.client_name, "frontend");
         assert_eq!(hello.client_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            hello.capabilities,
+            CLIENT_CAPABILITIES
+                .iter()
+                .map(|capability| (*capability).to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn hello_capabilities_can_be_narrowed() {
+        let hello = Hello::with_capabilities("headless", &[CAP_POLICY, CAP_DM]);
+        assert_eq!(hello.protocol, IPC_PROTOCOL);
+        assert_eq!(hello.capabilities, vec![CAP_POLICY, CAP_DM]);
+    }
+
+    #[test]
+    fn welcome_for_daemon_advertises_the_registry_and_frame_cap() {
+        let welcome = Welcome::for_daemon(
+            "0.1.0",
+            AuthorId([7u8; 32]),
+            "00",
+            None,
+            "/tmp/ovvc",
+            "/tmp/ovvc/daemon.sock",
+        );
+        assert_eq!(welcome.protocol, IPC_PROTOCOL);
+        assert_eq!(
+            welcome.capabilities,
+            DAEMON_CAPABILITIES
+                .iter()
+                .map(|capability| (*capability).to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(welcome.max_frame_bytes as usize, MAX_FRAME_BYTES);
+        assert!(welcome.max_frame_bytes > MAX_HANDSHAKE_BYTES as u32);
+    }
+
+    #[test]
+    fn protocol_major_accepts_a_tagged_pair_only() {
+        assert_eq!(protocol_major("1.0"), Some(1));
+        assert_eq!(protocol_major("1.7"), Some(1));
+        assert_eq!(protocol_major("2.0"), Some(2));
+        assert_eq!(protocol_major("1"), None);
+        assert_eq!(protocol_major("1."), None);
+        assert_eq!(protocol_major(".0"), None);
+        assert_eq!(protocol_major("1.0.1"), None);
+        assert_eq!(protocol_major("one.zero"), None);
+        assert_eq!(protocol_major("+1.0"), None);
+        assert_eq!(protocol_major("1.-0"), None);
+        assert_eq!(protocol_major(""), None);
+    }
+
+    #[test]
+    fn capability_checks_require_every_named_capability() {
+        let have = vec![CAP_POLICY.to_string(), CAP_DM.to_string()];
+        assert!(capabilities_ok(&have, &[CAP_POLICY]));
+        assert!(capabilities_ok(&have, &[CAP_POLICY, CAP_DM]));
+        assert!(capabilities_ok(&have, &[]));
+        assert!(!capabilities_ok(&have, &[CAP_VOICE]));
+        assert!(!capabilities_ok(&[], &[CAP_POLICY]));
+        // Exact matching: a prefix is not the capability.
+        assert!(!capabilities_ok(&have, &["pol"]));
+    }
+
+    #[test]
+    fn the_policy_read_model_roundtrips_with_its_ops() {
+        let guild = GuildPolicy::standard();
+        let client_floor = ClientPolicyFloor {
+            transport: Some(ovvc_core::TransportPolicy::Tor),
+            ..ClientPolicyFloor::default()
+        };
+        let view = PolicyView {
+            effective: guild.with_client_floor(&client_floor),
+            guild,
+            client_floor,
+            raised_by_client: vec!["transport".to_string()],
+        };
+        assert_eq!(roundtrip(&view), view);
+        assert_eq!(roundtrip(&Reply::Policy(view.clone())), Reply::Policy(view));
+
+        let op = Op::Policy {
+            guild_id: GuildId([4u8; 32]),
+        };
+        assert_eq!(roundtrip(&op), op);
+    }
+
+    #[test]
+    fn a_rejected_handshake_roundtrips() {
+        let frame = Frame::Rejected {
+            protocol: "1.0".to_string(),
+            reason: "missing capability policy".to_string(),
+        };
+        assert_eq!(roundtrip(&frame), frame);
     }
 
     #[test]
@@ -759,6 +1079,8 @@ mod tests {
         let state = ConnectionState::default();
         assert!(!state.connected);
         assert!(state.daemon.is_none());
+        assert!(state.capabilities.is_empty());
+        assert_eq!(state.max_frame_bytes, 0);
         assert!(state.last_error.is_none());
         assert_eq!(state.reconnect_attempts, 0);
     }

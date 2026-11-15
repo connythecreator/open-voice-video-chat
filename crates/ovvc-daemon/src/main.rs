@@ -21,8 +21,10 @@ use ovvc_client::Client;
 use ovvc_config::{ConfigPaths, LoadedConfig, Overrides, load};
 use ovvc_ipc::server::{bind_socket, peer_uid_allowed, remove_socket};
 use ovvc_ipc::{
-    DaemonEvent, DaemonInfo, Frame, Hello, IPC_VERSION, Op, Welcome, default_data_dir,
-    default_socket_path, read_frame, remove_daemon_info, write_daemon_info, write_frame,
+    CAP_VOICE, CAP_VOICE_AUDIO, CLIENT_CAPABILITIES, DaemonEvent, DaemonInfo, Frame, IPC_PROTOCOL,
+    MAX_HANDSHAKE_BYTES, Op, Welcome, capabilities_ok, default_data_dir, default_socket_path,
+    protocol_major, read_frame, read_frame_limited, remove_daemon_info, unknown_capabilities,
+    write_daemon_info, write_frame, write_frame_limited,
 };
 use tokio::net::UnixStream;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -409,20 +411,58 @@ async fn accept_loop(
 async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Result<()> {
     let (mut reader, mut writer) = stream.into_split();
 
-    let hello = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader))
-        .await
-        .context("waiting for Hello")??;
-    let Frame::Hello(Hello { version, .. }) = hello else {
-        anyhow::bail!("first frame was not Hello");
+    // The handshake is read under the small pre-auth cap: an unauthenticated
+    // peer must not be able to make the daemon allocate a post-handshake frame
+    // before it has proved which protocol it speaks.
+    let first = match timeout(
+        HANDSHAKE_TIMEOUT,
+        read_frame_limited(&mut reader, MAX_HANDSHAKE_BYTES),
+    )
+    .await
+    {
+        Ok(result) => result.context("reading Hello")?,
+        Err(_) => anyhow::bail!("timed out waiting for Hello"),
     };
-    if version != IPC_VERSION {
-        anyhow::bail!("client speaks IPC version {version}, daemon speaks {IPC_VERSION}");
+    let hello = match first {
+        Frame::Hello(hello) => hello,
+        _ => {
+            reject_handshake(&mut writer, "first frame was not Hello").await?;
+            return Ok(());
+        }
+    };
+    if protocol_major(&hello.protocol) != protocol_major(IPC_PROTOCOL) {
+        let reason = match protocol_major(&hello.protocol) {
+            Some(major) => {
+                format!("client speaks IPC protocol major {major}, daemon speaks {IPC_PROTOCOL}")
+            }
+            None => format!(
+                "client sent a protocol string that is not major.minor, daemon speaks {IPC_PROTOCOL}"
+            ),
+        };
+        reject_handshake(&mut writer, reason).await?;
+        return Ok(());
     }
+    // The registry is closed: an unknown name is almost always a typo, and
+    // silently ignoring it would suppress the events the client asked for.
+    let unknown = unknown_capabilities(&hello.capabilities, CLIENT_CAPABILITIES);
+    if !unknown.is_empty() {
+        reject_handshake(
+            &mut writer,
+            format!("unknown client capabilities: {}", unknown.join(", ")),
+        )
+        .await?;
+        return Ok(());
+    }
+    let client_capabilities = hello.capabilities;
 
     let welcome = make_welcome(&daemon);
-    write_frame(&mut writer, &Frame::Welcome(welcome))
-        .await
-        .context("sending Welcome")?;
+    write_frame_limited(
+        &mut writer,
+        &Frame::Welcome(welcome),
+        MAX_HANDSHAKE_BYTES,
+    )
+    .await
+    .context("sending Welcome")?;
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Frame>(WRITE_QUEUE);
     let writer_task = tokio::spawn(async move {
@@ -439,6 +479,13 @@ async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Re
         loop {
             match events.recv().await {
                 Ok(event) => {
+                    // A peer that did not advertise a capability cannot use
+                    // those events, and old frontends should not receive a
+                    // frame shape they never negotiated. Everything else is
+                    // still best-effort fanout.
+                    if !event_allowed(&event, &client_capabilities) {
+                        continue;
+                    }
                     if event_tx.send(Frame::Event(event)).await.is_err() {
                         return;
                     }
@@ -475,6 +522,7 @@ async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Re
             Frame::Goodbye => break,
             Frame::Hello(_)
             | Frame::Welcome(_)
+            | Frame::Rejected { .. }
             | Frame::Response { .. }
             | Frame::Event(_)
             | Frame::Pong(_) => {
@@ -494,6 +542,37 @@ async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Re
 }
 
 #[cfg(unix)]
+async fn reject_handshake(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    reason: impl Into<String>,
+) -> anyhow::Result<()> {
+    write_frame_limited(
+        writer,
+        &Frame::Rejected {
+            protocol: IPC_PROTOCOL.to_string(),
+            reason: reason.into(),
+        },
+        MAX_HANDSHAKE_BYTES,
+    )
+    .await
+    .context("sending Rejected")?;
+    Ok(())
+}
+
+/// Whether a peer that advertised `capabilities` should see `event`.
+///
+/// Only the two voice event classes are gated for now. The older event kinds
+/// predate the capability registry, so they keep flowing to every frontend
+/// rather than making an older client silently lose messages.
+fn event_allowed(event: &DaemonEvent, capabilities: &[String]) -> bool {
+    match event {
+        DaemonEvent::Voice { .. } => capabilities_ok(capabilities, &[CAP_VOICE]),
+        DaemonEvent::VoiceAudio { .. } => capabilities_ok(capabilities, &[CAP_VOICE_AUDIO]),
+        _ => true,
+    }
+}
+
+#[cfg(unix)]
 fn make_welcome(daemon: &Daemon) -> Welcome {
     let peer_id = daemon
         .client
@@ -502,13 +581,12 @@ fn make_welcome(daemon: &Daemon) -> Welcome {
         .into_iter()
         .find_map(|guild| daemon.client.peer_id(guild.id))
         .map(|peer| peer.to_string());
-    Welcome {
-        version: IPC_VERSION,
-        daemon_version: env!("CARGO_PKG_VERSION").to_string(),
-        author_id: daemon.client.author_id(),
-        public_key_hex: daemon.client.identity().public_key_hex(),
+    Welcome::for_daemon(
+        env!("CARGO_PKG_VERSION"),
+        daemon.client.author_id(),
+        daemon.client.identity().public_key_hex(),
         peer_id,
-        data_dir: daemon.data_dir.display().to_string(),
-        socket: daemon.socket.display().to_string(),
-    }
+        daemon.data_dir.display().to_string(),
+        daemon.socket.display().to_string(),
+    )
 }

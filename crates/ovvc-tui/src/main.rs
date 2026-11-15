@@ -89,10 +89,38 @@ fn default_data_dir() -> Result<PathBuf> {
         .context("could not determine the platform data directory")
 }
 
+/// Read the client presentation settings, which choose the theme.
+///
+/// A configuration problem is not fatal for a terminal frontend: it prints a
+/// warning and the theme falls back to `theme.toml` or the built-in palette.
+fn load_client_config(cli: &Cli) -> Option<ovvc_config::ClientConfig> {
+    let paths = match ovvc_config::ConfigPaths::discover() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("ovvc-tui: locating configuration: {error} (using theme.toml)");
+            return None;
+        }
+    };
+    let overrides = ovvc_config::Overrides {
+        config: cli.config.clone(),
+        profile: cli.profile.clone(),
+        ..ovvc_config::Overrides::default()
+    };
+    match ovvc_config::load(&paths, overrides) {
+        Ok(loaded) => Some(loaded.config.client),
+        Err(error) => {
+            eprintln!("ovvc-tui: configuration: {error} (using theme.toml)");
+            None
+        }
+    }
+}
+
 async fn run(cli: Cli, data_dir: PathBuf) -> Result<()> {
-    // The palette is shared with the GUI, so a `theme.toml` or `OVVC_THEME`
-    // restyles both frontends from one file.
-    theme::install(theme::load());
+    // The palette is shared with the GUI. `client.theme_file` and
+    // `client.theme` from the layered configuration win, and otherwise a
+    // `theme.toml` or `OVVC_THEME` restyles both frontends from one file.
+    let client_config = load_client_config(&cli);
+    theme::install(theme::load_configured(client_config.as_ref()));
 
     // The daemon owns the store; the TUI only ever talks to it over the
     // socket. It is started on demand when nothing is listening.

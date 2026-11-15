@@ -17,7 +17,7 @@ use ovvc_core::{
 };
 use ovvc_ipc::{
     ConnectionState, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError,
-    NotificationReason, Op, PeerSnapshot, Reply, SearchHit, VoiceAudioStats,
+    NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit, VoiceAudioStats,
 };
 
 /// Which request a reply belongs to. The daemon allows several requests in
@@ -104,6 +104,8 @@ pub enum RequestTag {
     SetPresence,
     NotificationSettings,
     SetNotificationSettings,
+    /// The selected guild's policy read model.
+    Policy(GuildId),
     Shutdown,
     Other,
 }
@@ -390,15 +392,17 @@ pub enum SettingsTab {
     Profile,
     Notifications,
     Appearance,
+    Policy,
     Network,
     About,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 6] = [
         SettingsTab::Profile,
         SettingsTab::Notifications,
         SettingsTab::Appearance,
+        SettingsTab::Policy,
         SettingsTab::Network,
         SettingsTab::About,
     ];
@@ -408,6 +412,7 @@ impl SettingsTab {
             SettingsTab::Profile => "profile",
             SettingsTab::Notifications => "notifications",
             SettingsTab::Appearance => "appearance",
+            SettingsTab::Policy => "policy",
             SettingsTab::Network => "network",
             SettingsTab::About => "about",
         }
@@ -601,6 +606,9 @@ pub struct AppState {
     pub voice: VoiceUi,
     pub session_id: Option<SessionId>,
     pub connection: Option<ConnectionStateDto>,
+    /// The selected guild's policy read model, once the daemon has answered.
+    /// `None` while a guild is selected but its policy has not arrived.
+    pub policy: Option<PolicyView>,
     /// The guild the daemon last reported as networked, kept across a guild
     /// switch. The snapshot itself is cleared when another guild is selected,
     /// and taking that guild offline on the way to the new one needs this.
@@ -1227,6 +1235,7 @@ impl AppState {
                 });
                 if keep.is_none() {
                     self.selected_guild = guilds.first().map(|guild| guild.id);
+                    self.policy = None;
                     self.voice.clear_all();
                     self.channels.clear();
                     self.members.clear();
@@ -1282,6 +1291,11 @@ impl AppState {
             (RequestTag::NotificationSettings, Reply::NotificationSettings(settings)) => {
                 self.notification_settings = settings;
                 self.sync_quiet_fields();
+            }
+            (RequestTag::Policy(guild_id), Reply::Policy(view)) => {
+                if self.selected_guild == Some(guild_id) {
+                    self.policy = Some(view);
+                }
             }
             (RequestTag::Members(guild_id), Reply::Members(members)) => {
                 if self.selected_guild == Some(guild_id) {
@@ -1372,6 +1386,7 @@ impl AppState {
                     self.guilds.push(guild.clone());
                 }
                 self.selected_guild = Some(guild.id);
+                self.policy = None;
                 self.channels.clear();
                 self.selected_channel = None;
                 self.events.clear();
@@ -1411,6 +1426,7 @@ impl AppState {
                     self.guilds.push(guild.clone());
                 }
                 self.selected_guild = Some(guild.id);
+                self.policy = None;
                 self.channels.clear();
                 self.selected_channel = None;
                 self.reset_history_window();
@@ -2245,6 +2261,7 @@ impl AppState {
         self.control = None;
         self.session_id = None;
         self.connection = None;
+        self.policy = None;
         self.connect_requested = None;
         self.presence_sent_at_ms = 0;
         self.presence.clear();
@@ -2519,6 +2536,55 @@ mod tests {
             kind: ChannelKind::Text,
             parent: None,
         }
+    }
+
+    #[test]
+    fn changing_guild_outside_select_guild_drops_the_policy_cache() {
+        let mut state = AppState::new();
+        state.selected_guild = Some(GuildId([1; 32]));
+        fn standard_view() -> PolicyView {
+            let standard = ovvc_core::GuildPolicy::standard();
+            PolicyView {
+                guild: standard.clone(),
+                client_floor: ovvc_core::ClientPolicyFloor::default(),
+                effective: standard,
+                raised_by_client: Vec::new(),
+            }
+        }
+
+        state.policy = Some(standard_view());
+        let mut created = guild();
+        created.id = GuildId([2; 32]);
+        state.apply_reply(
+            RequestTag::CreateGuild,
+            Ok(Reply::GuildCreated(created.clone())),
+        );
+        assert_eq!(state.selected_guild, Some(created.id));
+        assert!(
+            state.policy.is_none(),
+            "creating a guild must drop the previous guild's policy"
+        );
+
+        state.policy = Some(standard_view());
+        let mut joined = guild();
+        joined.id = GuildId([3; 32]);
+        state.apply_reply(
+            RequestTag::JoinGuild,
+            Ok(Reply::Guild(Some(joined.clone()))),
+        );
+        assert_eq!(state.selected_guild, Some(joined.id));
+        assert!(
+            state.policy.is_none(),
+            "joining a guild must drop the previous guild's policy"
+        );
+
+        state.policy = Some(standard_view());
+        state.apply_reply(RequestTag::Guilds, Ok(Reply::Guilds(Vec::new())));
+        assert_eq!(state.selected_guild, None);
+        assert!(
+            state.policy.is_none(),
+            "the guild-list fallback must drop the policy too"
+        );
     }
 
     #[test]
