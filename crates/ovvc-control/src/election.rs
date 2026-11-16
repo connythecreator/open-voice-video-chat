@@ -179,9 +179,6 @@ const HEALTH_RTT_MARGIN_MS: u32 = 100;
 const HEALTH_LOSS_MARGIN_PCT: u8 = 5;
 const HEALTH_FAILURE_MARGIN: u8 = 2;
 
-/// Failure bucket width. A hub may report up to `health_failures` failures and
-/// keep serving, so ranking should not move the role for fewer than that.
-const FAILURE_RANK_BUCKET: u8 = 4;
 /// Bandwidth bucket width, in kbps.
 ///
 /// The sampler reports what the daemon is currently sending, not a link
@@ -224,17 +221,15 @@ impl Ord for Priority {
                 rank_bucket_u32(other.rtt_ms, RTT_RANK_BUCKET_MS)
                     .cmp(&rank_bucket_u32(self.rtt_ms, RTT_RANK_BUCKET_MS)),
             )
-            // CPU load and memory are eligibility and health floors, not
-            // ranking fields. Every daemon samples the host at a different
-            // phase, and on a shared or loaded host the same sustained load
-            // can differ by tens of points between two samples. Ranking on
-            // that makes whichever read a quiet window pre-empt a healthy hub
-            // on every tick. A genuinely overloaded peer is removed by the
-            // eligibility and sustained-health rules instead.
-            .then(
-                rank_bucket(other.recent_failures, FAILURE_RANK_BUCKET)
-                    .cmp(&rank_bucket(self.recent_failures, FAILURE_RANK_BUCKET)),
-            )
+            // CPU load, memory and recent failures are eligibility and health
+            // signals, not ranking fields. Every daemon samples the host at a
+            // different phase, and on a shared or loaded host the same
+            // sustained load can differ by tens of points between two
+            // samples. A run of four send failures in one window is likewise
+            // a health event, not a reason to move a working hub. Ranking on
+            // any of them makes whichever peer read a quiet window pre-empt on
+            // every tick. A genuinely overloaded or failing peer is removed by
+            // the eligibility and sustained-health rules instead.
             .then(self.hardware_encode.cmp(&other.hardware_encode))
             .then(self.hardware_decode.cmp(&other.hardware_decode))
             .then(

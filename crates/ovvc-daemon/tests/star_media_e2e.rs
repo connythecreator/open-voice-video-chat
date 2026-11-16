@@ -908,6 +908,10 @@ async fn three_daemons_route_star_media_leaf_to_hub_only() {
     let _guard = serial();
     let mut lab = start_star_lab().await;
     let (snapshot_a, snapshot_b, snapshot_c) = wait_star(&lab).await;
+    // A key published during the last roster rotation can still be in flight
+    // when the topology first agrees. Hold for a settled epoch before the
+    // audio checks compare the epoch they started and finished on.
+    wait_epoch_stable(&lab).await;
     let hub = assert_star(&snapshot_a, &lab.authors, "A");
     assert_eq!(
         assert_star(&snapshot_b, &lab.authors, "B"),
