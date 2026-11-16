@@ -20,9 +20,9 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Build and test
 
-The workspace needs Rust 1.95 or newer. The GUI also needs the Linux
-development libraries listed in the [README](README.md), and the live audio
-backend needs the PipeWire headers.
+The workspace needs Rust 1.95 or newer, a C compiler for `ring`, and the GUI
+libraries listed in the [README](README.md). CMake is not used. pkg-config is
+only needed for the live audio backend.
 
 ```sh
 cargo build --workspace

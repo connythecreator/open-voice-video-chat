@@ -81,13 +81,13 @@ the policy view is read-only.
 * **Rust 1.95 or newer.** That is the real workspace floor because the locked
   egui 0.37 and eframe 0.37 stack requires it. Install with
   [rustup](https://rustup.rs/).
-* **A C toolchain, CMake and pkg-config.** `audiopus_sys` builds libopus from
-  source.
+* **A C compiler** for `ring` (WebRTC and libp2p). CMake is not used. pkg-config
+  is only needed for the live audio backend.
 * **Linux GUI development libraries** for the desktop client. On Debian or
   Ubuntu:
 
   ```sh
-  sudo apt-get install build-essential cmake pkg-config \
+  sudo apt-get install build-essential \
     libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev \
     libwayland-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev
   ```
