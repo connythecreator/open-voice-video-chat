@@ -8,10 +8,10 @@ use anyhow::Result;
 use ovvc_client::{
     AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, ClientEvent, Diagnostic,
     DirectConversation, ErrorClass, EventId, EventKind, EventPage, GuildId, GuildMeta, Invite,
-    MAX_ATTACHMENT_BYTES,
-    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
-    MemberInfo, MemberProfile, Multiaddr, NetworkOptions, NotificationSettings, PeerId, QuietHours,
-    SignedEvent, SyncCursor, parse_mentions, peer_id_for_author,
+    MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, Multiaddr, NetworkOptions,
+    NotificationSettings, PeerId, QuietHours, SignedEvent, SyncCursor, parse_mentions,
+    peer_id_for_author,
 };
 use ovvc_control::{ControlKind, PresenceStatus};
 use ovvc_ipc::PolicyView;
@@ -174,6 +174,10 @@ pub struct App {
     /// can refresh the open panel.
     profile_author: Option<AuthorId>,
     direct_dirty: bool,
+    /// A DM selected with `/dm` whose guild log has not synced yet. The
+    /// composer is paused while this is set, so the next message cannot fall
+    /// back to the public channel that was open before the command.
+    pub(crate) pending_dm: Option<(GuildId, String)>,
     pub channels: Vec<ChannelView>,
     pub categories: Vec<CategoryMeta>,
     pub channel_index: usize,
@@ -312,6 +316,7 @@ impl App {
             direct_peers: HashMap::new(),
             profile_author: None,
             direct_dirty: false,
+            pending_dm: None,
             channels: Vec::new(),
             categories: Vec::new(),
             channel_index: 0,
@@ -473,6 +478,19 @@ impl App {
             self.guild_index = self.guilds.len().saturating_sub(1);
         }
         self.reload_direct_messages();
+    }
+
+    /// Select a `/dm` conversation as soon as its guild log syncs.
+    fn resolve_pending_dm(&mut self) {
+        let Some((dm_id, name)) = self.pending_dm.clone() else {
+            return;
+        };
+        if let Some(index) = self.guilds.iter().position(|guild| guild.id == dm_id) {
+            self.pending_dm = None;
+            self.select_guild(index);
+            self.status = format!("dm:{name}");
+            self.focus = Focus::Composer;
+        }
     }
 
     /// Refresh the direct conversations and the guild-to-peer map.
@@ -731,6 +749,9 @@ impl App {
         if index >= self.guilds.len() {
             return;
         }
+        // Choosing a guild is an explicit answer to a paused `/dm`; do not
+        // keep blocking the composer for a conversation the reader left.
+        self.pending_dm = None;
         let guild_id = self.guilds[index].id;
         let guild_changed = self.current_guild().map(|guild| guild.id) != Some(guild_id);
         // A call must never point at a channel in another guild, and the
@@ -773,6 +794,8 @@ impl App {
         if index >= self.channels.len() {
             return;
         }
+        // An explicit channel change also releases a paused `/dm`.
+        self.pending_dm = None;
         if self.voice.channel != Some(self.channels[index].id) {
             self.voice_leave_best_effort();
         }
@@ -1336,6 +1359,12 @@ impl App {
         }
         if let Some(command) = text.strip_prefix('/') {
             self.command(command);
+        } else if let Some((_, name)) = &self.pending_dm {
+            // `/dm` selected a conversation that is not in the store yet. The
+            // public channel is still the current one, so sending now would
+            // leak the message there. Keep the draft and say why.
+            self.input = Input::with_text(text);
+            self.status = format!("dm:{name} is still syncing; message not sent");
         } else {
             let reply = self.reply.take();
             if !self.send_message(text, reply.as_ref().map(|reply| reply.target)) {
@@ -2415,6 +2444,7 @@ impl App {
                 .position(|candidate| candidate.id == dm_id)
             {
                 Some(index) => {
+                    self.pending_dm = None;
                     self.select_guild(index);
                     self.status = format!("dm:{name}");
                 }
@@ -2423,8 +2453,13 @@ impl App {
                     // not synced yet. `open_direct_message` creates the guild
                     // when it is missing, which on the recipient side would
                     // make a second founder for the same deterministic id.
-                    // Wait for the normal guild-sync event instead.
-                    self.status = format!("dm:{name} is still syncing; try again in a moment");
+                    // Wait for the normal guild-sync event instead, and pause
+                    // the composer so a queued message cannot land in the
+                    // public channel that is still selected.
+                    self.pending_dm = Some((dm_id, name.clone()));
+                    self.status = format!(
+                        "dm:{name} is still syncing; the composer is paused until it is ready"
+                    );
                     self.direct_dirty = true;
                 }
             }
@@ -2434,6 +2469,7 @@ impl App {
 
         match self.client.open_direct_message(guild.id, member.author) {
             Ok(dm) => {
+                self.pending_dm = None;
                 let name = dm.name.clone();
                 self.reload_guilds(Some(dm.id));
                 if let Some(index) = self.guilds.iter().position(|guild| guild.id == dm.id) {
@@ -2896,6 +2932,10 @@ impl App {
             self.reload_direct_messages();
             self.direct_dirty = false;
         }
+        // A DM that was paused when `/dm` ran may have arrived with this
+        // refresh. Selecting it here is what makes the composer target the
+        // conversation rather than the public channel underneath it.
+        self.resolve_pending_dm();
 
         let guild_changed = self.current_guild().map(|guild| guild.id) != previous_guild;
         if guild_changed {
@@ -3504,8 +3544,7 @@ mod tests {
     fn a_classified_diagnostic_keeps_its_class_and_log_path() {
         let (_dir, _client, mut app, _id) = app_with_message();
         app.on_client_event(ClientEvent::Diagnostic(
-            Diagnostic::bug("an impossible state")
-                .with_log_path("/tmp/ovvc/daemon.log"),
+            Diagnostic::bug("an impossible state").with_log_path("/tmp/ovvc/daemon.log"),
         ));
         assert_eq!(app.error_class, Some(ErrorClass::Bug));
         assert_eq!(app.error_log.as_deref(), Some("/tmp/ovvc/daemon.log"));
@@ -4019,6 +4058,94 @@ mod tests {
                 .iter()
                 .all(|guild| guild.id != dm),
             "the recipient created a second founder for the DM id"
+        );
+
+        // The public channel is still selected while the DM syncs. A message
+        // typed now must be held back rather than posted there.
+        let public = app.current_channel().expect("public channel").id;
+        app.input = Input::with_text("dm from a tui");
+        app.submit();
+        assert!(
+            app.status.contains("still syncing"),
+            "an unsynced DM must block the composer: {}",
+            app.status
+        );
+        assert_eq!(
+            app.input.text(),
+            "dm from a tui",
+            "the blocked draft must stay in the composer"
+        );
+        let posted = client.history(commune, public, 20).expect("history");
+        assert!(
+            !posted.iter().any(|event| matches!(
+                &event.body.kind,
+                EventKind::Message { body, .. } if body == "dm from a tui"
+            )),
+            "a message meant for the DM leaked into the public channel"
+        );
+    }
+
+    /// Once the DM guild syncs, the paused `/dm` must become the selected
+    /// conversation, and the next message must go there rather than to the
+    /// public channel that was open when `/dm` ran.
+    #[test]
+    fn a_synced_dm_becomes_the_next_send_target() {
+        let (_dir, client, mut app, _id) = app_with_message();
+        let commune = app.current_guild().expect("guild").id;
+        let public = app.current_channel().expect("channel").id;
+        let dm = add_direct(&client, commune, "bob", 13);
+        app.reload_members();
+
+        // The sidebar knows the conversation, but the guild has not been
+        // reloaded into the app yet, so `/dm` takes the syncing path.
+        let peer = app
+            .members
+            .iter()
+            .find(|member| member.display_name == "bob")
+            .expect("bob on the roster")
+            .clone();
+        app.direct_messages.push(DirectConversation {
+            guild: GuildMeta {
+                id: dm,
+                name: "bob".to_string(),
+                founder: peer.author,
+                created_at: 1,
+            },
+            peer,
+        });
+
+        app.command("dm bob");
+        assert!(app.pending_dm.is_some(), "the DM guild is not loaded yet");
+
+        // The guild-sync event arrives.
+        app.guilds_dirty = true;
+        app.flush_dirty();
+        assert_eq!(
+            app.current_guild().map(|guild| guild.id),
+            Some(dm),
+            "the synced DM must become the selected guild"
+        );
+        assert!(app.pending_dm.is_none(), "the pause must be released");
+        let dm_channel = app.current_channel().expect("dm channel").id;
+
+        app.input = Input::with_text("dm from a tui");
+        app.submit();
+
+        let dm_events = client.history(dm, dm_channel, 20).expect("dm history");
+        assert!(
+            dm_events.iter().any(|event| matches!(
+                &event.body.kind,
+                EventKind::Message { body, .. } if body == "dm from a tui"
+            )),
+            "the message did not reach the DM channel"
+        );
+        let public_events = client.history(commune, public, 20).expect("public history");
+        assert!(
+            !public_events.iter().any(|event| matches!(
+                &event.body.kind,
+                EventKind::Message { body, .. } if body == "dm from a tui"
+            )),
+            "the message leaked into the public channel"
         );
     }
 

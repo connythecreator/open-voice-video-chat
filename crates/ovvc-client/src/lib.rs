@@ -861,6 +861,33 @@ impl Client {
         }
     }
 
+    /// Start the DM node for every conversation known from a stored
+    /// announcement that is not already running.
+    ///
+    /// [`Runtime::handle_imported_event`] starts a DM node when the
+    /// announcement first arrives, but a daemon restart does not replay stored
+    /// events. Without this, a conversation listed from an announcement stays
+    /// offline until a frontend explicitly reopens it, so its log never syncs
+    /// and `history`/`send` can only ever report that it is still syncing.
+    pub async fn resume_direct_messages(self: &Arc<Self>) -> Result<()> {
+        for announcement in self.direct_announcements()? {
+            if self.is_connected(announcement.dm) {
+                continue;
+            }
+            if let Err(error) = self
+                .runtime
+                .ensure_direct_connected(announcement.dm, announcement.peer, announcement.context)
+                .await
+            {
+                let _ = self.runtime.events.send(ClientEvent::Error {
+                    guild_id: Some(announcement.dm),
+                    message: format!("could not resume direct message: {error}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn first_text_channel(&self, guild_id: GuildId) -> Result<ChannelMeta> {
         if let Some(view) = self
             .list_channel_views(guild_id)?

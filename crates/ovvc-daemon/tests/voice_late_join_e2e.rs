@@ -90,7 +90,24 @@ impl DaemonProcess {
         )
         .expect("write config");
 
-        let child = Command::new(BIN)
+        let child = Self::spawn(&root);
+        Self {
+            child,
+            _root: root,
+            socket,
+        }
+    }
+
+    /// Spawn a daemon for an existing root, config and data directory.
+    ///
+    /// `restart` uses this to bring the same identity and store back after a
+    /// clean shutdown, which is the state that exposed the stale voice-frame
+    /// rejections.
+    fn spawn(root: &TempDir) -> Child {
+        let config_dir = root.path().join("config");
+        let home = root.path().join("home");
+        let config_file = root.path().join("daemon.toml");
+        Command::new(BIN)
             .arg("--config")
             .arg(&config_file)
             .env("OVVC_AUDIO_TEST_TONE", TEST_TONE_HZ)
@@ -107,12 +124,17 @@ impl DaemonProcess {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn ovvc-daemon");
-        Self {
-            child,
-            _root: root,
-            socket,
+            .expect("spawn ovvc-daemon")
+    }
+
+    /// Restart this daemon with the same data directory, identity and config.
+    async fn restart(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
+        let _ = std::fs::remove_file(&self.socket);
+        self.child = Self::spawn(&self._root);
     }
 
     fn socket(&self) -> &Path {
@@ -578,4 +600,146 @@ async fn a_joins_the_call_before_b_joins_the_guild() {
 #[tokio::test(flavor = "multi_thread")]
 async fn b_joins_the_call_before_a() {
     run_late_join("B").await;
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a free port");
+    listener.local_addr().expect("local addr").port()
+}
+
+/// A restart must not turn a stale call view into user-visible frame errors.
+///
+/// The restarting daemon has the same identity and store, but its control hub
+/// has no live call when it comes back. The peer keeps sending coordinator,
+/// key and RTC frames for the call it still holds. The session rejects those
+/// as "outside the call" until the rosters converge. That is a repair window,
+/// not a protocol failure, and none of it may reach the frontends as a
+/// rejected control frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_surface_stale_voice_control_errors() {
+    let _guard = serial();
+    let mut daemon_a = DaemonProcess::start();
+    let mut daemon_b = DaemonProcess::start();
+    let client_a = connect_client(&mut daemon_a).await;
+    let client_b = connect_client(&mut daemon_b).await;
+
+    let guild_id = create_guild(&client_a, "restart-lab").await;
+    let voice_channel = create_channel(&client_a, guild_id, "standup", ChannelKind::Voice).await;
+    let listen_a = format!("/ip4/127.0.0.1/tcp/{}", free_port());
+    connect(&client_a, guild_id, &listen_a, Vec::new()).await;
+    let state_a = wait_listening(&client_a, guild_id).await;
+    let peer_a = state_a.peer_id.clone().expect("A peer id");
+    let addr_a = state_a.listen_addresses[0].clone();
+
+    let invite = expect(
+        client_a
+            .call(Op::CreateInvite {
+                guild_id,
+                peers: vec![format!("{addr_a}/p2p/{peer_a}")],
+                expires_in_secs: Some(3600),
+            })
+            .await,
+        |reply| match reply {
+            Reply::Invite(invite) => Some(invite.encode().expect("invite encoding")),
+            _ => None,
+        },
+    );
+    let joined = expect(
+        client_b
+            .call(Op::JoinGuild {
+                invite,
+                options: NetworkOptionsDto {
+                    listen: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                    ..NetworkOptionsDto::default()
+                },
+            })
+            .await,
+        |reply| match reply {
+            Reply::Guild(Some(guild)) => Some(guild.id),
+            _ => None,
+        },
+    );
+    assert_eq!(joined, guild_id, "B joined a different guild");
+    wait_listening(&client_b, guild_id).await;
+    wait_peers(&client_a, guild_id, 1).await;
+    wait_peers(&client_b, guild_id, 1).await;
+    let author_a = author_id(&client_a).await;
+    let author_b = author_id(&client_b).await;
+    wait_members(&client_a, guild_id, 2).await;
+    wait_members(&client_b, guild_id, 2).await;
+
+    voice_join(&client_a, guild_id, voice_channel).await;
+    voice_join(&client_b, guild_id, voice_channel).await;
+    wait_for(BUDGET, "both call rosters", || async {
+        let a = voice_snapshot(&client_a, guild_id, voice_channel).await;
+        let b = voice_snapshot(&client_b, guild_id, voice_channel).await;
+        (a.as_ref()
+            .is_some_and(|snapshot| has_both(snapshot, author_a, author_b))
+            && b.as_ref()
+                .is_some_and(|snapshot| has_both(snapshot, author_a, author_b)))
+        .then_some(())
+    })
+    .await;
+    // Let the heartbeat loop run at least once before the restart.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let mut events_b = client_b.subscribe();
+    expect(client_a.call(Op::ShutdownDaemon).await, |reply| {
+        matches!(reply, Reply::Unit).then_some(())
+    });
+    assert!(
+        daemon_a.wait_exit(SHUTDOWN).await,
+        "A did not exit before the restart"
+    );
+    daemon_a.restart().await;
+    let client_a2 = connect_client(&mut daemon_a).await;
+    let mut events_a2 = client_a2.subscribe();
+
+    // The saved intent normally binds the old address again. If the peer is
+    // not back yet, dial B explicitly. Do not rebind the listen address in
+    // that case, because the resumed listener may already own it.
+    let mut reconnected = false;
+    for _ in 0..40 {
+        if !connection(&client_a2, guild_id).await.peers.is_empty() {
+            reconnected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !reconnected {
+        let state_b = wait_listening(&client_b, guild_id).await;
+        let peer_b = state_b.peer_id.clone().expect("B peer id");
+        let addr_b = state_b.listen_addresses[0].clone();
+        expect(
+            client_a2
+                .call(Op::Connect {
+                    guild_id,
+                    options: NetworkOptionsDto {
+                        listen: Vec::new(),
+                        dial: vec![format!("{addr_b}/p2p/{peer_b}")],
+                        ..NetworkOptionsDto::default()
+                    },
+                })
+                .await,
+            |reply| matches!(reply, Reply::Unit).then_some(()),
+        );
+    }
+    wait_peers(&client_a2, guild_id, 1).await;
+    wait_peers(&client_b, guild_id, 1).await;
+    wait_members(&client_a2, guild_id, 2).await;
+    wait_members(&client_b, guild_id, 2).await;
+    voice_join(&client_a2, guild_id, voice_channel).await;
+
+    // The rejection window is during convergence. Collect for a few seconds
+    // instead of waiting on audio counters, which are not the subject here.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut rejections = voice_rejections(&mut events_a2);
+    rejections.extend(voice_rejections(&mut events_b));
+    assert!(
+        rejections.is_empty(),
+        "a daemon restart surfaced stale voice control errors: {rejections:?}"
+    );
+
+    shutdown(daemon_b, &client_b).await;
+    shutdown(daemon_a, &client_a2).await;
 }

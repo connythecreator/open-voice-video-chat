@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use directories::ProjectDirs;
 use ovvc_client::{
     Attachment, AttachmentId, AuthorId, ChannelId, ChannelKind, ChannelMeta, ClientError,
-    ClientEvent, Diagnostic, ErrorClass, EventKind, GuildId, GuildMeta, Invite,
+    ClientEvent, Diagnostic, DirectConversation, ErrorClass, EventKind, GuildId, GuildMeta, Invite,
     MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
     MAX_PROFILE_PRONOUNS_BYTES, MemberProfile, Multiaddr, NetworkOptions, SignedEvent,
     TimelineEntry, direct_guild_id, hash_bytes, human_size, parse_mentions, peer_id_for_author,
@@ -493,7 +493,12 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
             message,
         } => {
             let client = session.open()?;
-            let guild = client.find_guild(&guild)?;
+            let guild = match resolve_guild_target(&client, &guild)? {
+                GuildTarget::Ready(guild) => guild,
+                GuildTarget::DirectSyncing(conversation) => {
+                    bail!("{}", direct_syncing_message(&conversation))
+                }
+            };
             let channel = client.find_channel(guild.id, &channel)?;
             let body = message.join(" ");
             let mentions = mentions_for(&client, guild.id, &body)?;
@@ -629,34 +634,24 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
             }
             let peer_name = member_name(&client, guild.id, peer)?;
             let dm_id = direct_guild_id(&client.author_id(), &peer);
-            // `open_direct_message` is idempotent, but checking first lets the
-            // command say plainly that it reused the conversation.
-            if let Some(existing) = client.get_guild(dm_id)? {
-                outln!("direct message with {} already exists", safe(&peer_name));
-                outln!("id: {}", existing.id);
-                outln!("name: {}", safe(&existing.name));
-                return Ok(());
-            }
-            // The other side may have opened this conversation already: its
-            // announcement is in the commune, but the deterministic DM guild
-            // itself has not synced yet. Treat it as existing and leave the
-            // guild to the normal sync path. Calling `open_direct_message`
-            // here would create a second founder for the same id.
-            if let Some(existing) = client
-                .list_direct_messages()?
-                .into_iter()
-                .find(|conversation| conversation.guild.id == dm_id)
-            {
-                outln!(
-                    "direct message with {} already exists",
-                    safe(&existing.peer.display_name)
-                );
-                outln!("id: {}", dm_id);
-                outln!("name: {}", safe(&existing.guild.name));
-                return Ok(());
-            }
+            // A known conversation (a local guild, or just the announcement
+            // the recipient imported) is reused rather than opened a second
+            // time. `open_direct_message` is still called: it is idempotent,
+            // never founds a second log for a DM the peer opened, and it is
+            // what starts or reconnects the DM node. Without the call, a
+            // daemon restart left an announced conversation listed but its log
+            // permanently unsynced.
+            let known = client.get_guild(dm_id)?.is_some()
+                || client
+                    .list_direct_messages()?
+                    .into_iter()
+                    .any(|conversation| conversation.guild.id == dm_id);
             let dm = client.open_direct_message(guild.id, peer)?;
-            outln!("opened direct message with {}", safe(&peer_name));
+            if known {
+                outln!("direct message with {} already exists", safe(&peer_name));
+            } else {
+                outln!("opened direct message with {}", safe(&peer_name));
+            }
             outln!("id: {}", dm.id);
             outln!("name: {}", safe(&dm.name));
             Ok(())
@@ -691,7 +686,12 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
             limit,
         } => {
             let client = session.open()?;
-            let guild = client.find_guild(&guild)?;
+            let guild = match resolve_guild_target(&client, &guild)? {
+                GuildTarget::Ready(guild) => guild,
+                GuildTarget::DirectSyncing(conversation) => {
+                    bail!("{}", direct_syncing_message(&conversation))
+                }
+            };
             let channel = client.find_channel(guild.id, &channel)?;
             print_history(&client, guild.id, channel.id, limit)
         }
@@ -1895,6 +1895,51 @@ fn member_name(client: &RemoteClient, guild_id: GuildId, author: AuthorId) -> Re
         .find(|member| member.author == author)
         .map(|member| member.display_name)
         .unwrap_or_else(|| author.short()))
+}
+
+/// What a guild reference resolved to.
+enum GuildTarget {
+    /// A guild whose log is in the local store.
+    Ready(GuildMeta),
+    /// A direct conversation named by an announcement but not yet synced.
+    DirectSyncing(DirectConversation),
+}
+
+/// Resolve a guild name, hex id or prefix, including DM ids that are only
+/// known from a `DirectMessageOpened` announcement.
+///
+/// `find_guild` only sees guilds whose log exists locally. The announcement
+/// that opens a DM arrives before the opener's log does, so the recipient can
+/// list the conversation while `history` and `send` still cannot name it.
+/// Reporting that as "not found" tells the user the conversation does not
+/// exist, when in fact it is on its way.
+fn resolve_guild_target(client: &RemoteClient, needle: &str) -> Result<GuildTarget> {
+    match client.find_guild(needle) {
+        Ok(guild) => Ok(GuildTarget::Ready(guild)),
+        Err(error) => {
+            let needle = needle.trim();
+            let conversations = client.list_direct_messages()?;
+            let exact = conversations
+                .iter()
+                .find(|conversation| conversation.guild.id.to_hex() == needle);
+            let by_prefix: Vec<_> = conversations
+                .iter()
+                .filter(|conversation| conversation.guild.id.to_hex().starts_with(needle))
+                .collect();
+            match (exact, by_prefix.len()) {
+                (Some(conversation), _) => Ok(GuildTarget::DirectSyncing(conversation.clone())),
+                (None, 1) => Ok(GuildTarget::DirectSyncing(by_prefix[0].clone())),
+                _ => Err(error.into()),
+            }
+        }
+    }
+}
+
+fn direct_syncing_message(conversation: &DirectConversation) -> String {
+    format!(
+        "direct message with {} is still syncing; try again in a moment",
+        safe(&conversation.peer.display_name)
+    )
 }
 
 /// Validate the same profile limits the store enforces, before writing.

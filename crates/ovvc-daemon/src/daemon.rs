@@ -588,6 +588,7 @@ impl Daemon {
             }
             saved.iter().filter(|entry| entry.online).cloned().collect()
         };
+        let had_targets = !targets.is_empty();
 
         for intent in targets {
             let Some(guild_id) = intent.guild_id() else {
@@ -654,6 +655,22 @@ impl Daemon {
                     );
                 }
             }
+        }
+
+        // A DM is not in the saved intent list, so its node would otherwise
+        // stay down after a restart even though the announcement is in the
+        // store. Only do this when this daemon is doing network work anyway;
+        // a one-shot `ovvc history` with everything offline must not open a
+        // socket.
+        if (online_by_default || had_targets)
+            && let Err(error) = self.client.resume_direct_messages().await
+        {
+            self.log_only(
+                ErrorClass::Operational,
+                None,
+                "direct messages",
+                format!("could not resume direct messages: {error}"),
+            );
         }
     }
 
@@ -3364,7 +3381,8 @@ impl Daemon {
                 {
                     match due.action {
                         VoiceResync::Announce => {
-                            self.announce_call_membership(guild_id, due.channel_id).await;
+                            self.announce_call_membership(guild_id, due.channel_id)
+                                .await;
                         }
                         VoiceResync::Request => {
                             self.request_voice_resync(guild_id, due.channel_id).await;
@@ -3397,13 +3415,28 @@ impl Daemon {
                     if due.allowed {
                         match due.action {
                             VoiceResync::Announce => {
-                                self.announce_call_membership(guild_id, due.channel_id).await;
+                                self.announce_call_membership(guild_id, due.channel_id)
+                                    .await;
                             }
                             VoiceResync::Request => {
                                 self.request_voice_resync(guild_id, due.channel_id).await;
                             }
                         }
                     }
+                } else if is_stale_voice_control(&error, &frame, &members) {
+                    // A restart or a transient stale call view can make a
+                    // genuine guild member look outside the call. This is
+                    // convergence noise, not a rejected frame a person should
+                    // see. Log it for diagnosis and let the next join or
+                    // roster exchange heal the state. A non-member never
+                    // reaches here because the session returns NotAMember
+                    // first.
+                    self.log_only(
+                        ErrorClass::Operational,
+                        Some(guild_id),
+                        "control frame",
+                        format!("ignored stale voice control frame: {error}"),
+                    );
                 } else {
                     let class = classify_control_error(&error);
                     self.report(
@@ -3509,6 +3542,35 @@ fn voice_call(
         .iter()
         .find(|call| call.channel_id == channel_id)
         .cloned()
+}
+
+/// Whether a rejected voice frame is a stale local call view rather than a
+/// frame a person should see as an error.
+///
+/// A daemon that has just restarted can be missing the local call or session
+/// while the other side is still sending coordinator, key or RTC frames for
+/// it. The session reports those as `Invalid("... outside the call")`, but
+/// the sender is an authenticated guild member and the next join or roster
+/// exchange repairs the view. Keep the exact messages narrow: a non-member is
+/// `NotAMember`, and a malformed frame, wrong session or bad signature must
+/// still reach the normal error path.
+fn is_stale_voice_control(
+    error: &ovvc_control::ControlError,
+    frame: &ControlFrame,
+    members: &[AuthorId],
+) -> bool {
+    if !members.contains(&frame.from) || frame.verify().is_err() {
+        return false;
+    }
+    let ovvc_control::ControlError::Invalid(message) = error else {
+        return false;
+    };
+    matches!(
+        message.as_str(),
+        "voice coordinator frame from a member outside the call"
+            | "voice key from a member outside the call"
+            | "rtc signalling from a member outside the call"
+    )
 }
 
 fn search_hit(guild_id: GuildId, hit: CoreSearchHit) -> Option<ovvc_ipc::SearchHit> {
@@ -3754,12 +3816,21 @@ mod tests {
         }
 
         let messages = [
-            ("rejected event from peer: invalid signature", ErrorClass::Security),
+            (
+                "rejected event from peer: invalid signature",
+                ErrorClass::Security,
+            ),
             ("replayed control frame from peer", ErrorClass::Security),
-            ("sending to a peer that is not a member", ErrorClass::Security),
+            (
+                "sending to a peer that is not a member",
+                ErrorClass::Security,
+            ),
             ("guild not found", ErrorClass::User),
             ("connection timed out", ErrorClass::Operational),
-            ("could not dial /ip4/127.0.0.1/tcp/9", ErrorClass::Operational),
+            (
+                "could not dial /ip4/127.0.0.1/tcp/9",
+                ErrorClass::Operational,
+            ),
         ];
         for (message, expected) in messages {
             assert_eq!(classify_client_message(message), expected, "{message}");
@@ -4286,8 +4357,16 @@ mod tests {
         // resync is the sender not being on the guild roster.
         {
             let mut hub = daemon.control.lock().await;
-            hub.voice_join(guild_id, channel_id, &members, false, false, false, now_ms())
-                .expect("local join");
+            hub.voice_join(
+                guild_id,
+                channel_id,
+                &members,
+                false,
+                false,
+                false,
+                now_ms(),
+            )
+            .expect("local join");
         }
 
         let stranger = ovvc_core::Identity::from_seed([44u8; 32]);
@@ -4325,8 +4404,16 @@ mod tests {
 
         {
             let mut hub = daemon.control.lock().await;
-            hub.voice_join(guild_id, channel_id, &members, false, false, false, now_ms())
-                .expect("local join");
+            hub.voice_join(
+                guild_id,
+                channel_id,
+                &members,
+                false,
+                false,
+                false,
+                now_ms(),
+            )
+            .expect("local join");
         }
 
         // A guild member outside the local call is the late-joiner signature.
@@ -4426,14 +4513,77 @@ mod tests {
         };
         assert!(
             snapshot
-                .map(|snapshot| {
-                    !snapshot
-                        .members
-                        .iter()
-                        .any(|member| member.author == local)
-                })
+                .map(|snapshot| { !snapshot.members.iter().any(|member| member.author == local) })
                 .unwrap_or(true),
             "the local member survived a failed audio start"
+        );
+    }
+
+    #[test]
+    fn only_verified_members_with_a_stale_call_view_are_ignored() {
+        let guild_id = GuildId([7u8; 32]);
+        let channel_id = ChannelId([9u8; 16]);
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let local = ovvc_core::Identity::from_seed([70u8; 32]);
+        let peer = ovvc_core::Identity::from_seed([71u8; 32]);
+        let stranger = ovvc_core::Identity::from_seed([72u8; 32]);
+        let members = vec![local.author_id(), peer.author_id()];
+        let frame = ControlFrame::sign(
+            &peer,
+            guild_id,
+            session_id,
+            0,
+            ControlKind::VoiceHeartbeat { channel_id },
+            1,
+        )
+        .expect("sign a member frame");
+        let stale = ovvc_control::ControlError::Invalid(
+            "voice coordinator frame from a member outside the call".to_string(),
+        );
+        let key = ovvc_control::ControlError::Invalid(
+            "voice key from a member outside the call".to_string(),
+        );
+        let rtc = ovvc_control::ControlError::Invalid(
+            "rtc signalling from a member outside the call".to_string(),
+        );
+        for error in [&stale, &key, &rtc] {
+            assert!(
+                is_stale_voice_control(error, &frame, &members),
+                "a verified member's stale call frame must be convergence noise: {error}"
+            );
+        }
+
+        let malformed = ovvc_control::ControlError::Invalid(
+            "rtc target must be another guild member".to_string(),
+        );
+        assert!(
+            !is_stale_voice_control(&malformed, &frame, &members),
+            "an unrelated Invalid frame must stay an error"
+        );
+        assert!(
+            !is_stale_voice_control(&ovvc_control::ControlError::NotAMember, &frame, &members),
+            "a non-member rejection must stay security"
+        );
+
+        let stranger_frame = ControlFrame::sign(
+            &stranger,
+            guild_id,
+            session_id,
+            0,
+            ControlKind::VoiceHeartbeat { channel_id },
+            2,
+        )
+        .expect("sign a stranger frame");
+        assert!(
+            !is_stale_voice_control(&stale, &stranger_frame, &members),
+            "a sender outside the guild roster must not be ignored"
+        );
+
+        let mut forged = frame.clone();
+        forged.signature[0] ^= 0xff;
+        assert!(
+            !is_stale_voice_control(&stale, &forged, &members),
+            "a forged frame must not be treated as convergence"
         );
     }
 }

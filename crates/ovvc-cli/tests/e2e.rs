@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use ovvc_client::{Client, direct_guild_id};
 use ovvc_ipc::default_socket_path;
 use tempfile::TempDir;
 
@@ -1446,7 +1447,9 @@ fn member_profiles_and_direct_messages_work_through_the_cli() {
     // `profile` is the CLI equivalent. This is also the first real network
     // check: A must learn both the name and the profile from B's signed
     // events.
-    let b_profile = pair.b.ok(&["profile", &pair.guild, "bea", "--about", "peer person"]);
+    let b_profile = pair
+        .b
+        .ok(&["profile", &pair.guild, "bea", "--about", "peer person"]);
     assert!(
         b_profile.stdout.contains("display name set to bea")
             && b_profile.stdout.contains("about 11 byte(s)"),
@@ -1605,4 +1608,122 @@ fn member_profiles_and_direct_messages_work_through_the_cli() {
 
     pair.a_chat.quit_and_wait();
     pair.b_chat.quit_and_wait();
+}
+
+/// A DM announcement reaches the recipient before the opener's DM log does.
+/// In that window the conversation is listed, but the guild itself is not in
+/// the store. `history` and `send` used to answer `not found: commune ...`,
+/// which reads as "this conversation does not exist" and is not retryable.
+///
+/// The state is seeded directly into the two stores so the test does not race
+/// the DM nodes: Bob's store holds Alice's context log (including the
+/// announcement) and no DM guild at all. The daemon and CLI under test are
+/// real processes.
+#[test]
+fn an_unsynced_dm_announcement_reports_syncing_not_missing() {
+    let _guard = serial();
+
+    let alice_dir = tempfile::tempdir().expect("alice data directory");
+    let bob_dir = tempfile::tempdir().expect("bob data directory");
+    let alice = Client::open_local(alice_dir.path()).expect("alice client");
+    let bob = Client::open_local(bob_dir.path()).expect("bob client");
+
+    let guild = alice.create_guild("dm-announcement").expect("guild");
+    alice.set_display_name(guild.id, "ada").expect("alice name");
+    let context = alice.events_since(guild.id, None, 100).expect("events");
+    let join = {
+        let bob_store = bob.storage();
+        let mut store = bob_store.lock().expect("bob store");
+        for event in context.events {
+            store.import_event(event).expect("import context");
+        }
+        store
+            .append_member_joined(guild.id, "bob", bob.identity())
+            .expect("join")
+            .expect("a fresh guild accepts the join")
+    };
+    let alice_store = alice.storage();
+    alice_store
+        .lock()
+        .expect("alice store")
+        .import_event(join)
+        .expect("import bob's join");
+
+    let channel = alice.default_channel(guild.id).expect("general");
+    let dm_id = direct_guild_id(&alice.author_id(), &bob.author_id());
+    let announcement = alice_store
+        .lock()
+        .expect("alice store")
+        .announce_direct_message(
+            guild.id,
+            channel.id,
+            bob.author_id(),
+            dm_id,
+            alice.identity(),
+        )
+        .expect("announce the DM");
+    let bob_store = bob.storage();
+    bob_store
+        .lock()
+        .expect("bob store")
+        .import_event(announcement)
+        .expect("import the announcement");
+
+    // Release every handle on the store before the daemon opens it.
+    drop(bob_store);
+    drop(alice_store);
+    drop(alice);
+    drop(bob);
+
+    let mut machine = Machine {
+        label: "announced-dm",
+        ip: "127.0.0.9",
+        dir: bob_dir,
+        daemon: None,
+    };
+    machine.start_daemon();
+
+    let dm_hex = dm_id.to_hex();
+    let dm_short = &dm_hex[..8];
+    let dms = machine.ok(&["dms"]);
+    assert!(
+        dms.stdout.contains(dm_short) && dms.stdout.contains("dm:ada"),
+        "the announcement should be visible before its log syncs:\n{}",
+        dms.describe()
+    );
+    let guilds = machine.ok(&["guild", "list"]);
+    assert!(
+        !guilds.stdout.contains(dm_short),
+        "this test needs the DM guild to be absent locally:\n{}",
+        guilds.describe()
+    );
+
+    let history = machine.run(&["history", &dm_hex, "general"]);
+    assert!(
+        !history.status.success(),
+        "a DM whose log has not synced must not look like a successful read:\n{}",
+        history.describe()
+    );
+    assert!(
+        history.stderr.contains("still syncing"),
+        "history should report a retryable sync state:\n{}",
+        history.describe()
+    );
+    assert!(
+        !history.stderr.contains("not found"),
+        "history must not claim an announced conversation does not exist:\n{}",
+        history.describe()
+    );
+
+    let send = machine.run(&["send", &dm_hex, "general", "hello"]);
+    assert!(
+        !send.status.success(),
+        "send into an unsynced DM must fail rather than post elsewhere:\n{}",
+        send.describe()
+    );
+    assert!(
+        send.stderr.contains("still syncing") && !send.stderr.contains("not found"),
+        "send should report the real DM state:\n{}",
+        send.describe()
+    );
 }

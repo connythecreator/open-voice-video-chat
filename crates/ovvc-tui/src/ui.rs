@@ -1068,6 +1068,14 @@ fn draw_composer(
             " join or create a commune to start chatting",
             muted(t),
         ))
+    } else if let Some((_, name)) = &app.pending_dm {
+        // `/dm` chose a conversation whose log has not synced. Say so where a
+        // person would otherwise expect their message to go to the public
+        // channel that is still selected.
+        Line::from(Span::styled(
+            format!(" DM with {name} is syncing; messages are paused"),
+            muted(t),
+        ))
     } else if app.input.is_empty() {
         Line::from(vec![
             Span::styled("> ", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)),
