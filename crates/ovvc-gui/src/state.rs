@@ -484,25 +484,22 @@ pub enum SettingsTab {
     VoiceVideo,
     Network,
     Preferences,
-    Plugins,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 4] = [
         SettingsTab::User,
         SettingsTab::VoiceVideo,
         SettingsTab::Network,
         SettingsTab::Preferences,
-        SettingsTab::Plugins,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
             SettingsTab::User => "user",
-            SettingsTab::VoiceVideo => "v2",
+            SettingsTab::VoiceVideo => "voice",
             SettingsTab::Network => "network",
             SettingsTab::Preferences => "preferences",
-            SettingsTab::Plugins => "plugins",
         }
     }
 
@@ -512,7 +509,6 @@ impl SettingsTab {
             SettingsTab::VoiceVideo => "[V]",
             SettingsTab::Network => "[N]",
             SettingsTab::Preferences => "[P]",
-            SettingsTab::Plugins => "[X]",
         }
     }
 }
@@ -527,19 +523,17 @@ pub enum WizardStep {
     Theme,
     VoiceVideo,
     Network,
-    Plugins,
     Review,
 }
 
 impl WizardStep {
-    pub const ALL: [WizardStep; 8] = [
+    pub const ALL: [WizardStep; 7] = [
         WizardStep::Identity,
         WizardStep::Commune,
         WizardStep::Profile,
         WizardStep::Theme,
         WizardStep::VoiceVideo,
         WizardStep::Network,
-        WizardStep::Plugins,
         WizardStep::Review,
     ];
 
@@ -549,9 +543,8 @@ impl WizardStep {
             WizardStep::Commune => "commune",
             WizardStep::Profile => "avatar and bio",
             WizardStep::Theme => "theme",
-            WizardStep::VoiceVideo => "voice and video",
-            WizardStep::Network => "network and privacy",
-            WizardStep::Plugins => "plugins",
+            WizardStep::VoiceVideo => "voice",
+            WizardStep::Network => "network",
             WizardStep::Review => "review",
         }
     }
@@ -564,8 +557,7 @@ impl WizardStep {
             WizardStep::Theme => 4,
             WizardStep::VoiceVideo => 5,
             WizardStep::Network => 6,
-            WizardStep::Plugins => 7,
-            WizardStep::Review => 8,
+            WizardStep::Review => 7,
         }
     }
 
@@ -577,13 +569,12 @@ impl WizardStep {
             4 => WizardStep::Theme,
             5 => WizardStep::VoiceVideo,
             6 => WizardStep::Network,
-            7 => WizardStep::Plugins,
             _ => WizardStep::Review,
         }
     }
 
     pub fn next(self) -> Self {
-        Self::from_index((self.index() + 1).min(8))
+        Self::from_index((self.index() + 1).min(7))
     }
 
     pub fn previous(self) -> Self {
@@ -606,30 +597,6 @@ impl WizardCommune {
         match self {
             WizardCommune::Create => "start a commune",
             WizardCommune::Join => "join a friend",
-        }
-    }
-}
-
-/// Preferences the getting-started window collects.
-///
-/// These are local to the frontend for now. `relay_only` and `hide_ip` have no
-/// backing yet: the daemon dials directly and advertises its listen addresses,
-/// so the window says so instead of pretending the toggle does something.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PrivacyPrefs {
-    pub hide_ip: bool,
-    pub relay_only: bool,
-    pub discoverable: bool,
-    pub telemetry: bool,
-}
-
-impl Default for PrivacyPrefs {
-    fn default() -> Self {
-        Self {
-            hide_ip: false,
-            relay_only: false,
-            discoverable: true,
-            telemetry: false,
         }
     }
 }
@@ -891,16 +858,6 @@ pub struct AppState {
     /// The global detail level. Simple and advanced keep the clean product
     /// detail; expert adds one connection block per screen.
     pub detail_level: DetailLevel,
-    /// Settings drafts that have no daemon control yet. They are kept here so
-    /// the rows are real controls rather than prose, and are marked as not
-    /// implemented where the daemon would need to change.
-    pub voice_input: String,
-    pub voice_output: String,
-    pub voice_camera: String,
-    pub noise_suppression: bool,
-    pub video_quality: usize,
-    pub density: usize,
-    pub copy_level: usize,
     /// The diagnostics screen's two-step shutdown confirmation. A destructive
     /// action is never one click.
     pub diagnostics_confirm_shutdown: bool,
@@ -908,20 +865,12 @@ pub struct AppState {
     /// `Some` while the full-page setup flow is open.
     pub wizard_step: Option<WizardStep>,
     pub wizard_name: String,
-    pub wizard_pronouns: String,
     /// Start a commune here or join the one a friend already invited us to.
     pub wizard_commune: WizardCommune,
     pub wizard_commune_name: String,
     pub wizard_join_code: String,
     /// `None` until the user chooses a theme; the flow does not preselect one.
     pub wizard_theme_index: Option<usize>,
-    /// `true` when the avatar step falls back to initials.
-    pub wizard_avatar_initials: bool,
-    pub wizard_ptt: bool,
-    pub wizard_noise_suppression: bool,
-    pub wizard_video_quality: usize,
-    pub wizard_mdns: bool,
-    pub privacy: PrivacyPrefs,
     /// Set once the wizard has been finished or skipped, so it does not reopen.
     pub wizard_done: bool,
 }
@@ -934,13 +883,6 @@ impl AppState {
             // through a firewall rule, and both peers can also find each other
             // over mDNS. `/ip4/0.0.0.0/tcp/0` lets the OS pick a port instead.
             network_listen: "/ip4/0.0.0.0/tcp/41000".to_string(),
-            // The media controls have no daemon backing yet, so they start on
-            // the values the settings preview shows rather than blank fields.
-            voice_input: "default microphone".to_string(),
-            voice_output: "default speakers".to_string(),
-            voice_camera: "no camera".to_string(),
-            video_quality: 1,
-            wizard_avatar_initials: true,
             ..Self::default()
         }
     }

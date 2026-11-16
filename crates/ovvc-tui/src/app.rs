@@ -120,7 +120,7 @@ impl DetailLevel {
     }
 }
 
-/// The five full-page settings tabs. The order matches the design.
+/// The four full-page settings tabs. The order matches the design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
     #[default]
@@ -128,25 +128,22 @@ pub enum SettingsTab {
     VoiceVideo,
     Network,
     Preferences,
-    Plugins,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 4] = [
         SettingsTab::User,
         SettingsTab::VoiceVideo,
         SettingsTab::Network,
         SettingsTab::Preferences,
-        SettingsTab::Plugins,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
             SettingsTab::User => "user",
-            SettingsTab::VoiceVideo => "v2",
+            SettingsTab::VoiceVideo => "voice",
             SettingsTab::Network => "network",
             SettingsTab::Preferences => "preferences",
-            SettingsTab::Plugins => "plugins",
         }
     }
 
@@ -156,7 +153,6 @@ impl SettingsTab {
             SettingsTab::VoiceVideo => "[V]",
             SettingsTab::Network => "[N]",
             SettingsTab::Preferences => "[P]",
-            SettingsTab::Plugins => "[X]",
         }
     }
 }
@@ -183,8 +179,6 @@ pub struct Onboarding {
     pub choice: usize,
     pub text: Input,
     pub error: Option<String>,
-    pub hide_ip: bool,
-    pub relay_only: bool,
 }
 
 impl Default for Onboarding {
@@ -195,8 +189,6 @@ impl Default for Onboarding {
             choice: 0,
             text: Input::default(),
             error: None,
-            hide_ip: false,
-            relay_only: false,
         }
     }
 }
@@ -1228,7 +1220,6 @@ impl App {
             KeyCode::Char('v') => self.settings_tab = SettingsTab::VoiceVideo,
             KeyCode::Char('n') => self.settings_tab = SettingsTab::Network,
             KeyCode::Char('p') => self.settings_tab = SettingsTab::Preferences,
-            KeyCode::Char('x') => self.settings_tab = SettingsTab::Plugins,
             KeyCode::Char('d') if self.settings_tab == SettingsTab::Network => {
                 self.screen = Screen::Diagnostics;
             }
@@ -1251,7 +1242,7 @@ impl App {
                     }
                     self.setup_name = name;
                 }
-                if self.setup_step == 7 {
+                if self.setup_step == 6 {
                     if !self.setup_name.is_empty() {
                         self.profile = self.setup_name.clone();
                         if let Err(error) = profile::save(&self.data_dir, &self.setup_name) {
@@ -1266,7 +1257,7 @@ impl App {
                     self.screen = Screen::Chat;
                     self.status = "setup finished".to_string();
                 } else {
-                    self.setup_step = (self.setup_step + 1).min(7);
+                    self.setup_step = (self.setup_step + 1).min(6);
                 }
             }
             KeyCode::Char('p') | KeyCode::Up => {
@@ -1308,8 +1299,6 @@ impl App {
 
         if step == Step::Privacy {
             match key.code {
-                KeyCode::Char('h') => self.onboarding.hide_ip = !self.onboarding.hide_ip,
-                KeyCode::Char('r') => self.onboarding.relay_only = !self.onboarding.relay_only,
                 KeyCode::Enter => self.onboarding.step = Step::Choice,
                 // `esc: back` in the footer has to go somewhere: this step's
                 // predecessor is the name step.
@@ -1858,7 +1847,7 @@ impl App {
                         "/unmute [channel|guild]".to_string(),
                         "/voice <sub>        voice calls: join, leave, mute, deafen, ptt, status"
                             .to_string(),
-                        "/settings [tab]     full-page settings: user, v2, network, preferences, plugins"
+                        "/settings [tab]     full-page settings: user, voice, network, preferences"
                             .to_string(),
                         "/setup              the stepped first-run setup flow".to_string(),
                         "/map                network map of swarms and peers".to_string(),
@@ -3488,7 +3477,7 @@ fn policy_lines(view: &PolicyView) -> Vec<String> {
     let effective = &view.effective;
     let mut lines = vec![
         format!(
-            "commune policy: {} ({})",
+            "commune policy (read-only): {} ({})",
             guild.profile.name(),
             guild.topology.name()
         ),
@@ -3581,7 +3570,6 @@ fn policy_lines(view: &PolicyView) -> Vec<String> {
         view.raised_by_client.join(", ")
     };
     lines.push(format!("raised by client: {raised}"));
-    lines.push("read model only; policy enforcement is not implemented".to_string());
     lines
 }
 

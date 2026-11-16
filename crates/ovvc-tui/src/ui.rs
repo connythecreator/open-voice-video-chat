@@ -384,6 +384,17 @@ fn strip_roles(markers: &str) -> String {
         .join(" ")
 }
 
+/// The direct/relayed label for a media link. Only WebRTC measures whether a
+/// candidate pair goes through TURN, so the libp2p fallback reports unknown
+/// rather than claiming a direct path it never observed.
+fn link_state(audio: &ovvc_control::VoiceAudioStats) -> &'static str {
+    if audio.transport == "webrtc" {
+        if audio.relayed { "relayed" } else { "direct" }
+    } else {
+        "relay=unknown"
+    }
+}
+
 fn draw_members(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
     let block = Block::default()
         .borders(Borders::LEFT)
@@ -430,7 +441,7 @@ fn draw_members(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
                         audio.transport,
                         audio.rtt_ms,
                         audio.packets_lost,
-                        if audio.relayed { "relayed" } else { "direct" }
+                        link_state(audio)
                     ),
                     faint(t),
                 )));
@@ -461,7 +472,7 @@ fn draw_members(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
                         audio.transport,
                         audio.rtt_ms,
                         audio.packets_lost,
-                        if audio.relayed { "relayed" } else { "direct" }
+                        link_state(audio)
                     ),
                     faint(t),
                 )));
@@ -1296,48 +1307,21 @@ fn draw_onboarding(frame: &mut Frame, app: &App) {
                 Style::new().fg(t.bright).add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::raw(""));
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if app.onboarding.hide_ip {
-                        "  [x] "
-                    } else {
-                        "  [ ] "
-                    },
-                    Style::new().fg(t.accent),
-                ),
-                Span::styled("hide my IP from peers", Style::new().fg(t.text)),
-            ]));
             lines.push(Line::from(Span::styled(
-                "      no backing yet: the daemon advertises and dials direct addresses",
-                Style::new().fg(t.yellow),
+                "  telemetry       ovvc collects none",
+                Style::new().fg(t.text),
             )));
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if app.onboarding.relay_only {
-                        "  [x] "
-                    } else {
-                        "  [ ] "
-                    },
-                    Style::new().fg(t.accent),
-                ),
-                Span::styled("relay only", Style::new().fg(t.text)),
-            ]));
             lines.push(Line::from(Span::styled(
-                "      no relay service exists yet, and this choice is not saved past this window",
-                Style::new().fg(t.yellow),
+                "  invites         bearer codes: anyone holding one can join",
+                Style::new().fg(t.text),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  addresses       direct, or through a relay you configure",
+                Style::new().fg(t.text),
             )));
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
-                "  block list: not implemented · telemetry: ovvc collects none",
-                muted(t),
-            )));
-            lines.push(Line::from(Span::styled(
-                "  invites are bearer codes: anyone holding one can join",
-                muted(t),
-            )));
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
-                "  h: hide ip · r: relay only · enter: continue · esc: back",
+                "  enter: continue · esc: back",
                 muted(t),
             )));
         }
@@ -1592,7 +1576,7 @@ fn settings_body(app: &App, t: &Palette) -> Vec<Line<'static>> {
     match app.settings_tab {
         SettingsTab::User => {
             let name = if app.profile.is_empty() { "anonymous" } else { &app.profile };
-            add(&mut lines, format!("avatar          [C]  [ change ]"));
+            add(&mut lines, "avatar          initials".to_string());
             add(&mut lines, format!("display name    [ {name} ]"));
             add(&mut lines, "bio             [ set from /profile ]".to_string());
             add(
@@ -1636,20 +1620,13 @@ fn settings_body(app: &App, t: &Palette) -> Vec<Line<'static>> {
                     .map(|epoch| epoch.to_string())
                     .unwrap_or_else(|| "-".to_string());
                 add(&mut lines, format!("media key epoch epoch {epoch}"));
-                add(&mut lines, "relay policy    direct only   not implemented".to_string());
                 add(&mut lines, "diagnostics     /diagnostics".to_string());
-                add(&mut lines, "plugin perms    none installed".to_string());
             }
         }
         SettingsTab::VoiceVideo => {
             add(&mut lines, "input device    default microphone".to_string());
             add(&mut lines, "output device   default speakers".to_string());
             add(&mut lines, "push-to-talk    off   key: F8".to_string());
-            if app.detail_level >= DetailLevel::Advanced {
-                add(&mut lines, "camera          no camera   video not implemented".to_string());
-                add(&mut lines, "noise suppress  off".to_string());
-                add(&mut lines, "video quality   balanced".to_string());
-            }
             if app.detail_level == DetailLevel::Expert {
                 if let Some(audio) = &app.voice.audio {
                     add(
@@ -1660,7 +1637,6 @@ fn settings_body(app: &App, t: &Palette) -> Vec<Line<'static>> {
                         ),
                     );
                 }
-                add(&mut lines, "relay policy    direct only   not implemented".to_string());
             }
         }
         SettingsTab::Network => {
@@ -1703,7 +1679,6 @@ fn settings_body(app: &App, t: &Palette) -> Vec<Line<'static>> {
                             .unwrap_or_else(|| "(none; ovvc runs no relay)".to_string())
                     ),
                 );
-                add(&mut lines, "mDNS            off".to_string());
                 add(&mut lines, format!("peers           {}", app.online_peers.len()));
             }
             if app.detail_level == DetailLevel::Expert {
@@ -1713,8 +1688,6 @@ fn settings_body(app: &App, t: &Palette) -> Vec<Line<'static>> {
                 for peer in &app.online_peers {
                     add(&mut lines, format!("peer {peer}"));
                 }
-                add(&mut lines, "relay only      not implemented".to_string());
-                add(&mut lines, "hide my IP      not implemented".to_string());
                 add(&mut lines, "diagnostics     /diagnostics".to_string());
             }
         }
@@ -1750,25 +1723,6 @@ fn settings_body(app: &App, t: &Palette) -> Vec<Line<'static>> {
             if app.detail_level >= DetailLevel::Advanced {
                 add(&mut lines, format!("member panel           {}", on_off(app.show_members)));
             }
-            if app.detail_level == DetailLevel::Expert {
-                add(&mut lines, "density                comfortable".to_string());
-                add(&mut lines, "copy level             clean".to_string());
-            }
-        }
-        SettingsTab::Plugins => {
-            add(&mut lines, "installed       (none)".to_string());
-            add(&mut lines, "permissions     no plugin is enabled by default".to_string());
-            add(
-                &mut lines,
-                format!(
-                    "directory       {}",
-                    directories::ProjectDirs::from("org", "ovvc", "ovvc")
-                        .map(|dirs| dirs.config_dir().join("plugins").display().to_string())
-                        .unwrap_or_else(|| "no config directory".to_string())
-                ),
-            );
-            add(&mut lines, "sandbox         not implemented".to_string());
-            add(&mut lines, "refresh         no plugin is installed".to_string());
         }
     }
     lines.push(Line::raw(""));
@@ -1831,7 +1785,7 @@ fn draw_settings(frame: &mut Frame, app: &App) {
 fn draw_setup(frame: &mut Frame, app: &App) {
     let t = theme::palette();
     let mut lines = vec![Line::from(Span::styled(
-        format!(" setup {}/7", app.setup_step),
+        format!(" setup {}/6", app.setup_step),
         Style::new().fg(t.bright).add_modifier(Modifier::BOLD),
     ))];
     lines.push(Line::raw(""));
@@ -1839,9 +1793,8 @@ fn draw_setup(frame: &mut Frame, app: &App) {
         "identity",
         "avatar and bio",
         "theme",
-        "voice and video",
-        "network and privacy",
-        "plugins",
+        "voice",
+        "network",
         "review",
     ]
     .iter()
@@ -1888,7 +1841,7 @@ fn draw_setup(frame: &mut Frame, app: &App) {
             )));
         }
         2 => {
-            lines.push(Line::from(Span::styled(" avatar          [ use initials ]", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" avatar          initials", Style::new().fg(t.text))));
             lines.push(Line::from(Span::styled(" bio             [ set from /profile ]", Style::new().fg(t.text))));
             lines.push(Line::from(Span::styled(" no avatar is chosen; initials are used, as in the TUI member list.", faint(&t))));
         }
@@ -1917,10 +1870,7 @@ fn draw_setup(frame: &mut Frame, app: &App) {
         4 => {
             lines.push(Line::from(Span::styled(" input device      default microphone", Style::new().fg(t.text))));
             lines.push(Line::from(Span::styled(" output device     default speakers", Style::new().fg(t.text))));
-            lines.push(Line::from(Span::styled(" camera            no camera", Style::new().fg(t.text))));
             lines.push(Line::from(Span::styled(" push-to-talk      off   key: F8", Style::new().fg(t.text))));
-            lines.push(Line::from(Span::styled(" noise suppression off", Style::new().fg(t.text))));
-            lines.push(Line::from(Span::styled(" video quality     balanced", Style::new().fg(t.text))));
         }
         5 => {
             let listen = app
@@ -1933,16 +1883,8 @@ fn draw_setup(frame: &mut Frame, app: &App) {
             lines.push(Line::from(Span::styled(" fixed port        TCP 41000; forward it for a friend outside your network", faint(&t))));
             lines.push(Line::from(Span::styled(" dial address      optional", Style::new().fg(t.text))));
             lines.push(Line::from(Span::styled(" relay address     optional; ovvc runs no relay service", faint(&t))));
-            lines.push(Line::from(Span::styled(" mDNS              off", Style::new().fg(t.text))));
-            lines.push(Line::from(Span::styled(" relay only        [ not implemented ]", muted(&t))));
-            lines.push(Line::from(Span::styled(" hide my IP        [ not implemented ]", muted(&t))));
             lines.push(Line::from(Span::styled(" presence visible  on", Style::new().fg(t.text))));
             lines.push(Line::from(Span::styled(" invite policy     bearer code, anyone holding it can join", faint(&t))));
-        }
-        6 => {
-            lines.push(Line::from(Span::styled(" installed         (none)", Style::new().fg(t.text))));
-            lines.push(Line::from(Span::styled(" available         browse the plugin directory", Style::new().fg(t.text))));
-            lines.push(Line::from(Span::styled(" permissions       no plugin is enabled by default", Style::new().fg(t.text))));
         }
         _ => {
             let name = if app.setup_name.is_empty() {
@@ -1960,8 +1902,7 @@ fn draw_setup(frame: &mut Frame, app: &App) {
                 ("avatar", "initials".to_string()),
                 ("theme", theme),
                 ("voice", "default microphone, default speakers, ptt off".to_string()),
-                ("network", "mDNS off, presence visible".to_string()),
-                ("plugins", "none".to_string()),
+                ("network", "direct addresses, presence visible".to_string()),
             ] {
                 lines.push(Line::from(vec![
                     Span::styled(format!(" {label:<10}"), muted(&t)),
@@ -2008,7 +1949,7 @@ fn draw_network_map(frame: &mut Frame, app: &App) {
                 let status = app.presence_for(member.author);
                 lines.push(Line::from(Span::styled(
                     format!(
-                        " |  +- [{}] {}  {}  direct  e2ee 1",
+                        " |  +- [{}] {}  {}  direct",
                         member
                             .display_name
                             .chars()
@@ -2029,7 +1970,7 @@ fn draw_network_map(frame: &mut Frame, app: &App) {
     }
     for conversation in &app.direct_messages {
         lines.push(Line::from(Span::styled(
-            format!(" +- dm: {}  direct  e2ee 1", conversation.peer.display_name),
+            format!(" +- dm: {}  direct", conversation.peer.display_name),
             Style::new().fg(t.text),
         )));
     }
@@ -2049,7 +1990,7 @@ fn draw_network_map(frame: &mut Frame, app: &App) {
     }
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
-        " ring: swarm · dot: peer · solid: direct · dashed: relayed · you: this device",
+        " ring: swarm · dot: peer · solid: direct · you: this device",
         faint(&t),
     )));
     draw_full_page(frame, app, "network map: swarms and peers", lines, "esc: close · /level expert: raw ids and addresses");
@@ -2125,10 +2066,6 @@ fn draw_diagnostics(frame: &mut Frame, app: &App) {
     for address in &app.listen_addrs {
         lines.push(Line::from(Span::styled(format!(" {address}"), faint(&t))));
     }
-    lines.push(Line::from(Span::styled(
-        " relay-only: not implemented · hide my IP: not implemented",
-        Style::new().fg(t.yellow),
-    )));
     if let Some(audio) = &app.voice.audio {
         lines.push(Line::from(Span::styled(
             format!(" e2ee epoch {} · trust signed", audio.epoch),
@@ -2137,7 +2074,7 @@ fn draw_diagnostics(frame: &mut Frame, app: &App) {
     }
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
-        " policy: /policy shows the read model; enforcement and signed policy events are not implemented.",
+        " policy: /policy shows a read-only view of this commune's policy.",
         faint(&t),
     )));
     draw_full_page(
@@ -2548,7 +2485,14 @@ mod tests {
         app.detail_level = crate::app::DetailLevel::Expert;
         let screen = render(&mut app);
         assert!(screen.contains("media key epoch"), "{screen}");
-        assert!(screen.contains("plugin perms"), "{screen}");
+        assert!(
+            !screen.contains("plugin"),
+            "the plugin tab and its rows are not part of v0.1: {screen}"
+        );
+        assert!(
+            !screen.contains("relay"),
+            "relay-only controls are not part of v0.1: {screen}"
+        );
 
         app.settings_tab = crate::app::SettingsTab::Preferences;
         let screen = render(&mut app);
@@ -2556,7 +2500,7 @@ mod tests {
     }
 
     #[test]
-    fn the_setup_screen_lists_all_seven_steps() {
+    fn the_setup_screen_lists_all_six_steps() {
         let dir = tempfile::tempdir().expect("temp dir");
         let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
         client.create_guild("terminal").expect("guild");
@@ -2569,9 +2513,13 @@ mod tests {
         app.input = crate::input::Input::with_text("ada");
         let screen = render(&mut app);
         assert!(screen.contains("[>] 1 identity"), "{screen}");
-        assert!(screen.contains("[ ] 7 review"), "{screen}");
+        assert!(screen.contains("[ ] 6 review"), "{screen}");
         assert!(screen.contains("display name"), "{screen}");
         assert!(screen.contains("read only"), "{screen}");
+        assert!(
+            !screen.contains("plugins"),
+            "the plugin step is not part of v0.1: {screen}"
+        );
 
         app.setup_step = 3;
         let screen = render(&mut app);
@@ -2694,8 +2642,15 @@ mod tests {
         app.onboarding.step = crate::app::Step::Privacy;
         let screen = render(&mut app);
         assert!(screen.contains("Privacy and security"), "{screen:?}");
-        assert!(screen.contains("hide my IP from peers"), "{screen:?}");
-        assert!(screen.contains("no backing yet"), "{screen:?}");
+        assert!(screen.contains("ovvc collects none"), "{screen:?}");
+        assert!(
+            !screen.contains("hide my IP"),
+            "the privacy step must not advertise a control with no backing: {screen:?}"
+        );
+        assert!(
+            !screen.contains("relay only"),
+            "the privacy step must not advertise relay-only mode: {screen:?}"
+        );
     }
 
     #[test]

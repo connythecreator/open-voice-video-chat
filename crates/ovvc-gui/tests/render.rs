@@ -424,6 +424,25 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
     for size in SIZES {
         render(&ctx, &mut state, size);
     }
+
+    // The expert connection block reports the star media path the daemon now
+    // runs, not the old forwarding-pending caveat.
+    state.detail_level = DetailLevel::Expert;
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("media: star")),
+        "the panel should name the star media path: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("keys: leaf->hub")),
+        "the panel should name the star key rule: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("forwarding pending")),
+        "the panel must not repeat the stale forwarding caveat: {texts:?}"
+    );
 }
 
 #[test]
@@ -781,6 +800,12 @@ fn network_settings_expose_the_fixed_port_public_address_and_relay() {
         texts.iter().any(|text| text.contains("UPnP")),
         "the router limitation should be explained: {texts:?}"
     );
+    for hidden in ["relay only", "hide my IP", "mDNS", "sandbox"] {
+        assert!(
+            !texts.iter().any(|text| text.contains(hidden)),
+            "v0.1 must not surface the unimplemented {hidden} control: {texts:?}"
+        );
+    }
 }
 
 #[test]

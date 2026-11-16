@@ -194,9 +194,9 @@ pub(crate) struct RosterRow {
 pub(crate) struct VoiceRoster {
     pub capacity: String,
     pub topology: &'static str,
-    /// The media path that is actually running, which is still the all-pairs
-    /// path while hub forwarding is pending.
-    pub media: &'static str,
+    /// The media path that is actually running: an all-pairs mesh below the
+    /// limit, or the flat star once the hub forwards leaf traffic.
+    pub media: String,
     /// The elected hub, backup, trust tier and key epoch.
     pub hub: String,
     pub rows: Vec<RosterRow>,
@@ -209,11 +209,9 @@ pub fn capacity_hint(snapshot: &VoiceSnapshot) -> String {
 
 /// The signalled call topology.
 ///
-/// The control plane now elects a hub and reports a flat star above two
-/// members. The interim media path still opens one peer connection per author,
-/// so the call panel labels the topology `star` and the hub is the elected
-/// master; full hub forwarding is the next media increment and documented in
-/// `HUB-FORWARDING.local.md`.
+/// The control plane elects a hub and reports a flat star above two members.
+/// A two-member call is a direct pair, and a larger call under the automatic
+/// scope stays a mesh until it passes the mesh limit.
 pub fn topology_label(snapshot: &VoiceSnapshot) -> &'static str {
     match snapshot.topology {
         CallTopology::Mesh => "mesh",
@@ -221,16 +219,18 @@ pub fn topology_label(snapshot: &VoiceSnapshot) -> &'static str {
     }
 }
 
-/// The media path that is actually running.
-///
-/// The signalled topology can be a star while every leaf still opens a
-/// connection to every other leaf and every key is still all-pairs. The panel
-/// must say both things, so the star is not mistaken for a working hub.
-pub fn media_label(snapshot: &VoiceSnapshot) -> &'static str {
-    match snapshot.topology {
-        CallTopology::Mesh => "media mesh · keys all-pairs",
-        CallTopology::Star { .. } => {
-            "media mesh (forwarding pending) · keys all-pairs (leaf->hub pending)"
+/// The media path that is actually running, with the key rule that goes with
+/// it. A star forwards leaf traffic through the hub and keys only leaf-to-hub
+/// pairs; a mesh keeps one key for every pair.
+pub fn media_label(snapshot: &VoiceSnapshot) -> String {
+    match &snapshot.topology {
+        CallTopology::Mesh => "media mesh · keys all-pairs".to_string(),
+        CallTopology::Star { leaves, .. } => {
+            let noun = if leaves.len() == 1 { "leaf" } else { "leaves" };
+            format!(
+                "media star · {} {noun} · keys leaf->hub",
+                leaves.len()
+            )
         }
     }
 }
@@ -1005,19 +1005,20 @@ mod tests {
     }
 
     #[test]
-    fn a_forwarding_snapshot_renders_as_a_star() {
+    fn a_star_snapshot_names_the_forwarding_path_and_key_rule() {
         let snapshot = snapshot_with(None);
         assert_eq!(capacity_hint(&snapshot), "2/6");
-        // The control plane now reports a flat star above two members. The
-        // interim media path still connects every peer directly; the hub line
-        // records that forwarding is pending.
+        // The control plane reports a flat star above two members, and the
+        // media path forwards leaf traffic through the elected hub.
         assert_eq!(topology_label(&snapshot), "star");
         assert_eq!(snapshot.hub, Some(author(1)));
         assert!(matches!(snapshot.topology, CallTopology::Star { .. }));
-        assert!(
-            media_label(&snapshot).contains("forwarding pending"),
-            "the panel must keep the forwarding caveat"
+        assert_eq!(
+            media_label(&snapshot),
+            "media star · 1 leaf · keys leaf->hub",
+            "the panel must report the star media path, not a pending mesh"
         );
+        assert!(!media_label(&snapshot).contains("forwarding pending"));
         let hub = hub_label(&snapshot);
         assert!(hub.contains("hub"));
         assert!(hub.contains("backup"));
@@ -1397,8 +1398,10 @@ mod tests {
         assert!(screen.contains("~ standup [2/6]"), "{screen}");
         assert!(screen.contains("call 2/6"), "{screen}");
         assert!(screen.contains("star"), "{screen}");
-        assert!(screen.contains("forwarding pending"), "{screen}");
-        assert!(screen.contains("keys all-pairs"), "{screen}");
+        assert!(screen.contains("media star"), "{screen}");
+        assert!(screen.contains("keys leaf->hub"), "{screen}");
+        assert!(!screen.contains("forwarding pending"), "{screen}");
+        assert!(!screen.contains("keys all-pairs"), "{screen}");
         assert!(screen.contains("[spk] [hub]"), "{screen}");
         assert!(screen.contains("[mute] [backup]"), "{screen}");
         assert!(screen.contains("hub "), "{screen}");
@@ -1578,8 +1581,7 @@ mod tests {
         let members: Vec<AuthorId> = (1..=7).map(author).collect();
         let mut snapshot = snapshot_of(channel, &members);
         // The control plane elects a hub and derives a flat star above
-        // MESH_LIMIT; the interim media path still opens one connection per
-        // author, which the panel does not try to hide.
+        // MESH_LIMIT, and the media path forwards each leaf through it.
         snapshot.topology = CallTopology::Star {
             hub: members[0],
             leaves: members[1..].to_vec(),
@@ -1598,13 +1600,18 @@ mod tests {
             "a seven-member call must say star: {screen}"
         );
         assert!(
-            screen.contains("forwarding pending"),
-            "the panel must keep the forwarding caveat: {screen}"
+            screen.contains("media star"),
+            "the panel must report the star media path: {screen}"
         );
         assert!(
-            screen.contains("keys all-pairs"),
-            "the panel must state the actual keyring: {screen}"
+            screen.contains("6 leaves"),
+            "the panel must report the leaf count: {screen}"
         );
+        assert!(
+            screen.contains("keys leaf->hub"),
+            "the panel must state the star key rule: {screen}"
+        );
+        assert!(!screen.contains("forwarding pending"), "{screen}");
         assert!(screen.contains("[hub]"), "{screen}");
     }
 }

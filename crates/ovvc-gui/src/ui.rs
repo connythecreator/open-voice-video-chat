@@ -1188,11 +1188,9 @@ fn onboarding(
 }
 
 /// Calls at or below this size are fully connected under the automatic scope.
-/// Above it the control plane may report a star, while the media path still
-/// opens a connection to every peer until hub forwarding lands. The panel
-/// shows the signalled topology and says the media path is mesh with
-/// forwarding pending. Mirrors `ovvc_media::MESH_LIMIT` so the panel does not
-/// grow a media dependency to render one number.
+/// Above it the control plane reports a flat star and the media path forwards
+/// each leaf through the elected hub. Mirrors `ovvc_media::MESH_LIMIT` so the
+/// panel does not grow a media dependency to render one number.
 const VOICE_CAPACITY: usize = 6;
 
 /// The voice-channel panel: join/leave, the three local flags, the roster and
@@ -1330,6 +1328,11 @@ fn draw_voice_panel(
                     .color(t.muted),
                 );
                 ui.label(
+                    RichText::new(voice_media_line(&snapshot.topology))
+                        .size(10.0)
+                        .color(t.muted),
+                );
+                ui.label(
                     RichText::new(format!(
                         "audio: backend={} peers={} latency={}ms xruns={}",
                         audio.backend, audio.peers, audio.latency_ms, audio.xruns
@@ -1460,12 +1463,16 @@ fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
     }
 }
 
-/// The media path that is actually running, with the forwarding caveat.
-fn voice_media_line(topology: &ovvc_control::CallTopology) -> &'static str {
+/// The media path that is running, with the key rule that goes with it.
+fn voice_media_line(topology: &ovvc_control::CallTopology) -> String {
     match topology {
-        ovvc_control::CallTopology::Mesh => "media mesh  keys all-pairs",
-        ovvc_control::CallTopology::Star { .. } => {
-            "media mesh (forwarding pending)  keys all-pairs (leaf->hub pending)"
+        ovvc_control::CallTopology::Mesh => "media: mesh  keys: all-pairs".to_string(),
+        ovvc_control::CallTopology::Star { leaves, .. } => {
+            let noun = if leaves.len() == 1 { "leaf" } else { "leaves" };
+            format!(
+                "media: star  {} {noun}  keys: leaf->hub",
+                leaves.len()
+            )
         }
     }
 }
@@ -2564,11 +2571,6 @@ fn draw_dialogs(
                             state.dialog = Dialog::None;
                         }
                     });
-                    ui.label(
-                        RichText::new("deleting a channel is not implemented")
-                            .size(10.0)
-                            .color(t.faint),
-                    );
                 }
                 Dialog::Join => {
                     ui.label(
@@ -3400,7 +3402,7 @@ fn level_rail(
             ),
             (
                 DetailLevel::Expert,
-                "+ trust, transport, roles, media keys, relay, diagnostics",
+                "+ trust, transport, roles, media keys, diagnostics",
             ),
         ] {
             ui.label(
@@ -3617,10 +3619,9 @@ fn settings_list(
         );
         let description = match state.settings_tab {
             SettingsTab::User => "identity and profile; the level rail decides which rows are visible",
-            SettingsTab::VoiceVideo => "voice and video devices and policy",
-            SettingsTab::Network => "listen and dial addresses, peers and diagnostics",
+            SettingsTab::VoiceVideo => "voice devices, push-to-talk and the media path",
+            SettingsTab::Network => "listen and dial addresses, relay and diagnostics",
             SettingsTab::Preferences => "notifications and appearance; theme is written to theme.toml",
-            SettingsTab::Plugins => "installed plugins, permissions and sandbox state",
         };
         ui.label(RichText::new(description).size(10.0).color(t.muted));
         ui.add_space(4.0);
@@ -3646,13 +3647,7 @@ fn settings_list(
                         t,
                     );
                     ui.add_space(26.0);
-                    if ui.button("[ change ]").clicked() {
-                        state.notice = Some(
-                            "choosing an avatar image is not implemented yet; initials are used"
-                                .to_string(),
-                        );
-                    }
-                    ui.label(RichText::new("initials are the TUI fallback").size(9.0).color(t.faint));
+                    ui.label(RichText::new("initials are used").size(10.0).color(t.muted));
                 });
                 row_divider(ui, t);
 
@@ -3758,22 +3753,11 @@ fn settings_list(
                     );
                     row_divider(ui, t);
 
-                    settings_label(ui, "relay policy", Some("expert"), t);
-                    ui.horizontal(|ui| {
-                        settings_value(ui, "direct only", t);
-                        ui.label(RichText::new("not implemented").size(9.0).color(t.yellow));
-                    });
-                    row_divider(ui, t);
-
                     settings_label(ui, "diagnostics", Some("expert"), t);
                     if ui.button("[ open diagnostics ]").clicked() {
                         state.diagnostics_confirm_shutdown = false;
                         state.screen = ScreenView::Diagnostics;
                     }
-                    row_divider(ui, t);
-
-                    settings_label(ui, "plugin permissions", Some("expert"), t);
-                    settings_value(ui, "none installed", t);
                     row_divider(ui, t);
                 }
 
@@ -3788,21 +3772,11 @@ fn settings_list(
             }
             SettingsTab::VoiceVideo => {
                 settings_label(ui, "input device", Some("simple"), t);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.voice_input)
-                        .frame(field_frame(t))
-                        .desired_width(260.0)
-                        .hint_text("default microphone"),
-                );
+                settings_value(ui, "default microphone", t);
                 row_divider(ui, t);
 
                 settings_label(ui, "output device", Some("simple"), t);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.voice_output)
-                        .frame(field_frame(t))
-                        .desired_width(260.0)
-                        .hint_text("default speakers"),
-                );
+                settings_value(ui, "default speakers", t);
                 row_divider(ui, t);
 
                 settings_label(ui, "push-to-talk", Some("simple"), t);
@@ -3829,49 +3803,6 @@ fn settings_list(
                 });
                 row_divider(ui, t);
 
-                if state.detail_level >= DetailLevel::Advanced {
-                    settings_label(ui, "camera", Some("advanced"), t);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.voice_camera)
-                                .frame(field_frame(t))
-                                .desired_width(200.0)
-                                .hint_text("no camera"),
-                        );
-                        ui.label(
-                            RichText::new("video capture not implemented")
-                                .size(9.0)
-                                .color(t.yellow),
-                        );
-                    });
-                    row_divider(ui, t);
-
-                    settings_label(ui, "noise suppression", Some("advanced"), t);
-                    ui.checkbox(&mut state.noise_suppression, "suppress background noise");
-                    row_divider(ui, t);
-
-                    settings_label(ui, "video quality", Some("advanced"), t);
-                    ui.horizontal(|ui| {
-                        for (index, label) in
-                            ["low", "balanced", "high"].iter().enumerate()
-                        {
-                            let selected = state.video_quality == index;
-                            let mut button = egui::Button::new(
-                                RichText::new(format!("[ {label} ]"))
-                                    .size(11.0)
-                                    .color(if selected { t.select_fg } else { t.muted }),
-                            );
-                            if selected {
-                                button = button.fill(t.select_bg);
-                            }
-                            if ui.add(button).clicked() {
-                                state.video_quality = index;
-                            }
-                        }
-                    });
-                    row_divider(ui, t);
-                }
-
                 if state.detail_level == DetailLevel::Expert {
                     settings_label(ui, "e2ee epoch", Some("expert"), t);
                     settings_value(
@@ -3881,13 +3812,6 @@ fn settings_list(
                             .unwrap_or_else(|| "no active call".to_string()),
                         t,
                     );
-                    row_divider(ui, t);
-
-                    settings_label(ui, "relay policy", Some("expert"), t);
-                    ui.horizontal(|ui| {
-                        settings_value(ui, "direct only", t);
-                        ui.label(RichText::new("not implemented").size(9.0).color(t.yellow));
-                    });
                     row_divider(ui, t);
 
                     if let Some(audio) = &state.voice.audio {
@@ -3907,7 +3831,7 @@ fn settings_list(
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "device selection is local to this window; the daemon opens the default device.",
+                        "the daemon opens the default microphone and speakers; there is no per-window device selection.",
                     )
                     .size(9.0)
                     .color(t.faint),
@@ -4042,10 +3966,6 @@ fn settings_list(
                     );
                     row_divider(ui, t);
 
-                    settings_label(ui, "mDNS", Some("advanced"), t);
-                    ui.checkbox(&mut state.wizard_mdns, "local discovery");
-                    row_divider(ui, t);
-
                     settings_label(ui, "peers", Some("advanced"), t);
                     if let Some(connection) = &state.connection {
                         let connected = connection
@@ -4092,20 +4012,6 @@ fn settings_list(
                     }
                     row_divider(ui, t);
 
-                    settings_label(ui, "relay only", Some("expert"), t);
-                    ui.horizontal(|ui| {
-                        settings_value(ui, "off", t);
-                        ui.label(RichText::new("not implemented").size(9.0).color(t.yellow));
-                    });
-                    row_divider(ui, t);
-
-                    settings_label(ui, "hide my IP", Some("expert"), t);
-                    ui.horizontal(|ui| {
-                        settings_value(ui, "off", t);
-                        ui.label(RichText::new("not implemented").size(9.0).color(t.yellow));
-                    });
-                    row_divider(ui, t);
-
                     settings_label(ui, "e2ee epoch", Some("expert"), t);
                     settings_value(
                         ui,
@@ -4116,7 +4022,7 @@ fn settings_list(
                     );
                     row_divider(ui, t);
 
-                    settings_label(ui, "policy", Some("expert"), t);
+                    settings_label(ui, "policy (read-only)", Some("expert"), t);
                     match &state.policy {
                         None => settings_value(ui, "not loaded yet", t),
                         Some(view) => {
@@ -4150,9 +4056,9 @@ fn settings_list(
                                     .color(t.faint),
                             );
                             ui.label(
-                                RichText::new("read model only; policy enforcement is not implemented")
+                                RichText::new("this is a read-only view")
                                     .size(9.0)
-                                    .color(t.yellow),
+                                    .color(t.faint),
                             );
                         }
                     }
@@ -4162,7 +4068,7 @@ fn settings_list(
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "relay-only mode and hiding your IP are not implemented. a configured relay is used for a circuit, not as a forced path.",
+                        "a configured relay is used for a circuit; ovvc itself runs no relay service.",
                     )
                     .size(9.0)
                     .color(t.faint),
@@ -4200,46 +4106,6 @@ fn settings_list(
                     row_divider(ui, t);
                 }
 
-                if state.detail_level == DetailLevel::Expert {
-                    settings_label(ui, "density", Some("expert"), t);
-                    ui.horizontal(|ui| {
-                        for (index, label) in ["comfortable", "compact"].iter().enumerate() {
-                            let selected = state.density == index;
-                            let mut button = egui::Button::new(
-                                RichText::new(format!("[ {label} ]"))
-                                    .size(11.0)
-                                    .color(if selected { t.select_fg } else { t.muted }),
-                            );
-                            if selected {
-                                button = button.fill(t.select_bg);
-                            }
-                            if ui.add(button).clicked() {
-                                state.density = index;
-                            }
-                        }
-                    });
-                    row_divider(ui, t);
-
-                    settings_label(ui, "copy level", Some("expert"), t);
-                    ui.horizontal(|ui| {
-                        for (index, label) in ["clean", "technical"].iter().enumerate() {
-                            let selected = state.copy_level == index;
-                            let mut button = egui::Button::new(
-                                RichText::new(format!("[ {label} ]"))
-                                    .size(11.0)
-                                    .color(if selected { t.select_fg } else { t.muted }),
-                            );
-                            if selected {
-                                button = button.fill(t.select_bg);
-                            }
-                            if ui.add(button).clicked() {
-                                state.copy_level = index;
-                            }
-                        }
-                    });
-                    row_divider(ui, t);
-                }
-
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
@@ -4258,53 +4124,6 @@ fn settings_list(
                     .size(9.0)
                     .color(t.faint),
                 );
-            }
-            SettingsTab::Plugins => {
-                settings_label(ui, "installed", Some("simple"), t);
-                settings_value(ui, "(none)", t);
-                row_divider(ui, t);
-
-                settings_label(ui, "available", Some("simple"), t);
-                ui.horizontal(|ui| {
-                    if ui.button("[ browse plugin directory ]").clicked() {
-                        state.notice = Some(
-                            "the plugin directory browser is not implemented yet".to_string(),
-                        );
-                    }
-                });
-                row_divider(ui, t);
-
-                settings_label(ui, "permissions", Some("simple"), t);
-                settings_value(ui, "no plugin is enabled by default", t);
-                row_divider(ui, t);
-
-                settings_label(ui, "plugin directory", Some("simple"), t);
-                let directory = directories::ProjectDirs::from("org", "ovvc", "ovvc")
-                    .map(|dirs| dirs.config_dir().join("plugins").display().to_string())
-                    .unwrap_or_else(|| "no config directory".to_string());
-                settings_value(ui, &directory, t);
-                row_divider(ui, t);
-
-                settings_label(ui, "sandbox state", Some("simple"), t);
-                ui.horizontal(|ui| {
-                    settings_value(ui, "not implemented", t);
-                    ui.label(
-                        RichText::new("plugins have no runtime yet")
-                            .size(9.0)
-                            .color(t.yellow),
-                    );
-                });
-                row_divider(ui, t);
-
-                if state.detail_level == DetailLevel::Expert {
-                    settings_label(ui, "plugin permissions", Some("expert"), t);
-                    settings_value(ui, "none installed, so no permission is granted", t);
-                    row_divider(ui, t);
-                }
-
-                if ui.button("[ refresh ]").clicked() {
-                    state.notice = Some("plugin list refreshed; no plugin is installed".to_string());
-                }
             }
         }
     });
@@ -4361,7 +4180,7 @@ fn draw_settings_page(
             ui.horizontal_centered(|ui| {
                 let compact = ui.available_width() < 640.0;
                 let tab_width = if compact {
-                    ((ui.available_width() - 16.0) / 5.0).max(38.0)
+                    ((ui.available_width() - 16.0) / SettingsTab::ALL.len() as f32).max(38.0)
                 } else {
                     104.0
                 };
@@ -4435,10 +4254,15 @@ fn setup_step_content(
         return;
     };
     ui.label(
-        RichText::new(format!("step {} / 8  {}", step.index(), step.label()))
-            .size(14.0)
-            .strong()
-            .color(t.bright),
+        RichText::new(format!(
+            "step {} / {}  {}",
+            step.index(),
+            WizardStep::ALL.len(),
+            step.label()
+        ))
+        .size(14.0)
+        .strong()
+        .color(t.bright),
     );
     ui.add_space(8.0);
 
@@ -4450,15 +4274,6 @@ fn setup_step_content(
                     .frame(field_frame(t))
                     .desired_width(320.0)
                     .hint_text("enter a display name"),
-            );
-            row_divider(ui, t);
-
-            settings_label(ui, "pronouns", Some("optional"), t);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.wizard_pronouns)
-                    .frame(field_frame(t))
-                    .desired_width(320.0)
-                    .hint_text("optional"),
             );
             row_divider(ui, t);
 
@@ -4480,7 +4295,7 @@ fn setup_step_content(
             );
             row_divider(ui, t);
             ui.label(
-                RichText::new("next is disabled until a display name is entered. no name, pronouns or presence is prefilled.")
+                RichText::new("next is disabled until a display name is entered. no name or presence is prefilled.")
                     .size(9.0)
                     .color(t.faint),
             );
@@ -4577,35 +4392,21 @@ fn setup_step_content(
                     t,
                 );
                 ui.add_space(42.0);
-                if ui.button("[ choose an avatar ]").clicked() {
-                    state.notice =
-                        Some("choosing an avatar image is not implemented yet".to_string());
-                }
-                if ui.button("[ use initials ]").clicked() {
-                    state.wizard_avatar_initials = true;
-                }
+                ui.label(RichText::new("initials are used").size(11.0).color(t.muted));
             });
             ui.label(
-                RichText::new("initials are used if you do not choose one; the TUI always uses initials.")
+                RichText::new("avatars are initials in v0.1; the TUI always uses initials.")
                     .size(9.0)
                     .color(t.faint),
             );
             row_divider(ui, t);
 
-            settings_label(ui, "bio", Some("optional"), t);
-            ui.add(
-                egui::TextEdit::multiline(&mut state.profile_about)
-                    .frame(field_frame(t))
-                    .desired_rows(3)
-                    .desired_width(420.0)
-                    .hint_text("a short introduction"),
-            );
+            settings_label(ui, "bio and links", Some("after setup"), t);
+            settings_value(ui, "set them from your profile editor", t);
             ui.label(
-                RichText::new(format!(
-                    "{MAX_PROFILE_ABOUT_BYTES} bytes, up to {MAX_PROFILE_LINKS} links of {MAX_PROFILE_LINK_BYTES} bytes"
-                ))
-                .size(9.0)
-                .color(t.faint),
+                RichText::new("setup does not publish a profile; the profile editor does.")
+                    .size(9.0)
+                    .color(t.faint),
             );
             row_divider(ui, t);
         }
@@ -4659,72 +4460,19 @@ fn setup_step_content(
             row_divider(ui, t);
         }
         WizardStep::VoiceVideo => {
-            settings_label(ui, "input device", Some("default microphone"), t);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.voice_input)
-                    .frame(field_frame(t))
-                    .desired_width(320.0)
-                    .hint_text("default microphone"),
-            );
+            settings_label(ui, "input device", Some("daemon default"), t);
+            settings_value(ui, "default microphone", t);
             row_divider(ui, t);
 
-            settings_label(ui, "output device", Some("default speakers"), t);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.voice_output)
-                    .frame(field_frame(t))
-                    .desired_width(320.0)
-                    .hint_text("default speakers"),
-            );
-            row_divider(ui, t);
-
-            settings_label(ui, "camera", Some("explicit choice"), t);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.voice_camera)
-                        .frame(field_frame(t))
-                        .desired_width(220.0)
-                        .hint_text("no camera"),
-                );
-                ui.label(RichText::new("or [ choose ]").size(10.0).color(t.faint));
-            });
+            settings_label(ui, "output device", Some("daemon default"), t);
+            settings_value(ui, "default speakers", t);
             row_divider(ui, t);
 
             settings_label(ui, "push-to-talk", Some("off by default"), t);
-            ui.horizontal(|ui| {
-                if ui
-                    .button(if state.wizard_ptt { "[ off ]" } else { "[ on ]" })
-                    .clicked()
-                {
-                    state.wizard_ptt = !state.wizard_ptt;
-                }
-                ui.label(RichText::new("key: F8").size(10.0).color(t.faint));
-            });
-            row_divider(ui, t);
-
-            settings_label(ui, "noise suppression", Some("off by default"), t);
-            ui.checkbox(&mut state.wizard_noise_suppression, "suppress background noise");
-            row_divider(ui, t);
-
-            settings_label(ui, "video quality", Some("balanced"), t);
-            ui.horizontal(|ui| {
-                for (index, label) in ["low", "balanced", "high"].iter().enumerate() {
-                    let selected = state.wizard_video_quality == index;
-                    let mut button = egui::Button::new(
-                        RichText::new(format!("[ {label} ]"))
-                            .size(11.0)
-                            .color(if selected { t.select_fg } else { t.muted }),
-                    );
-                    if selected {
-                        button = button.fill(t.select_bg);
-                    }
-                    if ui.add(button).clicked() {
-                        state.wizard_video_quality = index;
-                    }
-                }
-            });
+            settings_value(ui, "off, key: F8, change it in the call panel", t);
             row_divider(ui, t);
             ui.label(
-                RichText::new("every value starts as a deliberate choice or an explicit off.")
+                RichText::new("the daemon opens the default audio device; the call panel owns the live voice controls.")
                     .size(9.0)
                     .color(t.faint),
             );
@@ -4787,61 +4535,9 @@ fn setup_step_content(
             );
             row_divider(ui, t);
 
-            settings_label(ui, "mDNS", Some("off"), t);
-            ui.checkbox(&mut state.wizard_mdns, "local discovery");
-            row_divider(ui, t);
-
-            settings_label(ui, "relay only", None, t);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("[ not implemented ]").size(11.0).color(t.muted));
-                ui.label(
-                    RichText::new("a relay address is used when set; forcing every link through it is not built")
-                        .size(9.0)
-                        .color(t.faint),
-                );
-            });
-            row_divider(ui, t);
-
-            settings_label(ui, "hide my IP", None, t);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("[ not implemented ]").size(11.0).color(t.muted));
-                ui.label(
-                    RichText::new("the daemon advertises direct addresses")
-                        .size(9.0)
-                        .color(t.faint),
-                );
-            });
-            row_divider(ui, t);
-
-            settings_label(ui, "presence visible", Some("on"), t);
-            ui.checkbox(
-                &mut state.privacy.discoverable,
-                "let commune members see my presence",
-            );
-            row_divider(ui, t);
-
             settings_label(ui, "invite policy", None, t);
             settings_value(ui, "bearer code, anyone holding it can join", t);
             row_divider(ui, t);
-        }
-        WizardStep::Plugins => {
-            settings_label(ui, "installed", None, t);
-            settings_value(ui, "(none)", t);
-            row_divider(ui, t);
-            settings_label(ui, "available", None, t);
-            if ui.button("[ browse the plugin directory ]").clicked() {
-                state.notice =
-                    Some("the plugin directory browser is not implemented yet".to_string());
-            }
-            row_divider(ui, t);
-            settings_label(ui, "permissions", None, t);
-            settings_value(ui, "no plugin is enabled by default", t);
-            row_divider(ui, t);
-            ui.label(
-                RichText::new("plugins have no runtime and no sandbox yet.")
-                    .size(9.0)
-                    .color(t.faint),
-            );
         }
         WizardStep::Review => {
             let theme_name = state
@@ -4874,37 +4570,24 @@ fn setup_step_content(
             for (label, value) in [
                 ("identity", name),
                 ("commune", commune),
-                (
-                    "avatar",
-                    if state.wizard_avatar_initials {
-                        "initials [C]".to_string()
-                    } else {
-                        "chosen image".to_string()
-                    },
-                ),
+                ("avatar", "initials".to_string()),
                 ("theme", theme_name),
                 (
                     "voice",
-                    format!(
-                        "{}, {}, ptt {}",
-                        state.voice_input,
-                        state.voice_output,
-                        if state.wizard_ptt { "on" } else { "off" }
-                    ),
+                    "default microphone, default speakers, ptt off".to_string(),
                 ),
                 (
                     "network",
                     format!(
-                        "mDNS {}, presence {}",
-                        if state.wizard_mdns { "on" } else { "off" },
-                        if state.privacy.discoverable {
-                            "visible"
+                        "listen {}, relay {}",
+                        state.network_listen,
+                        if state.network_relay.trim().is_empty() {
+                            "none"
                         } else {
-                            "hidden"
+                            "set"
                         }
                     ),
                 ),
-                ("plugins", "none".to_string()),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -4963,9 +4646,13 @@ fn draw_setup_page(
             ui.horizontal_centered(|ui| {
                 ui.label(RichText::new("setup").size(14.0).strong().color(t.bright));
                 ui.label(
-                    RichText::new(format!("{} / 8", step.index()))
-                        .size(11.0)
-                        .color(t.muted),
+                    RichText::new(format!(
+                        "{} / {}",
+                        step.index(),
+                        WizardStep::ALL.len()
+                    ))
+                    .size(11.0)
+                    .color(t.muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -5141,29 +4828,6 @@ fn map_node(
             FontId::monospace(9.0),
             border,
         );
-    }
-}
-
-fn dashed_line(
-    painter: &egui::Painter,
-    from: egui::Pos2,
-    to: egui::Pos2,
-    color: Color32,
-    dash: f32,
-) {
-    let delta = to - from;
-    let length = delta.length();
-    if length <= 1.0 {
-        return;
-    }
-    let direction = delta / length;
-    let mut travelled = 0.0;
-    while travelled < length {
-        let segment = dash.min(length - travelled);
-        let start = from + direction * travelled;
-        let end = from + direction * (travelled + segment);
-        painter.line_segment([start, end], Stroke::new(1.0, color));
-        travelled += dash * 2.0;
     }
 }
 
@@ -5345,7 +5009,6 @@ fn draw_network_map_page(
                 ("ring: swarm", t.muted),
                 ("dot: peer", t.muted),
                 ("solid: direct", t.green),
-                ("dashed: relayed", t.yellow),
                 ("you: this device", t.accent),
             ];
             let mut y = canvas.bottom() - 12.0 - legend.len() as f32 * 13.0;
@@ -5359,11 +5022,6 @@ fn draw_network_map_page(
                 );
                 y += 13.0;
             }
-            // Relayed links are shown dashed, in yellow, when a peer is
-            // reachable only through a relay. The connection snapshot does not
-            // report relay state yet, so the legend explains the style without
-            // inventing a relayed peer.
-            let _ = dashed_line;
 
             let mut panel_ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -5438,7 +5096,7 @@ fn draw_network_map_page(
             panel_ui.add_space(6.0);
             panel_ui.label(
                 RichText::new(
-                    "the circle is the readable form of the same data as the TUI tree. solid is direct, dashed is relayed.",
+                    "the circle is the readable form of the same data as the TUI tree. solid links are direct.",
                 )
                 .size(9.0)
                 .color(t.faint),
@@ -5607,12 +5265,8 @@ fn draw_diagnostics_page(
                         .size(10.0)
                         .color(t.muted),
                     );
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("relay only: not implemented").size(9.0).color(t.yellow));
-                        ui.label(RichText::new("hide my IP: not implemented").size(9.0).color(t.yellow));
-                    });
                     ui.add_space(6.0);
-                    section_header(ui, "policy", t);
+                    section_header(ui, "policy (read-only)", t);
                     match &state.policy {
                         None => {
                             ui.label(
@@ -5642,11 +5296,9 @@ fn draw_diagnostics_page(
                                 );
                             }
                             ui.label(
-                                RichText::new(
-                                    "read model only; policy enforcement, signed policy events and media keys are not implemented.",
-                                )
-                                .size(9.0)
-                                .color(t.yellow),
+                                RichText::new("this is a read-only view")
+                                    .size(9.0)
+                                    .color(t.faint),
                             );
                         }
                     }
@@ -5916,26 +5568,25 @@ mod tests {
     }
 
     #[test]
-    fn a_forwarding_topology_is_labelled_star_with_a_media_caveat() {
+    fn a_star_topology_names_the_media_path_and_key_rule() {
         let root = AuthorId([1; 32]);
         let peer = AuthorId([2; 32]);
-        let forwarding = ovvc_control::CallTopology::Star {
+        let star = ovvc_control::CallTopology::Star {
             hub: root,
             leaves: vec![peer],
         };
         assert_eq!(voice_topology(&ovvc_control::CallTopology::Mesh), "mesh");
-        assert_eq!(voice_topology(&forwarding), "star");
-        assert!(
-            voice_media_line(&forwarding).contains("forwarding pending"),
-            "the panel must keep the forwarding caveat"
+        assert_eq!(voice_topology(&star), "star");
+        assert_eq!(
+            voice_media_line(&star),
+            "media: star  1 leaf  keys: leaf->hub",
+            "the panel must report the star media path, not a pending mesh"
         );
-        assert!(
-            voice_media_line(&forwarding).contains("keys all-pairs"),
-            "the panel must state the actual keyring"
-        );
+        assert!(!voice_media_line(&star).contains("forwarding pending"));
+        assert!(!voice_media_line(&star).contains("keys: all-pairs"));
         assert_eq!(
             voice_media_line(&ovvc_control::CallTopology::Mesh),
-            "media mesh  keys all-pairs"
+            "media: mesh  keys: all-pairs"
         );
     }
 }
