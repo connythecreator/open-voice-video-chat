@@ -27,6 +27,16 @@ const IDLE_DOWNLOAD_KBPS: u32 = 512;
 /// the loss percentage, never for routing.
 const AVERAGE_OPUS_BYTES: u64 = 90;
 
+/// The shortest window a CPU or transport delta is trusted over.
+///
+/// The control tick asks for a sample once a second, but a busy daemon can
+/// fall behind and then run several ticks back to back. A delta over a few
+/// milliseconds says nothing about sustained load: a handful of busy jiffies
+/// out of a handful reads as 100% CPU. Samples closer together than this keep
+/// the previous value and leave the baseline in place so the next sample covers
+/// the full window.
+const MIN_SAMPLE_WINDOW_MS: u64 = 500;
+
 /// One `/proc/stat` CPU sample.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuSample {
@@ -134,16 +144,44 @@ pub struct SampleInput {
 #[derive(Debug, Default)]
 pub struct CapacitySampler {
     previous_cpu: Option<CpuSample>,
+    /// When `previous_cpu` was read, so a too-short window is ignored.
+    previous_cpu_at_ms: Option<u64>,
     previous_transport: Option<(u64, u64, u64)>,
+    /// Whether the rate fields hold a real measured window rather than the
+    /// idle floor, so the first measurement is taken as-is and later ones are
+    /// smoothed.
+    transport_sampled: bool,
     previous_lost: i64,
     previous_failures: u64,
     cpu_load_pct: u8,
+    /// Whether [`CapacitySampler::cpu_load_pct`] holds a real sample rather
+    /// than its zero initial value, so the first sample is not smoothed down
+    /// from zero.
+    cpu_sampled: bool,
     mem_used_pct: u8,
     upload_kbps: u32,
     download_kbps: u32,
     rtt_ms: u32,
     worst_rtt_ms: u32,
     loss_pct: u8,
+}
+
+/// Smooth one sample against the value already held.
+///
+/// Every daemon reads `/proc/stat` at a slightly different phase, and a loaded
+/// host can differ by tens of percent between two one-second windows. Ranking
+/// on the raw value makes the peer that happened to sample a quiet window the
+/// winner on every tick, which pre-empts a healthy hub for no reason. A short
+/// exponential average follows sustained load while ignoring a single noisy
+/// window.
+fn smooth(previous: u8, sample: u8) -> u8 {
+    ((u16::from(previous) * 3 + u16::from(sample)) / 4) as u8
+}
+
+/// The same smoothing for a rate. A rate is floored at the idle capacity after
+/// smoothing, so an idle peer still advertises the eligibility floor.
+fn smooth_rate(previous: u32, sample: u32) -> u32 {
+    ((u64::from(previous) * 3 + u64::from(sample)) / 4).min(u64::from(u32::MAX)) as u32
 }
 
 impl CapacitySampler {
@@ -168,13 +206,27 @@ impl CapacitySampler {
         cpu: Option<CpuSample>,
         memory: Option<(u64, u64)>,
     ) -> Priority {
+        let cpu_window_ms = self.previous_cpu_at_ms.map(|at| now_ms.saturating_sub(at));
+        let cpu_window_long_enough =
+            cpu_window_ms.is_none_or(|elapsed| elapsed >= MIN_SAMPLE_WINDOW_MS);
         if let Some(cpu) = cpu {
-            if let Some(previous) = self.previous_cpu
+            if cpu_window_long_enough
+                && let Some(previous) = self.previous_cpu
                 && let Some(load) = cpu.load_pct(previous)
             {
-                self.cpu_load_pct = load;
+                self.cpu_load_pct = if self.cpu_sampled {
+                    smooth(self.cpu_load_pct, load)
+                } else {
+                    self.cpu_sampled = true;
+                    load
+                };
             }
-            self.previous_cpu = Some(cpu);
+            // A too-short window keeps both the value and the baseline, so
+            // the next real window is measured from the earlier read.
+            if cpu_window_long_enough {
+                self.previous_cpu = Some(cpu);
+                self.previous_cpu_at_ms = Some(now_ms);
+            }
         }
         if let Some((total, available)) = memory {
             self.mem_used_pct = mem_used_pct(total, available);
@@ -189,27 +241,48 @@ impl CapacitySampler {
             ),
             None => (0, 0, 1),
         };
-        if self.previous_transport.is_some() {
-            self.upload_kbps = kbps(sent_delta, elapsed_ms).max(IDLE_UPLOAD_KBPS);
-            self.download_kbps = kbps(received_delta, elapsed_ms).max(IDLE_DOWNLOAD_KBPS);
-        } else {
+        let transport_window_long_enough =
+            self.previous_transport.is_none() || elapsed_ms >= MIN_SAMPLE_WINDOW_MS;
+        if self.previous_transport.is_some() && transport_window_long_enough {
+            let upload = kbps(sent_delta, elapsed_ms).max(IDLE_UPLOAD_KBPS);
+            let download = kbps(received_delta, elapsed_ms).max(IDLE_DOWNLOAD_KBPS);
+            if self.transport_sampled {
+                self.upload_kbps = smooth_rate(self.upload_kbps, upload).max(IDLE_UPLOAD_KBPS);
+                self.download_kbps =
+                    smooth_rate(self.download_kbps, download).max(IDLE_DOWNLOAD_KBPS);
+            } else {
+                // The first whole window is a real measurement, not a
+                // phase-noisy continuation, so do not drag it down from the
+                // idle floor.
+                self.transport_sampled = true;
+                self.upload_kbps = upload;
+                self.download_kbps = download;
+            }
+        } else if self.previous_transport.is_none() {
             self.upload_kbps = IDLE_UPLOAD_KBPS;
             self.download_kbps = IDLE_DOWNLOAD_KBPS;
         }
 
-        let lost_delta = transport.packets_lost.saturating_sub(self.previous_lost).max(0) as u64;
-        // The exact received packet count is not exposed by the transport, so
-        // the loss percentage is estimated from the byte delta. It is a health
-        // signal, never a billing or routing input.
-        let estimated_packets = received_delta / AVERAGE_OPUS_BYTES;
-        self.loss_pct = if lost_delta > 0 {
-            let total = lost_delta.saturating_add(estimated_packets).max(1);
-            (lost_delta.saturating_mul(100) / total).min(100) as u8
-        } else {
-            0
-        };
-        self.previous_transport = Some((transport.bytes_sent, transport.bytes_received, now_ms));
-        self.previous_lost = transport.packets_lost;
+        if transport_window_long_enough {
+            let lost_delta = transport
+                .packets_lost
+                .saturating_sub(self.previous_lost)
+                .max(0) as u64;
+            // The exact received packet count is not exposed by the
+            // transport, so the loss percentage is estimated from the byte
+            // delta. It is a health signal, never a billing or routing input.
+            let estimated_packets = received_delta / AVERAGE_OPUS_BYTES;
+            let sample = if lost_delta > 0 {
+                let total = lost_delta.saturating_add(estimated_packets).max(1);
+                (lost_delta.saturating_mul(100) / total).min(100) as u8
+            } else {
+                0
+            };
+            self.loss_pct = smooth(self.loss_pct, sample);
+            self.previous_transport =
+                Some((transport.bytes_sent, transport.bytes_received, now_ms));
+            self.previous_lost = transport.packets_lost;
+        }
 
         self.rtt_ms = transport.rtt_ms;
         self.worst_rtt_ms = transport.rtt_ms;

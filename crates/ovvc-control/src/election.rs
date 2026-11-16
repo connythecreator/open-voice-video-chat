@@ -146,6 +146,68 @@ impl Priority {
             && self.mem_used_pct <= config.health_mem_pct
             && self.recent_failures <= config.health_failures
     }
+
+    /// Whether this candidate clears one of `other`'s health breaches by a
+    /// margin worth moving the hub for.
+    ///
+    /// Two peers on the same host can differ by a few points of CPU or a
+    /// millisecond of RTT purely from sampling phase. Replacing a hub for that
+    /// churns every listener's media key for no gain. A breach that is one
+    /// margin worse than the candidate, however, is a real reason to move the
+    /// role.
+    pub fn is_materially_healthier_than(&self, other: &Self, config: &ElectionConfig) -> bool {
+        let cpu_breach = other.cpu_load_pct > config.health_cpu_pct
+            && self.cpu_load_pct.saturating_add(HEALTH_CPU_MARGIN_PCT) <= other.cpu_load_pct;
+        let mem_breach = other.mem_used_pct > config.health_mem_pct
+            && self.mem_used_pct.saturating_add(HEALTH_MEM_MARGIN_PCT) <= other.mem_used_pct;
+        let other_rtt = other.worst_rtt_ms.max(other.rtt_ms);
+        let self_rtt = self.worst_rtt_ms.max(self.rtt_ms);
+        let rtt_breach = other_rtt > config.health_rtt_ms
+            && self_rtt.saturating_add(HEALTH_RTT_MARGIN_MS) <= other_rtt;
+        let loss_breach = other.loss_pct > config.health_loss_pct
+            && self.loss_pct.saturating_add(HEALTH_LOSS_MARGIN_PCT) <= other.loss_pct;
+        let failure_breach = other.recent_failures > config.health_failures
+            && self.recent_failures.saturating_add(HEALTH_FAILURE_MARGIN) <= other.recent_failures;
+        cpu_breach || mem_breach || rtt_breach || loss_breach || failure_breach
+    }
+}
+
+/// How far below a breached threshold the replacement must be.
+const HEALTH_CPU_MARGIN_PCT: u8 = 20;
+const HEALTH_MEM_MARGIN_PCT: u8 = 10;
+const HEALTH_RTT_MARGIN_MS: u32 = 100;
+const HEALTH_LOSS_MARGIN_PCT: u8 = 5;
+const HEALTH_FAILURE_MARGIN: u8 = 2;
+
+/// Failure bucket width. A hub may report up to `health_failures` failures and
+/// keep serving, so ranking should not move the role for fewer than that.
+const FAILURE_RANK_BUCKET: u8 = 4;
+/// Bandwidth bucket width, in kbps.
+///
+/// The sampler reports what the daemon is currently sending, not a link
+/// capacity probe. A star hub sends one downlink per leaf, so it always
+/// measures more traffic than a leaf and would keep the hub role forever, even
+/// when another member has more headroom. One-megabit buckets make ordinary
+/// voice rates tie, which lets the deterministic author-id tie-break decide,
+/// while a genuinely faster or slower link still ranks.
+const BANDWIDTH_RANK_BUCKET_KBPS: u32 = 1_024;
+/// RTT bucket width, in milliseconds.
+///
+/// One or two milliseconds of jitter between two peers is measurement noise,
+/// not a reason to move the hub, but the same ordering field is what lets a
+/// peer on a genuinely slow link rank below a close one. The eligibility and
+/// health thresholds still use the raw value.
+const RTT_RANK_BUCKET_MS: u32 = 25;
+/// Loss bucket width, in percentage points. Below the health threshold a lost
+/// packet is noise; a real lossy link still ranks below a clean one.
+const LOSS_RANK_BUCKET_PCT: u8 = 5;
+
+fn rank_bucket(value: u8, width: u8) -> u8 {
+    value / width
+}
+
+fn rank_bucket_u32(value: u32, width: u32) -> u32 {
+    value / width
 }
 
 impl Ord for Priority {
@@ -154,22 +216,53 @@ impl Ord for Priority {
             .cmp(&other.trust_tier)
             .then(self.reachability.cmp(&other.reachability))
             .then(other.unreachable_members.cmp(&self.unreachable_members))
-            .then(other.worst_rtt_ms.cmp(&self.worst_rtt_ms))
-            .then(other.rtt_ms.cmp(&self.rtt_ms))
-            .then(other.cpu_load_pct.cmp(&self.cpu_load_pct))
-            .then(other.mem_used_pct.cmp(&self.mem_used_pct))
-            .then(other.recent_failures.cmp(&self.recent_failures))
+            .then(
+                rank_bucket_u32(other.worst_rtt_ms, RTT_RANK_BUCKET_MS)
+                    .cmp(&rank_bucket_u32(self.worst_rtt_ms, RTT_RANK_BUCKET_MS)),
+            )
+            .then(
+                rank_bucket_u32(other.rtt_ms, RTT_RANK_BUCKET_MS)
+                    .cmp(&rank_bucket_u32(self.rtt_ms, RTT_RANK_BUCKET_MS)),
+            )
+            // CPU load and memory are eligibility and health floors, not
+            // ranking fields. Every daemon samples the host at a different
+            // phase, and on a shared or loaded host the same sustained load
+            // can differ by tens of points between two samples. Ranking on
+            // that makes whichever read a quiet window pre-empt a healthy hub
+            // on every tick. A genuinely overloaded peer is removed by the
+            // eligibility and sustained-health rules instead.
+            .then(
+                rank_bucket(other.recent_failures, FAILURE_RANK_BUCKET)
+                    .cmp(&rank_bucket(self.recent_failures, FAILURE_RANK_BUCKET)),
+            )
             .then(self.hardware_encode.cmp(&other.hardware_encode))
             .then(self.hardware_decode.cmp(&other.hardware_decode))
-            .then(self.upload_kbps.cmp(&other.upload_kbps))
-            .then(self.download_kbps.cmp(&other.download_kbps))
+            .then(
+                rank_bucket_u32(self.upload_kbps, BANDWIDTH_RANK_BUCKET_KBPS).cmp(
+                    &rank_bucket_u32(other.upload_kbps, BANDWIDTH_RANK_BUCKET_KBPS),
+                ),
+            )
+            .then(
+                rank_bucket_u32(self.download_kbps, BANDWIDTH_RANK_BUCKET_KBPS).cmp(
+                    &rank_bucket_u32(other.download_kbps, BANDWIDTH_RANK_BUCKET_KBPS),
+                ),
+            )
             .then(self.cores.cmp(&other.cores))
             .then(other.active_calls.cmp(&self.active_calls))
             .then(other.hub_cooldown_ms.cmp(&self.hub_cooldown_ms))
-            .then(other.loss_pct.cmp(&self.loss_pct))
+            .then(
+                rank_bucket(other.loss_pct, LOSS_RANK_BUCKET_PCT)
+                    .cmp(&rank_bucket(self.loss_pct, LOSS_RANK_BUCKET_PCT)),
+            )
             .then(self.battery_pct.cmp(&other.battery_pct))
-            .then(self.uptime_secs.cmp(&other.uptime_secs))
-        // `member_count` is deliberately not a ranking field. It says how many
+        // `uptime_secs` is deliberately not a ranking field. Every daemon
+        // samples it once a second at a slightly different phase, so two peers
+        // started a fraction of a second apart compare unequal on every second
+        // boundary and pre-empt each other forever. It is advertised for
+        // diagnosis, and the deterministic author-id tie-break decides a true
+        // tie.
+        //
+        // `member_count` is likewise not a ranking field. It says how many
         // members a candidate measured, so using it as an advantage would
         // reward whoever joined the call last and saw the fullest roster.
         // Reachability is enforced by `unreachable_members`, which is a floor.
@@ -479,7 +572,13 @@ impl Election {
                 degraded_until_ms,
             },
         );
-        if self.master.as_ref().is_some_and(|c| c.author == author) && role == Role::Master {
+        // Liveness, not the role word, renews a live master's lease. During
+        // convergence two peers can hold different views for a moment: the
+        // peer this election considers master may still call itself a member
+        // after being pre-empted elsewhere. Refusing to renew its lease on that
+        // basis makes the disagreement self-reinforcing, because the master
+        // then falls silent in this view and a third peer is elected.
+        if self.master.as_ref().is_some_and(|c| c.author == author) {
             // A bad sample does not immediately churn the master. It starts a
             // timer, and only a sustained breach replaces the hub. A healthy
             // sample clears the timer, so one noisy RTT reading is harmless.
@@ -488,7 +587,7 @@ impl Election {
             } else {
                 let since = *self.health_breach_since.get_or_insert(now_ms);
                 if now_ms.saturating_sub(since) >= self.config.health_sustain_ms {
-                    return self.replace_unhealthy_master(author, now_ms);
+                    return self.replace_unhealthy_master(author, priority, now_ms);
                 }
             }
             self.master = Some(Candidate { author, priority });
@@ -524,9 +623,19 @@ impl Election {
     /// Replace a master whose health breach has lasted past the sustain
     /// window. If no eligible backup or candidate exists, the master keeps the
     /// role rather than dropping the call.
-    fn replace_unhealthy_master(&mut self, author: AuthorId, now_ms: u64) -> ElectionChange {
+    fn replace_unhealthy_master(
+        &mut self,
+        author: AuthorId,
+        priority: Priority,
+        now_ms: u64,
+    ) -> ElectionChange {
         self.health_breach_since = None;
-        let Some(next) = self.best_candidate_excluding(author) else {
+        // Replacing an unhealthy hub with an equally unhealthy peer only moves
+        // the cost to another machine and rotates the media key epoch for
+        // nothing. Wait for a candidate that clears the breach by a real
+        // margin instead.
+        let unhealthy = Candidate { author, priority };
+        let Some(next) = self.best_materially_healthier_candidate(&unhealthy) else {
             self.lease_until_ms = now_ms.saturating_add(self.config.lease_ms);
             return ElectionChange::Unchanged;
         };
@@ -792,6 +901,64 @@ impl Election {
             })
     }
 
+    /// The best eligible candidate whose own sample is healthy.
+    ///
+    /// A health breach must replace the hub with a *healthy* peer. When every
+    /// candidate shares the same bad sample, for example a loaded host where
+    /// CPU, memory and RTT are measured system-wide, rotating only moves the
+    /// role to an equally bad peer and churns the call's key epoch. In that
+    /// case the current master keeps serving until a healthy candidate exists.
+    fn best_healthy_candidate(&self, exclude: &[AuthorId]) -> Option<Candidate> {
+        self.claims
+            .iter()
+            .filter(|(candidate, claim)| {
+                !exclude.contains(*candidate)
+                    && self.promotable(claim, self.now_ms)
+                    && claim.priority.is_healthy(&self.config)
+            })
+            .map(|(candidate, claim)| Candidate {
+                author: *candidate,
+                priority: claim.priority,
+            })
+            .max_by(|a, b| {
+                if a.better_than(b) {
+                    Ordering::Greater
+                } else if b.better_than(a) {
+                    Ordering::Less
+                } else {
+                    Ordering::Equal
+                }
+            })
+    }
+
+    /// The best eligible candidate that clears `master`'s health breach by a
+    /// margin, so ordinary sampling noise does not move the hub.
+    fn best_materially_healthier_candidate(&self, master: &Candidate) -> Option<Candidate> {
+        self.claims
+            .iter()
+            .filter(|(author, claim)| {
+                **author != master.author
+                    && self.promotable(claim, self.now_ms)
+                    && claim.priority.is_healthy(&self.config)
+                    && claim
+                        .priority
+                        .is_materially_healthier_than(&master.priority, &self.config)
+            })
+            .map(|(author, claim)| Candidate {
+                author: *author,
+                priority: claim.priority,
+            })
+            .max_by(|a, b| {
+                if a.better_than(b) {
+                    Ordering::Greater
+                } else if b.better_than(a) {
+                    Ordering::Less
+                } else {
+                    Ordering::Equal
+                }
+            })
+    }
+
     fn recompute(&mut self, now_ms: u64, allow_preempt: bool) -> ElectionChange {
         self.now_ms = now_ms;
         let old_master = self.master.as_ref().map(|c| c.author);
@@ -810,12 +977,16 @@ impl Election {
                 .saturating_add(self.config.takeover_grace_ms);
         }
         let best = self.best_candidate(&[]);
+        let best_healthy = self.best_healthy_candidate(&[]);
+        let best_healthy_replacement = self
+            .master
+            .as_ref()
+            .and_then(|master| self.best_materially_healthier_candidate(master));
 
         let master_eligible = self
             .master
             .as_ref()
             .is_some_and(|candidate| candidate.priority.is_eligible(&self.config));
-        let master_expired = self.master.is_none() || lease_expired || !master_eligible;
         // Claims that arrive in the same millisecond are treated as a single
         // round, so simultaneous joins converge on the best candidate. Once a
         // master has held office for a while, a better candidate waits out the
@@ -826,25 +997,59 @@ impl Election {
             || new_claim_arrived;
 
         let mut master_changed = false;
-        let take_best = match (&self.master, &best) {
-            (None, Some(_)) => true,
-            (None, None) => false,
-            (Some(current), Some(candidate)) => {
-                if candidate.author != current.author {
-                    // A higher-priority candidate may replace a live master
-                    // only after the dampening window and only while the lease
-                    // is valid; otherwise wait for the lease to lapse.
-                    (allow_preempt && dampening_passed && candidate.better_than(current))
-                        || master_expired
+        // Choose whether to replace the current master and with whom.
+        //
+        // * No master: elect the best eligible candidate, healthy or not.
+        // * Lease expired: the master is silent, so replace it with the best
+        //   eligible candidate, or drop it when none exists.
+        // * Master below an eligibility floor: replace it only with a healthy
+        //   eligible candidate. When every peer reports the same bad sample,
+        //   as a loaded host does for CPU and memory, rotating to another
+        //   equally bad peer would churn the call and buy nothing.
+        // * Healthy eligible master: ordinary dampened pre-emption.
+        let (take_best, chosen) = match &self.master {
+            None => (best.is_some(), best.clone()),
+            Some(current) => {
+                if lease_expired {
+                    match &best {
+                        Some(candidate) if candidate.author != current.author => {
+                            (true, Some(candidate.clone()))
+                        }
+                        Some(_) => (false, None),
+                        None => (true, None),
+                    }
+                } else if !master_eligible {
+                    // A healthy master that fell below an eligibility floor,
+                    // for example a bandwidth floor, may be replaced by any
+                    // healthy eligible peer. A master that is also unhealthy
+                    // must be replaced only by one that clears the breach by a
+                    // margin, so sampling noise on a shared host does not
+                    // churn the role.
+                    let replacement = if current.priority.is_healthy(&self.config) {
+                        best_healthy
+                            .as_ref()
+                            .filter(|candidate| candidate.author != current.author)
+                    } else {
+                        best_healthy_replacement.as_ref()
+                    };
+                    match replacement {
+                        Some(candidate) => (true, Some(candidate.clone())),
+                        None => (false, None),
+                    }
                 } else {
-                    false
+                    let replace = best.as_ref().is_some_and(|candidate| {
+                        candidate.author != current.author
+                            && allow_preempt
+                            && dampening_passed
+                            && candidate.better_than(current)
+                    });
+                    (replace, best.clone())
                 }
             }
-            (Some(_), None) => master_expired,
         };
 
         if take_best {
-            match best.clone() {
+            match chosen {
                 Some(candidate) => {
                     if old_master != Some(candidate.author) {
                         self.term = self.term.saturating_add(1);

@@ -423,6 +423,11 @@ async fn media_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
 
 async fn expiry_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(CONTROL_TICK);
+    // A slow tick must not be followed by a burst of catch-up ticks. Besides
+    // doubling the heartbeat and media work, a burst samples CPU and transport
+    // counters over a few milliseconds and turns ordinary load into a spurious
+    // health breach.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut repair = tokio::time::interval(repair_interval());
     repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first interval tick is immediate. Hold it back briefly so the

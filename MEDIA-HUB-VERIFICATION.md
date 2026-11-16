@@ -7,23 +7,46 @@ all-pairs. No production media, daemon, control or GUI code was changed here.
 The files added are the two test files and the runner in `scripts/`, plus this
 note.
 
-## Status after the parallel merge
+## Status after the media-hub implementation
 
-The flat-star implementation landed in `main` after this harness was written.
-The libp2p and WebRTC leaf-to-hub implementation tests
-(`star_media_webrtc_e2e.rs`) and the keyring rule (`star_keyring.rs`) pass.
-Four harness tests are still aspirational and are marked `#[ignore]` with a
-reason, because the merged hub currently exposes one decoded leaf stream and
-the per-listener mix, takeover rekey and leaf-rejoin rekey are not yet
-observable end to end:
+The star audio media plane is wired end to end in `main`. All five
+`star_media_e2e` tests pass with three real daemon processes, the libp2p
+transport and the 440 Hz null-backend tone. The four tests that were marked
+`#[ignore]` are enabled again:
 
 - `three_daemons_route_star_media_leaf_to_hub_only`
 - `the_hub_mix_excludes_the_listener_and_the_hub_microphone`
 - `killing_the_hub_rekeys_the_backup_and_resumes_audio`
 - `a_leaf_rejoin_rekeys_and_resumes_star_audio`
 
-`the_elected_hub_advertises_sampled_capacity` passes. Re-enable each ignored
-test once its behaviour is wired; do not delete them.
+What changed to close the gaps:
+
+- `reconcile_rtc` and `forward_media` use the flat-star neighbour set, so a
+  leaf opens a media peer only to the hub and the hub opens one to every leaf.
+  A direct leaf-to-leaf frame is dropped before decrypt.
+- The hub runs `ovvc_audio::HubMixer`, with one jitter buffer and decoder per
+  leaf, one encoder per listener, per-listener mixing that excludes the
+  listener and the hub microphone, Opus PLC, local playback and stats. The hub
+  does not feed leaf packets into the mesh engine a second time.
+- The key install is narrowed with `KeyTopology::for_call_with_hub` and
+  `KeyTopology::peers_for`. A leaf installs only the hub, the hub installs
+  every leaf, and each listener's downlink is sealed for that listener.
+- A hub takeover rotates the keyring past the announced epoch and publishes a
+  new `VoiceKey`. A leaf rejoin rotates and republishes as well. An aligned
+  member may take a bounded number of remote advances per roster rotation, so
+  members that rotated independently meet on the highest epoch instead of
+  stopping at an intermediate one.
+- The daemon samples CPU, memory, transport throughput, RTT, loss, active
+  calls and recent failures, smooths the noisy fields and feeds them into
+  `Priority` and the heartbeat. CPU, memory, RTT, loss and failures are
+  eligibility and health thresholds, while bandwidth ranks in coarse buckets,
+  so ordinary sampling phase does not churn a healthy hub.
+- The elected hub reports the mixer's leaf source count as
+  `VoiceAudioStats.peers`, and a leaf reports its current topology peer count.
+  The engine's historical decoder count is no longer mistaken for the live
+  star.
+
+`the_elected_hub_advertises_sampled_capacity` passes against real samples.
 
 ## What was added
 
@@ -190,32 +213,35 @@ where `voice status` must report `mesh`, no hub, one pairwise key and audio in
 both directions. The elected master and backup may still be named, but the hub
 role is unused at two members.
 
-## Gaps the implementation must close
+## Gaps closed by this implementation
 
-1. `reconcile_rtc` and `forward_media` still build the remote set from the
-   whole roster. Each leaf decodes two streams and sends two copies. They must
-   use `CallTopology::neighbours` or `parent_of`, so a leaf sends only to the
-   hub and the hub sends only to each leaf.
-2. The daemon still installs every published peer key. It must narrow the
-   install with `KeyTopology::peers_for`, and it should expose the key peers in
-   a runtime field or diagnostic, because no IPC reply currently lets a test
-   prove the installed key set.
-3. There is no per-listener hub mixer in `ovvc-audio`. The intended API needs
-   one decoder and jitter buffer per leaf, per-listener mix with the listener
-   and the hub microphone excluded, one encoder per listener, and encode
-   stats. No unit test for that API exists yet. The behavioural e2e is
-   `the_hub_mix_excludes_the_listener_and_the_hub_microphone`.
-4. Takeover does not publish a new `VoiceKey` or advance the epoch. The
-   `MediaKeyring::rotate` machinery exists, the takeover path must call it for
-   the new hub and each leaf must install the new hub key at the new epoch.
-5. The elected hub still advertises `Priority::local_for_call`. CPU, memory,
-   bandwidth, RTT, loss, active calls and recent failures need a real sampler
-   in the heartbeat, and the health replacement path needs a way to be driven
-   from a real sample.
-6. Stale-key, packet-loss and reordering are proven at the crypto and jitter
-   layers only. The daemon path has no test hook to inject an old-epoch frame
-   or a lossy/reordered downlink, so the matrix rows above remain partial
-   until such a hook or a real network impairment run exists.
+1. `reconcile_rtc` and `forward_media` use the topology neighbour set, so a
+   leaf sends only to the hub and the hub sends one downlink per leaf.
+2. The daemon narrows the key install with `KeyTopology::peers_for`. The
+   `star_keyring` tests prove the key rule and the e2ee diagnostics prove the
+   installed peer set at runtime. There is still no IPC reply that lists the
+   installed key peers by name.
+3. `ovvc_audio::HubMixer` provides one jitter buffer and decoder per leaf, a
+   per-listener mix that excludes the listener and the hub microphone, one
+   encoder per listener, Opus PLC and encode stats. It is wired into the
+   daemon and covered by unit tests.
+4. Takeover and leaf rejoin rotate the epoch, publish a new `VoiceKey` and
+   converge the members on it.
+5. The elected hub advertises sampled CPU, memory, bandwidth, RTT, loss,
+   active calls and failures. A sustained health breach can replace the hub,
+   and a replacement must clear the breach by a margin so sampling phase does
+   not churn the role.
+
+## Remaining gaps
+
+- Stale-key, packet-loss and reordering are proven at the crypto and jitter
+  layers only. The daemon path has no hook to inject an old-epoch frame or a
+  lossy or reordered downlink, so the matrix rows above remain partial until
+  such a hook or a real network impairment run exists.
+- The physical PC, laptop and Pi run is still owned by the operator. The
+  automated proof is the three-daemon loopback suite on this machine.
+- Video and the server hub are out of scope for this phase and are not
+  claimed complete.
 
 ## Evidence log
 
@@ -236,3 +262,21 @@ Run on 2026-11-16 in this worktree with
 | `cargo test -p ovvc-daemon --test star_hub_e2e -- --test-threads=1` | 3 passed |
 | `cargo test -p ovvc-media jitter` | 13 passed |
 | `cargo test -p ovvc-crypto --test media_crypto` | 16 passed |
+
+## Evidence log: star audio implementation
+
+Run on 2026-11-16 with
+`CARGO_TARGET_DIR=/home/conleth/Documents/code/ovvc/target/media-hub`.
+
+| Command | Result |
+| --- | --- |
+| `cargo test -p ovvc-daemon --test star_media_e2e -- --test-threads=1` | 5 passed, 0 failed, about 133 s |
+| `cargo test -p ovvc-daemon --test star_hub_e2e -- --test-threads=1` | 3 passed, 0 failed, about 70 s, repeated twice |
+| `cargo test -p ovvc-daemon --test audio_e2e -- --test-threads=1` | 3 passed, 0 failed |
+| `cargo test -p ovvc-daemon --test rtc_audio_e2e -- --test-threads=1` | 1 passed, 0 failed |
+| `cargo test -p ovvc-crypto --test star_keyring` | 4 passed, 0 failed |
+| `cargo test -p ovvc-crypto --test media_crypto` | 16 passed, 0 failed |
+| `cargo test -p ovvc-media jitter` | 13 passed, 0 failed |
+| `cargo test -p ovvc-audio --lib` | 65 passed, 0 failed |
+| `cargo test -p ovvc-control --lib` | 62 passed, 0 failed |
+| `cargo test -p ovvc-daemon --bin ovvc-daemon` | 63 passed, 0 failed |
