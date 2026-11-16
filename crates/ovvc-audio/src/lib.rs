@@ -9,6 +9,9 @@
 //! * [`engine`] — [`AudioEngine`], which captures, encodes, jitter-buffers one
 //!   stream per remote author, decodes, mixes and plays, and applies mute,
 //!   deafen and push-to-talk;
+//! * [`hub_mixer`] — [`HubMixer`], the star-hub path that decodes every leaf
+//!   once, mixes per listener without that listener's own stream, and encodes
+//!   a separate downlink for each leaf;
 //! * [`service`] — a threaded call service with a command channel and
 //!   broadcast events;
 //! * [`pipeline_config`] — loading the capture and playback graphs from TOML.
@@ -24,6 +27,7 @@ pub mod backend;
 pub mod codec;
 pub mod engine;
 pub mod error;
+pub mod hub_mixer;
 pub mod pipeline_config;
 pub mod service;
 
@@ -34,9 +38,12 @@ pub use backend::{
     AudioBackend, BackendKind, BackendStats, EngineConfig, NullBackend, build_backend,
     compiled_backends, pipewire_compiled, resolved_backend, validate_backend,
 };
-pub use codec::{OpusCodec, OpusDecoder};
+pub use codec::{OpusCodec, OpusDecoder, OpusEncoder};
 pub use engine::{AudioEngine, EngineStats};
 pub use error::{AudioError, Result};
+pub use hub_mixer::{
+    HubMixFrame, HubMixer, HubMixerStats, ListenerFrame, ListenerStats, ReceiveOutcome, SourceStats,
+};
 pub use pipeline_config::{PipelineConfig, default_pipelines};
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub use pipewire::PipeWireBackend;
