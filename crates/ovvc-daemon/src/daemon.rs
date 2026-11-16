@@ -61,6 +61,17 @@ const RTC_EVENT_CAPACITY: usize = 256;
 /// out of a long-lived call.
 const MAX_KEY_EPOCH_ADVANCE: u32 = 64;
 
+/// How many remote-driven epoch advances an aligned keyring accepts between
+/// two roster rotations.
+///
+/// One is not enough: every member rotates its own epoch when the roster
+/// changes, so after a join or a hub move the peers can be several epochs
+/// apart. A member that stopped at the first higher epoch it heard would stay
+/// on a key the others had already rotated past, and every downlink would fail
+/// to decrypt. The budget is small enough that a member sending increasing
+/// epochs cannot spin the rotation indefinitely.
+const MAX_EPOCH_ADVANCES_PER_ROTATION: u8 = 8;
+
 /// How often the current epoch key is republished while a call is live.
 ///
 /// The control plane is best effort: a `VoiceKey` that is never delivered, or
@@ -190,10 +201,11 @@ struct CallCrypto {
     /// may jump straight to the call's epoch once; after that the advance cap
     /// applies.
     aligned: bool,
-    /// Whether a remote `VoiceKey` has already forced an advance since the
-    /// last local roster rotation. One is enough to converge; accepting more
-    /// between roster changes lets a member spin the rotation forever.
-    advanced_since_rotation: bool,
+    /// How many remote `VoiceKey` frames have forced an advance since the last
+    /// local roster rotation. A small budget lets a member climb to the
+    /// highest epoch the call has reached after a join or takeover without
+    /// letting one peer spin the rotation forever.
+    advances_since_rotation: u8,
     /// Frames this daemon dropped for a missing key, wrong epoch, replay or
     /// AEAD failure, plus frames it could not encrypt for a target.
     errors: u64,
@@ -251,13 +263,16 @@ struct VoiceResyncDue {
 /// A fresh keyring may adopt the first authenticated epoch it sees, however
 /// far ahead it is, because a joiner starts at epoch one while the call may
 /// have rotated hundreds of times. Once aligned, the advance cap applies and
-/// only one remote-driven advance is accepted per roster rotation; otherwise a
-/// member could send repeated `+1` keys and tear the media down every tick.
+/// at most [`MAX_EPOCH_ADVANCES_PER_ROTATION`] remote-driven advances are
+/// accepted per roster rotation. The budget is what lets every member reach
+/// the highest epoch after a join or takeover; without it a member that
+/// stopped at an intermediate epoch would keep keys the others had rotated
+/// past and every downlink would fail to decrypt.
 fn plan_epoch_update(
     current: u32,
     observed: u32,
     aligned: bool,
-    advanced_since_rotation: bool,
+    advances_since_rotation: u8,
 ) -> EpochUpdate {
     if observed <= current {
         return EpochUpdate::Ignore;
@@ -265,7 +280,9 @@ fn plan_epoch_update(
     if !aligned {
         return EpochUpdate::Advance(observed);
     }
-    if advanced_since_rotation || observed - current > MAX_KEY_EPOCH_ADVANCE {
+    if advances_since_rotation >= MAX_EPOCH_ADVANCES_PER_ROTATION
+        || observed - current > MAX_KEY_EPOCH_ADVANCE
+    {
         return EpochUpdate::Ignore;
     }
     EpochUpdate::Advance(observed)
@@ -1029,7 +1046,7 @@ impl Daemon {
                     installed: HashMap::new(),
                     published: None,
                     aligned: false,
-                    advanced_since_rotation: false,
+                    advances_since_rotation: 0,
                     errors: 0,
                 },
             );
@@ -1058,7 +1075,7 @@ impl Daemon {
             entry.hub = hub;
             entry.installed.clear();
             entry.published = None;
-            entry.advanced_since_rotation = false;
+            entry.advances_since_rotation = 0;
         }
         Some((Arc::clone(&entry.keyring), changed))
     }
@@ -1260,14 +1277,16 @@ impl Daemon {
                 keys.epoch(),
                 epoch,
                 entry.aligned,
-                entry.advanced_since_rotation,
+                entry.advances_since_rotation,
             ) && keys.rotate_to(target).is_ok()
             {
                 advanced = true;
                 entry.aligned = true;
-                // Initial alignment does not use up this roster term's one
-                // remote advance; an already aligned keyring does.
-                entry.advanced_since_rotation = was_aligned;
+                // Initial alignment does not use up this roster term's
+                // budget; each later advance does.
+                if was_aligned {
+                    entry.advances_since_rotation = entry.advances_since_rotation.saturating_add(1);
+                }
                 entry.installed.clear();
             }
             if epoch == keys.epoch() {
@@ -2191,7 +2210,34 @@ impl Daemon {
         // call roster, which keeps the value meaning "mixed streams" while
         // letting it drop as members leave.
         let roster_peers = self.voice_peer_count(guild_id, channel_id).await;
-        let peers = stats.peers.min(roster_peers);
+        let local_author = self.client.author_id();
+        // On a hub-role call the mixer, not the mesh engine, decodes each
+        // leaf. The engine's `peers` counter is therefore zero on the hub, but
+        // the frontend and the verification harness need the number of leaf
+        // streams the hub is actually decoding, which is the mixer's non-local
+        // source count.
+        let mixer_peers = {
+            let mixers = self.hub_mixers();
+            mixers.get(&(guild_id, channel_id)).map(|state| {
+                state
+                    .mixer
+                    .sources()
+                    .filter(|author| *author != local_author)
+                    .count()
+            })
+        };
+        // A leaf reports its current media peers, not every author its engine
+        // ever decoded. A member that was a direct pair before the third
+        // member joined leaves a decoder behind, and the engine's historical
+        // counter would then claim two downlinks where the star has one.
+        let peers = match mixer_peers {
+            Some(count) => count,
+            None => match self.call_snapshot(guild_id, channel_id).await {
+                Some(call) if local_is_hub(&call, local_author) => 0,
+                Some(call) => media_peers(&call, local_author).len(),
+                None => stats.peers.min(roster_peers),
+            },
+        };
         let (transport, rtt_ms, packets_lost, relayed) =
             self.rtc_metrics(guild_id, channel_id).await;
         let (e2ee, epoch, e2ee_errors) = self.e2ee_metrics(guild_id, channel_id).await;
@@ -4631,7 +4677,7 @@ mod tests {
                 installed: HashMap::from([(peer, (epoch, peer_keys.public_key()))]),
                 published: None,
                 aligned: true,
-                advanced_since_rotation: false,
+                advances_since_rotation: 0,
                 errors: 0,
             },
         );
@@ -4831,30 +4877,47 @@ mod tests {
     }
 
     #[test]
-    fn an_aligned_keyring_takes_one_remote_advance_per_roster_rotation() {
+    fn an_aligned_keyring_takes_a_bounded_number_of_remote_advances() {
         // A fresh keyring adopts the call's observed epoch even from far away,
         // which is what lets a joiner reach a call that has rotated for a long
         // time.
         assert_eq!(
-            plan_epoch_update(2, 101, false, false),
+            plan_epoch_update(2, 101, false, 0),
             EpochUpdate::Advance(101)
         );
-        // Once aligned, a normal one-step advance is still accepted.
+        // Once aligned, a normal one-step advance is still accepted, and it
+        // may repeat until the per-rotation budget is spent so members that
+        // rotated independently can meet at the highest epoch.
         assert_eq!(
-            plan_epoch_update(101, 102, true, false),
+            plan_epoch_update(101, 102, true, 0),
             EpochUpdate::Advance(102)
         );
-        // Repeated +1 frames between roster changes are ignored, so a member
-        // cannot spin the rotation forever.
-        assert_eq!(plan_epoch_update(101, 102, true, true), EpochUpdate::Ignore);
+        assert_eq!(
+            plan_epoch_update(102, 103, true, 1),
+            EpochUpdate::Advance(103)
+        );
+        assert_eq!(
+            plan_epoch_update(
+                103,
+                104,
+                true,
+                MAX_EPOCH_ADVANCES_PER_ROTATION - 1
+            ),
+            EpochUpdate::Advance(104)
+        );
+        // The budget is exhausted: a member cannot spin the rotation forever.
+        assert_eq!(
+            plan_epoch_update(104, 105, true, MAX_EPOCH_ADVANCES_PER_ROTATION),
+            EpochUpdate::Ignore
+        );
         // A jump beyond the cap is refused once aligned.
         assert_eq!(
-            plan_epoch_update(101, 102 + MAX_KEY_EPOCH_ADVANCE, true, false),
+            plan_epoch_update(101, 102 + MAX_KEY_EPOCH_ADVANCE, true, 0),
             EpochUpdate::Ignore
         );
         // A stale epoch is always ignored.
         assert_eq!(
-            plan_epoch_update(101, 100, true, false),
+            plan_epoch_update(101, 100, true, 0),
             EpochUpdate::Ignore
         );
     }
@@ -4895,7 +4958,7 @@ mod tests {
                 installed: HashMap::new(),
                 published: None,
                 aligned: true,
-                advanced_since_rotation: false,
+                advances_since_rotation: 0,
                 errors: 0,
             },
         );

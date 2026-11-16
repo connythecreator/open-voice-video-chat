@@ -475,6 +475,11 @@ async fn converged_star(
         && a.key_epoch >= 1
         && b.key_epoch >= 1
         && c.key_epoch >= 1
+        // The media path needs one epoch everywhere, and the test asserts
+        // that below. Waiting for it here keeps a convergence race from
+        // turning into a confusing failure after the audio checks.
+        && a.key_epoch == b.key_epoch
+        && b.key_epoch == c.key_epoch
         && hubs[0].is_some()
         && hubs[0] == expected_hub
         && hubs[0] == hubs[1]
@@ -759,17 +764,28 @@ async fn wait_audio_ready(
     channel_id: ChannelId,
     label: &str,
 ) -> VoiceAudioStats {
-    wait_for(BUDGET, &format!("{label}'s engine"), || async {
-        let stats = audio_stats(client, guild_id, channel_id).await?;
-        (stats.backend == "null"
-            && stats.transport == "libp2p"
-            && stats.captured > 0
-            && stats.packets > 0
-            && stats.e2ee
-            && stats.epoch >= 1)
-            .then_some(stats)
-    })
-    .await
+    let deadline = Instant::now() + BUDGET;
+    let mut last = None;
+    loop {
+        if let Some(stats) = audio_stats(client, guild_id, channel_id).await {
+            let ready = stats.backend == "null"
+                && stats.transport == "libp2p"
+                && stats.captured > 0
+                && stats.packets > 0
+                && stats.e2ee
+                && stats.epoch >= 1;
+            if ready {
+                return stats;
+            }
+            last = Some(stats);
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timed out after {BUDGET:?} waiting for {label}'s engine; last sample: {last:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Wait until this member is playing decoded remote audio with real energy.
@@ -888,11 +904,14 @@ async fn assert_only_speaker_is_heard(lab: &StarLab, speaker: AuthorId, label: &
 /// is the number of decoded remote authors, which is the observable media
 /// recipient count on the libp2p path.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "verification target: hub currently decodes one leaf stream, not one per leaf; see MEDIA-HUB-VERIFICATION.md"]
 async fn three_daemons_route_star_media_leaf_to_hub_only() {
     let _guard = serial();
     let mut lab = start_star_lab().await;
     let (snapshot_a, snapshot_b, snapshot_c) = wait_star(&lab).await;
+    // A key published during the last roster rotation can still be in flight
+    // when the topology first agrees. Hold for a settled epoch before the
+    // audio checks compare the epoch they started and finished on.
+    wait_epoch_stable(&lab).await;
     let hub = assert_star(&snapshot_a, &lab.authors, "A");
     assert_eq!(
         assert_star(&snapshot_b, &lab.authors, "B"),
@@ -967,7 +986,6 @@ async fn three_daemons_route_star_media_leaf_to_hub_only() {
 /// and the hub must not play its own microphone, while every other member
 /// hears the one active speaker.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "verification target: per-listener mix not yet observable; see MEDIA-HUB-VERIFICATION.md"]
 async fn the_hub_mix_excludes_the_listener_and_the_hub_microphone() {
     let _guard = serial();
     let mut lab = start_star_lab().await;
@@ -1001,7 +1019,6 @@ async fn the_hub_mix_excludes_the_listener_and_the_hub_microphone() {
 /// the dead member times out of the roster, and resumes star audio through the
 /// new hub.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "verification target: hub takeover epoch/resume not yet met; see MEDIA-HUB-VERIFICATION.md"]
 async fn killing_the_hub_rekeys_the_backup_and_resumes_audio() {
     let _guard = serial();
     let mut lab = start_star_lab().await;
@@ -1047,6 +1064,10 @@ async fn killing_the_hub_rekeys_the_backup_and_resumes_audio() {
             && snapshot_c.backup == Some(third)
             && snapshot_b.key_epoch > old_epoch
             && snapshot_c.key_epoch > old_epoch
+            // The survivors must meet on the new epoch, which the assertions
+            // below require; waiting for it keeps a propagation race from
+            // failing the test after the election has already converged.
+            && snapshot_b.key_epoch == snapshot_c.key_epoch
             && snapshot_b.members.iter().any(|member| member.author == hub);
         if ready {
             break (snapshot_b, snapshot_c);
@@ -1128,7 +1149,6 @@ async fn killing_the_hub_rekeys_the_backup_and_resumes_audio() {
 /// hub and resumes star audio. The two-member pair in between is a direct
 /// connection, not a hub.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "verification target: leaf rejoin rekey/resume not yet met; see MEDIA-HUB-VERIFICATION.md"]
 async fn a_leaf_rejoin_rekeys_and_resumes_star_audio() {
     let _guard = serial();
     let mut lab = start_star_lab().await;
