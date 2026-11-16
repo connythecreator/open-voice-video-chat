@@ -86,6 +86,10 @@ pub struct AudioEngine {
     seq: u16,
     packets: u64,
     mixed_frames: u64,
+    /// Frames written by [`AudioEngine::play_local_mix`], the star-hub local
+    /// playback path. Counted as played so the frontend's counters stay
+    /// truthful when the hub mixer owns playback.
+    local_mix_frames: u64,
     muted: bool,
     deafened: bool,
     push_to_talk: bool,
@@ -129,6 +133,7 @@ impl AudioEngine {
             seq: 0,
             packets: 0,
             mixed_frames: 0,
+            local_mix_frames: 0,
             config,
             muted: false,
             deafened: false,
@@ -332,6 +337,37 @@ impl AudioEngine {
         Ok(Some(mixed))
     }
 
+    /// Write one already-mixed frame to the playback device.
+    ///
+    /// This is the star hub's local playback path: [`HubMixer`] produced the
+    /// samples, and this engine owns the device. Deafen is applied here so a
+    /// deafened hub does not play the leaves it is still mixing for everyone
+    /// else. The playback pipeline gain is applied for parity with
+    /// [`pump_playback`](Self::pump_playback).
+    ///
+    /// [`HubMixer`]: crate::HubMixer
+    pub fn play_local_mix(&mut self, samples: &[i16]) -> Result<()> {
+        if self.deafened || samples.is_empty() {
+            return Ok(());
+        }
+        let gain = pipeline_gain(&self.config.playback_pipeline);
+        if (gain - 1.0).abs() < f32::EPSILON {
+            self.backend.write_playback(samples)?;
+        } else {
+            let scaled: Vec<i16> = samples
+                .iter()
+                .map(|sample| {
+                    let value = (f32::from(*sample) * gain).round();
+                    value.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+                })
+                .collect();
+            self.backend.write_playback(&scaled)?;
+        }
+        self.local_mix_frames = self.local_mix_frames.saturating_add(1);
+        self.mixed_frames = self.mixed_frames.saturating_add(1);
+        Ok(())
+    }
+
     /// Put one received packet into its author's jitter buffer.
     ///
     /// A packet for a different call, a non-audio media kind, or a payload
@@ -458,8 +494,14 @@ impl AudioEngine {
             captured: backend.capture_frames,
             packets: self.packets,
             // `played` on a jitter buffer counts only real packets; a
-            // concealed frame still reaches the speaker as silence.
-            played: jitter.played.saturating_add(jitter.concealed),
+            // concealed frame still reaches the speaker as silence. The star
+            // hub's local mix is written through `play_local_mix`, so it is
+            // added here or a hub would report a silent device while it is
+            // playing the leaf mix.
+            played: jitter
+                .played
+                .saturating_add(jitter.concealed)
+                .saturating_add(self.local_mix_frames),
             concealed: jitter.concealed,
             lost: jitter.lost,
             decode_errors: self.decode_errors,

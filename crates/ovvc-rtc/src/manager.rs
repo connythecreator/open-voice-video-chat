@@ -673,6 +673,22 @@ impl RtcManager {
     /// closes it; the loop continues with the next peer, so one bad connection
     /// cannot stop the call for everyone else.
     pub async fn send_audio(&self, packet: &MediaPacket) -> Result<()> {
+        let targets: Vec<AuthorId> = self
+            .peer_snapshot()
+            .into_iter()
+            .map(|(author, _)| author)
+            .collect();
+        self.send_audio_to(packet, &targets).await
+    }
+
+    /// Write the Opus payload to `targets` only.
+    ///
+    /// A star hub uses this for each listener's own mixed frame: the payload
+    /// has already been mixed for that listener, so sending it to every
+    /// connected peer would deliver the wrong mix to everyone else. The
+    /// payload is sealed separately for each target with that target's
+    /// pairwise key. A target with no live peer is skipped.
+    pub async fn send_audio_to(&self, packet: &MediaPacket, targets: &[AuthorId]) -> Result<()> {
         if packet.kind != MediaKind::Audio {
             return Err(RtcError::Packet(
                 "the RTC transport carries audio packets only".to_owned(),
@@ -688,9 +704,11 @@ impl RtcManager {
             )));
         }
 
-        let peers = self.peer_snapshot();
         let duration = Duration::from_millis(u64::from(self.config.audio_frame_ms));
-        for (remote, peer) in peers {
+        for remote in targets {
+            let Some(peer) = self.peer_opt(*remote) else {
+                continue;
+            };
             if peer.shared.failed.load(Ordering::SeqCst)
                 || peer.shared.state() != RTCPeerConnectionState::Connected
             {
@@ -702,10 +720,10 @@ impl RtcManager {
             };
             // The keyring guard lives only for this call; it is never held
             // across an await.
-            let ciphertext = match self.encrypt_for_peer(remote, &packet.payload) {
+            let ciphertext = match self.encrypt_for_peer(*remote, &packet.payload) {
                 Ok(ciphertext) => ciphertext,
                 Err(err) => {
-                    self.report_send_key_error(remote, err);
+                    self.report_send_key_error(*remote, err);
                     continue;
                 }
             };
@@ -721,7 +739,7 @@ impl RtcManager {
             {
                 peer.shared.failed.store(true, Ordering::SeqCst);
                 self.emit_error(format!("peer {} send failed: {err}", remote.short()));
-                self.remove_shared(remote);
+                self.remove_shared(*remote);
             }
         }
         Ok(())
