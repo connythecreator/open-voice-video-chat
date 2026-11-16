@@ -8,7 +8,7 @@
 //! shared with the GUI as well, which keeps the two transcripts agreeing about
 //! the same signed event.
 
-use ovvc_core::markdown;
+use ovvc_core::{ErrorClass, markdown};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -885,10 +885,22 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
     let mut row = 0;
 
     if let Some(message) = &app.error {
+        let (label, colour) = match app.error_class {
+            Some(ErrorClass::Bug) => (" ! bug ", t.red),
+            Some(ErrorClass::Operational) => (" ! warn ", t.yellow),
+            Some(ErrorClass::Security) => (" ! security ", t.magenta),
+            Some(ErrorClass::Policy) => (" ! policy ", t.yellow),
+            Some(ErrorClass::User) => (" ! error ", t.red),
+            None => (" ! error ", t.red),
+        };
+        let text = match (app.error_class, &app.error_log) {
+            (Some(ErrorClass::Bug), Some(path)) => format!("{message} (log: {path})"),
+            _ => message.clone(),
+        };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(" ! error ", Style::new().fg(t.red)),
-                Span::styled(message.clone(), Style::new().fg(t.text)),
+                Span::styled(label, Style::new().fg(colour)),
+                Span::styled(text, Style::new().fg(t.text)),
             ]))
             .style(surface(t.panel)),
             rows[row],
@@ -1674,7 +1686,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
 
-    use super::{centered, draw, format_date, message_lines, wrap};
+    use super::{ErrorClass, centered, draw, format_date, message_lines, wrap};
     use crate::app::{App, AppOptions, Overlay};
 
     fn render(app: &mut App) -> String {
@@ -1725,6 +1737,33 @@ mod tests {
         assert!(screen.contains("peers:   0"), "{screen:?}");
         assert!(screen.contains("daemon went away"), "{screen:?}");
         assert!(screen.contains("send failed: not connected"), "{screen:?}");
+    }
+
+    #[test]
+    fn the_error_strip_labels_a_bug_with_its_log_and_warns_about_operational_conditions() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        client.create_guild("terminal").expect("guild");
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+        let mut app =
+            App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+
+        app.error = Some("an impossible state".to_string());
+        app.error_class = Some(ErrorClass::Bug);
+        app.error_log = Some("/tmp/ovvc/daemon.log".to_string());
+        let screen = render(&mut app);
+        assert!(screen.contains("! bug"), "{screen:?}");
+        assert!(screen.contains("/tmp/ovvc/daemon.log"), "{screen:?}");
+
+        // An operational condition must not be painted as a bug, but it is
+        // still visible as a warning.
+        app.error = Some("peer 3f2a went offline".to_string());
+        app.error_class = Some(ErrorClass::Operational);
+        app.error_log = None;
+        let screen = render(&mut app);
+        assert!(screen.contains("! warn"), "{screen:?}");
+        assert!(screen.contains("peer 3f2a went offline"), "{screen:?}");
+        assert!(!screen.contains("! bug"), "{screen:?}");
     }
 
     #[test]

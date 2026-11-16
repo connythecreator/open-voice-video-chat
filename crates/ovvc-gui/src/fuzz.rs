@@ -560,6 +560,7 @@ impl Fake {
                     uptime_secs: 60,
                     author_id: me,
                     connected_guilds: vec![GUILD_A],
+                    log_path: "/tmp/fuzz/daemon.log".to_string(),
                 }),
             ),
             Op::ListGuilds => {

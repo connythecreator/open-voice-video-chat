@@ -5,11 +5,23 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const DAEMON_INFO_FILE: &str = "daemon.json";
+/// The daemon's append-only diagnostic log, in the data directory.
+pub const DAEMON_LOG_FILE: &str = "daemon.log";
+/// The single rotated predecessor of [`DAEMON_LOG_FILE`].
+pub const DAEMON_LOG_PREVIOUS: &str = "daemon.log.1";
 const UNIX_SOCKET_PATH_LIMIT: usize = 100;
 
 /// The default per-user data directory.
 pub fn default_data_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("org", "ovvc", "ovvc").map(|dirs| dirs.data_dir().to_path_buf())
+}
+
+/// Where the daemon writes its diagnostic log.
+///
+/// The log lives beside the identity and store so a bug report can name one
+/// per-user path, and so `doctor` can find it without attaching to the daemon.
+pub fn daemon_log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(DAEMON_LOG_FILE)
 }
 
 /// Where the daemon listens for clients.

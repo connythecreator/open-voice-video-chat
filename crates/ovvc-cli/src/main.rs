@@ -7,11 +7,12 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use directories::ProjectDirs;
 use ovvc_client::{
-    Attachment, AttachmentId, AuthorId, ChannelId, ChannelKind, ChannelMeta, ClientEvent,
-    EventKind, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES,
-    MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberProfile,
-    Multiaddr, NetworkOptions, SignedEvent, TimelineEntry, direct_guild_id, hash_bytes, human_size,
-    parse_mentions, peer_id_for_author, timeline,
+    Attachment, AttachmentId, AuthorId, ChannelId, ChannelKind, ChannelMeta, ClientError,
+    ClientEvent, Diagnostic, ErrorClass, EventKind, GuildId, GuildMeta, Invite,
+    MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    MAX_PROFILE_PRONOUNS_BYTES, MemberProfile, Multiaddr, NetworkOptions, SignedEvent,
+    TimelineEntry, direct_guild_id, hash_bytes, human_size, parse_mentions, peer_id_for_author,
+    timeline,
 };
 use ovvc_config::{
     Config, ConfigLayer, ConfigPaths, LoadedConfig, Overrides, init as config_init,
@@ -19,8 +20,8 @@ use ovvc_config::{
 };
 use ovvc_control::{CallTopology, PresenceStatus, VoiceMember, VoiceMemberState, VoiceSnapshot};
 use ovvc_ipc::{
-    DaemonCapabilities, IPC_PROTOCOL, PolicyView, VoiceAudioStats, default_socket_path,
-    read_daemon_info,
+    DaemonCapabilities, IPC_PROTOCOL, IpcError, PolicyView, VoiceAudioStats, daemon_log_path,
+    default_socket_path, read_daemon_info,
 };
 use ovvc_remote::{ConnectOptions, RemoteClient};
 use ovvc_theme::{Preset, Theme};
@@ -77,6 +78,48 @@ fn is_bidi_control(c: char) -> bool {
         c,
         '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+/// Print a classified daemon diagnostic on stderr.
+///
+/// A bug names the daemon log because that is the actionable part of an
+/// internal failure. An operational condition is a warning, not an error, so a
+/// peer going offline does not read as an application failure.
+fn print_diagnostic(diagnostic: &Diagnostic) {
+    match diagnostic.class {
+        ErrorClass::Bug => {
+            let log = diagnostic
+                .log_path
+                .as_ref()
+                .map(|path| format!(" (log: {})", safe(path)))
+                .unwrap_or_default();
+            errln!("bug: {}{log}", safe(&diagnostic.message));
+        }
+        ErrorClass::Operational => errln!("warning: {}", safe(&diagnostic.message)),
+        ErrorClass::Security => errln!("security: {}", safe(&diagnostic.message)),
+        ErrorClass::User => errln!("error: {}", safe(&diagnostic.message)),
+        ErrorClass::Policy => errln!("policy: {}", safe(&diagnostic.message)),
+    }
+}
+
+/// The taxonomy class for a one-shot command failure.
+///
+/// A typed client, core or IPC error knows its own class. Anything left is a
+/// command-line, file or configuration failure the caller can correct, so it
+/// defaults to `User` rather than claiming a bug.
+fn error_class(error: &anyhow::Error) -> ErrorClass {
+    for cause in error.chain() {
+        if let Some(error) = cause.downcast_ref::<ClientError>() {
+            return error.class();
+        }
+        if let Some(error) = cause.downcast_ref::<ovvc_core::CoreError>() {
+            return ErrorClass::from_core_error(error);
+        }
+        if let Some(error) = cause.downcast_ref::<IpcError>() {
+            return error.class();
+        }
+    }
+    ErrorClass::User
 }
 
 #[derive(Debug, Parser)]
@@ -394,7 +437,7 @@ enum ChannelCommand {
 
 fn main() {
     if let Err(error) = run() {
-        errln!("error: {error:#}");
+        errln!("{}: {error:#}", error_class(&error));
         std::process::exit(1);
     }
 }
@@ -1301,6 +1344,9 @@ struct DoctorReport {
     /// The daemon's runtime report, absent when no daemon was reachable or it
     /// predates the capability op.
     capabilities: Option<DaemonCapabilities>,
+    /// Where the daemon writes its diagnostic log, so a bug report can name
+    /// the file even when the daemon was not reachable.
+    log_path: Option<String>,
 }
 
 fn check(name: &str, level: &'static str, detail: impl Into<String>) -> DoctorCheck {
@@ -1446,6 +1492,9 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
     // The runtime report is only available from a reachable daemon. It is
     // filled in below and used instead of probing PATH or /dev/snd.
     let mut daemon_capabilities: Option<DaemonCapabilities> = None;
+    // Fall back to the path the daemon would use, so `doctor` can name the log
+    // even before the daemon has written one.
+    let mut daemon_log = data_dir.as_ref().map(|dir| daemon_log_path(dir));
 
     // A daemon check never fails: a CLI-only install has no daemon, and a
     // daemon that is merely stopped is a warning rather than a broken setup.
@@ -1478,13 +1527,17 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
                     match probe {
                         Ok((status, capabilities)) => {
                             daemon_capabilities = capabilities;
+                            if !status.log_path.is_empty() {
+                                daemon_log = Some(PathBuf::from(&status.log_path));
+                            }
                             checks.push(check(
                                 "daemon",
                                 "ok",
                                 format!(
-                                    "reachable: version {} on {} (protocol {IPC_PROTOCOL})",
+                                    "reachable: version {} on {} (protocol {IPC_PROTOCOL}, log: {})",
                                     status.version,
-                                    status.socket
+                                    status.socket,
+                                    status.log_path
                                 ),
                             ));
                         }
@@ -1507,6 +1560,29 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
         }
     } else {
         checks.push(check("daemon", "warn", "no data directory to inspect"));
+    }
+
+    if let Some(path) = &daemon_log {
+        match std::fs::metadata(path) {
+            Ok(metadata) => checks.push(check(
+                "log",
+                "ok",
+                format!("{} ({} bytes)", path.display(), metadata.len()),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => checks.push(check(
+                "log",
+                "ok",
+                format!(
+                    "{} (created when the daemon next reports a condition)",
+                    path.display()
+                ),
+            )),
+            Err(error) => checks.push(check(
+                "log",
+                "warn",
+                format!("{} is unreadable: {error}", path.display()),
+            )),
+        }
     }
 
     match ovvc_theme::theme_path() {
@@ -1555,6 +1631,7 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
             checks,
             config_sources: sources,
             capabilities: daemon_capabilities,
+            log_path: daemon_log.map(|path| path.display().to_string()),
         };
         outln!(
             "{}",
@@ -3045,7 +3122,8 @@ async fn networked_chat(
                             }
                         }
                     }
-                    Ok(ClientEvent::Error { message, .. }) => errln!("network: {}", safe(&message)),
+                    Ok(ClientEvent::Diagnostic(diagnostic)) => print_diagnostic(&diagnostic),
+                    Ok(ClientEvent::Error { message, .. }) => errln!("warning: {}", safe(&message)),
                     Ok(ClientEvent::Control { .. }) => {}
                     // `ClientEvent` is non-exhaustive, so a variant added by a
                     // newer build is ignored here rather than failing to
@@ -3253,6 +3331,24 @@ mod tests {
         assert!(lines.contains("pronouns:   (none)"), "{lines}");
         assert!(lines.contains("about:\n  (not set)"), "{lines}");
         assert!(lines.contains("links:\n  (none)"), "{lines}");
+    }
+
+    #[test]
+    fn one_shot_failures_carry_a_class() {
+        let not_found = anyhow::Error::new(ClientError::Core(ovvc_core::CoreError::NotFound(
+            "commune".to_string(),
+        )));
+        assert_eq!(error_class(&not_found), ErrorClass::User);
+
+        let offline = anyhow::Error::new(ClientError::NotConnected(GuildId([2u8; 32])));
+        assert_eq!(error_class(&offline), ErrorClass::Operational);
+
+        let internal = anyhow::Error::new(IpcError::internal("invariant"));
+        assert_eq!(error_class(&internal), ErrorClass::Bug);
+
+        // Anything left is an argument or file problem the caller can fix.
+        let input = anyhow::anyhow!("unknown presence");
+        assert_eq!(error_class(&input), ErrorClass::User);
     }
 
     #[test]

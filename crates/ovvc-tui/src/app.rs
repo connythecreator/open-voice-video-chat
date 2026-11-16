@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use ovvc_client::{
-    AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, ClientEvent, DirectConversation,
-    EventId, EventKind, EventPage, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES,
+    AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, ClientEvent, Diagnostic,
+    DirectConversation, ErrorClass, EventId, EventKind, EventPage, GuildId, GuildMeta, Invite,
+    MAX_ATTACHMENT_BYTES,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
     MemberInfo, MemberProfile, Multiaddr, NetworkOptions, NotificationSettings, PeerId, QuietHours,
     SignedEvent, SyncCursor, parse_mentions, peer_id_for_author,
@@ -268,6 +269,11 @@ pub struct App {
     /// The last error the daemon reported, shown on its own line so it does
     /// not wipe the network status. Esc clears it once the input is empty.
     pub error: Option<String>,
+    /// Why the error strip has the colour and label it has. `None` is a local
+    /// frontend message that predates the taxonomy or does not know its cause.
+    pub error_class: Option<ErrorClass>,
+    /// The daemon log a bug-class error names, when the daemon supplied it.
+    pub error_log: Option<String>,
     pub overlay: Option<Overlay>,
     pub should_quit: bool,
     /// Whether the push-to-talk key is currently held. Kept separately from
@@ -352,6 +358,8 @@ impl App {
             reply: None,
             status: String::new(),
             error: None,
+            error_class: None,
+            error_log: None,
             overlay: None,
             should_quit: false,
             ptt_held: false,
@@ -2582,6 +2590,22 @@ impl App {
         }
     }
 
+    /// Put a classified daemon diagnostic on the error strip.
+    ///
+    /// The class decides the label and colour in the draw pass. An operational
+    /// condition still gets a line, so a peer that went offline or a relay that
+    /// was unavailable is visible, but it is labelled a warning rather than a
+    /// bug. A bug carries the daemon log path into the strip.
+    fn show_diagnostic(&mut self, diagnostic: Diagnostic) {
+        // The daemon refused whatever was in flight; do not keep spinning for
+        // an answer that is not coming.
+        self.connecting = false;
+        self.syncing = false;
+        self.error_class = Some(diagnostic.class);
+        self.error_log = diagnostic.log_path.clone();
+        self.error = Some(diagnostic.message);
+    }
+
     fn on_client_event(&mut self, event: ClientEvent) {
         let current = self.current_guild().map(|guild| guild.id);
         match event {
@@ -2773,12 +2797,12 @@ impl App {
                 self.status = format!("lookup for {} failed: {reason}", author.short());
             }
             ClientEvent::Error { message, .. } => {
-                // The daemon refused whatever was in flight; do not keep
-                // spinning for an answer that is not coming.
-                self.connecting = false;
-                self.syncing = false;
-                self.error = Some(message);
+                // A legacy daemon reports an unclassified error. Treat it as a
+                // warning rather than a bug: the classes this build knows are
+                // carried by `ClientEvent::Diagnostic`.
+                self.show_diagnostic(Diagnostic::operational(message));
             }
+            ClientEvent::Diagnostic(diagnostic) => self.show_diagnostic(diagnostic),
             ClientEvent::Control { guild_id, frame } => {
                 if Some(guild_id) != current {
                     return;
@@ -3474,6 +3498,29 @@ mod tests {
         assert_eq!(split_in_category("in projects"), ("in projects", None));
         assert_eq!(split_in_category("x in "), ("x in", None));
         assert_eq!(split_in_category(""), ("", None));
+    }
+
+    #[test]
+    fn a_classified_diagnostic_keeps_its_class_and_log_path() {
+        let (_dir, _client, mut app, _id) = app_with_message();
+        app.on_client_event(ClientEvent::Diagnostic(
+            Diagnostic::bug("an impossible state")
+                .with_log_path("/tmp/ovvc/daemon.log"),
+        ));
+        assert_eq!(app.error_class, Some(ErrorClass::Bug));
+        assert_eq!(app.error_log.as_deref(), Some("/tmp/ovvc/daemon.log"));
+        assert_eq!(app.error.as_deref(), Some("an impossible state"));
+        assert!(!app.connecting);
+
+        // A peer going offline is an operational condition, not a bug. It
+        // still reaches the strip, with the class that decides the warning
+        // label.
+        app.on_client_event(ClientEvent::Diagnostic(Diagnostic::operational(
+            "peer 3f2a went offline",
+        )));
+        assert_eq!(app.error_class, Some(ErrorClass::Operational));
+        assert_eq!(app.error_log, None);
+        assert_eq!(app.error.as_deref(), Some("peer 3f2a went offline"));
     }
 
     #[test]

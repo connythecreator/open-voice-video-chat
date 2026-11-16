@@ -382,6 +382,12 @@ fn voice_rejections(events: &mut tokio::sync::broadcast::Receiver<DaemonEvent>) 
             {
                 out.push(message);
             }
+            Ok(DaemonEvent::Diagnostic(diagnostic))
+                if diagnostic.message.contains("outside the call")
+                    || diagnostic.message.contains("rejected control frame") =>
+            {
+                out.push(diagnostic.message);
+            }
             Ok(_) => {}
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
             | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,

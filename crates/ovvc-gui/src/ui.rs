@@ -11,8 +11,8 @@ use egui::text::LayoutJob;
 use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
 use ovvc_control::{PresenceStatus, VoiceMemberState, now_ms};
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelKind, ChannelView, DirectConversation, GuildId, GuildMeta,
-    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    AuthorId, ChannelId, ChannelKind, ChannelView, DirectConversation, ErrorClass, GuildId,
+    GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
 };
 use ovvc_ipc::{PolicyView, SearchHit, VoiceAudioStats};
 
@@ -113,17 +113,41 @@ fn draw_top_bar(
 /// refused request, a failed join or a connect error, so without this strip
 /// every one of them happened silently. Errors stay until dismissed; notices
 /// expire on their own in `App::expire_notice`.
+/// The label and colour for one class. A bug is the only red alert; an
+/// operational condition is a yellow warning rather than a failure banner.
+fn alert_style(class: Option<ErrorClass>, t: &theme::Palette) -> (String, Color32) {
+    match class {
+        Some(ErrorClass::Bug) => ("! bug".to_string(), t.red),
+        Some(ErrorClass::Operational) => ("! warning".to_string(), t.yellow),
+        Some(ErrorClass::Security) => ("! security".to_string(), t.magenta),
+        Some(ErrorClass::Policy) => ("! policy".to_string(), t.cyan),
+        Some(ErrorClass::User) => ("! error".to_string(), t.bright),
+        None => ("! error".to_string(), t.red),
+    }
+}
+
+/// The message shown in the strip. A bug names the daemon log because that is
+/// what a report needs; the other classes stay short.
+fn alert_message(message: &str, class: Option<ErrorClass>, log: Option<&str>) -> String {
+    match (class, log) {
+        (Some(ErrorClass::Bug), Some(path)) => format!("{message} (log: {path})"),
+        _ => message.to_string(),
+    }
+}
+
 fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
-    let alert = state
-        .error
-        .as_ref()
-        .map(|text| ("error", t.red, text.clone()))
-        .or_else(|| {
-            state
-                .notice
-                .as_ref()
-                .map(|text| ("notice", t.accent, text.clone()))
-        });
+    let alert = match (&state.error, &state.notice) {
+        (Some(text), _) => {
+            let (kind, colour) = alert_style(state.error_class, t);
+            Some((
+                kind,
+                colour,
+                alert_message(text, state.error_class, state.error_log.as_deref()),
+            ))
+        }
+        (None, Some(text)) => Some(("notice".to_string(), t.accent, text.clone())),
+        (None, None) => None,
+    };
     let Some((kind, colour, text)) = alert else {
         return;
     };
@@ -137,7 +161,7 @@ fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("! {kind}"))
+                    RichText::new(kind)
                         .size(11.0)
                         .strong()
                         .color(colour),
@@ -3522,6 +3546,45 @@ mod tests {
             epoch: 1,
             e2ee_errors: 0,
         }
+    }
+
+    #[test]
+    fn alert_styles_separate_a_bug_from_an_operational_warning() {
+        let palette = theme::Palette::default();
+        let (bug_label, bug_colour) = alert_style(Some(ErrorClass::Bug), &palette);
+        assert_eq!(bug_label, "! bug");
+        assert_eq!(bug_colour, palette.red);
+
+        let (warning_label, warning_colour) =
+            alert_style(Some(ErrorClass::Operational), &palette);
+        assert_eq!(warning_label, "! warning");
+        assert_eq!(warning_colour, palette.yellow);
+        assert_ne!(bug_label, warning_label);
+
+        // Security and user conditions are distinct from both.
+        assert_eq!(
+            alert_style(Some(ErrorClass::Security), &palette).0,
+            "! security"
+        );
+        assert_eq!(alert_style(Some(ErrorClass::User), &palette).0, "! error");
+
+        assert_eq!(
+            alert_message(
+                "an impossible state",
+                Some(ErrorClass::Bug),
+                Some("/tmp/ovvc/daemon.log")
+            ),
+            "an impossible state (log: /tmp/ovvc/daemon.log)"
+        );
+        assert_eq!(
+            alert_message(
+                "peer 3f2a went offline",
+                Some(ErrorClass::Operational),
+                Some("/tmp/ovvc/daemon.log")
+            ),
+            "peer 3f2a went offline",
+            "only a bug names the log"
+        );
     }
 
     #[test]

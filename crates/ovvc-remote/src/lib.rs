@@ -664,6 +664,9 @@ impl Frontend for Client {
             uptime_secs: 0,
             author_id: Client::author_id(self),
             connected_guilds: Vec::new(),
+            // An in-process client has no daemon log; the daemon-backed
+            // `Status` reply carries the real path.
+            log_path: String::new(),
         })
     }
 
@@ -2271,6 +2274,7 @@ fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
             stats,
         },
         DaemonEvent::Error { guild_id, message } => ClientEvent::Error { guild_id, message },
+        DaemonEvent::Diagnostic(diagnostic) => ClientEvent::Diagnostic(diagnostic),
         DaemonEvent::Connected { .. }
         | DaemonEvent::Disconnected { .. }
         | DaemonEvent::ControlState { .. }
@@ -2280,4 +2284,43 @@ fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
         // daemon.
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ovvc_core::{Diagnostic, ErrorClass, GuildId};
+
+    #[test]
+    fn a_diagnostic_event_keeps_its_class_and_log_path() {
+        let diagnostic = Diagnostic::bug("an impossible state")
+            .with_guild(Some(GuildId([5u8; 32])))
+            .with_context("test")
+            .with_log_path("/tmp/ovvc/daemon.log");
+        match map_event(DaemonEvent::Diagnostic(diagnostic.clone())) {
+            Some(ClientEvent::Diagnostic(mapped)) => {
+                assert_eq!(mapped.class, ErrorClass::Bug);
+                assert_eq!(mapped, diagnostic);
+            }
+            other => panic!("expected a diagnostic client event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_legacy_error_still_maps_for_an_older_daemon() {
+        let guild_id = GuildId([6u8; 32]);
+        match map_event(DaemonEvent::Error {
+            guild_id: Some(guild_id),
+            message: "peer offline".to_string(),
+        }) {
+            Some(ClientEvent::Error {
+                guild_id: mapped_guild,
+                message,
+            }) => {
+                assert_eq!(mapped_guild, Some(guild_id));
+                assert_eq!(message, "peer offline");
+            }
+            other => panic!("expected a legacy error client event, got {other:?}"),
+        }
+    }
 }

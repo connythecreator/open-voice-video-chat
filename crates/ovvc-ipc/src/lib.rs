@@ -24,7 +24,7 @@ pub use codec::{
     write_frame_limited,
 };
 pub use paths::{
-    DAEMON_INFO_FILE, DaemonInfo, default_data_dir, default_socket_path, read_daemon_info,
-    remove_daemon_info, write_daemon_info,
+    DAEMON_INFO_FILE, DAEMON_LOG_FILE, DAEMON_LOG_PREVIOUS, DaemonInfo, daemon_log_path,
+    default_data_dir, default_socket_path, read_daemon_info, remove_daemon_info, write_daemon_info,
 };
 pub use types::*;

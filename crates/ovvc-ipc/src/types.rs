@@ -17,10 +17,14 @@ use serde::{Deserialize, Serialize};
 /// adds the runtime capability report as new variants at the end of [`Op`] and
 /// [`Reply`], leaving the existing variant indices unchanged.
 ///
-/// Compatibility is decided on the major number alone, so a 3.x client and a
-/// 3.y daemon keep talking when only additive frames changed, and a 3.0 client
-/// can still attach to a 3.1 daemon.
-pub const IPC_PROTOCOL: &str = "3.1";
+/// Version 4.0 adds [`DaemonEvent::Diagnostic`] and the `log_path` field of
+/// [`DaemonStatusDto`]. Both are postcard shape changes: an old frontend would
+/// fail to decode a diagnostic event, so the major number is bumped rather
+/// than relying on capability negotiation for an event class.
+///
+/// Compatibility is decided on the major number alone, so a 4.x client and a
+/// 4.y daemon keep talking when only additive frames changed.
+pub const IPC_PROTOCOL: &str = "4.0";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -64,7 +68,11 @@ pub const IPC_PROTOCOL: &str = "3.1";
 ///    actually compiled and selected. They are appended so no existing variant
 ///    moves, and the `capabilities` handshake name lets a frontend negotiate
 ///    the new request without an old daemon seeing it.
-pub const IPC_VERSION: u16 = 14;
+/// 15: protocol 4.0. `DaemonEvent::Diagnostic` carries a classified,
+///    log-backed diagnostic, and `DaemonStatusDto` names the daemon log path.
+///    The old `DaemonEvent::Error` stays in the enum for a legacy daemon but
+///    this build no longer emits it.
+pub const IPC_VERSION: u16 = 15;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -325,6 +333,8 @@ pub struct DaemonStatusDto {
     pub uptime_secs: u64,
     pub author_id: AuthorId,
     pub connected_guilds: Vec<GuildId>,
+    /// The daemon's diagnostic log, so a user can find it after a bug.
+    pub log_path: String,
 }
 
 /// What this daemon build actually compiled and selected at runtime.
@@ -367,7 +377,7 @@ pub struct ChannelTreeDto {
     pub channels: Vec<ChannelView>,
 }
 
-pub use ovvc_core::{NotificationSettings, QuietHours};
+pub use ovvc_core::{Diagnostic, ErrorClass, NotificationSettings, QuietHours};
 
 /// Counters for the local member's audio engine in one call.
 ///
@@ -820,10 +830,19 @@ pub enum DaemonEvent {
         author: AuthorId,
         status: ovvc_control::PresenceStatus,
     },
+    /// A legacy, unclassified error from an older daemon. This build reports
+    /// [`DaemonEvent::Diagnostic`] instead, because the class has to be decided
+    /// where the error is known rather than guessed from its text in a UI.
     Error {
         guild_id: Option<GuildId>,
         message: String,
     },
+    /// A classified diagnostic with its daemon log path.
+    ///
+    /// `Diagnostic::class` separates an expected transport condition from a
+    /// bug, a security rejection and a user error, so a frontend can colour and
+    /// retain each one appropriately.
+    Diagnostic(Diagnostic),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -914,6 +933,28 @@ impl std::fmt::Display for IpcError {
 }
 
 impl std::error::Error for IpcError {}
+
+/// The taxonomy class for a wire error kind.
+///
+/// A frontend never has to match on error text: a daemon that knows the cause
+/// sets the kind, and this one function turns it into the displayed class.
+pub fn classify_error_kind(kind: ErrorKind) -> ErrorClass {
+    match kind {
+        ErrorKind::NotFound | ErrorKind::InvalidInput | ErrorKind::Unsupported => ErrorClass::User,
+        ErrorKind::InvalidSignature => ErrorClass::Security,
+        ErrorKind::Network | ErrorKind::Timeout | ErrorKind::NotConnected => {
+            ErrorClass::Operational
+        }
+        ErrorKind::Internal => ErrorClass::Bug,
+    }
+}
+
+impl IpcError {
+    /// The taxonomy class for this error.
+    pub fn class(&self) -> ErrorClass {
+        classify_error_kind(self.kind)
+    }
+}
 
 impl From<std::io::Error> for IpcError {
     fn from(error: std::io::Error) -> Self {
@@ -1025,16 +1066,64 @@ mod tests {
 
     #[test]
     fn the_e2ee_shape_change_is_fenced_by_a_major_bump() {
-        assert_eq!(IPC_PROTOCOL, "3.1");
-        assert_eq!(IPC_VERSION, 14);
-        assert_eq!(protocol_major(IPC_PROTOCOL), Some(3));
-        // A 2.x daemon is the pre-E2EE-fields shape and must be refused before
-        // it can send a VoiceAudio event this build cannot decode.
+        assert_eq!(IPC_PROTOCOL, "4.0");
+        assert_eq!(IPC_VERSION, 15);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(4));
+        // A 3.x daemon is the pre-diagnostic shape and must be refused before
+        // it can send an event enum this build cannot decode.
+        assert_ne!(protocol_major("3.1"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("2.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("1.0"), protocol_major(IPC_PROTOCOL));
-        // The capability report is additive: a 3.0 client and a 3.1 daemon
-        // share a major and keep talking.
-        assert_eq!(protocol_major("3.0"), protocol_major(IPC_PROTOCOL));
+        // A 4.0 client and a 4.y daemon share a major and keep talking.
+        assert_eq!(protocol_major("4.0"), protocol_major(IPC_PROTOCOL));
+    }
+
+    #[test]
+    fn every_wire_error_kind_maps_to_one_taxonomy_class() {
+        let table = [
+            (ErrorKind::NotFound, ErrorClass::User),
+            (ErrorKind::InvalidInput, ErrorClass::User),
+            (ErrorKind::Unsupported, ErrorClass::User),
+            (ErrorKind::InvalidSignature, ErrorClass::Security),
+            (ErrorKind::Network, ErrorClass::Operational),
+            (ErrorKind::Timeout, ErrorClass::Operational),
+            (ErrorKind::NotConnected, ErrorClass::Operational),
+            (ErrorKind::Internal, ErrorClass::Bug),
+        ];
+        // The table covers every variant, so a new error kind must be added
+        // here and to `classify_error_kind` together.
+        for (kind, expected) in table {
+            assert_eq!(classify_error_kind(kind), expected, "{kind:?}");
+            assert_eq!(IpcError::new(kind, "x").class(), expected);
+        }
+    }
+
+    #[test]
+    fn a_diagnostic_event_and_status_log_path_roundtrip() {
+        let diagnostic = Diagnostic::bug("impossible state")
+            .with_guild(Some(GuildId([9u8; 32])))
+            .with_context("test")
+            .with_log_path("/tmp/ovvc/daemon.log")
+            .with_hint("report this bug");
+        let event = DaemonEvent::Diagnostic(diagnostic.clone());
+        assert_eq!(roundtrip(&event), event);
+        assert_eq!(diagnostic.class, ErrorClass::Bug);
+
+        let status = DaemonStatusDto {
+            version: "0.1.0".to_string(),
+            pid: 7,
+            data_dir: "/tmp/ovvc".to_string(),
+            socket: "/tmp/ovvc.sock".to_string(),
+            started_at: 1,
+            uptime_secs: 2,
+            author_id: AuthorId([1u8; 32]),
+            connected_guilds: vec![GuildId([2u8; 32])],
+            log_path: "/tmp/ovvc/daemon.log".to_string(),
+        };
+        assert_eq!(
+            roundtrip(&Reply::Status(status.clone())),
+            Reply::Status(status)
+        );
     }
 
     #[test]

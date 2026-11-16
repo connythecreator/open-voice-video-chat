@@ -883,6 +883,24 @@ async fn a_guild_whose_saved_port_is_busy_is_retried_without_a_restart() {
         .await
         .expect("second handshake");
 
+    // The failed rejoin is an operational condition, not a bug: it reaches the
+    // frontend as a diagnostic and leaves a classified line in the daemon log.
+    let log_path = data_dir.join(ovvc_ipc::DAEMON_LOG_FILE);
+    let line = wait_for_log_line(&log_path, "class=operational", Duration::from_secs(5));
+    assert!(
+        line.contains("context=\"resume network\""),
+        "the failed rejoin must name its context: {line}"
+    );
+    assert!(
+        line.contains(&format!("guild={}", guild_id.to_hex())),
+        "the log line must name the guild: {line}"
+    );
+    assert!(line.contains("pid="), "the log line must name the pid: {line}");
+    assert!(
+        line.contains("version="),
+        "the log line must name the daemon version: {line}"
+    );
+
     // While the port is held the rejoin fails; the daemon must stay up.
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
@@ -987,6 +1005,28 @@ async fn wait_online(
             return false;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait for one line of the daemon log containing `needle`.
+///
+/// The daemon is a separate process, so the log file is the observable proof
+/// for a condition that may be reported before a frontend attaches.
+fn wait_for_log_line(path: &Path, needle: &str, budget: Duration) -> String {
+    let deadline = Instant::now() + budget;
+    loop {
+        if let Ok(contents) = std::fs::read_to_string(path)
+            && let Some(line) = contents.lines().find(|line| line.contains(needle))
+        {
+            return line.to_string();
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timed out after {budget:?} waiting for {needle:?} in {}",
+                path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

@@ -71,6 +71,7 @@ pub use ovvc_core::{
     TimelineEntry, direct_guild_id, has_mention_syntax, hash_bytes, human_size, parse_mentions,
     shared_storage, timeline,
 };
+pub use ovvc_core::{Diagnostic, ErrorClass};
 pub use ovvc_media::VoiceAudioStats;
 pub use ovvc_net::{Multiaddr, PeerId, peer_id_for_author};
 #[cfg(feature = "store")]
@@ -91,6 +92,21 @@ pub enum ClientError {
     NotConnected(GuildId),
     #[error("timed out after {0:?}")]
     Timeout(Duration),
+}
+
+impl ClientError {
+    /// The taxonomy class for this facade error.
+    ///
+    /// A storage or protocol failure keeps its core class; a network,
+    /// disconnected or timeout failure is an operational condition.
+    pub fn class(&self) -> ErrorClass {
+        match self {
+            ClientError::Core(error) => ErrorClass::from_core_error(error),
+            ClientError::Network(_) | ClientError::NotConnected(_) | ClientError::Timeout(_) => {
+                ErrorClass::Operational
+            }
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ClientError>;
@@ -247,10 +263,14 @@ pub enum ClientEvent {
         author: AuthorId,
         reason: String,
     },
+    /// A legacy, unclassified error from an older daemon.
     Error {
         guild_id: Option<GuildId>,
         message: String,
     },
+    /// A classified diagnostic forwarded from the daemon, including the log
+    /// path for a bug. A frontend colours and retains each class differently.
+    Diagnostic(Diagnostic),
 }
 
 /// A snapshot of one guild's network node.

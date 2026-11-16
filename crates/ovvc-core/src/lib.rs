@@ -1,4 +1,5 @@
 pub mod attachment;
+pub mod diagnostic;
 pub mod error;
 pub mod identity;
 pub mod invite;
@@ -15,6 +16,7 @@ pub use attachment::{
     MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, attachment_for_file, hash_bytes,
     hash_reader, human_size, mime_for_path, validate_attachments,
 };
+pub use diagnostic::{Diagnostic, ErrorClass};
 pub use error::{CoreError, Result};
 pub use identity::Identity;
 pub use invite::{Invite, InviteBody};

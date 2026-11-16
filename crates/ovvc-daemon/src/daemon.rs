@@ -18,8 +18,8 @@ use ovvc_client::{Client, ClientError, ClientEvent, Invite, NetworkOptions};
 use ovvc_control::{ControlFrame, ControlKind, SessionId, now_ms};
 use ovvc_core::model::now_unix;
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelKind, EventKind, GuildId, GuildPolicy, SearchHit as CoreSearchHit,
-    has_mention_syntax,
+    AuthorId, ChannelId, ChannelKind, Diagnostic, ErrorClass, EventKind, GuildId, GuildPolicy,
+    SearchHit as CoreSearchHit, has_mention_syntax,
 };
 use ovvc_crypto::{CryptoError, MediaKeyring};
 use ovvc_ipc::{
@@ -32,6 +32,7 @@ use ovvc_rtc::{RtcEvent, RtcManager, RtcSignal, RtcStats};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::control_hub::{ControlHub, HubOutcome};
+use crate::daemon_log::DaemonLog;
 use crate::network_state::{self, SavedNetwork};
 use crate::notifications::{NotificationFilter, notification_reason};
 use crate::settings;
@@ -319,6 +320,8 @@ pub struct Daemon {
     /// Last automatic voice resync per call, so a burst of diverging frames
     /// produces one announcement rather than one per frame.
     voice_resync_at: Mutex<HashMap<(GuildId, ChannelId), u64>>,
+    /// The bounded diagnostic log beside the store.
+    log: DaemonLog,
     shutdown: watch::Sender<bool>,
 }
 
@@ -336,6 +339,7 @@ impl Daemon {
         let control = ControlHub::new(client.identity().clone());
         let settings = Arc::new(Mutex::new(settings::load(&data_dir)));
         let saved_network = Mutex::new(network_state::load(&data_dir));
+        let log = DaemonLog::new(&data_dir, env!("CARGO_PKG_VERSION"), std::process::id());
         Self {
             client,
             config,
@@ -358,6 +362,7 @@ impl Daemon {
             saved_network,
             session_offline: Mutex::new(HashSet::new()),
             voice_resync_at: Mutex::new(HashMap::new()),
+            log,
             shutdown,
         }
     }
@@ -395,6 +400,62 @@ impl Daemon {
 
     pub fn emit(&self, event: DaemonEvent) {
         let _ = self.events.send(event);
+    }
+
+    /// The daemon's diagnostic log path, for status and a bug report.
+    pub fn log_path(&self) -> String {
+        self.log.path().display().to_string()
+    }
+
+    /// Classify, log and broadcast one condition.
+    ///
+    /// The class is passed by the emission site, which is the only place that
+    /// knows whether a transport failure is expected or an invariant broke.
+    /// Every diagnostic carries the log path, and a bug also carries a stable
+    /// report hint so a frontend never has to guess.
+    pub fn report(
+        &self,
+        class: ErrorClass,
+        guild_id: Option<GuildId>,
+        context: &str,
+        message: impl Into<String>,
+    ) {
+        let diagnostic = Diagnostic::new(class, message)
+            .with_guild(guild_id)
+            .with_context(context);
+        self.report_diagnostic(diagnostic);
+    }
+
+    /// Log and broadcast a diagnostic that the caller already built.
+    pub fn report_diagnostic(&self, mut diagnostic: Diagnostic) {
+        if diagnostic.log_path.is_none() {
+            diagnostic.log_path = Some(self.log_path());
+        }
+        if diagnostic.class.is_bug() && diagnostic.report_hint.is_none() {
+            diagnostic.report_hint =
+                Some("unexpected internal failure; report it with this log file".to_string());
+        }
+        self.log.write(&diagnostic);
+        self.emit(DaemonEvent::Diagnostic(diagnostic));
+    }
+
+    /// Write a diagnostic to the log without broadcasting it.
+    ///
+    /// Used for retry loops and connection lifecycle noise: an operator can
+    /// still see the reason, but a frontend is not woken every thirty seconds
+    /// for a condition it already knows about.
+    pub fn log_only(
+        &self,
+        class: ErrorClass,
+        guild_id: Option<GuildId>,
+        context: &str,
+        message: impl Into<String>,
+    ) {
+        let diagnostic = Diagnostic::new(class, message)
+            .with_guild(guild_id)
+            .with_context(context)
+            .with_log_path(self.log_path());
+        self.log.write(&diagnostic);
     }
 
     pub fn request_shutdown(&self) {
@@ -549,10 +610,12 @@ impl Daemon {
             let options = match network_options(intent.options()) {
                 Ok(options) => options,
                 Err(error) => {
-                    self.emit(DaemonEvent::Error {
-                        guild_id: Some(guild_id),
-                        message: format!("could not rejoin commune {}: {error}", guild_id.short()),
-                    });
+                    self.report(
+                        ErrorClass::User,
+                        Some(guild_id),
+                        "resume network",
+                        format!("could not rejoin commune {}: {error}", guild_id.short()),
+                    );
                     continue;
                 }
             };
@@ -580,17 +643,15 @@ impl Daemon {
                     // broadcast has no replay, so a failed resume would
                     // otherwise leave no trace at all. The repair pass retries
                     // it; this line is what tells an operator why.
-                    eprintln!(
-                        "ovvc-daemon: could not rejoin the peer network for guild {}: {error}",
-                        guild_id.short()
-                    );
-                    self.emit(DaemonEvent::Error {
-                        guild_id: Some(guild_id),
-                        message: format!(
+                    self.report(
+                        ErrorClass::Operational,
+                        Some(guild_id),
+                        "resume network",
+                        format!(
                             "could not rejoin the peer network for commune {}: {error}",
                             guild_id.short()
                         ),
-                    });
+                    );
                 }
             }
         }
@@ -623,9 +684,11 @@ impl Daemon {
             let options = match network_options(intent.options()) {
                 Ok(options) => options,
                 Err(error) => {
-                    eprintln!(
-                        "ovvc-daemon: could not retry guild {}: {error}",
-                        guild_id.short()
+                    self.log_only(
+                        ErrorClass::User,
+                        Some(guild_id),
+                        "resume network",
+                        format!("could not retry guild {}: {error}", guild_id.short()),
                     );
                     continue;
                 }
@@ -645,9 +708,14 @@ impl Daemon {
                             .entry(guild_id);
                     }
                 }
-                Err(error) => eprintln!(
-                    "ovvc-daemon: could not bring guild {} back online: {error}",
-                    guild_id.short()
+                Err(error) => self.log_only(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "resume network",
+                    format!(
+                        "could not bring guild {} back online: {error}",
+                        guild_id.short()
+                    ),
                 ),
             }
         }
@@ -709,10 +777,12 @@ impl Daemon {
                         "could not load the audio pipeline from {}: {error}",
                         path.display()
                     );
-                    self.emit(DaemonEvent::Error {
-                        guild_id: Some(guild_id),
-                        message: message.clone(),
-                    });
+                    self.report(
+                        ErrorClass::User,
+                        Some(guild_id),
+                        "audio pipeline",
+                        message.clone(),
+                    );
                     return Err(message);
                 }
             },
@@ -726,10 +796,12 @@ impl Daemon {
         // than start a service that immediately exits.
         if let Err(error) = ovvc_audio::validate_backend(backend) {
             let message = format!("could not start call audio: {error}");
-            self.emit(DaemonEvent::Error {
-                guild_id: Some(guild_id),
-                message: message.clone(),
-            });
+            self.report(
+                ErrorClass::User,
+                Some(guild_id),
+                "audio backend",
+                message.clone(),
+            );
             return Err(message);
         }
         let generation = self.audio_generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -752,10 +824,12 @@ impl Daemon {
             Ok(pair) => pair,
             Err(error) => {
                 let message = format!("could not start call audio: {error}");
-                self.emit(DaemonEvent::Error {
-                    guild_id: Some(guild_id),
-                    message: message.clone(),
-                });
+                self.report(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "audio service",
+                    message.clone(),
+                );
                 return Err(message);
             }
         };
@@ -951,10 +1025,12 @@ impl Daemon {
                 if let Some(entry) = self.crypto.lock().await.get_mut(&(guild_id, channel_id)) {
                     entry.published = None;
                 }
-                self.emit(DaemonEvent::Error {
-                    guild_id: Some(guild_id),
-                    message: format!("could not publish the media key: {error}"),
-                });
+                self.report(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "media key",
+                    format!("could not publish the media key: {error}"),
+                );
                 false
             }
         }
@@ -1193,10 +1269,12 @@ impl Daemon {
         // Without one there is no end-to-end key to publish, and starting a
         // manager would silently create an unshared one.
         let Some(keyring) = self.call_keyring(guild_id, channel_id).await else {
-            self.emit(DaemonEvent::Error {
-                guild_id: Some(guild_id),
-                message: "call media keys are not ready; WebRTC media was not started".to_string(),
-            });
+            self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "webrtc media",
+                "call media keys are not ready; WebRTC media was not started",
+            );
             return false;
         };
         let mut rtc = self.rtc.lock().await;
@@ -1237,10 +1315,12 @@ impl Daemon {
                 manager
             }
             Err(error) => {
-                self.emit(DaemonEvent::Error {
-                    guild_id: Some(guild_id),
-                    message: format!("could not start WebRTC media: {error}"),
-                });
+                self.report(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "webrtc media",
+                    format!("could not start WebRTC media: {error}"),
+                );
                 return false;
             }
         };
@@ -1386,10 +1466,12 @@ impl Daemon {
             }
         }
         if let Some(message) = failure {
-            self.emit(DaemonEvent::Error {
-                guild_id: Some(guild_id),
+            self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "webrtc media",
                 message,
-            });
+            );
         }
     }
 
@@ -1541,10 +1623,12 @@ impl Daemon {
             RtcEvent::Error(message) => {
                 // The manager has already closed the failed peer by the time
                 // this lands. The call and every other peer keep running.
-                self.emit(DaemonEvent::Error {
-                    guild_id: Some(guild_id),
+                self.report(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "webrtc media",
                     message,
-                });
+                );
             }
         }
     }
@@ -1611,10 +1695,12 @@ impl Daemon {
         };
         match outcome {
             Ok(outcome) => self.broadcast_outcome(outcome),
-            Err(error) => self.emit(DaemonEvent::Error {
-                guild_id: Some(guild_id),
-                message: format!("could not sign RTC signalling: {error}"),
-            }),
+            Err(error) => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "rtc signalling",
+                format!("could not sign RTC signalling: {error}"),
+            ),
         }
     }
 
@@ -1679,10 +1765,12 @@ impl Daemon {
             }
         }
         if let Some(message) = failure {
-            self.emit(DaemonEvent::Error {
-                guild_id: Some(guild_id),
+            self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "rtc signalling",
                 message,
-            });
+            );
         }
     }
 
@@ -1788,10 +1876,12 @@ impl Daemon {
                     .remove_audio_if_generation(guild_id, channel_id, generation)
                     .await
                 {
-                    self.emit(DaemonEvent::Error {
-                        guild_id: Some(guild_id),
+                    self.report(
+                        ErrorClass::Operational,
+                        Some(guild_id),
+                        "audio service",
                         message,
-                    });
+                    );
                 }
             }
             AudioEvent::Stopped => {
@@ -1905,10 +1995,12 @@ impl Daemon {
         };
         match outcome {
             Ok(outcome) => self.broadcast_outcome(outcome),
-            Err(error) => self.emit(DaemonEvent::Error {
-                guild_id: Some(guild_id),
-                message: format!("could not publish the speaking state: {error}"),
-            }),
+            Err(error) => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "voice state",
+                format!("could not publish the speaking state: {error}"),
+            ),
         }
     }
 
@@ -2768,6 +2860,7 @@ impl Daemon {
             uptime_secs: now_unix().saturating_sub(self.started_at),
             author_id: self.client.author_id(),
             connected_guilds,
+            log_path: self.log_path(),
         }
     }
 
@@ -2957,13 +3050,20 @@ impl Daemon {
                 guild_id,
                 author,
                 reason,
-            } => self.emit(DaemonEvent::Error {
-                guild_id: Some(guild_id),
-                message: format!("could not find {author}: {reason}"),
-            }),
+            } => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "peer lookup",
+                format!("could not find {author}: {reason}"),
+            ),
             ClientEvent::Error { guild_id, message } => {
-                self.emit(DaemonEvent::Error { guild_id, message })
+                // `ovvc-net` reports these as untyped strings, so this is the
+                // one boundary where the class is inferred from the text.
+                // Everything that knows its cause sets it at the emission site.
+                let class = classify_client_message(&message);
+                self.report(class, guild_id, "network", message);
             }
+            ClientEvent::Diagnostic(diagnostic) => self.report_diagnostic(diagnostic),
             // `ClientEvent` is non-exhaustive; a newer client event that this
             // daemon does not understand is ignored rather than fatal.
             _ => {}
@@ -3168,10 +3268,12 @@ impl Daemon {
             Ok(Some(outcome)) => self.broadcast_outcome(outcome),
             Ok(None) => return,
             Err(error) => {
-                self.emit(DaemonEvent::Error {
-                    guild_id: Some(guild_id),
-                    message: format!("could not re-announce the call membership: {error}"),
-                });
+                self.report(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "voice resync",
+                    format!("could not re-announce the call membership: {error}"),
+                );
                 return;
             }
         }
@@ -3191,10 +3293,12 @@ impl Daemon {
         };
         match outcome {
             Ok(outcome) => self.broadcast_outcome(outcome),
-            Err(error) => self.emit(DaemonEvent::Error {
-                guild_id: Some(guild_id),
-                message: format!("could not request a call resync: {error}"),
-            }),
+            Err(error) => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "voice resync",
+                format!("could not request a call resync: {error}"),
+            ),
         }
     }
 
@@ -3205,17 +3309,21 @@ impl Daemon {
         // channel id that does not exist.
         if let Some(channel_id) = frame.kind.voice_channel() {
             if SessionId::for_voice_channel(guild_id, channel_id) != frame.session_id {
-                self.emit(DaemonEvent::Error {
-                    guild_id: Some(guild_id),
-                    message: "rejected voice control frame on the wrong session".to_string(),
-                });
+                self.report(
+                    ErrorClass::Security,
+                    Some(guild_id),
+                    "voice control",
+                    "rejected voice control frame on the wrong session",
+                );
                 return;
             }
             if !self.is_voice_channel(guild_id, channel_id).unwrap_or(false) {
-                self.emit(DaemonEvent::Error {
-                    guild_id: Some(guild_id),
-                    message: "rejected voice control frame for a non-voice channel".to_string(),
-                });
+                self.report(
+                    ErrorClass::Security,
+                    Some(guild_id),
+                    "voice control",
+                    "rejected voice control frame for a non-voice channel",
+                );
                 return;
             }
         }
@@ -3297,10 +3405,13 @@ impl Daemon {
                         }
                     }
                 } else {
-                    self.emit(DaemonEvent::Error {
-                        guild_id: Some(guild_id),
-                        message: format!("rejected control frame: {error}"),
-                    });
+                    let class = classify_control_error(&error);
+                    self.report(
+                        class,
+                        Some(guild_id),
+                        "control frame",
+                        format!("rejected control frame: {error}"),
+                    );
                 }
             }
         }
@@ -3321,10 +3432,12 @@ impl Daemon {
                     }
                 }
                 Err(error) => {
-                    self.emit(DaemonEvent::Error {
-                        guild_id: None,
-                        message: format!("could not sign control heartbeat: {error}"),
-                    });
+                    self.report(
+                        ErrorClass::Operational,
+                        None,
+                        "control heartbeat",
+                        format!("could not sign control heartbeat: {error}"),
+                    );
                 }
             }
             for event in hub.expire(now) {
@@ -3513,6 +3626,53 @@ fn control_error(error: ovvc_control::ControlError) -> IpcError {
     IpcError::invalid(error.to_string())
 }
 
+/// The taxonomy class for a rejected control frame.
+///
+/// Signature, replay, membership, session and freshness failures are protocol
+/// security rejections. A rate limit and a media-state refusal are operational
+/// conditions the control plane is expected to hit. A malformed authenticated
+/// frame is a security rejection rather than a bug, because the local software
+/// did not fail; the peer sent something the protocol forbids.
+fn classify_control_error(error: &ovvc_control::ControlError) -> ErrorClass {
+    use ovvc_control::ControlError;
+    match error {
+        ControlError::InvalidSignature
+        | ControlError::Replay
+        | ControlError::NotAMember
+        | ControlError::WrongSession
+        | ControlError::Stale
+        | ControlError::TooLarge(_)
+        | ControlError::UnsupportedVersion(_)
+        | ControlError::Postcard(_)
+        | ControlError::Invalid(_) => ErrorClass::Security,
+        ControlError::RateLimited | ControlError::Media(_) => ErrorClass::Operational,
+        ControlError::Core(error) => ErrorClass::from_core_error(error),
+    }
+}
+
+/// Classify one of `ovvc-net`'s untyped error strings.
+///
+/// The network layer reports transport failures and rejected events through the
+/// same `ClientEvent::Error` string. That is the only boundary where this code
+/// inspects message text: every daemon emission site that knows its cause sets
+/// the class explicitly, and `ovvc-control` uses typed errors.
+fn classify_client_message(message: &str) -> ErrorClass {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("signature")
+        || lower.contains("replay")
+        || lower.contains("not a member")
+        || lower.contains("rejected event")
+        || lower.contains("unauthor")
+        || lower.contains("invalid frame")
+    {
+        ErrorClass::Security
+    } else if lower.contains("not found") || lower.contains("invalid input") {
+        ErrorClass::User
+    } else {
+        ErrorClass::Operational
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3532,6 +3692,78 @@ mod tests {
             dir.join("daemon.sock"),
             shutdown,
         )
+    }
+
+    #[test]
+    fn a_bug_diagnostic_is_logged_and_names_the_log() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let mut events = daemon.subscribe();
+
+        daemon.report(
+            ErrorClass::Bug,
+            None,
+            "test",
+            "an impossible state was reached",
+        );
+
+        match events.try_recv().expect("diagnostic event") {
+            DaemonEvent::Diagnostic(diagnostic) => {
+                assert_eq!(diagnostic.class, ErrorClass::Bug);
+                assert_eq!(
+                    diagnostic.log_path.as_deref(),
+                    Some(daemon.log_path().as_str())
+                );
+                assert!(diagnostic.report_hint.is_some());
+                assert_eq!(diagnostic.context.as_deref(), Some("test"));
+            }
+            other => panic!("expected a diagnostic, got {other:?}"),
+        }
+
+        let log = std::fs::read_to_string(daemon.log_path()).expect("daemon log");
+        assert!(log.contains("class=bug"), "{log}");
+        assert!(log.contains("context=\"test\""), "{log}");
+        assert!(
+            log.contains("message=\"an impossible state was reached\""),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn control_and_network_failures_are_classified_without_the_ui_string_matching() {
+        use ovvc_control::ControlError;
+
+        let table = [
+            (ControlError::InvalidSignature, ErrorClass::Security),
+            (ControlError::Replay, ErrorClass::Security),
+            (ControlError::NotAMember, ErrorClass::Security),
+            (ControlError::WrongSession, ErrorClass::Security),
+            (ControlError::Stale, ErrorClass::Security),
+            (ControlError::RateLimited, ErrorClass::Operational),
+            (
+                ControlError::Invalid("bad shape".to_string()),
+                ErrorClass::Security,
+            ),
+            (
+                ControlError::Core(ovvc_core::CoreError::InvalidInput("bad".to_string())),
+                ErrorClass::User,
+            ),
+        ];
+        for (error, expected) in table {
+            assert_eq!(classify_control_error(&error), expected, "{error}");
+        }
+
+        let messages = [
+            ("rejected event from peer: invalid signature", ErrorClass::Security),
+            ("replayed control frame from peer", ErrorClass::Security),
+            ("sending to a peer that is not a member", ErrorClass::Security),
+            ("guild not found", ErrorClass::User),
+            ("connection timed out", ErrorClass::Operational),
+            ("could not dial /ip4/127.0.0.1/tcp/9", ErrorClass::Operational),
+        ];
+        for (message, expected) in messages {
+            assert_eq!(classify_client_message(message), expected, "{message}");
+        }
     }
 
     fn voice_call(daemon: &Daemon) -> (GuildId, ChannelId) {

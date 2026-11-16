@@ -6,6 +6,7 @@
 
 mod control_hub;
 mod daemon;
+mod daemon_log;
 mod network_state;
 mod notifications;
 mod settings;
@@ -331,10 +332,12 @@ async fn pump_client_events(daemon: Arc<Daemon>) {
     loop {
         match events.recv().await {
             Ok(event) => daemon.handle_client_event(event).await,
-            Err(broadcast::error::RecvError::Lagged(dropped)) => daemon.emit(DaemonEvent::Error {
-                guild_id: None,
-                message: format!("dropped {dropped} network events"),
-            }),
+            Err(broadcast::error::RecvError::Lagged(dropped)) => daemon.report(
+                ovvc_core::ErrorClass::Operational,
+                None,
+                "event stream",
+                format!("dropped {dropped} network events"),
+            ),
             Err(broadcast::error::RecvError::Closed) => return,
         }
     }
@@ -346,10 +349,12 @@ async fn audio_pump(daemon: Arc<Daemon>) {
     loop {
         match events.recv().await {
             Ok(envelope) => daemon.handle_audio_event(envelope).await,
-            Err(broadcast::error::RecvError::Lagged(dropped)) => daemon.emit(DaemonEvent::Error {
-                guild_id: None,
-                message: format!("dropped {dropped} audio events"),
-            }),
+            Err(broadcast::error::RecvError::Lagged(dropped)) => daemon.report(
+                ovvc_core::ErrorClass::Operational,
+                None,
+                "event stream",
+                format!("dropped {dropped} audio events"),
+            ),
             Err(broadcast::error::RecvError::Closed) => return,
         }
     }
@@ -432,23 +437,44 @@ async fn accept_loop(
                 let (stream, _address) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
-                        eprintln!("accept failed: {error}");
+                        daemon.report(
+                            ovvc_core::ErrorClass::Operational,
+                            None,
+                            "accept",
+                            format!("accept failed: {error}"),
+                        );
                         continue;
                     }
                 };
                 match peer_uid_allowed(&stream) {
                     Ok(true) => {
                         let daemon = Arc::clone(&daemon);
+                        let log_daemon = Arc::clone(&daemon);
                         tokio::spawn(async move {
                             if let Err(error) = serve_connection(stream, daemon).await {
-                                eprintln!("client connection ended: {error}");
+                                log_daemon.log_only(
+                                    ovvc_core::ErrorClass::Operational,
+                                    None,
+                                    "client session",
+                                    format!("client connection ended: {error}"),
+                                );
                             }
                         });
                     }
                     Ok(false) => {
-                        eprintln!("refused a client from another OS user");
+                        daemon.report(
+                            ovvc_core::ErrorClass::Security,
+                            None,
+                            "client auth",
+                            "refused a client from another OS user",
+                        );
                     }
-                    Err(error) => eprintln!("could not read peer credentials: {error}"),
+                    Err(error) => daemon.log_only(
+                        ovvc_core::ErrorClass::Operational,
+                        None,
+                        "client auth",
+                        format!("could not read peer credentials: {error}"),
+                    ),
                 }
             }
         }
@@ -474,6 +500,12 @@ async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Re
     let hello = match first {
         Frame::Hello(hello) => hello,
         _ => {
+            daemon.log_only(
+                ovvc_core::ErrorClass::Security,
+                None,
+                "handshake",
+                "rejected a client whose first frame was not Hello",
+            );
             reject_handshake(&mut writer, "first frame was not Hello").await?;
             return Ok(());
         }
@@ -487,6 +519,12 @@ async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Re
                 "client sent a protocol string that is not major.minor, daemon speaks {IPC_PROTOCOL}"
             ),
         };
+        daemon.log_only(
+            ovvc_core::ErrorClass::Operational,
+            None,
+            "handshake",
+            format!("rejected an incompatible client: {reason}"),
+        );
         reject_handshake(&mut writer, reason).await?;
         return Ok(());
     }
@@ -494,6 +532,15 @@ async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Re
     // silently ignoring it would suppress the events the client asked for.
     let unknown = unknown_capabilities(&hello.capabilities, CLIENT_CAPABILITIES);
     if !unknown.is_empty() {
+        daemon.log_only(
+            ovvc_core::ErrorClass::Operational,
+            None,
+            "handshake",
+            format!(
+                "rejected unknown client capabilities: {}",
+                unknown.join(", ")
+            ),
+        );
         reject_handshake(
             &mut writer,
             format!("unknown client capabilities: {}", unknown.join(", ")),

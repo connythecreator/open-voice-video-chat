@@ -10,8 +10,9 @@ use std::path::PathBuf;
 
 use ovvc_control::{ControlSnapshot, PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
-    Attachment, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, DirectConversation,
-    EventId, EventKind, GuildId, GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
+    Attachment, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, Diagnostic,
+    DirectConversation, ErrorClass, EventId, EventKind, GuildId, GuildMeta, MAX_PROFILE_ABOUT_BYTES,
+    MAX_PROFILE_LINK_BYTES,
     MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, NotificationSettings,
     QuietHours, SignedEvent, SyncCursor, TimelineEntry, parse_mentions, timeline,
 };
@@ -631,6 +632,11 @@ pub struct AppState {
     pub reply_to: Option<(EventId, AuthorId, String)>,
     pub editing: Option<(EventId, String)>,
     pub error: Option<String>,
+    /// Why the alert strip has the label and colour it has. A daemon
+    /// diagnostic sets this; a local frontend message may leave it `None`.
+    pub error_class: Option<ErrorClass>,
+    /// The daemon log a bug-class error names.
+    pub error_log: Option<String>,
     pub notice: Option<String>,
 
     pub show_members: bool,
@@ -1780,6 +1786,22 @@ impl AppState {
 
     // --- live events ------------------------------------------------------
 
+    /// Record a classified diagnostic for the alert strip.
+    ///
+    /// The daemon names media failures with several prefixes: the start-up
+    /// path says WebRTC, while the manager reports `peer <id> connection
+    /// failed` and rejects candidates and invalid RTP. Keep one for the VOICE
+    /// panel, because the generic alert strip is dismissed too easily to
+    /// explain a call that connected the control session but no audio.
+    fn apply_diagnostic(&mut self, diagnostic: Diagnostic) {
+        if is_voice_media_error(&diagnostic.message) && self.voice.channel.is_some() {
+            self.voice.error = Some(diagnostic.message.clone());
+        }
+        self.error_class = Some(diagnostic.class);
+        self.error_log = diagnostic.log_path;
+        self.error = Some(diagnostic.message);
+    }
+
     pub fn apply_event(&mut self, event: DaemonEvent) {
         match event {
             DaemonEvent::Connected {
@@ -1996,16 +2018,16 @@ impl AppState {
             DaemonEvent::Error { guild_id, message }
                 if guild_id.is_none() || guild_id == self.selected_guild =>
             {
-                // The daemon names media failures with several prefixes: the
-                // start-up path says WebRTC, while the manager reports
-                // `peer <id> connection failed` and rejects candidates and
-                // invalid RTP. Keep one for the VOICE panel, because the
-                // generic alert strip is dismissed too easily to explain a
-                // call that connected the control session but no audio.
-                if is_voice_media_error(&message) && self.voice.channel.is_some() {
-                    self.voice.error = Some(message.clone());
-                }
-                self.error = Some(message);
+                // A legacy daemon has no class. Treat its error as an
+                // operational warning rather than a bug and let the alert
+                // strip label it accordingly.
+                self.apply_diagnostic(Diagnostic::operational(message).with_guild(guild_id));
+            }
+            DaemonEvent::Diagnostic(diagnostic)
+                if diagnostic.guild_id.is_none()
+                    || diagnostic.guild_id == self.selected_guild =>
+            {
+                self.apply_diagnostic(diagnostic);
             }
             // `DaemonEvent` is non-exhaustive; a newer daemon may send a
             // variant this build does not understand.
@@ -4009,6 +4031,44 @@ mod tests {
         });
         assert!(!state.voice.joined());
         assert!(state.voice.audio.is_none());
+    }
+
+    #[test]
+    fn a_classified_diagnostic_keeps_its_class_and_log_path() {
+        let mut state = AppState::new();
+        let guild_id = guild().id;
+        state.selected_guild = Some(guild_id);
+
+        state.apply_event(DaemonEvent::Diagnostic(
+            Diagnostic::bug("an impossible state")
+                .with_guild(Some(guild_id))
+                .with_log_path("/tmp/ovvc/daemon.log"),
+        ));
+        assert_eq!(state.error.as_deref(), Some("an impossible state"));
+        assert_eq!(state.error_class, Some(ErrorClass::Bug));
+        assert_eq!(state.error_log.as_deref(), Some("/tmp/ovvc/daemon.log"));
+
+        // A peer going offline is operational: the strip still shows it, but
+        // with a warning class rather than the bug colour.
+        state.apply_event(DaemonEvent::Diagnostic(
+            Diagnostic::operational("peer 3f2a went offline").with_guild(Some(guild_id)),
+        ));
+        assert_eq!(state.error_class, Some(ErrorClass::Operational));
+        assert_eq!(state.error_log, None);
+        assert_eq!(state.error.as_deref(), Some("peer 3f2a went offline"));
+    }
+
+    #[test]
+    fn a_legacy_daemon_error_is_an_operational_warning_not_a_bug() {
+        let mut state = AppState::new();
+        let guild_id = guild().id;
+        state.selected_guild = Some(guild_id);
+        state.apply_event(DaemonEvent::Error {
+            guild_id: Some(guild_id),
+            message: "peer 3f2a connection failed".to_string(),
+        });
+        assert_eq!(state.error_class, Some(ErrorClass::Operational));
+        assert_eq!(state.error.as_deref(), Some("peer 3f2a connection failed"));
     }
 
     #[test]
