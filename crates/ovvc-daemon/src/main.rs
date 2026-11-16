@@ -4,6 +4,7 @@
 //! and never open the store themselves, which keeps redb single-writer and
 //! lets a CLI, TUI and GUI run side by side.
 
+mod capacity;
 mod control_hub;
 mod daemon;
 mod daemon_log;
@@ -229,6 +230,7 @@ async fn run() -> Result<()> {
     let pump = tokio::spawn(pump_client_events(Arc::clone(&daemon)));
     let audio = tokio::spawn(audio_pump(Arc::clone(&daemon)));
     let rtc = tokio::spawn(rtc_pump(Arc::clone(&daemon)));
+    let media = tokio::spawn(media_tick(Arc::clone(&daemon), shutdown_rx.clone()));
     let ticker = tokio::spawn(expiry_tick(Arc::clone(&daemon), shutdown_rx.clone()));
     let accept = tokio::spawn(accept_loop(
         listener,
@@ -267,6 +269,7 @@ async fn run() -> Result<()> {
 
     accept.abort();
     ticker.abort();
+    media.abort();
     pump.abort();
     audio.abort();
     rtc.abort();
@@ -395,6 +398,27 @@ fn repair_interval() -> Duration {
         .filter(|seconds| *seconds > 0)
         .map(Duration::from_secs)
         .unwrap_or(NETWORK_REPAIR_INTERVAL)
+}
+
+/// Pump the star hub's per-listener mixer at the Opus frame period.
+///
+/// This is separate from the one-second control tick because the output
+/// cadence is the frame length. A daemon that is not a hub has no mixers and
+/// this loop does nothing.
+async fn media_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
+    let frame_ms = u64::from(daemon.config.audio.frame_ms.max(10));
+    let mut interval = tokio::time::interval(Duration::from_millis(frame_ms));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => daemon.media_tick().await,
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 async fn expiry_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {

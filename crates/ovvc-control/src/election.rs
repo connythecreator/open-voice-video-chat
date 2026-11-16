@@ -42,6 +42,14 @@ pub struct Priority {
     pub download_kbps: u32,
     /// Current CPU load, 0 to 100.
     pub cpu_load_pct: u8,
+    /// Current memory use, 0 to 100. A hub that mixes per listener holds one
+    /// decoder and one encoder per call member, so a loaded machine is a poor
+    /// hub even when its CPU sample looks acceptable.
+    pub mem_used_pct: u8,
+    /// Media or transport failures this daemon observed in the last sampling
+    /// window. A hub that keeps failing to decode, encrypt or send cannot
+    /// serve the call even if its static capacity is high.
+    pub recent_failures: u8,
     /// Logical cores available to the encoder and mixer.
     pub cores: u8,
     /// Hardware encode / decode support for the video path.
@@ -68,10 +76,10 @@ pub struct Priority {
 impl Priority {
     /// Conservative advertised defaults for a local daemon.
     ///
-    /// Hardware sampling is not wired into the daemon yet, so this reports a
-    /// usable machine rather than pretending to measure one. The values are
-    /// deliberately eligible: a call whose every member advertised zero
-    /// capacity would elect no hub at all.
+    /// These are conservative defaults for a caller with no sampler. The
+    /// daemon replaces each field with a real sample before advertising it;
+    /// the values here stay deliberately eligible so a call whose every member
+    /// advertised zero capacity cannot elect no hub at all.
     pub const fn local() -> Self {
         Self {
             trust_tier: 1,
@@ -82,6 +90,8 @@ impl Priority {
             uptime_secs: 0,
             download_kbps: 8_000,
             cpu_load_pct: 20,
+            mem_used_pct: 50,
+            recent_failures: 0,
             cores: 4,
             hardware_encode: false,
             hardware_decode: false,
@@ -133,6 +143,8 @@ impl Priority {
         self.worst_rtt_ms.max(self.rtt_ms) <= config.health_rtt_ms
             && self.loss_pct <= config.health_loss_pct
             && self.cpu_load_pct <= config.health_cpu_pct
+            && self.mem_used_pct <= config.health_mem_pct
+            && self.recent_failures <= config.health_failures
     }
 }
 
@@ -145,6 +157,8 @@ impl Ord for Priority {
             .then(other.worst_rtt_ms.cmp(&self.worst_rtt_ms))
             .then(other.rtt_ms.cmp(&self.rtt_ms))
             .then(other.cpu_load_pct.cmp(&self.cpu_load_pct))
+            .then(other.mem_used_pct.cmp(&self.mem_used_pct))
+            .then(other.recent_failures.cmp(&self.recent_failures))
             .then(self.hardware_encode.cmp(&other.hardware_encode))
             .then(self.hardware_decode.cmp(&other.hardware_decode))
             .then(self.upload_kbps.cmp(&other.upload_kbps))
@@ -219,6 +233,11 @@ pub struct ElectionConfig {
     pub health_rtt_ms: u32,
     pub health_loss_pct: u8,
     pub health_cpu_pct: u8,
+    pub health_mem_pct: u8,
+    /// Recent failures a master may report and keep serving. A sustained run
+    /// of decode, encrypt or send failures is a health breach even when the
+    /// static capacity sample is fine.
+    pub health_failures: u8,
     pub health_sustain_ms: u64,
 }
 
@@ -242,6 +261,8 @@ impl Default for ElectionConfig {
             health_rtt_ms: 250,
             health_loss_pct: 8,
             health_cpu_pct: 85,
+            health_mem_pct: 92,
+            health_failures: 3,
             health_sustain_ms: 3000,
         }
     }

@@ -36,6 +36,10 @@ pub struct ControlHub {
     /// profile derives the same call scope and hub choice.
     media_policy: MediaPolicy,
     election_config: ElectionConfig,
+    /// The latest measured local capacity, before the per-call member count is
+    /// stamped on it. The daemon replaces this every control tick from real
+    /// CPU, memory, transport and failure samples.
+    local_priority: Priority,
     sessions: HashMap<(GuildId, SessionId), SessionState>,
 }
 
@@ -57,8 +61,32 @@ impl ControlHub {
             identity,
             media_policy,
             election_config,
+            local_priority: Priority::local(),
             sessions: HashMap::new(),
         }
+    }
+
+    /// Replace the measured local capacity advertised in `Claim` and
+    /// `Heartbeat` frames.
+    ///
+    /// The daemon samples CPU, memory, transport throughput, RTT, loss, active
+    /// calls and recent failures, then hands the result here. The per-call
+    /// `member_count` is stamped on a copy when a frame is signed, so one
+    /// sample serves every call.
+    pub fn set_local_priority(&mut self, priority: Priority) {
+        self.local_priority = priority;
+    }
+
+    /// The capacity sample currently advertised, without a call-size stamp.
+    #[cfg(test)]
+    pub fn local_priority(&self) -> Priority {
+        self.local_priority
+    }
+
+    /// The local capacity with the current call size recorded. The count is
+    /// informational only, so it never changes the ranking.
+    fn local_priority_for_call(&self, call_size: usize) -> Priority {
+        priority_for_call(self.local_priority, call_size)
     }
 
     fn ensure_session(
@@ -183,13 +211,12 @@ impl ControlHub {
             .voice
             .first()
             .map_or(1, |call| call.members.len());
+        let priority = self.local_priority_for_call(call_size);
         let claim = self.sign(
             guild_id,
             session_id,
             members,
-            ControlKind::Claim {
-                priority: Priority::local_for_call(call_size),
-            },
+            ControlKind::Claim { priority },
         )?;
         let claimed = self.apply_local(claim, members, now)?;
         Ok(merge_outcomes(joined, claimed))
@@ -530,15 +557,16 @@ impl ControlHub {
             // lease is still renewed only by the master's heartbeat.
             let role = state.session.role_for(author);
             if state.session.voice_call_size() > 0 && state.session.may_coordinate(author) {
+                // A free function rather than a `&self` helper: `state`
+                // already holds the session map, and borrowing all of `self`
+                // here would conflict. The priority field is copied first.
+                let priority = priority_for_call(self.local_priority, state.session.voice_call_size());
                 let frame = ControlFrame::sign(
                     &identity,
                     key.0,
                     key.1,
                     state.session.election.term(),
-                    ControlKind::Heartbeat {
-                        role,
-                        priority: Priority::local_for_call(state.session.voice_call_size()),
-                    },
+                    ControlKind::Heartbeat { role, priority },
                     state.nonce.next(),
                 )?;
                 state.session.apply(&frame, now)?;
@@ -595,6 +623,15 @@ impl ControlHub {
             snapshot,
         })
     }
+}
+
+fn priority_for_call(mut priority: Priority, call_size: usize) -> Priority {
+    priority.member_count = if call_size > u8::MAX as usize {
+        u8::MAX
+    } else {
+        call_size as u8
+    };
+    priority
 }
 
 fn merge_outcomes(mut first: HubOutcome, second: HubOutcome) -> HubOutcome {
@@ -702,6 +739,40 @@ mod tests {
         now: u64,
     ) -> ControlFrame {
         ControlFrame::sign_at(identity, guild, session_id, 0, kind, nonce, now).unwrap()
+    }
+
+    #[test]
+    fn a_measured_local_priority_reaches_the_heartbeat() {
+        let local = Identity::generate();
+        let guild = GuildId([8; 32]);
+        let channel = ChannelId([4; 16]);
+        let members = vec![local.author_id()];
+        let mut hub = ControlHub::with_media_policy(local.clone(), media_policy(CallScope::Star));
+        let start = now_ms();
+        hub.voice_join(guild, channel, &members, false, false, false, start)
+            .expect("local join");
+
+        let mut measured = Priority::local();
+        measured.cpu_load_pct = 77;
+        measured.mem_used_pct = 66;
+        measured.recent_failures = 2;
+        measured.rtt_ms = 123;
+        hub.set_local_priority(measured);
+        assert_eq!(hub.local_priority().cpu_load_pct, 77);
+
+        let frames = hub.heartbeat(start + 1_000).expect("heartbeats sign");
+        let heartbeat = frames
+            .iter()
+            .find_map(|frame| match &frame.kind {
+                ControlKind::Heartbeat { priority, .. } => Some(*priority),
+                _ => None,
+            })
+            .expect("a voice heartbeat");
+        assert_eq!(heartbeat.cpu_load_pct, 77, "the sample reached the frame");
+        assert_eq!(heartbeat.mem_used_pct, 66);
+        assert_eq!(heartbeat.recent_failures, 2);
+        assert_eq!(heartbeat.rtt_ms, 123);
+        assert_eq!(heartbeat.member_count, 1, "the call size is stamped on");
     }
 
     #[test]

@@ -120,6 +120,13 @@ pub enum AudioCommand {
     ///
     /// This is local device state and is never published as a roster flag.
     PushToTalkHeld(bool),
+    /// Write one already-mixed PCM frame to the playback device.
+    ///
+    /// A star hub owns its local mix in [`HubMixer`](crate::HubMixer) and
+    /// sends the result here, because the device backend lives in this thread.
+    /// The mesh engine never receives this command, so the two playback paths
+    /// cannot write at the same time. Deafen is still applied by the engine.
+    Playback(Vec<i16>),
     /// Close the device and end the service thread.
     Stop,
 }
@@ -347,6 +354,14 @@ fn drive(
                     engine.set_push_to_talk(push_to_talk);
                 }
                 Ok(AudioCommand::PushToTalkHeld(held)) => engine.set_push_to_talk_held(held),
+                Ok(AudioCommand::Playback(samples)) => {
+                    // An empty mix is a valid tick with nothing ready; it must
+                    // not be written as a zero-length device frame.
+                    if !samples.is_empty() {
+                        engine.play_local_mix(&samples)?;
+                        energy.accumulate(&samples);
+                    }
+                }
                 Ok(AudioCommand::Media(packet)) => {
                     // Media sent through the control channel is still
                     // accepted; it is rare (tests and old callers) and the

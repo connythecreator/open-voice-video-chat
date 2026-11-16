@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ControlError, Result};
 
-pub const CONTROL_VERSION: u16 = 6;
+/// Version 7 extends `Priority` with the memory and recent-failure samples
+/// the daemon feeds into the election.
+pub const CONTROL_VERSION: u16 = 7;
 /// Control frames carry a roster, a codec decision, a typing marker or an
 /// SDP/ICE signal, never media itself. A frame larger than this is a protocol
 /// error, not a big payload.
