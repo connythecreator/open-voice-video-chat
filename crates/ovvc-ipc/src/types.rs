@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Compatibility is decided on the major number alone, so a 4.x client and a
 /// 4.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "4.0";
+pub const IPC_PROTOCOL: &str = "5.0";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -72,7 +72,12 @@ pub const IPC_PROTOCOL: &str = "4.0";
 ///    log-backed diagnostic, and `DaemonStatusDto` names the daemon log path.
 ///    The old `DaemonEvent::Error` stays in the enum for a legacy daemon but
 ///    this build no longer emits it.
-pub const IPC_VERSION: u16 = 15;
+/// 16: protocol 5.0. `VoiceSnapshot` gained the media hub, call scope, hub
+///    policy and key epoch, and `GuildPolicy`/`MediaPolicy` gained the
+///    per-commune `media`, `call_scope` and `hub` fields. The new fields are
+///    not postcard-compatible, so the major number is bumped to refuse an old
+///    daemon at the handshake rather than misdecode a voice or policy frame.
+pub const IPC_VERSION: u16 = 16;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -1065,17 +1070,17 @@ mod tests {
     }
 
     #[test]
-    fn the_e2ee_shape_change_is_fenced_by_a_major_bump() {
-        assert_eq!(IPC_PROTOCOL, "4.0");
-        assert_eq!(IPC_VERSION, 15);
-        assert_eq!(protocol_major(IPC_PROTOCOL), Some(4));
-        // A 3.x daemon is the pre-diagnostic shape and must be refused before
-        // it can send an event enum this build cannot decode.
+    fn the_star_hub_shape_change_is_fenced_by_a_major_bump() {
+        assert_eq!(IPC_PROTOCOL, "5.0");
+        assert_eq!(IPC_VERSION, 16);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(5));
+        // A 4.x daemon cannot decode the new voice snapshot or policy axes.
+        assert_ne!(protocol_major("4.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("3.1"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("2.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("1.0"), protocol_major(IPC_PROTOCOL));
-        // A 4.0 client and a 4.y daemon share a major and keep talking.
-        assert_eq!(protocol_major("4.0"), protocol_major(IPC_PROTOCOL));
+        // A 5.0 client and a 5.y daemon share a major and keep talking.
+        assert_eq!(protocol_major("5.0"), protocol_major(IPC_PROTOCOL));
     }
 
     #[test]

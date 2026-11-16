@@ -1374,6 +1374,37 @@ mod tests {
     }
 
     #[test]
+    fn a_star_hub_policy_reaches_the_loaded_config() {
+        let _lock = env_lock();
+        let _env = clean_env();
+        let fixture = Fixture::new();
+        fixture.write_user(
+            "version = 2\n\
+             [policy.media]\n\
+             call_scope = \"star\"\n\
+             [policy.media.hub]\n\
+             mode = \"elected\"\n\
+             trust = \"ciphertext-only\"\n\
+             allow_mixing = false\n\
+             allow_video_forwarding = true\n\
+             min_trust_tier = 1\n",
+        );
+        let loaded = load_default(&fixture.paths());
+        assert_eq!(
+            loaded.config.policy.media.call_scope,
+            ovvc_core::CallScope::Star
+        );
+        let hub = loaded.config.policy.media.hub;
+        assert_eq!(hub.mode, ovvc_core::HubMode::Elected);
+        assert_eq!(hub.trust, ovvc_core::HubTrust::CiphertextOnly);
+        assert!(!hub.allow_mixing);
+        assert!(hub.allow_video_forwarding);
+        assert_eq!(hub.min_trust_tier, 1);
+        assert!(!hub.can_decrypt());
+        assert!(!hub.can_mix());
+    }
+
+    #[test]
     fn a_version_one_document_migrates_to_split_media_caps() {
         let _lock = env_lock();
         let _env = clean_env();

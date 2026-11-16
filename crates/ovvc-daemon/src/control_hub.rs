@@ -13,7 +13,7 @@ use ovvc_control::{
     ElectionConfig, NonceSource, PresenceStatus, Priority, ProfileSet, SessionEffect, SessionId,
     VoiceMemberState,
 };
-use ovvc_core::{AuthorId, ChannelId, GuildId, Identity};
+use ovvc_core::{AuthorId, ChannelId, GuildId, Identity, MediaPolicy};
 use ovvc_ipc::DaemonEvent;
 
 pub struct HubOutcome {
@@ -30,13 +30,33 @@ struct SessionState {
 
 pub struct ControlHub {
     identity: Identity,
+    /// The commune media policy that every session's voice calls use. Until
+    /// signed policy events land, the daemon's configuration is the
+    /// provisional per-commune policy, so every peer started with the same
+    /// profile derives the same call scope and hub choice.
+    media_policy: MediaPolicy,
+    election_config: ElectionConfig,
     sessions: HashMap<(GuildId, SessionId), SessionState>,
 }
 
 impl ControlHub {
+    /// The shipped policy, used by tests and by a caller with no policy to
+    /// apply. Production construction goes through [`with_media_policy`] so
+    /// the commune scope reaches every session.
+    ///
+    /// [`with_media_policy`]: ControlHub::with_media_policy
+    #[cfg(test)]
     pub fn new(identity: Identity) -> Self {
+        Self::with_media_policy(identity, MediaPolicy::standard())
+    }
+
+    /// A hub whose calls use `media_policy` for their scope and hub choice.
+    pub fn with_media_policy(identity: Identity, media_policy: MediaPolicy) -> Self {
+        let election_config = ElectionConfig::default().with_hub_policy(&media_policy.hub);
         Self {
             identity,
+            media_policy,
+            election_config,
             sessions: HashMap::new(),
         }
     }
@@ -48,12 +68,15 @@ impl ControlHub {
         members: &[AuthorId],
     ) -> &mut SessionState {
         let key = (guild_id, session_id);
+        let media_policy = self.media_policy.clone();
+        let election_config = self.election_config;
         let entry = self.sessions.entry(key).or_insert_with(|| SessionState {
-            session: ControlSession::new(
+            session: ControlSession::with_policy(
                 guild_id,
                 session_id,
-                ElectionConfig::default(),
+                election_config,
                 members.iter().copied(),
+                media_policy,
             ),
             nonce: NonceSource::new(),
         });
@@ -155,12 +178,17 @@ impl ControlHub {
         if !in_call {
             return Ok(joined);
         }
+        let call_size = joined
+            .snapshot
+            .voice
+            .first()
+            .map_or(1, |call| call.members.len());
         let claim = self.sign(
             guild_id,
             session_id,
             members,
             ControlKind::Claim {
-                priority: Priority::local(),
+                priority: Priority::local_for_call(call_size),
             },
         )?;
         let claimed = self.apply_local(claim, members, now)?;
@@ -495,8 +523,13 @@ impl ControlHub {
                 state.session.apply(&frame, now)?;
                 outgoing.push(frame);
             }
+            // Every call member refreshes its priority, not only the master
+            // and backup. A plain member's one-shot `Claim` at join can be
+            // lost or arrive before a later peer is connected, and then the
+            // election would compute the backup from a partial roster. The
+            // lease is still renewed only by the master's heartbeat.
             let role = state.session.role_for(author);
-            if role.is_coordinator() && state.session.may_coordinate(author) {
+            if state.session.voice_call_size() > 0 && state.session.may_coordinate(author) {
                 let frame = ControlFrame::sign(
                     &identity,
                     key.0,
@@ -504,7 +537,7 @@ impl ControlHub {
                     state.session.election.term(),
                     ControlKind::Heartbeat {
                         role,
-                        priority: Priority::local(),
+                        priority: Priority::local_for_call(state.session.voice_call_size()),
                     },
                     state.nonce.next(),
                 )?;
@@ -648,6 +681,113 @@ fn effects_for(
 mod tests {
     use super::*;
     use ovvc_control::now_ms;
+    use ovvc_control::{ControlFrame, ControlKind, Priority};
+    use ovvc_core::{CallScope, HubMode, HubPolicy, Identity};
+
+    fn media_policy(scope: CallScope) -> MediaPolicy {
+        let mut policy = MediaPolicy::standard();
+        policy.call_scope = scope;
+        if scope == CallScope::Mesh {
+            policy.hub = HubPolicy::none();
+        }
+        policy
+    }
+
+    fn voice_frame(
+        identity: &Identity,
+        guild: GuildId,
+        session_id: SessionId,
+        kind: ControlKind,
+        nonce: u64,
+        now: u64,
+    ) -> ControlFrame {
+        ControlFrame::sign_at(identity, guild, session_id, 0, kind, nonce, now).unwrap()
+    }
+
+    #[test]
+    fn a_star_policy_elects_a_hub_and_a_backup_for_three_members() {
+        let local = Identity::generate();
+        let bob = Identity::generate();
+        let carol = Identity::generate();
+        let guild = GuildId([7; 32]);
+        let channel = ChannelId([3; 16]);
+        let session_id = SessionId::for_voice_channel(guild, channel);
+        let members = vec![local.author_id(), bob.author_id(), carol.author_id()];
+        let mut hub = ControlHub::with_media_policy(local.clone(), media_policy(CallScope::Star));
+        let start = now_ms();
+
+        // The local identity joins and claims through the same path a real
+        // frontend uses.
+        hub.voice_join(guild, channel, &members, false, false, false, start)
+            .expect("local join");
+
+        // Two remote members join and claim, each over a signed frame.
+        for (index, remote) in [&bob, &carol].into_iter().enumerate() {
+            let join = voice_frame(
+                remote,
+                guild,
+                session_id,
+                ControlKind::VoiceJoin {
+                    channel_id: channel,
+                    profiles: ovvc_control::ProfileSet::ALL,
+                    muted: false,
+                    deafened: false,
+                    push_to_talk: false,
+                    video: false,
+                    screen_share: false,
+                },
+                index as u64 * 10 + 1,
+                start,
+            );
+            hub.on_remote(&join, &members, start).expect("remote join");
+            let claim = voice_frame(
+                remote,
+                guild,
+                session_id,
+                ControlKind::Claim {
+                    priority: Priority::local_for_call(3),
+                },
+                index as u64 * 10 + 2,
+                start,
+            );
+            hub.on_remote(&claim, &members, start)
+                .expect("remote claim");
+        }
+
+        let snapshot = hub.voice_snapshot(guild, channel, &members, start);
+        let call = &snapshot.voice[0];
+        let master = snapshot.election.master.as_ref().expect("a master").author;
+        let backup = snapshot.election.backup.as_ref().expect("a backup").author;
+        assert_eq!(call.members.len(), 3);
+        assert_eq!(call.scope, CallScope::Star);
+        assert!(call.topology.is_star());
+        assert_eq!(call.hub, Some(master));
+        assert_eq!(call.hub_policy.mode, HubMode::Elected);
+        assert_ne!(master, backup);
+        for member in &call.members {
+            if member.author != master {
+                assert_eq!(call.topology.parent_of(member.author), Some(master));
+            }
+        }
+    }
+
+    #[test]
+    fn a_mesh_policy_keeps_the_direct_path_and_reports_no_hub() {
+        let local = Identity::generate();
+        let guild = GuildId([7; 32]);
+        let channel = ChannelId([3; 16]);
+        let members = vec![local.author_id()];
+        let mut hub = ControlHub::with_media_policy(local, media_policy(CallScope::Mesh));
+        let snapshot = hub
+            .voice_join(guild, channel, &members, false, false, false, now_ms())
+            .expect("join")
+            .snapshot;
+        let call = &snapshot.voice[0];
+        assert_eq!(call.scope, CallScope::Mesh);
+        assert!(!call.topology.is_star());
+        assert_eq!(call.hub, None);
+        assert_eq!(call.hub_policy, HubPolicy::none());
+    }
 
     #[test]
     fn heartbeats_keep_a_call_and_its_coordinator_alive() {

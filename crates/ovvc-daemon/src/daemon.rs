@@ -336,7 +336,8 @@ impl Daemon {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (audio_events, _) = broadcast::channel(EVENT_CAPACITY);
         let (rtc_events, rtc_event_rx) = mpsc::channel(RTC_EVENT_CAPACITY);
-        let control = ControlHub::new(client.identity().clone());
+        let control =
+            ControlHub::with_media_policy(client.identity().clone(), config.policy.media.clone());
         let settings = Arc::new(Mutex::new(settings::load(&data_dir)));
         let saved_network = Mutex::new(network_state::load(&data_dir));
         let log = DaemonLog::new(&data_dir, env!("CARGO_PKG_VERSION"), std::process::id());
@@ -2785,7 +2786,11 @@ impl Daemon {
     /// daemon's configuration and the same `with_client_floor` the rest of the
     /// code uses. This only reports values, it does not enforce them.
     fn policy_view(&self) -> PolicyView {
-        let guild = GuildPolicy::standard();
+        // Signed policy events are Phase 5. Until they land, the configured
+        // media policy stands in for the commune's, so the read model and the
+        // control hub derive the same call scope and hub choice.
+        let mut guild = GuildPolicy::standard();
+        guild.media = self.config.policy.media.clone();
         let client_floor = self.config.policy.client_floor;
         let effective = guild.with_client_floor(&client_floor);
         let raised_by_client = raised_axes(&guild, &effective);

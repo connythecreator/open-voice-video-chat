@@ -29,6 +29,14 @@
 //! re-announce their membership and current epoch key. This is the recovery
 //! path for a member that joins the commune after a call is already live.
 //!
+//! Protocol version 6 extends the election `Priority` with download headroom,
+//! CPU load, core count, hardware encode/decode, active calls, hub cooldown,
+//! worst-case RTT, loss and per-member reachability, so the media hub election
+//! can rank a real capacity-aware candidate instead of a six-field proxy. The
+//! extension is not postcard-compatible. The frame is decoded before the
+//! version field is checked, so an incompatible shape can fail at decode or at
+//! the version check, and an old frame is not promised to reach the check.
+//!
 //! The crate deliberately contains no networking. The daemon decides how a
 //! frame reaches a peer, and [`session::ControlSession`] decides what it means.
 

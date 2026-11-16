@@ -9,18 +9,25 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use ovvc_core::{AuthorId, GuildId};
+use ovvc_core::{AuthorId, GuildId, HubPolicy};
 use serde::{Deserialize, Serialize};
 
 use crate::frame::{Role, SessionId};
 
-/// How suitable this member is to coordinate the call. Larger is better for
-/// every field except `rtt_ms`, where lower is better.
+/// How suitable this member is to coordinate the call and act as its media
+/// hub. Larger is better for every field except the latencies, loss, CPU load,
+/// active calls, cooldown, unreachable members and member count, where lower
+/// is better.
+///
+/// The fields are advertised in the signed `Claim` and `Heartbeat` frames. A
+/// peer cannot verify a capacity claim, but it can reject a candidate whose
+/// claim is internally impossible (for example a hub that cannot reach a
+/// member), and a lie only wins an election that the liar then has to serve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Priority {
     /// Operational trust, not a cryptographic permission.
     pub trust_tier: u8,
-    /// Direct reachability / no relay.
+    /// Direct reachability score, higher is better. Zero means unreachable.
     pub reachability: u8,
     /// Measured round-trip time in milliseconds.
     pub rtt_ms: u32,
@@ -30,18 +37,102 @@ pub struct Priority {
     pub battery_pct: u8,
     /// Time this daemon has been up.
     pub uptime_secs: u64,
+    /// Available download capacity. A hub receives every leaf's uplink, so
+    /// download headroom matters as much as upload.
+    pub download_kbps: u32,
+    /// Current CPU load, 0 to 100.
+    pub cpu_load_pct: u8,
+    /// Logical cores available to the encoder and mixer.
+    pub cores: u8,
+    /// Hardware encode / decode support for the video path.
+    pub hardware_encode: bool,
+    pub hardware_decode: bool,
+    /// Calls this peer is already hosting or coordinating. A peer that is
+    /// already loaded should not win another hub role.
+    pub active_calls: u8,
+    /// Remaining cooldown after recently serving as a hub, in milliseconds.
+    pub hub_cooldown_ms: u32,
+    /// Worst round-trip time to any call member, not only this peer.
+    pub worst_rtt_ms: u32,
+    /// Packet loss percentage to the call members.
+    pub loss_pct: u8,
+    /// Call members this peer cannot reach. A non-zero value makes a
+    /// candidate ineligible, because a hub some leaves cannot reach cannot
+    /// serve the call.
+    pub unreachable_members: u8,
+    /// How many members this peer measured. Advertised so another peer can
+    /// see how stale the reachability numbers are.
+    pub member_count: u8,
 }
 
 impl Priority {
+    /// Conservative advertised defaults for a local daemon.
+    ///
+    /// Hardware sampling is not wired into the daemon yet, so this reports a
+    /// usable machine rather than pretending to measure one. The values are
+    /// deliberately eligible: a call whose every member advertised zero
+    /// capacity would elect no hub at all.
     pub const fn local() -> Self {
         Self {
             trust_tier: 1,
-            reachability: 1,
-            rtt_ms: 0,
-            upload_kbps: 0,
+            reachability: 2,
+            rtt_ms: 20,
+            upload_kbps: 2_000,
             battery_pct: 100,
             uptime_secs: 0,
+            download_kbps: 8_000,
+            cpu_load_pct: 20,
+            cores: 4,
+            hardware_encode: false,
+            hardware_decode: false,
+            active_calls: 0,
+            hub_cooldown_ms: 0,
+            worst_rtt_ms: 25,
+            loss_pct: 0,
+            unreachable_members: 0,
+            member_count: 1,
         }
+    }
+
+    /// The defaults above with the current call size recorded.
+    pub const fn local_for_call(members: usize) -> Self {
+        let members = if members > u8::MAX as usize {
+            u8::MAX
+        } else {
+            members as u8
+        };
+        let mut priority = Self::local();
+        priority.member_count = members;
+        priority
+    }
+
+    /// Whether this candidate clears the eligibility floors.
+    ///
+    /// Eligibility comes before ranking: a peer below an upload, download,
+    /// CPU, latency or loss floor is not a candidate, however high its trust
+    /// tier. `unreachable_members != 0` is the hard reachability floor.
+    pub fn is_eligible(&self, config: &ElectionConfig) -> bool {
+        self.trust_tier >= config.min_trust_tier
+            && self.reachability > 0
+            && self.unreachable_members == 0
+            && self.upload_kbps >= config.min_upload_kbps
+            && self.download_kbps >= config.min_download_kbps
+            && self.cpu_load_pct <= config.max_cpu_load_pct
+            && self.active_calls <= config.max_active_calls
+            && self.worst_rtt_ms.max(self.rtt_ms) <= config.max_worst_rtt_ms
+            && self.loss_pct <= config.max_loss_pct
+            && self.battery_pct >= config.min_battery_pct
+    }
+
+    /// Whether the live master should keep the hub role.
+    ///
+    /// These thresholds are tighter than the eligibility floors: a hub that
+    /// is merely eligible can still be having a bad minute, and only a
+    /// sustained breach triggers a new election.
+    pub fn is_healthy(&self, config: &ElectionConfig) -> bool {
+        self.worst_rtt_ms.max(self.rtt_ms) <= config.health_rtt_ms
+            && self.loss_pct <= config.health_loss_pct
+            && self.cpu_load_pct <= config.health_cpu_pct
     }
 }
 
@@ -50,10 +141,24 @@ impl Ord for Priority {
         self.trust_tier
             .cmp(&other.trust_tier)
             .then(self.reachability.cmp(&other.reachability))
+            .then(other.unreachable_members.cmp(&self.unreachable_members))
+            .then(other.worst_rtt_ms.cmp(&self.worst_rtt_ms))
             .then(other.rtt_ms.cmp(&self.rtt_ms))
+            .then(other.cpu_load_pct.cmp(&self.cpu_load_pct))
+            .then(self.hardware_encode.cmp(&other.hardware_encode))
+            .then(self.hardware_decode.cmp(&other.hardware_decode))
             .then(self.upload_kbps.cmp(&other.upload_kbps))
+            .then(self.download_kbps.cmp(&other.download_kbps))
+            .then(self.cores.cmp(&other.cores))
+            .then(other.active_calls.cmp(&self.active_calls))
+            .then(other.hub_cooldown_ms.cmp(&self.hub_cooldown_ms))
+            .then(other.loss_pct.cmp(&self.loss_pct))
             .then(self.battery_pct.cmp(&other.battery_pct))
             .then(self.uptime_secs.cmp(&other.uptime_secs))
+        // `member_count` is deliberately not a ranking field. It says how many
+        // members a candidate measured, so using it as an advantage would
+        // reward whoever joined the call last and saw the fullest roster.
+        // Reachability is enforced by `unreachable_members`, which is a floor.
     }
 }
 
@@ -90,6 +195,31 @@ pub struct ElectionConfig {
     /// Extra grace after the lease before a backup takes over, covering one
     /// lost heartbeat.
     pub takeover_grace_ms: u64,
+    /// How long a claim stays live without a fresh heartbeat for display and
+    /// roster purposes. This is the media plane's member timeout. It is not
+    /// the promotion window, because a peer can be dead for most of 20 s and
+    /// must not become the master or backup in that gap.
+    pub claim_timeout_ms: u64,
+    /// How fresh a claim must be before its owner can be promoted. This is
+    /// shorter than the member timeout and covers a few missed heartbeats, so
+    /// a dead backup is not promoted when the master dies inside the 20 s
+    /// member window.
+    pub candidate_freshness_ms: u64,
+    /// Eligibility floors. A candidate below one is not ranked.
+    pub min_upload_kbps: u32,
+    pub min_download_kbps: u32,
+    pub max_cpu_load_pct: u8,
+    pub max_active_calls: u8,
+    pub max_worst_rtt_ms: u32,
+    pub max_loss_pct: u8,
+    pub min_battery_pct: u8,
+    pub min_trust_tier: u8,
+    /// Health thresholds for a master already in office. A sustained breach
+    /// triggers a fresh election instead of waiting for the lease.
+    pub health_rtt_ms: u32,
+    pub health_loss_pct: u8,
+    pub health_cpu_pct: u8,
+    pub health_sustain_ms: u64,
 }
 
 impl Default for ElectionConfig {
@@ -99,7 +229,29 @@ impl Default for ElectionConfig {
             heartbeat_ms: 500,
             preemption_dampen_ms: 5000,
             takeover_grace_ms: 500,
+            claim_timeout_ms: 20_000,
+            candidate_freshness_ms: 3000,
+            min_upload_kbps: 256,
+            min_download_kbps: 512,
+            max_cpu_load_pct: 90,
+            max_active_calls: 4,
+            max_worst_rtt_ms: 500,
+            max_loss_pct: 20,
+            min_battery_pct: 5,
+            min_trust_tier: 0,
+            health_rtt_ms: 250,
+            health_loss_pct: 8,
+            health_cpu_pct: 85,
+            health_sustain_ms: 3000,
         }
+    }
+}
+
+impl ElectionConfig {
+    /// Raise the trust floor from a commune hub policy.
+    pub fn with_hub_policy(mut self, hub: &HubPolicy) -> Self {
+        self.min_trust_tier = self.min_trust_tier.max(hub.min_trust_tier);
+        self
     }
 }
 
@@ -132,6 +284,27 @@ pub struct ElectionView {
     pub candidates: Vec<Candidate>,
 }
 
+/// One candidate's advertised priority and when it was last heard.
+#[derive(Debug, Clone, Copy)]
+struct Claim {
+    priority: Priority,
+    last_seen_ms: u64,
+    /// A hub that was replaced for a health breach is not a candidate again
+    /// until this deadline, so its next heartbeat cannot immediately take the
+    /// role back and oscillate with the replacement.
+    degraded_until_ms: u64,
+}
+
+impl Claim {
+    fn is_live(&self, now_ms: u64, timeout_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_seen_ms) <= timeout_ms
+    }
+
+    fn is_candidate(&self, now_ms: u64, timeout_ms: u64) -> bool {
+        self.is_live(now_ms, timeout_ms) && now_ms >= self.degraded_until_ms
+    }
+}
+
 #[derive(Debug)]
 pub struct Election {
     pub guild_id: GuildId,
@@ -142,7 +315,30 @@ pub struct Election {
     backup: Option<Candidate>,
     lease_until_ms: u64,
     last_change_ms: u64,
-    claims: HashMap<AuthorId, Priority>,
+    /// Candidate claims with a last-seen stamp. A claim without liveness is a
+    /// dead member that can become the backup after its master fails, and
+    /// then be elected master on the next round, so eligibility alone is not
+    /// enough.
+    claims: HashMap<AuthorId, Claim>,
+    /// The clock of the most recent election call, used by [`Election::view`]
+    /// and candidate filtering without threading a timestamp through every
+    /// helper.
+    now_ms: u64,
+    /// When a master's lease has expired, only a candidate heard after this
+    /// instant may be promoted. This is the positive-liveness rule: a claim
+    /// that was merely fresh before the master died is not proof that its
+    /// owner is alive after the takeover began. Cleared when a new master is
+    /// elected.
+    takeover_after_ms: u64,
+    /// How many claims were present when the current master was elected. A
+    /// claim from a member who was not in that round is new information, so it
+    /// may pre-empt without the full dampening window; the dampening is for
+    /// jitter between the same candidates, not for a candidate that arrived
+    /// while the first claimant was alone.
+    master_elected_claims: usize,
+    /// When the current master first reported an unhealthy sample. Cleared by
+    /// a healthy heartbeat or a new master.
+    health_breach_since: Option<u64>,
 }
 
 impl Election {
@@ -157,6 +353,10 @@ impl Election {
             lease_until_ms: 0,
             last_change_ms: 0,
             claims: HashMap::new(),
+            now_ms: 0,
+            takeover_after_ms: 0,
+            master_elected_claims: 0,
+            health_breach_since: None,
         }
     }
 
@@ -190,12 +390,20 @@ impl Election {
         let mut candidates: Vec<_> = self
             .claims
             .iter()
-            .map(|(author, priority)| Candidate {
+            .filter(|(_, claim)| self.visible(claim, self.now_ms))
+            .map(|(author, claim)| Candidate {
                 author: *author,
-                priority: *priority,
+                priority: claim.priority,
             })
             .collect();
         candidates.sort_by(|a, b| {
+            let a_eligible = a.priority.is_eligible(&self.config);
+            let b_eligible = b.priority.is_eligible(&self.config);
+            match (a_eligible, b_eligible) {
+                (true, false) => return Ordering::Less,
+                (false, true) => return Ordering::Greater,
+                _ => {}
+            }
             if a.better_than(b) {
                 Ordering::Less
             } else if b.better_than(a) {
@@ -214,7 +422,19 @@ impl Election {
     }
 
     pub fn claim(&mut self, author: AuthorId, priority: Priority, now_ms: u64) -> ElectionChange {
-        self.claims.insert(author, priority);
+        self.now_ms = now_ms;
+        let degraded_until_ms = self
+            .claims
+            .get(&author)
+            .map_or(0, |claim| claim.degraded_until_ms);
+        self.claims.insert(
+            author,
+            Claim {
+                priority,
+                last_seen_ms: now_ms,
+                degraded_until_ms,
+            },
+        );
         self.recompute(now_ms, true)
     }
 
@@ -225,21 +445,150 @@ impl Election {
         priority: Priority,
         now_ms: u64,
     ) -> ElectionChange {
-        self.claims.insert(author, priority);
+        self.now_ms = now_ms;
+        let degraded_until_ms = self
+            .claims
+            .get(&author)
+            .map_or(0, |claim| claim.degraded_until_ms);
+        self.claims.insert(
+            author,
+            Claim {
+                priority,
+                last_seen_ms: now_ms,
+                degraded_until_ms,
+            },
+        );
         if self.master.as_ref().is_some_and(|c| c.author == author) && role == Role::Master {
+            // A bad sample does not immediately churn the master. It starts a
+            // timer, and only a sustained breach replaces the hub. A healthy
+            // sample clears the timer, so one noisy RTT reading is harmless.
+            if priority.is_healthy(&self.config) {
+                self.health_breach_since = None;
+            } else {
+                let since = *self.health_breach_since.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= self.config.health_sustain_ms {
+                    return self.replace_unhealthy_master(author, now_ms);
+                }
+            }
             self.master = Some(Candidate { author, priority });
             self.lease_until_ms = now_ms.saturating_add(self.config.lease_ms);
             return ElectionChange::Unchanged;
         }
         if self.backup.as_ref().is_some_and(|c| c.author == author) && role == Role::Backup {
             self.backup = Some(Candidate { author, priority });
+            // A backup that grows past the master is evidence for a new
+            // election, not a permanent second place. The ordinary dampening
+            // still applies, so one improved sample does not churn the hub.
+            let better = self
+                .master
+                .as_ref()
+                .is_some_and(|current| Candidate { author, priority }.better_than(current));
+            if better {
+                return self.recompute(now_ms, true);
+            }
             return ElectionChange::Unchanged;
         }
-        self.recompute(now_ms, false)
+        // A heartbeat from a peer that is not the local master can still be
+        // the evidence that this peer's view is stale. If the sender ranks
+        // above the local master, allow the ordinary pre-emption dampening to
+        // replace it. Without this a peer that became master first can keep
+        // renewing its own lease forever while every other peer elected
+        // somebody else, which is a split brain rather than an election.
+        let better_than_local_master = self.master.as_ref().is_some_and(|current| {
+            current.author != author && Candidate { author, priority }.better_than(current)
+        });
+        self.recompute(now_ms, better_than_local_master)
     }
 
-    /// Expire a silent master. Called from the daemon's maintenance tick.
+    /// Replace a master whose health breach has lasted past the sustain
+    /// window. If no eligible backup or candidate exists, the master keeps the
+    /// role rather than dropping the call.
+    fn replace_unhealthy_master(&mut self, author: AuthorId, now_ms: u64) -> ElectionChange {
+        self.health_breach_since = None;
+        let Some(next) = self.best_candidate_excluding(author) else {
+            self.lease_until_ms = now_ms.saturating_add(self.config.lease_ms);
+            return ElectionChange::Unchanged;
+        };
+        // Park the unhealthy hub out of both roles for the health window. It
+        // keeps its claim and its liveness, but it cannot be the replacement's
+        // backup or take the role straight back on the next heartbeat.
+        if let Some(claim) = self.claims.get_mut(&author) {
+            claim.degraded_until_ms = now_ms
+                .saturating_add(self.config.health_sustain_ms.max(self.config.preemption_dampen_ms));
+        }
+        self.term = self.term.saturating_add(1);
+        self.last_change_ms = now_ms;
+        self.master_elected_claims = self.claims.len();
+        self.master = Some(next.clone());
+        self.lease_until_ms = now_ms.saturating_add(self.config.lease_ms);
+        self.takeover_after_ms = 0;
+        self.backup = self.best_candidate_excluding_many(&[author, next.author]);
+        ElectionChange::MasterChanged {
+            old: Some(author),
+            new: Some(next.author),
+            term: self.term,
+        }
+    }
+
+    /// Expire silent claims and a silent master. Called from the daemon's
+    /// maintenance tick.
     pub fn tick(&mut self, now_ms: u64) -> ElectionChange {
+        self.now_ms = now_ms;
+
+        // A claim is live only while its owner is still heartbeating. Without
+        // this a dead master's claim survives its own lease, becomes the
+        // replacement's backup and can be elected master again later.
+        let stale: Vec<AuthorId> = self
+            .claims
+            .iter()
+            .filter(|(_, claim)| !claim.is_live(now_ms, self.config.claim_timeout_ms))
+            .map(|(author, _)| *author)
+            .collect();
+        let stale_master = self
+            .master
+            .as_ref()
+            .is_some_and(|candidate| stale.contains(&candidate.author));
+        let stale_backup = self.backup.as_ref().is_some_and(|candidate| {
+            self.claims.get(&candidate.author).is_none_or(|claim| {
+                !self.positively_live(claim)
+                    || !claim.is_candidate(now_ms, self.config.candidate_freshness_ms)
+            })
+        });
+        for author in &stale {
+            self.claims.remove(author);
+        }
+        if stale_master {
+            let old = self.master.as_ref().map(|candidate| candidate.author);
+            // The stale claim is gone, so recompute treats the master as
+            // expired, increments the term once and picks the best live
+            // candidate. A master with no live candidate becomes None.
+            self.lease_until_ms = 0;
+            self.last_change_ms = now_ms;
+            self.health_breach_since = None;
+            self.recompute(now_ms, true);
+            return ElectionChange::MasterChanged {
+                old,
+                new: self.master.as_ref().map(|candidate| candidate.author),
+                term: self.term,
+            };
+        }
+        if stale_backup {
+            let old_backup = self.backup.as_ref().map(|candidate| candidate.author);
+            self.backup = None;
+            if self.master.is_some() {
+                let change = self.recompute(now_ms, false);
+                if change.is_change() {
+                    return change;
+                }
+            }
+            if old_backup.is_some() {
+                return ElectionChange::BackupChanged {
+                    old: old_backup,
+                    new: self.backup.as_ref().map(|candidate| candidate.author),
+                };
+            }
+        }
+
         let Some(master) = self.master.clone() else {
             return ElectionChange::Unchanged;
         };
@@ -251,20 +600,34 @@ impl Election {
             return ElectionChange::Unchanged;
         }
 
-        // The master is silent. The backup already holds the session state, so
-        // it takes over by incrementing the term; otherwise the best remaining
-        // candidate does.
+        // The master is silent. Record the expiry instant as the positive
+        // liveness threshold, then drop its claim before choosing a
+        // replacement, so a dead master cannot become the backup or the next
+        // master.
+        let expiry = self
+            .lease_until_ms
+            .saturating_add(self.config.takeover_grace_ms);
+        if self.takeover_after_ms == 0 {
+            self.takeover_after_ms = expiry;
+        }
+        self.claims.remove(&master.author);
+        // The backup already holds the session state, so it takes over by
+        // incrementing the term, but only after it proves it is alive past the
+        // master's expiry; otherwise the best positively live candidate does.
         let next = self
-            .backup
-            .clone()
+            .fresh_backup(now_ms)
             .or_else(|| self.best_candidate_excluding(master.author));
         self.term = self.term.saturating_add(1);
         self.last_change_ms = now_ms;
+        self.master_elected_claims = self.claims.len();
+        self.health_breach_since = None;
         match next {
             Some(candidate) => {
                 self.master = Some(candidate.clone());
                 self.lease_until_ms = now_ms.saturating_add(self.config.lease_ms);
-                self.backup = self.best_candidate_excluding(candidate.author);
+                self.backup =
+                    self.best_candidate_excluding_many(&[master.author, candidate.author]);
+                self.takeover_after_ms = 0;
                 ElectionChange::MasterChanged {
                     old: Some(master.author),
                     new: Some(candidate.author),
@@ -297,21 +660,34 @@ impl Election {
         if term <= self.term {
             return false;
         }
+        self.now_ms = now_ms;
         self.term = term;
         self.master = master.map(|author| Candidate {
             author,
-            priority: *self.claims.get(&author).unwrap_or(&Priority::default()),
+            priority: self
+                .claims
+                .get(&author)
+                .map_or_else(Priority::default, |claim| claim.priority),
         });
         self.backup = backup.map(|author| Candidate {
             author,
-            priority: *self.claims.get(&author).unwrap_or(&Priority::default()),
+            priority: self
+                .claims
+                .get(&author)
+                .map_or_else(Priority::default, |claim| claim.priority),
         });
         self.lease_until_ms = now_ms.saturating_add(self.config.lease_ms);
         self.last_change_ms = now_ms;
+        self.master_elected_claims = self.claims.len();
+        if self.master.is_some() {
+            self.takeover_after_ms = 0;
+        }
+        self.health_breach_since = None;
         true
     }
 
     pub fn remove(&mut self, author: AuthorId, now_ms: u64) -> ElectionChange {
+        self.now_ms = now_ms;
         self.claims.remove(&author);
         let was_master = self.master.as_ref().is_some_and(|c| c.author == author);
         if was_master {
@@ -319,6 +695,7 @@ impl Election {
             self.lease_until_ms = 0;
             self.term = self.term.saturating_add(1);
             self.last_change_ms = now_ms;
+            self.health_breach_since = None;
         }
         if self.backup.as_ref().is_some_and(|c| c.author == author) {
             self.backup = None;
@@ -335,17 +712,53 @@ impl Election {
         }
     }
 
-    fn best_candidate_excluding(&self, author: AuthorId) -> Option<Candidate> {
-        self.best_candidate(Some(author))
+    /// Whether a claim is positively live after the takeover began.
+    fn positively_live(&self, claim: &Claim) -> bool {
+        self.takeover_after_ms == 0 || claim.last_seen_ms > self.takeover_after_ms
     }
 
-    fn best_candidate(&self, exclude: Option<AuthorId>) -> Option<Candidate> {
+    /// Whether a claim may be promoted to master or backup.
+    fn promotable(&self, claim: &Claim, now_ms: u64) -> bool {
+        self.positively_live(claim)
+            && claim.is_candidate(now_ms, self.config.candidate_freshness_ms)
+            && claim.priority.is_eligible(&self.config)
+    }
+
+    /// Whether a claim belongs in the visible candidate list.
+    fn visible(&self, claim: &Claim, now_ms: u64) -> bool {
+        self.positively_live(claim)
+            && claim.is_candidate(now_ms, self.config.candidate_freshness_ms)
+    }
+
+    /// The backup, but only while its claim is positively live and fresh
+    /// enough to promote. A dead backup must not be the fast path when the
+    /// master dies inside the 20 s member timeout.
+    fn fresh_backup(&self, now_ms: u64) -> Option<Candidate> {
+        let candidate = self.backup.as_ref()?;
+        let claim = self.claims.get(&candidate.author)?;
+        self.promotable(claim, now_ms).then_some(Candidate {
+            author: candidate.author,
+            priority: claim.priority,
+        })
+    }
+
+    fn best_candidate_excluding(&self, author: AuthorId) -> Option<Candidate> {
+        self.best_candidate(&[author])
+    }
+
+    fn best_candidate_excluding_many(&self, exclude: &[AuthorId]) -> Option<Candidate> {
+        self.best_candidate(exclude)
+    }
+
+    fn best_candidate(&self, exclude: &[AuthorId]) -> Option<Candidate> {
         self.claims
             .iter()
-            .filter(|(candidate, _)| Some(**candidate) != exclude)
-            .map(|(candidate, priority)| Candidate {
+            .filter(|(candidate, claim)| {
+                !exclude.contains(*candidate) && self.promotable(claim, self.now_ms)
+            })
+            .map(|(candidate, claim)| Candidate {
                 author: *candidate,
-                priority: *priority,
+                priority: claim.priority,
             })
             .max_by(|a, b| {
                 if a.better_than(b) {
@@ -359,17 +772,37 @@ impl Election {
     }
 
     fn recompute(&mut self, now_ms: u64, allow_preempt: bool) -> ElectionChange {
+        self.now_ms = now_ms;
         let old_master = self.master.as_ref().map(|c| c.author);
         let old_backup = self.backup.as_ref().map(|c| c.author);
-        let best = self.best_candidate(None);
 
-        let master_expired = self.master.is_none() || now_ms > self.lease_until_ms;
+        // Route every lease-expiry decision through the same grace window.
+        // When the master is silent, remember the expiry instant and require
+        // candidates to prove positive liveness after it before promotion.
+        let lease_expired = now_ms
+            > self
+                .lease_until_ms
+                .saturating_add(self.config.takeover_grace_ms);
+        if lease_expired && self.master.is_some() && self.takeover_after_ms == 0 {
+            self.takeover_after_ms = self
+                .lease_until_ms
+                .saturating_add(self.config.takeover_grace_ms);
+        }
+        let best = self.best_candidate(&[]);
+
+        let master_eligible = self
+            .master
+            .as_ref()
+            .is_some_and(|candidate| candidate.priority.is_eligible(&self.config));
+        let master_expired = self.master.is_none() || lease_expired || !master_eligible;
         // Claims that arrive in the same millisecond are treated as a single
         // round, so simultaneous joins converge on the best candidate. Once a
         // master has held office for a while, a better candidate waits out the
         // dampening window before it can preempt.
+        let new_claim_arrived = self.claims.len() > self.master_elected_claims;
         let dampening_passed = now_ms == self.last_change_ms
-            || now_ms.saturating_sub(self.last_change_ms) >= self.config.preemption_dampen_ms;
+            || now_ms.saturating_sub(self.last_change_ms) >= self.config.preemption_dampen_ms
+            || new_claim_arrived;
 
         let mut master_changed = false;
         let take_best = match (&self.master, &best) {
@@ -413,9 +846,20 @@ impl Election {
         }
 
         let master_author = self.master.as_ref().map(|c| c.author);
+        if master_author.is_some() {
+            // The current round is complete; later heartbeats are updates from
+            // candidates already considered, so normal dampening applies. A
+            // master has proved liveness, so the takeover requirement is done.
+            // The backup may still be a fresh claim that has not heartbeated
+            // since the expiry, but it cannot be promoted on a later master
+            // failure without proving liveness against that failure's expiry.
+            self.master_elected_claims = self.claims.len();
+            self.takeover_after_ms = 0;
+        }
         self.backup = master_author.and_then(|master| self.best_candidate_excluding(master));
 
         if master_changed {
+            self.health_breach_since = None;
             return ElectionChange::MasterChanged {
                 old: old_master,
                 new: master_author,
@@ -448,6 +892,7 @@ mod tests {
                 heartbeat_ms: 200,
                 preemption_dampen_ms: 2000,
                 takeover_grace_ms: 100,
+                ..ElectionConfig::default()
             },
         )
     }
@@ -488,15 +933,18 @@ mod tests {
         let mut election = election();
         let alice = AuthorId([1; 32]);
         let bob = AuthorId([2; 32]);
-        election.claim(alice, priority(1), 1000);
+        // Both claims arrive in the opening round, so the master is not a
+        // solo claimant that a later arrival may replace immediately.
+        election.claim(alice, priority(5), 1000);
+        election.claim(bob, priority(4), 1000);
         assert_eq!(election.master().unwrap().author, alice);
-        // Bob is better, but alice's lease is live and the dampening window
-        // has not passed.
+        // Bob's capacity improves, but alice's lease is live and the
+        // dampening window has not passed.
         let change = election.claim(bob, priority(9), 1500);
         assert!(!matches!(change, ElectionChange::MasterChanged { .. }));
         assert_eq!(election.master().unwrap().author, alice);
         // Still inside the window, and alice keeps the lease alive.
-        election.heartbeat(alice, Role::Master, priority(1), 2000);
+        election.heartbeat(alice, Role::Master, priority(5), 2000);
         election.claim(bob, priority(9), 2500);
         assert_eq!(election.master().unwrap().author, alice);
         // Window passed; bob preempts.
@@ -515,15 +963,30 @@ mod tests {
         assert_eq!(election.master().unwrap().author, alice);
         assert_eq!(election.backup().unwrap().author, bob);
         let term = election.term();
-        // Lease ends at 2000, grace at 2100.
+        // Lease ends at 2000, grace at 2100. The master is removed, but the
+        // backup has not proved liveness after the expiry yet, so the election
+        // waits for its next heartbeat instead of promoting a possibly dead
+        // claim.
         assert_eq!(election.tick(2050), ElectionChange::Unchanged);
         let change = election.tick(2101);
         assert_eq!(
             change,
             ElectionChange::MasterChanged {
                 old: Some(alice),
-                new: Some(bob),
+                new: None,
                 term: term + 1,
+            }
+        );
+        assert!(election.master().is_none());
+
+        // The live backup heartbeats after the expiry and takes over.
+        let change = election.heartbeat(bob, Role::Backup, priority(4), 2200);
+        assert_eq!(
+            change,
+            ElectionChange::MasterChanged {
+                old: None,
+                new: Some(bob),
+                term: term + 2,
             }
         );
         assert_eq!(election.master().unwrap().author, bob);
@@ -562,5 +1025,525 @@ mod tests {
         let change = election.remove(alice, 1100);
         assert!(matches!(change, ElectionChange::MasterChanged { .. }));
         assert_eq!(election.master().unwrap().author, bob);
+    }
+
+    #[test]
+    fn capacity_ranks_upload_download_cpu_and_hardware() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        let base = Priority::local();
+        // Bob wins on upload even though Alice has the lower author id.
+        election.claim(
+            alice,
+            Priority {
+                upload_kbps: 400,
+                ..base
+            },
+            0,
+        );
+        election.claim(
+            bob,
+            Priority {
+                upload_kbps: 4_000,
+                ..base
+            },
+            0,
+        );
+        assert_eq!(election.master().unwrap().author, bob);
+
+        let carol = AuthorId([3; 32]);
+        election.claim(
+            carol,
+            Priority {
+                upload_kbps: 4_000,
+                download_kbps: 12_000,
+                ..base
+            },
+            0,
+        );
+        assert_eq!(
+            election.master().unwrap().author,
+            carol,
+            "download headroom breaks the upload tie"
+        );
+
+        let dave = AuthorId([4; 32]);
+        election.claim(
+            dave,
+            Priority {
+                upload_kbps: 4_000,
+                download_kbps: 12_000,
+                cpu_load_pct: 5,
+                hardware_encode: true,
+                hardware_decode: true,
+                ..base
+            },
+            0,
+        );
+        assert_eq!(election.master().unwrap().author, dave);
+    }
+
+    #[test]
+    fn an_ineligible_candidate_is_never_ranked() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        // Alice has the highest trust tier but cannot upload enough.
+        election.claim(
+            alice,
+            Priority {
+                trust_tier: 9,
+                upload_kbps: 10,
+                ..Priority::local()
+            },
+            0,
+        );
+        election.claim(bob, Priority::local(), 0);
+        assert_eq!(election.master().unwrap().author, bob);
+        assert_eq!(
+            election.view().candidates.first().unwrap().author,
+            bob,
+            "eligible candidates sort before ineligible ones"
+        );
+
+        // A hub that cannot reach a member is ineligible even with capacity.
+        let carol = AuthorId([3; 32]);
+        election.claim(
+            carol,
+            Priority {
+                trust_tier: 9,
+                upload_kbps: 9_000,
+                unreachable_members: 1,
+                ..Priority::local()
+            },
+            0,
+        );
+        assert_ne!(election.master().unwrap().author, carol);
+    }
+
+    #[test]
+    fn call_load_and_cooldown_break_a_capacity_tie() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        election.claim(
+            alice,
+            Priority {
+                active_calls: 2,
+                ..Priority::local()
+            },
+            0,
+        );
+        election.claim(bob, Priority::local(), 0);
+        assert_eq!(election.master().unwrap().author, bob);
+
+        let carol = AuthorId([3; 32]);
+        election.claim(
+            carol,
+            Priority {
+                hub_cooldown_ms: 30_000,
+                ..Priority::local()
+            },
+            0,
+        );
+        assert_ne!(
+            election.master().unwrap().author,
+            carol,
+            "a peer cooling down after a hub term ranks below a fresh peer"
+        );
+    }
+
+    #[test]
+    fn a_sustained_health_breach_replaces_the_master() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        election.claim(alice, priority(5), 1000);
+        election.claim(bob, priority(4), 1000);
+        assert_eq!(election.master().unwrap().author, alice);
+        let term = election.term();
+
+        let bad = Priority {
+            cpu_load_pct: 99,
+            ..priority(5)
+        };
+        // The first breach starts the timer but does not churn the master.
+        assert_eq!(
+            election.heartbeat(alice, Role::Master, bad, 1500),
+            ElectionChange::Unchanged
+        );
+        election.heartbeat(alice, Role::Master, bad, 2500);
+        assert_eq!(election.master().unwrap().author, alice);
+        // A healthy sample clears it, so the next breach starts over.
+        election.heartbeat(alice, Role::Master, priority(5), 3000);
+        assert_eq!(
+            election.heartbeat(alice, Role::Master, bad, 3500),
+            ElectionChange::Unchanged
+        );
+        // Keep the backup fresh so the replacement is the live candidate, not
+        // a stale claim from the opening round.
+        election.heartbeat(bob, Role::Backup, priority(4), 6400);
+        // Sustain is 3000 ms: 3500 + 3000 = 6500.
+        let change = election.heartbeat(alice, Role::Master, bad, 6500);
+        assert_eq!(
+            change,
+            ElectionChange::MasterChanged {
+                old: Some(alice),
+                new: Some(bob),
+                term: term + 1,
+            }
+        );
+        assert_eq!(election.master().unwrap().author, bob);
+    }
+
+    #[test]
+    fn a_better_peer_heartbeat_converges_a_solo_master() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        // Bob claimed first, alone, and believes it is the coordinator. This
+        // is the state that caused a split brain between three daemons.
+        election.claim(bob, priority(4), 1000);
+        assert_eq!(election.master().unwrap().author, bob);
+
+        // Alice's heartbeat is new information from a candidate that was not
+        // in Bob's opening round. It converges immediately rather than waiting
+        // for a dampening window that would let Bob renew its own lease
+        // forever.
+        let change = election.heartbeat(alice, Role::Master, priority(9), 1500);
+        assert_eq!(
+            change,
+            ElectionChange::MasterChanged {
+                old: Some(bob),
+                new: Some(alice),
+                term: election.term(),
+            }
+        );
+        assert_eq!(election.master().unwrap().author, alice);
+    }
+
+    #[test]
+    fn a_silent_master_is_removed_at_takeover_and_cannot_become_backup() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        let carol = AuthorId([3; 32]);
+        election.claim(alice, priority(5), 1000);
+        election.claim(bob, priority(4), 1000);
+        election.claim(carol, priority(3), 1000);
+        assert_eq!(election.master().unwrap().author, alice);
+        assert_eq!(election.backup().unwrap().author, bob);
+
+        // Lease is 1000 ms and the grace is 100 ms. The dead master is removed
+        // and no candidate has proved liveness after the expiry yet, so the
+        // election waits for a heartbeat instead of promoting a possibly dead
+        // claim.
+        let change = election.tick(2101);
+        assert_eq!(
+            change,
+            ElectionChange::MasterChanged {
+                old: Some(alice),
+                new: None,
+                term: 2,
+            }
+        );
+        assert!(election.master().is_none());
+
+        // The live backup proves itself after the expiry and takes over, with
+        // the third member as backup. The dead master does not return.
+        let change = election.heartbeat(bob, Role::Backup, priority(4), 2200);
+        assert!(matches!(
+            change,
+            ElectionChange::MasterChanged {
+                old: None,
+                new: Some(new),
+                ..
+            } if new == bob
+        ));
+        assert_eq!(election.master().unwrap().author, bob);
+        assert_eq!(election.backup().unwrap().author, carol);
+        assert!(
+            !election.view().candidates.iter().any(|c| c.author == alice),
+            "a dead master must not remain a candidate"
+        );
+        assert!(!election.claims.contains_key(&alice));
+    }
+
+    #[test]
+    fn a_claim_expires_after_the_member_timeout() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        election.claim(alice, priority(5), 1000);
+        election.claim(bob, priority(4), 1000);
+
+        // The claim timeout is 20 s. Tick past it with no heartbeat.
+        let change = election.tick(21_001);
+        assert!(matches!(
+            change,
+            ElectionChange::MasterChanged {
+                old: Some(old),
+                new: None,
+                ..
+            } if old == alice
+        ));
+        assert!(election.master().is_none());
+        assert!(election.backup().is_none());
+        assert!(election.view().candidates.is_empty());
+    }
+
+    #[test]
+    fn a_stale_master_hands_over_to_a_live_backup_and_reports_the_old_holder() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        election.claim(alice, priority(5), 1000);
+        election.claim(bob, priority(4), 1000);
+        // Bob keeps heartbeating; Alice goes silent. At the claim timeout
+        // Alice is removed and the event still names her as the old master.
+        election.heartbeat(bob, Role::Backup, priority(4), 20_500);
+        let change = election.tick(21_001);
+        assert_eq!(
+            change,
+            ElectionChange::MasterChanged {
+                old: Some(alice),
+                new: Some(bob),
+                term: 2,
+            }
+        );
+        assert_eq!(election.master().unwrap().author, bob);
+        assert!(!election.claims.contains_key(&alice));
+    }
+
+    #[test]
+    fn a_stale_backup_is_cleared_from_the_role() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        election.claim(alice, priority(5), 1000);
+        election.claim(bob, priority(4), 1000);
+        assert_eq!(election.backup().unwrap().author, bob);
+
+        // Alice keeps heartbeating. Bob goes silent past the 3 s promotion
+        // freshness, so he must not remain the advertised backup.
+        election.heartbeat(alice, Role::Master, priority(5), 3900);
+        let change = election.tick(4001);
+        assert_eq!(
+            change,
+            ElectionChange::BackupChanged {
+                old: Some(bob),
+                new: None,
+            }
+        );
+        assert_eq!(election.master().unwrap().author, alice);
+        assert!(election.backup().is_none());
+    }
+
+    #[test]
+    fn a_fresh_but_dead_backup_is_not_promoted_at_master_expiry() {
+        // The verifier's exact timing: A last at 1000, B backup last at 1600,
+        // C live last at 4000, and the master's lease plus grace expires at
+        // 4500. B is still fresh by the 3 s window, but it has not been heard
+        // after the expiry, so the preferred-backup path must reject it and
+        // wait for the live third member.
+        let guild = GuildId([1; 32]);
+        let mut election = Election::new(
+            guild,
+            SessionId::for_guild(guild),
+            ElectionConfig::default(),
+        );
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        let carol = AuthorId([3; 32]);
+        election.claim(alice, priority(9), 1000);
+        election.claim(bob, priority(5), 1600);
+        election.claim(carol, priority(4), 4000);
+        assert_eq!(election.master().unwrap().author, alice);
+        assert_eq!(election.backup().unwrap().author, bob);
+
+        let change = election.tick(4501);
+        assert_eq!(
+            change,
+            ElectionChange::MasterChanged {
+                old: Some(alice),
+                new: None,
+                term: 2,
+            }
+        );
+        assert!(
+            election.master().is_none(),
+            "the fresh but dead backup must not be promoted"
+        );
+
+        // Carol heartbeats after the expiry and is the live survivor.
+        let change = election.heartbeat(carol, Role::Member, priority(4), 4700);
+        assert!(matches!(
+            change,
+            ElectionChange::MasterChanged {
+                old: None,
+                new: Some(new),
+                ..
+            } if new == carol
+        ));
+        assert_eq!(election.master().unwrap().author, carol);
+        assert!(election.backup().is_none(), "the dead backup is not promoted");
+    }
+
+    #[test]
+    fn a_dead_backup_is_not_promoted_when_the_master_dies_inside_the_member_timeout() {
+        let guild = GuildId([1; 32]);
+        let config = ElectionConfig {
+            lease_ms: 5000,
+            takeover_grace_ms: 100,
+            ..ElectionConfig::default()
+        };
+        let mut election = Election::new(guild, SessionId::for_guild(guild), config);
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        let carol = AuthorId([3; 32]);
+        election.claim(alice, priority(9), 1000);
+        election.claim(bob, priority(5), 1000);
+        election.claim(carol, priority(4), 1000);
+        assert_eq!(election.master().unwrap().author, alice);
+        assert_eq!(election.backup().unwrap().author, bob);
+
+        // Bob (backup) and Alice (master) both go silent. Carol keeps
+        // heartbeating. Alice's lease is still live at 4500, so the heartbeat
+        // does not change the master. Bob's claim is already past the 3 s
+        // promotion freshness but still inside the 20 s member timeout.
+        election.heartbeat(carol, Role::Member, priority(4), 4500);
+        assert_eq!(election.master().unwrap().author, alice);
+
+        // Alice's lease expires. Neither Bob nor Carol has proved liveness
+        // after the expiry yet, so the preferred backup path is rejected and
+        // the election waits rather than promoting the dead backup.
+        let change = election.tick(6101);
+        assert_eq!(
+            change,
+            ElectionChange::MasterChanged {
+                old: Some(alice),
+                new: None,
+                term: 2,
+            }
+        );
+        assert!(election.master().is_none());
+
+        // Carol heartbeats after the expiry and is the only positively live
+        // candidate, so she takes over and Bob is never promoted.
+        let change = election.heartbeat(carol, Role::Member, priority(4), 6200);
+        assert!(matches!(
+            change,
+            ElectionChange::MasterChanged {
+                old: None,
+                new: Some(new),
+                ..
+            } if new == carol
+        ));
+        assert_eq!(election.master().unwrap().author, carol);
+        assert_ne!(election.master().unwrap().author, bob);
+        assert!(
+            !election
+                .view()
+                .candidates
+                .iter()
+                .any(|candidate| candidate.author == alice),
+            "the dead master must not remain a candidate"
+        );
+    }
+
+    #[test]
+    fn an_unhealthy_master_is_parked_out_of_the_backup_role() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        let carol = AuthorId([3; 32]);
+        election.claim(alice, priority(9), 1000);
+        election.claim(bob, priority(5), 1000);
+        election.claim(carol, priority(4), 1000);
+        assert_eq!(election.master().unwrap().author, alice);
+        assert_eq!(election.backup().unwrap().author, bob);
+
+        // 88 is above the health threshold of 85 but below the eligibility
+        // ceiling of 90, so this measures the health replacement rather than
+        // a normal eligibility pre-emption.
+        let bad = Priority {
+            cpu_load_pct: 88,
+            ..priority(9)
+        };
+        election.heartbeat(alice, Role::Master, bad, 1500);
+        // Keep the master's lease live while the health breach accumulates,
+        // and keep both replacements fresh, so the test measures the health
+        // park rather than a lease expiry or the freshness window.
+        election.heartbeat(alice, Role::Master, bad, 3000);
+        election.heartbeat(alice, Role::Master, bad, 4000);
+        election.heartbeat(bob, Role::Backup, priority(5), 4400);
+        election.heartbeat(carol, Role::Member, priority(4), 4400);
+        let change = election.heartbeat(alice, Role::Master, bad, 4500);
+        assert!(
+            matches!(change, ElectionChange::MasterChanged { .. }),
+            "expected a replacement, got {change:?}"
+        );
+        assert_eq!(election.master().unwrap().author, bob);
+        assert_eq!(
+            election.backup().unwrap().author,
+            carol,
+            "the unhealthy old master must not be the backup"
+        );
+
+        // A healthy sample from the old master does not take the role back
+        // while it is still parked.
+        election.heartbeat(alice, Role::Master, priority(9), 5000);
+        assert_eq!(election.master().unwrap().author, bob);
+    }
+
+    #[test]
+    fn a_backup_that_overtakes_the_master_pre_empts_after_dampening() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        election.claim(alice, priority(5), 1000);
+        election.claim(bob, priority(4), 1000);
+        assert_eq!(election.master().unwrap().author, alice);
+        assert_eq!(election.backup().unwrap().author, bob);
+
+        // Inside the dampening window the improved backup is recorded but the
+        // master does not churn.
+        let early = election.heartbeat(bob, Role::Backup, priority(9), 1500);
+        assert!(!matches!(early, ElectionChange::MasterChanged { .. }));
+        assert_eq!(election.master().unwrap().author, alice);
+
+        // Past the 2 s dampening window the backup pre-empts.
+        let change = election.heartbeat(bob, Role::Backup, priority(9), 3500);
+        assert!(matches!(change, ElectionChange::MasterChanged { .. }));
+        assert_eq!(election.master().unwrap().author, bob);
+    }
+
+    #[test]
+    fn rtt_and_loss_breaches_also_trigger_re_election() {
+        for bad in [
+            Priority {
+                worst_rtt_ms: 900,
+                ..priority(5)
+            },
+            Priority {
+                loss_pct: 40,
+                ..priority(5)
+            },
+        ] {
+            let mut election = election();
+            let alice = AuthorId([1; 32]);
+            let bob = AuthorId([2; 32]);
+            election.claim(alice, priority(5), 1000);
+            election.claim(bob, priority(4), 1000);
+            election.heartbeat(alice, Role::Master, bad, 1500);
+            // Keep the backup fresh so the replacement is live.
+            election.heartbeat(bob, Role::Backup, priority(4), 4400);
+            let change = election.heartbeat(alice, Role::Master, bad, 4500);
+            assert!(
+                matches!(change, ElectionChange::MasterChanged { new: Some(new), .. } if new == bob),
+                "a sustained health breach must replace the hub"
+            );
+        }
     }
 }

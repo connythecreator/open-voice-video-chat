@@ -29,6 +29,7 @@ pub mod pipeline;
 pub use call::{
     CallId, CallTopology, MESH_LIMIT, VOICE_MEMBER_TIMEOUT_MS, VoiceAction, VoiceAudioStats,
     VoiceCall, VoiceChange, VoiceMember, VoiceMemberState, VoicePlane, VoiceSnapshot, VoiceUpdate,
+    topology_for,
 };
 pub use codec::{NegotiatedCodec, ProfileSet, VoiceProfile, negotiate};
 pub use engine::{

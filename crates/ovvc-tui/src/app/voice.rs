@@ -7,15 +7,16 @@
 use std::collections::HashMap;
 
 use ovvc_client::{AuthorId, ChannelId, ChannelKind, GuildId, VoiceAudioStats};
-use ovvc_control::{VoiceChange, VoiceMemberState, VoiceSnapshot};
+use ovvc_control::{CallTopology, VoiceChange, VoiceMemberState, VoiceSnapshot};
 use ratatui::crossterm::event::KeyCode;
 
 use super::{App, Overlay};
 
 /// Mirrors `ovvc_media::MESH_LIMIT`: calls at or below this size are fully
-/// connected, and above it the daemon forwards audio through a tree. It is
-/// repeated here so the terminal crate does not grow a media dependency just
-/// to render one number.
+/// connected under the automatic scope, and above it the control plane may
+/// report a star. The media path is still all-pairs until hub forwarding
+/// lands, which the call panel says explicitly. It is repeated here so the
+/// terminal crate does not grow a media dependency just to render one number.
 pub const VOICE_CAPACITY: usize = 6;
 
 /// The key held to talk while `/voice ptt on` is active. Function keys do not
@@ -193,6 +194,11 @@ pub(crate) struct RosterRow {
 pub(crate) struct VoiceRoster {
     pub capacity: String,
     pub topology: &'static str,
+    /// The media path that is actually running, which is still the all-pairs
+    /// path while hub forwarding is pending.
+    pub media: &'static str,
+    /// The elected hub, backup, trust tier and key epoch.
+    pub hub: String,
     pub rows: Vec<RosterRow>,
 }
 
@@ -201,33 +207,75 @@ pub fn capacity_hint(snapshot: &VoiceSnapshot) -> String {
     format!("{}/{}", snapshot.members.len(), VOICE_CAPACITY)
 }
 
-/// The topology the media path actually runs.
+/// The signalled call topology.
 ///
-/// The daemon still opens one peer connection per remote author above
-/// `MESH_LIMIT = 6` and the star hub has no forwarding path, so a call that
-/// reports `Forwarding` is a full mesh in practice. The label says `mesh`
-/// until the hub exists, rather than claiming a topology the media path never
-/// implements.
-pub fn topology_label(_snapshot: &VoiceSnapshot) -> &'static str {
-    "mesh"
+/// The control plane now elects a hub and reports a flat star above two
+/// members. The interim media path still opens one peer connection per author,
+/// so the call panel labels the topology `star` and the hub is the elected
+/// master; full hub forwarding is the next media increment and documented in
+/// `HUB-FORWARDING.local.md`.
+pub fn topology_label(snapshot: &VoiceSnapshot) -> &'static str {
+    match snapshot.topology {
+        CallTopology::Mesh => "mesh",
+        CallTopology::Forwarding { .. } => "star",
+    }
 }
 
-/// Every call member with the bracketed state markers and `[master]` on the
-/// elected coordinator.
+/// The media path that is actually running.
+///
+/// The signalled topology can be a star while every leaf still opens a
+/// connection to every other leaf and every key is still all-pairs. The panel
+/// must say both things, so the star is not mistaken for a working hub.
+pub fn media_label(snapshot: &VoiceSnapshot) -> &'static str {
+    match snapshot.topology {
+        CallTopology::Mesh => "media mesh · keys all-pairs",
+        CallTopology::Forwarding { .. } => {
+            "media mesh (forwarding pending) · keys all-pairs (leaf->hub pending)"
+        }
+    }
+}
+
+/// The hub, backup, trust tier and key epoch for the call panel.
+pub fn hub_label(snapshot: &VoiceSnapshot) -> String {
+    let hub = snapshot
+        .hub
+        .map(|author| author.short())
+        .unwrap_or_else(|| "none".to_string());
+    let backup = snapshot
+        .backup
+        .map(|author| author.short())
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "hub {hub} · backup {backup} · {} · keys e{}",
+        snapshot.hub_policy.trust.name(),
+        snapshot.key_epoch
+    )
+}
+
+/// Every call member with the bracketed state markers, `[hub]` on the elected
+/// media hub, `[master]` on the coordinator of a mesh or direct call, and
+/// `[backup]` on the standby.
 pub fn roster_entries(snapshot: &VoiceSnapshot) -> Vec<RosterRow> {
     snapshot
         .members
         .iter()
         .map(|member| {
             let mut markers = member_markers(member.state);
-            let master = snapshot.master == Some(member.author);
-            if master {
+            let is_hub = snapshot.hub == Some(member.author);
+            let is_master = snapshot.master == Some(member.author);
+            let is_backup = snapshot.backup == Some(member.author);
+            if is_hub {
+                push_marker(&mut markers, "[hub]");
+            } else if is_master {
                 push_marker(&mut markers, "[master]");
+            }
+            if is_backup {
+                push_marker(&mut markers, "[backup]");
             }
             RosterRow {
                 author: member.author,
                 markers,
-                master,
+                master: is_hub || is_master,
                 speaking: member.state.speaking,
             }
         })
@@ -600,6 +648,22 @@ impl App {
                 );
             }
             VoiceChange::Updated(_) => {}
+            VoiceChange::MediaChanged => {
+                if let Some(snapshot) = self.voice.snapshot.as_ref() {
+                    let hub = snapshot
+                        .hub
+                        .map(|author| self.voice_member_name(author))
+                        .unwrap_or_else(|| "none".to_string());
+                    let backup = snapshot
+                        .backup
+                        .map(|author| self.voice_member_name(author))
+                        .unwrap_or_else(|| "none".to_string());
+                    let trust = snapshot.hub_policy.trust.name();
+                    let epoch = snapshot.key_epoch;
+                    self.status =
+                        format!("voice: hub {hub} · backup {backup} · {trust} keys e{epoch}");
+                }
+            }
         }
     }
 
@@ -659,6 +723,8 @@ impl App {
         Some(VoiceRoster {
             capacity: capacity_hint(snapshot),
             topology: topology_label(snapshot),
+            media: media_label(snapshot),
+            hub: hub_label(snapshot),
             rows: roster_entries(snapshot),
         })
     }
@@ -678,9 +744,7 @@ impl App {
             capacity_hint(snapshot),
             topology_label(snapshot)
         );
-        if let Some(master) = snapshot.master {
-            text.push_str(&format!(" master {}", master.short()));
-        }
+        text.push_str(&format!(" {}", hub_label(snapshot)));
         Some(text)
     }
 
@@ -718,7 +782,8 @@ fn voice_help() -> Overlay {
             "/voice help          this list".to_string(),
             String::new(),
             "Markers: [spk] speaking · [mute] muted · [deaf] deafened".to_string(),
-            "         [ptt] push-to-talk · [master] elected audio coordinator".to_string(),
+            "         [ptt] push-to-talk · [hub] elected media hub".to_string(),
+            "         [master] coordinator of a mesh · [backup] standby hub".to_string(),
         ],
     }
 }
@@ -779,6 +844,10 @@ mod tests {
                 root: alice,
                 parents: vec![(bob, alice)],
             },
+            hub: Some(alice),
+            scope: ovvc_core::CallScope::Star,
+            hub_policy: ovvc_core::HubPolicy::elected(),
+            key_epoch: 1,
             codec,
             started_at_ms: 10,
             updated_at_ms: 20,
@@ -936,22 +1005,31 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_renders_as_a_mesh_until_the_star_hub_exists() {
+    fn a_forwarding_snapshot_renders_as_a_star() {
         let snapshot = snapshot_with(None);
         assert_eq!(capacity_hint(&snapshot), "2/6");
-        // The daemon reports `Forwarding` above six members, but the media
-        // path still connects every peer directly, so the label is mesh.
-        assert_eq!(topology_label(&snapshot), "mesh");
+        // The control plane now reports a flat star above two members. The
+        // interim media path still connects every peer directly; the hub line
+        // records that forwarding is pending.
+        assert_eq!(topology_label(&snapshot), "star");
+        assert_eq!(snapshot.hub, Some(author(1)));
         assert!(matches!(snapshot.topology, CallTopology::Forwarding { .. }));
+        assert!(
+            media_label(&snapshot).contains("forwarding pending"),
+            "the panel must keep the forwarding caveat"
+        );
+        let hub = hub_label(&snapshot);
+        assert!(hub.contains("hub"));
+        assert!(hub.contains("backup"));
 
         let rows = roster_entries(&snapshot);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].author, author(1));
-        assert_eq!(rows[0].markers, "[spk] [master]");
+        assert_eq!(rows[0].markers, "[spk] [hub]");
         assert!(rows[0].master);
         assert!(rows[0].speaking);
         assert_eq!(rows[1].author, author(2));
-        assert_eq!(rows[1].markers, "[mute]");
+        assert_eq!(rows[1].markers, "[mute] [backup]");
         assert!(!rows[1].master);
         assert!(!rows[1].speaking);
     }
@@ -1316,10 +1394,13 @@ mod tests {
 
         assert!(screen.contains("~ standup [2/6]"), "{screen}");
         assert!(screen.contains("call 2/6"), "{screen}");
-        assert!(screen.contains("mesh"), "{screen}");
-        assert!(!screen.contains("forwarding"), "{screen}");
-        assert!(screen.contains("[spk] [master]"), "{screen}");
-        assert!(screen.contains("[mute]"), "{screen}");
+        assert!(screen.contains("star"), "{screen}");
+        assert!(screen.contains("forwarding pending"), "{screen}");
+        assert!(screen.contains("keys all-pairs"), "{screen}");
+        assert!(screen.contains("[spk] [hub]"), "{screen}");
+        assert!(screen.contains("[mute] [backup]"), "{screen}");
+        assert!(screen.contains("hub "), "{screen}");
+        assert!(screen.contains("keys e1"), "{screen}");
         assert!(
             screen.contains("VOICE #standup 2/6 MUTED PTT opus/64k"),
             "{screen}"
@@ -1391,6 +1472,10 @@ mod tests {
                 })
                 .collect(),
             topology: CallTopology::Mesh,
+            hub: None,
+            scope: ovvc_core::CallScope::Auto,
+            hub_policy: ovvc_core::HubPolicy::default(),
+            key_epoch: 0,
             codec: None,
             started_at_ms: 10,
             updated_at_ms: 20,
@@ -1485,13 +1570,14 @@ mod tests {
     }
 
     #[test]
-    fn a_call_above_six_members_is_labelled_mesh_not_forwarding() {
+    fn a_call_above_six_members_is_labelled_star() {
         let (_dir, _client, mut app) = joined_voice_app(0);
         let channel = app.voice.channel.expect("channel");
         let members: Vec<AuthorId> = (1..=7).map(author).collect();
         let mut snapshot = snapshot_of(channel, &members);
-        // The daemon computes a forwarding tree above MESH_LIMIT even though
-        // it still opens one peer connection per author.
+        // The control plane elects a hub and derives a flat star above
+        // MESH_LIMIT; the interim media path still opens one connection per
+        // author, which the panel does not try to hide.
         snapshot.topology = CallTopology::Forwarding {
             root: members[0],
             parents: members[1..]
@@ -1499,18 +1585,24 @@ mod tests {
                 .map(|member| (*member, members[0]))
                 .collect(),
         };
+        snapshot.hub = Some(members[0]);
         app.voice.snapshot = Some(snapshot.clone());
         app.voice.snapshots.insert(channel, snapshot);
 
         let screen = screen_at(&mut app, 120, 30);
         assert!(screen.contains("call 7/6"), "{screen}");
         assert!(
-            screen.contains("mesh"),
-            "a seven-member call must say mesh: {screen}"
+            screen.contains("star"),
+            "a seven-member call must say star: {screen}"
         );
         assert!(
-            !screen.contains("forwarding"),
-            "the label claimed a hub that does not exist: {screen}"
+            screen.contains("forwarding pending"),
+            "the panel must keep the forwarding caveat: {screen}"
         );
+        assert!(
+            screen.contains("keys all-pairs"),
+            "the panel must state the actual keyring: {screen}"
+        );
+        assert!(screen.contains("[hub]"), "{screen}");
     }
 }

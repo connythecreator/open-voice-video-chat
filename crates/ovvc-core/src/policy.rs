@@ -350,6 +350,14 @@ pub struct GuildPolicy {
     pub retention: RetentionPolicy,
     pub hardware_keys: HardwareKeys,
     pub plugins: PluginPolicy,
+    /// The commune's media policy: call scope, hub mode and hub permissions.
+    ///
+    /// Signed policy events are still Phase 5, so every peer currently derives
+    /// this from the shipped preset (the daemon may fill it from its local
+    /// configuration until then). It lives inside [`GuildPolicy`] so the media
+    /// plane and the durable plane describe one commune rather than two
+    /// unrelated settings.
+    pub media: MediaPolicy,
     /// Hash of the signed plugin allowlist document.
     ///
     /// Reserved for Phase 5, when [`PluginPolicy::SignedAllowlist`] starts
@@ -375,7 +383,7 @@ impl Default for GuildPolicy {
 
 impl GuildPolicy {
     /// Fastest, and the only preset that exposes peer IP addresses.
-    pub const fn standard() -> Self {
+    pub fn standard() -> Self {
         Self {
             version: POLICY_VERSION,
             profile: GuildProfile::Standard,
@@ -390,13 +398,14 @@ impl GuildPolicy {
             retention: RetentionPolicy::Forever,
             hardware_keys: HardwareKeys::Preferred,
             plugins: PluginPolicy::BuiltInOnly,
+            media: MediaPolicy::standard(),
             plugin_allowlist_hash: None,
             plugin_allowlist_sequence: 0,
         }
     }
 
     /// Relayed traffic, no clearnet dialling, encrypted cold shards.
-    pub const fn private() -> Self {
+    pub fn private() -> Self {
         Self {
             version: POLICY_VERSION,
             profile: GuildProfile::Private,
@@ -415,6 +424,7 @@ impl GuildPolicy {
             retention: RetentionPolicy::EpochRotate,
             hardware_keys: HardwareKeys::Preferred,
             plugins: PluginPolicy::SignedAllowlist,
+            media: MediaPolicy::private(),
             // The anchor is filled in by Phase 5 enforcement; no signed
             // allowlist document exists yet.
             plugin_allowlist_hash: None,
@@ -423,7 +433,7 @@ impl GuildPolicy {
     }
 
     /// Tor or a mixnet only, threshold custody, no third-party code.
-    pub const fn paranoid() -> Self {
+    pub fn paranoid() -> Self {
         Self {
             version: POLICY_VERSION,
             profile: GuildProfile::Paranoid,
@@ -442,6 +452,7 @@ impl GuildPolicy {
             retention: RetentionPolicy::EpochRotate,
             hardware_keys: HardwareKeys::Required,
             plugins: PluginPolicy::BuiltInOnly,
+            media: MediaPolicy::paranoid(),
             plugin_allowlist_hash: None,
             plugin_allowlist_sequence: 0,
         }
@@ -449,13 +460,13 @@ impl GuildPolicy {
 
     /// A copy of `standard` with the profile marker changed, ready for the
     /// caller to adjust individual axes.
-    pub const fn custom() -> Self {
+    pub fn custom() -> Self {
         let mut policy = Self::standard();
         policy.profile = GuildProfile::Custom;
         policy
     }
 
-    pub const fn for_profile(profile: GuildProfile) -> Self {
+    pub fn for_profile(profile: GuildProfile) -> Self {
         match profile {
             GuildProfile::Standard => Self::standard(),
             GuildProfile::Private => Self::private(),
@@ -531,6 +542,7 @@ impl GuildPolicy {
                 "a TTL retention policy must be longer than zero seconds".to_string(),
             ));
         }
+        self.media.validate()?;
         Ok(())
     }
 }
@@ -552,14 +564,172 @@ pub struct ClientPolicyFloor {
     pub plugins: Option<PluginPolicy>,
 }
 
+/// What topology a commune's channel calls use.
+///
+/// A two-member channel call is always a direct media pair, because one
+/// connection is already the whole call. The election may still name a
+/// coordinator today, but the hub role is unused and `VoiceSnapshot.hub` is
+/// `None`. A dedicated one-to-one call type, when it exists, should bypass the
+/// election entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CallScope {
+    /// Direct pair at two members, mesh while small, then a star through the
+    /// elected hub. This is the shipped default because the media forwarding
+    /// path is newer than the all-pairs path.
+    #[default]
+    Auto,
+    /// Every member connects to every other member. This is the paranoid mesh:
+    /// no hub and no plaintext at any other peer.
+    Mesh,
+    /// A star through the hub as soon as the call has more than two members.
+    Star,
+}
+
+impl CallScope {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Mesh => "mesh",
+            Self::Star => "star",
+        }
+    }
+}
+
+/// Who runs the media hub for a channel call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum HubMode {
+    /// The call members elect a hub and a backup.
+    #[default]
+    Elected,
+    /// A commune server is the hub because its capacity and reachability are
+    /// known, and the members elect a backup among themselves.
+    Server,
+    /// No hub. Only valid with [`CallScope::Mesh`].
+    None,
+}
+
+impl HubMode {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Elected => "elected",
+            Self::Server => "server",
+            Self::None => "none",
+        }
+    }
+}
+
+/// What the hub is allowed to see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum HubTrust {
+    /// The hub decrypts, mixes and re-encrypts. It is inside the call's trust
+    /// boundary, and every frontend must say so.
+    #[default]
+    Trusted,
+    /// The hub forwards ciphertext it cannot read. This rules out mixing and
+    /// is the pairwise-forwarding star a paranoid commune can choose.
+    CiphertextOnly,
+}
+
+impl HubTrust {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Trusted => "trusted",
+            Self::CiphertextOnly => "ciphertext-only",
+        }
+    }
+}
+
+/// The commune's hub choice and the permissions that go with it.
+///
+/// This is the policy the UI shows beside the elected hub: whether it may
+/// decrypt, mix audio and forward video, and the minimum trust tier a
+/// candidate must advertise to be eligible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPolicy {
+    pub mode: HubMode,
+    pub trust: HubTrust,
+    /// The hub may decrypt and mix audio per listener.
+    pub allow_mixing: bool,
+    /// The hub may selectively forward video.
+    pub allow_video_forwarding: bool,
+    /// The minimum `Priority::trust_tier` an elected hub must advertise.
+    pub min_trust_tier: u8,
+}
+
+impl HubPolicy {
+    /// The shipped choice: elect a trusted hub that may decrypt and mix.
+    pub const fn elected() -> Self {
+        Self {
+            mode: HubMode::Elected,
+            trust: HubTrust::Trusted,
+            allow_mixing: true,
+            allow_video_forwarding: true,
+            min_trust_tier: 0,
+        }
+    }
+
+    /// A server-assisted commune uses the server as the hub.
+    pub const fn server() -> Self {
+        Self {
+            mode: HubMode::Server,
+            ..Self::elected()
+        }
+    }
+
+    /// A star whose hub forwards ciphertext and cannot read the media.
+    pub const fn pairwise() -> Self {
+        Self {
+            mode: HubMode::Elected,
+            trust: HubTrust::CiphertextOnly,
+            allow_mixing: false,
+            allow_video_forwarding: true,
+            min_trust_tier: 0,
+        }
+    }
+
+    /// The paranoid mesh has no hub at all.
+    pub const fn none() -> Self {
+        Self {
+            mode: HubMode::None,
+            trust: HubTrust::CiphertextOnly,
+            allow_mixing: false,
+            allow_video_forwarding: false,
+            min_trust_tier: 0,
+        }
+    }
+
+    /// Whether the hub is inside the call's trust boundary.
+    pub const fn can_decrypt(self) -> bool {
+        matches!(self.trust, HubTrust::Trusted)
+    }
+
+    /// Whether the hub may mix audio rather than only forward it.
+    pub const fn can_mix(self) -> bool {
+        self.can_decrypt() && self.allow_mixing
+    }
+}
+
+impl Default for HubPolicy {
+    fn default() -> Self {
+        Self::elected()
+    }
+}
+
 /// Media sessions are not stored, so they do not inherit cold storage or
-/// threshold keys, but they still carry a transport and a codec choice.
+/// threshold keys, but they still carry a transport, a call topology and a hub
+/// choice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaPolicy {
     pub version: u16,
     pub e2ee: bool,
     pub transport: TransportPolicy,
+    /// Legacy topology field kept so an older configuration file still loads.
+    /// New policy reads [`MediaPolicy::call_scope`] and [`MediaPolicy::hub`].
     pub topology: MediaTopology,
     pub codecs: Vec<String>,
     /// Cap for audio streams. Video has its own cap because the two have very
@@ -568,6 +738,10 @@ pub struct MediaPolicy {
     /// Cap for video streams. Zero means video is disabled.
     pub max_video_bitrate_kbps: u32,
     pub allow_video_over_tor: bool,
+    /// The signalling topology and the size at which a star starts.
+    pub call_scope: CallScope,
+    /// Who runs the hub and what it may do with the media.
+    pub hub: HubPolicy,
 }
 
 /// Codecs that carry video rather than audio.
@@ -606,6 +780,8 @@ impl MediaPolicy {
             max_audio_bitrate_kbps: 512,
             max_video_bitrate_kbps: 4000,
             allow_video_over_tor: false,
+            call_scope: CallScope::Auto,
+            hub: HubPolicy::elected(),
         }
     }
 
@@ -619,6 +795,8 @@ impl MediaPolicy {
             max_audio_bitrate_kbps: 128,
             max_video_bitrate_kbps: 0,
             allow_video_over_tor: false,
+            call_scope: CallScope::Auto,
+            hub: HubPolicy::elected(),
         }
     }
 
@@ -632,6 +810,8 @@ impl MediaPolicy {
             max_audio_bitrate_kbps: 32,
             max_video_bitrate_kbps: 0,
             allow_video_over_tor: false,
+            call_scope: CallScope::Mesh,
+            hub: HubPolicy::none(),
         }
     }
 
@@ -662,6 +842,45 @@ impl MediaPolicy {
         if !self.e2ee {
             return Err(CoreError::InvalidInput(
                 "media policy must keep end-to-end encryption enabled".to_string(),
+            ));
+        }
+        // A hub policy that cannot run is a configuration mistake, not a
+        // preference: a mesh has no hub, a star needs one, and a hub that
+        // cannot decrypt cannot mix.
+        match (self.call_scope, self.hub.mode) {
+            (CallScope::Mesh, HubMode::None) => {}
+            (CallScope::Mesh, mode) => {
+                return Err(CoreError::InvalidInput(format!(
+                    "call scope mesh cannot use hub mode {}",
+                    mode.name()
+                )));
+            }
+            (CallScope::Star | CallScope::Auto, HubMode::None) => {
+                return Err(CoreError::InvalidInput(
+                    "call scope star or auto needs an elected or server hub".to_string(),
+                ));
+            }
+            (CallScope::Star | CallScope::Auto, HubMode::Elected | HubMode::Server) => {}
+        }
+        if self.hub.trust == HubTrust::CiphertextOnly && self.hub.allow_mixing {
+            return Err(CoreError::InvalidInput(
+                "a ciphertext-only hub cannot mix audio".to_string(),
+            ));
+        }
+        // The local daemon advertises trust tier 1. A floor above that would
+        // validate but leave every production peer ineligible, which is a
+        // policy that cannot run rather than a stricter one.
+        if self.hub.min_trust_tier > 1 {
+            return Err(CoreError::InvalidInput(
+                "hub min_trust_tier must be 0 or 1 until trust tiers are assigned".to_string(),
+            ));
+        }
+        // The legacy topology field must not contradict the new scope.
+        if matches!(self.call_scope, CallScope::Mesh)
+            && !matches!(self.topology, MediaTopology::Mesh)
+        {
+            return Err(CoreError::InvalidInput(
+                "legacy media topology must be mesh when call_scope is mesh".to_string(),
             ));
         }
         if self.codecs.is_empty() {
@@ -742,6 +961,80 @@ mod tests {
         assert_eq!(paranoid.plugins, PluginPolicy::BuiltInOnly);
         assert_eq!(paranoid.author_identity, IdentityPolicy::Pseudonymous);
         assert_eq!(paranoid.timestamps, TimestampPolicy::Coarse);
+    }
+
+    #[test]
+    fn media_presets_choose_an_explicit_call_scope_and_hub() {
+        let standard = MediaPolicy::standard();
+        assert_eq!(standard.call_scope, CallScope::Auto);
+        assert_eq!(standard.hub.mode, HubMode::Elected);
+        assert_eq!(standard.hub.trust, HubTrust::Trusted);
+        assert!(standard.hub.can_mix());
+
+        let paranoid = MediaPolicy::paranoid();
+        assert_eq!(paranoid.call_scope, CallScope::Mesh);
+        assert_eq!(paranoid.hub.mode, HubMode::None);
+        assert!(!paranoid.hub.can_decrypt());
+        assert!(!paranoid.hub.can_mix());
+
+        let pairwise = HubPolicy::pairwise();
+        assert_eq!(pairwise.mode, HubMode::Elected);
+        assert!(!pairwise.can_decrypt());
+        assert!(!pairwise.can_mix());
+    }
+
+    #[test]
+    fn a_contradictory_hub_policy_is_rejected() {
+        let mut media = MediaPolicy {
+            call_scope: CallScope::Mesh,
+            hub: HubPolicy::elected(),
+            ..MediaPolicy::standard()
+        };
+        assert!(media.validate().is_err(), "mesh with a hub must be refused");
+
+        media = MediaPolicy {
+            call_scope: CallScope::Star,
+            hub: HubPolicy::none(),
+            ..MediaPolicy::standard()
+        };
+        assert!(
+            media.validate().is_err(),
+            "star without a hub must be refused"
+        );
+
+        media = MediaPolicy {
+            call_scope: CallScope::Star,
+            hub: HubPolicy {
+                trust: HubTrust::CiphertextOnly,
+                allow_mixing: true,
+                ..HubPolicy::pairwise()
+            },
+            ..MediaPolicy::standard()
+        };
+        assert!(
+            media.validate().is_err(),
+            "a ciphertext-only hub cannot mix"
+        );
+
+        media = MediaPolicy {
+            call_scope: CallScope::Star,
+            hub: HubPolicy {
+                min_trust_tier: 2,
+                ..HubPolicy::elected()
+            },
+            ..MediaPolicy::standard()
+        };
+        assert!(
+            media.validate().is_err(),
+            "a trust floor above the local tier must be refused, not silently leave no eligible hub"
+        );
+
+        let valid = MediaPolicy {
+            call_scope: CallScope::Star,
+            hub: HubPolicy::pairwise(),
+            ..MediaPolicy::standard()
+        };
+        valid.validate().unwrap();
     }
 
     #[test]

@@ -22,9 +22,10 @@ pub use identity::Identity;
 pub use invite::{Invite, InviteBody};
 pub use mentions::{has_mention_syntax, parse_mentions};
 pub use policy::{
-    ClientPolicyFloor, Discovery, GuildPolicy, GuildProfile, GuildTopology, HardwareKeys,
-    IdentityPolicy, KeyCustody, MediaPolicy, MediaTopology, POLICY_VERSION, PaddingPolicy,
-    PluginPolicy, RetentionPolicy, StoragePolicy, TimestampPolicy, TransportPolicy,
+    CallScope, ClientPolicyFloor, Discovery, GuildPolicy, GuildProfile, GuildTopology, HardwareKeys,
+    HubMode, HubPolicy, HubTrust, IdentityPolicy, KeyCustody, MediaPolicy, MediaTopology,
+    POLICY_VERSION, PaddingPolicy, PluginPolicy, RetentionPolicy, StoragePolicy, TimestampPolicy,
+    TransportPolicy,
 };
 pub use model::{
     AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView, DirectConversation,

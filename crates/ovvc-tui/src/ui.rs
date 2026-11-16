@@ -355,6 +355,14 @@ fn draw_members(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
             format!(" {}", roster.topology),
             faint(t),
         )));
+        lines.push(Line::from(Span::styled(
+            format!(" {}", roster.media),
+            faint(t),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(" {}", roster.hub),
+            faint(t),
+        )));
         if roster.rows.is_empty() {
             lines.push(Line::from(Span::styled(" -- empty --", faint(t))));
         }

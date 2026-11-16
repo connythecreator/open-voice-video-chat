@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use ovvc_core::{AuthorId, ChannelId};
+use ovvc_core::{AuthorId, CallScope, ChannelId, HubPolicy};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{NegotiatedCodec, ProfileSet, negotiate};
@@ -113,7 +113,56 @@ pub enum CallTopology {
     },
 }
 
+/// The topology for a call of `members` under `scope`.
+///
+/// Two members are always a direct pair: one connection is the whole call, so
+/// a hub would add a hop and no forwarding. Above that, `Mesh` stays fully
+/// connected, `Star` uses a flat star as soon as there are three members, and
+/// `Auto` keeps the mesh up to [`MESH_LIMIT`] before switching to the star.
+///
+/// The hub is the elected master when it is a member, otherwise the lowest
+/// author id, so every peer derives the same fallback before an election has
+/// settled.
+pub fn topology_for(members: &[AuthorId], scope: CallScope, hub: Option<AuthorId>) -> CallTopology {
+    if members.len() <= 2 {
+        return CallTopology::Mesh;
+    }
+    let star = match scope {
+        CallScope::Mesh => false,
+        CallScope::Star => true,
+        CallScope::Auto => members.len() > MESH_LIMIT,
+    };
+    if !star {
+        return CallTopology::Mesh;
+    }
+    let Some(root) = hub
+        .filter(|candidate| members.contains(candidate))
+        .or_else(|| members.iter().min().copied())
+    else {
+        return CallTopology::Mesh;
+    };
+    let parents = members
+        .iter()
+        .filter(|child| **child != root)
+        .map(|child| (*child, root))
+        .collect();
+    CallTopology::Forwarding { root, parents }
+}
+
 impl CallTopology {
+    /// The hub of a star, or `None` for a mesh.
+    pub fn hub(&self) -> Option<AuthorId> {
+        match self {
+            CallTopology::Mesh => None,
+            CallTopology::Forwarding { root, .. } => Some(*root),
+        }
+    }
+
+    /// Whether every non-hub member talks only to the hub.
+    pub fn is_star(&self) -> bool {
+        self.hub().is_some()
+    }
+
     pub fn parent_of(&self, author: AuthorId) -> Option<AuthorId> {
         match self {
             CallTopology::Mesh => None,
@@ -153,6 +202,17 @@ pub struct VoiceSnapshot {
     pub call_id: CallId,
     pub members: Vec<VoiceMember>,
     pub topology: CallTopology,
+    /// The elected media hub, which is the master for a star call. `None` for
+    /// a mesh or a direct two-member call.
+    pub hub: Option<AuthorId>,
+    /// The commune's call scope, so a frontend can explain why a call is a
+    /// mesh, a star or a direct pair.
+    pub scope: CallScope,
+    /// The hub's trust and permissions from the commune media policy.
+    pub hub_policy: HubPolicy,
+    /// The media key epoch the call is sealing frames under, zero when no key
+    /// has been announced yet.
+    pub key_epoch: u32,
     pub codec: Option<NegotiatedCodec>,
     pub started_at_ms: u64,
     pub updated_at_ms: u64,
@@ -171,6 +231,37 @@ impl VoiceSnapshot {
         self.master = master;
         self.backup = backup;
         self.term = term;
+    }
+
+    /// Recompute the signalled topology for this snapshot and record the hub,
+    /// scope, policy and key epoch that go with it.
+    ///
+    /// This is the point where the control plane's election meets the media
+    /// plane's member list. The snapshot is self-contained: a frontend never
+    /// has to pair it with a separate election view to know who the hub is.
+    pub fn apply_hub(
+        &mut self,
+        scope: CallScope,
+        hub_policy: HubPolicy,
+        hub: Option<AuthorId>,
+        key_epoch: u32,
+    ) {
+        let members: Vec<AuthorId> = self.members.iter().map(|member| member.author).collect();
+        self.topology = topology_for(&members, scope, hub);
+        self.hub = self.topology.hub();
+        self.scope = scope;
+        self.hub_policy = hub_policy;
+        self.key_epoch = key_epoch;
+    }
+
+    /// Whether the hub can read the media it forwards.
+    pub fn hub_can_decrypt(&self) -> bool {
+        self.hub.is_some() && self.hub_policy.can_decrypt()
+    }
+
+    /// Whether the hub may mix audio per listener.
+    pub fn hub_can_mix(&self) -> bool {
+        self.hub.is_some() && self.hub_policy.can_mix()
     }
 }
 
@@ -240,6 +331,9 @@ pub enum VoiceChange {
     Updated(AuthorId),
     SpeakingChanged { author: AuthorId, speaking: bool },
     Expired(AuthorId),
+    /// The media hub, topology or key epoch changed without a membership
+    /// change. The snapshot carries the new hub and epoch.
+    MediaChanged,
 }
 
 /// A change plus the snapshot that results from it.
@@ -257,6 +351,10 @@ pub struct VoiceCall {
     pub call_id: CallId,
     pub members: BTreeMap<AuthorId, VoiceMember>,
     pub topology: CallTopology,
+    pub scope: CallScope,
+    pub hub_policy: HubPolicy,
+    pub hub: Option<AuthorId>,
+    pub key_epoch: u32,
     pub codec: Option<NegotiatedCodec>,
     pub started_at_ms: u64,
     pub updated_at_ms: u64,
@@ -266,12 +364,16 @@ pub struct VoiceCall {
 }
 
 impl VoiceCall {
-    fn new(channel_id: ChannelId, now_ms: u64) -> Self {
+    fn new(channel_id: ChannelId, now_ms: u64, scope: CallScope, hub_policy: HubPolicy) -> Self {
         Self {
             channel_id,
             call_id: CallId::for_channel(channel_id),
             members: BTreeMap::new(),
             topology: CallTopology::Mesh,
+            scope,
+            hub_policy,
+            hub: None,
+            key_epoch: 0,
             codec: None,
             started_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -287,6 +389,10 @@ impl VoiceCall {
             call_id: self.call_id,
             members: self.members.values().cloned().collect(),
             topology: self.topology.clone(),
+            hub: self.hub,
+            scope: self.scope,
+            hub_policy: self.hub_policy,
+            key_epoch: self.key_epoch,
             codec: self.codec.clone(),
             started_at_ms: self.started_at_ms,
             updated_at_ms: self.updated_at_ms,
@@ -309,7 +415,9 @@ impl VoiceCall {
     }
 
     fn recompute(&mut self, now_ms: u64) {
-        self.topology = Self::topology_for(&self.members);
+        let members: Vec<AuthorId> = self.members.keys().copied().collect();
+        self.topology = topology_for(&members, self.scope, self.hub);
+        self.hub = self.topology.hub();
         self.codec = negotiate(
             self.members.values().map(|member| member.profiles),
             self.members.values().any(|member| member.state.video),
@@ -318,37 +426,72 @@ impl VoiceCall {
         self.updated_at_ms = now_ms;
     }
 
-    fn topology_for(members: &BTreeMap<AuthorId, VoiceMember>) -> CallTopology {
-        if members.len() <= MESH_LIMIT {
-            return CallTopology::Mesh;
-        }
+    /// Set the elected hub and recompute the topology. Returns whether the
+    /// topology changed.
+    pub fn set_hub(&mut self, hub: Option<AuthorId>, now_ms: u64) -> bool {
+        let old = self.topology.clone();
+        self.hub = hub;
+        self.recompute(now_ms);
+        self.topology != old
+    }
 
-        let ids: Vec<AuthorId> = members.keys().copied().collect();
-        let Some(&root) = ids.first() else {
-            return CallTopology::Mesh;
-        };
-        let parents = ids
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter_map(|(index, &child)| {
-                let parent_index = (index - 1) / 2;
-                ids.get(parent_index).map(|&parent| (child, parent))
-            })
-            .collect();
-        CallTopology::Forwarding { root, parents }
+    pub fn set_scope(&mut self, scope: CallScope, now_ms: u64) {
+        self.scope = scope;
+        self.recompute(now_ms);
+    }
+
+    pub fn set_key_epoch(&mut self, epoch: u32) {
+        self.key_epoch = epoch;
     }
 }
 
 /// Every live voice call in a guild.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct VoicePlane {
     calls: BTreeMap<ChannelId, VoiceCall>,
+    scope: CallScope,
+    hub_policy: HubPolicy,
+}
+
+impl Default for VoicePlane {
+    fn default() -> Self {
+        Self::with_policy(CallScope::Auto, HubPolicy::default())
+    }
 }
 
 impl VoicePlane {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A plane whose calls start with the commune's scope and hub policy.
+    pub fn with_policy(scope: CallScope, hub_policy: HubPolicy) -> Self {
+        Self {
+            calls: BTreeMap::new(),
+            scope,
+            hub_policy,
+        }
+    }
+
+    pub fn scope(&self) -> CallScope {
+        self.scope
+    }
+
+    pub fn hub_policy(&self) -> HubPolicy {
+        self.hub_policy
+    }
+
+    /// Set the elected hub on one call. Returns whether its topology changed.
+    pub fn set_hub(&mut self, channel_id: ChannelId, hub: Option<AuthorId>, now_ms: u64) -> bool {
+        self.calls
+            .get_mut(&channel_id)
+            .is_some_and(|call| call.set_hub(hub, now_ms))
+    }
+
+    pub fn set_key_epoch(&mut self, channel_id: ChannelId, epoch: u32) {
+        if let Some(call) = self.calls.get_mut(&channel_id) {
+            call.set_key_epoch(epoch);
+        }
     }
 
     pub fn apply(
@@ -367,10 +510,12 @@ impl VoicePlane {
                 if state.muted {
                     state.speaking = false;
                 }
+                let scope = self.scope;
+                let hub_policy = self.hub_policy;
                 let call = self
                     .calls
                     .entry(channel_id)
-                    .or_insert_with(|| VoiceCall::new(channel_id, now_ms));
+                    .or_insert_with(|| VoiceCall::new(channel_id, now_ms, scope, hub_policy));
                 match call.members.get_mut(&author) {
                     Some(member) => {
                         member.last_seen_ms = now_ms;
@@ -773,6 +918,61 @@ mod tests {
             }
             assert_eq!(current, *root);
         }
+    }
+
+    #[test]
+    fn a_two_member_call_is_a_direct_pair_even_under_a_star_scope() {
+        let members = [author(1), author(2)];
+        assert_eq!(
+            topology_for(&members, CallScope::Star, Some(author(1))),
+            CallTopology::Mesh,
+            "one direct pair is already the whole call"
+        );
+        assert!(
+            topology_for(&members, CallScope::Auto, None)
+                .hub()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_star_scope_puts_three_members_behind_the_elected_hub() {
+        let members = [author(1), author(2), author(3)];
+        let topology = topology_for(&members, CallScope::Star, Some(author(2)));
+        let CallTopology::Forwarding { root, parents } = &topology else {
+            panic!("star scope must forward");
+        };
+        assert_eq!(*root, author(2));
+        assert_eq!(parents.len(), 2);
+        for child in [author(1), author(3)] {
+            assert_eq!(topology.parent_of(child), Some(author(2)));
+        }
+        assert!(topology.neighbours(author(2)).contains(&author(1)));
+        assert_eq!(topology.hub(), Some(author(2)));
+    }
+
+    #[test]
+    fn a_mesh_scope_never_grows_a_hub_and_auto_waits_for_the_limit() {
+        let members: Vec<AuthorId> = (1..=7).map(author).collect();
+        assert_eq!(
+            topology_for(&members, CallScope::Mesh, Some(author(1))),
+            CallTopology::Mesh
+        );
+        let auto = topology_for(&members, CallScope::Auto, Some(author(4)));
+        assert_eq!(auto.hub(), Some(author(4)));
+    }
+
+    #[test]
+    fn a_hub_outside_the_call_falls_back_to_the_lowest_author() {
+        let members = [author(2), author(3), author(4)];
+        let topology = topology_for(&members, CallScope::Star, Some(author(9)));
+        assert_eq!(topology.hub(), Some(author(2)));
+
+        // The fallback is the minimum author id, not the first element of an
+        // unordered slice.
+        let unsorted = [author(4), author(2), author(3)];
+        let topology = topology_for(&unsorted, CallScope::Star, None);
+        assert_eq!(topology.hub(), Some(author(2)));
     }
 
     #[test]

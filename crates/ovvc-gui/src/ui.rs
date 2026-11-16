@@ -1034,11 +1034,12 @@ fn onboarding(
     });
 }
 
-/// Calls at or below this size are fully connected. Above it the control
-/// topology reports a tree, but the media path still opens a connection to
-/// every peer, so the panel keeps saying `mesh` until the star hub exists.
-/// Mirrors `ovvc_media::MESH_LIMIT` so the panel does not grow a media
-/// dependency to render one number.
+/// Calls at or below this size are fully connected under the automatic scope.
+/// Above it the control plane may report a star, while the media path still
+/// opens a connection to every peer until hub forwarding lands. The panel
+/// shows the signalled topology and says the media path is mesh with
+/// forwarding pending. Mirrors `ovvc_media::MESH_LIMIT` so the panel does not
+/// grow a media dependency to render one number.
 const VOICE_CAPACITY: usize = 6;
 
 /// The voice-channel panel: join/leave, the three local flags, the roster and
@@ -1139,6 +1140,10 @@ fn draw_voice_panel(
     };
 
     let capacity = format!("{}/{}", snapshot.members.len(), VOICE_CAPACITY);
+    let hub = snapshot
+        .hub
+        .map(|author| state.display_name(author))
+        .unwrap_or_else(|| "none".to_string());
     let master = snapshot
         .master
         .map(|author| state.display_name(author))
@@ -1149,11 +1154,18 @@ fn draw_voice_panel(
         .unwrap_or_else(|| "none".to_string());
     ui.label(
         RichText::new(format!(
-            "{capacity}  {}  master {master}  backup {backup}",
-            voice_topology(&snapshot.topology)
+            "{capacity}  {}  hub {hub}  master {master}  backup {backup}  {}  keys e{}",
+            voice_topology(&snapshot.topology),
+            snapshot.hub_policy.trust.name(),
+            snapshot.key_epoch
         ))
         .size(11.0)
         .color(t.muted),
+    );
+    ui.label(
+        RichText::new(voice_media_line(&snapshot.topology))
+            .size(10.0)
+            .color(t.faint),
     );
 
     if joined_here {
@@ -1207,15 +1219,19 @@ fn draw_voice_panel(
     section_header(ui, "members", t);
     for member in &snapshot.members {
         let markers = voice_markers(member.state);
+        let is_hub = snapshot.hub == Some(member.author);
         let is_master = snapshot.master == Some(member.author);
         let is_backup = snapshot.backup == Some(member.author);
         let mut note = markers;
-        if is_master {
+        if is_hub {
+            push_voice_marker(&mut note, "[hub]");
+        } else if is_master {
             push_voice_marker(&mut note, "[master]");
-        } else if is_backup {
+        }
+        if is_backup {
             push_voice_marker(&mut note, "[backup]");
         }
-        let color = if is_master {
+        let color = if is_hub || is_master {
             t.yellow
         } else if member.state.speaking {
             t.bright
@@ -1253,11 +1269,21 @@ fn voice_flag_button(
     )
 }
 
-fn voice_topology(_topology: &ovvc_control::CallTopology) -> &'static str {
-    // Above six members the daemon still opens one PeerConnection per remote
-    // author, so the star hub behind a `Forwarding` topology does not exist
-    // yet. Keep calling the media path what it is until it does.
-    "mesh"
+fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
+    match topology {
+        ovvc_control::CallTopology::Mesh => "mesh",
+        ovvc_control::CallTopology::Forwarding { .. } => "star",
+    }
+}
+
+/// The media path that is actually running, with the forwarding caveat.
+fn voice_media_line(topology: &ovvc_control::CallTopology) -> &'static str {
+    match topology {
+        ovvc_control::CallTopology::Mesh => "media mesh  keys all-pairs",
+        ovvc_control::CallTopology::Forwarding { .. } => {
+            "media mesh (forwarding pending)  keys all-pairs (leaf->hub pending)"
+        }
+    }
 }
 
 /// The media path and connection quality for the VOICE panel. RTT and loss
@@ -3657,16 +3683,26 @@ mod tests {
     }
 
     #[test]
-    fn a_forwarding_topology_is_labelled_mesh_until_the_star_hub_exists() {
+    fn a_forwarding_topology_is_labelled_star_with_a_media_caveat() {
         let root = AuthorId([1; 32]);
         let peer = AuthorId([2; 32]);
+        let forwarding = ovvc_control::CallTopology::Forwarding {
+            root,
+            parents: vec![(peer, root)],
+        };
         assert_eq!(voice_topology(&ovvc_control::CallTopology::Mesh), "mesh");
+        assert_eq!(voice_topology(&forwarding), "star");
+        assert!(
+            voice_media_line(&forwarding).contains("forwarding pending"),
+            "the panel must keep the forwarding caveat"
+        );
+        assert!(
+            voice_media_line(&forwarding).contains("keys all-pairs"),
+            "the panel must state the actual keyring"
+        );
         assert_eq!(
-            voice_topology(&ovvc_control::CallTopology::Forwarding {
-                root,
-                parents: vec![(peer, root)],
-            }),
-            "mesh"
+            voice_media_line(&ovvc_control::CallTopology::Mesh),
+            "media mesh  keys all-pairs"
         );
     }
 }

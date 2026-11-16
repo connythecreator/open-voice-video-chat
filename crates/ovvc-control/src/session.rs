@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ovvc_core::{AuthorId, ChannelId, GuildId};
+use ovvc_core::{AuthorId, ChannelId, GuildId, HubMode, MediaPolicy};
 use ovvc_media::{
     MediaError, VoiceAction, VoiceChange, VoiceMemberState, VoicePlane, VoiceSnapshot, VoiceUpdate,
 };
@@ -83,6 +83,11 @@ pub struct ControlSession {
     pub members: BTreeSet<AuthorId>,
     typing: HashMap<(AuthorId, ChannelId), u64>,
     voice: VoicePlane,
+    media_policy: MediaPolicy,
+    /// The newest media key epoch announced for each call. The media plane
+    /// owns the keyring; the session only records the epoch the members
+    /// published so a snapshot can show it without reaching into the daemon.
+    voice_epochs: HashMap<ChannelId, u32>,
     replay: ReplayGuard,
     rate: RateLimiter,
 }
@@ -94,6 +99,23 @@ impl ControlSession {
         config: ElectionConfig,
         members: impl IntoIterator<Item = AuthorId>,
     ) -> Self {
+        Self::with_policy(
+            guild_id,
+            session_id,
+            config,
+            members,
+            MediaPolicy::standard(),
+        )
+    }
+
+    /// A session whose voice calls use the commune's media policy.
+    pub fn with_policy(
+        guild_id: GuildId,
+        session_id: SessionId,
+        config: ElectionConfig,
+        members: impl IntoIterator<Item = AuthorId>,
+        media_policy: MediaPolicy,
+    ) -> Self {
         Self {
             guild_id,
             session_id,
@@ -103,10 +125,27 @@ impl ControlSession {
             codec: None,
             members: members.into_iter().collect(),
             typing: HashMap::new(),
-            voice: VoicePlane::new(),
+            voice: VoicePlane::with_policy(media_policy.call_scope, media_policy.hub),
+            media_policy,
+            voice_epochs: HashMap::new(),
             replay: ReplayGuard::new(),
             rate: RateLimiter::default(),
         }
+    }
+
+    /// The newest media key epoch seen for `channel_id`, zero when none has
+    /// been announced.
+    pub fn voice_epoch(&self, channel_id: ChannelId) -> u32 {
+        self.voice_epochs.get(&channel_id).copied().unwrap_or(0)
+    }
+
+    /// The number of members in this session's call, for capacity advertising.
+    pub fn voice_call_size(&self) -> usize {
+        self.voice
+            .calls()
+            .map(|call| call.members.len())
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn replace_members(&mut self, members: impl IntoIterator<Item = AuthorId>) {
@@ -433,31 +472,111 @@ impl ControlSession {
             | ControlKind::RtcAnswer { .. }
             | ControlKind::RtcCandidate { .. }
             | ControlKind::RtcBye { .. } => {}
-            // A media key is broadcast to the call, verified and passed on. It
-            // is authenticated by the frame signature, but the session keeps no
-            // key state of its own: the media plane owns the keyring, and a
-            // rejoin starts from a fresh epoch rather than a remembered key.
-            ControlKind::VoiceKey { .. } => {}
+            // A media key is broadcast to the call, verified and passed on.
+            // The media plane owns the keyring; the session records only the
+            // newest announced epoch so every snapshot can show it. A rejoin
+            // starts from a fresh epoch rather than a remembered key.
+            ControlKind::VoiceKey {
+                channel_id, epoch, ..
+            } => {
+                let advanced = {
+                    let current = self.voice_epochs.entry(*channel_id).or_insert(0);
+                    if *epoch > *current {
+                        *current = *epoch;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if advanced {
+                    self.voice.set_key_epoch(*channel_id, *epoch);
+                    if let Some(update) = self.voice_media_update(*channel_id) {
+                        effects.push(SessionEffect::Voice(update));
+                    }
+                }
+            }
             // A sync request changes no session state, and it is deliberately
             // accepted from a guild member outside this call: that member is
             // the one whose local roster is missing the rest of the call, so
             // refusing it would preserve the divergence it exists to repair.
             ControlKind::VoiceSyncRequest { .. } => {}
         }
+        // The election may have moved after a claim, heartbeat or membership
+        // change. Move each call onto the new hub and tell frontends when the
+        // signalled topology changed.
+        let live: BTreeSet<ChannelId> = self.voice.calls().map(|call| call.channel_id).collect();
+        self.voice_epochs
+            .retain(|channel, _| live.contains(channel));
+        for update in self.sync_voice_hubs(now_ms) {
+            effects.push(SessionEffect::Voice(update));
+        }
         Ok(effects)
     }
 
-    /// Fill the elected coordinator fields on a voice snapshot. The media
-    /// plane has no knowledge of the control election, and every consumer
-    /// expects a self-contained snapshot.
+    /// Fill the elected coordinator and media fields on a voice snapshot.
+    /// The media plane has no knowledge of the control election, and every
+    /// consumer expects a self-contained snapshot.
     fn stamp_voice(&self, mut update: VoiceUpdate) -> VoiceUpdate {
+        self.stamp_snapshot(&mut update.snapshot);
+        update
+    }
+
+    fn stamp_snapshot(&self, snapshot: &mut VoiceSnapshot) {
         let view = self.election.view();
-        update.snapshot.set_coordinators(
-            view.master.as_ref().map(|candidate| candidate.author),
+        let elected_hub = view.master.as_ref().map(|candidate| candidate.author);
+        let hub = match self.media_policy.hub.mode {
+            HubMode::None => None,
+            HubMode::Elected | HubMode::Server => elected_hub,
+        };
+        snapshot.set_coordinators(
+            elected_hub,
             view.backup.as_ref().map(|candidate| candidate.author),
             view.term,
         );
-        update
+        snapshot.apply_hub(
+            self.media_policy.call_scope,
+            self.media_policy.hub,
+            hub,
+            self.voice_epoch(snapshot.channel_id),
+        );
+    }
+
+    /// Move every call's signalled topology onto the current elected hub.
+    ///
+    /// Returns one `MediaChanged` update per call whose topology changed. The
+    /// media path itself is still the interim all-pairs path in this phase;
+    /// this keeps the control plane's hub and topology honest and gives every
+    /// frontend a snapshot it can render.
+    fn sync_voice_hubs(&mut self, now_ms: u64) -> Vec<VoiceUpdate> {
+        let hub = self.election.master().map(|candidate| candidate.author);
+        let mut updates = Vec::new();
+        let channels: Vec<ChannelId> = self.voice.calls().map(|call| call.channel_id).collect();
+        for channel_id in channels {
+            let changed = self.voice.set_hub(channel_id, hub, now_ms);
+            if changed && let Some(snapshot) = self.voice.snapshot(channel_id) {
+                updates.push(VoiceUpdate {
+                    channel_id,
+                    change: VoiceChange::MediaChanged,
+                    snapshot: self.stamp_voice_snapshot(snapshot),
+                });
+            }
+        }
+        updates
+    }
+
+    fn stamp_voice_snapshot(&self, mut snapshot: VoiceSnapshot) -> VoiceSnapshot {
+        self.stamp_snapshot(&mut snapshot);
+        snapshot
+    }
+
+    /// Emit a media update for `channel_id` if the call is live.
+    fn voice_media_update(&self, channel_id: ChannelId) -> Option<VoiceUpdate> {
+        let snapshot = self.voice.snapshot(channel_id)?;
+        Some(VoiceUpdate {
+            channel_id,
+            change: VoiceChange::MediaChanged,
+            snapshot: self.stamp_voice_snapshot(snapshot),
+        })
     }
 
     /// Expire leases and typing markers. Returns the visible changes.
@@ -506,6 +625,12 @@ impl ControlSession {
             }
             effects.push(SessionEffect::Voice(self.stamp_voice(update)));
         }
+        let live: BTreeSet<ChannelId> = self.voice.calls().map(|call| call.channel_id).collect();
+        self.voice_epochs
+            .retain(|channel, _| live.contains(channel));
+        for update in self.sync_voice_hubs(now_ms) {
+            effects.push(SessionEffect::Voice(update));
+        }
         effects
     }
 
@@ -523,6 +648,12 @@ impl ControlSession {
                 .into_iter()
                 .map(|update| SessionEffect::Voice(self.stamp_voice(update))),
         );
+        let live: BTreeSet<ChannelId> = self.voice.calls().map(|call| call.channel_id).collect();
+        self.voice_epochs
+            .retain(|channel, _| live.contains(channel));
+        for update in self.sync_voice_hubs(now_ms) {
+            effects.push(SessionEffect::Voice(update));
+        }
         effects
     }
 
@@ -531,15 +662,7 @@ impl ControlSession {
         let voice = self
             .voice
             .calls()
-            .map(|call| {
-                let mut snapshot = call.snapshot();
-                snapshot.set_coordinators(
-                    election.master.as_ref().map(|candidate| candidate.author),
-                    election.backup.as_ref().map(|candidate| candidate.author),
-                    election.term,
-                );
-                snapshot
-            })
+            .map(|call| self.stamp_voice_snapshot(call.snapshot()))
             .collect();
         ControlSnapshot {
             guild_id: self.guild_id,
@@ -744,6 +867,84 @@ mod tests {
             identities.iter().map(Identity::author_id),
         );
         (session, guild, session_id)
+    }
+
+    fn voice_session_with_policy(
+        identities: &[Identity],
+        channel: ChannelId,
+        media_policy: MediaPolicy,
+    ) -> (ControlSession, GuildId, SessionId) {
+        let guild = voice_guild();
+        let session_id = SessionId::for_voice_channel(guild, channel);
+        let session = ControlSession::with_policy(
+            guild,
+            session_id,
+            ElectionConfig::default(),
+            identities.iter().map(Identity::author_id),
+            media_policy,
+        );
+        (session, guild, session_id)
+    }
+
+    #[test]
+    fn a_star_scope_exposes_the_elected_hub_and_backup() {
+        let channel = voice_channel();
+        let identities = voice_members(3);
+        let mut media = MediaPolicy::standard();
+        media.call_scope = ovvc_core::CallScope::Star;
+        media.hub = ovvc_core::HubPolicy::elected();
+        let (mut session, guild, session_id) =
+            voice_session_with_policy(&identities, channel, media);
+        let now = 1_000;
+
+        for (index, identity) in identities.iter().enumerate() {
+            let nonce = index as u64 * 10 + 1;
+            session
+                .apply(
+                    &sign_voice(identity, guild, session_id, voice_join(channel), nonce, now),
+                    now,
+                )
+                .unwrap();
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        ControlKind::Claim {
+                            priority: Priority::local(),
+                        },
+                        nonce + 1,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+        }
+
+        let snapshot = session.snapshot(now);
+        let call = &snapshot.voice[0];
+        assert_eq!(call.scope, ovvc_core::CallScope::Star);
+        assert_eq!(call.hub_policy.mode, ovvc_core::HubMode::Elected);
+        assert_eq!(call.members.len(), 3);
+        let master = snapshot.election.master.as_ref().expect("a master").author;
+        assert_eq!(call.hub, Some(master), "the elected master is the hub");
+        assert_eq!(call.topology.hub(), Some(master));
+        assert!(
+            call.topology.is_star(),
+            "three members under a star scope must forward"
+        );
+        let backup = snapshot.election.backup.as_ref().expect("a backup").author;
+        assert_ne!(backup, master);
+        for member in &call.members {
+            if member.author != master {
+                assert_eq!(
+                    call.topology.parent_of(member.author),
+                    Some(master),
+                    "every leaf talks only to the hub"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1052,6 +1253,14 @@ mod tests {
         assert!(matches!(
             old.verify(),
             Err(ControlError::UnsupportedVersion(4))
+        ));
+
+        // The version 6 bump fences out version 5, whose `Priority` lacks the
+        // capacity, health and reachability fields.
+        old.version = 5;
+        assert!(matches!(
+            old.verify(),
+            Err(ControlError::UnsupportedVersion(5))
         ));
     }
 
@@ -1528,12 +1737,12 @@ mod tests {
     }
 
     #[test]
-    fn a_call_member_can_publish_a_media_key_without_changing_session_state() {
+    fn a_call_member_can_publish_a_media_key_without_storing_it() {
         let now = 14_000;
         let (mut session, guild, session_id, channel, identities) =
             call_members_in_a_voice_session(2, now);
         let alice = &identities[0];
-        let before = session.snapshot(now);
+        assert_eq!(session.voice_epoch(channel), 0);
 
         let effects = session
             .apply(
@@ -1541,12 +1750,23 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert!(effects.is_empty(), "a media key changes no session state");
-        assert_eq!(
-            session.snapshot(now),
-            before,
-            "the session must not store the key"
-        );
+        // The key itself is not stored, but the announced epoch is recorded so
+        // a snapshot can show it, and the media change is a visible update.
+        assert_eq!(effects.len(), 1, "the epoch change is a media update");
+        let SessionEffect::Voice(update) = &effects[0] else {
+            panic!("expected a voice update, got {:?}", effects[0]);
+        };
+        assert_eq!(update.change, VoiceChange::MediaChanged);
+        assert_eq!(update.snapshot.key_epoch, 1);
+        assert_eq!(session.voice_epoch(channel), 1);
+
+        let older = session
+            .apply(
+                &sign_voice(alice, guild, session_id, voice_key(channel, 1), 401, now),
+                now,
+            )
+            .unwrap();
+        assert!(older.is_empty(), "an older epoch is not a new update");
     }
 
     #[test]

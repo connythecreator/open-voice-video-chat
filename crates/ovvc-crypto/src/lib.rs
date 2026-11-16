@@ -42,12 +42,14 @@ mod error;
 mod keyring;
 mod keys;
 mod replay;
+mod topology;
 
 pub use cipher::MediaCipher;
 pub use error::{CryptoError, Result};
 pub use keyring::MediaKeyring;
 pub use keys::{MediaKeypair, PairwiseKeys, derive_pairwise};
 pub use replay::{REPLAY_WINDOW_BITS, ReplayWindow};
+pub use topology::KeyTopology;
 
 /// Version of the media key schedule and wire format.
 pub const MEDIA_KEY_VERSION: u8 = 1;

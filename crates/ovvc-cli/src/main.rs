@@ -2332,16 +2332,45 @@ fn voice_set_flag(
     Ok(client.set_voice_state(guild_id, channel_id, state)?)
 }
 
-/// The topology the media path actually runs.
+/// The signalled call topology.
 ///
-/// The daemon computes a `Forwarding` tree above `MESH_LIMIT = 6`, but
-/// `reconcile_rtc` still opens one peer connection per remote author and the
-/// libp2p path seals one packet per author, and no production code reads
-/// `neighbours` or `parent_of`. The GUI and TUI already say `mesh` until the
-/// star hub exists, and the CLI must not claim a topology the media path never
-/// implements.
-fn voice_topology_label(_topology: &CallTopology) -> &'static str {
-    "mesh"
+/// The control plane elects a hub and reports a flat star above two members.
+/// The interim media path still opens one connection per author, so the
+/// snapshot also carries `hub_policy` and `key_epoch`; full hub forwarding is
+/// the next media increment and is documented in `HUB-FORWARDING.local.md`.
+fn voice_topology_label(topology: &CallTopology) -> &'static str {
+    match topology {
+        CallTopology::Mesh => "mesh",
+        CallTopology::Forwarding { .. } => "star",
+    }
+}
+
+/// The media path that is actually running, with the keyring truth.
+fn voice_media_label(topology: &CallTopology) -> &'static str {
+    match topology {
+        CallTopology::Mesh => "media path: mesh  keys all-pairs",
+        CallTopology::Forwarding { .. } => {
+            "media path: mesh (hub forwarding pending)  keys all-pairs (leaf->hub pending)"
+        }
+    }
+}
+
+/// The one coordinator marker for a member, if any.
+fn voice_role_marker(
+    hub: Option<AuthorId>,
+    master: Option<AuthorId>,
+    backup: Option<AuthorId>,
+    author: AuthorId,
+) -> Option<&'static str> {
+    if hub == Some(author) {
+        Some("[hub]")
+    } else if master == Some(author) {
+        Some("[master]")
+    } else if backup == Some(author) {
+        Some("[backup]")
+    } else {
+        None
+    }
 }
 
 /// Print one call: header, coordinators, then every member with markers.
@@ -2364,16 +2393,23 @@ fn print_voice_snapshot(
         topology
     );
     outln!(
-        "master {}  backup {}",
+        "hub {}  master {}  backup {}  trust {}  keys e{}",
+        voice_author_name(&names, snapshot.hub),
         voice_author_name(&names, snapshot.master),
-        voice_author_name(&names, snapshot.backup)
+        voice_author_name(&names, snapshot.backup),
+        snapshot.hub_policy.trust.name(),
+        snapshot.key_epoch
     );
+    outln!("{}", voice_media_label(&snapshot.topology));
     for member in &snapshot.members {
         let mut markers = voice_member_markers(member);
-        if snapshot.master == Some(member.author) {
-            push_marker(&mut markers, "[master]");
-        } else if snapshot.backup == Some(member.author) {
-            push_marker(&mut markers, "[backup]");
+        if let Some(marker) = voice_role_marker(
+            snapshot.hub,
+            snapshot.master,
+            snapshot.backup,
+            member.author,
+        ) {
+            push_marker(&mut markers, marker);
         }
         let name = names
             .get(&member.author)
@@ -3236,17 +3272,53 @@ mod tests {
     }
 
     #[test]
-    fn a_call_above_six_members_is_labelled_mesh_not_forwarding() {
-        // Seven members: the root plus six children, which is the shape the
-        // daemon computes above MESH_LIMIT. The media path still opens one
-        // connection per peer, so the printed label must stay mesh.
+    fn a_forwarding_topology_is_labelled_star_and_a_mesh_stays_mesh() {
+        // Seven members: the elected hub plus six leaves, which is the shape
+        // the control plane now derives above MESH_LIMIT.
         let root = Identity::from_seed([11u8; 32]).author_id();
         let parents = (2u8..=7)
             .map(|seed| (Identity::from_seed([seed; 32]).author_id(), root))
             .collect();
         let forwarding = CallTopology::Forwarding { root, parents };
-        assert_eq!(voice_topology_label(&forwarding), "mesh");
+        assert_eq!(voice_topology_label(&forwarding), "star");
         assert_eq!(voice_topology_label(&CallTopology::Mesh), "mesh");
+        assert!(
+            voice_media_label(&forwarding).contains("forwarding pending"),
+            "the CLI must keep the forwarding caveat"
+        );
+        assert!(
+            voice_media_label(&forwarding).contains("keys all-pairs"),
+            "the CLI must state the actual keyring"
+        );
+        assert_eq!(
+            voice_media_label(&CallTopology::Mesh),
+            "media path: mesh  keys all-pairs"
+        );
+    }
+
+    #[test]
+    fn voice_roles_mark_hub_master_and_backup() {
+        let hub = Identity::from_seed([1u8; 32]).author_id();
+        let backup = Identity::from_seed([2u8; 32]).author_id();
+        let member = Identity::from_seed([3u8; 32]).author_id();
+
+        assert_eq!(
+            voice_role_marker(Some(hub), Some(hub), Some(backup), hub),
+            Some("[hub]")
+        );
+        assert_eq!(
+            voice_role_marker(None, Some(member), Some(backup), member),
+            Some("[master]"),
+            "a mesh or direct call still marks its coordinator"
+        );
+        assert_eq!(
+            voice_role_marker(Some(hub), Some(hub), Some(backup), backup),
+            Some("[backup]")
+        );
+        assert_eq!(
+            voice_role_marker(Some(hub), Some(hub), Some(backup), member),
+            None
+        );
     }
 
     #[test]
