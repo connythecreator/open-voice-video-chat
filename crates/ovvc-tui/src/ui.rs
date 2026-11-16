@@ -15,7 +15,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use crate::app::{App, Focus, Overlay, Screen, Step};
+use crate::app::{App, DetailLevel, Focus, Overlay, Screen, SettingsTab, Step};
 use crate::history::{anchored_scroll_back, badge};
 use crate::theme::{self, Palette};
 
@@ -43,9 +43,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.screen {
         Screen::Onboarding => draw_onboarding(frame, app),
         Screen::Chat => draw_chat(frame, app),
+        Screen::Settings => draw_settings(frame, app),
+        Screen::Setup => draw_setup(frame, app),
+        Screen::NetworkMap => draw_network_map(frame, app),
+        Screen::Diagnostics => draw_diagnostics(frame, app),
     }
 
-    if let Some(overlay) = &app.overlay {
+    if matches!(app.screen, Screen::Onboarding | Screen::Chat)
+        && let Some(overlay) = &app.overlay
+    {
         draw_overlay(frame, overlay);
     }
 }
@@ -74,13 +80,15 @@ fn draw_chat(frame: &mut Frame, app: &mut App) {
     let columns = Layout::horizontal([
         Constraint::Length(26),
         Constraint::Min(30),
-        Constraint::Length(if show_members { 22 } else { 0 }),
+        Constraint::Length(if show_members { 22 } else { 4 }),
     ])
     .split(body);
 
     draw_channel_sidebar(frame, app, columns[0], t);
     if show_members {
         draw_members(frame, app, columns[2], t);
+    } else {
+        draw_members_collapsed(frame, app, columns[2], t);
     }
 
     let typing = app
@@ -104,41 +112,20 @@ fn draw_chat(frame: &mut Frame, app: &mut App) {
     draw_status(frame, app, status, t);
 }
 
-fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
+fn draw_top_bar(frame: &mut Frame, _app: &App, area: Rect, t: &Palette) {
     // A healthy daemon needs no badge. Only an unavailable one is named, so
     // the bar does not spend space stating that things are working.
-    let mut left_spans = vec![Span::styled(
-        " ovvc",
-        Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
-    )];
-    if !app.daemon_online {
-        left_spans.push(Span::styled(" // ", Style::new().fg(t.faint)));
-        left_spans.push(Span::styled("daemon:offline", Style::new().fg(t.red)));
-    }
-    let left = Line::from(left_spans);
-    let right = Line::from(vec![
+    // The brand keeps its `//` at every connection state. `[members]` and
+    // `[config]` moved to the member rail as `[M]` and `[T]`, and a daemon
+    // problem is named once in the status bar.
+    let left = Line::from(vec![
         Span::styled(
-            "[members]",
-            if app.show_members {
-                Style::new().fg(t.select_fg).bg(t.accent_dim)
-            } else {
-                Style::new().fg(t.muted)
-            },
+            " ovvc",
+            Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" "),
-        Span::styled("[config]", Style::new().fg(t.muted)),
-        Span::raw(" "),
+        Span::styled(" // ", Style::new().fg(t.faint)),
     ]);
-
-    let [left_area, right_area] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(20)]).areas(area);
-    frame.render_widget(Paragraph::new(left).style(surface(t.panel)), left_area);
-    frame.render_widget(
-        Paragraph::new(right)
-            .alignment(Alignment::Right)
-            .style(surface(t.panel)),
-        right_area,
-    );
+    frame.render_widget(Paragraph::new(left).style(surface(t.panel)), area);
 }
 
 fn draw_guild_tabs(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
@@ -187,8 +174,7 @@ fn draw_channel_sidebar(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
         .style(surface(t.panel));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let [content, footer] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
+    let content = inner;
     let width = content.width as usize;
 
     let direct = app.current_direct();
@@ -206,13 +192,9 @@ fn draw_channel_sidebar(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
             " direct conversation",
             Style::new().fg(t.faint),
         )));
-    } else {
-        lines.push(Line::from(vec![
-            Span::styled(" [invite]", muted(t)),
-            Span::raw(" "),
-            Span::styled("[join]", muted(t)),
-        ]));
     }
+    // Invite and join no longer sit under the commune name. The guild tab and
+    // the dialogs keep both actions.
     lines.push(Line::raw(""));
     lines.push(section_header(width, "channels", t));
 
@@ -306,32 +288,100 @@ fn draw_channel_sidebar(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
     }
 
     frame.render_widget(Paragraph::new(lines).style(surface(t.panel)), content);
+}
 
+fn draw_members_collapsed(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::new().fg(t.border))
+        .style(surface(t.panel));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled("[M]", muted(t))),
+            Line::from(Span::styled(
+                app.members.len().to_string(),
+                faint(t),
+            )),
+        ])
+        .style(surface(t.panel)),
+        inner,
+    );
+}
+
+/// The compact current-user card. It owns identity and self presence only.
+fn current_user_card_lines(app: &App, width: usize, t: &Palette) -> Vec<Line<'static>> {
+    let border = Style::new().fg(t.border);
+    let inner = width.saturating_sub(2);
+    let title = " current user ";
+    let top = format!(
+        "+{}{}+",
+        title,
+        "-".repeat(inner.saturating_sub(title.chars().count()))
+    );
     let name = if app.profile.is_empty() {
         "anonymous".to_string()
     } else {
         app.profile.clone()
     };
-    let footer_lines = vec![
-        Line::from(Span::styled(format!(" @{name}"), Style::new().fg(t.bright))),
+    let initial = name
+        .chars()
+        .find(|character| character.is_alphanumeric())
+        .map(|character| character.to_ascii_uppercase())
+        .unwrap_or('?');
+    let content_width = width.saturating_sub(4);
+    let left = clamp(format!("[{initial}] {name}"), content_width.saturating_sub(4));
+    let pad = content_width
+        .saturating_sub(left.chars().count() + 3)
+        .max(1);
+    let mut lines = vec![
+        Line::from(Span::styled(top, border)),
         Line::from(Span::styled(
-            if app.daemon_online {
-                format!(
-                    " {} {}",
-                    theme::presence_glyph(app.own_presence),
-                    presence_name(app.own_presence)
-                )
-            } else {
-                " offline".to_string()
-            },
-            Style::new().fg(if app.daemon_online {
-                t.presence_color(app.own_presence)
-            } else {
-                t.red
-            }),
+            format!("| {left}{}[T] |", " ".repeat(pad)),
+            Style::new().fg(t.text),
         )),
     ];
-    frame.render_widget(Paragraph::new(footer_lines).style(surface(t.panel)), footer);
+    let presence = if app.daemon_online {
+        format!(
+            "{} {}",
+            theme::presence_glyph(app.own_presence),
+            presence_name(app.own_presence)
+        )
+    } else {
+        format!(
+            "{} offline  ! daemon",
+            theme::presence_glyph(ovvc_control::PresenceStatus::Offline)
+        )
+    };
+    let color = if app.daemon_online {
+        t.presence_color(app.own_presence)
+    } else {
+        t.red
+    };
+    let presence = clamp(presence, content_width);
+    let pad = content_width.saturating_sub(presence.chars().count());
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("| {presence}{} |", " ".repeat(pad)),
+            Style::new().fg(color),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!("+{}+", "-".repeat(inner)),
+        border,
+    )));
+    lines
+}
+
+fn strip_roles(markers: &str) -> String {
+    markers
+        .replace("[hub]", "")
+        .replace("[master]", "")
+        .replace("[backup]", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn draw_members(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
@@ -341,43 +391,108 @@ fn draw_members(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
         .style(surface(t.panel));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let width = inner.width as usize;
+
+    // The current-user card sits at the top of the rail, where the sidebar's
+    // bottom-left identity used to be.
+    let mut lines = current_user_card_lines(app, width, t);
 
     // A selected voice channel with a live call shows the call roster instead
     // of the guild roster; selecting a text channel keeps the panel it had.
     if let Some(roster) = app.voice_roster() {
-        let width = inner.width as usize;
-        let mut lines = vec![section_header(
-            width,
-            &format!("call {}", roster.capacity),
-            t,
-        )];
-        lines.push(Line::from(Span::styled(
-            format!(" {}", roster.topology),
-            faint(t),
-        )));
-        lines.push(Line::from(Span::styled(
-            format!(" {}", roster.media),
-            faint(t),
-        )));
-        lines.push(Line::from(Span::styled(
-            format!(" {}", roster.hub),
-            faint(t),
-        )));
+        lines.push(section_header(width, &format!("call {}", roster.capacity), t));
+        if app.detail_level == DetailLevel::Expert {
+            // One expert connection block owns topology, roles, audio, link
+            // and E2EE. The roster rows show flags only.
+            lines.push(Line::from(Span::styled(
+                format!(" {}", roster.topology),
+                faint(t),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!(" {}", roster.media),
+                faint(t),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!(" {}", roster.hub),
+                faint(t),
+            )));
+            if let Some(audio) = &app.voice.audio {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " audio: backend={} peers={} latency={}ms xruns={}",
+                        audio.backend, audio.peers, audio.latency_ms, audio.xruns
+                    ),
+                    faint(t),
+                )));
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " link: {} rtt={}ms lost={} {}",
+                        audio.transport,
+                        audio.rtt_ms,
+                        audio.packets_lost,
+                        if audio.relayed { "relayed" } else { "direct" }
+                    ),
+                    faint(t),
+                )));
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " e2ee: {} epoch={} · trust signed",
+                        if audio.e2ee && audio.epoch > 0 {
+                            "active"
+                        } else {
+                            "none"
+                        },
+                        audio.epoch
+                    ),
+                    if audio.e2ee && audio.epoch > 0 {
+                        Style::new().fg(t.green)
+                    } else {
+                        Style::new().fg(t.red)
+                    },
+                )));
+            }
+        } else {
+            // Simple and advanced keep the link and a compact security state,
+            // and hide the raw roles and audio counters.
+            if let Some(audio) = &app.voice.audio {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " link: {} rtt={}ms lost={} {}",
+                        audio.transport,
+                        audio.rtt_ms,
+                        audio.packets_lost,
+                        if audio.relayed { "relayed" } else { "direct" }
+                    ),
+                    faint(t),
+                )));
+                lines.push(Line::from(Span::styled(
+                    if audio.e2ee && audio.epoch > 0 {
+                        " e2ee: active".to_string()
+                    } else {
+                        " ! e2ee: no media key".to_string()
+                    },
+                    if audio.e2ee && audio.epoch > 0 {
+                        Style::new().fg(t.green)
+                    } else {
+                        Style::new().fg(t.red)
+                    },
+                )));
+            }
+        }
         if roster.rows.is_empty() {
             lines.push(Line::from(Span::styled(" -- empty --", faint(t))));
         }
         for row in &roster.rows {
-            let color = if row.master {
-                t.yellow
-            } else if row.speaking {
-                t.bright
+            let markers = if app.detail_level == DetailLevel::Expert {
+                row.markers.clone()
             } else {
-                t.text
+                strip_roles(&row.markers)
             };
+            let color = if row.speaking { t.bright } else { t.text };
             let mut spans = vec![Span::raw(" ")];
-            if !row.markers.is_empty() {
+            if !markers.is_empty() {
                 spans.push(Span::styled(
-                    format!("{} ", row.markers),
+                    format!("{markers} "),
                     Style::new().fg(if row.speaking { t.bright } else { t.faint }),
                 ));
             }
@@ -396,11 +511,15 @@ fn draw_members(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
         return;
     }
 
-    let mut lines = vec![section_header(
-        inner.width as usize,
-        &format!("members {}", app.members.len()),
-        t,
-    )];
+    let header = if app.current_direct().is_some() {
+        "direct message".to_string()
+    } else {
+        format!("members {}", app.members.len())
+    };
+    lines.push(Line::from(vec![
+        Span::styled(" [M] ", muted(t)),
+        Span::styled(header, muted(t)),
+    ]));
     for member in &app.members {
         let status = app.presence_for(member.author);
         let color = if status == ovvc_control::PresenceStatus::Offline {
@@ -419,6 +538,33 @@ fn draw_members(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
             Span::styled(name, Style::new().fg(color)),
         ]));
     }
+
+    if app.detail_level == DetailLevel::Expert {
+        lines.push(Line::raw(""));
+        lines.push(section_header(width, "connection", t));
+        let epoch = app
+            .voice
+            .audio
+            .as_ref()
+            .map(|audio| audio.epoch)
+            .filter(|epoch| *epoch > 0)
+            .map(|epoch| format!("key epoch {epoch}"))
+            .unwrap_or_else(|| "key epoch -".to_string());
+        lines.push(Line::from(Span::styled(
+            format!(" trust signed · {epoch}"),
+            faint(t),
+        )));
+        let transport = if app.online_guild.is_some() {
+            "direct"
+        } else {
+            "-"
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" transport {transport}"),
+            faint(t),
+        )));
+    }
+
     frame.render_widget(
         Paragraph::new(lines)
             .style(surface(t.panel))
@@ -471,14 +617,8 @@ fn draw_channel_header(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
     } else {
         spans.push(Span::styled("# welcome", faint(t)));
     }
-    let online = app
-        .members
-        .iter()
-        .filter(|member| app.presence_for(member.author) != ovvc_control::PresenceStatus::Offline)
-        .count();
-    if online > 1 {
-        spans.push(Span::styled(format!("  // {online} online"), muted(t)));
-    }
+    // The member list owns the participant count. The channel header does not
+    // repeat it.
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(surface(t.chat)),
         left,
@@ -715,7 +855,14 @@ fn message_lines(app: &App, width: usize) -> Rendered {
                     }
                     lines.push(Line::from(spans));
                 }
-                lines.push(Line::raw(""));
+                // The control row is reserved for every message, so showing
+                // the reply controls for the selected target does not reflow
+                // the transcript.
+                if let Ok(id) = event.id() {
+                    lines.push(control_line(app, id, t));
+                } else {
+                    lines.push(Line::raw(""));
+                }
             }
             ovvc_client::TimelineEntry::Deleted { event } => {
                 let day = format_date(event.body.timestamp);
@@ -745,7 +892,11 @@ fn message_lines(app: &App, width: usize) -> Rendered {
                     "  [message deleted]",
                     Style::new().fg(t.faint).add_modifier(Modifier::ITALIC),
                 )));
-                lines.push(Line::raw(""));
+                if let Ok(id) = event.id() {
+                    lines.push(control_line(app, id, t));
+                } else {
+                    lines.push(Line::raw(""));
+                }
             }
             ovvc_client::TimelineEntry::Other(event) => {
                 let day = format_date(event.body.timestamp);
@@ -834,6 +985,20 @@ fn message_header(
     spans.push(Span::raw(" ".repeat(pad)));
     spans.push(Span::styled(stamp, muted(t)));
     Line::from(spans)
+}
+
+/// One reserved row under every message. The controls appear only for the
+/// current reply target, but the row is always present so the transcript does
+/// not jump when the target changes.
+fn control_line(app: &App, id: ovvc_client::EventId, t: &Palette) -> Line<'static> {
+    if app.reply.as_ref().is_some_and(|reply| reply.target == id) {
+        Line::from(Span::styled(
+            "  [ reply ] [ react ] [ more ]",
+            muted(t),
+        ))
+    } else {
+        Line::raw("")
+    }
 }
 
 fn system_line(text: String, t: &Palette) -> Line<'static> {
@@ -925,13 +1090,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
     }
 
     let status_area = rows[row];
-    let [left, right] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(24)]).areas(status_area);
-    let identity = if app.profile.is_empty() {
-        "anonymous".to_string()
-    } else {
-        app.profile.clone()
-    };
+    let left = status_area;
 
     let (place, place_color) = match app.current_guild() {
         Some(guild) => match app.direct_peer_name(guild.id) {
@@ -958,6 +1117,22 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
         left_spans.push(Span::styled(format!(" {label} "), muted(t)));
         left_spans.push(Span::styled("|", Style::new().fg(t.border)));
     }
+    // The status line is the single home for global online and peer state.
+    let online = app.daemon_online && app.online_guild.is_some();
+    left_spans.push(Span::styled(
+        format!(" {} ", if online { "net:online" } else { "net:offline" }),
+        Style::new().fg(if online { t.green } else { t.red }),
+    ));
+    if !app.daemon_online {
+        left_spans.push(Span::styled(" ! daemon ", Style::new().fg(t.red)));
+    }
+    if online {
+        left_spans.push(Span::styled(
+            format!("{} peers ", app.online_peers.len()),
+            muted(t),
+        ));
+    }
+    left_spans.push(Span::styled("|", Style::new().fg(t.border)));
     left_spans.push(Span::styled(place, Style::new().fg(place_color)));
     left_spans.push(Span::styled("|", Style::new().fg(t.border)));
     left_spans.push(Span::styled(
@@ -983,24 +1158,6 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
         left,
     );
 
-    let mut right_spans = vec![Span::styled(
-        format!("@{identity} "),
-        Style::new().fg(t.faint),
-    )];
-    if let Some(version) = &app.daemon_version {
-        right_spans.push(Span::styled("|", Style::new().fg(t.border)));
-        right_spans.push(Span::styled(
-            format!(" daemon {version} "),
-            Style::new().fg(t.faint),
-        ));
-    }
-    let right_line = Line::from(right_spans);
-    frame.render_widget(
-        Paragraph::new(right_line)
-            .alignment(Alignment::Right)
-            .style(surface(t.panel)),
-        right,
-    );
 }
 
 fn draw_composer(
@@ -1368,6 +1525,614 @@ fn draw_overlay(frame: &mut Frame, overlay: &Overlay) {
             .style(surface(t.panel))
             .wrap(Wrap { trim: false }),
         inner,
+    );
+}
+
+// --- full-page views ---------------------------------------------------
+
+fn page_lines(header: &str, t: &Palette) -> Vec<Line<'static>> {
+    vec![Line::from(vec![
+        Span::styled(format!(" {header}"), Style::new().fg(t.bright).add_modifier(Modifier::BOLD)),
+        Span::styled("   [x]", muted(t)),
+    ])]
+}
+
+fn draw_full_page(frame: &mut Frame, app: &App, title: &str, body: Vec<Line<'static>>, footer: &str) {
+    let t = theme::palette();
+    let area = frame.area();
+    frame.render_widget(Block::default().style(surface(t.bg)), area);
+    let [header, rule, content, foot] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(4),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let mut header_lines = page_lines(title, &t);
+    if !app.status.is_empty() {
+        header_lines[0].spans.push(Span::styled(
+            format!("   {}", app.status),
+            muted(&t),
+        ));
+    }
+    frame.render_widget(Paragraph::new(header_lines).style(surface(t.panel)), header);
+    frame.render_widget(
+        Paragraph::new("─".repeat(rule.width as usize))
+            .style(Style::new().fg(t.border).bg(t.bg)),
+        rule,
+    );
+    frame.render_widget(
+        Paragraph::new(body).style(surface(t.panel)).wrap(Wrap { trim: false }),
+        content,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(format!(" {footer}"), muted(&t))))
+            .style(surface(t.bg)),
+        foot,
+    );
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+fn settings_body(app: &App, t: &Palette) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled("detail level: ", muted(t)),
+            Span::styled(format!("[ {} ]", app.detail_level.label()), Style::new().fg(t.select_fg).bg(t.select_bg)),
+            Span::styled("  advanced   expert", muted(t)),
+        ]),
+        Line::raw(""),
+    ];
+    let add = |lines: &mut Vec<Line<'static>>, text: String| {
+        lines.push(Line::from(Span::styled(format!(" {text}"), Style::new().fg(t.text))));
+    };
+    match app.settings_tab {
+        SettingsTab::User => {
+            let name = if app.profile.is_empty() { "anonymous" } else { &app.profile };
+            add(&mut lines, format!("avatar          [C]  [ change ]"));
+            add(&mut lines, format!("display name    [ {name} ]"));
+            add(&mut lines, "bio             [ set from /profile ]".to_string());
+            add(
+                &mut lines,
+                format!(
+                    "presence        {} {}",
+                    theme::presence_glyph(app.own_presence),
+                    presence_name(app.own_presence)
+                ),
+            );
+            if app.detail_level >= DetailLevel::Advanced {
+                add(
+                    &mut lines,
+                    format!(
+                        "connection      net:{} · {} peers · direct",
+                        if app.online_guild.is_some() && app.daemon_online {
+                            "online"
+                        } else {
+                            "offline"
+                        },
+                        app.online_peers.len()
+                    ),
+                );
+                add(&mut lines, "theme           open /settings preferences".to_string());
+                add(
+                    &mut lines,
+                    format!(
+                        "notifications   desktop {} · dnd {}",
+                        on_off(app.notifications.desktop),
+                        on_off(app.notifications.dnd)
+                    ),
+                );
+            }
+            if app.detail_level == DetailLevel::Expert {
+                let epoch = app
+                    .voice
+                    .audio
+                    .as_ref()
+                    .map(|audio| audio.epoch)
+                    .filter(|epoch| *epoch > 0)
+                    .map(|epoch| epoch.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                add(&mut lines, format!("media key epoch epoch {epoch}"));
+                add(&mut lines, "relay policy    direct only   not implemented".to_string());
+                add(&mut lines, "diagnostics     /diagnostics".to_string());
+                add(&mut lines, "plugin perms    none installed".to_string());
+            }
+        }
+        SettingsTab::VoiceVideo => {
+            add(&mut lines, "input device    default microphone".to_string());
+            add(&mut lines, "output device   default speakers".to_string());
+            add(&mut lines, "push-to-talk    off   key: F8".to_string());
+            if app.detail_level >= DetailLevel::Advanced {
+                add(&mut lines, "camera          no camera   video not implemented".to_string());
+                add(&mut lines, "noise suppress  off".to_string());
+                add(&mut lines, "video quality   balanced".to_string());
+            }
+            if app.detail_level == DetailLevel::Expert {
+                if let Some(audio) = &app.voice.audio {
+                    add(
+                        &mut lines,
+                        format!(
+                            "audio           backend={} peers={} latency={}ms xruns={}",
+                            audio.backend, audio.peers, audio.latency_ms, audio.xruns
+                        ),
+                    );
+                }
+                add(&mut lines, "relay policy    direct only   not implemented".to_string());
+            }
+        }
+        SettingsTab::Network => {
+            let online = app.online_guild.is_some() && app.daemon_online;
+            add(
+                &mut lines,
+                format!("state           net:{}", if online { "online" } else { "offline" }),
+            );
+            if app.detail_level >= DetailLevel::Advanced {
+                let listen = app
+                    .options
+                    .listen
+                    .iter()
+                    .map(|address| address.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let dial = app
+                    .options
+                    .dial
+                    .iter()
+                    .map(|address| address.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                add(
+                    &mut lines,
+                    format!("listen          {}", if listen.is_empty() { "(default)" } else { &listen }),
+                );
+                add(
+                    &mut lines,
+                    format!("dial            {}", if dial.is_empty() { "(none)" } else { &dial }),
+                );
+                add(&mut lines, "mDNS            off".to_string());
+                add(&mut lines, format!("peers           {}", app.online_peers.len()));
+            }
+            if app.detail_level == DetailLevel::Expert {
+                for address in &app.listen_addrs {
+                    add(&mut lines, format!("{address}"));
+                }
+                for peer in &app.online_peers {
+                    add(&mut lines, format!("peer {peer}"));
+                }
+                add(&mut lines, "relay only      not implemented".to_string());
+                add(&mut lines, "hide my IP      not implemented".to_string());
+                add(&mut lines, "diagnostics     /diagnostics".to_string());
+            }
+        }
+        SettingsTab::Preferences => {
+            add(
+                &mut lines,
+                format!("desktop notifications  {}", on_off(app.notifications.desktop)),
+            );
+            add(&mut lines, format!("do not disturb         {}", on_off(app.notifications.dnd)));
+            let quiet = app
+                .notifications
+                .quiet_hours
+                .map(|quiet| {
+                    format!(
+                        "{:02}:{:02}..{:02}:{:02} UTC",
+                        quiet.start_minute / 60,
+                        quiet.start_minute % 60,
+                        quiet.end_minute / 60,
+                        quiet.end_minute % 60
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
+            add(&mut lines, format!("quiet hours            {quiet}"));
+            add(
+                &mut lines,
+                format!(
+                    "theme                  {}",
+                    crate::theme::theme_path()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "built-in".to_string())
+                ),
+            );
+            if app.detail_level >= DetailLevel::Advanced {
+                add(&mut lines, format!("member panel           {}", on_off(app.show_members)));
+            }
+            if app.detail_level == DetailLevel::Expert {
+                add(&mut lines, "density                comfortable".to_string());
+                add(&mut lines, "copy level             clean".to_string());
+            }
+        }
+        SettingsTab::Plugins => {
+            add(&mut lines, "installed       (none)".to_string());
+            add(&mut lines, "permissions     no plugin is enabled by default".to_string());
+            add(
+                &mut lines,
+                format!(
+                    "directory       {}",
+                    directories::ProjectDirs::from("org", "ovvc", "ovvc")
+                        .map(|dirs| dirs.config_dir().join("plugins").display().to_string())
+                        .unwrap_or_else(|| "no config directory".to_string())
+                ),
+            );
+            add(&mut lines, "sandbox         not implemented".to_string());
+            add(&mut lines, "refresh         no plugin is installed".to_string());
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        " tab: next   shift+tab: previous   left/right: switch tab",
+        muted(t),
+    )));
+    lines.push(Line::from(Span::styled(
+        " [ / ] or l: detail level   enter: open   esc: close",
+        muted(t),
+    )));
+    lines
+}
+
+fn draw_settings(frame: &mut Frame, app: &App) {
+    let t = theme::palette();
+    let area = frame.area();
+    frame.render_widget(Block::default().style(surface(t.bg)), area);
+    let [header, tabs, rule, body] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(4),
+    ])
+    .areas(area);
+    frame.render_widget(
+        Paragraph::new(page_lines("settings", &t)).style(surface(t.panel)),
+        header,
+    );
+    let mut tab_spans = vec![Span::raw(" ")];
+    for tab in SettingsTab::ALL {
+        let selected = app.settings_tab == tab;
+        tab_spans.push(Span::styled(
+            format!("{} {}", tab.icon(), tab.label()),
+            if selected {
+                Style::new().fg(t.select_fg).bg(t.select_bg)
+            } else {
+                muted(&t)
+            },
+        ));
+        tab_spans.push(Span::raw("  "));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(tab_spans)).style(surface(t.panel)),
+        tabs,
+    );
+    frame.render_widget(
+        Paragraph::new("─".repeat(rule.width as usize))
+            .style(Style::new().fg(t.border).bg(t.bg)),
+        rule,
+    );
+    frame.render_widget(
+        Paragraph::new(settings_body(app, &t))
+            .style(surface(t.panel))
+            .wrap(Wrap { trim: false }),
+        body,
+    );
+}
+
+fn draw_setup(frame: &mut Frame, app: &App) {
+    let t = theme::palette();
+    let mut lines = vec![Line::from(Span::styled(
+        format!(" setup {}/7", app.setup_step),
+        Style::new().fg(t.bright).add_modifier(Modifier::BOLD),
+    ))];
+    lines.push(Line::raw(""));
+    for (index, label) in [
+        "identity",
+        "avatar and bio",
+        "theme",
+        "voice and video",
+        "network and privacy",
+        "plugins",
+        "review",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let step = index + 1;
+        let marker = if step == app.setup_step {
+            "[>]"
+        } else if step < app.setup_step {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {marker} {step} {label}"),
+            if step == app.setup_step {
+                Style::new().fg(t.bright)
+            } else if step < app.setup_step {
+                Style::new().fg(t.accent)
+            } else {
+                faint(&t)
+            },
+        )));
+    }
+    lines.push(Line::raw(""));
+    match app.setup_step {
+        1 => {
+            lines.push(Line::from(Span::styled(
+                " display name",
+                Style::new().fg(t.bright),
+            )));
+            lines.push(prompt_line(&app.input, "enter a display name", &t));
+            lines.push(Line::from(Span::styled(
+                " pronouns        optional",
+                muted(&t),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!(" identity key    {}   read only", app.client.author_id().short()),
+                faint(&t),
+            )));
+            lines.push(Line::from(Span::styled(
+                " your key is generated locally. nothing is sent anywhere during setup.",
+                faint(&t),
+            )));
+        }
+        2 => {
+            lines.push(Line::from(Span::styled(" avatar          [ use initials ]", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" bio             [ set from /profile ]", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" no avatar is chosen; initials are used, as in the TUI member list.", faint(&t))));
+        }
+        3 => {
+            lines.push(Line::from(Span::styled(" no theme is selected until you choose one", muted(&t))));
+            for (index, preset) in ovvc_theme::Preset::all().iter().enumerate() {
+                let selected = app.setup_theme == Some(index);
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " {} [ {} ]",
+                        index + 1,
+                        preset.label()
+                    ),
+                    if selected {
+                        Style::new().fg(t.select_fg).bg(t.select_bg)
+                    } else {
+                        Style::new().fg(t.text)
+                    },
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                " the choice is saved for the next launch; the terminal palette is installed at start.",
+                faint(&t),
+            )));
+        }
+        4 => {
+            lines.push(Line::from(Span::styled(" input device      default microphone", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" output device     default speakers", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" camera            no camera", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" push-to-talk      off   key: F8", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" noise suppression off", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" video quality     balanced", Style::new().fg(t.text))));
+        }
+        5 => {
+            let listen = app
+                .options
+                .listen
+                .first()
+                .map(|address| address.to_string())
+                .unwrap_or_else(|| "/ip4/0.0.0.0/tcp/0".to_string());
+            lines.push(Line::from(Span::styled(format!(" listen address    {listen}"), Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" dial address      optional", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" mDNS              off", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" relay only        [ not implemented ]", muted(&t))));
+            lines.push(Line::from(Span::styled(" hide my IP        [ not implemented ]", muted(&t))));
+            lines.push(Line::from(Span::styled(" presence visible  on", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" invite policy     bearer code, anyone holding it can join", faint(&t))));
+        }
+        6 => {
+            lines.push(Line::from(Span::styled(" installed         (none)", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" available         browse the plugin directory", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" permissions       no plugin is enabled by default", Style::new().fg(t.text))));
+        }
+        _ => {
+            let name = if app.setup_name.is_empty() {
+                "(not set)".to_string()
+            } else {
+                app.setup_name.clone()
+            };
+            let theme = app
+                .setup_theme
+                .and_then(|index| ovvc_theme::Preset::all().get(index))
+                .map(|preset| preset.label().to_string())
+                .unwrap_or_else(|| "(not selected)".to_string());
+            for (label, value) in [
+                ("identity", name),
+                ("avatar", "initials".to_string()),
+                ("theme", theme),
+                ("voice", "default microphone, default speakers, ptt off".to_string()),
+                ("network", "mDNS off, presence visible".to_string()),
+                ("plugins", "none".to_string()),
+            ] {
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {label:<10}"), muted(&t)),
+                    Span::styled(value, Style::new().fg(t.text)),
+                ]));
+            }
+            lines.push(Line::from(Span::styled(
+                " finish lists every choice, including the ones left off.",
+                faint(&t),
+            )));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        " n: next   p: previous   enter: edit field   esc: cancel",
+        muted(&t),
+    )));
+    draw_full_page(frame, app, "setup", lines, "esc: cancel · n / p: step · enter: next / finish");
+}
+
+fn draw_network_map(frame: &mut Frame, app: &App) {
+    let t = theme::palette();
+    let mut lines = Vec::new();
+    let name = if app.profile.is_empty() { "anonymous" } else { &app.profile };
+    lines.push(Line::from(Span::styled(
+        format!(" you @{name}"),
+        Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
+    )));
+    for index in app.commune_indices() {
+        let guild = &app.guilds[index];
+        let selected = app.guild_index == index;
+        let peers = if selected { app.members.len() } else { 0 };
+        let link = if selected && app.online_guild.is_some() && app.daemon_online {
+            "direct"
+        } else {
+            "-"
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" +- {}  {peers} peers  {link}", guild.name),
+            Style::new().fg(if selected { t.bright } else { t.text }),
+        )));
+        if selected {
+            for member in &app.members {
+                let status = app.presence_for(member.author);
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " |  +- [{}] {}  {}  direct  e2ee 1",
+                        member
+                            .display_name
+                            .chars()
+                            .next()
+                            .map(|character| character.to_ascii_uppercase())
+                            .unwrap_or('?'),
+                        member_name(app, member),
+                        presence_name(status)
+                    ),
+                    Style::new().fg(if status == ovvc_control::PresenceStatus::Offline {
+                        t.faint
+                    } else {
+                        t.muted
+                    }),
+                )));
+            }
+        }
+    }
+    for conversation in &app.direct_messages {
+        lines.push(Line::from(Span::styled(
+            format!(" +- dm: {}  direct  e2ee 1", conversation.peer.display_name),
+            Style::new().fg(t.text),
+        )));
+    }
+    if app.detail_level == DetailLevel::Expert {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(" this device", Style::new().fg(t.bright))));
+        lines.push(Line::from(Span::styled(
+            format!(" id {}", app.client.author_id().short()),
+            faint(&t),
+        )));
+        for address in &app.listen_addrs {
+            lines.push(Line::from(Span::styled(format!(" {address}"), faint(&t))));
+        }
+        for peer in &app.online_peers {
+            lines.push(Line::from(Span::styled(format!(" peer {peer}"), faint(&t))));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        " ring: swarm · dot: peer · solid: direct · dashed: relayed · you: this device",
+        faint(&t),
+    )));
+    draw_full_page(frame, app, "network map: swarms and peers", lines, "esc: close · /level expert: raw ids and addresses");
+}
+
+fn draw_diagnostics(frame: &mut Frame, app: &App) {
+    let t = theme::palette();
+    let mut lines = vec![Line::from(Span::styled(" diagnostics stay out of the main chat", muted(&t)))];
+    lines.push(Line::from(Span::styled(
+        " the alert strip keeps one line; the log path, classes and detail live here.",
+        faint(&t),
+    )));
+    lines.push(Line::raw(""));
+    lines.push(section_header(48, "error classes", &t));
+    for (label, colour, text) in [
+        ("! bug", t.red, "a failure that names the daemon log"),
+        ("! warning", t.yellow, "an operational condition"),
+        ("! security", t.magenta, "a security event"),
+        ("! policy", t.cyan, "a policy view or refusal"),
+        ("! error", t.bright, "a user-facing failure"),
+    ] {
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {label:<12}"), Style::new().fg(colour)),
+            Span::styled(text.to_string(), muted(&t)),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(section_header(48, "current alert", &t));
+    match (&app.error, &app.status) {
+        (Some(error), _) => lines.push(Line::from(Span::styled(
+            format!(" {} {error}", app.error_class.map(|class| match class {
+                ErrorClass::Bug => "! bug",
+                ErrorClass::Operational => "! warning",
+                ErrorClass::Security => "! security",
+                ErrorClass::Policy => "! policy",
+                ErrorClass::User => "! error",
+            }).unwrap_or("! error")),
+            Style::new().fg(t.red),
+        ))),
+        (None, status) if !status.is_empty() => lines.push(Line::from(Span::styled(
+            format!(" {status}"),
+            muted(&t),
+        ))),
+        _ => lines.push(Line::from(Span::styled(" -- no current alert --", faint(&t)))),
+    }
+    if let Some(log) = &app.error_log {
+        lines.push(Line::from(Span::styled(format!(" log {log}"), faint(&t))));
+    }
+    lines.push(Line::raw(""));
+    lines.push(section_header(48, "daemon", &t));
+    lines.push(Line::from(Span::styled(
+        format!(
+            " version   {}",
+            app.daemon_version.as_deref().unwrap_or("unknown")
+        ),
+        Style::new().fg(t.text),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!(" data      {}", app.data_dir.display()),
+        muted(&t),
+    )));
+    lines.push(Line::raw(""));
+    lines.push(section_header(48, "network", &t));
+    let online = app.online_guild.is_some() && app.daemon_online;
+    lines.push(Line::from(Span::styled(
+        format!(" net:{}", if online { "online" } else { "offline" }),
+        Style::new().fg(if online { t.green } else { t.red }),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!(" {} peers", app.online_peers.len()),
+        muted(&t),
+    )));
+    for address in &app.listen_addrs {
+        lines.push(Line::from(Span::styled(format!(" {address}"), faint(&t))));
+    }
+    lines.push(Line::from(Span::styled(
+        " relay-only: not implemented · hide my IP: not implemented",
+        Style::new().fg(t.yellow),
+    )));
+    if let Some(audio) = &app.voice.audio {
+        lines.push(Line::from(Span::styled(
+            format!(" e2ee epoch {} · trust signed", audio.epoch),
+            muted(&t),
+        )));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        " policy: /policy shows the read model; enforcement and signed policy events are not implemented.",
+        faint(&t),
+    )));
+    draw_full_page(
+        frame,
+        app,
+        "diagnostics",
+        lines,
+        "esc: close · /status /config /policy: text equivalents",
     );
 }
 
@@ -1745,6 +2510,120 @@ mod tests {
         assert!(screen.contains("peers:   0"), "{screen:?}");
         assert!(screen.contains("daemon went away"), "{screen:?}");
         assert!(screen.contains("send failed: not connected"), "{screen:?}");
+    }
+
+    #[test]
+    fn the_settings_screen_shows_tabs_and_gates_detail() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        client.create_guild("terminal").expect("guild");
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+        let mut app =
+            App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+        app.screen = crate::app::Screen::Settings;
+        app.settings_tab = crate::app::SettingsTab::User;
+        app.detail_level = crate::app::DetailLevel::Simple;
+        let screen = render(&mut app);
+        assert!(screen.contains("[U] user"), "{screen}");
+        assert!(screen.contains("[P] preferences"), "{screen}");
+        assert!(screen.contains("detail level"), "{screen}");
+        assert!(
+            !screen.contains("media key epoch"),
+            "expert rows must be hidden at simple level: {screen}"
+        );
+
+        app.detail_level = crate::app::DetailLevel::Expert;
+        let screen = render(&mut app);
+        assert!(screen.contains("media key epoch"), "{screen}");
+        assert!(screen.contains("plugin perms"), "{screen}");
+
+        app.settings_tab = crate::app::SettingsTab::Preferences;
+        let screen = render(&mut app);
+        assert!(screen.contains("desktop notifications"), "{screen}");
+    }
+
+    #[test]
+    fn the_setup_screen_lists_all_seven_steps() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        client.create_guild("terminal").expect("guild");
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+        let mut app =
+            App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+        app.screen = crate::app::Screen::Setup;
+        app.setup_step = 1;
+        app.setup_name = "ada".to_string();
+        app.input = crate::input::Input::with_text("ada");
+        let screen = render(&mut app);
+        assert!(screen.contains("[>] 1 identity"), "{screen}");
+        assert!(screen.contains("[ ] 7 review"), "{screen}");
+        assert!(screen.contains("display name"), "{screen}");
+        assert!(screen.contains("read only"), "{screen}");
+
+        app.setup_step = 3;
+        let screen = render(&mut app);
+        assert!(screen.contains("Phosphor"), "{screen}");
+        assert!(screen.contains("no theme is selected"), "{screen}");
+    }
+
+    #[test]
+    fn the_network_map_and_diagnostics_screens_render() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        client.create_guild("terminal").expect("guild");
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+        let mut app =
+            App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+
+        app.screen = crate::app::Screen::NetworkMap;
+        let screen = render(&mut app);
+        assert!(screen.contains("network map: swarms and peers"), "{screen}");
+        assert!(screen.contains("you @ada"), "{screen}");
+        assert!(screen.contains("terminal"), "{screen}");
+
+        app.screen = crate::app::Screen::Diagnostics;
+        app.error = Some("attachment fetch failed".to_string());
+        app.error_log = Some("/tmp/ovvc/daemon.log".to_string());
+        app.error_class = Some(ErrorClass::Bug);
+        let screen = render(&mut app);
+        assert!(screen.contains("diagnostics"), "{screen}");
+        assert!(screen.contains("! bug"), "{screen}");
+        assert!(screen.contains("/tmp/ovvc/daemon.log"), "{screen}");
+    }
+
+    #[test]
+    fn the_reply_control_row_is_reserved_at_rest() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Arc::new(ovvc_client::Client::open_local(dir.path()).expect("client"));
+        let guild = client.create_guild("terminal").expect("guild");
+        let channel = client.default_channel(guild.id).expect("channel");
+        let message = client
+            .post_message(guild.id, channel.id, "the loader is eight frames")
+            .expect("message");
+        let me = client.author_id();
+        std::fs::write(dir.path().join(crate::profile::FILE_NAME), "ada").expect("profile");
+        let mut app =
+            App::new(client, dir.path().to_path_buf(), AppOptions::default()).expect("app");
+
+        let baseline = message_lines(&app, 80).lines.len();
+        app.reply = Some(crate::app::ReplyTarget {
+            target: message.id().expect("id"),
+            author: me,
+            body: "the loader is eight frames".to_string(),
+        });
+        let rendered = message_lines(&app, 80);
+        assert_eq!(
+            rendered.lines.len(),
+            baseline,
+            "showing the reply control must not add a row"
+        );
+        let text = rendered
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(text.contains("[ reply ] [ react ] [ more ]"), "{text}");
     }
 
     #[test]

@@ -320,6 +320,11 @@ pub enum Action {
     },
     /// Close the getting-started window and remember the chosen name.
     FinishWizard,
+    /// Close the setup flow without applying anything, and remember that it
+    /// was shown so it does not reopen on the next launch.
+    CancelSetup,
+    /// Change the global detail level and persist it for both frontends.
+    SetDetailLevel(DetailLevel),
     JoinGuild {
         code: String,
     },
@@ -381,52 +386,204 @@ pub enum Dialog {
     Join,
     Invite,
     ChannelSettings,
-    Settings,
     /// A member's profile, with an edit mode when it is your own.
     Profile,
 }
 
-/// The tab open in the settings window.
+/// Which full-page view owns the window. The app chrome belongs to chat only;
+/// settings, setup, the network map and diagnostics each replace the page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SettingsTab {
+pub enum ScreenView {
     #[default]
-    Profile,
-    Notifications,
-    Appearance,
-    Policy,
-    Network,
-    About,
+    Chat,
+    Settings,
+    NetworkMap,
+    Diagnostics,
 }
 
-impl SettingsTab {
-    pub const ALL: [SettingsTab; 6] = [
-        SettingsTab::Profile,
-        SettingsTab::Notifications,
-        SettingsTab::Appearance,
-        SettingsTab::Policy,
-        SettingsTab::Network,
-        SettingsTab::About,
+/// How much detail the whole client shows. The level is global and persisted,
+/// and it changes which rows are visible, not their values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DetailLevel {
+    #[default]
+    Simple,
+    Advanced,
+    Expert,
+}
+
+impl DetailLevel {
+    pub const ALL: [DetailLevel; 3] = [
+        DetailLevel::Simple,
+        DetailLevel::Advanced,
+        DetailLevel::Expert,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
-            SettingsTab::Profile => "profile",
-            SettingsTab::Notifications => "notifications",
-            SettingsTab::Appearance => "appearance",
-            SettingsTab::Policy => "policy",
+            DetailLevel::Simple => "simple",
+            DetailLevel::Advanced => "advanced",
+            DetailLevel::Expert => "expert",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            DetailLevel::Simple => 0,
+            DetailLevel::Advanced => 1,
+            DetailLevel::Expert => 2,
+        }
+    }
+
+    pub const fn from_index(index: usize) -> Self {
+        match index {
+            0 => DetailLevel::Simple,
+            1 => DetailLevel::Advanced,
+            _ => DetailLevel::Expert,
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "simple" => Some(DetailLevel::Simple),
+            "advanced" => Some(DetailLevel::Advanced),
+            "expert" => Some(DetailLevel::Expert),
+            _ => None,
+        }
+    }
+
+    /// The level persists next to the theme, so both frontends start in the
+    /// same level and a restart does not reset it.
+    pub fn path() -> Option<std::path::PathBuf> {
+        directories::ProjectDirs::from("org", "ovvc", "ovvc")
+            .map(|dirs| dirs.config_dir().join("detail-level"))
+    }
+
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| Self::parse(&text))
+            .unwrap_or_default()
+    }
+
+    pub fn save(self) -> std::io::Result<()> {
+        let Some(path) = Self::path() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, format!("{}\n", self.label()))
+    }
+}
+
+/// The tab open in the full-page settings view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    User,
+    VoiceVideo,
+    Network,
+    Preferences,
+    Plugins,
+}
+
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 5] = [
+        SettingsTab::User,
+        SettingsTab::VoiceVideo,
+        SettingsTab::Network,
+        SettingsTab::Preferences,
+        SettingsTab::Plugins,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            SettingsTab::User => "user",
+            SettingsTab::VoiceVideo => "v2",
             SettingsTab::Network => "network",
-            SettingsTab::About => "about",
+            SettingsTab::Preferences => "preferences",
+            SettingsTab::Plugins => "plugins",
+        }
+    }
+
+    pub const fn icon(self) -> &'static str {
+        match self {
+            SettingsTab::User => "[U]",
+            SettingsTab::VoiceVideo => "[V]",
+            SettingsTab::Network => "[N]",
+            SettingsTab::Preferences => "[P]",
+            SettingsTab::Plugins => "[X]",
         }
     }
 }
 
-/// One page of the first-run getting-started window.
+/// One page of the full-page setup flow. Nothing is assumed: every field is
+/// empty or explicitly off until the user chooses it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WizardStep {
-    Welcome,
+    Identity,
     Profile,
-    Privacy,
-    Done,
+    Theme,
+    VoiceVideo,
+    Network,
+    Plugins,
+    Review,
+}
+
+impl WizardStep {
+    pub const ALL: [WizardStep; 7] = [
+        WizardStep::Identity,
+        WizardStep::Profile,
+        WizardStep::Theme,
+        WizardStep::VoiceVideo,
+        WizardStep::Network,
+        WizardStep::Plugins,
+        WizardStep::Review,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            WizardStep::Identity => "identity",
+            WizardStep::Profile => "avatar and bio",
+            WizardStep::Theme => "theme",
+            WizardStep::VoiceVideo => "voice and video",
+            WizardStep::Network => "network and privacy",
+            WizardStep::Plugins => "plugins",
+            WizardStep::Review => "review",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            WizardStep::Identity => 1,
+            WizardStep::Profile => 2,
+            WizardStep::Theme => 3,
+            WizardStep::VoiceVideo => 4,
+            WizardStep::Network => 5,
+            WizardStep::Plugins => 6,
+            WizardStep::Review => 7,
+        }
+    }
+
+    pub const fn from_index(index: usize) -> Self {
+        match index {
+            1 => WizardStep::Identity,
+            2 => WizardStep::Profile,
+            3 => WizardStep::Theme,
+            4 => WizardStep::VoiceVideo,
+            5 => WizardStep::Network,
+            6 => WizardStep::Plugins,
+            _ => WizardStep::Review,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::from_index((self.index() + 1).min(7))
+    }
+
+    pub fn previous(self) -> Self {
+        Self::from_index(self.index().saturating_sub(1).max(1))
+    }
 }
 
 /// Preferences the getting-started window collects.
@@ -697,9 +854,37 @@ pub struct AppState {
     pub quiet_start: String,
     pub quiet_end: String,
 
-    /// `Some` while the getting-started window is open.
+    /// Which full-page view owns the window.
+    pub screen: ScreenView,
+    /// The global detail level. Simple and advanced keep the clean product
+    /// detail; expert adds one connection block per screen.
+    pub detail_level: DetailLevel,
+    /// Settings drafts that have no daemon control yet. They are kept here so
+    /// the rows are real controls rather than prose, and are marked as not
+    /// implemented where the daemon would need to change.
+    pub voice_input: String,
+    pub voice_output: String,
+    pub voice_camera: String,
+    pub noise_suppression: bool,
+    pub video_quality: usize,
+    pub density: usize,
+    pub copy_level: usize,
+    /// The diagnostics screen's two-step shutdown confirmation. A destructive
+    /// action is never one click.
+    pub diagnostics_confirm_shutdown: bool,
+
+    /// `Some` while the full-page setup flow is open.
     pub wizard_step: Option<WizardStep>,
     pub wizard_name: String,
+    pub wizard_pronouns: String,
+    /// `None` until the user chooses a theme; the flow does not preselect one.
+    pub wizard_theme_index: Option<usize>,
+    /// `true` when the avatar step falls back to initials.
+    pub wizard_avatar_initials: bool,
+    pub wizard_ptt: bool,
+    pub wizard_noise_suppression: bool,
+    pub wizard_video_quality: usize,
+    pub wizard_mdns: bool,
     pub privacy: PrivacyPrefs,
     /// Set once the wizard has been finished or skipped, so it does not reopen.
     pub wizard_done: bool,
@@ -713,6 +898,13 @@ impl AppState {
             // through a firewall rule, and both peers can also find each other
             // over mDNS. `/ip4/0.0.0.0/tcp/0` lets the OS pick a port instead.
             network_listen: "/ip4/0.0.0.0/tcp/41000".to_string(),
+            // The media controls have no daemon backing yet, so they start on
+            // the values the settings preview shows rather than blank fields.
+            voice_input: "default microphone".to_string(),
+            voice_output: "default speakers".to_string(),
+            voice_camera: "no camera".to_string(),
+            video_quality: 1,
+            wizard_avatar_initials: true,
             ..Self::default()
         }
     }

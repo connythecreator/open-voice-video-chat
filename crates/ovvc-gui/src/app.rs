@@ -199,8 +199,11 @@ impl App {
             theme::load_configured(client_config.as_ref()),
         );
         let mut state = AppState::new();
+        // The level is shared with the terminal frontend, so both start in the
+        // same one after a restart.
+        state.detail_level = crate::state::DetailLevel::load();
         if !wizard_seen() {
-            state.wizard_step = Some(WizardStep::Welcome);
+            state.wizard_step = Some(WizardStep::Identity);
         } else {
             state.wizard_done = true;
         }
@@ -934,12 +937,29 @@ impl App {
             Action::FinishWizard => {
                 self.state.wizard_done = true;
                 self.state.wizard_step = None;
+                self.state.screen = crate::state::ScreenView::Chat;
                 let name = self.state.wizard_name.trim().to_string();
                 if !name.is_empty() {
                     self.state.display_name = name.clone();
                     self.pending_display_name = Some(name);
                 }
                 mark_wizard_seen();
+            }
+            Action::CancelSetup => {
+                // Cancel leaves every draft untouched. It only records that the
+                // flow was shown, so a launch does not reopen it.
+                self.state.wizard_done = true;
+                self.state.wizard_step = None;
+                self.state.screen = crate::state::ScreenView::Chat;
+                mark_wizard_seen();
+            }
+            Action::SetDetailLevel(level) => {
+                self.state.detail_level = level;
+                // A read-only config directory must not stop the level from
+                // changing for this session.
+                if let Err(error) = level.save() {
+                    eprintln!("ovvc-gui: could not save the detail level: {error}");
+                }
             }
             Action::SendMessage {
                 guild_id,

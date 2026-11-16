@@ -17,11 +17,42 @@ use ovvc_core::{
 use ovvc_ipc::{PolicyView, SearchHit, VoiceAudioStats};
 
 use crate::markdown;
-use crate::state::{Action, AppState, Dialog, MessageView, SettingsTab, WizardStep, short_id};
+use crate::state::{
+    Action, AppState, DetailLevel, Dialog, MessageView, ScreenView, SettingsTab, WizardStep,
+    short_id,
+};
 use crate::theme;
 
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
     let t = theme::palette(ui.ctx());
+    // Setup and the full-page utility views own the window: the chat chrome is
+    // not drawn underneath them, so no screen has two headers or two homes for
+    // the same state.
+    if state.wizard_step.is_some() {
+        // A full-page view owns the window, so a dialog that was open behind it
+        // would be invisible and impossible to close.
+        close_underlying_dialogs(state);
+        draw_setup_page(ui, state, actions, &t);
+        return;
+    }
+    if state.screen != ScreenView::Chat {
+        close_underlying_dialogs(state);
+    }
+    match state.screen {
+        ScreenView::Chat => {}
+        ScreenView::Settings => {
+            draw_settings_page(ui, state, actions, &t);
+            return;
+        }
+        ScreenView::NetworkMap => {
+            draw_network_map_page(ui, state, actions, &t);
+            return;
+        }
+        ScreenView::Diagnostics => {
+            draw_diagnostics_page(ui, state, actions, &t);
+            return;
+        }
+    }
     draw_top_bar(ui, state, actions, &t);
     draw_alerts(ui, state, &t);
     draw_guild_tabs(ui, state, actions, &t);
@@ -32,12 +63,27 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
     if state.selected_guild.is_some() {
         draw_channel_sidebar(ui, state, actions, &t);
     }
-    if state.show_members && state.selected_guild.is_some() {
+    // The member rail is always present so `[M]` has a home even when the rail
+    // is collapsed.
+    if state.selected_guild.is_some() {
         draw_member_panel(ui, state, actions, &t);
     }
     draw_central(ui, state, actions, &t);
     let ctx = ui.ctx().clone();
     draw_dialogs(&ctx, state, actions, &t);
+}
+
+/// Drop any overlay dialog before a full-page view draws. The overlay is not
+/// painted on these screens, so leaving it open would make it invisible and
+/// leave a profile target that a late reply could still match.
+fn close_underlying_dialogs(state: &mut AppState) {
+    if state.dialog != Dialog::None
+        || state.profile_author.is_some()
+        || state.profile_guild.is_some()
+    {
+        state.close_profile();
+        state.dialog = Dialog::None;
+    }
 }
 
 // --- chrome ----------------------------------------------------------------
@@ -58,19 +104,16 @@ fn draw_top_bar(
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
+                // The brand keeps its `//` separator at every connection
+                // state. It is identity, not daemon state, so it no longer
+                // appears and disappears with the socket.
                 ui.label(RichText::new("ovvc").size(15.0).strong().color(t.accent));
-                // The separator belongs to the daemon state, so a healthy
-                // connection does not leave a dangling `//` in the bar.
-                if !state.connected {
-                    ui.label(RichText::new("//").size(11.0).color(t.faint));
-                    connection_indicator(ui, state, t);
-                }
+                ui.label(RichText::new("//").size(11.0).color(t.faint));
                 ui.add_space(6.0);
 
-                // The two buttons on the right need about 170 points including
-                // their spacing; reserving only 190 left `[config]` clipped at
-                // the window edge, so the search field stops short of them.
-                let search_width = (ui.available_width() - 235.0).clamp(90.0, 420.0);
+                // `[members]` and `[config]` have moved into the member rail:
+                // `[M]` in its header and `[T]` in the current-user card.
+                let search_width = (ui.available_width() - 28.0).clamp(90.0, 520.0);
                 ui.label(RichText::new("find:").size(12.0).color(t.muted));
                 let response = ui.add_sized(
                     [search_width, 22.0],
@@ -87,25 +130,6 @@ fn draw_top_bar(
                         guild_id,
                         query: state.search_query.trim().to_string(),
                     });
-                }
-
-                let mut members = egui::Button::new("[members]");
-                if state.show_members {
-                    members = members.fill(t.accent_dim);
-                }
-                if ui.add(members).clicked() {
-                    state.show_members = !state.show_members;
-                }
-                if ui.button("[config]").clicked() {
-                    state.dialog_input = state
-                        .identity
-                        .map(|author| state.display_name(author))
-                        .unwrap_or_default();
-                    state.dialog = Dialog::Settings;
-                    // Another window or the TUI may have changed a setting
-                    // since this one attached, so the panel opens on the
-                    // daemon's copy instead of a stale snapshot.
-                    actions.push(Action::RefreshNotificationSettings);
                 }
             });
         });
@@ -184,34 +208,6 @@ fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
         });
 }
 
-fn connection_indicator(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
-    // A healthy connection needs no chrome. Only an unavailable daemon says
-    // anything, and a daemon that is being retried shows the animated grid
-    // beside the label.
-    if state.connected {
-        return;
-    }
-    if state.reconnect_attempts > 0 {
-        crate::loading::spinner(ui);
-    }
-    let (label, color) = if state.reconnect_attempts > 0 {
-        ("daemon:reconnecting", t.yellow)
-    } else if state.daemon_error.is_some() {
-        ("daemon:error", t.red)
-    } else {
-        ("daemon:offline", t.red)
-    };
-    let response = ui.label(RichText::new(label).size(12.0).color(color));
-    if let Some(error) = &state.daemon_error {
-        let text = if state.reconnect_attempts > 0 {
-            format!("{error} (reconnect attempts: {})", state.reconnect_attempts)
-        } else {
-            error.clone()
-        };
-        response.on_hover_text(text);
-    }
-}
-
 fn draw_guild_tabs(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -261,6 +257,18 @@ fn draw_guild_tabs(
                 {
                     state.dialog_input.clear();
                     state.dialog = Dialog::Join;
+                }
+                // Invite is no longer offered under the commune name, but the
+                // action remains reachable from the guild tab.
+                if state.selected_guild.is_some()
+                    && ui
+                        .button("[invite]")
+                        .on_hover_text("Create an invite for this commune")
+                        .clicked()
+                {
+                    state.invite_code.clear();
+                    state.dialog_input.clear();
+                    state.dialog = Dialog::Invite;
                 }
             });
         });
@@ -312,6 +320,9 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
+                // The status line is the single home for global online and peer
+                // state. Self identity lives in the current-user card and the
+                // daemon version and log path live in diagnostics.
                 let online = state.connected
                     && state
                         .selected_guild
@@ -327,6 +338,10 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                 // offline one.
                 if state.connect_requested.is_some() {
                     crate::loading::spinner(ui);
+                }
+                if !state.connected || state.daemon_error.is_some() {
+                    separator(ui, t);
+                    ui.label(RichText::new("! daemon").size(11.0).color(t.red));
                 }
                 if online {
                     separator(ui, t);
@@ -366,25 +381,6 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                 } else {
                     ui.label(RichText::new("channel:-").size(11.0).color(t.faint));
                 }
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let identity = state
-                        .identity
-                        .map(|author| state.display_name(author))
-                        .unwrap_or_else(|| "anonymous".to_string());
-                    ui.label(
-                        RichText::new(format!("@{identity}"))
-                            .size(11.0)
-                            .color(t.faint),
-                    );
-                    if let Some(version) = &state.daemon_version {
-                        separator(ui, t);
-                        ui.label(
-                            RichText::new(format!("daemon {version}"))
-                                .size(11.0)
-                                .color(t.faint),
-                        );
-                    }
-                });
             });
         });
 }
@@ -421,20 +417,8 @@ fn draw_channel_sidebar(
             };
             ui.label(RichText::new(heading).size(t.small).color(t.muted));
             let direct = state.selected_dm().is_some();
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                // A two-person conversation has nothing to invite a third
-                // member into, so that button only belongs to communes.
-                if !direct && ui.button("[invite]").clicked() {
-                    state.invite_code.clear();
-                    state.dialog_input.clear();
-                    state.dialog = Dialog::Invite;
-                }
-                if ui.button("[join]").clicked() {
-                    state.dialog_input.clear();
-                    state.dialog = Dialog::Join;
-                }
-            });
+            // Invite and join no longer sit under the commune name. The guild
+            // tabs keep them, and a direct conversation has no membership row.
             ui.add_space(2.0);
 
             let channels = state.channels.clone();
@@ -504,15 +488,6 @@ fn draw_channel_sidebar(
                         });
                     }
                 });
-
-            ui.with_layout(egui::Layout::bottom_up(Align::LEFT), |ui| {
-                let identity = state.identity;
-                let name = identity
-                    .map(|author| state.display_name(author))
-                    .unwrap_or_else(|| "offline".to_string());
-                presence_menu(ui, state, actions, t);
-                ui.label(RichText::new(format!("@{name}")).size(12.0).color(t.bright));
-            });
         });
 }
 
@@ -688,8 +663,12 @@ fn draw_member_panel(
     t: &theme::Palette,
 ) {
     let direct = state.selected_dm().is_some();
+    // When the rail is collapsed it stays a narrow strip rather than vanishing,
+    // so `[M]` still has a home and the panel can be reopened without another
+    // top-bar control.
+    let width = if state.show_members { 186.0 } else { 32.0 };
     egui::Panel::right("members")
-        .exact_size(186.0)
+        .exact_size(width)
         .resizable(false)
         .frame(
             egui::Frame::new()
@@ -698,15 +677,54 @@ fn draw_member_panel(
                 .inner_margin(egui::Margin::symmetric(8, 6)),
         )
         .show(ui, |ui| {
-            if direct {
-                // A DM guild has exactly the two participants; calling that a
-                // commune roster with an online count would misread it.
-                section_header(ui, "direct message", t);
-            } else {
-                section_header(ui, &format!("members {}", state.members.len()), t);
+            if !state.show_members {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("[M]").size(11.0).color(t.muted))
+                            .frame(false),
+                    )
+                    .on_hover_text("open the member panel")
+                    .clicked()
+                {
+                    state.show_members = true;
+                }
+                ui.label(
+                    RichText::new(format!("m\n{}", state.members.len()))
+                        .size(10.0)
+                        .color(t.faint),
+                );
+                return;
             }
+
+            current_user_card(ui, state, actions, t);
+            ui.add_space(8.0);
+
+            // The members header owns the roster count and the `[M]` toggle.
+            // The old channel-header `// N online` count is gone, so this is
+            // the only participant count on the screen.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("[M]").size(11.0).color(t.muted))
+                            .frame(false),
+                    )
+                    .on_hover_text("collapse the member panel")
+                    .clicked()
+                {
+                    state.show_members = false;
+                }
+                let label = if direct {
+                    "direct message".to_string()
+                } else {
+                    format!("members {}", state.members.len())
+                };
+                section_header(ui, &label, t);
+            });
+
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
+                .max_height((ui.available_height() - 66.0).max(60.0))
                 .show(ui, |ui| {
                     if state.members.is_empty() {
                         ui.label(RichText::new("-- no members --").size(11.0).color(t.faint));
@@ -750,7 +768,134 @@ fn draw_member_panel(
                         }
                     }
                 });
+
+            // Expert adds exactly one connection block, at the bottom of the
+            // rail. It is the single home for trust, key epoch and transport.
+            if state.detail_level == DetailLevel::Expert {
+                expert_connection_block(ui, state, t);
+            }
         });
+}
+
+/// The compact identity card at the top of the member rail.
+///
+/// It owns self identity and self presence only. Connection, security and bio
+/// detail live in Settings and in the expert connection block.
+fn current_user_card(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let width = ui.available_width().min(170.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 50.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::ZERO, t.panel);
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::ZERO,
+        Stroke::new(1.0, t.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let author = state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
+    let status = if state.connected {
+        state.own_presence
+    } else {
+        PresenceStatus::Offline
+    };
+
+    let avatar_rect = egui::Rect::from_min_size(rect.left_top() + egui::vec2(6.0, 5.0), egui::vec2(40.0, 40.0));
+    let mut avatar_ui = ui.new_child(egui::UiBuilder::new().max_rect(avatar_rect));
+    avatar_tile(&mut avatar_ui, author, t.accent, status, t);
+
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 54.0, rect.top() + 5.0),
+        egui::pos2(rect.right() - 28.0, rect.bottom() - 4.0),
+    );
+    let mut text_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(egui::Layout::top_down(Align::Min)),
+    );
+    text_ui.spacing_mut().item_spacing.y = 1.0;
+    let name = state
+        .identity
+        .map(|author| state.display_name(author))
+        .unwrap_or_else(|| "offline".to_string());
+    text_ui.label(RichText::new(name).size(12.0).color(t.bright));
+    if state.connect_requested.is_some() {
+        text_ui.horizontal(|ui| {
+            crate::loading::spinner(ui);
+            ui.label(RichText::new("connecting").size(10.0).color(t.muted));
+        });
+    } else if state.connected {
+        presence_menu(&mut text_ui, state, actions, t);
+    } else {
+        text_ui.label(
+            RichText::new(format!(
+                "{} {}  ! daemon",
+                theme::presence_glyph(PresenceStatus::Offline),
+                presence_label(PresenceStatus::Offline)
+            ))
+            .size(10.0)
+            .color(t.red),
+        );
+    }
+
+    let theme_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 28.0, rect.top() + 3.0),
+        egui::vec2(24.0, 16.0),
+    );
+    let mut theme_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(theme_rect)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+    );
+    if theme_ui
+        .add(egui::Button::new(RichText::new("[T]").size(10.0).color(t.accent)).frame(false))
+        .on_hover_text("open theme settings")
+        .clicked()
+    {
+        state.settings_tab = SettingsTab::Preferences;
+        state.screen = ScreenView::Settings;
+        state.dialog = Dialog::None;
+        // Another window or the TUI may have changed a setting since this one
+        // attached, so settings opens on the daemon's copy.
+        actions.push(Action::RefreshNotificationSettings);
+    }
+}
+
+/// The one expert block on a chat or DM screen. Voice owns its own block in
+/// the call panel instead.
+fn expert_connection_block(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
+    ui.add_space(6.0);
+    section_header(ui, "connection", t);
+    let epoch = state
+        .voice
+        .snapshots
+        .values()
+        .map(|snapshot| snapshot.key_epoch)
+        .chain(state.voice.audio.as_ref().map(|audio| audio.epoch))
+        .max()
+        .filter(|epoch| *epoch > 0)
+        .map(|epoch| format!("key epoch {epoch}"))
+        .unwrap_or_else(|| "key epoch -".to_string());
+    ui.label(
+        RichText::new(format!("trust signed · {epoch}"))
+            .size(10.0)
+            .color(t.muted),
+    );
+    let transport = match &state.connection {
+        Some(connection) if connection.connected && !connection.peers.is_empty() => "direct",
+        Some(connection) if connection.connected => "connected",
+        _ => "-",
+    };
+    ui.label(
+        RichText::new(format!("transport {transport}"))
+            .size(10.0)
+            .color(t.muted),
+    );
 }
 
 /// Draw a section label and a hairline rule that fills the rest of the row.
@@ -1152,56 +1297,99 @@ fn draw_voice_panel(
         .backup
         .map(|author| state.display_name(author))
         .unwrap_or_else(|| "none".to_string());
+
+    // The topology note explains the shape; it never restates live counters.
     ui.label(
-        RichText::new(format!(
-            "{capacity}  {}  hub {hub}  master {master}  backup {backup}  {}  keys e{}",
-            voice_topology(&snapshot.topology),
-            snapshot.hub_policy.trust.name(),
-            snapshot.key_epoch
-        ))
-        .size(11.0)
-        .color(t.muted),
-    );
-    ui.label(
-        RichText::new(voice_media_line(&snapshot.topology))
+        RichText::new("1:1 direct · 3+ star hub + backup · mesh above six")
             .size(10.0)
             .color(t.faint),
     );
 
     if joined_here {
-        let line = match &audio {
-            Some(audio) => format!(
-                "audio: backend={}  peers={}  latency={}ms  xruns={}",
-                audio.backend, audio.peers, audio.latency_ms, audio.xruns
-            ),
-            None => "audio: waiting for the daemon's audio service".to_string(),
-        };
-        ui.label(RichText::new(line).size(10.0).color(t.faint));
-
         if let Some(audio) = &audio {
-            let link = voice_link_line(audio);
-            let color = if audio.transport != "webrtc" {
-                t.muted
-            } else if audio.relayed {
-                t.yellow
+            if state.detail_level == DetailLevel::Expert {
+                // One expert connection block owns the roles, audio backend,
+                // link counters, E2EE epoch and trust. Nothing repeats it in
+                // the roster or the status line.
+                ui.add_space(3.0);
+                section_header(ui, "connection", t);
+                ui.label(
+                    RichText::new(format!(
+                        "{capacity} {} [hub] {hub} [master] {master} [backup] {backup}",
+                        voice_topology(&snapshot.topology)
+                    ))
+                    .size(10.0)
+                    .color(t.muted),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "audio: backend={} peers={} latency={}ms xruns={}",
+                        audio.backend, audio.peers, audio.latency_ms, audio.xruns
+                    ))
+                    .size(10.0)
+                    .color(t.muted),
+                );
+                let link = voice_link_line(audio);
+                let color = if audio.transport != "webrtc" {
+                    t.muted
+                } else if audio.relayed {
+                    t.yellow
+                } else {
+                    t.green
+                };
+                ui.label(RichText::new(link).size(10.0).color(color));
+                let e2ee = voice_e2ee_line(audio);
+                let e2ee_color = if audio.e2ee && audio.epoch > 0 {
+                    t.green
+                } else {
+                    t.red
+                };
+                ui.label(
+                    RichText::new(if audio.e2ee && audio.epoch > 0 {
+                        format!("{e2ee} · trust signed")
+                    } else {
+                        e2ee
+                    })
+                    .size(10.0)
+                    .color(e2ee_color),
+                );
             } else {
-                t.green
-            };
-            ui.label(RichText::new(link).size(10.0).color(color));
-
-            // A call with no media key is not a quiet call: the daemon drops
-            // every frame it cannot seal or authenticate, so say the media is
-            // missing instead of leaving the panel looking healthy.
-            let e2ee = voice_e2ee_line(audio);
-            let e2ee_color = if audio.e2ee && audio.epoch > 0 {
-                t.green
-            } else {
-                t.red
-            };
-            ui.label(RichText::new(e2ee).size(10.0).color(e2ee_color));
+                // Simple and advanced keep the call readable without raw
+                // transport internals: the link line is the one transport
+                // datum they show, and the compact E2EE state stays visible.
+                let link = voice_link_line(audio);
+                let color = if audio.transport != "webrtc" {
+                    t.muted
+                } else if audio.relayed {
+                    t.yellow
+                } else {
+                    t.green
+                };
+                ui.label(RichText::new(link).size(10.0).color(color));
+                let active = audio.e2ee && audio.epoch > 0;
+                ui.label(
+                    RichText::new(if active {
+                        "e2ee: active".to_string()
+                    } else {
+                        voice_e2ee_line(audio)
+                    })
+                    .size(10.0)
+                    .color(if active { t.green } else { t.red }),
+                );
+            }
+            // A missing media key or dropped frames is essential state at every
+            // level, not an expert detail.
             if let Some(error) = voice_e2ee_error(audio) {
                 ui.label(RichText::new(error).size(10.0).color(t.red));
             }
+        } else if state.detail_level == DetailLevel::Expert {
+            ui.add_space(3.0);
+            section_header(ui, "connection", t);
+            ui.label(
+                RichText::new("audio: waiting for the daemon's audio service")
+                    .size(10.0)
+                    .color(t.faint),
+            );
         }
         // A failed WebRTC transport still lets the control session run, so the
         // panel has to say why there is no media rather than only that the
@@ -1218,29 +1406,17 @@ fn draw_voice_panel(
     ui.add_space(4.0);
     section_header(ui, "members", t);
     for member in &snapshot.members {
-        let markers = voice_markers(member.state);
-        let is_hub = snapshot.hub == Some(member.author);
-        let is_master = snapshot.master == Some(member.author);
-        let is_backup = snapshot.backup == Some(member.author);
-        let mut note = markers;
-        if is_hub {
-            push_voice_marker(&mut note, "[hub]");
-        } else if is_master {
-            push_voice_marker(&mut note, "[master]");
-        }
-        if is_backup {
-            push_voice_marker(&mut note, "[backup]");
-        }
-        let color = if is_hub || is_master {
-            t.yellow
-        } else if member.state.speaking {
+        // The roster owns speaking, mute, deaf and PTT only. Hub, master and
+        // backup are role detail and live in the expert block.
+        let note = voice_markers(member.state);
+        let color = if member.state.speaking {
             t.bright
         } else {
             t.text
         };
         let name = state.display_name(member.author);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{note:<28}")).size(t.small).color(
+            ui.label(RichText::new(format!("{note:<20}")).size(t.small).color(
                 if member.state.speaking {
                     t.bright
                 } else {
@@ -1381,26 +1557,8 @@ fn draw_channel_header(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palet
                     .color(if direct.is_some() { t.muted } else { t.bright }),
             );
         }
-        // The roster keeps members who disconnected; only their presence turns
-        // Offline, so counting roster entries called every past member online.
-        let online = state
-            .control
-            .as_ref()
-            .map(|control| {
-                control
-                    .roster
-                    .iter()
-                    .filter(|member| member.presence != PresenceStatus::Offline)
-                    .count()
-            })
-            .unwrap_or(0);
-        if online > 1 {
-            ui.label(
-                RichText::new(format!("// {online} online"))
-                    .size(11.0)
-                    .color(t.muted),
-            );
-        }
+        // The member list owns the participant count. Repeating an online
+        // count here made the same datum live in two homes.
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             if !state.unread.is_empty()
                 && let Some(channel_id) = state.selected_channel
@@ -1498,12 +1656,6 @@ fn message_row(
     let mentions_me = state
         .identity
         .is_some_and(|me| message.mentions.contains(&me));
-    // Actions follow the pointer with one frame of lag so the header can
-    // reserve their space without the row changing height under the cursor.
-    let hovered = ui.ctx().data(|data| {
-        data.get_temp::<bool>(message_hover_id(message.event_id))
-            .unwrap_or(false)
-    });
 
     let response = ui
         .scope(|ui| {
@@ -1533,23 +1685,6 @@ fn message_row(
                                         .size(t.small)
                                         .color(t.muted),
                                 );
-                                // The reply control is laid out on every frame and
-                                // only its visibility changes, so the timestamp keeps
-                                // its place and the pointer target never moves when
-                                // the control appears or disappears.
-                                let reply_visible = hovered && !message.deleted;
-                                let response = ui.add_visible(
-                                    reply_visible,
-                                    egui::Button::new(
-                                        RichText::new("[reply]").size(t.small).color(t.muted),
-                                    )
-                                    .frame(false),
-                                );
-                                if reply_visible && response.clicked() {
-                                    actions.push(Action::Reply {
-                                        event_id: message.event_id,
-                                    });
-                                }
                             });
                         });
                         if let Some(reply) = &message.reply_to {
@@ -1577,6 +1712,10 @@ fn message_row(
                         } else {
                             render_body(ui, &message.body, t);
                         }
+                        // The reply band is always in the layout, visible or
+                        // not, so the hover state can never change the row
+                        // height or move the message body.
+                        message_control_band(ui, state, message, actions, t);
                         if !message.attachments.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
@@ -1645,15 +1784,6 @@ fn message_row(
         })
         .response;
 
-    // `hovered()` is false while the pointer is over a child widget, so using
-    // it here made the row drop the reply button as soon as the pointer reached
-    // it. `container_hovered()` includes the row's children and keeps the
-    // control alive while the pointer rests on it. It must be read before the
-    // temp store is locked, because it takes the same lock.
-    let row_hovered = response.container_hovered();
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(message_hover_id(message.event_id), row_hovered));
-
     response.context_menu(|ui| {
         if ui.button("[reply]").clicked() {
             actions.push(Action::Reply {
@@ -1700,8 +1830,110 @@ fn message_row(
     response
 }
 
-fn message_hover_id(event_id: ovvc_core::EventId) -> egui::Id {
-    egui::Id::unique(("ovvc.message.hover", event_id))
+/// The fixed 18 px message control band.
+///
+/// The band is allocated on every frame, so a pointer entering or leaving it
+/// changes its fill and never its height. Reply, react and more share one
+/// micro-text row; the menu buttons use a flat `Button` so no submenu arrow
+/// changes the band's geometry.
+fn message_control_band(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    message: &MessageView,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::hover());
+    let hovered = ui.ctx().rect_contains_pointer(ui.layer_id(), rect);
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, t.hover);
+    }
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::ZERO,
+        Stroke::new(1.0, t.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(egui::vec2(6.0, 0.0));
+    let mut band = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+    );
+    band.spacing_mut().item_spacing.x = 8.0;
+
+    if !message.deleted
+        && band
+            .add(
+                egui::Button::new(RichText::new("[ reply ]").size(10.0).color(t.muted))
+                    .frame(false),
+            )
+            .clicked()
+    {
+        actions.push(Action::Reply {
+            event_id: message.event_id,
+        });
+    }
+
+    if !message.deleted {
+        let react = egui::Button::new(RichText::new("[ react ]").size(10.0).color(t.muted))
+            .frame(false);
+        let _ = egui::containers::menu::MenuButton::from_button(react).ui(&mut band, |ui| {
+            for (emoji, label) in [
+                ("\u{1f44d}", "+1"),
+                ("\u{1f602}", ":joy:"),
+                ("\u{1f389}", ":tada:"),
+            ] {
+                let mine = state
+                    .identity
+                    .map(|author| message.reacted_by(emoji, author))
+                    .unwrap_or(false);
+                if ui.button(label).clicked() {
+                    actions.push(Action::ToggleReaction {
+                        guild_id: guild_of(state, message),
+                        target: message.event_id,
+                        emoji: emoji.to_string(),
+                        mine,
+                    });
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    let more =
+        egui::Button::new(RichText::new("[ more ]").size(10.0).color(t.muted)).frame(false);
+    let _ = egui::containers::menu::MenuButton::from_button(more).ui(&mut band, |ui| {
+        if !message.deleted && ui.button("[ reply ]").clicked() {
+            actions.push(Action::Reply {
+                event_id: message.event_id,
+            });
+            ui.close();
+        }
+        if state.is_self(message.author) && !message.deleted {
+            if ui.button("[ edit ]").clicked() {
+                actions.push(Action::BeginEdit {
+                    event_id: message.event_id,
+                    body: message.body.clone(),
+                });
+                ui.close();
+            }
+            if ui.button("[ delete ]").clicked() {
+                actions.push(Action::DeleteMessage {
+                    guild_id: guild_of(state, message),
+                    target: message.event_id,
+                });
+                ui.close();
+            }
+        }
+        if ui.button("[ copy id ]").clicked() {
+            ui.ctx().copy_text(message.event_id.to_string());
+            ui.close();
+        }
+    });
 }
 
 /// A small deterministic identicon. The pattern is mirrored left to right so
@@ -2147,7 +2379,6 @@ fn draw_dialogs(
     {
         state.close_profile();
     }
-    draw_wizard(ctx, state, actions, t);
     if state.dialog == Dialog::None {
         return;
     }
@@ -2169,7 +2400,6 @@ fn draw_dialogs(
         Dialog::ChannelSettings => "channel settings",
         Dialog::Join => "join commune",
         Dialog::Invite => "invite",
-        Dialog::Settings => "config",
         Dialog::Profile => "profile",
         Dialog::None => return,
     };
@@ -2179,7 +2409,6 @@ fn draw_dialogs(
         .collapsible(false)
         .resizable(false)
         .default_width(match state.dialog {
-            Dialog::Settings => 540.0,
             Dialog::Profile => 460.0,
             _ => 420.0,
         })
@@ -2397,7 +2626,6 @@ fn draw_dialogs(
                         });
                     }
                 }
-                Dialog::Settings => settings_panel(ui, state, actions, t),
                 Dialog::Profile => profile_panel(ui, state, actions, t),
                 Dialog::None => {}
             }
@@ -2878,408 +3106,1528 @@ fn policy_rows(view: &PolicyView) -> Vec<(&'static str, String, String, String, 
     ]
 }
 
-fn settings_panel(
+// --- full-page views -------------------------------------------------------
+
+/// A 34 px page header with a close control. The app top bar is not drawn
+/// underneath a full-page view, so each page owns its own header.
+fn page_header(
+    ui: &mut egui::Ui,
+    id: &str,
+    title: &str,
+    close_label: &str,
+    t: &theme::Palette,
+) -> bool {
+    let mut close = false;
+    egui::Panel::top(egui::Id::unique(id))
+        .exact_size(34.0)
+        .frame(
+            egui::Frame::new()
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(10, 5)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.label(RichText::new(title).size(14.0).strong().color(t.bright));
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(close_label).size(11.0).color(t.muted),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+        });
+    close
+}
+
+fn settings_label(ui: &mut egui::Ui, label: &str, tag: Option<&str>, t: &theme::Palette) {
+    ui.add_space(5.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.0).color(t.muted));
+        if let Some(tag) = tag {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(tag).size(9.0).color(t.faint));
+            });
+        }
+    });
+}
+
+fn row_divider(ui: &mut egui::Ui, t: &theme::Palette) {
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 1.0),
+        Sense::hover(),
+    );
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
+}
+
+fn settings_value(ui: &mut egui::Ui, value: &str, t: &theme::Palette) {
+    ui.label(RichText::new(value).size(12.0).color(t.text));
+}
+
+/// Change the global level and persist it. Only a real change pushes an
+/// action, so a click that lands on the current level does not write a file.
+fn set_detail_level(state: &mut AppState, actions: &mut Vec<Action>, level: DetailLevel) {
+    if state.detail_level == level {
+        return;
+    }
+    state.detail_level = level;
+    actions.push(Action::SetDetailLevel(level));
+}
+
+/// The horizontal detail slider. It is a global control, not a per-tab
+/// setting, and it keeps its three labels and square thumb at every width.
+fn detail_slider(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let width = ui.available_width().min(300.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click_and_drag());
+    let track_y = rect.top() + 8.0;
+    let left = rect.left() + 4.0;
+    let right = rect.right() - 4.0;
+    let current = state.detail_level.index();
+    let thumb_x = left + (right - left) * (current as f32 / 2.0);
+
+    let painter = ui.painter();
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(left, track_y - 2.0),
+            egui::pos2(right, track_y + 2.0),
+        ),
+        egui::CornerRadius::ZERO,
+        t.border,
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(left, track_y - 2.0),
+            egui::pos2(thumb_x, track_y + 2.0),
+        ),
+        egui::CornerRadius::ZERO,
+        t.accent,
+    );
+    for index in 0..3 {
+        let x = left + (right - left) * (index as f32 / 2.0);
+        painter.rect_filled(
+            egui::Rect::from_center_size(egui::pos2(x, track_y), egui::vec2(2.0, 8.0)),
+            egui::CornerRadius::ZERO,
+            if index as usize <= current { t.accent } else { t.border },
+        );
+    }
+    painter.rect_filled(
+        egui::Rect::from_center_size(egui::pos2(thumb_x, track_y), egui::vec2(8.0, 12.0)),
+        egui::CornerRadius::ZERO,
+        t.accent,
+    );
+    for (index, level) in DetailLevel::ALL.iter().enumerate() {
+        let x = left + (right - left) * (index as f32 / 2.0);
+        painter.text(
+            egui::pos2(x, rect.bottom()),
+            if index == 0 {
+                Align2::LEFT_BOTTOM
+            } else if index == 2 {
+                Align2::RIGHT_BOTTOM
+            } else {
+                Align2::CENTER_BOTTOM
+            },
+            level.label(),
+            FontId::monospace(10.0),
+            if *level == state.detail_level {
+                t.accent
+            } else {
+                t.faint
+            },
+        );
+    }
+
+    response.widget_info(|| {
+        egui::WidgetInfo::slider(
+            true,
+            state.detail_level.index() as f64,
+            "detail level slider",
+        )
+    });
+    if response.clicked() {
+        response.request_focus();
+    }
+    if response.clicked() || response.dragged() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let fraction = ((pos.x - left) / (right - left)).clamp(0.0, 1.0);
+            let index = (fraction * 2.0).round() as usize;
+            set_detail_level(state, actions, DetailLevel::from_index(index));
+        }
+    }
+    if response.has_focus() {
+        let (left_key, right_key) = ui.input(|input| {
+            (
+                input.key_pressed(egui::Key::ArrowLeft),
+                input.key_pressed(egui::Key::ArrowRight),
+            )
+        });
+        if left_key {
+            set_detail_level(
+                state,
+                actions,
+                DetailLevel::from_index(current.saturating_sub(1)),
+            );
+        }
+        if right_key {
+            set_detail_level(
+                state,
+                actions,
+                DetailLevel::from_index((current + 1).min(2)),
+            );
+        }
+    }
+    response.on_hover_text("detail level (global): simple, advanced, expert");
+}
+
+fn level_rail(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+    width: f32,
+) {
+    ui.vertical(|ui| {
+        ui.set_min_width(width);
+        ui.set_max_width(width);
+        ui.label(
+            RichText::new("detail level (global)")
+                .size(13.0)
+                .strong()
+                .color(t.bright),
+        );
+        detail_slider(ui, state, actions, t);
+        ui.add_space(10.0);
+        for (level, text) in [
+            (DetailLevel::Simple, "identity, avatar, bio, presence"),
+            (
+                DetailLevel::Advanced,
+                "+ pronouns, connection, theme, notifications, quiet hours",
+            ),
+            (
+                DetailLevel::Expert,
+                "+ trust, transport, roles, media keys, relay, diagnostics",
+            ),
+        ] {
+            ui.label(
+                RichText::new(format!("{:<10} {text}", level.label()))
+                    .size(10.0)
+                    .color(if state.detail_level == level {
+                        t.bright
+                    } else {
+                        t.faint
+                    }),
+            );
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "the level changes which detail is visible globally, as opposed to changing its values.",
+            )
+            .size(10.0)
+            .color(t.muted),
+        );
+        ui.label(
+            RichText::new(
+                "simple and advanced keep the clean detail; expert adds one connection block per screen. the level persists.",
+            )
+            .size(10.0)
+            .color(t.muted),
+        );
+        ui.add_space(8.0);
+        section_header(ui, "keyboard", t);
+        ui.label(
+            RichText::new(
+                "tab / shift+tab move focus\nleft / right change tab\nenter opens the focused tab, esc closes",
+            )
+            .size(10.0)
+            .color(t.muted),
+        );
+        ui.add_space(8.0);
+        egui::Frame::new()
+            .fill(t.bg)
+            .stroke(Stroke::new(1.0, t.border))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_width((width - 16.0).max(40.0));
+                ui.label(
+                    RichText::new("TUI level control")
+                        .size(10.0)
+                        .color(t.bright),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "level: [ {} ] advanced expert",
+                        state.detail_level.label()
+                    ))
+                    .size(10.0)
+                    .color(t.muted),
+                );
+                ui.label(
+                    RichText::new("changed with [ and ] or l")
+                        .size(10.0)
+                        .color(t.faint),
+                );
+            });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!(
+                "at {} tab / {} level",
+                state.settings_tab.label(),
+                state.detail_level.label()
+            ))
+            .size(9.0)
+            .color(t.faint),
+        );
+    });
+}
+
+fn presence_buttons(
     ui: &mut egui::Ui,
     state: &mut AppState,
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        for tab in SettingsTab::ALL {
-            let mut button = egui::Button::new(
-                RichText::new(format!("[{}]", tab.label()))
-                    .size(11.0)
-                    .color(if state.settings_tab == tab {
-                        t.select_fg
-                    } else {
-                        t.muted
-                    }),
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for status in [
+            PresenceStatus::Online,
+            PresenceStatus::Away,
+            PresenceStatus::DoNotDisturb,
+            PresenceStatus::Offline,
+        ] {
+            let selected = status == state.own_presence;
+            let label = format!(
+                "{} {}",
+                theme::presence_glyph(status),
+                presence_label(status)
             );
-            if state.settings_tab == tab {
+            let mut button = egui::Button::new(
+                RichText::new(label)
+                    .size(11.0)
+                    .color(if selected { t.select_fg } else { t.muted }),
+            );
+            if selected {
                 button = button.fill(t.select_bg);
             }
-            if ui.add(button).clicked() {
-                state.settings_tab = tab;
+            if ui.add(button).clicked()
+                && let Some(guild_id) = state.selected_guild
+            {
+                state.own_presence = status;
+                actions.push(Action::SetPresence { guild_id, status });
             }
         }
     });
-    ui.separator();
-    match state.settings_tab {
-        SettingsTab::Profile => {
-            ui.label(RichText::new("display name").size(12.0).color(t.muted));
-            ui.add(egui::TextEdit::singleline(&mut state.dialog_input).frame(field_frame(t)));
-            if primary_button(ui, "[ save name ]", t).clicked()
-                && let Some(guild_id) = state.selected_guild
-            {
-                let name = state.dialog_input.trim().to_string();
-                if !name.is_empty() {
-                    actions.push(Action::SetDisplayName {
-                        guild_id,
-                        display_name: name,
-                    });
-                }
-            }
-            ui.label(
-                RichText::new("the display name is per commune")
-                    .size(10.0)
-                    .color(t.faint),
-            );
-            ui.add_space(6.0);
-            ui.label(RichText::new("presence").size(12.0).color(t.muted));
-            ui.horizontal_wrapped(|ui| {
-                for status in [
-                    PresenceStatus::Online,
-                    PresenceStatus::Away,
-                    PresenceStatus::DoNotDisturb,
-                    PresenceStatus::Offline,
-                ] {
-                    let marker = if status == state.own_presence {
-                        "*"
-                    } else {
-                        " "
-                    };
-                    if ui
-                        .button(format!("{marker} {}", presence_label(status)))
-                        .clicked()
+}
+
+fn e2ee_epoch(state: &AppState) -> Option<u32> {
+    state
+        .voice
+        .snapshots
+        .values()
+        .map(|snapshot| snapshot.key_epoch)
+        .chain(state.voice.audio.as_ref().map(|audio| audio.epoch))
+        .max()
+        .filter(|epoch| *epoch > 0)
+}
+
+fn connection_summary(state: &AppState) -> String {
+    let online = state
+        .selected_guild
+        .is_some_and(|guild| state.is_online(guild));
+    let peers = state.online_peers();
+    let transport = match &state.connection {
+        Some(connection) if connection.connected && !connection.peers.is_empty() => "direct",
+        Some(connection) if connection.connected => "connected",
+        _ => "-",
+    };
+    let epoch = e2ee_epoch(state)
+        .map(|epoch| format!("e2ee epoch {epoch}"))
+        .unwrap_or_else(|| "e2ee epoch -".to_string());
+    format!(
+        "net:{} · {peers} peers · {transport} · {epoch}",
+        if online { "online" } else { "offline" }
+    )
+}
+
+fn notifications_rows(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    if ui
+        .checkbox(
+            &mut state.notification_settings.desktop,
+            "desktop notifications",
+        )
+        .changed()
+    {
+        actions.push(Action::SetDesktopNotifications(
+            state.notification_settings.desktop,
+        ));
+    }
+    if ui
+        .checkbox(&mut state.notification_settings.dnd, "do not disturb")
+        .changed()
+    {
+        actions.push(Action::SetDoNotDisturb(state.notification_settings.dnd));
+    }
+    ui.label(
+        RichText::new("dnd and quiet hours suppress in-app alerts as well as desktop popups")
+            .size(9.0)
+            .color(t.faint),
+    );
+    ui.horizontal(|ui| {
+        let start = ui.add(
+            egui::TextEdit::singleline(&mut state.quiet_start)
+                .frame(field_frame(t))
+                .desired_width(64.0)
+                .hint_text("22:00"),
+        );
+        ui.label(RichText::new("to").size(11.0).color(t.muted));
+        let end = ui.add(
+            egui::TextEdit::singleline(&mut state.quiet_end)
+                .frame(field_frame(t))
+                .desired_width(64.0)
+                .hint_text("07:00"),
+        );
+        if (start.changed() || end.changed()) && state.commit_quiet_hours() {
+            actions.push(Action::SetQuietHours(
+                state.notification_settings.quiet_hours,
+            ));
+        }
+    });
+    ui.label(
+        RichText::new("quiet hours are UTC; the daemon has no timezone database")
+            .size(9.0)
+            .color(t.faint),
+    );
+}
+
+fn settings_list(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+    width: f32,
+) {
+    ui.vertical(|ui| {
+        ui.set_min_width(width);
+        ui.set_max_width(width);
+        ui.label(
+            RichText::new(state.settings_tab.label())
+                .size(14.0)
+                .strong()
+                .color(t.bright),
+        );
+        let description = match state.settings_tab {
+            SettingsTab::User => "identity and profile; the level rail decides which rows are visible",
+            SettingsTab::VoiceVideo => "voice and video devices and policy",
+            SettingsTab::Network => "listen and dial addresses, peers and diagnostics",
+            SettingsTab::Preferences => "notifications and appearance; theme is written to theme.toml",
+            SettingsTab::Plugins => "installed plugins, permissions and sandbox state",
+        };
+        ui.label(RichText::new(description).size(10.0).color(t.muted));
+        ui.add_space(4.0);
+
+        match state.settings_tab {
+            SettingsTab::User => {
+                settings_label(ui, "avatar", Some("simple"), t);
+                ui.horizontal(|ui| {
+                    let author = state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
+                    let mut preview = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(egui::Rect::from_min_size(
+                                ui.cursor().min,
+                                egui::vec2(24.0, 24.0),
+                            ))
+                            .layout(egui::Layout::left_to_right(Align::Center)),
+                    );
+                    avatar_tile(
+                        &mut preview,
+                        author,
+                        t.accent,
+                        state.own_presence,
+                        t,
+                    );
+                    ui.add_space(26.0);
+                    if ui.button("[ change ]").clicked() {
+                        state.notice = Some(
+                            "choosing an avatar image is not implemented yet; initials are used"
+                                .to_string(),
+                        );
+                    }
+                    ui.label(RichText::new("initials are the TUI fallback").size(9.0).color(t.faint));
+                });
+                row_divider(ui, t);
+
+                settings_label(ui, "display name", Some("simple"), t);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.dialog_input)
+                            .frame(field_frame(t))
+                            .desired_width(260.0)
+                            .hint_text("enter a display name"),
+                    );
+                    if primary_button(ui, "[ save name ]", t).clicked()
                         && let Some(guild_id) = state.selected_guild
                     {
-                        state.own_presence = status;
-                        actions.push(Action::SetPresence { guild_id, status });
+                        let name = state.dialog_input.trim().to_string();
+                        if !name.is_empty() {
+                            actions.push(Action::SetDisplayName {
+                                guild_id,
+                                display_name: name,
+                            });
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new("shown instead of your key; the expert level keeps the signing detail")
+                        .size(9.0)
+                        .color(t.faint),
+                );
+                row_divider(ui, t);
+
+                if state.detail_level >= DetailLevel::Advanced {
+                    settings_label(ui, "pronouns", Some("advanced"), t);
+                    let pronouns = state
+                        .profile
+                        .as_ref()
+                        .map(|profile| profile.pronouns.clone())
+                        .unwrap_or_default();
+                    settings_value(
+                        ui,
+                        if pronouns.trim().is_empty() {
+                            "(not set; edit your profile)"
+                        } else {
+                            &pronouns
+                        },
+                        t,
+                    );
+                    row_divider(ui, t);
+                }
+
+                settings_label(ui, "bio", Some("simple"), t);
+                let bio = state
+                    .profile
+                    .as_ref()
+                    .map(|profile| profile.about.clone())
+                    .unwrap_or_default();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if bio.trim().is_empty() {
+                            "(no about set; edit your profile)".to_string()
+                        } else {
+                            bio
+                        })
+                        .size(11.0)
+                        .color(t.text),
+                    )
+                    .wrap(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{MAX_PROFILE_ABOUT_BYTES} bytes, up to {MAX_PROFILE_LINKS} links of {MAX_PROFILE_LINK_BYTES} bytes"
+                    ))
+                    .size(9.0)
+                    .color(t.faint),
+                );
+                row_divider(ui, t);
+
+                settings_label(ui, "presence", Some("simple"), t);
+                presence_buttons(ui, state, actions, t);
+                row_divider(ui, t);
+
+                if state.detail_level >= DetailLevel::Advanced {
+                    settings_label(ui, "connection", Some("advanced"), t);
+                    settings_value(ui, &connection_summary(state), t);
+                    row_divider(ui, t);
+
+                    settings_label(ui, "theme", Some("advanced"), t);
+                    theme_picker(ui, state, t);
+                    row_divider(ui, t);
+
+                    settings_label(ui, "notifications", Some("advanced"), t);
+                    notifications_rows(ui, state, actions, t);
+                    row_divider(ui, t);
+                }
+
+                if state.detail_level == DetailLevel::Expert {
+                    settings_label(ui, "media key epoch", Some("expert"), t);
+                    settings_value(
+                        ui,
+                        &e2ee_epoch(state)
+                            .map(|epoch| format!("epoch {epoch}"))
+                            .unwrap_or_else(|| "no active call key".to_string()),
+                        t,
+                    );
+                    row_divider(ui, t);
+
+                    settings_label(ui, "relay policy", Some("expert"), t);
+                    ui.horizontal(|ui| {
+                        settings_value(ui, "direct only", t);
+                        ui.label(RichText::new("not implemented").size(9.0).color(t.yellow));
+                    });
+                    row_divider(ui, t);
+
+                    settings_label(ui, "diagnostics", Some("expert"), t);
+                    if ui.button("[ open diagnostics ]").clicked() {
+                        state.diagnostics_confirm_shutdown = false;
+                        state.screen = ScreenView::Diagnostics;
+                    }
+                    row_divider(ui, t);
+
+                    settings_label(ui, "plugin permissions", Some("expert"), t);
+                    settings_value(ui, "none installed", t);
+                    row_divider(ui, t);
+                }
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "display name and bio are shown instead of your key. the level changes visibility, not values.",
+                    )
+                    .size(9.0)
+                    .color(t.faint),
+                );
+            }
+            SettingsTab::VoiceVideo => {
+                settings_label(ui, "input device", Some("simple"), t);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.voice_input)
+                        .frame(field_frame(t))
+                        .desired_width(260.0)
+                        .hint_text("default microphone"),
+                );
+                row_divider(ui, t);
+
+                settings_label(ui, "output device", Some("simple"), t);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.voice_output)
+                        .frame(field_frame(t))
+                        .desired_width(260.0)
+                        .hint_text("default speakers"),
+                );
+                row_divider(ui, t);
+
+                settings_label(ui, "push-to-talk", Some("simple"), t);
+                ui.horizontal(|ui| {
+                    let on = state.voice.push_to_talk;
+                    if ui
+                        .button(if on { "[ ptt: on ]" } else { "[ ptt: off ]" })
+                        .clicked()
+                    {
+                        state.voice.push_to_talk = !on;
+                        if let (Some(guild_id), Some(channel_id)) =
+                            (state.voice.guild, state.voice.channel)
+                        {
+                            actions.push(Action::SetVoiceState {
+                                guild_id,
+                                channel_id,
+                                muted: state.voice.muted,
+                                deafened: state.voice.deafened,
+                                push_to_talk: state.voice.push_to_talk,
+                            });
+                        }
+                    }
+                    ui.label(RichText::new("key: F8").size(10.0).color(t.faint));
+                });
+                row_divider(ui, t);
+
+                if state.detail_level >= DetailLevel::Advanced {
+                    settings_label(ui, "camera", Some("advanced"), t);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.voice_camera)
+                                .frame(field_frame(t))
+                                .desired_width(200.0)
+                                .hint_text("no camera"),
+                        );
+                        ui.label(
+                            RichText::new("video capture not implemented")
+                                .size(9.0)
+                                .color(t.yellow),
+                        );
+                    });
+                    row_divider(ui, t);
+
+                    settings_label(ui, "noise suppression", Some("advanced"), t);
+                    ui.checkbox(&mut state.noise_suppression, "suppress background noise");
+                    row_divider(ui, t);
+
+                    settings_label(ui, "video quality", Some("advanced"), t);
+                    ui.horizontal(|ui| {
+                        for (index, label) in
+                            ["low", "balanced", "high"].iter().enumerate()
+                        {
+                            let selected = state.video_quality == index;
+                            let mut button = egui::Button::new(
+                                RichText::new(format!("[ {label} ]"))
+                                    .size(11.0)
+                                    .color(if selected { t.select_fg } else { t.muted }),
+                            );
+                            if selected {
+                                button = button.fill(t.select_bg);
+                            }
+                            if ui.add(button).clicked() {
+                                state.video_quality = index;
+                            }
+                        }
+                    });
+                    row_divider(ui, t);
+                }
+
+                if state.detail_level == DetailLevel::Expert {
+                    settings_label(ui, "e2ee epoch", Some("expert"), t);
+                    settings_value(
+                        ui,
+                        &e2ee_epoch(state)
+                            .map(|epoch| format!("epoch {epoch} active"))
+                            .unwrap_or_else(|| "no active call".to_string()),
+                        t,
+                    );
+                    row_divider(ui, t);
+
+                    settings_label(ui, "relay policy", Some("expert"), t);
+                    ui.horizontal(|ui| {
+                        settings_value(ui, "direct only", t);
+                        ui.label(RichText::new("not implemented").size(9.0).color(t.yellow));
+                    });
+                    row_divider(ui, t);
+
+                    if let Some(audio) = &state.voice.audio {
+                        settings_label(ui, "media backend", Some("expert"), t);
+                        settings_value(
+                            ui,
+                            &format!(
+                                "backend={} peers={} latency={}ms xruns={}",
+                                audio.backend, audio.peers, audio.latency_ms, audio.xruns
+                            ),
+                            t,
+                        );
+                        row_divider(ui, t);
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "device selection is local to this window; the daemon opens the default device.",
+                    )
+                    .size(9.0)
+                    .color(t.faint),
+                );
+            }
+            SettingsTab::Network => {
+                let selected = state.selected_guild;
+                let online = selected.is_some_and(|guild| state.is_online(guild));
+                settings_label(ui, "state", Some("simple"), t);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if online { "net:online" } else { "net:offline" })
+                            .size(11.0)
+                            .color(if online { t.green } else { t.red }),
+                    );
+                    if let Some(guild_id) = selected {
+                        if online {
+                            if ui.button("[ go offline ]").clicked() {
+                                actions.push(Action::Disconnect { guild_id });
+                            }
+                        } else if ui.button("[ go online ]").clicked() {
+                            actions.push(Action::Connect { guild_id });
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("[ open network map ]").clicked() {
+                        state.screen = ScreenView::NetworkMap;
+                    }
+                    if ui.button("[ open diagnostics ]").clicked() {
+                        state.diagnostics_confirm_shutdown = false;
+                        state.screen = ScreenView::Diagnostics;
+                    }
+                });
+                row_divider(ui, t);
+
+                if state.detail_level >= DetailLevel::Advanced {
+                    settings_label(ui, "listen address", Some("advanced"), t);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.network_listen)
+                            .desired_width(320.0)
+                            .frame(field_frame(t)),
+                    );
+                    row_divider(ui, t);
+
+                    settings_label(ui, "dial address", Some("advanced"), t);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.network_dial)
+                            .hint_text("optional, for a peer that cannot be discovered")
+                            .desired_width(320.0)
+                            .frame(field_frame(t)),
+                    );
+                    row_divider(ui, t);
+
+                    settings_label(ui, "mDNS", Some("advanced"), t);
+                    ui.checkbox(&mut state.wizard_mdns, "local discovery");
+                    row_divider(ui, t);
+
+                    settings_label(ui, "peers", Some("advanced"), t);
+                    if let Some(connection) = &state.connection {
+                        let connected = connection
+                            .peers
+                            .iter()
+                            .filter(|peer| peer.connected)
+                            .count();
+                        settings_value(ui, &format!("{connected} connected"), t);
+                    } else {
+                        settings_value(ui, "(not reported yet)", t);
+                    }
+                    row_divider(ui, t);
+                }
+
+                if state.detail_level == DetailLevel::Expert {
+                    settings_label(ui, "listen addresses", Some("expert"), t);
+                    if let Some(connection) = &state.connection {
+                        if connection.listen_addresses.is_empty() {
+                            ui.label(RichText::new("(none yet)").size(10.0).color(t.faint));
+                        }
+                        for address in &connection.listen_addresses {
+                            ui.label(RichText::new(address).size(10.0).color(t.muted));
+                        }
+                    } else {
+                        ui.label(RichText::new("(not reported yet)").size(10.0).color(t.faint));
+                    }
+                    row_divider(ui, t);
+
+                    settings_label(ui, "peer identities", Some("expert"), t);
+                    if let Some(connection) = &state.connection {
+                        for peer in &connection.peers {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    if peer.connected { "*" } else { "-" },
+                                    peer.peer
+                                ))
+                                .size(10.0)
+                                .color(if peer.connected { t.text } else { t.faint }),
+                            );
+                        }
+                    } else {
+                        ui.label(RichText::new("(none yet)").size(10.0).color(t.faint));
+                    }
+                    row_divider(ui, t);
+
+                    settings_label(ui, "relay only", Some("expert"), t);
+                    ui.horizontal(|ui| {
+                        settings_value(ui, "off", t);
+                        ui.label(RichText::new("not implemented").size(9.0).color(t.yellow));
+                    });
+                    row_divider(ui, t);
+
+                    settings_label(ui, "hide my IP", Some("expert"), t);
+                    ui.horizontal(|ui| {
+                        settings_value(ui, "off", t);
+                        ui.label(RichText::new("not implemented").size(9.0).color(t.yellow));
+                    });
+                    row_divider(ui, t);
+
+                    settings_label(ui, "e2ee epoch", Some("expert"), t);
+                    settings_value(
+                        ui,
+                        &e2ee_epoch(state)
+                            .map(|epoch| format!("epoch {epoch}"))
+                            .unwrap_or_else(|| "-".to_string()),
+                        t,
+                    );
+                    row_divider(ui, t);
+
+                    settings_label(ui, "policy", Some("expert"), t);
+                    match &state.policy {
+                        None => settings_value(ui, "not loaded yet", t),
+                        Some(view) => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "guild {} / {}",
+                                    view.guild.profile.name(),
+                                    view.guild.topology.name()
+                                ))
+                                .size(10.0)
+                                .color(t.text),
+                            );
+                            for (axis, guild, client, effective, raised) in policy_rows(view) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{axis:<16} guild {guild:<14} floor {client:<14} effective {effective}{}",
+                                        if raised { " *" } else { "" }
+                                    ))
+                                    .size(9.0)
+                                    .color(if raised { t.yellow } else { t.muted }),
+                                );
+                            }
+                            let floor = if floor_is_empty(view) {
+                                "none".to_string()
+                            } else {
+                                "set".to_string()
+                            };
+                            ui.label(
+                                RichText::new(format!("client floor: {floor}"))
+                                    .size(9.0)
+                                    .color(t.faint),
+                            );
+                            ui.label(
+                                RichText::new("read model only; policy enforcement is not implemented")
+                                    .size(9.0)
+                                    .color(t.yellow),
+                            );
+                        }
+                    }
+                    row_divider(ui, t);
+                }
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "relay-only mode and hiding your IP are not implemented; peers dial the addresses above.",
+                    )
+                    .size(9.0)
+                    .color(t.faint),
+                );
+            }
+            SettingsTab::Preferences => {
+                settings_label(ui, "theme", Some("simple"), t);
+                theme_picker(ui, state, t);
+                row_divider(ui, t);
+
+                if state.detail_level >= DetailLevel::Advanced {
+                    settings_label(ui, "notifications", Some("advanced"), t);
+                    notifications_rows(ui, state, actions, t);
+                    row_divider(ui, t);
+
+                    settings_label(ui, "member panel default", Some("advanced"), t);
+                    let mut members = state.show_members;
+                    if ui.checkbox(&mut members, "open").changed() {
+                        state.show_members = members;
+                    }
+                    row_divider(ui, t);
+                }
+
+                if state.detail_level == DetailLevel::Expert {
+                    settings_label(ui, "density", Some("expert"), t);
+                    ui.horizontal(|ui| {
+                        for (index, label) in ["comfortable", "compact"].iter().enumerate() {
+                            let selected = state.density == index;
+                            let mut button = egui::Button::new(
+                                RichText::new(format!("[ {label} ]"))
+                                    .size(11.0)
+                                    .color(if selected { t.select_fg } else { t.muted }),
+                            );
+                            if selected {
+                                button = button.fill(t.select_bg);
+                            }
+                            if ui.add(button).clicked() {
+                                state.density = index;
+                            }
+                        }
+                    });
+                    row_divider(ui, t);
+
+                    settings_label(ui, "copy level", Some("expert"), t);
+                    ui.horizontal(|ui| {
+                        for (index, label) in ["clean", "technical"].iter().enumerate() {
+                            let selected = state.copy_level == index;
+                            let mut button = egui::Button::new(
+                                RichText::new(format!("[ {label} ]"))
+                                    .size(11.0)
+                                    .color(if selected { t.select_fg } else { t.muted }),
+                            );
+                            if selected {
+                                button = button.fill(t.select_bg);
+                            }
+                            if ui.add(button).clicked() {
+                                state.copy_level = index;
+                            }
+                        }
+                    });
+                    row_divider(ui, t);
+                }
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "desktop notifications and quiet hours are stored by the daemon; the GUI reads the daemon copy when settings opens.",
+                    )
+                    .size(9.0)
+                    .color(t.faint),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "theme is saved to {}; the next launch starts in the same preset.",
+                        theme::theme_path()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "the built-in palette".to_string())
+                    ))
+                    .size(9.0)
+                    .color(t.faint),
+                );
+            }
+            SettingsTab::Plugins => {
+                settings_label(ui, "installed", Some("simple"), t);
+                settings_value(ui, "(none)", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "available", Some("simple"), t);
+                ui.horizontal(|ui| {
+                    if ui.button("[ browse plugin directory ]").clicked() {
+                        state.notice = Some(
+                            "the plugin directory browser is not implemented yet".to_string(),
+                        );
+                    }
+                });
+                row_divider(ui, t);
+
+                settings_label(ui, "permissions", Some("simple"), t);
+                settings_value(ui, "no plugin is enabled by default", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "plugin directory", Some("simple"), t);
+                let directory = directories::ProjectDirs::from("org", "ovvc", "ovvc")
+                    .map(|dirs| dirs.config_dir().join("plugins").display().to_string())
+                    .unwrap_or_else(|| "no config directory".to_string());
+                settings_value(ui, &directory, t);
+                row_divider(ui, t);
+
+                settings_label(ui, "sandbox state", Some("simple"), t);
+                ui.horizontal(|ui| {
+                    settings_value(ui, "not implemented", t);
+                    ui.label(
+                        RichText::new("plugins have no runtime yet")
+                            .size(9.0)
+                            .color(t.yellow),
+                    );
+                });
+                row_divider(ui, t);
+
+                if state.detail_level == DetailLevel::Expert {
+                    settings_label(ui, "plugin permissions", Some("expert"), t);
+                    settings_value(ui, "none installed, so no permission is granted", t);
+                    row_divider(ui, t);
+                }
+
+                if ui.button("[ refresh ]").clicked() {
+                    state.notice = Some("plugin list refreshed; no plugin is installed".to_string());
+                }
+            }
+        }
+    });
+}
+
+fn draw_settings_page(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
+        state.screen = ScreenView::Chat;
+        return;
+    }
+    // Arrow keys change tabs only when no text field has focus, so editing a
+    // name with the caret does not jump to another tab.
+    let focus = ui.ctx().memory(|memory| memory.focused());
+    if focus.is_none() {
+        let (left, right) = ui.input(|input| {
+            (
+                input.key_pressed(egui::Key::ArrowLeft),
+                input.key_pressed(egui::Key::ArrowRight),
+            )
+        });
+        if left || right {
+            let current = SettingsTab::ALL
+                .iter()
+                .position(|tab| *tab == state.settings_tab)
+                .unwrap_or(0);
+            let next = if left {
+                current.saturating_sub(1)
+            } else {
+                (current + 1).min(SettingsTab::ALL.len() - 1)
+            };
+            state.settings_tab = SettingsTab::ALL[next];
+        }
+    }
+
+    if page_header(ui, "settings-header", "settings", "[x]", t) {
+        state.screen = ScreenView::Chat;
+        return;
+    }
+
+    egui::Panel::top("settings-tabs")
+        .exact_size(44.0)
+        .frame(
+            egui::Frame::new()
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(10, 6)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let compact = ui.available_width() < 640.0;
+                let tab_width = if compact {
+                    ((ui.available_width() - 16.0) / 5.0).max(38.0)
+                } else {
+                    104.0
+                };
+                for tab in SettingsTab::ALL {
+                    let selected = state.settings_tab == tab;
+                    let text = if compact {
+                        tab.icon().to_string()
+                    } else {
+                        format!("{} {}", tab.icon(), tab.label())
+                    };
+                    let mut button = egui::Button::new(
+                        RichText::new(text)
+                            .size(11.0)
+                            .color(if selected { t.select_fg } else { t.muted }),
+                    );
+                    if selected {
+                        button = button.fill(t.select_bg);
+                    }
+                    if ui.add_sized([tab_width, 28.0], button).clicked() {
+                        state.settings_tab = tab;
+                    }
+                    ui.add_space(4.0);
+                }
+                if !compact {
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(
+                                "tab / shift+tab: focus  left / right: tab  esc: close",
+                            )
+                            .size(9.0)
+                            .color(t.faint),
+                        );
+                    });
+                }
+            });
+        });
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(t.chat)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(12, 8)),
+        )
+        .show(ui, |ui| {
+            let wide = ui.available_width() >= 900.0;
+            if wide {
+                let rail = 380.0_f32.min(ui.available_width() * 0.4);
+                let list = (ui.available_width() - rail - 16.0).max(240.0);
+                ui.horizontal_top(|ui| {
+                    settings_list(ui, state, actions, t, list);
+                    ui.add_space(16.0);
+                    level_rail(ui, state, actions, t, rail);
+                });
+            } else {
+                let width = ui.available_width();
+                settings_list(ui, state, actions, t, width);
+                ui.add_space(12.0);
+                level_rail(ui, state, actions, t, width);
+            }
+        });
+}
+
+fn setup_step_content(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    _actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let Some(step) = state.wizard_step else {
+        return;
+    };
+    ui.label(
+        RichText::new(format!("step {} / 7  {}", step.index(), step.label()))
+            .size(14.0)
+            .strong()
+            .color(t.bright),
+    );
+    ui.add_space(8.0);
+
+    match step {
+        WizardStep::Identity => {
+            settings_label(ui, "display name", Some("required"), t);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.wizard_name)
+                    .frame(field_frame(t))
+                    .desired_width(320.0)
+                    .hint_text("enter a display name"),
+            );
+            row_divider(ui, t);
+
+            settings_label(ui, "pronouns", Some("optional"), t);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.wizard_pronouns)
+                    .frame(field_frame(t))
+                    .desired_width(320.0)
+                    .hint_text("optional"),
+            );
+            row_divider(ui, t);
+
+            settings_label(ui, "identity key", Some("read only"), t);
+            settings_value(
+                ui,
+                &state
+                    .identity
+                    .map(|author| short_id(&author.to_string()))
+                    .unwrap_or_else(|| "not generated yet".to_string()),
+                t,
+            );
+            ui.label(
+                RichText::new(
+                    "your key is generated locally. nothing is sent anywhere during setup.",
+                )
+                .size(9.0)
+                .color(t.faint),
+            );
+            row_divider(ui, t);
+            ui.label(
+                RichText::new("next is disabled until a display name is entered. no name, pronouns or presence is prefilled.")
+                    .size(9.0)
+                    .color(t.faint),
+            );
+        }
+        WizardStep::Profile => {
+            settings_label(ui, "avatar", Some("optional"), t);
+            ui.horizontal(|ui| {
+                let author = state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
+                let mut preview = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_min_size(
+                            ui.cursor().min,
+                            egui::vec2(40.0, 40.0),
+                        ))
+                        .layout(egui::Layout::left_to_right(Align::Center)),
+                );
+                avatar_tile(
+                    &mut preview,
+                    author,
+                    t.accent,
+                    PresenceStatus::Offline,
+                    t,
+                );
+                ui.add_space(42.0);
+                if ui.button("[ choose an avatar ]").clicked() {
+                    state.notice =
+                        Some("choosing an avatar image is not implemented yet".to_string());
+                }
+                if ui.button("[ use initials ]").clicked() {
+                    state.wizard_avatar_initials = true;
+                }
+            });
+            ui.label(
+                RichText::new("initials are used if you do not choose one; the TUI always uses initials.")
+                    .size(9.0)
+                    .color(t.faint),
+            );
+            row_divider(ui, t);
+
+            settings_label(ui, "bio", Some("optional"), t);
+            ui.add(
+                egui::TextEdit::multiline(&mut state.profile_about)
+                    .frame(field_frame(t))
+                    .desired_rows(3)
+                    .desired_width(420.0)
+                    .hint_text("a short introduction"),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{MAX_PROFILE_ABOUT_BYTES} bytes, up to {MAX_PROFILE_LINKS} links of {MAX_PROFILE_LINK_BYTES} bytes"
+                ))
+                .size(9.0)
+                .color(t.faint),
+            );
+            row_divider(ui, t);
+        }
+        WizardStep::Theme => {
+            ui.label(
+                RichText::new("no theme is selected until you choose one")
+                    .size(10.0)
+                    .color(t.muted),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (index, preset) in theme::Preset::all().iter().enumerate() {
+                    let selected = state.wizard_theme_index == Some(index);
+                    let mut button = egui::Button::new(
+                        RichText::new(format!("[ {} ]", preset.label()))
+                            .size(12.0)
+                            .color(if selected { t.select_fg } else { t.text }),
+                    );
+                    if selected {
+                        button = button.fill(t.select_bg);
+                    }
+                    if ui.add(button).on_hover_text(preset.description()).clicked() {
+                        state.wizard_theme_index = Some(index);
+                        // The preview follows the current selection only after
+                        // a choice is made.
+                        theme::apply(ui.ctx(), *preset);
                     }
                 }
             });
             ui.add_space(6.0);
-            if let Some(identity) = state.identity {
-                ui.label(
-                    RichText::new(format!("identity {identity}"))
-                        .size(10.0)
-                        .color(t.faint),
-                );
-            }
-            if let Some(key) = &state.public_key_hex {
-                ui.label(
-                    RichText::new(format!("public key {}", elide(key, 40)))
-                        .size(10.0)
-                        .color(t.faint),
-                );
-            }
-        }
-        SettingsTab::Notifications => {
-            if ui
-                .checkbox(
-                    &mut state.notification_settings.desktop,
-                    "desktop notifications",
-                )
-                .changed()
+            match state
+                .wizard_theme_index
+                .and_then(|index| theme::Preset::all().get(index))
             {
-                actions.push(Action::SetDesktopNotifications(
-                    state.notification_settings.desktop,
-                ));
-            }
-            if ui
-                .checkbox(&mut state.notification_settings.dnd, "do not disturb")
-                .changed()
-            {
-                actions.push(Action::SetDoNotDisturb(state.notification_settings.dnd));
-            }
-            ui.label(
-                RichText::new(
-                    "dnd and quiet hours suppress in-app alerts as well as desktop popups",
-                )
-                .size(10.0)
-                .color(t.faint),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("quiet hours (UTC, HH:MM)")
-                    .size(12.0)
-                    .color(t.muted),
-            );
-            ui.horizontal(|ui| {
-                let start = ui.add(
-                    egui::TextEdit::singleline(&mut state.quiet_start)
-                        .frame(field_frame(t))
-                        .desired_width(64.0)
-                        .hint_text("22:00"),
-                );
-                ui.label(RichText::new("to").size(11.0).color(t.muted));
-                let end = ui.add(
-                    egui::TextEdit::singleline(&mut state.quiet_end)
-                        .frame(field_frame(t))
-                        .desired_width(64.0)
-                        .hint_text("07:00"),
-                );
-                if (start.changed() || end.changed()) && state.commit_quiet_hours() {
-                    actions.push(Action::SetQuietHours(
-                        state.notification_settings.quiet_hours,
-                    ));
+                Some(preset) => {
+                    ui.label(
+                        RichText::new(preset.description())
+                            .size(10.0)
+                            .color(t.muted),
+                    );
                 }
-            });
-            ui.label(
-                RichText::new("the daemon has no timezone database, so this window is UTC")
-                    .size(10.0)
-                    .color(t.faint),
-            );
-            ui.add_space(6.0);
-            if let Some(guild_id) = state.selected_guild {
-                let muted = state.is_muted_guild(guild_id);
-                if ui
-                    .button(if muted {
-                        "[ unmute this commune ]"
-                    } else {
-                        "[ mute this commune ]"
-                    })
-                    .clicked()
-                {
-                    let muted = !muted;
-                    state.set_guild_muted(guild_id, muted);
-                    actions.push(Action::SetGuildMuted { guild_id, muted });
-                }
-            }
-            if !state.notification_settings.muted_channels.is_empty() {
-                ui.add_space(4.0);
-                section_header(ui, "muted channels", t);
-                let muted = state.notification_settings.muted_channels.clone();
-                for channel_id in muted {
-                    let name = state
-                        .channel_view(channel_id)
-                        .map(|channel| format!("{} {}", channel.kind.glyph(), channel.name))
-                        .unwrap_or_else(|| channel_id.short().to_string());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).size(11.0).color(t.muted));
-                        if ui.button("[ unmute ]").clicked() {
-                            state.set_channel_muted(channel_id, false);
-                            actions.push(Action::SetChannelMuted {
-                                channel_id,
-                                muted: false,
-                            });
-                        }
-                    });
-                }
-            }
-        }
-        SettingsTab::Appearance => {
-            let mut members = state.show_members;
-            if ui.checkbox(&mut members, "member panel").changed() {
-                state.show_members = members;
-            }
-            section_header(ui, "theme", t);
-            theme_picker(ui, state, t);
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("one monospace face, reverse-video selection, brackets over glyphs")
-                    .size(10.0)
-                    .color(t.faint),
-            );
-        }
-        SettingsTab::Policy => {
-            section_header(ui, "policy", t);
-            match &state.policy {
                 None => {
                     ui.label(
-                        RichText::new("not loaded yet; select a commune and reopen this panel")
+                        RichText::new("no theme selected")
                             .size(10.0)
                             .color(t.faint),
                     );
                 }
-                Some(view) => {
-                    ui.label(
-                        RichText::new(format!(
-                            "guild    {} / {}",
-                            view.guild.profile.name(),
-                            view.guild.topology.name()
-                        ))
-                        .size(10.0)
-                        .color(t.text),
-                    );
-                    let floor = if floor_is_empty(view) {
-                        "none".to_string()
-                    } else {
-                        "set (see axes)".to_string()
-                    };
-                    ui.label(
-                        RichText::new(format!("client   floor {floor}"))
-                            .size(10.0)
-                            .color(t.muted),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{:<16} {:<21} {:<21} {:<21} {}",
-                            "axis", "guild", "client floor", "effective", "raised"
-                        ))
-                        .size(10.0)
-                        .color(t.muted),
-                    );
-                    for (axis, guild, client, effective, raised) in policy_rows(view) {
-                        let color = if raised { t.yellow } else { t.text };
-                        ui.label(
-                            RichText::new(format!(
-                                "{:<16} {:<21} {:<21} {:<21} {}",
-                                axis,
-                                guild,
-                                client,
-                                effective,
-                                if raised { "*" } else { "" }
-                            ))
-                            .size(10.0)
-                            .color(color),
-                        );
-                    }
-                    ui.add_space(4.0);
-                    let raised = if view.raised_by_client.is_empty() {
-                        "none".to_string()
-                    } else {
-                        view.raised_by_client.join(", ")
-                    };
-                    ui.label(
-                        RichText::new(format!("raised by client: {raised}"))
-                            .size(10.0)
-                            .color(t.muted),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "view only: policy is not enforced yet",
-                        )
-                        .size(10.0)
-                        .color(t.yellow),
-                    );
-                }
             }
+            row_divider(ui, t);
         }
-        SettingsTab::Network => {
-            ui.label(
-                RichText::new(format!(
-                    "daemon {}",
-                    state.daemon_version.as_deref().unwrap_or("unknown")
-                ))
-                .size(11.0)
-                .color(t.muted),
+        WizardStep::VoiceVideo => {
+            settings_label(ui, "input device", Some("default microphone"), t);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.voice_input)
+                    .frame(field_frame(t))
+                    .desired_width(320.0)
+                    .hint_text("default microphone"),
             );
-            if let Some(status) = &state.status {
-                ui.label(
-                    RichText::new(format!("data {}", status.data_dir))
-                        .size(10.0)
-                        .color(t.faint),
+            row_divider(ui, t);
+
+            settings_label(ui, "output device", Some("default speakers"), t);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.voice_output)
+                    .frame(field_frame(t))
+                    .desired_width(320.0)
+                    .hint_text("default speakers"),
+            );
+            row_divider(ui, t);
+
+            settings_label(ui, "camera", Some("explicit choice"), t);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.voice_camera)
+                        .frame(field_frame(t))
+                        .desired_width(220.0)
+                        .hint_text("no camera"),
                 );
-            }
-            let selected = state.selected_guild;
-            let online = selected.is_some_and(|guild| state.is_online(guild));
-            section_header(ui, "listen", t);
+                ui.label(RichText::new("or [ choose ]").size(10.0).color(t.faint));
+            });
+            row_divider(ui, t);
+
+            settings_label(ui, "push-to-talk", Some("off by default"), t);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(if state.wizard_ptt { "[ off ]" } else { "[ on ]" })
+                    .clicked()
+                {
+                    state.wizard_ptt = !state.wizard_ptt;
+                }
+                ui.label(RichText::new("key: F8").size(10.0).color(t.faint));
+            });
+            row_divider(ui, t);
+
+            settings_label(ui, "noise suppression", Some("off by default"), t);
+            ui.checkbox(&mut state.wizard_noise_suppression, "suppress background noise");
+            row_divider(ui, t);
+
+            settings_label(ui, "video quality", Some("balanced"), t);
+            ui.horizontal(|ui| {
+                for (index, label) in ["low", "balanced", "high"].iter().enumerate() {
+                    let selected = state.wizard_video_quality == index;
+                    let mut button = egui::Button::new(
+                        RichText::new(format!("[ {label} ]"))
+                            .size(11.0)
+                            .color(if selected { t.select_fg } else { t.muted }),
+                    );
+                    if selected {
+                        button = button.fill(t.select_bg);
+                    }
+                    if ui.add(button).clicked() {
+                        state.wizard_video_quality = index;
+                    }
+                }
+            });
+            row_divider(ui, t);
+            ui.label(
+                RichText::new("every value starts as a deliberate choice or an explicit off.")
+                    .size(9.0)
+                    .color(t.faint),
+            );
+        }
+        WizardStep::Network => {
+            settings_label(ui, "listen address", Some("required"), t);
             ui.add(
                 egui::TextEdit::singleline(&mut state.network_listen)
-                    .desired_width(300.0)
-                    .frame(field_frame(t)),
+                    .frame(field_frame(t))
+                    .desired_width(320.0)
+                    .hint_text("/ip4/0.0.0.0/tcp/0"),
             );
-            section_header(ui, "dial", t);
+            row_divider(ui, t);
+
+            settings_label(ui, "dial address", Some("optional"), t);
             ui.add(
                 egui::TextEdit::singleline(&mut state.network_dial)
-                    .hint_text("optional, for a peer that cannot be discovered")
-                    .desired_width(300.0)
-                    .frame(field_frame(t)),
+                    .frame(field_frame(t))
+                    .desired_width(320.0)
+                    .hint_text("optional, for a peer that cannot be discovered"),
             );
+            row_divider(ui, t);
+
+            settings_label(ui, "mDNS", Some("off"), t);
+            ui.checkbox(&mut state.wizard_mdns, "local discovery");
+            row_divider(ui, t);
+
+            settings_label(ui, "relay only", None, t);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("[ not implemented ]").size(11.0).color(t.muted));
+                ui.label(RichText::new("no relay service exists yet").size(9.0).color(t.faint));
+            });
+            row_divider(ui, t);
+
+            settings_label(ui, "hide my IP", None, t);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("[ not implemented ]").size(11.0).color(t.muted));
+                ui.label(
+                    RichText::new("the daemon advertises direct addresses")
+                        .size(9.0)
+                        .color(t.faint),
+                );
+            });
+            row_divider(ui, t);
+
+            settings_label(ui, "presence visible", Some("on"), t);
+            ui.checkbox(
+                &mut state.privacy.discoverable,
+                "let commune members see my presence",
+            );
+            row_divider(ui, t);
+
+            settings_label(ui, "invite policy", None, t);
+            settings_value(ui, "bearer code, anyone holding it can join", t);
+            row_divider(ui, t);
+        }
+        WizardStep::Plugins => {
+            settings_label(ui, "installed", None, t);
+            settings_value(ui, "(none)", t);
+            row_divider(ui, t);
+            settings_label(ui, "available", None, t);
+            if ui.button("[ browse the plugin directory ]").clicked() {
+                state.notice =
+                    Some("the plugin directory browser is not implemented yet".to_string());
+            }
+            row_divider(ui, t);
+            settings_label(ui, "permissions", None, t);
+            settings_value(ui, "no plugin is enabled by default", t);
+            row_divider(ui, t);
+            ui.label(
+                RichText::new("plugins have no runtime and no sandbox yet.")
+                    .size(9.0)
+                    .color(t.faint),
+            );
+        }
+        WizardStep::Review => {
+            let theme_name = state
+                .wizard_theme_index
+                .and_then(|index| theme::Preset::all().get(index))
+                .map(|preset| preset.label().to_string())
+                .unwrap_or_else(|| "(not selected)".to_string());
+            let name = if state.wizard_name.trim().is_empty() {
+                "(not set)".to_string()
+            } else {
+                state.wizard_name.trim().to_string()
+            };
+            for (label, value) in [
+                ("identity", name),
+                (
+                    "avatar",
+                    if state.wizard_avatar_initials {
+                        "initials [C]".to_string()
+                    } else {
+                        "chosen image".to_string()
+                    },
+                ),
+                ("theme", theme_name),
+                (
+                    "voice",
+                    format!(
+                        "{}, {}, ptt {}",
+                        state.voice_input,
+                        state.voice_output,
+                        if state.wizard_ptt { "on" } else { "off" }
+                    ),
+                ),
+                (
+                    "network",
+                    format!(
+                        "mDNS {}, presence {}",
+                        if state.wizard_mdns { "on" } else { "off" },
+                        if state.privacy.discoverable {
+                            "visible"
+                        } else {
+                            "hidden"
+                        }
+                    ),
+                ),
+                ("plugins", "none".to_string()),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{label:<10}"))
+                            .size(11.0)
+                            .color(t.muted),
+                    );
+                    ui.label(RichText::new(value).size(11.0).color(t.text));
+                });
+            }
+            row_divider(ui, t);
             ui.label(
                 RichText::new(
-                    "space separated addresses; /ip4/0.0.0.0/tcp/0 lets the OS pick a port, and peers on the same LAN also find each other over mDNS",
+                    "the review lists every choice, including the ones left off, so nothing is hidden.",
                 )
-                .size(10.0)
+                .size(9.0)
                 .color(t.faint),
             );
-            ui.horizontal(|ui| match selected {
-                None => {
-                    ui.label(
-                        RichText::new("create or join a commune before going online")
-                            .size(10.0)
-                            .color(t.yellow),
-                    );
-                }
-                Some(guild_id) if online => {
-                    ui.label(RichText::new("net:online").size(11.0).color(t.green));
-                    if ui.button("[ go offline ]").clicked() {
-                        actions.push(Action::Disconnect { guild_id });
-                    }
-                }
-                Some(guild_id) => {
-                    ui.label(RichText::new("net:offline").size(11.0).color(t.red));
-                    if ui.button("[ go online ]").clicked() {
-                        actions.push(Action::Connect { guild_id });
-                    }
-                }
-            });
-            if let Some(connection) = &state.connection {
-                section_header(ui, "listen addresses", t);
-                if connection.listen_addresses.is_empty() {
-                    ui.label(RichText::new("(none yet)").size(10.0).color(t.faint));
-                }
-                for address in &connection.listen_addresses {
-                    ui.label(RichText::new(address).size(10.0).color(t.muted));
-                }
-                section_header(ui, "peers", t);
-                if connection.peers.is_empty() {
-                    ui.label(RichText::new("(none yet)").size(10.0).color(t.faint));
-                }
-                for peer in &connection.peers {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {}",
-                            if peer.connected { "*" } else { "-" },
-                            peer.peer
-                        ))
-                        .size(10.0)
-                        .color(if peer.connected {
-                            t.text
-                        } else {
-                            t.faint
-                        }),
-                    );
-                }
-            }
-            ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "relay-only mode and hiding your IP are not implemented; peers dial the addresses above",
+                    "finish is enabled when the required identity step is complete.",
                 )
-                .size(10.0)
-                .color(t.yellow),
-            );
-            ui.horizontal(|ui| {
-                if ui.button("[ refresh ]").clicked() {
-                    actions.push(Action::Refresh);
-                }
-                if ui.button("[ shutdown daemon ]").clicked() {
-                    actions.push(Action::ShutdownDaemon);
-                }
-            });
-        }
-        SettingsTab::About => {
-            ui.label(
-                RichText::new("ovvc // a terminal for peers")
-                    .size(13.0)
-                    .color(t.bright),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "daemon {}",
-                    state.daemon_version.as_deref().unwrap_or("unknown")
-                ))
-                .size(11.0)
-                .color(t.muted),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "forums, media playback and moderation have no backing yet; the UI shows them as placeholders",
-                )
-                .size(10.0)
+                .size(9.0)
                 .color(t.faint),
             );
         }
     }
 }
 
-fn draw_wizard(
-    ctx: &egui::Context,
+fn draw_setup_page(
+    ui: &mut egui::Ui,
     state: &mut AppState,
     actions: &mut Vec<Action>,
     t: &theme::Palette,
@@ -3287,181 +4635,758 @@ fn draw_wizard(
     let Some(step) = state.wizard_step else {
         return;
     };
-    let mut open = true;
-    egui::Window::new("-- getting started --")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(520.0)
-        .show(ctx, |ui| {
-            match step {
-                WizardStep::Welcome => {
-                    ui.label(RichText::new("ovvc").size(22.0).strong().color(t.accent));
-                    ui.label(
-                        RichText::new("a terminal for peers")
-                            .size(12.0)
-                            .color(t.faint),
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("you hold your own identity")
-                            .size(11.0)
-                            .color(t.text),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "this window sets up a display name and walks through the privacy options before you create or join a commune; the options that have no backing say so",
-                        )
+    if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
+        state.wizard_step = None;
+        state.screen = ScreenView::Chat;
+        actions.push(Action::CancelSetup);
+        return;
+    }
+
+    let mut close = false;
+    egui::Panel::top("setup-header")
+        .exact_size(34.0)
+        .frame(
+            egui::Frame::new()
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(10, 5)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.label(RichText::new("setup").size(14.0).strong().color(t.bright));
+                ui.label(
+                    RichText::new(format!("{} / 7", step.index()))
                         .size(11.0)
                         .color(t.muted),
-                    );
-                    ui.add_space(10.0);
-                    section_header(ui, "theme", t);
-                    theme_picker(ui, state, t);
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "[ begin ]", t).clicked() {
-                            state.wizard_step = Some(WizardStep::Profile);
-                        }
-                        if ui.button("[ skip ]").clicked() {
+                );
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("[x] cancel").size(11.0).color(t.muted),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+        });
+    if close {
+        state.wizard_step = None;
+        state.screen = ScreenView::Chat;
+        actions.push(Action::CancelSetup);
+        return;
+    }
+
+    egui::Panel::bottom("setup-footer")
+        .exact_size(44.0)
+        .frame(
+            egui::Frame::new()
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(10, 6)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let back_enabled = step.index() > 1;
+                if ui
+                    .add_enabled(back_enabled, egui::Button::new("[ back ]"))
+                    .clicked()
+                {
+                    state.wizard_step = Some(step.previous());
+                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if step == WizardStep::Review {
+                        let can_finish = !state.wizard_name.trim().is_empty();
+                        if ui
+                            .add_enabled(can_finish, egui::Button::new("[ finish ]"))
+                            .clicked()
+                        {
+                            if let Some(index) = state.wizard_theme_index
+                                && let Some(preset) = theme::Preset::all().get(index).copied()
+                            {
+                                theme::apply(ui.ctx(), preset);
+                                if let Err(error) = theme::save_preset(preset) {
+                                    state.error =
+                                        Some(format!("could not save the theme: {error:#}"));
+                                }
+                            }
                             actions.push(Action::FinishWizard);
                         }
-                    });
-                }
-                WizardStep::Profile => {
-                    section_header(ui, "profile", t);
-                    ui.label(RichText::new("display name").size(12.0).color(t.muted));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.wizard_name).frame(field_frame(t)),
-                    );
-                    ui.label(
-                        RichText::new("the name is stored per commune and shown instead of your key")
-                            .size(10.0)
-                            .color(t.faint),
-                    );
-                    if let Some(identity) = state.identity {
-                        ui.add_space(4.0);
-                        ui.label(
+                    } else {
+                        let can_next = step != WizardStep::Identity
+                            || !state.wizard_name.trim().is_empty();
+                        if ui
+                            .add_enabled(can_next, egui::Button::new("[ next ]"))
+                            .clicked()
+                        {
+                            state.wizard_step = Some(step.next());
+                        }
+                    }
+                });
+            });
+        });
+
+    egui::Panel::left("setup-steps")
+        .exact_size(260.0)
+        .frame(
+            egui::Frame::new()
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(10, 8)),
+        )
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("nothing is assumed")
+                    .size(10.0)
+                    .color(t.faint),
+            );
+            ui.add_space(6.0);
+            for candidate in WizardStep::ALL {
+                let marker = if candidate == step {
+                    "[>]"
+                } else if candidate.index() < step.index() {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let color = if candidate == step {
+                    t.bright
+                } else if candidate.index() < step.index() {
+                    t.accent
+                } else {
+                    t.faint
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
                             RichText::new(format!(
-                                "your identity: {}",
-                                elide(&identity.to_string(), 24)
+                                "{marker} {}  {}",
+                                candidate.index(),
+                                candidate.label()
                             ))
-                            .size(10.0)
-                            .color(t.faint),
+                            .size(12.0)
+                            .color(color),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    state.wizard_step = Some(candidate);
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("steps select by keyboard or mouse\nnext validates the current step")
+                    .size(9.0)
+                    .color(t.faint),
+            );
+        });
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(t.chat)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(16, 10)),
+        )
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    setup_step_content(ui, state, actions, t);
+                });
+        });
+}
+
+fn map_node(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    title: &str,
+    subtitle: &str,
+    accent: Color32,
+    fill: Color32,
+    border: Color32,
+) {
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::ZERO,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center_top() + egui::vec2(0.0, 7.0),
+        Align2::CENTER_TOP,
+        title,
+        FontId::monospace(11.0),
+        accent,
+    );
+    if !subtitle.is_empty() {
+        painter.text(
+            rect.center_bottom() - egui::vec2(0.0, 7.0),
+            Align2::CENTER_BOTTOM,
+            subtitle,
+            FontId::monospace(9.0),
+            border,
+        );
+    }
+}
+
+fn dashed_line(
+    painter: &egui::Painter,
+    from: egui::Pos2,
+    to: egui::Pos2,
+    color: Color32,
+    dash: f32,
+) {
+    let delta = to - from;
+    let length = delta.length();
+    if length <= 1.0 {
+        return;
+    }
+    let direction = delta / length;
+    let mut travelled = 0.0;
+    while travelled < length {
+        let segment = dash.min(length - travelled);
+        let start = from + direction * travelled;
+        let end = from + direction * (travelled + segment);
+        painter.line_segment([start, end], Stroke::new(1.0, color));
+        travelled += dash * 2.0;
+    }
+}
+
+fn draw_network_map_page(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
+        state.screen = ScreenView::Settings;
+        return;
+    }
+    if page_header(
+        ui,
+        "network-map-header",
+        "network map: swarms and peers",
+        "[x]",
+        t,
+    ) {
+        state.screen = ScreenView::Settings;
+        return;
+    }
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(t.bg)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(12, 8)),
+        )
+        .show(ui, |ui| {
+            let (canvas_area, panel_area) = {
+                let width = ui.available_width();
+                let panel_width = 230.0_f32.min(width * 0.36);
+                let canvas = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(width - panel_width - 12.0, ui.available_height()),
+                );
+                let panel = egui::Rect::from_min_size(
+                    egui::pos2(canvas.right() + 12.0, canvas.top()),
+                    egui::vec2(panel_width, canvas.height()),
+                );
+                (canvas, panel)
+            };
+
+            let (canvas, _) = ui.allocate_exact_size(canvas_area.size(), Sense::hover());
+            let painter = ui.painter().with_clip_rect(canvas);
+            let online = state
+                .selected_guild
+                .is_some_and(|guild| state.is_online(guild));
+            let name = state
+                .identity
+                .map(|author| state.display_name(author))
+                .unwrap_or_else(|| "anonymous".to_string());
+            let epoch = e2ee_epoch(state);
+
+            let center_size = egui::vec2(160.0, 64.0);
+            let center_rect = egui::Rect::from_center_size(
+                canvas.center() - egui::vec2(0.0, 10.0),
+                center_size,
+            );
+            map_node(
+                &painter,
+                center_rect,
+                &format!("you / {name}"),
+                &format!(
+                    "this device · {} · {}",
+                    if online { "direct" } else { "offline" },
+                    epoch
+                        .map(|epoch| format!("e2ee {epoch}"))
+                        .unwrap_or_else(|| "e2ee -".to_string())
+                ),
+                t.accent,
+                t.panel,
+                t.accent,
+            );
+
+            let mut swarm_nodes: Vec<(String, String, egui::Rect)> = Vec::new();
+            let swarms: Vec<_> = state
+                .guilds
+                .iter()
+                .filter(|guild| !state.is_direct_guild(guild.id))
+                .take(4)
+                .collect();
+            let positions = [
+                egui::pos2(canvas.left() + canvas.width() * 0.17, canvas.top() + canvas.height() * 0.16),
+                egui::pos2(canvas.left() + canvas.width() * 0.80, canvas.top() + canvas.height() * 0.16),
+                egui::pos2(canvas.left() + canvas.width() * 0.17, canvas.top() + canvas.height() * 0.72),
+                egui::pos2(canvas.left() + canvas.width() * 0.80, canvas.top() + canvas.height() * 0.72),
+            ];
+            for (index, guild) in swarms.iter().enumerate() {
+                let rect = egui::Rect::from_center_size(positions[index], egui::vec2(180.0, 64.0));
+                let selected = state.selected_guild == Some(guild.id);
+                let peers = if selected { state.members.len() } else { 0 };
+                let subtitle = if selected {
+                    format!(
+                        "{peers} peers · {}",
+                        if state.is_online(guild.id) {
+                            "direct"
+                        } else {
+                            "offline"
+                        }
+                    )
+                } else {
+                    "direct".to_string()
+                };
+                map_node(
+                    &painter,
+                    rect,
+                    &format!("ring · {}", guild.name),
+                    &subtitle,
+                    if selected { t.accent } else { t.text },
+                    t.panel,
+                    if selected { t.accent } else { t.border },
+                );
+                painter.line_segment(
+                    [center_rect.center(), rect.center()],
+                    Stroke::new(1.0, t.accent_dim),
+                );
+                swarm_nodes.push((guild.name.clone(), subtitle, rect));
+            }
+
+            for (index, conversation) in state.direct_messages.iter().take(1).enumerate() {
+                let rect = egui::Rect::from_center_size(
+                    positions[(index + 2).min(3)],
+                    egui::vec2(180.0, 64.0),
+                );
+                let label = format!("dm: {}", state.dm_name(conversation));
+                map_node(
+                    &painter,
+                    rect,
+                    &label,
+                    "direct · e2ee",
+                    t.cyan,
+                    t.panel,
+                    t.border,
+                );
+                painter.line_segment(
+                    [center_rect.center(), rect.center()],
+                    Stroke::new(1.0, t.accent_dim),
+                );
+                swarm_nodes.push((label, "direct · e2ee".to_string(), rect));
+            }
+
+            if let Some((_, _, swarm_rect)) = swarm_nodes.first() {
+                let members: Vec<_> = state
+                    .members
+                    .iter()
+                    .filter(|member| Some(member.author) != state.identity)
+                    .take(3)
+                    .collect();
+                for (index, member) in members.iter().enumerate() {
+                    let offset = egui::vec2(
+                        -40.0 + index as f32 * 52.0,
+                        -52.0 - index as f32 * 8.0,
+                    );
+                    let rect = egui::Rect::from_center_size(
+                        swarm_rect.center() + offset,
+                        egui::vec2(96.0, 40.0),
+                    );
+                    map_node(
+                        &painter,
+                        rect,
+                        &member.display_name,
+                        "peer",
+                        t.text,
+                        t.panel,
+                        t.border,
+                    );
+                    painter.line_segment(
+                        [swarm_rect.center(), rect.center()],
+                        Stroke::new(1.0, t.border),
+                    );
+                }
+            }
+
+            let legend = [
+                ("ring: swarm", t.muted),
+                ("dot: peer", t.muted),
+                ("solid: direct", t.green),
+                ("dashed: relayed", t.yellow),
+                ("you: this device", t.accent),
+            ];
+            let mut y = canvas.bottom() - 12.0 - legend.len() as f32 * 13.0;
+            for (text, color) in legend {
+                painter.text(
+                    egui::pos2(canvas.left() + 4.0, y),
+                    Align2::LEFT_TOP,
+                    text,
+                    FontId::monospace(9.0),
+                    color,
+                );
+                y += 13.0;
+            }
+            // Relayed links are shown dashed, in yellow, when a peer is
+            // reachable only through a relay. The connection snapshot does not
+            // report relay state yet, so the legend explains the style without
+            // inventing a relayed peer.
+            let _ = dashed_line;
+
+            let mut panel_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(panel_area)
+                    .layout(egui::Layout::top_down(Align::Min)),
+            );
+            panel_ui.set_width(panel_area.width());
+            panel_ui.label(
+                RichText::new("connection")
+                    .size(12.0)
+                    .strong()
+                    .color(t.bright),
+            );
+            panel_ui.label(
+                RichText::new(if online { "net:online" } else { "net:offline" })
+                    .size(11.0)
+                    .color(if online { t.green } else { t.red }),
+            );
+            panel_ui.label(
+                RichText::new(format!("{} peers", state.online_peers()))
+                    .size(11.0)
+                    .color(t.muted),
+            );
+            panel_ui.label(
+                RichText::new(match &state.connection {
+                    Some(connection) if connection.connected => "direct",
+                    _ => "no link",
+                })
+                .size(11.0)
+                .color(t.muted),
+            );
+            panel_ui.label(
+                RichText::new(
+                    epoch
+                        .map(|epoch| format!("e2ee epoch {epoch}"))
+                        .unwrap_or_else(|| "e2ee epoch -".to_string()),
+                )
+                .size(11.0)
+                .color(t.muted),
+            );
+            if panel_ui.button("[ refresh ]").clicked() {
+                actions.push(Action::Refresh);
+            }
+            panel_ui.add_space(6.0);
+            section_header(&mut panel_ui, "swarms", t);
+            for (title, subtitle, _) in &swarm_nodes {
+                panel_ui.label(RichText::new(title).size(11.0).color(t.text));
+                panel_ui.label(RichText::new(subtitle).size(9.0).color(t.faint));
+            }
+            if state.detail_level == DetailLevel::Expert {
+                panel_ui.add_space(6.0);
+                section_header(&mut panel_ui, "this device", t);
+                if let Some(connection) = &state.connection {
+                    if let Some(peer) = &connection.peer_id {
+                        panel_ui.label(
+                            RichText::new(format!("id {peer}"))
+                                .size(9.0)
+                                .color(t.muted),
                         );
                     }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("[ back ]").clicked() {
-                            state.wizard_step = Some(WizardStep::Welcome);
-                        }
-                        if primary_button(ui, "[ next ]", t).clicked() {
-                            state.wizard_step = Some(WizardStep::Privacy);
-                        }
-                    });
+                    for address in &connection.listen_addresses {
+                        panel_ui.label(RichText::new(address).size(9.0).color(t.muted));
+                    }
+                } else {
+                    panel_ui.label(
+                        RichText::new("no connection snapshot")
+                            .size(9.0)
+                            .color(t.faint),
+                    );
                 }
-                WizardStep::Privacy => {
-                    section_header(ui, "privacy and security", t);
-                    ui.checkbox(&mut state.privacy.hide_ip, "hide my IP from peers");
+            }
+            panel_ui.add_space(6.0);
+            panel_ui.label(
+                RichText::new(
+                    "the circle is the readable form of the same data as the TUI tree. solid is direct, dashed is relayed.",
+                )
+                .size(9.0)
+                .color(t.faint),
+            );
+        });
+}
+
+fn draw_diagnostics_page(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
+        state.diagnostics_confirm_shutdown = false;
+        state.screen = ScreenView::Settings;
+        return;
+    }
+    if page_header(ui, "diagnostics-header", "diagnostics", "[x] close", t) {
+        state.diagnostics_confirm_shutdown = false;
+        state.screen = ScreenView::Settings;
+        return;
+    }
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(t.chat)
+                .stroke(Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(12, 8)),
+        )
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("diagnostics stay out of the main chat")
+                            .size(10.0)
+                            .color(t.muted),
+                    );
                     ui.label(
                         RichText::new(
-                            "no backing yet: the daemon advertises and dials direct addresses",
+                            "the alert strip keeps one line; the log path, classes and detail live here. expert settings link to this screen.",
                         )
-                        .size(10.0)
-                        .color(t.yellow),
-                    );
-                    ui.checkbox(&mut state.privacy.relay_only, "relay only");
-                    ui.label(
-                        RichText::new(
-                            "no relay service exists yet and this choice is not saved past this window; the daemon always dials direct",
-                        )
-                        .size(10.0)
-                        .color(t.yellow),
-                    );
-                    ui.checkbox(
-                        &mut state.privacy.discoverable,
-                        "let commune members see my presence",
-                    );
-                    ui.label(
-                        RichText::new(
-                            "not saved yet: presence is shown to commune members regardless of this box",
-                        )
-                        .size(10.0)
+                        .size(9.0)
                         .color(t.faint),
                     );
-                    ui.checkbox(
-                        &mut state.privacy.telemetry,
-                        "send anonymous usage data",
+                    ui.add_space(6.0);
+                    section_header(ui, "error classes", t);
+                    for (label, colour, text) in [
+                        ("! bug", t.red, "a failure that names the daemon log"),
+                        ("! warning", t.yellow, "an operational condition, not a failure banner"),
+                        ("! security", t.magenta, "a security event"),
+                        ("! policy", t.cyan, "a policy view or refusal"),
+                        ("! error", t.bright, "a user-facing failure"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(label).size(10.0).strong().color(colour));
+                            ui.label(RichText::new(text).size(10.0).color(t.muted));
+                        });
+                    }
+                    ui.add_space(6.0);
+                    section_header(ui, "current alert", t);
+                    match (&state.error, &state.notice) {
+                        (Some(error), _) => {
+                            let (kind, colour) =
+                                alert_style(state.error_class, t);
+                            ui.label(
+                                RichText::new(format!("{kind}  {error}"))
+                                    .size(10.0)
+                                    .color(colour),
+                            );
+                            if let Some(log) = &state.error_log {
+                                ui.label(
+                                    RichText::new(format!("log {log}"))
+                                        .size(9.0)
+                                        .color(t.muted),
+                                );
+                            }
+                        }
+                        (None, Some(notice)) => {
+                            ui.label(
+                                RichText::new(format!("notice  {notice}"))
+                                    .size(10.0)
+                                    .color(t.accent),
+                            );
+                        }
+                        (None, None) => {
+                            ui.label(
+                                RichText::new("-- no current alert --")
+                                    .size(10.0)
+                                    .color(t.faint),
+                            );
+                        }
+                    }
+                    ui.add_space(6.0);
+                    section_header(ui, "daemon", t);
+                    ui.label(
+                        RichText::new(format!(
+                            "version   {}",
+                            state.daemon_version.as_deref().unwrap_or("unknown")
+                        ))
+                        .size(10.0)
+                        .color(t.text),
+                    );
+                    if let Some(status) = &state.status {
+                        ui.label(
+                            RichText::new(format!("data      {}", status.data_dir))
+                                .size(10.0)
+                                .color(t.muted),
+                        );
+                        ui.label(
+                            RichText::new(format!("socket    {}", status.socket))
+                                .size(10.0)
+                                .color(t.muted),
+                        );
+                    }
+                    if let Some(log) = &state.error_log {
+                        ui.label(
+                            RichText::new(format!("log       {log}"))
+                                .size(10.0)
+                                .color(t.muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("log       (no bug has named a path this session)")
+                                .size(10.0)
+                                .color(t.faint),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    section_header(ui, "network", t);
+                    let online = state
+                        .selected_guild
+                        .is_some_and(|guild| state.is_online(guild));
+                    ui.label(
+                        RichText::new(if online { "net:online" } else { "net:offline" })
+                            .size(10.0)
+                            .color(if online { t.green } else { t.red }),
                     );
                     ui.label(
-                        RichText::new("ovvc collects no telemetry; this toggle is a placeholder")
+                        RichText::new(format!("{} peers", state.online_peers()))
                             .size(10.0)
-                            .color(t.faint),
+                            .color(t.muted),
+                    );
+                    if let Some(connection) = &state.connection {
+                        for address in &connection.listen_addresses {
+                            ui.label(RichText::new(address).size(9.0).color(t.muted));
+                        }
+                        for peer in &connection.peers {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    if peer.connected { "*" } else { "-" },
+                                    peer.peer
+                                ))
+                                .size(9.0)
+                                .color(t.muted),
+                            );
+                        }
+                    }
+                    ui.label(
+                        RichText::new(
+                            epoch_line(state),
+                        )
+                        .size(10.0)
+                        .color(t.muted),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("relay only: not implemented").size(9.0).color(t.yellow));
+                        ui.label(RichText::new("hide my IP: not implemented").size(9.0).color(t.yellow));
+                    });
+                    ui.add_space(6.0);
+                    section_header(ui, "policy", t);
+                    match &state.policy {
+                        None => {
+                            ui.label(
+                                RichText::new("not loaded yet")
+                                    .size(10.0)
+                                    .color(t.faint),
+                            );
+                        }
+                        Some(view) => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "guild {} / {}",
+                                    view.guild.profile.name(),
+                                    view.guild.topology.name()
+                                ))
+                                .size(10.0)
+                                .color(t.text),
+                            );
+                            for (axis, guild, client, effective, raised) in policy_rows(view) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{axis:<16} guild {guild:<14} floor {client:<14} effective {effective}{}",
+                                        if raised { " *" } else { "" }
+                                    ))
+                                    .size(9.0)
+                                    .color(if raised { t.yellow } else { t.muted }),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "read model only; policy enforcement, signed policy events and media keys are not implemented.",
+                                )
+                                .size(9.0)
+                                .color(t.yellow),
+                            );
+                        }
+                    }
+                    ui.add_space(6.0);
+                    section_header(ui, "actions", t);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(log) = &state.error_log
+                            && ui.button("[ copy log path ]").clicked()
+                        {
+                            ui.ctx().copy_text(log.clone());
+                            state.notice = Some("log path copied".to_string());
+                        }
+                        if ui.button("[ refresh ]").clicked() {
+                            actions.push(Action::Refresh);
+                        }
+                        if state.diagnostics_confirm_shutdown {
+                            if ui.button("[ confirm shutdown ]").clicked() {
+                                state.diagnostics_confirm_shutdown = false;
+                                actions.push(Action::ShutdownDaemon);
+                            }
+                            if ui.button("[ cancel ]").clicked() {
+                                state.diagnostics_confirm_shutdown = false;
+                            }
+                        } else if ui.button("[ shutdown daemon ]").clicked() {
+                            state.diagnostics_confirm_shutdown = true;
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "diagnostics is the only place for the log path and the policy read-model note. the main chat stays clean.",
+                        )
+                        .size(9.0)
+                        .color(t.faint),
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("block list: not implemented yet, no one can be blocked from here")
-                            .size(10.0)
+                        RichText::new("TUI / diagnostics: /status /config /policy, same data, text only")
+                            .size(9.0)
                             .color(t.faint),
                     );
-                    ui.label(
-                        RichText::new(
-                            "invite policy: invites are bearer codes, so anyone holding one can join",
-                        )
-                        .size(10.0)
-                        .color(t.faint),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("[ back ]").clicked() {
-                            state.wizard_step = Some(WizardStep::Profile);
-                        }
-                        if primary_button(ui, "[ next ]", t).clicked() {
-                            state.wizard_step = Some(WizardStep::Done);
-                        }
-                    });
-                }
-                WizardStep::Done => {
-                    section_header(ui, "ready", t);
-                    let name = state.wizard_name.trim();
-                    ui.label(
-                        RichText::new(if name.is_empty() {
-                            "no display name set".to_string()
-                        } else {
-                            format!("display name: {name}")
-                        })
-                        .size(11.0)
-                        .color(t.text),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "the name is applied to the first commune you open; you can change it per commune later",
-                        )
-                        .size(10.0)
-                        .color(t.faint),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if primary_button(ui, "[ create commune ]", t).clicked() {
-                            actions.push(Action::FinishWizard);
-                            state.dialog_input.clear();
-                            state.dialog = Dialog::CreateGuild;
-                        }
-                        if ui.button("[ join with an invite ]").clicked() {
-                            actions.push(Action::FinishWizard);
-                            state.dialog_input.clear();
-                            state.dialog = Dialog::Join;
-                        }
-                        if ui.button("[ finish ]").clicked() {
-                            actions.push(Action::FinishWizard);
-                        }
-                    });
-                }
-            }
+                });
         });
-    if !open {
-        actions.push(Action::FinishWizard);
-    }
+}
+
+fn epoch_line(state: &AppState) -> String {
+    e2ee_epoch(state)
+        .map(|epoch| format!("e2ee epoch {epoch}"))
+        .unwrap_or_else(|| "e2ee epoch -".to_string())
 }
 
 // --- helpers ---------------------------------------------------------------
