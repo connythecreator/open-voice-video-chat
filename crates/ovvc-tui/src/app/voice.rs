@@ -1374,6 +1374,8 @@ mod tests {
 
         // Wide enough for the status bar to carry the call, media quality and
         // E2EE badge without clipping the badge at the end.
+        // The expert level is what owns the topology and role detail now.
+        app.detail_level = crate::app::DetailLevel::Expert;
         let backend = TestBackend::new(220, 30);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
@@ -1589,6 +1591,9 @@ mod tests {
         app.voice.snapshot = Some(snapshot.clone());
         app.voice.snapshots.insert(channel, snapshot);
 
+        // The topology is expert detail; simple and advanced show only the
+        // link and the roster flags.
+        app.detail_level = crate::app::DetailLevel::Expert;
         let screen = screen_at(&mut app, 120, 30);
         assert!(screen.contains("call 7/6"), "{screen}");
         assert!(

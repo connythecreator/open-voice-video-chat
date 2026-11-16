@@ -39,7 +39,8 @@ use ovvc_ipc::{
 
 use crate::app::{App, Backend};
 use crate::state::{
-    AppState, Dialog, Message, RequestTag, SettingsTab, StagedAttachment, WizardStep,
+    AppState, DetailLevel, Dialog, Message, RequestTag, ScreenView, SettingsTab, StagedAttachment,
+    WizardStep,
 };
 
 const GUILD_A: GuildId = GuildId([1; 32]);
@@ -1838,7 +1839,6 @@ fn escape_closes_every_dialog() {
         Dialog::Join,
         Dialog::Invite,
         Dialog::ChannelSettings,
-        Dialog::Settings,
     ];
     for dialog in dialogs {
         run.harness.state_mut().state.dialog = dialog;
@@ -2123,10 +2123,15 @@ fn reselecting_the_open_conversation_asks_for_one_page_at_a_time() {
 fn reconnect_after_an_offline_settings_write_asks_for_settings_once() {
     let mut run = FuzzHarness::new(47);
     run.fake.borrow_mut().error_chance = 0;
-    run.click_label_or_fail("[config]");
-    assert_eq!(run.state().dialog, Dialog::Settings);
-    run.click_label_or_fail("[notifications]");
-    assert_eq!(run.state().settings_tab, SettingsTab::Notifications);
+    run.click_label_or_fail("[T]");
+    assert_eq!(run.state().screen, ScreenView::Settings);
+    assert_eq!(run.state().settings_tab, SettingsTab::Preferences);
+    run.click_label_or_fail("[U] user");
+    assert_eq!(run.state().settings_tab, SettingsTab::User);
+    // Notifications are an advanced row, so the harness asks for that level
+    // before it exercises the setting write.
+    run.harness.state_mut().state.detail_level = DetailLevel::Advanced;
+    run.step();
 
     // Take the bridge down, then change a setting. The refused write leaves
     // `settings_stale` set because `sync_requests` returns early while
@@ -2337,7 +2342,6 @@ fn the_window_says_commune_and_never_says_guild() {
     for (dialog, context) in [
         (Dialog::CreateGuild, "the create-commune dialog"),
         (Dialog::Join, "the join dialog"),
-        (Dialog::Settings, "the config dialog"),
         (Dialog::Invite, "the invite dialog"),
         (Dialog::ChannelSettings, "the channel settings dialog"),
     ] {
@@ -2380,7 +2384,7 @@ fn the_window_says_commune_and_never_says_guild() {
     run.step();
     run.assert_no_guild("the profile editor");
 
-    run.harness.state_mut().state.wizard_step = Some(WizardStep::Welcome);
+    run.harness.state_mut().state.wizard_step = Some(WizardStep::Identity);
     run.step();
     run.step();
     run.assert_no_guild("the getting-started window");

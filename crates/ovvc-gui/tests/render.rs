@@ -22,7 +22,9 @@ use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, ChannelMeta, DirectConversation, EventBody, EventId,
     EventKind, GuildId, GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
 };
-use ovvc_gui::state::{Action, AppState, Dialog, RequestTag, SettingsTab, WizardStep};
+use ovvc_gui::state::{
+    Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardStep,
+};
 use ovvc_ipc::{ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit, VoiceAudioStats};
 use ovvc_media::{CallId, ProfileSet, VoiceMember};
 
@@ -443,7 +445,6 @@ fn dialogs_render() {
         Dialog::ChannelSettings,
         Dialog::Join,
         Dialog::Invite,
-        Dialog::Settings,
     ] {
         for size in SIZES {
             let mut state = populated_state();
@@ -460,29 +461,188 @@ fn dialogs_render() {
 fn every_settings_tab_renders() {
     let ctx = context();
     for tab in SettingsTab::ALL {
-        let mut state = populated_state();
-        state.dialog = Dialog::Settings;
-        state.settings_tab = tab;
-        render(&ctx, &mut state, [1180.0, 760.0]);
-        render(&ctx, &mut state, [320.0, 240.0]);
+        for level in DetailLevel::ALL {
+            let mut state = populated_state();
+            state.screen = ScreenView::Settings;
+            state.settings_tab = tab;
+            state.detail_level = level;
+            render(&ctx, &mut state, [1180.0, 760.0]);
+            render(&ctx, &mut state, [760.0, 480.0]);
+            render(&ctx, &mut state, [320.0, 240.0]);
+        }
     }
 }
 
 #[test]
 fn every_wizard_step_renders() {
     let ctx = context();
-    for step in [
-        WizardStep::Welcome,
-        WizardStep::Profile,
-        WizardStep::Privacy,
-        WizardStep::Done,
-    ] {
+    for step in WizardStep::ALL {
         for size in SIZES {
             let mut state = populated_state();
             state.wizard_step = Some(step);
             state.wizard_name = "Conleth".to_string();
+            state.wizard_theme_index = Some(0);
             render(&ctx, &mut state, size);
         }
+    }
+}
+
+fn harness_with(state: AppState, size: [f32; 2]) -> egui_kittest::Harness<'static, AppState> {
+    egui_kittest::Harness::builder()
+        .with_size(egui::vec2(size[0], size[1]))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .build_ui_state(
+            |ui, state| {
+                let mut actions = Vec::new();
+                ovvc_gui::ui::draw(ui, state, &mut actions);
+            },
+            state,
+        )
+}
+
+#[test]
+fn the_current_user_card_owns_identity_and_the_members_toggle() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut harness = harness_with(populated_state(), [1180.0, 760.0]);
+    harness.run();
+
+    // The card is at the top of the member rail, and `[M]` collapses it.
+    assert!(harness.query_by_label("[T]").is_some(), "no theme control");
+    assert!(harness.query_by_label("[M]").is_some(), "no members toggle");
+    harness.query_by_label("[M]").expect("[M]").click();
+    harness.run();
+    assert!(!harness.state().show_members);
+    // The collapsed rail keeps `[M]`, so the panel can be reopened without a
+    // second top-bar control.
+    assert!(harness.query_by_label("[M]").is_some());
+    harness.query_by_label("[M]").expect("[M]").click();
+    harness.run();
+    assert!(harness.state().show_members);
+
+    // `[T]` replaces the old `[config]` and opens Preferences > theme.
+    harness.query_by_label("[T]").expect("[T]").click();
+    harness.run();
+    assert_eq!(harness.state().screen, ScreenView::Settings);
+    assert_eq!(harness.state().settings_tab, SettingsTab::Preferences);
+}
+
+#[test]
+fn the_global_detail_slider_changes_the_level() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut state = populated_state();
+    state.screen = ScreenView::Settings;
+    state.settings_tab = SettingsTab::User;
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+
+    let rect = harness
+        .query_by_label("detail level slider")
+        .expect("the detail slider should be in the accessibility tree")
+        .rect();
+    // The slider is global. Clicking the right end selects expert.
+    let pos = egui::pos2(rect.right() - 3.0, rect.center().y);
+    let events = harness.input_mut();
+    events.events.push(egui::Event::PointerMoved(pos));
+    events.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::default(),
+    });
+    events.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.run();
+    assert_eq!(harness.state().detail_level, DetailLevel::Expert);
+}
+
+#[test]
+fn every_detail_level_renders_the_card_roster_and_expert_block() {
+    let ctx = context();
+    for level in DetailLevel::ALL {
+        for size in SIZES {
+            let mut state = populated_state();
+            state.detail_level = level;
+            render(&ctx, &mut state, size);
+
+            // The expert level adds one connection block to the member rail.
+            if level == DetailLevel::Expert {
+                let mut expert = populated_state();
+                expert.detail_level = DetailLevel::Expert;
+                render(&ctx, &mut expert, [1180.0, 760.0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_network_map_and_diagnostics_render_at_every_size() {
+    let ctx = context();
+    for size in SIZES {
+        let mut map = populated_state();
+        map.screen = ScreenView::NetworkMap;
+        render(&ctx, &mut map, size);
+
+        let mut diagnostics = populated_state();
+        diagnostics.screen = ScreenView::Diagnostics;
+        diagnostics.error = Some("attachment fetch failed".to_string());
+        diagnostics.error_log = Some("/tmp/ovvc/daemon.log".to_string());
+        render(&ctx, &mut diagnostics, size);
+
+        let mut confirming = populated_state();
+        confirming.screen = ScreenView::Diagnostics;
+        confirming.diagnostics_confirm_shutdown = true;
+        render(&ctx, &mut confirming, size);
+    }
+}
+
+#[test]
+fn setup_requires_an_identity_and_preselects_no_theme() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut state = populated_state();
+    state.wizard_step = Some(WizardStep::Identity);
+    state.wizard_name.clear();
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+
+    assert!(
+        harness
+            .query_by_label("[ next ]")
+            .expect("the next action should be present")
+            .accesskit_node()
+            .is_disabled(),
+        "next must be disabled until a display name is entered"
+    );
+
+    harness.state_mut().wizard_name = "Conleth".to_string();
+    harness.run();
+    assert!(
+        !harness
+            .query_by_label("[ next ]")
+            .expect("the next action should be present")
+            .accesskit_node()
+            .is_disabled(),
+        "next should be enabled once a display name is entered"
+    );
+
+    harness.state_mut().wizard_step = Some(WizardStep::Theme);
+    harness.run();
+    assert_eq!(harness.state().wizard_theme_index, None);
+    for preset in ovvc_gui::theme::Preset::all() {
+        assert!(
+            harness
+                .query_by_label(&format!("[ {} ]", preset.label()))
+                .is_some(),
+            "the setup theme step should offer {}",
+            preset.label()
+        );
     }
 }
 
@@ -723,8 +883,8 @@ fn every_preset_renders_and_the_switch_takes_effect() {
         assert_eq!(ovvc_gui::theme::active(&ctx), *preset);
 
         let mut state = populated_state();
-        state.dialog = Dialog::Settings;
-        state.settings_tab = SettingsTab::Appearance;
+        state.screen = ScreenView::Settings;
+        state.settings_tab = SettingsTab::Preferences;
         render(&ctx, &mut state, [1180.0, 760.0]);
         render(&ctx, &mut state, [320.0, 240.0]);
 
@@ -973,7 +1133,7 @@ fn a_failed_profile_read_renders_the_unavailable_state() {
 // control's rectangle to stay put.
 
 #[test]
-fn the_reply_control_does_not_oscillate_while_the_pointer_rests_on_a_row() {
+fn the_reply_band_is_reserved_and_does_not_oscillate_on_hover() {
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -992,31 +1152,26 @@ fn the_reply_control_does_not_oscillate_while_the_pointer_rests_on_a_row() {
         .query_by_label("Morning all, the daemon build is green again.")
         .expect("the first message body should be in the tree")
         .rect();
-    let pointer = body_rect.center();
-    let events = harness.input_mut();
-    events.events.push(egui::Event::PointerMoved(pointer));
-
-    // The first frame still has the previous frame's hover state; the second
-    // is the first frame that can show the control.
-    harness.step();
-    harness.step();
-
+    // The band exists at rest, before the pointer enters the row. That is what
+    // keeps a hover from reflowing the transcript.
     let first = harness
-        .query_by_label("[reply]")
-        .expect("the hovered row should offer a reply control")
+        .query_all_by_label("[ reply ]")
+        .next()
+        .expect("the reply band should be in the layout at rest")
         .rect();
     assert!(
         !harness
-            .query_by_label("[reply]")
+            .query_all_by_label("[ reply ]")
+            .next()
             .expect("reply control")
             .accesskit_node()
             .is_disabled(),
-        "the control should be live while the row is hovered"
+        "the reply control should be live at rest"
     );
 
-    // Rest the pointer on the control itself. This is the case the report
-    // names: a plain `hovered()` row response goes false under a child, which
-    // made the button disappear and come back on alternating frames.
+    // Rest the pointer on the control itself. The old implementation used a
+    // plain `hovered()` row response, which went false under a child and made
+    // the button disappear and come back on alternating frames.
     {
         let events = harness.input_mut();
         events.events.push(egui::Event::PointerMoved(first.center()));
@@ -1026,7 +1181,8 @@ fn the_reply_control_does_not_oscillate_while_the_pointer_rests_on_a_row() {
     for frame in 0..12 {
         harness.step();
         let reply = harness
-            .query_by_label("[reply]")
+            .query_all_by_label("[ reply ]")
+            .next()
             .unwrap_or_else(|| panic!("the reply control vanished on frame {frame}"));
         assert_eq!(
             reply.rect(),
@@ -1238,21 +1394,21 @@ mod raster {
     }
 
     #[test]
-    fn a_dialog_paints_over_the_chat() {
+    fn a_full_page_view_replaces_the_chat() {
         let base = rasterize(populated_state(), [1180.0, 760.0]);
-        let dialog = rasterize(
+        let settings = rasterize(
             {
                 let mut state = populated_state();
-                state.dialog = Dialog::Settings;
-                state.settings_tab = SettingsTab::Appearance;
+                state.screen = ScreenView::Settings;
+                state.settings_tab = SettingsTab::Preferences;
                 state
             },
             [1180.0, 760.0],
         );
         assert!(
-            base.differing(&dialog) > 20_000,
+            base.differing(&settings) > 20_000,
             "opening settings changed only {} pixels",
-            base.differing(&dialog)
+            base.differing(&settings)
         );
     }
 

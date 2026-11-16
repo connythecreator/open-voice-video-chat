@@ -42,6 +42,123 @@ const SYNC_SPINNER_MAX_MS: u64 = 12_000;
 pub enum Screen {
     Onboarding,
     Chat,
+    Settings,
+    Setup,
+    NetworkMap,
+    Diagnostics,
+}
+
+/// The global detail level, shared with the GUI through the same config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum DetailLevel {
+    #[default]
+    Simple,
+    Advanced,
+    Expert,
+}
+
+impl DetailLevel {
+    pub const ALL: [DetailLevel; 3] = [
+        DetailLevel::Simple,
+        DetailLevel::Advanced,
+        DetailLevel::Expert,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            DetailLevel::Simple => "simple",
+            DetailLevel::Advanced => "advanced",
+            DetailLevel::Expert => "expert",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            DetailLevel::Simple => 0,
+            DetailLevel::Advanced => 1,
+            DetailLevel::Expert => 2,
+        }
+    }
+
+    pub const fn from_index(index: usize) -> Self {
+        match index {
+            0 => DetailLevel::Simple,
+            1 => DetailLevel::Advanced,
+            _ => DetailLevel::Expert,
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "simple" => Some(DetailLevel::Simple),
+            "advanced" => Some(DetailLevel::Advanced),
+            "expert" => Some(DetailLevel::Expert),
+            _ => None,
+        }
+    }
+
+    pub fn path() -> Option<std::path::PathBuf> {
+        directories::ProjectDirs::from("org", "ovvc", "ovvc")
+            .map(|dirs| dirs.config_dir().join("detail-level"))
+    }
+
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| Self::parse(&text))
+            .unwrap_or_default()
+    }
+
+    pub fn save(self) -> std::io::Result<()> {
+        let Some(path) = Self::path() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, format!("{}\n", self.label()))
+    }
+}
+
+/// The five full-page settings tabs. The order matches the design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    User,
+    VoiceVideo,
+    Network,
+    Preferences,
+    Plugins,
+}
+
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 5] = [
+        SettingsTab::User,
+        SettingsTab::VoiceVideo,
+        SettingsTab::Network,
+        SettingsTab::Preferences,
+        SettingsTab::Plugins,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            SettingsTab::User => "user",
+            SettingsTab::VoiceVideo => "v2",
+            SettingsTab::Network => "network",
+            SettingsTab::Preferences => "preferences",
+            SettingsTab::Plugins => "plugins",
+        }
+    }
+
+    pub const fn icon(self) -> &'static str {
+        match self {
+            SettingsTab::User => "[U]",
+            SettingsTab::VoiceVideo => "[V]",
+            SettingsTab::Network => "[N]",
+            SettingsTab::Preferences => "[P]",
+            SettingsTab::Plugins => "[X]",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +278,15 @@ pub struct App {
     pub screen: Screen,
     pub onboarding: Onboarding,
     pub focus: Focus,
+    /// The global detail level, persisted next to the GUI's copy.
+    pub detail_level: DetailLevel,
+    pub settings_tab: SettingsTab,
+    /// The setup step, 1 to 7, and the name being collected.
+    pub setup_step: usize,
+    pub setup_name: String,
+    /// The theme picked in setup. The TUI palette is installed once at start,
+    /// so a choice is saved for the next launch.
+    pub setup_theme: Option<usize>,
 
     pub guilds: Vec<GuildMeta>,
     pub guild_index: usize,
@@ -289,7 +415,7 @@ pub struct App {
     /// microphone hot.
     ptt_release_seen: bool,
 
-    options: AppOptions,
+    pub(crate) options: AppOptions,
     action: Option<Action>,
 }
 
@@ -310,6 +436,11 @@ impl App {
             screen,
             onboarding: Onboarding::default(),
             focus: Focus::Composer,
+            detail_level: DetailLevel::load(),
+            settings_tab: SettingsTab::User,
+            setup_step: 1,
+            setup_name: String::new(),
+            setup_theme: None,
             guilds: Vec::new(),
             guild_index: 0,
             direct_messages: Vec::new(),
@@ -1048,6 +1179,123 @@ impl App {
         match self.screen {
             Screen::Onboarding => self.on_onboarding_key(key),
             Screen::Chat => self.on_chat_key(key),
+            Screen::Settings => self.on_settings_key(key),
+            Screen::Setup => self.on_setup_key(key),
+            Screen::NetworkMap | Screen::Diagnostics => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                    self.screen = Screen::Chat;
+                }
+            }
+        }
+    }
+
+    /// Change the global level and persist it. Both frontends read the same
+    /// file, so a change here is visible in the GUI after its next start.
+    pub(crate) fn set_detail_level(&mut self, level: DetailLevel) {
+        self.detail_level = level;
+        if let Err(error) = level.save() {
+            self.status = format!("could not save the detail level: {error}");
+        }
+    }
+
+    fn on_settings_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Chat,
+            KeyCode::Left | KeyCode::BackTab => {
+                let current = SettingsTab::ALL
+                    .iter()
+                    .position(|tab| *tab == self.settings_tab)
+                    .unwrap_or(0);
+                self.settings_tab = SettingsTab::ALL[current.saturating_sub(1)];
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                let current = SettingsTab::ALL
+                    .iter()
+                    .position(|tab| *tab == self.settings_tab)
+                    .unwrap_or(0);
+                self.settings_tab =
+                    SettingsTab::ALL[(current + 1).min(SettingsTab::ALL.len() - 1)];
+            }
+            KeyCode::Char('[') => {
+                let index = self.detail_level.index().saturating_sub(1);
+                self.set_detail_level(DetailLevel::from_index(index));
+            }
+            KeyCode::Char(']') | KeyCode::Char('l') => {
+                let index = (self.detail_level.index() + 1).min(2);
+                self.set_detail_level(DetailLevel::from_index(index));
+            }
+            KeyCode::Char('u') => self.settings_tab = SettingsTab::User,
+            KeyCode::Char('v') => self.settings_tab = SettingsTab::VoiceVideo,
+            KeyCode::Char('n') => self.settings_tab = SettingsTab::Network,
+            KeyCode::Char('p') => self.settings_tab = SettingsTab::Preferences,
+            KeyCode::Char('x') => self.settings_tab = SettingsTab::Plugins,
+            KeyCode::Char('d') if self.settings_tab == SettingsTab::Network => {
+                self.screen = Screen::Diagnostics;
+            }
+            _ => {}
+        }
+    }
+
+    fn on_setup_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.screen = Screen::Chat;
+                self.status = "setup cancelled; nothing was applied".to_string();
+            }
+            KeyCode::Char('n') | KeyCode::Down | KeyCode::Enter => {
+                if self.setup_step == 1 {
+                    let name = self.input.text().trim().to_string();
+                    if name.is_empty() {
+                        self.status = "a display name is required".to_string();
+                        return;
+                    }
+                    self.setup_name = name;
+                }
+                if self.setup_step == 7 {
+                    if !self.setup_name.is_empty() {
+                        self.profile = self.setup_name.clone();
+                        if let Err(error) = profile::save(&self.data_dir, &self.setup_name) {
+                            self.status = format!("could not save profile: {error}");
+                        }
+                    }
+                    if let Some(index) = self.setup_theme
+                        && let Some(preset) = ovvc_theme::Preset::all().get(index).copied()
+                    {
+                        let _ = ovvc_theme::save_preset(preset);
+                    }
+                    self.screen = Screen::Chat;
+                    self.status = "setup finished".to_string();
+                } else {
+                    self.setup_step = (self.setup_step + 1).min(7);
+                }
+            }
+            KeyCode::Char('p') | KeyCode::Up => {
+                self.setup_step = self.setup_step.saturating_sub(1).max(1);
+            }
+            KeyCode::Char(character)
+                if self.setup_step == 3 && ('1'..='4').contains(&character) =>
+            {
+                self.setup_theme = Some(match character {
+                    '1' => 0,
+                    '2' => 1,
+                    '3' => 2,
+                    _ => 3,
+                });
+            }
+            KeyCode::Backspace if self.setup_step == 1 => self.input.backspace(),
+            KeyCode::Delete if self.setup_step == 1 => self.input.delete(),
+            KeyCode::Left if self.setup_step == 1 => self.input.left(),
+            KeyCode::Right if self.setup_step == 1 => self.input.right(),
+            KeyCode::Home if self.setup_step == 1 => self.input.home(),
+            KeyCode::End if self.setup_step == 1 => self.input.end(),
+            KeyCode::Char(character)
+                if self.setup_step == 1
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.input.insert(character)
+            }
+            _ => {}
         }
     }
 
@@ -1239,7 +1487,38 @@ impl App {
                 self.jump_to_latest_mention();
                 return;
             }
+            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                // The current-user card's `[T]` is the theme path: settings,
+                // preferences, theme.
+                self.screen = Screen::Settings;
+                self.settings_tab = SettingsTab::Preferences;
+                return;
+            }
             _ => {}
+        }
+
+        // The global level is a text control in the TUI. It is changed with
+        // `[` and `]` or `l` when the composer is empty, so it never steals a
+        // bracket from a message draft.
+        if self.input.is_empty() && !key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('[') => {
+                    let index = self.detail_level.index().saturating_sub(1);
+                    self.set_detail_level(DetailLevel::from_index(index));
+                    return;
+                }
+                KeyCode::Char(']') => {
+                    let index = (self.detail_level.index() + 1).min(2);
+                    self.set_detail_level(DetailLevel::from_index(index));
+                    return;
+                }
+                KeyCode::Char('l') => {
+                    let index = (self.detail_level.index() + 1) % 3;
+                    self.set_detail_level(DetailLevel::from_index(index));
+                    return;
+                }
+                _ => {}
+            }
         }
 
         match self.focus {
@@ -1579,7 +1858,13 @@ impl App {
                         "/unmute [channel|guild]".to_string(),
                         "/voice <sub>        voice calls: join, leave, mute, deafen, ptt, status"
                             .to_string(),
-                        "/settings           show every preference".to_string(),
+                        "/settings [tab]     full-page settings: user, v2, network, preferences, plugins"
+                            .to_string(),
+                        "/setup              the stepped first-run setup flow".to_string(),
+                        "/map                network map of swarms and peers".to_string(),
+                        "/diagnostics        error classes, daemon log and policy read model"
+                            .to_string(),
+                        "/level <simple|advanced|expert>  global detail level".to_string(),
                         "/policy             show this commune's policy and client floor"
                             .to_string(),
                         "/profile [member]   show a profile (default: you)".to_string(),
@@ -1972,54 +2257,41 @@ impl App {
                 }
             }
             "settings" => {
-                let quiet = self
-                    .notifications
-                    .quiet_hours
-                    .map(|quiet| {
-                        format!(
-                            "{}..{} UTC",
-                            format_minute(quiet.start_minute),
-                            format_minute(quiet.end_minute)
-                        )
-                    })
-                    .unwrap_or_else(|| "off".to_string());
-                let mutes =
-                    self.notifications.muted_channels.len() + self.notifications.muted_guilds.len();
-                self.overlay = Some(Overlay {
-                    title: "settings".to_string(),
-                    body: vec![
-                        format!(
-                            "desktop notifications: {}",
-                            on_off(self.notifications.desktop)
-                        ),
-                        format!("do not disturb:       {}", on_off(self.notifications.dnd)),
-                        format!("quiet hours:          {quiet}"),
-                        format!(
-                            "muted channels:       {}",
-                            self.notifications.muted_channels.len()
-                        ),
-                        format!(
-                            "muted communes:       {}",
-                            self.notifications.muted_guilds.len()
-                        ),
-                        format!("mutes total:          {mutes}"),
-                        format!("presence:             {}", presence_name(self.own_presence)),
-                        format!("display name:         {}", self.profile),
-                        format!(
-                            "theme:                {}",
-                            crate::theme::theme_path()
-                                .map(|path| path.display().to_string())
-                                .unwrap_or_else(|| "built-in".to_string())
-                        ),
-                        format!("data:                 {}", self.data_dir.display()),
-                        String::new(),
-                        "/dnd on|off · /desktop on|off · /quiet 22:00 07:00 · /quiet off"
-                            .to_string(),
-                        "/mute [channel|guild] · /unmute [channel|guild] · /presence away"
-                            .to_string(),
-                        "forums, media and moderation are placeholders with no backing".to_string(),
-                    ],
-                });
+                self.screen = Screen::Settings;
+                self.overlay = None;
+                // `/settings preferences` opens a tab directly.
+                if let Some(tab) = SettingsTab::ALL
+                    .iter()
+                    .find(|tab| tab.label().eq_ignore_ascii_case(rest))
+                {
+                    self.settings_tab = *tab;
+                }
+            }
+            "setup" => {
+                self.screen = Screen::Setup;
+                self.overlay = None;
+                self.setup_step = 1;
+                self.setup_name = self.profile.clone();
+                self.input = crate::input::Input::default();
+                for character in self.setup_name.chars() {
+                    self.input.insert(character);
+                }
+            }
+            "map" | "network-map" => {
+                self.screen = Screen::NetworkMap;
+                self.overlay = None;
+            }
+            "diagnostics" | "doctor" => {
+                self.screen = Screen::Diagnostics;
+                self.overlay = None;
+            }
+            "level" => {
+                let Some(level) = DetailLevel::parse(rest) else {
+                    self.status = "usage: /level simple|advanced|expert".to_string();
+                    return;
+                };
+                self.set_detail_level(level);
+                self.status = format!("detail level: {}", level.label());
             }
             "channel" => {
                 let Some(guild) = self.current_guild().map(|guild| guild.id) else {
@@ -4174,9 +4446,11 @@ mod tests {
         assert_eq!(app.overlay.as_ref().unwrap().title, "commands");
 
         app.command("settings");
-        let body = overlay_text(&app);
-        assert!(body.contains("desktop notifications:"));
-        assert!(body.contains("data:"));
+        assert_eq!(app.screen, Screen::Settings);
+        assert_eq!(app.settings_tab, SettingsTab::User);
+        app.command("settings preferences");
+        assert_eq!(app.settings_tab, SettingsTab::Preferences);
+        app.screen = Screen::Chat;
 
         app.command("config");
         let body = overlay_text(&app);
