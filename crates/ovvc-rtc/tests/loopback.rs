@@ -547,8 +547,7 @@ async fn a_turn_server_with_credentials_builds_a_peer() {
         turn_credential: "secret".to_owned(),
         ..test_config()
     };
-    let mut manager =
-        RtcManager::new(author(2), CallId([11; 16]), config, tx).expect("manager");
+    let mut manager = RtcManager::new(author(2), CallId([11; 16]), config, tx).expect("manager");
     // The higher author answers, so this only builds the PeerConnection. The
     // old code failed here with "turn server credentials required".
     manager
@@ -565,8 +564,7 @@ async fn a_lost_offer_is_reoffered_by_the_reconcile_tick() {
         negotiation_timeout_ms: 100,
         ..test_config()
     };
-    let mut manager =
-        RtcManager::new(author(1), CallId([12; 16]), config, tx).expect("manager");
+    let mut manager = RtcManager::new(author(1), CallId([12; 16]), config, tx).expect("manager");
     manager.ensure_peer(author(2)).await.expect("ensure peer");
 
     let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -607,13 +605,8 @@ async fn a_lost_offer_is_reoffered_by_the_reconcile_tick() {
 #[tokio::test]
 async fn a_loopback_candidate_is_refused_unless_enabled() {
     let (tx, mut rx) = mpsc::channel(64);
-    let mut manager = RtcManager::new(
-        author(2),
-        CallId([13; 16]),
-        RtcConfig::default(),
-        tx,
-    )
-    .expect("manager");
+    let mut manager =
+        RtcManager::new(author(2), CallId([13; 16]), RtcConfig::default(), tx).expect("manager");
 
     manager
         .on_signal(
@@ -646,14 +639,13 @@ async fn a_private_candidate_is_refused_when_lan_candidates_are_off() {
         allow_lan_candidates: false,
         ..RtcConfig::default()
     };
-    let mut manager =
-        RtcManager::new(author(2), CallId([14; 16]), config, tx).expect("manager");
+    let mut manager = RtcManager::new(author(2), CallId([14; 16]), config, tx).expect("manager");
 
     manager
         .on_signal(
             author(1),
             RtcSignal::Candidate {
-                candidate: "candidate:1 1 udp 1 192.168.1.10 9000 typ host".to_owned(),
+                candidate: "candidate:1 1 udp 1 10.0.0.10 9000 typ host".to_owned(),
                 mid: None,
             },
         )
@@ -676,13 +668,8 @@ async fn a_private_candidate_is_refused_when_lan_candidates_are_off() {
 #[tokio::test]
 async fn a_candidate_embedded_in_remote_sdp_is_refused() {
     let (tx, mut rx) = mpsc::channel(64);
-    let mut manager = RtcManager::new(
-        author(2),
-        CallId([15; 16]),
-        RtcConfig::default(),
-        tx,
-    )
-    .expect("manager");
+    let mut manager =
+        RtcManager::new(author(2), CallId([15; 16]), RtcConfig::default(), tx).expect("manager");
 
     let result = manager
         .on_signal(

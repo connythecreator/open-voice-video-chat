@@ -25,7 +25,15 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.90"
+# The locked egui 0.37 and eframe 0.37 stack requires rustc 1.95, so that is
+# the real floor for the workspace, not the 1.85 floor of edition 2024.
+rust-version = "1.95"
+readme = "README.md"
+keywords = ["chat", "p2p", "libp2p", "voice", "serverless"]
+categories = ["network-programming", "cryptography", "multimedia::audio"]
+# No crate is published to crates.io yet. Remove this per crate when a
+# deliberate crate release happens.
+publish = false
 
 # Debug builds spend most of their time in cryptography and compression. Build
 # those dependencies optimised even in dev/test profiles: a 600-event history

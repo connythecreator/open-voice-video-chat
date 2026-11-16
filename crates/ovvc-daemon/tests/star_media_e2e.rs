@@ -5,18 +5,15 @@
 //! the null audio backend with a synthetic 440 Hz tone, so a decoded sample
 //! proves the Opus packet crossed the real peer connection.
 //!
-//! The tests state the intended star media behaviour, not the interim
-//! all-pairs path. Each assertion is written against the public IPC contract
-//! (`VoiceSnapshot`, `ControlSnapshot` and `VoiceAudioStats`) so it can be
-//! read as the acceptance contract while the media plane is implemented in
-//! parallel. A test that fails today is a gap the implementation must close,
-//! not a reason to weaken the assertion.
+//! Each assertion is written against the public IPC contract
+//! (`VoiceSnapshot`, `ControlSnapshot` and `VoiceAudioStats`), so a failure
+//! names the gap in the media plane instead of a private implementation
+//! detail.
 //!
 //! Run with:
 //!
 //! ```text
-//! CARGO_TARGET_DIR=/home/conleth/Documents/code/ovvc/target \
-//!   cargo test -p ovvc-daemon --test star_media_e2e -- --test-threads=1 --nocapture
+//! cargo test -p ovvc-daemon --test star_media_e2e -- --test-threads=1 --nocapture
 //! ```
 
 #![cfg(unix)]

@@ -4,7 +4,7 @@
 # This is deliberately not a unit-test run. It builds the documented feature
 # combinations, starts real processes, runs the user-facing commands and the
 # real device probe, and fails when a feature is only reachable from a library
-# test or a stub backend. See VERIFICATION.local.md.
+# test or a stub backend.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

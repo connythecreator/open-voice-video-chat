@@ -23,11 +23,11 @@
 #
 # Environment overrides:
 #   OVVC_BIN   local binary            (default target/release/ovvc)
-#   B_HOST     ssh destination         (default conleth@192.168.1.126)
+#   B_HOST     ssh destination         (required, for example user@host)
 #   B_BIN      remote binary path      (default ~/ovvc-stability/ovvc)
 #   B_DAEMON   remote daemon path      (default <B_BIN dir>/ovvc-daemon)
 #   B_DATA_DIR remote data directory   (default /tmp/ovvc-stability-b)
-#   A_IP       A's LAN address         (default 192.168.1.5)
+#   A_IP       A's LAN address         (required, for example 10.0.0.5)
 #   PORT       A's listen port         (default 41100)
 #   GUILD      commune name            (default stability-e2e)
 #   BURST      offline burst size      (default 300)
@@ -43,11 +43,11 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${OVVC_BIN:-$ROOT/target/release/ovvc}"
 DAEMON_BIN="$(dirname "$BIN")/ovvc-daemon"
-B_HOST="${B_HOST:-conleth@192.168.1.126}"
+B_HOST="${B_HOST:?set B_HOST to the ssh destination for machine B}"
 B_BIN="${B_BIN:-~/ovvc-stability/ovvc}"
 B_DAEMON="${B_DAEMON:-${B_BIN%/*}/ovvc-daemon}"
 B_DATA_DIR="${B_DATA_DIR:-/tmp/ovvc-stability-b}"
-A_IP="${A_IP:-192.168.1.5}"
+A_IP="${A_IP:?set A_IP to the LAN address of machine A}"
 PORT="${PORT:-41100}"
 GUILD="${GUILD:-stability-e2e}"
 BURST="${BURST:-300}"

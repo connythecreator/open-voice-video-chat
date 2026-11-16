@@ -126,7 +126,7 @@ mod tests {
         let entry = SavedNetwork::new(
             guild(7),
             true,
-            &dto(&["/ip4/0.0.0.0/tcp/41000"], &["/ip4/192.168.1.5/tcp/41000"]),
+            &dto(&["/ip4/0.0.0.0/tcp/41000"], &["/ip4/192.0.2.5/tcp/41000"]),
         );
         save_all(dir.path(), std::slice::from_ref(&entry)).expect("save");
         let loaded = load(dir.path());

@@ -15,11 +15,11 @@
 #
 # Environment overrides:
 #   OVVC_BIN   local binary            (default target/release/ovvc)
-#   B_HOST     ssh destination         (default conleth@192.168.1.126)
+#   B_HOST     ssh destination         (required, for example user@host)
 #   B_BIN      remote binary path      (default ~/ovvc-lan/ovvc)
 #   B_DAEMON   remote daemon path      (default <B_BIN dir>/ovvc-daemon)
 #   B_DATA_DIR remote data directory   (default /tmp/ovvc-lan-b)
-#   A_IP       A's LAN address         (default 192.168.1.5)
+#   A_IP       A's LAN address         (required, for example 10.0.0.5)
 #   PORT       A's listen port         (default 41000)
 #   GUILD      guild name              (default lan-e2e)
 #
@@ -32,11 +32,11 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${OVVC_BIN:-$ROOT/target/release/ovvc}"
 DAEMON_BIN="$(dirname "$BIN")/ovvc-daemon"
-B_HOST="${B_HOST:-conleth@192.168.1.126}"
+B_HOST="${B_HOST:?set B_HOST to the ssh destination for machine B}"
 B_BIN="${B_BIN:-~/ovvc-lan/ovvc}"
 B_DAEMON="${B_DAEMON:-$(dirname "$B_BIN")/ovvc-daemon}"
 B_DATA_DIR="${B_DATA_DIR:-/tmp/ovvc-lan-b}"
-A_IP="${A_IP:-192.168.1.5}"
+A_IP="${A_IP:?set A_IP to the LAN address of machine A}"
 PORT="${PORT:-41000}"
 GUILD="${GUILD:-lan-e2e}"
 

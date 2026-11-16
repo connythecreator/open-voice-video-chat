@@ -1,12 +1,13 @@
 //! Signed guild and media policy.
 //!
-//! These are the durable, versioned choices a guild creator makes. Enforcement
-//! arrives with Phase 5, but the wire shape is fixed now, so a policy written
-//! today still parses after enforcement lands and a client cannot quietly
-//! invent an axis that the rest of the federation does not understand.
+//! These are the durable, versioned choices a guild creator makes. The daemon
+//! exposes them as a read model in v0.1, while the wire shape is fixed now, so
+//! a policy written today still parses after enforcement lands and a client
+//! cannot quietly invent an axis that the rest of the federation does not
+//! understand.
 //!
-//! The design rule from `SECURITY.local.md` is carried in
-//! [`GuildPolicy::with_client_floor`]: policy is a floor, not a ceiling. A
+//! The design rule carried in [`GuildPolicy::with_client_floor`] is that
+//! policy is a floor, not a ceiling. A
 //! member's own minimum can raise an axis, never lower it, and a downgrade is
 //! meant to be visible as read-only or leave rather than silent.
 

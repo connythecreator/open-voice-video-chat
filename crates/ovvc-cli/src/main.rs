@@ -2335,9 +2335,8 @@ fn voice_set_flag(
 /// The signalled call topology.
 ///
 /// The control plane elects a hub and reports a flat star above two members.
-/// The interim media path still opens one connection per author, so the
-/// snapshot also carries `hub_policy` and `key_epoch`; full hub forwarding is
-/// the next media increment and is documented in `HUB-FORWARDING.local.md`.
+/// The snapshot also carries `hub_policy` and `key_epoch`, so the label can
+/// name the key ring that the daemon actually installed.
 fn voice_topology_label(topology: &CallTopology) -> &'static str {
     match topology {
         CallTopology::Mesh => "mesh",

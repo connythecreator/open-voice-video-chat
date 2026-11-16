@@ -66,7 +66,7 @@ struct Cli {
     #[arg(long)]
     listen: Vec<String>,
 
-    /// Peer to dial, e.g. /ip4/192.168.1.9/tcp/4001 (repeatable)
+    /// Peer to dial, e.g. /ip4/192.0.2.9/tcp/4001 (repeatable)
     #[arg(long)]
     dial: Vec<String>,
 
@@ -209,7 +209,8 @@ async fn run(cli: Cli, config: Config, data_dir: PathBuf, socket: PathBuf) -> Re
     // Push-to-talk needs key-release events. They only arrive when the
     // terminal understands the enhanced keyboard protocol, so ask for it when
     // available and let the app fall back to press-to-toggle otherwise.
-    let key_releases = ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    let key_releases =
+        ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
 
     // Restore the terminal before a panic message is printed; otherwise a
     // panic leaves the user's shell in raw mode with a hidden cursor.

@@ -461,10 +461,7 @@ impl Drop for NodeHandle {
 /// stand-in: `replace_known_addrs` has to leave the proving address in the
 /// routing table as well as in `known_addrs`, and only the real behaviour
 /// shows what it actually stores (fully-qualified `/p2p/<peer>` addresses).
-fn build_swarm(
-    identity_seed: [u8; 32],
-    enable_upnp: bool,
-) -> Result<(Swarm<Behaviour>, PeerId)> {
+fn build_swarm(identity_seed: [u8; 32], enable_upnp: bool) -> Result<(Swarm<Behaviour>, PeerId)> {
     let mut seed = identity_seed;
     let keypair = libp2p::identity::Keypair::ed25519_from_bytes(&mut seed)
         .context("creating libp2p identity")?;
@@ -1488,7 +1485,12 @@ fn hello_action(
     let (has_inbound, has_outbound) = state
         .connections
         .get(&peer)
-        .map(|connections| (!connections.inbound.is_empty(), !connections.outbound.is_empty()))
+        .map(|connections| {
+            (
+                !connections.inbound.is_empty(),
+                !connections.outbound.is_empty(),
+            )
+        })
         .unwrap_or((false, false));
     if has_outbound && !has_inbound {
         // Every remaining connection is one this node dialled, so any
@@ -3493,14 +3495,14 @@ mod address_tests {
             &[
                 "/ip4/172.17.0.1/tcp/41000",
                 "/ip4/127.0.0.1/tcp/41000",
-                "/ip4/192.168.1.5/tcp/41000",
+                "/ip4/192.0.2.5/tcp/41000",
                 "/ip4/10.0.0.5/tcp/41000",
                 "/dns4/peer.example/tcp/41000",
                 "/ip4/203.0.113.9/tcp/41000",
             ],
-            &["/ip4/192.168.1.5/tcp/41000"],
+            &["/ip4/192.0.2.5/tcp/41000"],
         );
-        assert_eq!(order[0], "/ip4/192.168.1.5/tcp/41000");
+        assert_eq!(order[0], "/ip4/192.0.2.5/tcp/41000");
         assert_eq!(order[1], "/dns4/peer.example/tcp/41000");
         assert_eq!(order[2], "/ip4/203.0.113.9/tcp/41000");
         assert_eq!(order[3], "/ip4/10.0.0.5/tcp/41000");
@@ -3521,12 +3523,12 @@ mod address_tests {
         let order = ranked(
             &[
                 "/ip4/172.17.0.1/tcp/41000",
-                "/ip4/192.168.1.5/tcp/41000",
+                "/ip4/10.0.0.5/tcp/41000",
                 &relay,
             ],
             &[],
         );
-        assert_eq!(order[0], "/ip4/192.168.1.5/tcp/41000");
+        assert_eq!(order[0], "/ip4/10.0.0.5/tcp/41000");
         assert_eq!(order[1], relay);
         assert_eq!(order[2], "/ip4/172.17.0.1/tcp/41000");
     }
@@ -3535,16 +3537,16 @@ mod address_tests {
     fn dial_order_is_deterministic_and_deduped() {
         let values = vec![
             "/ip4/172.17.0.1/tcp/41000".to_string(),
-            "/ip4/192.168.1.5/tcp/41000".to_string(),
-            "/ip4/192.168.1.5/tcp/41000".to_string(),
+            "/ip4/192.0.2.5/tcp/41000".to_string(),
+            "/ip4/192.0.2.5/tcp/41000".to_string(),
             "/ip4/127.0.0.1/tcp/41000".to_string(),
         ];
         let parsed = parse_dialable(&values);
-        assert_eq!(parsed[0].to_string(), "/ip4/192.168.1.5/tcp/41000");
+        assert_eq!(parsed[0].to_string(), "/ip4/192.0.2.5/tcp/41000");
         assert_eq!(
             parsed
                 .iter()
-                .filter(|address| address.to_string() == "/ip4/192.168.1.5/tcp/41000")
+                .filter(|address| address.to_string() == "/ip4/192.0.2.5/tcp/41000")
                 .count(),
             1
         );
@@ -3594,7 +3596,7 @@ mod address_tests {
     #[test]
     fn dialability_filters_wildcard_multicast_link_local_and_non_tcp() {
         let cases = [
-            ("/ip4/192.168.1.5/tcp/41000", true),
+            ("/ip4/192.0.2.5/tcp/41000", true),
             ("/ip4/127.0.0.1/tcp/41000", true),
             ("/dns4/peer.example/tcp/41000", true),
             ("/ip6/::1/tcp/41000", true),
@@ -3605,8 +3607,8 @@ mod address_tests {
             ("/ip4/169.254.1.1/tcp/41000", false),
             ("/ip6/fe80::1/tcp/41000", false),
             ("/ip6/ff02::1/tcp/41000", false),
-            ("/ip4/192.168.1.5/udp/41000/quic-v1", false),
-            ("/ip4/192.168.1.5", false),
+            ("/ip4/192.0.2.5/udp/41000/quic-v1", false),
+            ("/ip4/192.0.2.5", false),
         ];
         for (address, expected) in cases {
             let parsed: Multiaddr = address.parse().unwrap();
@@ -3625,7 +3627,7 @@ mod address_tests {
 
     #[test]
     fn usable_v4_and_v6_reject_only_unroutable_classes() {
-        assert!(is_usable_v4(Ipv4Addr::new(192, 168, 1, 5)));
+        assert!(is_usable_v4(Ipv4Addr::new(10, 0, 0, 5)));
         assert!(is_usable_v4(Ipv4Addr::new(127, 0, 0, 1)));
         assert!(!is_usable_v4(Ipv4Addr::new(0, 0, 0, 0)));
         assert!(!is_usable_v4(Ipv4Addr::new(169, 254, 1, 1)));
@@ -3638,33 +3640,28 @@ mod address_tests {
         assert!(!is_usable_v6("fe80::1".parse().unwrap()));
         assert!(!is_usable_v6("ff02::1".parse().unwrap()));
         assert!(!is_usable_v6("::ffff:169.254.1.1".parse().unwrap()));
-        assert!(is_usable_v6("::ffff:192.168.1.5".parse().unwrap()));
+        assert!(is_usable_v6("::ffff:192.0.2.5".parse().unwrap()));
     }
 
     #[test]
     fn addresses_keep_only_the_trailing_peer_and_expose_the_tcp_port() {
-        let plain: Multiaddr = "/ip4/192.168.1.5/tcp/41000".parse().unwrap();
+        let plain: Multiaddr = "/ip4/192.0.2.5/tcp/41000".parse().unwrap();
         assert_eq!(tcp_port(&plain), Some(41000));
         assert_eq!(without_peer(&plain), plain);
         assert_eq!(peer_of(&plain), None);
 
-        let direct = format!(
-            "{}/p2p/{}",
-            plain,
-            PeerId::random()
-        )
-        .parse::<Multiaddr>()
-        .unwrap();
+        let direct = format!("{}/p2p/{}", plain, PeerId::random())
+            .parse::<Multiaddr>()
+            .unwrap();
         assert_eq!(without_peer(&direct), plain);
         assert!(peer_of(&direct).is_some());
 
         let relay = PeerId::random();
         let destination = PeerId::random();
-        let relayed: Multiaddr = format!(
-            "/ip4/203.0.113.9/tcp/41000/p2p/{relay}/p2p-circuit/p2p/{destination}"
-        )
-        .parse()
-        .unwrap();
+        let relayed: Multiaddr =
+            format!("/ip4/203.0.113.9/tcp/41000/p2p/{relay}/p2p-circuit/p2p/{destination}")
+                .parse()
+                .unwrap();
         assert_eq!(peer_of(&relayed), Some(destination));
         assert_eq!(
             without_peer(&relayed).to_string(),
@@ -3676,12 +3673,14 @@ mod address_tests {
 
     #[test]
     fn ipv6_scores_rank_global_above_ula_loopback_and_link_local() {
-        assert!(ipv6_score("2001:db8::1".parse().unwrap()) > ipv6_score("fd00::1".parse().unwrap()));
+        assert!(
+            ipv6_score("2001:db8::1".parse().unwrap()) > ipv6_score("fd00::1".parse().unwrap())
+        );
         assert!(ipv6_score("fd00::1".parse().unwrap()) > ipv6_score("::1".parse().unwrap()));
         assert!(ipv6_score("::1".parse().unwrap()) > ipv6_score("fe80::1".parse().unwrap()));
         assert_eq!(
-            ipv6_score("::ffff:192.168.1.5".parse().unwrap()),
-            ipv4_score(Ipv4Addr::new(192, 168, 1, 5))
+            ipv6_score("::ffff:192.0.2.5".parse().unwrap()),
+            ipv4_score(Ipv4Addr::new(192, 0, 2, 5))
         );
     }
 
@@ -3694,11 +3693,11 @@ mod address_tests {
             vec!["/ip4/127.0.0.1/tcp/41000".to_string()]
         );
 
-        addresses.insert("/ip4/192.168.1.5/tcp/41000".parse().unwrap());
+        addresses.insert("/ip4/192.0.2.5/tcp/41000".parse().unwrap());
         addresses.insert("/ip4/0.0.0.0/tcp/41000".parse().unwrap());
         assert_eq!(
             shareable_addrs(&addresses),
-            vec!["/ip4/192.168.1.5/tcp/41000".to_string()]
+            vec!["/ip4/192.0.2.5/tcp/41000".to_string()]
         );
     }
 
@@ -3707,13 +3706,13 @@ mod address_tests {
         let values = vec![
             "not a multiaddr".to_string(),
             "/ip4/0.0.0.0/tcp/41000".to_string(),
-            "/ip4/192.168.1.5/tcp/41000".to_string(),
-            "/ip4/192.168.1.5/tcp/41000".to_string(),
+            "/ip4/192.0.2.5/tcp/41000".to_string(),
+            "/ip4/192.0.2.5/tcp/41000".to_string(),
         ];
         let parsed = parse_dialable(&values);
         assert_eq!(
             parsed.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            vec!["/ip4/192.168.1.5/tcp/41000".to_string()]
+            vec!["/ip4/192.0.2.5/tcp/41000".to_string()]
         );
         assert_eq!(parse_addrs(&values).len(), 3);
     }
@@ -3752,7 +3751,11 @@ mod address_tests {
         // The peer is left alone until the cooldown expires, but then it is
         // dialled from the addresses already known instead of waiting for
         // mDNS to find it again.
-        let until = state.rejected.get(&peer).copied().expect("cooldown recorded");
+        let until = state
+            .rejected
+            .get(&peer)
+            .copied()
+            .expect("cooldown recorded");
         assert!(until >= before + HELLO_FAILURE_COOLDOWN);
         assert_eq!(state.reconnect_at.get(&peer).copied(), Some(until));
     }
@@ -3816,7 +3819,11 @@ mod address_tests {
         // Once the larger side's inbound close is processed, only outbound
         // connections remain, so request-response cannot pick an inbound
         // connection and the queued retry can send safely.
-        larger_state.connections.get_mut(&smaller).unwrap().remove(inbound);
+        larger_state
+            .connections
+            .get_mut(&smaller)
+            .unwrap()
+            .remove(inbound);
         assert!(hello_connection_is_safe(&larger_state, &smaller));
     }
 
@@ -3829,11 +3836,7 @@ mod address_tests {
         // Every announced address outranks loopback, so without the exemption
         // the proving address would be the ninth entry and be truncated.
         let announced: Vec<Multiaddr> = (1..=MAX_ANNOUNCED_ADDRESSES)
-            .map(|index| {
-                format!("/ip4/203.0.113.{index}/tcp/4000")
-                    .parse()
-                    .unwrap()
-            })
+            .map(|index| format!("/ip4/203.0.113.{index}/tcp/4000").parse().unwrap())
             .collect();
         let proving: Multiaddr = "/ip4/127.0.0.1/tcp/5000".parse().unwrap();
 
@@ -3874,7 +3877,7 @@ mod address_tests {
         );
     }
     fn signed_message() -> SignedEvent {
-        use ovvc_core::model::{ChannelId, EventBody, EventKind, EVENT_VERSION};
+        use ovvc_core::model::{ChannelId, EVENT_VERSION, EventBody, EventKind};
         let identity = Identity::from_seed([7u8; 32]);
         identity
             .sign_body(EventBody {
@@ -3904,10 +3907,11 @@ mod address_tests {
             "no tracked connection waits"
         );
 
-        state.connections.entry(peer).or_default().insert(
-            ConnectionId::new_unchecked(1),
-            true,
-        );
+        state
+            .connections
+            .entry(peer)
+            .or_default()
+            .insert(ConnectionId::new_unchecked(1), true);
         assert_eq!(
             hello_action(&state, local, peer, true, 1),
             HelloAction::Send
@@ -3918,12 +3922,17 @@ mod address_tests {
             "the non-dialer answers the Hello"
         );
 
-        state.connections.entry(peer).or_default().insert(
-            ConnectionId::new_unchecked(2),
-            false,
-        );
+        state
+            .connections
+            .entry(peer)
+            .or_default()
+            .insert(ConnectionId::new_unchecked(2), false);
         // Ambiguous pair: only the larger peer id closes its inbound leg.
-        let (bigger, smaller) = if local > peer { (local, peer) } else { (peer, local) };
+        let (bigger, smaller) = if local > peer {
+            (local, peer)
+        } else {
+            (peer, local)
+        };
         let mut larger_side = NodeState::default();
         larger_side
             .connections
@@ -3981,18 +3990,20 @@ mod address_tests {
         schedule_mismatch_retry(&mut state, peer);
         assert!(!state.mismatch_retry.contains_key(&peer));
 
-        let address: Multiaddr = "/ip4/192.168.1.5/tcp/41000".parse().unwrap();
+        let address: Multiaddr = "/ip4/192.0.2.5/tcp/41000".parse().unwrap();
         state.known_addrs.insert(peer, vec![address.clone()]);
         schedule_mismatch_retry(&mut state, peer);
         assert!(state.mismatch_retry.contains_key(&peer));
 
-        let direct = format!("{address}/p2p/{peer}").parse::<Multiaddr>().unwrap();
+        let direct = format!("{address}/p2p/{peer}")
+            .parse::<Multiaddr>()
+            .unwrap();
         mark_wrong_guild(&mut state, peer, [direct, address.clone()]);
         assert!(wrong_guild_at(&mut state, peer, &address));
         assert!(!wrong_guild_at(
             &mut state,
             peer,
-            &"/ip4/192.168.1.6/tcp/41000".parse().unwrap()
+            &"/ip4/192.0.2.6/tcp/41000".parse().unwrap()
         ));
         assert!(!wrong_guild_at(&mut state, PeerId::random(), &address));
 
@@ -4036,9 +4047,9 @@ mod address_tests {
         assert!(!is_docker_bridge(Ipv4Addr::new(172, 19, 0, 1)));
         assert!(is_loopback_str("/ip4/127.0.0.1/tcp/1"));
         assert!(is_loopback_str("/ip6/::1/tcp/1"));
-        assert!(!is_loopback_str("/ip4/192.168.1.5/tcp/1"));
+        assert!(!is_loopback_str("/ip4/192.0.2.5/tcp/1"));
         assert!(!is_dialable("/ip4/0.0.0.0/tcp/1"));
-        assert!(is_dialable("/ip4/192.168.1.5/tcp/1"));
+        assert!(is_dialable("/ip4/192.0.2.5/tcp/1"));
 
         assert!(benign_dial_error(&DialError::NoAddresses));
         assert!(benign_dial_error(&DialError::Aborted));

@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # Focused verification for the star audio media hub.
 #
-# The star media tests state the intended public behaviour and fail until the
-# media plane is a real leaf-to-hub star. The direct-call tests are the
-# regression that a two-member call stays a direct pair.
+# The star media tests cover the leaf-to-hub media path, the per-listener mix,
+# hub takeover and leaf rejoin. The direct-call tests are the regression that a
+# two-member call stays a direct pair.
 #
-# The default target is an isolated subdirectory of the documented shared
-# target. The parallel media workstreams write the shared directory too, and a
-# build there has already linked one worktree's media enum against another
-# worktree's crypto crate. Override with OVVC_VERIFY_TARGET or CARGO_TARGET_DIR.
+# The default target is an isolated subdirectory so this run cannot collide
+# with a normal workspace build. Override with OVVC_VERIFY_TARGET or set
+# CARGO_TARGET_DIR before running the script.
 set -uo pipefail
 
-cd "$(dirname "$0")/.."
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
 
-TARGET="${OVVC_VERIFY_TARGET:-${CARGO_TARGET_DIR:-/home/conleth/Documents/code/ovvc/target/media-verify}}"
+TARGET="${OVVC_VERIFY_TARGET:-${CARGO_TARGET_DIR:-$ROOT/target/media-verify}}"
 export CARGO_TARGET_DIR="$TARGET"
 
 mode="${1:-star}"

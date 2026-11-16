@@ -11,10 +11,10 @@ use std::path::PathBuf;
 use ovvc_control::{ControlSnapshot, PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, Diagnostic,
-    DirectConversation, ErrorClass, EventId, EventKind, GuildId, GuildMeta, MAX_PROFILE_ABOUT_BYTES,
-    MAX_PROFILE_LINK_BYTES,
-    MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, NotificationSettings,
-    QuietHours, SignedEvent, SyncCursor, TimelineEntry, parse_mentions, timeline,
+    DirectConversation, ErrorClass, EventId, EventKind, GuildId, GuildMeta,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
+    MemberInfo, MemberProfile, NotificationSettings, QuietHours, SignedEvent, SyncCursor,
+    TimelineEntry, parse_mentions, timeline,
 };
 use ovvc_ipc::{
     ConnectionState, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError,
@@ -948,7 +948,8 @@ impl AppState {
             return false;
         };
         let public = self.network_public.trim();
-        let public_ok = !public.is_empty() && public.starts_with('/') && !is_private_listener(public);
+        let public_ok =
+            !public.is_empty() && public.starts_with('/') && !is_private_listener(public);
         public_ok
             || connection
                 .external_addresses
@@ -2245,8 +2246,7 @@ impl AppState {
                 self.apply_diagnostic(Diagnostic::operational(message).with_guild(guild_id));
             }
             DaemonEvent::Diagnostic(diagnostic)
-                if diagnostic.guild_id.is_none()
-                    || diagnostic.guild_id == self.selected_guild =>
+                if diagnostic.guild_id.is_none() || diagnostic.guild_id == self.selected_guild =>
             {
                 self.apply_diagnostic(diagnostic);
             }
@@ -2683,7 +2683,7 @@ pub fn parse_minute(text: &str) -> Option<u16> {
 /// so the network tab needs one line per list rather than a row of fields.
 ///
 /// Callers must run [`address_problem`] first: silently dropping a token such
-/// as `192.168.1.5:41000` would turn a listen request into an empty list, and
+/// as `192.0.2.5:41000` would turn a listen request into an empty list, and
 /// the daemon reads an empty list as "bind an ephemeral wildcard port".
 pub fn parse_addresses(text: &str) -> Vec<String> {
     text.split_whitespace()
@@ -3569,7 +3569,7 @@ mod tests {
 
         state.apply_event(DaemonEvent::Listening {
             guild_id: guild,
-            address: "/ip4/192.168.1.5/tcp/41000".to_string(),
+            address: "/ip4/192.0.2.5/tcp/41000".to_string(),
         });
         assert!(state.is_online(guild));
         assert_eq!(state.notice, None);
@@ -3580,7 +3580,7 @@ mod tests {
         assert!(connection.connected);
         assert_eq!(
             connection.listen_addresses,
-            vec!["/ip4/192.168.1.5/tcp/41000"]
+            vec!["/ip4/192.0.2.5/tcp/41000"]
         );
 
         state.apply_reply(RequestTag::Disconnect(guild), Ok(Reply::Unit));
@@ -3664,7 +3664,7 @@ mod tests {
                 guild_id: guild,
                 connected: true,
                 peer_id: Some("12D3KooExample".to_string()),
-                listen_addresses: vec!["/ip4/192.168.1.5/tcp/41000".to_string()],
+                listen_addresses: vec!["/ip4/192.0.2.5/tcp/41000".to_string()],
                 external_addresses: Vec::new(),
                 peers: Vec::new(),
             })),
@@ -3676,10 +3676,10 @@ mod tests {
     #[test]
     fn address_fields_keep_only_multiaddrs() {
         assert_eq!(
-            parse_addresses("  /ip4/0.0.0.0/tcp/41000   /ip4/192.168.1.5/tcp/41000 "),
-            vec!["/ip4/0.0.0.0/tcp/41000", "/ip4/192.168.1.5/tcp/41000"]
+            parse_addresses("  /ip4/0.0.0.0/tcp/41000   /ip4/192.0.2.5/tcp/41000 "),
+            vec!["/ip4/0.0.0.0/tcp/41000", "/ip4/192.0.2.5/tcp/41000"]
         );
-        assert!(parse_addresses("192.168.1.5:41000").is_empty());
+        assert!(parse_addresses("192.0.2.5:41000").is_empty());
         assert!(parse_addresses("").is_empty());
     }
 
@@ -3687,8 +3687,8 @@ mod tests {
     fn address_problems_name_the_bad_token() {
         assert_eq!(address_problem("/ip4/0.0.0.0/tcp/41000"), None);
         assert_eq!(address_problem(""), None);
-        let problem = address_problem("192.168.1.5:41000").expect("a problem");
-        assert!(problem.contains("192.168.1.5:41000"));
+        let problem = address_problem("192.0.2.5:41000").expect("a problem");
+        assert!(problem.contains("192.0.2.5:41000"));
         assert!(address_problem("/ip4/0.0.0.0/tcp/41000 nonsense").is_some());
     }
 
@@ -3704,7 +3704,7 @@ mod tests {
             listen_addresses: vec![
                 "/ip4/0.0.0.0/tcp/41000".to_string(),
                 "/ip4/127.0.0.1/tcp/41000".to_string(),
-                "/ip4/192.168.1.5/tcp/41000".to_string(),
+                "/ip4/192.0.2.5/tcp/41000".to_string(),
             ],
             external_addresses: vec!["/ip4/198.51.100.2/tcp/41000".to_string()],
             peers: Vec::new(),
@@ -3714,7 +3714,7 @@ mod tests {
             state.invite_addresses(),
             vec![
                 "/ip4/198.51.100.2/tcp/41000/p2p/12D3KooExample",
-                "/ip4/192.168.1.5/tcp/41000/p2p/12D3KooExample",
+                "/ip4/192.0.2.5/tcp/41000/p2p/12D3KooExample",
             ]
         );
 

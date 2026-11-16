@@ -9,8 +9,7 @@
 //! Run with:
 //!
 //! ```text
-//! CARGO_TARGET_DIR=/home/conleth/Documents/code/ovvc/target \
-//!   cargo test -p ovvc-crypto --test star_keyring
+//! cargo test -p ovvc-crypto --test star_keyring
 //! ```
 
 use ovvc_core::{AuthorId, CallScope};
