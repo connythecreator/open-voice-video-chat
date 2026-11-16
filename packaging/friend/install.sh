@@ -10,8 +10,18 @@ INSTALL_DIR="${OVVC_INSTALL_DIR:-$HOME/.local/opt/ovvc-friend}"
 BIN_DIR="$HOME/.local/bin"
 APPS_DIR="$HOME/.local/share/applications"
 
+# The compatibility package is built on Ubuntu 22.04. Anything older than
+# glibc 2.35 (Ubuntu 20.04 has 2.31) cannot run it.
+REQUIRED_GLIBC="2.35"
+REQUIRED_BASELINE="Ubuntu 22.04 or 24.04"
+
 say() { printf '%s\n' "$*"; }
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+# True when $1 <= $2, using version sort.
+ver_le() {
+  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
+}
 
 case "${1:-}" in
   "")
@@ -39,18 +49,61 @@ if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null
   in_wsl=1
 fi
 
+on_windows_drive=0
+case "$SCRIPT_DIR" in
+  /mnt/[A-Za-z]/*) on_windows_drive=1 ;;
+esac
+
 for file in bin/ovvc-gui bin/ovvc-daemon bin/ovvc start-ovvc.sh SETUP.md; do
   [ -f "$SCRIPT_DIR/$file" ] || fail "missing $file; extract the whole tarball first"
 done
+
+if [ "$on_windows_drive" -eq 1 ]; then
+  say ""
+  say "warning: this package is under $SCRIPT_DIR, on a Windows drive."
+  say "warning: /mnt/c does not preserve the execute bit, so ./install.sh, ./start-ovvc.sh"
+  say "warning: and ./bin/ovvc can fail with permission denied."
+  say "warning: extract the tarball in your WSL home and install there instead:"
+  say "warning:   cp /mnt/c/Users/<you>/Downloads/ovvc-friend-linux-x86_64.tar.gz ~"
+  say "warning:   cd ~ && tar xzf ovvc-friend-linux-x86_64.tar.gz"
+  say "warning:   cd ovvc-friend-linux-x86_64 && bash install.sh"
+  say "warning: after installing, start ovvc with ~/.local/bin/ovvc-friend,"
+  say "warning: not ./start-ovvc.sh in the folder on the Windows drive."
+  say "warning: this installer will copy the files into $INSTALL_DIR,"
+  say "warning: where the execute bit is set correctly, and then check them there."
+  say ""
+fi
+
+sys_glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)"
+if [ -n "$sys_glibc" ] && ! ver_le "$REQUIRED_GLIBC" "$sys_glibc"; then
+  say "error: this package needs glibc $REQUIRED_GLIBC or newer."
+  say "  this system has glibc $sys_glibc."
+  say "  the baseline is $REQUIRED_BASELINE."
+  # Show the loader's own message, but only from a copy we can execute. On
+  # /mnt/c the source is not executable and the install copy is checked later.
+  if [ -x "$SCRIPT_DIR/bin/ovvc" ]; then
+    pre_error="$("$SCRIPT_DIR/bin/ovvc" --version 2>&1 || true)"
+    if [ -n "$pre_error" ]; then
+      say "  loader: $pre_error"
+      pre_missing="$(printf '%s\n' "$pre_error" \
+        | grep -o 'GLIBC_[0-9][0-9.]*' \
+        | sed 's/^GLIBC_//' \
+        | sort -Vu | tail -n 1 || true)"
+      if [ -n "$pre_missing" ]; then
+        say "  missing GLIBC version: $pre_missing"
+      fi
+    fi
+  fi
+  say "  Ubuntu 20.04 has glibc 2.31, so it cannot run this package;"
+  say "  use WSL Ubuntu 22.04 or 24.04, or a newer distribution."
+  exit 1
+fi
 
 if [ -f "$SCRIPT_DIR/SHA256SUMS" ]; then
   (cd "$SCRIPT_DIR" && sha256sum -c SHA256SUMS) || fail "package checksum failed"
 else
   say "warning: no SHA256SUMS in the package; skipping the internal file check"
 fi
-
-CLI_VERSION="$("$SCRIPT_DIR/bin/ovvc" --version 2>/dev/null)" || \
-  fail "the CLI cannot run here; the glibc may be older than the build machine"
 
 missing="$(ldd "$SCRIPT_DIR/bin/ovvc-gui" 2>/dev/null | awk '/not found/ {print}' || true)"
 if [ -n "$missing" ]; then
@@ -93,7 +146,7 @@ fi
 
 mkdir -p "$INSTALL_DIR/bin" "$BIN_DIR" "$APPS_DIR"
 if [ "$(realpath "$SCRIPT_DIR")" != "$(realpath "$INSTALL_DIR")" ]; then
-  cp -a "$SCRIPT_DIR/bin/." "$INSTALL_DIR/bin/"
+  cp -f "$SCRIPT_DIR/bin/"* "$INSTALL_DIR/bin/"
   install -m 0644 "$SCRIPT_DIR/SETUP.md" "$INSTALL_DIR/SETUP.md"
   install -m 0755 "$SCRIPT_DIR/start-ovvc.sh" "$INSTALL_DIR/start-ovvc.sh"
   install -m 0755 "$SCRIPT_DIR/install.sh" "$INSTALL_DIR/install.sh"
@@ -119,7 +172,50 @@ Icon=utilities-terminal
 EOF
 chmod 0644 "$APPS_DIR/ovvc-friend.desktop"
 
+# Check the installed copy, not the extracted one: on /mnt/c the source binary
+# can fail with permission denied even though the copy in the WSL home is fine.
+CLI_VERSION=""
+if cli_error="$("$INSTALL_DIR/bin/ovvc" --version 2>&1)"; then
+  cli_ok=1
+else
+  cli_ok=0
+fi
+missing_glibc="$(printf '%s\n' "$cli_error" \
+  | grep -o 'GLIBC_[0-9][0-9.]*' \
+  | sed 's/^GLIBC_//' \
+  | sort -Vu | tail -n 1 || true)"
+
+if [ "$cli_ok" -eq 0 ]; then
+  say ""
+  say "error: the installed CLI cannot run on this system."
+  say "  command: $INSTALL_DIR/bin/ovvc --version"
+  say "  loader:  $cli_error"
+  if [ -n "$missing_glibc" ]; then
+    say "  missing GLIBC version: $missing_glibc"
+  fi
+  say "  this package is built on Ubuntu 22.04 and needs glibc $REQUIRED_GLIBC or newer."
+  say "  the baseline is $REQUIRED_BASELINE."
+  say "  this system reports glibc ${sys_glibc:-unknown}."
+  say "  Ubuntu 20.04 has glibc 2.31 and cannot run this package;"
+  say "  use WSL Ubuntu 22.04 or 24.04, or a newer distribution."
+  exit 1
+fi
+CLI_VERSION="$(printf '%s\n' "$cli_error" | grep -E '^ovvc ' | tail -n 1 || true)"
+[ -n "$CLI_VERSION" ] || CLI_VERSION="$cli_error"
+if [ -n "$missing_glibc" ]; then
+  say ""
+  say "warning: the installed CLI started, but the loader reported missing glibc symbols."
+  say "  missing GLIBC version: $missing_glibc"
+  say "  this package needs glibc $REQUIRED_GLIBC or newer ($REQUIRED_BASELINE),"
+  say "  and the GUI will not start on this system; install on Ubuntu 22.04 or 24.04."
+fi
+
 if [ "$in_wsl" -eq 1 ]; then
+  say "WSL: start ovvc with ~/.local/bin/ovvc-friend (the Windows shortcut runs the same path)."
+  if [ "$on_windows_drive" -eq 1 ]; then
+    say "WSL: this package was extracted on a Windows drive; do not use ./start-ovvc.sh"
+    say "WSL: from that folder, use the installed launcher above instead."
+  fi
   if [ -n "${WSL_DISTRO_NAME:-}" ]; then
     WSL_CMD="wsl.exe -d \"$WSL_DISTRO_NAME\" -e bash -lc \"~/.local/bin/ovvc-friend\""
   else

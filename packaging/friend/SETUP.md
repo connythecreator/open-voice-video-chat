@@ -4,17 +4,19 @@ This folder is a text-only test build of ovvc, with the GUI, the local daemon an
 
 The build is Linux x86_64 only. Native Windows is a separate fork, but Windows 11 and WSLg-enabled Windows 10 can run this Linux package in WSL2. See the WSL section below.
 
+This package is built on Ubuntu 22.04, so it needs glibc 2.35 or newer. That covers Ubuntu 22.04 and Ubuntu 24.04, including the same versions in WSL. Ubuntu 20.04 has glibc 2.31 and cannot run it.
+
 ## 1. Install and start it
 
-Extract the tarball, then run the installer from the extracted folder:
+Extract the tarball, then run the installer from the extracted folder. Use `bash install.sh` so it still starts if the execute bit was not preserved when the tarball was copied:
 
 ```text
 tar xzf ovvc-friend-linux-x86_64.tar.gz
 cd ovvc-friend-linux-x86_64
-./install.sh
+bash install.sh
 ```
 
-The installer checks that this is Linux x86_64, verifies the package files, installs into `~/.local/opt/ovvc-friend`, creates `~/.local/bin/ovvc-friend` and a desktop entry, and prints the host and join steps. It does not use root and does not touch the message store. Start it with:
+The installer checks that this is Linux x86_64 and that glibc is 2.35 or newer, verifies the package files, installs into `~/.local/opt/ovvc-friend`, creates `~/.local/bin/ovvc-friend` and a desktop entry, and prints the host and join steps. It does not use root and does not touch the message store. Start it with:
 
 ```text
 ovvc-friend
@@ -33,7 +35,7 @@ Setup creates your identity and the commune, brings the commune online on TCP 41
 
 ## 3. First run, the friend who joins
 
-1. Run `./start-ovvc.sh` on your machine.
+1. Run `ovvc-friend` on your machine. This is the installed launcher at `~/.local/bin/ovvc-friend`, not `./start-ovvc.sh` in the extracted folder.
 2. Enter your display name, keep pressing `[ next ]` to the commune step, then choose `[ join a friend ]`.
 3. Paste the invite code I sent and press `[ join ]`.
 4. Finish the remaining steps. The commune opens on `# general`.
@@ -42,7 +44,19 @@ You can also join later from the top bar `[join]`, or from `[ open setup again ]
 
 ## 4. WSL2 on Windows
 
-Install WSL2 and a WSLg-enabled distribution, open the WSL terminal, put the tarball in your WSL home and run the installer there. The installer detects WSL, checks for a WSLg display and creates a Windows Desktop `ovvc.cmd` shortcut when it can find your Windows user. Run that shortcut or `ovvc-friend` in the WSL terminal; the GUI opens through WSLg. If no window appears, update WSLg or use an X server.
+Use WSL Ubuntu 22.04 or 24.04 with WSLg. Ubuntu 20.04 is glibc 2.31 and cannot run this package. Check with `lsb_release -a` or `getconf GNU_LIBC_VERSION`; the glibc version must be 2.35 or newer.
+
+Do not extract or run the package from `/mnt/c`, or another Windows drive. WSL does not preserve the execute bit there, so scripts and binaries fail with `permission denied`. Copy the tarball into your WSL home, extract it there and install it:
+
+```text
+cp /mnt/c/Users/<you>/Downloads/ovvc-friend-linux-x86_64.tar.gz ~
+cd ~
+tar xzf ovvc-friend-linux-x86_64.tar.gz
+cd ovvc-friend-linux-x86_64
+bash install.sh
+```
+
+The installer detects WSL, checks for a WSLg display and creates a Windows Desktop `ovvc.cmd` shortcut when it can find your Windows user. After installing, the start command is `~/.local/bin/ovvc-friend`, either in the WSL terminal or through that shortcut. Do not use `./start-ovvc.sh` from the extracted folder on a Windows drive. The GUI opens through WSLg. If no window appears, update WSLg or use an X server.
 
 Joining a host works outbound from WSL. If the WSL machine is the host, forward TCP 41000 from Windows to the WSL address and set the public invite address, for example:
 
@@ -76,6 +90,6 @@ The home router here has no UPnP or NAT-PMP, so that forward is a manual router 
 ## 7. If something goes wrong
 
 - Close the window, check no other copy is running against the same account, and start it again. The GUI brings the commune back online next launch.
-- The CLI in `bin/ovvc` is there for diagnostics, `./bin/ovvc doctor` prints the local checks.
+- The CLI in `~/.local/opt/ovvc-friend/bin/ovvc` is there for diagnostics, `~/.local/opt/ovvc-friend/bin/ovvc doctor` prints the local checks. If it reports a missing `GLIBC_x.y`, your system is older than glibc 2.35 and needs Ubuntu 22.04 or 24.04.
 - Your data is under `~/.local/share/ovvc` and your settings are under `~/.config/ovvc`. Delete those two folders to start from a fresh identity, and note that this also deletes the local message store.
 - An invite is a bearer code, anyone who holds it can join, so send it privately.
