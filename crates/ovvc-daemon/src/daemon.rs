@@ -4112,7 +4112,7 @@ fn media_peers(call: &VoiceSnapshot, local: AuthorId) -> Vec<AuthorId> {
             .into_iter()
             .filter(|author| *author != local)
             .collect(),
-        CallTopology::Forwarding { .. } => call.topology.neighbours(local),
+        CallTopology::Star { .. } => call.topology.neighbours(local),
     }
 }
 
@@ -5296,9 +5296,9 @@ mod tests {
         let shrunk = call_with_topology(
             channel_id,
             &remaining,
-            CallTopology::Forwarding {
-                root: hub,
-                parents: vec![(leaf_b, hub)],
+            CallTopology::Star {
+                hub,
+                leaves: vec![leaf_b],
             },
             Some(hub),
         );
