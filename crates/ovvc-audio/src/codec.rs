@@ -134,16 +134,19 @@ fn validate_settings(sample_rate: u32, frame_ms: u16) -> Result<()> {
     Ok(())
 }
 
-/// A stateful Opus encoder and decoder pair for one voice stream.
-pub struct OpusCodec {
+/// A stateful Opus encoder for one outgoing voice stream.
+///
+/// The mesh engine owns one of these. A star hub owns one per listener,
+/// because each listener receives a different mix and Opus encoder state
+/// cannot be shared between streams.
+pub struct OpusEncoder {
     encoder: Encoder,
-    decoder: OpusDecoder,
     frame_ms: u16,
     frame_samples: usize,
 }
 
-impl OpusCodec {
-    /// Build an encoder and decoder for 48 kHz mono.
+impl OpusEncoder {
+    /// Build an encoder for 48 kHz mono at `bitrate_kbps`.
     pub fn new(sample_rate: u32, frame_ms: u16, bitrate_kbps: u16) -> Result<Self> {
         validate_settings(sample_rate, frame_ms)?;
         if bitrate_kbps == 0 {
@@ -166,11 +169,9 @@ impl OpusCodec {
         encoder
             .set_bitrate(Bitrate::BitsPerSecond(i32::from(bitrate_kbps) * 1_000))
             .map_err(codec_error)?;
-        let decoder = OpusDecoder::new(sample_rate, frame_ms)?;
 
         Ok(Self {
             encoder,
-            decoder,
             frame_ms,
             frame_samples: SAMPLES_PER_MS * usize::from(frame_ms),
         })
@@ -181,18 +182,9 @@ impl OpusCodec {
         self.frame_samples
     }
 
-    /// Build a decoder with the same frame size as this encoder pair.
-    ///
-    /// Each remote peer gets its own decoder, so a call can keep the encoder
-    /// here and hand a fresh [`OpusDecoder`] to every peer stream.
-    pub fn new_decoder(&self) -> Result<OpusDecoder> {
-        OpusDecoder::new(48_000, self.frame_ms)
-    }
-
-    /// Forget the decoder's history so the next frame starts from a clean
-    /// state, for example after deafening discarded a run of packets.
-    pub fn reset(&mut self) -> Result<()> {
-        self.decoder.reset()
+    /// The configured frame length in milliseconds.
+    pub fn frame_ms(&self) -> u16 {
+        self.frame_ms
     }
 
     /// Encode exactly one frame of interleaved samples.
@@ -220,6 +212,45 @@ impl OpusCodec {
 
         output.truncate(written);
         Ok(output)
+    }
+}
+
+/// A stateful Opus encoder and decoder pair for one voice stream.
+pub struct OpusCodec {
+    encoder: OpusEncoder,
+    decoder: OpusDecoder,
+}
+
+impl OpusCodec {
+    /// Build an encoder and decoder for 48 kHz mono.
+    pub fn new(sample_rate: u32, frame_ms: u16, bitrate_kbps: u16) -> Result<Self> {
+        let encoder = OpusEncoder::new(sample_rate, frame_ms, bitrate_kbps)?;
+        let decoder = OpusDecoder::new(sample_rate, frame_ms)?;
+        Ok(Self { encoder, decoder })
+    }
+
+    /// Interleaved samples in one frame (mono, so one sample per slot).
+    pub fn frame_samples(&self) -> usize {
+        self.encoder.frame_samples()
+    }
+
+    /// Build a decoder with the same frame size as this encoder pair.
+    ///
+    /// Each remote peer gets its own decoder, so a call can keep the encoder
+    /// here and hand a fresh [`OpusDecoder`] to every peer stream.
+    pub fn new_decoder(&self) -> Result<OpusDecoder> {
+        OpusDecoder::new(48_000, self.encoder.frame_ms())
+    }
+
+    /// Forget the decoder's history so the next frame starts from a clean
+    /// state, for example after deafening discarded a run of packets.
+    pub fn reset(&mut self) -> Result<()> {
+        self.decoder.reset()
+    }
+
+    /// Encode exactly one frame of interleaved samples.
+    pub fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>> {
+        self.encoder.encode(pcm)
     }
 
     /// Decode one payload, treating an empty payload as a lost frame.
@@ -428,6 +459,43 @@ mod tests {
         let codec = OpusCodec::new(48_000, 40, 16).expect("codec");
         let decoder = codec.new_decoder().expect("decoder");
         assert_eq!(decoder.frame_samples(), 48 * 40);
+    }
+
+    #[test]
+    fn a_standalone_encoder_produces_a_decodable_packet() {
+        let input = sine(20, 1_000.0);
+        let mut encoder = OpusEncoder::new(48_000, 20, 16).expect("encoder");
+        assert_eq!(encoder.frame_samples(), 960);
+        assert_eq!(encoder.frame_ms(), 20);
+        let payload = encoder.encode(&input).expect("encode");
+        assert!(!payload.is_empty());
+
+        let mut decoder = OpusDecoder::new(48_000, 20).expect("decoder");
+        let output = decoder.decode(&payload).expect("decode");
+        assert_eq!(output.len(), input.len());
+        assert!(
+            rms(&output) > rms(&input) * 0.5,
+            "decoded rms {} is far below input rms {}",
+            rms(&output),
+            rms(&input)
+        );
+    }
+
+    #[test]
+    fn a_standalone_encoder_rejects_a_wrong_frame_and_bad_settings() {
+        let mut encoder = OpusEncoder::new(48_000, 20, 16).expect("encoder");
+        assert!(matches!(
+            encoder.encode(&[0i16; 480]),
+            Err(AudioError::Codec(_))
+        ));
+        assert!(matches!(
+            OpusEncoder::new(44_100, 20, 16),
+            Err(AudioError::Config(_))
+        ));
+        assert!(matches!(
+            OpusEncoder::new(48_000, 20, 0),
+            Err(AudioError::Config(_))
+        ));
     }
 
     #[test]
