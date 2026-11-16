@@ -4,7 +4,7 @@
 //! network and the audio device:
 //!
 //! * [`codec`] — voice profiles and deterministic codec negotiation;
-//! * [`call`] — the call membership state machine, mesh/forwarding topology
+//! * [`call`] — the call membership state machine, mesh/flat-star topology
 //!   and per-call codec, expiry and coordinator state;
 //! * [`packet`] — the bounded, big-endian media packet;
 //! * [`jitter`] — sequence extension, reordering and concealment;
@@ -29,7 +29,7 @@ pub mod pipeline;
 pub use call::{
     CallId, CallTopology, MESH_LIMIT, VOICE_MEMBER_TIMEOUT_MS, VoiceAction, VoiceAudioStats,
     VoiceCall, VoiceChange, VoiceMember, VoiceMemberState, VoicePlane, VoiceSnapshot, VoiceUpdate,
-    topology_for,
+    topology_for, topology_for_with_limit,
 };
 pub use codec::{NegotiatedCodec, ProfileSet, VoiceProfile, negotiate};
 pub use engine::{

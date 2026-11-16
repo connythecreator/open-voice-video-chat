@@ -1,16 +1,15 @@
 //! Which peers a call member needs a pairwise media key with.
 //!
-//! The full mesh installs a cipher for every other member. The star installs
-//! one leaf-to-hub key: a leaf seals its uplink only to the hub, and the hub
-//! installs a cipher for every leaf because it decrypts, mixes or selects,
-//! and re-seals each frame for its recipient.
+//! The full mesh installs a cipher for every other member. The flat star
+//! installs one leaf-to-hub key at each leaf and one key per leaf at the hub:
+//! a leaf seals its uplink only to the hub, and the hub installs a cipher for
+//! every leaf because it decrypts, mixes and re-seals each frame for its
+//! recipient. No leaf holds a key for another leaf.
 //!
 //! This type is deliberately in `ovvc-crypto` rather than `ovvc-media`: it is
 //! a key-selection rule, not a call-membership rule. The media plane decides
 //! the topology, and the daemon uses this to decide which published peer keys
-//! it actually installs once forwarding lands. The current interim all-pairs
-//! media path still installs every published key as a superset, so a hub
-//! election cannot make a call go silent before forwarding exists.
+//! it actually installs.
 
 use ovvc_core::{AuthorId, HubPolicy};
 use ovvc_media::CallTopology;
@@ -33,7 +32,7 @@ impl KeyTopology {
     pub fn for_call(topology: &CallTopology) -> Self {
         match topology {
             CallTopology::Mesh => Self::AllPairs,
-            CallTopology::Forwarding { root, .. } => Self::Star { hub: *root },
+            CallTopology::Star { hub, .. } => Self::Star { hub: *hub },
         }
     }
 
@@ -44,11 +43,11 @@ impl KeyTopology {
     /// all-pairs key set and the hub only relays opaque per-recipient frames.
     /// That is the paranoid star the policy allows, and it costs the leaf an
     /// uplink per recipient.
-    pub fn for_call_with_hub(topology: &CallTopology, hub: HubPolicy) -> Self {
+    pub fn for_call_with_hub(topology: &CallTopology, policy: HubPolicy) -> Self {
         match topology {
             CallTopology::Mesh => Self::AllPairs,
-            CallTopology::Forwarding { root, .. } if hub.can_decrypt() => Self::Star { hub: *root },
-            CallTopology::Forwarding { .. } => Self::AllPairs,
+            CallTopology::Star { hub, .. } if policy.can_decrypt() => Self::Star { hub: *hub },
+            CallTopology::Star { .. } => Self::AllPairs,
         }
     }
 
@@ -135,9 +134,9 @@ mod tests {
     fn a_two_member_call_uses_one_pairwise_key_under_either_topology() {
         let members = [author(1), author(2)];
         let direct = KeyTopology::for_call(&CallTopology::Mesh);
-        let star = KeyTopology::for_call(&CallTopology::Forwarding {
-            root: author(1),
-            parents: vec![(author(2), author(1))],
+        let star = KeyTopology::for_call(&CallTopology::Star {
+            hub: author(1),
+            leaves: vec![author(2)],
         });
         assert_eq!(direct.peers_for(author(2), &members), vec![author(1)]);
         assert_eq!(star.peers_for(author(2), &members), vec![author(1)]);
@@ -145,9 +144,9 @@ mod tests {
 
     #[test]
     fn a_ciphertext_only_hub_keeps_the_all_pairs_key_set() {
-        let topology = CallTopology::Forwarding {
-            root: author(2),
-            parents: vec![(author(1), author(2)), (author(3), author(2))],
+        let topology = CallTopology::Star {
+            hub: author(2),
+            leaves: vec![author(1), author(3)],
         };
         let trusted = KeyTopology::for_call_with_hub(&topology, HubPolicy::elected());
         assert_eq!(trusted, KeyTopology::Star { hub: author(2) });
@@ -159,6 +158,26 @@ mod tests {
         assert_eq!(
             relayed.peers_for(author(1), &members),
             vec![author(2), author(3)]
+        );
+    }
+
+    #[test]
+    fn a_star_key_set_never_contains_a_leaf_other_than_the_hub() {
+        let hub = author(2);
+        let members = [author(1), hub, author(3), author(4)];
+        let keys = KeyTopology::for_call(&CallTopology::Star {
+            hub,
+            leaves: vec![author(1), author(3), author(4)],
+        });
+        for leaf in [author(1), author(3), author(4)] {
+            assert_eq!(keys.peers_for(leaf, &members), vec![hub]);
+            for peer in keys.peers_for(leaf, &members) {
+                assert_ne!(peer, leaf, "a member never keys itself");
+            }
+        }
+        assert_eq!(
+            keys.peers_for(hub, &members),
+            vec![author(1), author(3), author(4)]
         );
     }
 

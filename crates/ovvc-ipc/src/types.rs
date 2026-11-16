@@ -22,9 +22,9 @@ use serde::{Deserialize, Serialize};
 /// fail to decode a diagnostic event, so the major number is bumped rather
 /// than relying on capability negotiation for an event class.
 ///
-/// Compatibility is decided on the major number alone, so a 4.x client and a
-/// 4.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "5.0";
+/// Compatibility is decided on the major number alone, so a 6.x client and a
+/// 6.y daemon keep talking when only additive frames changed.
+pub const IPC_PROTOCOL: &str = "6.0";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -77,7 +77,12 @@ pub const IPC_PROTOCOL: &str = "5.0";
 ///    per-commune `media`, `call_scope` and `hub` fields. The new fields are
 ///    not postcard-compatible, so the major number is bumped to refuse an old
 ///    daemon at the handshake rather than misdecode a voice or policy frame.
-pub const IPC_VERSION: u16 = 16;
+/// 17: protocol 6.0. `CallTopology` replaces the tree-shaped
+///    `Forwarding { root, parents }` with the flat `Star { hub, leaves }` that
+///    the leaf-to-hub key rule can key. The two variants have different
+///    postcard shapes, so the major number is bumped to refuse an old daemon
+///    at the handshake rather than misdecode a voice snapshot.
+pub const IPC_VERSION: u16 = 17;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -1070,17 +1075,18 @@ mod tests {
     }
 
     #[test]
-    fn the_star_hub_shape_change_is_fenced_by_a_major_bump() {
-        assert_eq!(IPC_PROTOCOL, "5.0");
-        assert_eq!(IPC_VERSION, 16);
-        assert_eq!(protocol_major(IPC_PROTOCOL), Some(5));
-        // A 4.x daemon cannot decode the new voice snapshot or policy axes.
+    fn the_flat_star_shape_change_is_fenced_by_a_major_bump() {
+        assert_eq!(IPC_PROTOCOL, "6.0");
+        assert_eq!(IPC_VERSION, 17);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(6));
+        // A 5.x daemon cannot decode the new voice snapshot.
+        assert_ne!(protocol_major("5.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("4.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("3.1"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("2.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("1.0"), protocol_major(IPC_PROTOCOL));
-        // A 5.0 client and a 5.y daemon share a major and keep talking.
-        assert_eq!(protocol_major("5.0"), protocol_major(IPC_PROTOCOL));
+        // A 6.0 client and a 6.y daemon share a major and keep talking.
+        assert_eq!(protocol_major("6.0"), protocol_major(IPC_PROTOCOL));
     }
 
     #[test]

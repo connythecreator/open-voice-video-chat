@@ -1272,7 +1272,7 @@ fn voice_flag_button(
 fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
     match topology {
         ovvc_control::CallTopology::Mesh => "mesh",
-        ovvc_control::CallTopology::Forwarding { .. } => "star",
+        ovvc_control::CallTopology::Star { .. } => "star",
     }
 }
 
@@ -1280,7 +1280,7 @@ fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
 fn voice_media_line(topology: &ovvc_control::CallTopology) -> &'static str {
     match topology {
         ovvc_control::CallTopology::Mesh => "media mesh  keys all-pairs",
-        ovvc_control::CallTopology::Forwarding { .. } => {
+        ovvc_control::CallTopology::Star { .. } => {
             "media mesh (forwarding pending)  keys all-pairs (leaf->hub pending)"
         }
     }
@@ -3686,9 +3686,9 @@ mod tests {
     fn a_forwarding_topology_is_labelled_star_with_a_media_caveat() {
         let root = AuthorId([1; 32]);
         let peer = AuthorId([2; 32]);
-        let forwarding = ovvc_control::CallTopology::Forwarding {
-            root,
-            parents: vec![(peer, root)],
+        let forwarding = ovvc_control::CallTopology::Star {
+            hub: root,
+            leaves: vec![peer],
         };
         assert_eq!(voice_topology(&ovvc_control::CallTopology::Mesh), "mesh");
         assert_eq!(voice_topology(&forwarding), "star");

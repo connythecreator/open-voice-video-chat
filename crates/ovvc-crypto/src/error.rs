@@ -39,6 +39,15 @@ pub enum CryptoError {
     /// The per-direction send counter would overflow.
     #[error("media send counter exhausted")]
     CounterExhausted,
+
+    /// The operation is only valid at the star hub, but this keyring belongs
+    /// to a leaf.
+    #[error("media keyring is not the star hub")]
+    NotHub,
+
+    /// A star operation was attempted before a hub was configured.
+    #[error("call has no star hub")]
+    NoHub,
 }
 
 /// Convenience alias for crypto results.

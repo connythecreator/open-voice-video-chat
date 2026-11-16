@@ -2341,7 +2341,7 @@ fn voice_set_flag(
 fn voice_topology_label(topology: &CallTopology) -> &'static str {
     match topology {
         CallTopology::Mesh => "mesh",
-        CallTopology::Forwarding { .. } => "star",
+        CallTopology::Star { .. } => "star",
     }
 }
 
@@ -2349,7 +2349,7 @@ fn voice_topology_label(topology: &CallTopology) -> &'static str {
 fn voice_media_label(topology: &CallTopology) -> &'static str {
     match topology {
         CallTopology::Mesh => "media path: mesh  keys all-pairs",
-        CallTopology::Forwarding { .. } => {
+        CallTopology::Star { .. } => {
             "media path: mesh (hub forwarding pending)  keys all-pairs (leaf->hub pending)"
         }
     }
@@ -3276,10 +3276,10 @@ mod tests {
         // Seven members: the elected hub plus six leaves, which is the shape
         // the control plane now derives above MESH_LIMIT.
         let root = Identity::from_seed([11u8; 32]).author_id();
-        let parents = (2u8..=7)
-            .map(|seed| (Identity::from_seed([seed; 32]).author_id(), root))
+        let leaves = (2u8..=7)
+            .map(|seed| Identity::from_seed([seed; 32]).author_id())
             .collect();
-        let forwarding = CallTopology::Forwarding { root, parents };
+        let forwarding = CallTopology::Star { hub: root, leaves };
         assert_eq!(voice_topology_label(&forwarding), "star");
         assert_eq!(voice_topology_label(&CallTopology::Mesh), "mesh");
         assert!(
