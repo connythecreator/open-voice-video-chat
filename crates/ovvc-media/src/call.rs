@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::codec::{NegotiatedCodec, ProfileSet, negotiate};
 use crate::error::{MediaError, Result};
 
-/// Calls at or below this size are fully connected; above it the audio is
-/// forwarded through a tree rooted at the lowest author id.
+/// The default mesh limit: calls at or below this size are fully connected.
+/// A larger `Auto` call is a flat star. The limit is a parameter of
+/// [`topology_for_with_limit`], so a caller can choose a different one.
 pub const MESH_LIMIT: usize = 6;
 
 /// A member that has not sent a heartbeat for longer than this is dropped.
@@ -105,32 +106,53 @@ pub enum VoiceAction {
 pub enum CallTopology {
     /// Every member connects directly to every other member.
     Mesh,
-    /// Audio is forwarded along a tree. `parents` holds one `(child, parent)`
-    /// pair per non-root member.
-    Forwarding {
-        root: AuthorId,
-        parents: Vec<(AuthorId, AuthorId)>,
+    /// A flat star. Every leaf sends its uplink to `hub` and receives the
+    /// hub's downlink; no leaf talks media to another leaf. `leaves` is
+    /// sorted and never contains `hub`.
+    ///
+    /// This is the only forwarding shape. There is deliberately no tree or
+    /// multi-level variant: the media key rule only keys leaf-to-hub pairs,
+    /// so a deeper tree could not be keyed. A parent list that describes a
+    /// deeper tree is flattened by [`CallTopology::flatten_star`].
+    Star {
+        hub: AuthorId,
+        leaves: Vec<AuthorId>,
     },
 }
 
-/// The topology for a call of `members` under `scope`.
+/// The topology for a call of `members` under `scope`, using [`MESH_LIMIT`].
+///
+/// See [`topology_for_with_limit`] for the rules and the two-member
+/// direct-pair case.
+pub fn topology_for(members: &[AuthorId], scope: CallScope, hub: Option<AuthorId>) -> CallTopology {
+    topology_for_with_limit(members, scope, hub, MESH_LIMIT)
+}
+
+/// The topology for a call of `members` under `scope` with an explicit mesh
+/// limit.
 ///
 /// Two members are always a direct pair: one connection is the whole call, so
-/// a hub would add a hop and no forwarding. Above that, `Mesh` stays fully
-/// connected, `Star` uses a flat star as soon as there are three members, and
-/// `Auto` keeps the mesh up to [`MESH_LIMIT`] before switching to the star.
+/// a hub would add a hop and no forwarding, whatever the scope says. Above
+/// that, `Mesh` stays fully connected, `Star` uses a flat star as soon as
+/// there are three members, and `Auto` keeps the mesh up to `mesh_limit`
+/// before switching to the star.
 ///
 /// The hub is the elected master when it is a member, otherwise the lowest
 /// author id, so every peer derives the same fallback before an election has
 /// settled.
-pub fn topology_for(members: &[AuthorId], scope: CallScope, hub: Option<AuthorId>) -> CallTopology {
+pub fn topology_for_with_limit(
+    members: &[AuthorId],
+    scope: CallScope,
+    hub: Option<AuthorId>,
+    mesh_limit: usize,
+) -> CallTopology {
     if members.len() <= 2 {
         return CallTopology::Mesh;
     }
     let star = match scope {
         CallScope::Mesh => false,
         CallScope::Star => true,
-        CallScope::Auto => members.len() > MESH_LIMIT,
+        CallScope::Auto => members.len() > mesh_limit,
     };
     if !star {
         return CallTopology::Mesh;
@@ -141,20 +163,64 @@ pub fn topology_for(members: &[AuthorId], scope: CallScope, hub: Option<AuthorId
     else {
         return CallTopology::Mesh;
     };
-    let parents = members
-        .iter()
-        .filter(|child| **child != root)
-        .map(|child| (*child, root))
-        .collect();
-    CallTopology::Forwarding { root, parents }
+    CallTopology::flat_star(root, members)
 }
 
 impl CallTopology {
+    /// Build the flat star for `members` around `hub`.
+    ///
+    /// Every other member becomes a leaf, sorted by author id. A call of two
+    /// or fewer members has no hub to add, so it is the direct-pair mesh. A
+    /// `hub` that is not in `members` is also rejected into a mesh: a hub the
+    /// key rule cannot name is not a star.
+    pub fn flat_star(hub: AuthorId, members: &[AuthorId]) -> Self {
+        if members.len() <= 2 || !members.contains(&hub) {
+            return CallTopology::Mesh;
+        }
+        let mut leaves: Vec<AuthorId> = members
+            .iter()
+            .copied()
+            .filter(|member| *member != hub)
+            .collect();
+        leaves.sort();
+        CallTopology::Star { hub, leaves }
+    }
+
+    /// Flatten a parent list into the flat star around `hub`.
+    ///
+    /// Callers that still hold a `(child, parent)` list can use this instead
+    /// of publishing a multi-level tree that [`crate::CallTopology`] and the
+    /// key rule cannot represent. Every child is attached directly to `hub`;
+    /// a second-level parent is discarded. Returns the topology and whether
+    /// the input was deeper than one hop, so a caller can log or reject it.
+    pub fn flatten_star(hub: AuthorId, parents: &[(AuthorId, AuthorId)]) -> (Self, bool) {
+        let mut leaves: Vec<AuthorId> = parents
+            .iter()
+            .map(|(child, _)| *child)
+            .filter(|child| *child != hub)
+            .collect();
+        leaves.sort();
+        leaves.dedup();
+        let deep = parents
+            .iter()
+            .any(|(_, parent)| *parent != hub);
+        let members: Vec<AuthorId> = std::iter::once(hub).chain(leaves.iter().copied()).collect();
+        (CallTopology::flat_star(hub, &members), deep)
+    }
+
     /// The hub of a star, or `None` for a mesh.
     pub fn hub(&self) -> Option<AuthorId> {
         match self {
             CallTopology::Mesh => None,
-            CallTopology::Forwarding { root, .. } => Some(*root),
+            CallTopology::Star { hub, .. } => Some(*hub),
+        }
+    }
+
+    /// The leaves of a star, or an empty slice for a mesh.
+    pub fn leaves(&self) -> &[AuthorId] {
+        match self {
+            CallTopology::Mesh => &[],
+            CallTopology::Star { leaves, .. } => leaves,
         }
     }
 
@@ -166,32 +232,39 @@ impl CallTopology {
     pub fn parent_of(&self, author: AuthorId) -> Option<AuthorId> {
         match self {
             CallTopology::Mesh => None,
-            CallTopology::Forwarding { parents, .. } => parents
-                .iter()
-                .find(|(child, _)| *child == author)
-                .map(|(_, parent)| *parent),
+            CallTopology::Star { hub, leaves } => {
+                leaves.contains(&author).then_some(*hub)
+            }
         }
     }
 
     pub fn children_of(&self, author: AuthorId) -> Vec<AuthorId> {
         match self {
             CallTopology::Mesh => Vec::new(),
-            CallTopology::Forwarding { parents, .. } => parents
-                .iter()
-                .filter(|(_, parent)| *parent == author)
-                .map(|(child, _)| *child)
-                .collect(),
+            CallTopology::Star { hub, leaves } => {
+                if *hub == author {
+                    leaves.clone()
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 
     /// The members this member exchanges audio with directly.
     pub fn neighbours(&self, author: AuthorId) -> Vec<AuthorId> {
-        let mut neighbours = Vec::new();
-        if let Some(parent) = self.parent_of(author) {
-            neighbours.push(parent);
+        match self {
+            CallTopology::Mesh => Vec::new(),
+            CallTopology::Star { hub, leaves } => {
+                if *hub == author {
+                    leaves.clone()
+                } else if leaves.contains(&author) {
+                    vec![*hub]
+                } else {
+                    Vec::new()
+                }
+            }
         }
-        neighbours.extend(self.children_of(author));
-        neighbours
     }
 }
 
@@ -246,8 +319,20 @@ impl VoiceSnapshot {
         hub: Option<AuthorId>,
         key_epoch: u32,
     ) {
+        self.apply_hub_with_limit(scope, hub_policy, hub, key_epoch, MESH_LIMIT);
+    }
+
+    /// [`apply_hub`](Self::apply_hub) with an explicit mesh limit for `Auto`.
+    pub fn apply_hub_with_limit(
+        &mut self,
+        scope: CallScope,
+        hub_policy: HubPolicy,
+        hub: Option<AuthorId>,
+        key_epoch: u32,
+        mesh_limit: usize,
+    ) {
         let members: Vec<AuthorId> = self.members.iter().map(|member| member.author).collect();
-        self.topology = topology_for(&members, scope, hub);
+        self.topology = topology_for_with_limit(&members, scope, hub, mesh_limit);
         self.hub = self.topology.hub();
         self.scope = scope;
         self.hub_policy = hub_policy;
@@ -361,10 +446,18 @@ pub struct VoiceCall {
     pub master: Option<AuthorId>,
     pub backup: Option<AuthorId>,
     pub term: u64,
+    /// The `Auto` mesh limit this call uses.
+    mesh_limit: usize,
 }
 
 impl VoiceCall {
-    fn new(channel_id: ChannelId, now_ms: u64, scope: CallScope, hub_policy: HubPolicy) -> Self {
+    fn new(
+        channel_id: ChannelId,
+        now_ms: u64,
+        scope: CallScope,
+        hub_policy: HubPolicy,
+        mesh_limit: usize,
+    ) -> Self {
         Self {
             channel_id,
             call_id: CallId::for_channel(channel_id),
@@ -380,6 +473,7 @@ impl VoiceCall {
             master: None,
             backup: None,
             term: 0,
+            mesh_limit,
         }
     }
 
@@ -416,7 +510,7 @@ impl VoiceCall {
 
     fn recompute(&mut self, now_ms: u64) {
         let members: Vec<AuthorId> = self.members.keys().copied().collect();
-        self.topology = topology_for(&members, self.scope, self.hub);
+        self.topology = topology_for_with_limit(&members, self.scope, self.hub, self.mesh_limit);
         self.hub = self.topology.hub();
         self.codec = negotiate(
             self.members.values().map(|member| member.profiles),
@@ -451,6 +545,7 @@ pub struct VoicePlane {
     calls: BTreeMap<ChannelId, VoiceCall>,
     scope: CallScope,
     hub_policy: HubPolicy,
+    mesh_limit: usize,
 }
 
 impl Default for VoicePlane {
@@ -464,12 +559,24 @@ impl VoicePlane {
         Self::default()
     }
 
-    /// A plane whose calls start with the commune's scope and hub policy.
+    /// A plane whose calls start with the commune's scope, hub policy and the
+    /// default [`MESH_LIMIT`].
     pub fn with_policy(scope: CallScope, hub_policy: HubPolicy) -> Self {
+        Self::with_policy_and_limit(scope, hub_policy, MESH_LIMIT)
+    }
+
+    /// A plane whose `Auto` calls use `mesh_limit` before switching to a flat
+    /// star.
+    pub fn with_policy_and_limit(
+        scope: CallScope,
+        hub_policy: HubPolicy,
+        mesh_limit: usize,
+    ) -> Self {
         Self {
             calls: BTreeMap::new(),
             scope,
             hub_policy,
+            mesh_limit,
         }
     }
 
@@ -479,6 +586,11 @@ impl VoicePlane {
 
     pub fn hub_policy(&self) -> HubPolicy {
         self.hub_policy
+    }
+
+    /// The `Auto` mesh limit this plane applies to new calls.
+    pub fn mesh_limit(&self) -> usize {
+        self.mesh_limit
     }
 
     /// Set the elected hub on one call. Returns whether its topology changed.
@@ -512,10 +624,10 @@ impl VoicePlane {
                 }
                 let scope = self.scope;
                 let hub_policy = self.hub_policy;
-                let call = self
-                    .calls
-                    .entry(channel_id)
-                    .or_insert_with(|| VoiceCall::new(channel_id, now_ms, scope, hub_policy));
+                let mesh_limit = self.mesh_limit;
+                let call = self.calls.entry(channel_id).or_insert_with(|| {
+                    VoiceCall::new(channel_id, now_ms, scope, hub_policy, mesh_limit)
+                });
                 match call.members.get_mut(&author) {
                     Some(member) => {
                         member.last_seen_ms = now_ms;
@@ -875,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn six_members_use_a_mesh_and_seven_a_forwarding_tree() {
+    fn six_members_use_a_mesh_and_seven_a_flat_star() {
         let mut plane = VoicePlane::new();
         for index in 1..=6 {
             join(&mut plane, channel(), author(index), 0);
@@ -887,37 +999,132 @@ mod tests {
 
         join(&mut plane, channel(), author(7), 0);
         let snapshot = plane.snapshot(channel()).expect("call");
-        let CallTopology::Forwarding { root, parents } = &snapshot.topology else {
-            panic!("seven members must forward");
+        let CallTopology::Star { hub, leaves } = &snapshot.topology else {
+            panic!("seven members must be a flat star");
         };
-        assert_eq!(*root, author(1));
-        assert_eq!(parents.len(), 6);
+        assert_eq!(*hub, author(1));
+        assert_eq!(
+            leaves,
+            &(2..=7).map(author).collect::<Vec<AuthorId>>(),
+            "every non-hub member is a leaf, sorted by author id"
+        );
 
-        // Exactly one parent for every non-root member.
+        // One hop only: every leaf is parented by the hub, and the hub has no
+        // parent of its own.
         for index in 2..=7 {
-            let child = author(index);
-            let matching: Vec<_> = parents
-                .iter()
-                .filter(|(candidate, _)| *candidate == child)
-                .collect();
-            assert_eq!(matching.len(), 1);
-            let parent = snapshot.topology.parent_of(child).expect("parent");
-            assert!(snapshot.topology.children_of(parent).contains(&child));
-            assert!(snapshot.topology.neighbours(child).contains(&parent));
+            let leaf = author(index);
+            assert_eq!(snapshot.topology.parent_of(leaf), Some(*hub));
+            assert!(snapshot.topology.children_of(*hub).contains(&leaf));
+            assert_eq!(snapshot.topology.neighbours(leaf), vec![*hub]);
         }
-        assert!(snapshot.topology.parent_of(*root).is_none());
+        assert!(snapshot.topology.parent_of(*hub).is_none());
+        assert_eq!(snapshot.topology.children_of(*hub), leaves.clone());
+    }
 
-        // Walking parents from any member terminates at the root.
-        for index in 1..=7 {
-            let mut current = author(index);
-            let mut steps = 0;
-            while let Some(parent) = snapshot.topology.parent_of(current) {
-                current = parent;
-                steps += 1;
-                assert!(steps <= 7, "parent walk must not cycle");
+    #[test]
+    fn a_flat_star_has_no_leaf_to_leaf_edge() {
+        let members = [author(1), author(2), author(3), author(4)];
+        let topology = topology_for(&members, CallScope::Star, Some(author(3)));
+        let CallTopology::Star { hub, leaves } = &topology else {
+            panic!("star scope must forward");
+        };
+        assert_eq!(*hub, author(3));
+        assert!(!leaves.contains(hub));
+        for leaf in leaves {
+            assert_eq!(
+                topology.neighbours(*leaf),
+                vec![*hub],
+                "a leaf has exactly one media peer, the hub"
+            );
+            for other in leaves.iter().filter(|other| *other != leaf) {
+                assert!(
+                    !topology.neighbours(*leaf).contains(other),
+                    "leaf {leaf:?} must not open a media path to leaf {other:?}"
+                );
             }
-            assert_eq!(current, *root);
         }
+        assert_eq!(
+            topology.neighbours(*hub).len(),
+            leaves.len(),
+            "the hub talks to every leaf and nobody else"
+        );
+    }
+
+    #[test]
+    fn the_mesh_limit_is_a_parameter() {
+        let members: Vec<AuthorId> = (1..=4).map(author).collect();
+        assert_eq!(
+            topology_for_with_limit(&members, CallScope::Auto, None, 2),
+            CallTopology::Star {
+                hub: author(1),
+                leaves: vec![author(2), author(3), author(4)],
+            }
+        );
+        assert_eq!(
+            topology_for_with_limit(&members, CallScope::Auto, None, 4),
+            CallTopology::Mesh,
+            "a limit of four still meshes four members"
+        );
+        assert_eq!(
+            topology_for_with_limit(&members, CallScope::Auto, None, 3),
+            CallTopology::Star {
+                hub: author(1),
+                leaves: vec![author(2), author(3), author(4)],
+            }
+        );
+
+        let mut plane = VoicePlane::with_policy_and_limit(
+            CallScope::Auto,
+            HubPolicy::default(),
+            2,
+        );
+        for index in 1..=3 {
+            join(&mut plane, channel(), author(index), 0);
+        }
+        assert_eq!(plane.mesh_limit(), 2);
+        assert!(plane.snapshot(channel()).expect("call").topology.is_star());
+    }
+
+    #[test]
+    fn a_multi_level_parent_list_is_flattened_to_the_hub() {
+        let hub = author(1);
+        let a = author(2);
+        let b = author(3);
+        let c = author(4);
+        // `b` names `a` and `c` names `b`, so the input describes a chain.
+        let (topology, deep) =
+            CallTopology::flatten_star(hub, &[(a, hub), (b, a), (c, b)]);
+        assert!(deep, "the caller can see the input was deeper than one hop");
+        assert_eq!(
+            topology,
+            CallTopology::Star {
+                hub,
+                leaves: vec![a, b, c],
+            },
+            "there is no multi-level variant; every child attaches to the hub"
+        );
+        for leaf in [a, b, c] {
+            assert_eq!(topology.parent_of(leaf), Some(hub));
+        }
+
+        // A one-level list is not flagged as deeper.
+        let (flat, deep) = CallTopology::flatten_star(hub, &[(a, hub), (b, hub)]);
+        assert!(!deep);
+        assert_eq!(flat, CallTopology::Star { hub, leaves: vec![a, b] });
+    }
+
+    #[test]
+    fn a_star_constructor_rejects_a_short_call_or_a_foreign_hub() {
+        assert_eq!(
+            CallTopology::flat_star(author(1), &[author(1), author(2)]),
+            CallTopology::Mesh,
+            "two members are already a direct pair"
+        );
+        assert_eq!(
+            CallTopology::flat_star(author(9), &[author(1), author(2), author(3)]),
+            CallTopology::Mesh,
+            "a hub outside the call cannot key the leaves"
+        );
     }
 
     #[test]
@@ -939,15 +1146,15 @@ mod tests {
     fn a_star_scope_puts_three_members_behind_the_elected_hub() {
         let members = [author(1), author(2), author(3)];
         let topology = topology_for(&members, CallScope::Star, Some(author(2)));
-        let CallTopology::Forwarding { root, parents } = &topology else {
+        let CallTopology::Star { hub, leaves } = &topology else {
             panic!("star scope must forward");
         };
-        assert_eq!(*root, author(2));
-        assert_eq!(parents.len(), 2);
+        assert_eq!(*hub, author(2));
+        assert_eq!(leaves, &vec![author(1), author(3)]);
         for child in [author(1), author(3)] {
             assert_eq!(topology.parent_of(child), Some(author(2)));
         }
-        assert!(topology.neighbours(author(2)).contains(&author(1)));
+        assert_eq!(topology.neighbours(author(2)), vec![author(1), author(3)]);
         assert_eq!(topology.hub(), Some(author(2)));
     }
 

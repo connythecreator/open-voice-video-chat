@@ -217,7 +217,7 @@ pub fn capacity_hint(snapshot: &VoiceSnapshot) -> String {
 pub fn topology_label(snapshot: &VoiceSnapshot) -> &'static str {
     match snapshot.topology {
         CallTopology::Mesh => "mesh",
-        CallTopology::Forwarding { .. } => "star",
+        CallTopology::Star { .. } => "star",
     }
 }
 
@@ -229,7 +229,7 @@ pub fn topology_label(snapshot: &VoiceSnapshot) -> &'static str {
 pub fn media_label(snapshot: &VoiceSnapshot) -> &'static str {
     match snapshot.topology {
         CallTopology::Mesh => "media mesh · keys all-pairs",
-        CallTopology::Forwarding { .. } => {
+        CallTopology::Star { .. } => {
             "media mesh (forwarding pending) · keys all-pairs (leaf->hub pending)"
         }
     }
@@ -840,9 +840,9 @@ mod tests {
                     profiles: ProfileSet::STANDARD,
                 },
             ],
-            topology: CallTopology::Forwarding {
-                root: alice,
-                parents: vec![(bob, alice)],
+            topology: CallTopology::Star {
+                hub: alice,
+                leaves: vec![bob],
             },
             hub: Some(alice),
             scope: ovvc_core::CallScope::Star,
@@ -1013,7 +1013,7 @@ mod tests {
         // records that forwarding is pending.
         assert_eq!(topology_label(&snapshot), "star");
         assert_eq!(snapshot.hub, Some(author(1)));
-        assert!(matches!(snapshot.topology, CallTopology::Forwarding { .. }));
+        assert!(matches!(snapshot.topology, CallTopology::Star { .. }));
         assert!(
             media_label(&snapshot).contains("forwarding pending"),
             "the panel must keep the forwarding caveat"
@@ -1578,12 +1578,9 @@ mod tests {
         // The control plane elects a hub and derives a flat star above
         // MESH_LIMIT; the interim media path still opens one connection per
         // author, which the panel does not try to hide.
-        snapshot.topology = CallTopology::Forwarding {
-            root: members[0],
-            parents: members[1..]
-                .iter()
-                .map(|member| (*member, members[0]))
-                .collect(),
+        snapshot.topology = CallTopology::Star {
+            hub: members[0],
+            leaves: members[1..].to_vec(),
         };
         snapshot.hub = Some(members[0]);
         app.voice.snapshot = Some(snapshot.clone());

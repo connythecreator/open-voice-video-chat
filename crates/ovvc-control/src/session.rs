@@ -148,6 +148,46 @@ impl ControlSession {
             .unwrap_or(0)
     }
 
+    /// The current media hub of `channel_id`'s call, `None` for a mesh, a
+    /// direct pair, or a call that does not exist.
+    pub fn voice_hub(&self, channel_id: ChannelId) -> Option<AuthorId> {
+        self.voice
+            .calls()
+            .find(|call| call.channel_id == channel_id)
+            .and_then(|call| call.hub)
+    }
+
+    /// Record the epoch the local keyring moved to, for example after a hub
+    /// takeover.
+    ///
+    /// The daemon owns the keyring and may rotate it before the control plane
+    /// sees the new `VoiceKey`. Calling this with the new epoch keeps
+    /// [`VoiceSnapshot::key_epoch`] honest so the next snapshot does not
+    /// advertise the old epoch. Only a higher epoch advances; an equal or
+    /// older value is ignored. Returns whether the epoch moved.
+    pub fn set_voice_epoch(&mut self, channel_id: ChannelId, epoch: u32) -> bool {
+        if epoch == 0 {
+            return false;
+        }
+        let current = self.voice_epochs.get(&channel_id).copied().unwrap_or(0);
+        if epoch <= current {
+            return false;
+        }
+        self.voice_epochs.insert(channel_id, epoch);
+        self.voice.set_key_epoch(channel_id, epoch);
+        true
+    }
+
+    /// Every live call's hub, captured before a frame is applied so a hub
+    /// change can still be seen after the voice plane has recomputed the
+    /// topology.
+    fn voice_hubs(&self) -> BTreeMap<ChannelId, Option<AuthorId>> {
+        self.voice
+            .calls()
+            .map(|call| (call.channel_id, call.hub))
+            .collect()
+    }
+
     pub fn replace_members(&mut self, members: impl IntoIterator<Item = AuthorId>) {
         self.members = members.into_iter().collect();
         let known: Vec<_> = self.roster.keys().copied().collect();
@@ -163,8 +203,10 @@ impl ControlSession {
         // A member can be in a call without a roster entry, so reconcile from
         // the voice plane rather than the roster alone. The returned updates
         // are dropped: the membership snapshot is authoritative and the
-        // daemon rebroadcasts it wholesale.
+        // daemon rebroadcasts it wholesale. The sync still moves each call's
+        // stored hub and re-keys a star whose hub left.
         let now_ms = crate::frame::now_ms();
+        let hubs_before = self.voice_hubs();
         let in_guild = self.members.clone();
         let stale: BTreeSet<AuthorId> = self
             .voice
@@ -178,6 +220,7 @@ impl ControlSession {
             // coordinator role either.
             self.election.remove(author, now_ms);
         }
+        let _ = self.sync_voice_hubs(now_ms, &hubs_before);
     }
 
     pub fn role_for(&self, author: AuthorId) -> Role {
@@ -277,6 +320,10 @@ impl ControlSession {
             member.last_seen_ms = now_ms;
         }
 
+        // A membership change can make the voice plane recompute the
+        // topology, so the pre-frame hub is captured here to tell a real hub
+        // change from a recompute that landed on the same hub.
+        let hubs_before = self.voice_hubs();
         let mut effects = Vec::new();
         match &frame.kind {
             ControlKind::Join {
@@ -507,7 +554,7 @@ impl ControlSession {
         let live: BTreeSet<ChannelId> = self.voice.calls().map(|call| call.channel_id).collect();
         self.voice_epochs
             .retain(|channel, _| live.contains(channel));
-        for update in self.sync_voice_hubs(now_ms) {
+        for update in self.sync_voice_hubs(now_ms, &hubs_before) {
             effects.push(SessionEffect::Voice(update));
         }
         Ok(effects)
@@ -543,17 +590,38 @@ impl ControlSession {
 
     /// Move every call's signalled topology onto the current elected hub.
     ///
-    /// Returns one `MediaChanged` update per call whose topology changed. The
-    /// media path itself is still the interim all-pairs path in this phase;
-    /// this keeps the control plane's hub and topology honest and gives every
-    /// frontend a snapshot it can render.
-    fn sync_voice_hubs(&mut self, now_ms: u64) -> Vec<VoiceUpdate> {
+    /// Returns one `MediaChanged` update per call whose topology or hub
+    /// changed, and one per call whose key epoch advanced because the hub
+    /// changed. A star's media keys are leaf-to-hub, so a new hub cannot use
+    /// the old epoch's ciphers: the control plane advances the advertised
+    /// epoch and every member re-keys. A mesh or a direct two-member call has
+    /// no hub and is left alone.
+    ///
+    /// `hubs_before` is the hub map captured before the frame or expiry was
+    /// applied. The voice plane may already have recomputed the topology, so
+    /// comparing against the post-change call would miss a hub that left.
+    fn sync_voice_hubs(
+        &mut self,
+        now_ms: u64,
+        hubs_before: &BTreeMap<ChannelId, Option<AuthorId>>,
+    ) -> Vec<VoiceUpdate> {
         let hub = self.election.master().map(|candidate| candidate.author);
         let mut updates = Vec::new();
         let channels: Vec<ChannelId> = self.voice.calls().map(|call| call.channel_id).collect();
         for channel_id in channels {
+            let old_hub = hubs_before.get(&channel_id).copied().flatten();
             let changed = self.voice.set_hub(channel_id, hub, now_ms);
-            if changed && let Some(snapshot) = self.voice.snapshot(channel_id) {
+            let new_hub = self.voice_hub(channel_id);
+            let hub_changed = old_hub != new_hub;
+            if hub_changed && (old_hub.is_some() || new_hub.is_some()) {
+                // A star's media keys are leaf-to-hub, so a new hub re-keys
+                // the call. A mesh or direct pair has neither hub and is not
+                // advanced.
+                self.advance_voice_epoch(channel_id);
+            }
+            if (changed || hub_changed)
+                && let Some(snapshot) = self.voice.snapshot(channel_id)
+            {
                 updates.push(VoiceUpdate {
                     channel_id,
                     change: VoiceChange::MediaChanged,
@@ -562,6 +630,23 @@ impl ControlSession {
             }
         }
         updates
+    }
+
+    /// Advance a call's media key epoch by one after a hub change.
+    ///
+    /// A call with no announced key yet (epoch zero) is not advanced: there is
+    /// nothing to rotate and the first real key will start the sequence. A
+    /// `u32` wrap is not reachable in practice, but wrapping to one is safer
+    /// than panicking.
+    fn advance_voice_epoch(&mut self, channel_id: ChannelId) -> bool {
+        let Some(current) = self.voice_epochs.get(&channel_id).copied() else {
+            return false;
+        };
+        if current == 0 {
+            return false;
+        }
+        let next = current.checked_add(1).unwrap_or(1);
+        self.set_voice_epoch(channel_id, next)
     }
 
     fn stamp_voice_snapshot(&self, mut snapshot: VoiceSnapshot) -> VoiceSnapshot {
@@ -581,6 +666,7 @@ impl ControlSession {
 
     /// Expire leases and typing markers. Returns the visible changes.
     pub fn expire(&mut self, now_ms: u64) -> Vec<SessionEffect> {
+        let hubs_before = self.voice_hubs();
         let mut effects = Vec::new();
         if self.election.tick(now_ms).is_change() {
             effects.push(SessionEffect::ElectionChanged(self.election.view()));
@@ -628,7 +714,7 @@ impl ControlSession {
         let live: BTreeSet<ChannelId> = self.voice.calls().map(|call| call.channel_id).collect();
         self.voice_epochs
             .retain(|channel, _| live.contains(channel));
-        for update in self.sync_voice_hubs(now_ms) {
+        for update in self.sync_voice_hubs(now_ms, &hubs_before) {
             effects.push(SessionEffect::Voice(update));
         }
         effects
@@ -638,6 +724,7 @@ impl ControlSession {
     /// calls this when a guild-level leave arrives on the guild session, which
     /// is a different session from the per-channel voice one.
     pub fn remove_voice_author(&mut self, author: AuthorId, now_ms: u64) -> Vec<SessionEffect> {
+        let hubs_before = self.voice_hubs();
         let updates = self.voice.remove_author(author, now_ms);
         let mut effects = Vec::new();
         if !updates.is_empty() && self.election.remove(author, now_ms).is_change() {
@@ -651,7 +738,7 @@ impl ControlSession {
         let live: BTreeSet<ChannelId> = self.voice.calls().map(|call| call.channel_id).collect();
         self.voice_epochs
             .retain(|channel, _| live.contains(channel));
-        for update in self.sync_voice_hubs(now_ms) {
+        for update in self.sync_voice_hubs(now_ms, &hubs_before) {
             effects.push(SessionEffect::Voice(update));
         }
         effects
@@ -948,6 +1035,217 @@ mod tests {
     }
 
     #[test]
+    fn a_hub_change_advances_the_media_key_epoch() {
+        let channel = voice_channel();
+        let identities = voice_members(4);
+        let mut media = MediaPolicy::standard();
+        media.call_scope = ovvc_core::CallScope::Star;
+        media.hub = ovvc_core::HubPolicy::elected();
+        let (mut session, guild, session_id) =
+            voice_session_with_policy(&identities, channel, media);
+        let now = 3_000;
+
+        for (index, identity) in identities.iter().enumerate() {
+            let nonce = index as u64 * 10 + 1;
+            session
+                .apply(
+                    &sign_voice(identity, guild, session_id, voice_join(channel), nonce, now),
+                    now,
+                )
+                .unwrap();
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        ControlKind::Claim {
+                            priority: Priority::local(),
+                        },
+                        nonce + 1,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+        }
+        session
+            .apply(
+                &sign_voice(
+                    &identities[0],
+                    guild,
+                    session_id,
+                    voice_key(channel, 1),
+                    100,
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+
+        let before = session.snapshot(now);
+        let call = &before.voice[0];
+        let old_hub = call.hub.expect("a star hub");
+        assert_eq!(call.key_epoch, 1);
+        assert_eq!(call.topology.leaves().len(), 3);
+        assert!(call.topology.is_star());
+
+        // The hub leaves. Four members become three, so the call is still a
+        // star, but the hub is a different member and the old leaf-to-hub
+        // ciphers cannot be used.
+        let hub_index = identities
+            .iter()
+            .position(|identity| identity.author_id() == old_hub)
+            .expect("the hub is a call member");
+        session
+            .apply(
+                &sign_voice(
+                    &identities[hub_index],
+                    guild,
+                    session_id,
+                    ControlKind::VoiceLeave { channel_id: channel },
+                    200,
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+
+        let after = session.snapshot(now);
+        let call = &after.voice[0];
+        assert_eq!(call.members.len(), 3);
+        assert!(call.topology.is_star(), "three members stay a flat star");
+        let new_hub = call.hub.expect("a new hub");
+        assert_ne!(new_hub, old_hub, "the election promoted another member");
+        assert_eq!(session.voice_hub(channel), Some(new_hub));
+        assert_eq!(
+            call.key_epoch, 2,
+            "a hub change advances the epoch every member advertises"
+        );
+        for member in &call.members {
+            if member.author != new_hub {
+                assert_eq!(
+                    call.topology.parent_of(member.author),
+                    Some(new_hub),
+                    "every leaf is re-keyed to the new hub"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_direct_pair_keeps_its_epoch_when_a_coordinator_leaves() {
+        let channel = voice_channel();
+        let identities = voice_members(2);
+        let mut media = MediaPolicy::standard();
+        // Even a star scope keeps a direct pair; there is no hub to re-key.
+        media.call_scope = ovvc_core::CallScope::Star;
+        media.hub = ovvc_core::HubPolicy::elected();
+        let (mut session, guild, session_id) =
+            voice_session_with_policy(&identities, channel, media);
+        let now = 4_000;
+
+        for (index, identity) in identities.iter().enumerate() {
+            let nonce = index as u64 * 10 + 1;
+            session
+                .apply(
+                    &sign_voice(identity, guild, session_id, voice_join(channel), nonce, now),
+                    now,
+                )
+                .unwrap();
+            session
+                .apply(
+                    &sign_voice(
+                        identity,
+                        guild,
+                        session_id,
+                        ControlKind::Claim {
+                            priority: Priority::local(),
+                        },
+                        nonce + 1,
+                        now,
+                    ),
+                    now,
+                )
+                .unwrap();
+        }
+        session
+            .apply(
+                &sign_voice(
+                    &identities[0],
+                    guild,
+                    session_id,
+                    voice_key(channel, 3),
+                    100,
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+
+        let before = session.snapshot(now);
+        assert_eq!(before.voice[0].topology, CallTopology::Mesh);
+        assert_eq!(before.voice[0].hub, None);
+        let master = before.election.master.as_ref().expect("a master").author;
+        let master_index = identities
+            .iter()
+            .position(|identity| identity.author_id() == master)
+            .expect("the master is a call member");
+
+        session
+            .apply(
+                &sign_voice(
+                    &identities[master_index],
+                    guild,
+                    session_id,
+                    ControlKind::VoiceLeave { channel_id: channel },
+                    200,
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+
+        let after = session.snapshot(now);
+        assert_eq!(after.voice[0].topology, CallTopology::Mesh);
+        assert_eq!(after.voice[0].hub, None);
+        assert_eq!(
+            after.voice[0].key_epoch, 3,
+            "a mesh or direct pair has no hub to re-key"
+        );
+    }
+
+    #[test]
+    fn a_published_epoch_is_never_moved_backwards() {
+        let channel = voice_channel();
+        let identities = voice_members(2);
+        let (mut session, guild, session_id) = voice_session(&identities, channel);
+        let now = 5_000;
+        session
+            .apply(
+                &sign_voice(
+                    &identities[0],
+                    guild,
+                    session_id,
+                    voice_join(channel),
+                    1,
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+        assert!(session.set_voice_epoch(channel, 4));
+        assert!(!session.set_voice_epoch(channel, 4));
+        assert!(!session.set_voice_epoch(channel, 2));
+        assert_eq!(session.voice_epoch(channel), 4);
+        assert_eq!(
+            session.snapshot(now).voice[0].key_epoch,
+            4,
+            "the snapshot carries the epoch the daemon recorded"
+        );
+    }
+
+    #[test]
     fn two_members_join_one_voice_session() {
         let channel = voice_channel();
         let identities = voice_members(2);
@@ -1156,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn seven_members_forward_through_one_root() {
+    fn seven_members_forward_through_one_flat_star() {
         let channel = voice_channel();
         let identities = voice_members(7);
         let authors: Vec<AuthorId> = identities.iter().map(Identity::author_id).collect();
@@ -1179,23 +1477,23 @@ mod tests {
         }
 
         let snapshot = session.snapshot(now);
-        let CallTopology::Forwarding { root, parents } = &snapshot.voice[0].topology else {
-            panic!("seven members must forward");
+        let CallTopology::Star { hub, leaves } = &snapshot.voice[0].topology else {
+            panic!("seven members must be a flat star");
         };
-        assert!(authors.contains(root));
-        assert_eq!(parents.len(), authors.len() - 1);
-        for author in authors.iter().filter(|author| *author != root) {
+        assert!(authors.contains(hub));
+        assert_eq!(leaves.len(), authors.len() - 1);
+        for leaf in leaves {
+            assert_ne!(leaf, hub, "the hub is not its own leaf");
+            assert!(
+                authors.contains(leaf),
+                "every leaf is a call member"
+            );
             assert_eq!(
-                parents.iter().filter(|(child, _)| child == author).count(),
-                1,
-                "every non-root member has exactly one parent"
+                snapshot.voice[0].topology.parent_of(*leaf),
+                Some(*hub),
+                "every leaf is one hop from the hub"
             );
         }
-        assert_eq!(
-            parents.iter().filter(|(child, _)| child == root).count(),
-            0,
-            "the root has no parent"
-        );
     }
 
     #[test]

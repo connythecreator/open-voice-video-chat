@@ -390,9 +390,9 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
                     profiles: ProfileSet::STANDARD,
                 },
             ],
-            topology: CallTopology::Forwarding {
-                root: local,
-                parents: vec![(peer, local)],
+            topology: CallTopology::Star {
+                hub: local,
+                leaves: vec![peer],
             },
             hub: Some(local),
             scope: ovvc_core::CallScope::Star,

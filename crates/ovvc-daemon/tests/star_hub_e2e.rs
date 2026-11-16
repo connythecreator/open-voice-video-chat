@@ -405,17 +405,18 @@ fn assert_star(snapshot: &VoiceSnapshot, members: &[AuthorId], label: &str) -> A
         members.contains(&backup),
         "{label} backup is not a call member"
     );
-    let CallTopology::Forwarding { root, parents } = &snapshot.topology else {
-        panic!("{label} did not report a forwarding star");
+    let CallTopology::Star {
+        hub: topology_hub,
+        leaves,
+    } = &snapshot.topology
+    else {
+        panic!("{label} did not report a flat star");
     };
-    assert_eq!(*root, hub, "{label} topology root is not the hub");
-    assert_eq!(parents.len(), 2, "{label} star does not have two leaves");
-    for (child, parent) in parents {
-        assert_eq!(
-            *parent, hub,
-            "{label} leaf {child:?} is not parented by the hub"
-        );
-        assert!(members.contains(child), "{label} leaf is not a member");
+    assert_eq!(*topology_hub, hub, "{label} topology hub is not the hub");
+    assert_eq!(leaves.len(), 2, "{label} star does not have two leaves");
+    for leaf in leaves {
+        assert_ne!(*leaf, *topology_hub, "{label} hub is listed as its own leaf");
+        assert!(members.contains(leaf), "{label} leaf is not a member");
     }
     hub
 }
