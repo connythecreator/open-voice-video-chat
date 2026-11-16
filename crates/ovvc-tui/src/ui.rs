@@ -1692,6 +1692,17 @@ fn settings_body(app: &App, t: &Palette) -> Vec<Line<'static>> {
                     &mut lines,
                     format!("dial            {}", if dial.is_empty() { "(none)" } else { &dial }),
                 );
+                add(
+                    &mut lines,
+                    format!(
+                        "relay           {}",
+                        app.options
+                            .relay
+                            .as_ref()
+                            .map(|relay| relay.to_string())
+                            .unwrap_or_else(|| "(none; ovvc runs no relay)".to_string())
+                    ),
+                );
                 add(&mut lines, "mDNS            off".to_string());
                 add(&mut lines, format!("peers           {}", app.online_peers.len()));
             }
@@ -1917,9 +1928,11 @@ fn draw_setup(frame: &mut Frame, app: &App) {
                 .listen
                 .first()
                 .map(|address| address.to_string())
-                .unwrap_or_else(|| "/ip4/0.0.0.0/tcp/0".to_string());
+                .unwrap_or_else(|| "/ip4/0.0.0.0/tcp/41000".to_string());
             lines.push(Line::from(Span::styled(format!(" listen address    {listen}"), Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" fixed port        TCP 41000; forward it for a friend outside your network", faint(&t))));
             lines.push(Line::from(Span::styled(" dial address      optional", Style::new().fg(t.text))));
+            lines.push(Line::from(Span::styled(" relay address     optional; ovvc runs no relay service", faint(&t))));
             lines.push(Line::from(Span::styled(" mDNS              off", Style::new().fg(t.text))));
             lines.push(Line::from(Span::styled(" relay only        [ not implemented ]", muted(&t))));
             lines.push(Line::from(Span::styled(" hide my IP        [ not implemented ]", muted(&t))));

@@ -12,7 +12,9 @@ use ovvc_core::{ChannelId, EventId, GuildId};
 use ovvc_ipc::{NetworkOptionsDto, Op};
 
 use crate::bridge::Bridge;
-use crate::state::{Action, AppState, RequestTag, WizardStep, address_problem, parse_addresses};
+use crate::state::{
+    Action, AppState, RequestTag, WizardCommune, WizardStep, address_problem, parse_addresses,
+};
 #[cfg(test)]
 use crate::state::{Message, StagedAttachment};
 use crate::theme;
@@ -75,6 +77,12 @@ pub struct App {
     /// A display name chosen in the getting-started window before a guild was
     /// selected. It is applied as soon as a guild is available.
     pending_display_name: Option<String>,
+    /// Set when setup created the first commune: once it is online, create an
+    /// invite and open the invite window, so the person can hand a friend the
+    /// one thing the friend needs without hunting for a button.
+    first_run_invite: bool,
+    first_run_connect_sent: bool,
+    first_run_invite_sent: bool,
     /// Whether the local push-to-talk key is held, so a transition can be
     /// sent once instead of every frame.
     ptt_held: bool,
@@ -236,6 +244,9 @@ impl App {
             notice_seen: None,
             notice_since: None,
             pending_display_name: None,
+            first_run_invite: false,
+            first_run_connect_sent: false,
+            first_run_invite_sent: false,
             ptt_held: false,
             screenshot: None,
         }
@@ -269,6 +280,9 @@ impl App {
             notice_seen: None,
             notice_since: None,
             pending_display_name: None,
+            first_run_invite: false,
+            first_run_connect_sent: false,
+            first_run_invite_sent: false,
             ptt_held: false,
             screenshot: None,
         }
@@ -511,6 +525,46 @@ impl App {
             self.bridge
                 .send(Op::ListMembers { guild_id }, RequestTag::Members(guild_id));
         }
+        // Setup created the first commune. Bring it online on the fixed listen
+        // address and open the invite once the daemon reports a dialable one,
+        // so the next thing the person sees is the code to send a friend.
+        if self.first_run_invite {
+            if !self.state.invite_code.is_empty() {
+                self.first_run_invite = false;
+                self.state.dialog = crate::state::Dialog::Invite;
+            } else if self.state.is_online(guild_id) {
+                if !self.first_run_invite_sent && self.state.can_invite(guild_id) {
+                    self.first_run_invite_sent = true;
+                    let peers = self.state.invite_addresses();
+                    if peers.is_empty() {
+                        self.first_run_invite = false;
+                    } else {
+                        self.bridge.send(
+                            Op::CreateInvite {
+                                guild_id,
+                                peers,
+                                expires_in_secs: None,
+                            },
+                            RequestTag::CreateInvite(guild_id),
+                        );
+                    }
+                }
+            } else if !self.first_run_connect_sent
+                && self.state.connect_requested.is_none()
+                && self.state.error.is_none()
+            {
+                self.first_run_connect_sent = true;
+                self.take_the_other_guild_offline(Some(guild_id));
+                self.state.connect_requested = Some(guild_id);
+                self.bridge.send(
+                    Op::Connect {
+                        guild_id,
+                        options: self.network_options(),
+                    },
+                    RequestTag::Connect(guild_id),
+                );
+            }
+        }
         // Nothing tells an attached frontend that another client took the guild
         // offline: `Op::Disconnect` returns a bare Unit and emits no event. So
         // the snapshot is re-asked on a fixed pace, one small IPC frame every
@@ -688,7 +742,10 @@ impl App {
         NetworkOptionsDto {
             listen: parse_addresses(&self.state.network_listen),
             dial: parse_addresses(&self.state.network_dial),
-            relay: None,
+            relay: {
+                let relay = self.state.network_relay.trim();
+                (!relay.is_empty()).then(|| relay.to_string())
+            },
             upnp: false,
             natpmp: false,
         }
@@ -701,6 +758,10 @@ impl App {
     fn network_address_problem(&self) -> Option<String> {
         address_problem(&self.state.network_listen)
             .or_else(|| address_problem(&self.state.network_dial))
+            .or_else(|| single_address_problem(&self.state.network_relay, "relay address"))
+            .or_else(|| {
+                single_address_problem(&self.state.network_public, "public invite address")
+            })
     }
 
     /// Take any guild other than `keep` offline, so only one guild node binds
@@ -942,6 +1003,42 @@ impl App {
                 if !name.is_empty() {
                     self.state.display_name = name.clone();
                     self.pending_display_name = Some(name);
+                }
+                match self.state.wizard_commune {
+                    WizardCommune::Create => {
+                        let commune = self.state.wizard_commune_name.trim().to_string();
+                        if !commune.is_empty() {
+                            // The first commune is created here rather than
+                            // left for the person to find. Once the reply
+                            // selects it, sync_requests brings it online on the
+                            // fixed port and opens the invite.
+                            self.first_run_invite = true;
+                            self.first_run_connect_sent = false;
+                            self.first_run_invite_sent = false;
+                            self.bridge.send(
+                                Op::CreateGuild { name: commune },
+                                RequestTag::CreateGuild,
+                            );
+                        }
+                    }
+                    WizardCommune::Join => {
+                        let code = self.state.wizard_join_code.trim().to_string();
+                        if !code.is_empty() {
+                            if let Some(problem) = self.network_address_problem() {
+                                self.state.error = Some(problem);
+                            } else {
+                                self.leave_voice_call();
+                                self.take_the_other_guild_offline(None);
+                                self.bridge.send(
+                                    Op::JoinGuild {
+                                        invite: code,
+                                        options: self.network_options(),
+                                    },
+                                    RequestTag::JoinGuild,
+                                );
+                            }
+                        }
+                    }
                 }
                 mark_wizard_seen();
             }
@@ -1282,7 +1379,7 @@ impl App {
                 );
             }
             Action::CreateInvite { guild_id } => {
-                let addresses = self.invite_addresses();
+                let addresses = self.state.invite_addresses();
                 if addresses.is_empty() {
                     // An invite with no peers decodes on the other machine and
                     // then fails to join, so it is better to say so here.
@@ -1353,34 +1450,6 @@ impl App {
             }
         }
     }
-
-    /// Dialable addresses for an invite, with the peer id attached when the
-    /// daemon reported a plain listening address.
-    fn invite_addresses(&self) -> Vec<String> {
-        let Some(connection) = &self.state.connection else {
-            return Vec::new();
-        };
-        let peer = connection.peer_id.clone().unwrap_or_default();
-        let mut addresses = Vec::new();
-        for address in connection
-            .external_addresses
-            .iter()
-            .chain(connection.listen_addresses.iter())
-        {
-            if address.contains("/ip4/0.0.0.0/") || address.contains("/ip6/::/") {
-                continue;
-            }
-            let dialable = if address.contains("/p2p/") || peer.is_empty() {
-                address.clone()
-            } else {
-                format!("{address}/p2p/{peer}")
-            };
-            if !addresses.contains(&dialable) {
-                addresses.push(dialable);
-            }
-        }
-        addresses
-    }
 }
 
 impl eframe::App for App {
@@ -1417,6 +1486,20 @@ fn mark_wizard_seen() {
     if let Err(error) = std::fs::write(&path, b"1\n") {
         eprintln!("ovvc-gui: could not record onboarding state: {error}");
     }
+}
+
+/// A relay or public address is one address, unlike the listen and dial lists.
+/// An accidental second token would otherwise be dropped and the daemon would
+/// run with a different address than the field shows.
+fn single_address_problem(text: &str, label: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.split_whitespace().count() > 1 {
+        return Some(format!("{label}: enter one multiaddress, not a list"));
+    }
+    address_problem(trimmed).map(|problem| format!("{label}: {problem}"))
 }
 
 fn save_png(image: &egui::ColorImage, path: &std::path::Path) -> Result<(), String> {

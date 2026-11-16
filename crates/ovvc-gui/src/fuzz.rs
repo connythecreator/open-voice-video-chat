@@ -30,7 +30,7 @@ use ovvc_control::PresenceStatus;
 use ovvc_core::{
     Attachment, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView,
     DirectConversation, EventBody, EventId, EventKind, EventPage, GuildId, GuildMeta, Identity,
-    MemberInfo, MemberProfile, NotificationSettings, SignedEvent,
+    Invite, MemberInfo, MemberProfile, NotificationSettings, SignedEvent,
 };
 use ovvc_ipc::{
     ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, Op, PeerSnapshot,
@@ -40,7 +40,7 @@ use ovvc_ipc::{
 use crate::app::{App, Backend};
 use crate::state::{
     AppState, DetailLevel, Dialog, Message, RequestTag, ScreenView, SettingsTab, StagedAttachment,
-    WizardStep,
+    WizardCommune, WizardStep,
 };
 
 const GUILD_A: GuildId = GuildId([1; 32]);
@@ -841,6 +841,22 @@ impl Fake {
                 );
                 self.reply(tag, Reply::Event(event));
             }
+            Op::CreateInvite {
+                guild_id,
+                peers,
+                expires_in_secs,
+            } => {
+                let name = self
+                    .world
+                    .guild_list()
+                    .into_iter()
+                    .find(|guild| guild.id == guild_id)
+                    .map(|guild| guild.name)
+                    .unwrap_or_else(|| "created commune".to_string());
+                let invite = Invite::new(guild_id, name, &self.world.me, peers, expires_in_secs)
+                    .expect("the fake invite is signed by a test identity");
+                self.reply(tag, Reply::Invite(invite));
+            }
             Op::EditMessage { .. }
             | Op::DeleteMessage { .. }
             | Op::AddReaction { .. }
@@ -848,7 +864,6 @@ impl Fake {
             | Op::MarkRead { .. }
             | Op::SetTyping { .. }
             | Op::SetPresence { .. }
-            | Op::CreateInvite { .. }
             | Op::ShutdownDaemon => self.reply(tag, Reply::Unit),
             Op::Search { .. } => self.reply(tag, Reply::Search(Vec::new())),
             Op::Connect { .. } => {
@@ -2439,5 +2454,50 @@ fn disconnect_and_reconnect_keeps_the_window_usable() {
             .sent_bodies
             .iter()
             .any(|body| body == "still here after reconnect")
+    );
+}
+
+#[test]
+fn finishing_setup_creates_a_commune_and_opens_the_invite() {
+    let mut run = FuzzHarness::new(71);
+    run.fake.borrow_mut().error_chance = 0;
+    {
+        let state = &mut run.harness.state_mut().state;
+        state.wizard_step = Some(WizardStep::Review);
+        state.wizard_name = "Conleth".to_string();
+        state.wizard_commune = WizardCommune::Create;
+        state.wizard_commune_name = "first commune".to_string();
+        state.wizard_theme_index = Some(0);
+        // A clean first run has no other guild to take offline. Leaving an
+        // online hint here sends Disconnect first, which the fake treats as
+        // the bridge going away.
+        state.online_hint = None;
+    }
+    run.step();
+    run.click_label_or_fail("[ finish ]");
+
+    // Finish closes setup, creates the commune, brings it online on the fixed
+    // listen address and opens the invite without another click.
+    run.wait_for("the first-run invite", |state| {
+        !state.invite_code.is_empty() && state.dialog == Dialog::Invite
+    });
+    // The dialog opens in `handle_action` after the frame was drawn, so draw
+    // once more before reading the accesskit tree.
+    run.step();
+    assert_eq!(run.state().dialog, Dialog::Invite);
+    assert!(
+        run.state()
+            .guilds
+            .iter()
+            .any(|guild| guild.name == "first commune"),
+        "the setup commune was not created: {:?}",
+        run.state().guilds
+    );
+    let texts = run.visible_texts();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("this code is the whole invitation")),
+        "the invite window did not explain the code: {texts:?}"
     );
 }

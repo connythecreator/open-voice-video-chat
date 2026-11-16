@@ -18,8 +18,8 @@ use ovvc_ipc::{PolicyView, SearchHit, VoiceAudioStats};
 
 use crate::markdown;
 use crate::state::{
-    Action, AppState, DetailLevel, Dialog, MessageView, ScreenView, SettingsTab, WizardStep,
-    short_id,
+    Action, AppState, DetailLevel, Dialog, MessageView, ScreenView, SettingsTab, WizardCommune,
+    WizardStep, short_id,
 };
 use crate::theme;
 
@@ -1122,12 +1122,18 @@ fn onboarding(
         ui.add_space(16.0);
         if !state.connected {
             ui.label(
-                RichText::new("waiting for daemon...")
+                RichText::new("starting the local service...")
                     .size(14.0)
                     .color(t.bright),
             );
             ui.add_space(4.0);
-            ui.label(RichText::new("$ ovvc-daemon").size(12.0).color(t.muted));
+            ui.label(
+                RichText::new(
+                    "ovvc starts it for you. if this message stays, close the window and open ovvc again.",
+                )
+                .size(12.0)
+                .color(t.muted),
+            );
             if let Some(error) = &state.daemon_error {
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(RichText::new(error).color(t.red).size(11.0)).wrap());
@@ -1137,21 +1143,23 @@ fn onboarding(
                 actions.push(Action::Refresh);
             }
         } else if state.guilds.is_empty() {
-            ui.label(RichText::new("no communes").size(14.0).color(t.bright));
+            ui.label(RichText::new("welcome to ovvc").size(14.0).color(t.bright));
             ui.add_space(4.0);
             ui.label(
-                RichText::new("create one, or join a peer with an invite code")
-                    .size(12.0)
-                    .color(t.muted),
+                RichText::new(
+                    "your identity is already on this machine. start a commune of your own, or join a friend who sent you an invite.",
+                )
+                .size(12.0)
+                .color(t.muted),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("[ create commune ]").clicked() {
+                if ui.button("[ start a commune ]").clicked() {
                     state.dialog_input.clear();
                     state.dialog = Dialog::CreateGuild;
                 }
-                if ui.button("[ join ]").clicked() {
-                    state.dialog_input.clear();
+                if ui.button("[ join a friend ]").clicked() {
+                    state.join_code.clear();
                     state.dialog = Dialog::Join;
                 }
             });
@@ -2563,12 +2571,19 @@ fn draw_dialogs(
                     );
                 }
                 Dialog::Join => {
-                    ui.label(RichText::new("paste an invite code").size(12.0).color(t.muted));
+                    ui.label(
+                        RichText::new(
+                            "paste the invite your friend sent, then press [ join ]. the code is the whole invitation.",
+                        )
+                        .size(11.0)
+                        .color(t.text),
+                    );
                     ui.add(
                         egui::TextEdit::multiline(&mut state.join_code)
                             .frame(field_frame(t))
                             .desired_rows(3)
-                            .desired_width(f32::INFINITY),
+                            .desired_width(f32::INFINITY)
+                            .hint_text("paste an invite code"),
                     );
                     if primary_button(ui, "[ join ]", t).clicked() {
                         let code = state.join_code.trim().to_string();
@@ -2576,34 +2591,83 @@ fn draw_dialogs(
                             actions.push(Action::JoinGuild { code });
                         }
                     }
+                    ui.label(
+                        RichText::new(
+                            "your friend's commune must be online while you join. after that, this machine remembers the commune and brings it back online next launch.",
+                        )
+                        .size(9.0)
+                        .color(t.faint),
+                    );
                 }
                 Dialog::Invite => {
+                    let can_invite = state
+                        .selected_guild
+                        .is_some_and(|guild| state.can_invite(guild));
+                    let addresses = state.invite_addresses();
+                    ui.label(
+                        RichText::new(
+                            "this code is the whole invitation. send it to your friend, then have them open ovvc, choose [ join a friend ] in setup, paste it, and press [ join ].",
+                        )
+                        .size(11.0)
+                        .color(t.text),
+                    );
+                    ui.add_space(4.0);
                     if state.invite_code.is_empty() {
                         ui.label(
                             RichText::new(
-                                "an invite contains your current peer addresses, create one, then send it out of band",
+                                "ovvc puts one of these addresses into the code. your friend's app dials the first one it can reach.",
                             )
-                            .size(11.0)
+                            .size(10.0)
                             .color(t.muted),
                         );
-                        let can_invite = state
-                            .selected_guild
-                            .is_some_and(|guild| state.can_invite(guild));
                         if !can_invite {
                             ui.label(
                                 RichText::new(
-                                    "no dialable address yet, so an invite would be dead on arrival: go online from settings > network first",
+                                    "take the commune online from settings > network first, then come back. a wildcard or loopback address is not put into an invite.",
+                                )
+                                .size(10.0)
+                                .color(t.yellow),
+                            );
+                        } else if addresses.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "no shareable address yet: wait a moment for the daemon to report a listener, or set the public invite address in settings > network.",
                                 )
                                 .size(10.0)
                                 .color(t.yellow),
                             );
                         }
-                        if primary_button(ui, "[ create invite ]", t).clicked()
-                            && can_invite
+                        if !addresses.is_empty() {
+                            for address in &addresses {
+                                ui.label(
+                                    RichText::new(format!("  {address}"))
+                                        .size(9.0)
+                                        .color(t.muted),
+                                );
+                            }
+                        }
+                        ui.add_space(4.0);
+                        let create = ui.add_enabled(
+                            can_invite,
+                            egui::Button::new(
+                                RichText::new("[ create invite ]").size(12.0).color(
+                                    if can_invite { t.select_fg } else { t.faint },
+                                ),
+                            )
+                            .fill(if can_invite { t.select_bg } else { t.panel }),
+                        );
+                        if create.clicked()
                             && let Some(guild_id) = state.selected_guild
                         {
                             actions.push(Action::CreateInvite { guild_id });
                         }
+                        ui.label(
+                            RichText::new(
+                                "same network: a local address is enough. different networks: forward TCP 41000 on the router and set the public invite address in settings > network.",
+                            )
+                            .size(9.0)
+                            .color(t.faint),
+                        );
                     } else {
                         ui.add(
                             egui::TextEdit::multiline(&mut state.invite_code)
@@ -2616,14 +2680,24 @@ fn draw_dialogs(
                                 ui.ctx().copy_text(state.invite_code.clone());
                             }
                             if ui.button("[ create another ]").clicked()
-                                && state
-                                    .selected_guild
-                                    .is_some_and(|guild| state.can_invite(guild))
+                                && can_invite
                                 && let Some(guild_id) = state.selected_guild
                             {
                                 actions.push(Action::CreateInvite { guild_id });
                             }
                         });
+                        ui.label(
+                            RichText::new(
+                                "the commune must stay online while your friend joins. the code is a bearer code: anyone holding it can join.",
+                            )
+                            .size(9.0)
+                            .color(t.faint),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    if ui.button("[ join a friend instead ]").clicked() {
+                        state.join_code.clear();
+                        state.dialog = Dialog::Join;
                     }
                 }
                 Dialog::Profile => profile_panel(ui, state, actions, t),
@@ -3147,16 +3221,23 @@ fn page_header(
     close
 }
 
-fn settings_label(ui: &mut egui::Ui, label: &str, tag: Option<&str>, t: &theme::Palette) {
+fn settings_label(
+    ui: &mut egui::Ui,
+    label: &str,
+    tag: Option<&str>,
+    t: &theme::Palette,
+) -> egui::Response {
     ui.add_space(5.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(11.0).color(t.muted));
+        let response = ui.label(RichText::new(label).size(11.0).color(t.muted));
         if let Some(tag) = tag {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(tag).size(9.0).color(t.faint));
             });
         }
-    });
+        response
+    })
+    .inner
 }
 
 fn row_divider(ui: &mut egui::Ui, t: &theme::Palette) {
@@ -3863,21 +3944,101 @@ fn settings_list(
                 });
                 row_divider(ui, t);
 
+                settings_label(ui, "invite a friend", Some("simple"), t);
+                ui.label(
+                    RichText::new(
+                        "this machine listens on TCP 41000 when the commune is online. the invite contains the address your friend dials.",
+                    )
+                    .size(10.0)
+                    .color(t.muted),
+                );
+                if let Some(guild_id) = selected {
+                    let ready = state.can_invite(guild_id);
+                    if ui
+                        .add_enabled(
+                            ready,
+                            egui::Button::new(RichText::new("[ open invite ]").size(11.0).color(
+                                if ready { t.accent } else { t.faint },
+                            )),
+                        )
+                        .on_hover_text(if ready {
+                            "create and copy the invite code"
+                        } else {
+                            "take the commune online first"
+                        })
+                        .clicked()
+                    {
+                        state.invite_code.clear();
+                        state.dialog = Dialog::Invite;
+                    }
+                }
+                ui.label(
+                    RichText::new(
+                        "same network: the local address in the invite is enough. different networks: forward TCP 41000 on the router and set the public invite address below.",
+                    )
+                    .size(9.0)
+                    .color(t.faint),
+                );
+                row_divider(ui, t);
+
                 if state.detail_level >= DetailLevel::Advanced {
-                    settings_label(ui, "listen address", Some("advanced"), t);
+                    let label = settings_label(ui, "listen address", Some("advanced"), t);
                     ui.add(
                         egui::TextEdit::singleline(&mut state.network_listen)
                             .desired_width(320.0)
                             .frame(field_frame(t)),
+                    )
+                    .labelled_by(label.id);
+                    ui.label(
+                        RichText::new(
+                            "keep the fixed port 41000 so the router forward and the invite keep pointing at the same place.",
+                        )
+                        .size(9.0)
+                        .color(t.faint),
                     );
                     row_divider(ui, t);
 
-                    settings_label(ui, "dial address", Some("advanced"), t);
+                    let label = settings_label(ui, "public invite address", Some("advanced"), t);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.network_public)
+                            .hint_text("/ip4/<public ip>/tcp/41000 or /dns4/<name>/tcp/41000")
+                            .desired_width(320.0)
+                            .frame(field_frame(t)),
+                    )
+                    .labelled_by(label.id);
+                    ui.label(
+                        RichText::new(
+                            "used first in the invite. the daemon cannot discover the router's public address, and this router has no UPnP or NAT-PMP, so enter it yourself.",
+                        )
+                        .size(9.0)
+                        .color(t.faint),
+                    );
+                    row_divider(ui, t);
+
+                    let label = settings_label(ui, "dial address", Some("advanced"), t);
                     ui.add(
                         egui::TextEdit::singleline(&mut state.network_dial)
                             .hint_text("optional, for a peer that cannot be discovered")
                             .desired_width(320.0)
                             .frame(field_frame(t)),
+                    )
+                    .labelled_by(label.id);
+                    row_divider(ui, t);
+
+                    let label = settings_label(ui, "relay address", Some("advanced"), t);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.network_relay)
+                            .hint_text("optional, /ip4/<relay>/tcp/4001/p2p/<peer id>")
+                            .desired_width(320.0)
+                            .frame(field_frame(t)),
+                    )
+                    .labelled_by(label.id);
+                    ui.label(
+                        RichText::new(
+                            "the daemon supports a relay circuit. ovvc runs no relay service, so leave this empty unless you have a relay to point at.",
+                        )
+                        .size(9.0)
+                        .color(t.faint),
                     );
                     row_divider(ui, t);
 
@@ -4001,7 +4162,7 @@ fn settings_list(
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "relay-only mode and hiding your IP are not implemented; peers dial the addresses above.",
+                        "relay-only mode and hiding your IP are not implemented. a configured relay is used for a circuit, not as a forced path.",
                     )
                     .size(9.0)
                     .color(t.faint),
@@ -4010,6 +4171,20 @@ fn settings_list(
             SettingsTab::Preferences => {
                 settings_label(ui, "theme", Some("simple"), t);
                 theme_picker(ui, state, t);
+                row_divider(ui, t);
+
+                settings_label(ui, "setup", Some("simple"), t);
+                if ui.button("[ open setup again ]").clicked() {
+                    state.wizard_step = Some(WizardStep::Identity);
+                    state.screen = ScreenView::Chat;
+                }
+                ui.label(
+                    RichText::new(
+                        "runs the first-run steps again without deleting any commune or message.",
+                    )
+                    .size(9.0)
+                    .color(t.faint),
+                );
                 row_divider(ui, t);
 
                 if state.detail_level >= DetailLevel::Advanced {
@@ -4260,7 +4435,7 @@ fn setup_step_content(
         return;
     };
     ui.label(
-        RichText::new(format!("step {} / 7  {}", step.index(), step.label()))
+        RichText::new(format!("step {} / 8  {}", step.index(), step.label()))
             .size(14.0)
             .strong()
             .color(t.bright),
@@ -4309,6 +4484,78 @@ fn setup_step_content(
                     .size(9.0)
                     .color(t.faint),
             );
+        }
+        WizardStep::Commune => {
+            ui.label(
+                RichText::new(
+                    "this is your first commune. start one here, or join the one a friend invited you to.",
+                )
+                .size(10.0)
+                .color(t.muted),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for choice in [WizardCommune::Create, WizardCommune::Join] {
+                    let selected = state.wizard_commune == choice;
+                    let mut button = egui::Button::new(
+                        RichText::new(format!("[ {} ]", choice.label()))
+                            .size(12.0)
+                            .color(if selected { t.select_fg } else { t.text }),
+                    );
+                    if selected {
+                        button = button.fill(t.select_bg);
+                    }
+                    if ui.add(button).clicked() {
+                        state.wizard_commune = choice;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            match state.wizard_commune {
+                WizardCommune::Create => {
+                    settings_label(ui, "commune name", Some("required"), t);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.wizard_commune_name)
+                            .frame(field_frame(t))
+                            .desired_width(320.0)
+                            .hint_text("for example: late night devs"),
+                    );
+                    row_divider(ui, t);
+                    ui.label(
+                        RichText::new(
+                            "the commune is created on this machine and starts with a #general channel. it is not sent to a server.",
+                        )
+                        .size(9.0)
+                        .color(t.faint),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "after you finish, ovvc brings it online and shows the invite to send a friend.",
+                        )
+                        .size(9.0)
+                        .color(t.faint),
+                    );
+                }
+                WizardCommune::Join => {
+                    settings_label(ui, "invite code", Some("required"), t);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut state.wizard_join_code)
+                            .frame(field_frame(t))
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("paste the invite your friend sent"),
+                    );
+                    row_divider(ui, t);
+                    ui.label(
+                        RichText::new(
+                            "the friend's app must be running and their commune online while you join. the code is the whole invitation.",
+                        )
+                        .size(9.0)
+                        .color(t.faint),
+                    );
+                }
+            }
         }
         WizardStep::Profile => {
             settings_label(ui, "avatar", Some("optional"), t);
@@ -4483,12 +4730,35 @@ fn setup_step_content(
             );
         }
         WizardStep::Network => {
-            settings_label(ui, "listen address", Some("required"), t);
+            settings_label(ui, "listen address", Some("fixed port"), t);
             ui.add(
                 egui::TextEdit::singleline(&mut state.network_listen)
                     .frame(field_frame(t))
                     .desired_width(320.0)
-                    .hint_text("/ip4/0.0.0.0/tcp/0"),
+                    .hint_text("/ip4/0.0.0.0/tcp/41000"),
+            );
+            ui.label(
+                RichText::new(
+                    "ovvc listens on TCP 41000. a friend on the same network can reach that address directly.",
+                )
+                .size(9.0)
+                .color(t.faint),
+            );
+            row_divider(ui, t);
+
+            settings_label(ui, "public invite address", Some("optional"), t);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.network_public)
+                    .frame(field_frame(t))
+                    .desired_width(320.0)
+                    .hint_text("/ip4/203.0.113.5/tcp/41000 or /dns4/example.net/tcp/41000"),
+            );
+            ui.label(
+                RichText::new(
+                    "a friend outside your network dials this. forward TCP 41000 on the router and put the public IP or DNS name here. this router has no UPnP or NAT-PMP, so the forward is manual.",
+                )
+                .size(9.0)
+                .color(t.faint),
             );
             row_divider(ui, t);
 
@@ -4501,6 +4771,22 @@ fn setup_step_content(
             );
             row_divider(ui, t);
 
+            settings_label(ui, "relay address", Some("optional"), t);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.network_relay)
+                    .frame(field_frame(t))
+                    .desired_width(320.0)
+                    .hint_text("/ip4/<relay>/tcp/4001/p2p/<peer id>"),
+            );
+            ui.label(
+                RichText::new(
+                    "the daemon can reserve a circuit on a relay. ovvc does not run a relay service, so leave this empty unless you have one.",
+                )
+                .size(9.0)
+                .color(t.faint),
+            );
+            row_divider(ui, t);
+
             settings_label(ui, "mDNS", Some("off"), t);
             ui.checkbox(&mut state.wizard_mdns, "local discovery");
             row_divider(ui, t);
@@ -4508,7 +4794,11 @@ fn setup_step_content(
             settings_label(ui, "relay only", None, t);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("[ not implemented ]").size(11.0).color(t.muted));
-                ui.label(RichText::new("no relay service exists yet").size(9.0).color(t.faint));
+                ui.label(
+                    RichText::new("a relay address is used when set; forcing every link through it is not built")
+                        .size(9.0)
+                        .color(t.faint),
+                );
             });
             row_divider(ui, t);
 
@@ -4564,8 +4854,26 @@ fn setup_step_content(
             } else {
                 state.wizard_name.trim().to_string()
             };
+            let commune = match state.wizard_commune {
+                WizardCommune::Create => {
+                    let name = state.wizard_commune_name.trim();
+                    if name.is_empty() {
+                        "(no commune name)".to_string()
+                    } else {
+                        format!("create {name}")
+                    }
+                }
+                WizardCommune::Join => {
+                    if state.wizard_join_code.trim().is_empty() {
+                        "(no invite pasted)".to_string()
+                    } else {
+                        "join a friend's commune".to_string()
+                    }
+                }
+            };
             for (label, value) in [
                 ("identity", name),
+                ("commune", commune),
                 (
                     "avatar",
                     if state.wizard_avatar_initials {
@@ -4617,7 +4925,7 @@ fn setup_step_content(
             );
             ui.label(
                 RichText::new(
-                    "finish is enabled when the required identity step is complete.",
+                    "finish is enabled when the identity and commune steps are complete.",
                 )
                 .size(9.0)
                 .color(t.faint),
@@ -4655,7 +4963,7 @@ fn draw_setup_page(
             ui.horizontal_centered(|ui| {
                 ui.label(RichText::new("setup").size(14.0).strong().color(t.bright));
                 ui.label(
-                    RichText::new(format!("{} / 7", step.index()))
+                    RichText::new(format!("{} / 8", step.index()))
                         .size(11.0)
                         .color(t.muted),
                 );
@@ -4700,7 +5008,8 @@ fn draw_setup_page(
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if step == WizardStep::Review {
-                        let can_finish = !state.wizard_name.trim().is_empty();
+                        let can_finish = state.wizard_step_valid(WizardStep::Identity)
+                            && state.wizard_step_valid(WizardStep::Commune);
                         if ui
                             .add_enabled(can_finish, egui::Button::new("[ finish ]"))
                             .clicked()
@@ -4717,8 +5026,7 @@ fn draw_setup_page(
                             actions.push(Action::FinishWizard);
                         }
                     } else {
-                        let can_next = step != WizardStep::Identity
-                            || !state.wizard_name.trim().is_empty();
+                        let can_next = state.wizard_step_valid(step);
                         if ui
                             .add_enabled(can_next, egui::Button::new("[ next ]"))
                             .clicked()
