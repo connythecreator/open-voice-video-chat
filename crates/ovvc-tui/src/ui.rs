@@ -105,21 +105,17 @@ fn draw_chat(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
-    let left = Line::from(vec![
-        Span::styled(
-            " ovvc",
-            Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" // ", Style::new().fg(t.faint)),
-        Span::styled(
-            if app.daemon_online {
-                "daemon:online"
-            } else {
-                "daemon:offline"
-            },
-            Style::new().fg(if app.daemon_online { t.green } else { t.red }),
-        ),
-    ]);
+    // A healthy daemon needs no badge. Only an unavailable one is named, so
+    // the bar does not spend space stating that things are working.
+    let mut left_spans = vec![Span::styled(
+        " ovvc",
+        Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
+    )];
+    if !app.daemon_online {
+        left_spans.push(Span::styled(" // ", Style::new().fg(t.faint)));
+        left_spans.push(Span::styled("daemon:offline", Style::new().fg(t.red)));
+    }
+    let left = Line::from(left_spans);
     let right = Line::from(vec![
         Span::styled(
             "[members]",
@@ -596,7 +592,7 @@ fn message_lines(app: &App, width: usize) -> Rendered {
     {
         lines.push(Line::from(Span::styled(
             format!(
-                "  -- {} channel: no {} UI yet, text below is still signed and stored --",
+                "  -- {} channel: no {} UI yet --",
                 channel.kind.label(),
                 if channel.kind == ovvc_client::ChannelKind::Voice {
                     "call"
@@ -936,12 +932,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
         },
         None => (" commune:- ".to_string(), t.faint),
     };
-    let mut left_spans = vec![Span::styled(
-        " online ",
-        Style::new().fg(if app.daemon_online { t.green } else { t.red }),
-    )];
-    // The spinner sits next to the online indicator, where a narrow terminal
-    // cannot clip it behind the commune and channel prefix.
+    let mut left_spans = Vec::new();
+    // A busy state (connecting, loading, syncing) is the only status prefix
+    // the bar needs; a healthy daemon has no separate online word.
     let spinner_label = if app.connecting {
         Some("connecting")
     } else if app.history_loading {
@@ -952,12 +945,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
         None
     };
     if let Some(label) = spinner_label {
-        left_spans.push(Span::styled("|", Style::new().fg(t.border)));
         left_spans.push(Span::raw(" "));
         left_spans.extend(crate::spinner::bracket(t, &app.spinner));
         left_spans.push(Span::styled(format!(" {label} "), muted(t)));
+        left_spans.push(Span::styled("|", Style::new().fg(t.border)));
     }
-    left_spans.push(Span::styled("|", Style::new().fg(t.border)));
     left_spans.push(Span::styled(place, Style::new().fg(place_color)));
     left_spans.push(Span::styled("|", Style::new().fg(t.border)));
     left_spans.push(Span::styled(
@@ -1857,8 +1849,8 @@ mod tests {
             "members panel missing from {screen:?}"
         );
         assert!(
-            screen.contains("daemon:online"),
-            "top bar missing from {screen:?}"
+            !screen.contains("daemon:online"),
+            "a healthy daemon should not draw an online badge: {screen:?}"
         );
     }
 

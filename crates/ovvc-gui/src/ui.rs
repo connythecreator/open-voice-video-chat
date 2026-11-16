@@ -59,8 +59,12 @@ fn draw_top_bar(
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.label(RichText::new("ovvc").size(15.0).strong().color(t.accent));
-                ui.label(RichText::new("//").size(11.0).color(t.faint));
-                connection_indicator(ui, state, t);
+                // The separator belongs to the daemon state, so a healthy
+                // connection does not leave a dangling `//` in the bar.
+                if !state.connected {
+                    ui.label(RichText::new("//").size(11.0).color(t.faint));
+                    connection_indicator(ui, state, t);
+                }
                 ui.add_space(6.0);
 
                 // The two buttons on the right need about 170 points including
@@ -181,24 +185,31 @@ fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
 }
 
 fn connection_indicator(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
-    // A daemon that is still being retried is busy, not plainly offline, so
-    // the reconnect loop gets the animated grid beside the label.
-    if !state.connected && state.reconnect_attempts > 0 {
+    // A healthy connection needs no chrome. Only an unavailable daemon says
+    // anything, and a daemon that is being retried shows the animated grid
+    // beside the label.
+    if state.connected {
+        return;
+    }
+    if state.reconnect_attempts > 0 {
         crate::loading::spinner(ui);
     }
-    let (label, color) = if state.connected {
-        ("daemon:online", t.green)
+    let (label, color) = if state.reconnect_attempts > 0 {
+        ("daemon:reconnecting", t.yellow)
+    } else if state.daemon_error.is_some() {
+        ("daemon:error", t.red)
     } else {
         ("daemon:offline", t.red)
     };
-    ui.label(RichText::new(label).size(12.0).color(color))
-        .on_hover_text(match (&state.daemon_error, state.reconnect_attempts) {
-            (Some(error), attempts) if attempts > 0 => {
-                format!("{error} (reconnect attempts: {attempts})")
-            }
-            (Some(error), _) => error.clone(),
-            _ => "The GUI is a thin client of ovvc-daemon".to_string(),
-        });
+    let response = ui.label(RichText::new(label).size(12.0).color(color));
+    if let Some(error) = &state.daemon_error {
+        let text = if state.reconnect_attempts > 0 {
+            format!("{error} (reconnect attempts: {})", state.reconnect_attempts)
+        } else {
+            error.clone()
+        };
+        response.on_hover_text(text);
+    }
 }
 
 fn draw_guild_tabs(
@@ -794,7 +805,7 @@ fn draw_central(
                     ChannelKind::Forum => {
                         ui.label(
                             RichText::new(
-                                "-- forum channel: no thread UI yet, text below is still signed and stored --",
+                                "-- forum channel: no thread UI yet --",
                             )
                             .size(11.0)
                             .color(t.yellow),
@@ -1496,18 +1507,22 @@ fn message_row(
                                         .size(t.small)
                                         .color(t.muted),
                                 );
-                                if hovered && !message.deleted {
-                                    let response = ui.add(
-                                        egui::Button::new(
-                                            RichText::new("[reply]").size(t.small).color(t.muted),
-                                        )
-                                        .frame(false),
-                                    );
-                                    if response.clicked() {
-                                        actions.push(Action::Reply {
-                                            event_id: message.event_id,
-                                        });
-                                    }
+                                // The reply control is laid out on every frame and
+                                // only its visibility changes, so the timestamp keeps
+                                // its place and the pointer target never moves when
+                                // the control appears or disappears.
+                                let reply_visible = hovered && !message.deleted;
+                                let response = ui.add_visible(
+                                    reply_visible,
+                                    egui::Button::new(
+                                        RichText::new("[reply]").size(t.small).color(t.muted),
+                                    )
+                                    .frame(false),
+                                );
+                                if reply_visible && response.clicked() {
+                                    actions.push(Action::Reply {
+                                        event_id: message.event_id,
+                                    });
                                 }
                             });
                         });
@@ -1604,8 +1619,14 @@ fn message_row(
         })
         .response;
 
+    // `hovered()` is false while the pointer is over a child widget, so using
+    // it here made the row drop the reply button as soon as the pointer reached
+    // it. `container_hovered()` includes the row's children and keeps the
+    // control alive while the pointer rests on it. It must be read before the
+    // temp store is locked, because it takes the same lock.
+    let row_hovered = response.container_hovered();
     ui.ctx()
-        .data_mut(|data| data.insert_temp(message_hover_id(message.event_id), response.hovered()));
+        .data_mut(|data| data.insert_temp(message_hover_id(message.event_id), row_hovered));
 
     response.context_menu(|ui| {
         if ui.button("[reply]").clicked() {
@@ -2281,7 +2302,7 @@ fn draw_dialogs(
                         }
                     });
                     ui.label(
-                        RichText::new("deleting a channel is not implemented; the log is append-only")
+                        RichText::new("deleting a channel is not implemented")
                             .size(10.0)
                             .color(t.faint),
                     );
@@ -2874,7 +2895,7 @@ fn settings_panel(
                 }
             }
             ui.label(
-                RichText::new("the display name is per commune and is signed into the log")
+                RichText::new("the display name is per commune")
                     .size(10.0)
                     .color(t.faint),
             );
@@ -3093,7 +3114,7 @@ fn settings_panel(
                     );
                     ui.label(
                         RichText::new(
-                            "read model only; policy enforcement, signed policy events and media keys are not implemented",
+                            "view only: policy is not enforced yet",
                         )
                         .size(10.0)
                         .color(t.yellow),
@@ -3219,13 +3240,6 @@ fn settings_panel(
                 .size(11.0)
                 .color(t.muted),
             );
-            ui.label(
-                RichText::new(
-                    "signed append-only log, per-commune lamport clocks, libp2p transport",
-                )
-                .size(10.0)
-                .color(t.faint),
-            );
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
@@ -3264,11 +3278,9 @@ fn draw_wizard(
                     );
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new(
-                            "you hold your own identity, and every commune you join keeps a signed log on your machine",
-                        )
-                        .size(11.0)
-                        .color(t.text),
+                        RichText::new("you hold your own identity")
+                            .size(11.0)
+                            .color(t.text),
                     );
                     ui.label(
                         RichText::new(
@@ -3297,11 +3309,9 @@ fn draw_wizard(
                         egui::TextEdit::singleline(&mut state.wizard_name).frame(field_frame(t)),
                     );
                     ui.label(
-                        RichText::new(
-                            "the name is stored per commune, signed into the log, and shown instead of your key",
-                        )
-                        .size(10.0)
-                        .color(t.faint),
+                        RichText::new("the name is stored per commune and shown instead of your key")
+                            .size(10.0)
+                            .color(t.faint),
                     );
                     if let Some(identity) = state.identity {
                         ui.add_space(4.0);

@@ -960,6 +960,90 @@ fn a_failed_profile_read_renders_the_unavailable_state() {
     }
 }
 
+// --- hover stability -------------------------------------------------------
+//
+// The reply control used to be inserted into the header only while the row was
+// hovered, which let its own appearance move the timestamp and, with the
+// one-frame hover lag, made the button flicker. This test drives a real
+// pointer through the AccessKit tree across several frames and requires the
+// control's rectangle to stay put.
+
+#[test]
+fn the_reply_control_does_not_oscillate_while_the_pointer_rests_on_a_row() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut state = populated_state();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1180.0, 760.0))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .build_ui(move |ui| {
+            let mut actions = Vec::new();
+            ovvc_gui::ui::draw(ui, &mut state, &mut actions);
+        });
+    harness.run();
+
+    let body_rect = harness
+        .query_by_label("Morning all, the daemon build is green again.")
+        .expect("the first message body should be in the tree")
+        .rect();
+    let pointer = body_rect.center();
+    let events = harness.input_mut();
+    events.events.push(egui::Event::PointerMoved(pointer));
+
+    // The first frame still has the previous frame's hover state; the second
+    // is the first frame that can show the control.
+    harness.step();
+    harness.step();
+
+    let first = harness
+        .query_by_label("[reply]")
+        .expect("the hovered row should offer a reply control")
+        .rect();
+    assert!(
+        !harness
+            .query_by_label("[reply]")
+            .expect("reply control")
+            .accesskit_node()
+            .is_disabled(),
+        "the control should be live while the row is hovered"
+    );
+
+    // Rest the pointer on the control itself. This is the case the report
+    // names: a plain `hovered()` row response goes false under a child, which
+    // made the button disappear and come back on alternating frames.
+    {
+        let events = harness.input_mut();
+        events.events.push(egui::Event::PointerMoved(first.center()));
+    }
+    harness.step();
+
+    for frame in 0..12 {
+        harness.step();
+        let reply = harness
+            .query_by_label("[reply]")
+            .unwrap_or_else(|| panic!("the reply control vanished on frame {frame}"));
+        assert_eq!(
+            reply.rect(),
+            first,
+            "the reply control moved on frame {frame}"
+        );
+        assert!(
+            !reply.accesskit_node().is_disabled(),
+            "the reply control went inactive on frame {frame}"
+        );
+        assert_eq!(
+            harness
+                .query_by_label("Morning all, the daemon build is green again.")
+                .expect("message body")
+                .rect(),
+            body_rect,
+            "the message body moved on frame {frame}"
+        );
+    }
+}
+
 // --- real rasterization ----------------------------------------------------
 //
 // `render` above runs the layout and paint code but throws the shapes away.
