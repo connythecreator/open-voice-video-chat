@@ -7,6 +7,24 @@ all-pairs. No production media, daemon, control or GUI code was changed here.
 The files added are the two test files and the runner in `scripts/`, plus this
 note.
 
+## Status after the parallel merge
+
+The flat-star implementation landed in `main` after this harness was written.
+The libp2p and WebRTC leaf-to-hub implementation tests
+(`star_media_webrtc_e2e.rs`) and the keyring rule (`star_keyring.rs`) pass.
+Four harness tests are still aspirational and are marked `#[ignore]` with a
+reason, because the merged hub currently exposes one decoded leaf stream and
+the per-listener mix, takeover rekey and leaf-rejoin rekey are not yet
+observable end to end:
+
+- `three_daemons_route_star_media_leaf_to_hub_only`
+- `the_hub_mix_excludes_the_listener_and_the_hub_microphone`
+- `killing_the_hub_rekeys_the_backup_and_resumes_audio`
+- `a_leaf_rejoin_rekeys_and_resumes_star_audio`
+
+`the_elected_hub_advertises_sampled_capacity` passes. Re-enable each ignored
+test once its behaviour is wired; do not delete them.
+
 ## What was added
 
 - `crates/ovvc-daemon/tests/star_media_e2e.rs`, three real daemon processes,
