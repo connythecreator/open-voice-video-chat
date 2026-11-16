@@ -522,6 +522,7 @@ impl SettingsTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WizardStep {
     Identity,
+    Commune,
     Profile,
     Theme,
     VoiceVideo,
@@ -531,8 +532,9 @@ pub enum WizardStep {
 }
 
 impl WizardStep {
-    pub const ALL: [WizardStep; 7] = [
+    pub const ALL: [WizardStep; 8] = [
         WizardStep::Identity,
+        WizardStep::Commune,
         WizardStep::Profile,
         WizardStep::Theme,
         WizardStep::VoiceVideo,
@@ -544,6 +546,7 @@ impl WizardStep {
     pub const fn label(self) -> &'static str {
         match self {
             WizardStep::Identity => "identity",
+            WizardStep::Commune => "commune",
             WizardStep::Profile => "avatar and bio",
             WizardStep::Theme => "theme",
             WizardStep::VoiceVideo => "voice and video",
@@ -556,33 +559,54 @@ impl WizardStep {
     pub const fn index(self) -> usize {
         match self {
             WizardStep::Identity => 1,
-            WizardStep::Profile => 2,
-            WizardStep::Theme => 3,
-            WizardStep::VoiceVideo => 4,
-            WizardStep::Network => 5,
-            WizardStep::Plugins => 6,
-            WizardStep::Review => 7,
+            WizardStep::Commune => 2,
+            WizardStep::Profile => 3,
+            WizardStep::Theme => 4,
+            WizardStep::VoiceVideo => 5,
+            WizardStep::Network => 6,
+            WizardStep::Plugins => 7,
+            WizardStep::Review => 8,
         }
     }
 
     pub const fn from_index(index: usize) -> Self {
         match index {
             1 => WizardStep::Identity,
-            2 => WizardStep::Profile,
-            3 => WizardStep::Theme,
-            4 => WizardStep::VoiceVideo,
-            5 => WizardStep::Network,
-            6 => WizardStep::Plugins,
+            2 => WizardStep::Commune,
+            3 => WizardStep::Profile,
+            4 => WizardStep::Theme,
+            5 => WizardStep::VoiceVideo,
+            6 => WizardStep::Network,
+            7 => WizardStep::Plugins,
             _ => WizardStep::Review,
         }
     }
 
     pub fn next(self) -> Self {
-        Self::from_index((self.index() + 1).min(7))
+        Self::from_index((self.index() + 1).min(8))
     }
 
     pub fn previous(self) -> Self {
         Self::from_index(self.index().saturating_sub(1).max(1))
+    }
+}
+
+/// What the setup flow does about the first commune: start one here, or join
+/// one a friend already runs. It is the only step that changes what the
+/// daemon creates, so it is asked once and never guessed in the background.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WizardCommune {
+    #[default]
+    Create,
+    Join,
+}
+
+impl WizardCommune {
+    pub const fn label(self) -> &'static str {
+        match self {
+            WizardCommune::Create => "start a commune",
+            WizardCommune::Join => "join a friend",
+        }
     }
 }
 
@@ -784,6 +808,14 @@ pub struct AppState {
     /// so several addresses can be entered without extra widgets.
     pub network_listen: String,
     pub network_dial: String,
+    /// The relay a node reserves a circuit on, if the person runs one. The
+    /// daemon supports a relay; ovvc itself ships no relay service, so this
+    /// stays empty unless the address is real.
+    pub network_relay: String,
+    /// The address a friend outside this network dials. The daemon reports
+    /// wildcard and LAN listeners, not the router's public address, so the
+    /// person enters the forwarded address here and it is put into invites.
+    pub network_public: String,
 
     pub composer: String,
     pub reply_to: Option<(EventId, AuthorId, String)>,
@@ -877,6 +909,10 @@ pub struct AppState {
     pub wizard_step: Option<WizardStep>,
     pub wizard_name: String,
     pub wizard_pronouns: String,
+    /// Start a commune here or join the one a friend already invited us to.
+    pub wizard_commune: WizardCommune,
+    pub wizard_commune_name: String,
+    pub wizard_join_code: String,
     /// `None` until the user chooses a theme; the flow does not preselect one.
     pub wizard_theme_index: Option<usize>,
     /// `true` when the avatar step falls back to initials.
@@ -969,11 +1005,62 @@ impl AppState {
         else {
             return false;
         };
-        connection
+        let public = self.network_public.trim();
+        let public_ok = !public.is_empty() && public.starts_with('/') && !is_private_listener(public);
+        public_ok
+            || connection
+                .external_addresses
+                .iter()
+                .chain(connection.listen_addresses.iter())
+                .any(|address| !is_private_listener(address))
+    }
+
+    /// Dialable addresses to put in an invite, best first.
+    ///
+    /// The explicit public or DNS address comes first, because the daemon only
+    /// knows this machine's listeners and never the router's forwarded
+    /// address. With it empty, the daemon's external and non-wildcard listen
+    /// addresses are used, which covers a friend on the same network.
+    pub fn invite_addresses(&self) -> Vec<String> {
+        let mut addresses = Vec::new();
+        let peer = self
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.peer_id.clone())
+            .unwrap_or_default();
+        let public = self.network_public.trim();
+        if !public.is_empty() && public.starts_with('/') && !is_private_listener(public) {
+            push_unique(&mut addresses, with_peer(public, &peer));
+        }
+        let Some(connection) = &self.connection else {
+            return addresses;
+        };
+        for address in connection
             .external_addresses
             .iter()
             .chain(connection.listen_addresses.iter())
-            .any(|address| !address.contains("/ip4/0.0.0.0/") && !address.contains("/ip6/::/"))
+        {
+            // A wildcard or loopback listener is not reachable from another
+            // machine, and putting it in the invite only makes the joiner dial
+            // its own loopback before the real address.
+            if is_private_listener(address) {
+                continue;
+            }
+            push_unique(&mut addresses, with_peer(address, &peer));
+        }
+        addresses
+    }
+
+    /// Whether a setup step has everything it needs before the flow moves on.
+    pub fn wizard_step_valid(&self, step: WizardStep) -> bool {
+        match step {
+            WizardStep::Identity => !self.wizard_name.trim().is_empty(),
+            WizardStep::Commune => match self.wizard_commune {
+                WizardCommune::Create => !self.wizard_commune_name.trim().is_empty(),
+                WizardCommune::Join => !self.wizard_join_code.trim().is_empty(),
+            },
+            _ => true,
+        }
     }
 
     /// Connected peers as reported by the daemon for the selected guild.
@@ -2697,6 +2784,25 @@ fn push_unique(list: &mut Vec<String>, value: String) {
     }
 }
 
+/// Whether an address is a wildcard or loopback listener: fine to bind, but
+/// meaningless to a peer on another machine, so it is left out of an invite.
+fn is_private_listener(address: &str) -> bool {
+    address.contains("/ip4/0.0.0.0/")
+        || address.contains("/ip6/::/")
+        || address.contains("/ip4/127.")
+        || address.contains("/ip6/::1/")
+}
+
+/// Attach the local peer id to a plain address so a joiner knows who to dial.
+/// An address that already names a peer is left alone.
+fn with_peer(address: &str, peer: &str) -> String {
+    if address.contains("/p2p/") || peer.is_empty() {
+        address.to_string()
+    } else {
+        format!("{address}/p2p/{peer}")
+    }
+}
+
 /// Authors the state has seen anywhere, for tests and small summaries.
 pub fn known_authors(messages: &[MessageView]) -> HashSet<AuthorId> {
     messages.iter().map(|message| message.author).collect()
@@ -3642,6 +3748,61 @@ mod tests {
         let problem = address_problem("192.168.1.5:41000").expect("a problem");
         assert!(problem.contains("192.168.1.5:41000"));
         assert!(address_problem("/ip4/0.0.0.0/tcp/41000 nonsense").is_some());
+    }
+
+    #[test]
+    fn the_public_address_leads_the_invite_and_wildcards_are_dropped() {
+        let mut state = AppState::new();
+        let guild = GuildId([3; 32]);
+        state.selected_guild = Some(guild);
+        state.connection = Some(ovvc_ipc::ConnectionStateDto {
+            guild_id: guild,
+            connected: true,
+            peer_id: Some("12D3KooExample".to_string()),
+            listen_addresses: vec![
+                "/ip4/0.0.0.0/tcp/41000".to_string(),
+                "/ip4/127.0.0.1/tcp/41000".to_string(),
+                "/ip4/192.168.1.5/tcp/41000".to_string(),
+            ],
+            external_addresses: vec!["/ip4/198.51.100.2/tcp/41000".to_string()],
+            peers: Vec::new(),
+        });
+        assert!(state.can_invite(guild));
+        assert_eq!(
+            state.invite_addresses(),
+            vec![
+                "/ip4/198.51.100.2/tcp/41000/p2p/12D3KooExample",
+                "/ip4/192.168.1.5/tcp/41000/p2p/12D3KooExample",
+            ]
+        );
+
+        // A router with no UPnP/NAT-PMP cannot be discovered, so the person
+        // supplies the forwarded address. It goes first, because it is the one
+        // a friend outside the network can dial.
+        state.network_public = "/dns4/example.net/tcp/41000".to_string();
+        assert_eq!(
+            state.invite_addresses().first().map(String::as_str),
+            Some("/dns4/example.net/tcp/41000/p2p/12D3KooExample")
+        );
+    }
+
+    #[test]
+    fn the_setup_flow_requires_a_display_name_and_a_commune_choice() {
+        let mut state = AppState::new();
+        assert!(!state.wizard_step_valid(WizardStep::Identity));
+        state.wizard_name = "Conleth".to_string();
+        assert!(state.wizard_step_valid(WizardStep::Identity));
+        assert!(!state.wizard_step_valid(WizardStep::Commune));
+
+        state.wizard_commune = WizardCommune::Create;
+        assert!(!state.wizard_step_valid(WizardStep::Commune));
+        state.wizard_commune_name = "late night devs".to_string();
+        assert!(state.wizard_step_valid(WizardStep::Commune));
+
+        state.wizard_commune = WizardCommune::Join;
+        assert!(!state.wizard_step_valid(WizardStep::Commune));
+        state.wizard_join_code = "ovvc://invite".to_string();
+        assert!(state.wizard_step_valid(WizardStep::Commune));
     }
 
     // --- profiles and direct messages -------------------------------------

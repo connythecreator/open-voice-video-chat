@@ -23,7 +23,8 @@ use ovvc_core::{
     EventKind, GuildId, GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
 };
 use ovvc_gui::state::{
-    Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardStep,
+    Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardCommune,
+    WizardStep,
 };
 use ovvc_ipc::{ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit, VoiceAudioStats};
 use ovvc_media::{CallId, ProfileSet, VoiceMember};
@@ -501,6 +502,28 @@ fn harness_with(state: AppState, size: [f32; 2]) -> egui_kittest::Harness<'stati
         )
 }
 
+/// Every AccessKit label and value in the frame, the same text an assistive
+/// technology reads and the fuzz harness asserts on.
+fn visible_texts(harness: &egui_kittest::Harness<'_, AppState>) -> Vec<String> {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut texts = Vec::new();
+    for node in harness.query_all_by(|_node| true) {
+        let access = node.accesskit_node();
+        if let Some(label) = access.label()
+            && !label.is_empty()
+        {
+            texts.push(label);
+        }
+        if let Some(value) = access.value()
+            && !value.is_empty()
+        {
+            texts.push(value);
+        }
+    }
+    texts
+}
+
 #[test]
 fn the_current_user_card_owns_identity_and_the_members_toggle() {
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -644,6 +667,155 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
             preset.label()
         );
     }
+}
+
+#[test]
+fn setup_creates_or_joins_a_commune_without_the_cli() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut state = populated_state();
+    state.wizard_step = Some(WizardStep::Commune);
+    state.wizard_name = "Conleth".to_string();
+    state.wizard_commune = WizardCommune::Create;
+    state.wizard_commune_name.clear();
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+
+    // The commune step is required: neither an empty name nor an empty invite
+    // may move the flow forward.
+    assert!(
+        harness
+            .query_by_label("[ next ]")
+            .expect("next")
+            .accesskit_node()
+            .is_disabled(),
+        "next must wait for a commune name"
+    );
+    harness.state_mut().wizard_commune_name = "late night devs".to_string();
+    harness.run();
+    assert!(
+        !harness
+            .query_by_label("[ next ]")
+            .expect("next")
+            .accesskit_node()
+            .is_disabled(),
+        "a commune name should enable next"
+    );
+
+    // The join path asks for a pasted invite instead.
+    harness.state_mut().wizard_commune = WizardCommune::Join;
+    harness.state_mut().wizard_join_code.clear();
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("[ next ]")
+            .expect("next")
+            .accesskit_node()
+            .is_disabled(),
+        "the join path must wait for an invite"
+    );
+    harness.state_mut().wizard_join_code = "ovvc://invite".to_string();
+    harness.run();
+    assert!(
+        !harness
+            .query_by_label("[ next ]")
+            .expect("next")
+            .accesskit_node()
+            .is_disabled(),
+        "a pasted invite should enable next"
+    );
+
+    // Finish is only live when the identity and commune steps are complete.
+    harness.state_mut().wizard_step = Some(WizardStep::Review);
+    harness.state_mut().wizard_commune_name.clear();
+    harness.state_mut().wizard_commune = WizardCommune::Create;
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("[ finish ]")
+            .expect("finish")
+            .accesskit_node()
+            .is_disabled(),
+        "finish must not run while the commune step is incomplete"
+    );
+    harness.state_mut().wizard_commune_name = "late night devs".to_string();
+    harness.run();
+    assert!(
+        !harness
+            .query_by_label("[ finish ]")
+            .expect("finish")
+            .accesskit_node()
+            .is_disabled(),
+        "a complete identity and commune should enable finish"
+    );
+}
+
+#[test]
+fn network_settings_expose_the_fixed_port_public_address_and_relay() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut state = populated_state();
+    state.screen = ScreenView::Settings;
+    state.settings_tab = SettingsTab::Network;
+    state.detail_level = DetailLevel::Advanced;
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+
+    for label in [
+        "listen address",
+        "public invite address",
+        "relay address",
+        "invite a friend",
+    ] {
+        assert!(
+            harness.query_by_label(label).is_some(),
+            "network settings should show {label}"
+        );
+    }
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("TCP 41000")),
+        "the fixed listen port should be explained: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("UPnP")),
+        "the router limitation should be explained: {texts:?}"
+    );
+}
+
+#[test]
+fn the_invite_dialog_names_the_address_and_the_join_path() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut state = populated_state();
+    state.dialog = Dialog::Invite;
+    state.invite_code.clear();
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+
+    let texts = visible_texts(&harness);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("this code is the whole invitation")),
+        "invite copy should say what the code is: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("/ip4/203.0.113.7/udp/4001/quic-v1")),
+        "invite should list the address it will carry: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("forward TCP 41000")),
+        "invite should explain the remote path: {texts:?}"
+    );
+    assert!(
+        harness.query_by_label("[ join a friend instead ]").is_some(),
+        "invite should offer the join path"
+    );
 }
 
 #[test]
