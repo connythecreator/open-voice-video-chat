@@ -196,8 +196,8 @@ fn gui_drives_a_real_daemon_from_connect_to_shutdown() {
     let guild_id = state.selected_guild.expect("guild");
 
     bridge.send(
-        Op::ListChannels { guild_id },
-        RequestTag::Channels(guild_id),
+        Op::ChannelTree { guild_id },
+        RequestTag::ChannelTree(guild_id),
     );
     bridge.send(Op::ListMembers { guild_id }, RequestTag::Members(guild_id));
     bridge.send(
@@ -213,14 +213,16 @@ fn gui_drives_a_real_daemon_from_connect_to_shutdown() {
     let channel_id = state.selected_channel.expect("channel");
 
     bridge.send(
-        Op::History {
+        Op::HistoryBefore {
             guild_id,
             channel_id,
+            cursor: None,
             limit: 200,
         },
-        RequestTag::History {
+        RequestTag::HistoryBefore {
             guild_id,
             channel_id,
+            cursor: None,
         },
     );
     bridge.send(
@@ -501,7 +503,7 @@ fn an_idle_gui_keeps_its_presence_lease_alive() {
             guild_id,
             session_id,
         },
-        RequestTag::Control {
+        RequestTag::JoinControl {
             guild_id,
             session_id,
         },
@@ -597,7 +599,7 @@ fn a_silent_member_is_expired_after_two_lease_windows() {
             guild_id,
             session_id,
         },
-        RequestTag::Control {
+        RequestTag::JoinControl {
             guild_id,
             session_id,
         },
@@ -734,8 +736,8 @@ fn gui_reconnects_after_the_daemon_is_killed_and_restarted() {
     );
     let guild_id = state.selected_guild.expect("guild");
     bridge.send(
-        Op::ListChannels { guild_id },
-        RequestTag::Channels(guild_id),
+        Op::ChannelTree { guild_id },
+        RequestTag::ChannelTree(guild_id),
     );
     assert!(
         pump(&mut bridge, &mut state, BUDGET, |state| {
@@ -788,14 +790,16 @@ fn gui_reconnects_after_the_daemon_is_killed_and_restarted() {
     state.messages.clear();
     state.loaded_channel = None;
     bridge.send(
-        Op::History {
+        Op::HistoryBefore {
             guild_id,
             channel_id,
+            cursor: None,
             limit: 200,
         },
-        RequestTag::History {
+        RequestTag::HistoryBefore {
             guild_id,
             channel_id,
+            cursor: None,
         },
     );
     assert!(
@@ -1313,8 +1317,8 @@ fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
     }));
     let guild_id = state.selected_guild.expect("guild");
     bridge.send(
-        Op::ListChannels { guild_id },
-        RequestTag::Channels(guild_id),
+        Op::ChannelTree { guild_id },
+        RequestTag::ChannelTree(guild_id),
     );
     assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
         state.selected_channel.is_some()
