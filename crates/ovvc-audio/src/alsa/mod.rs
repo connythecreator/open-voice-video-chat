@@ -7,7 +7,7 @@ use std::os::raw::{c_int, c_uint, c_ulong, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
 
-use crate::backend::{AudioBackend, BackendStats, EngineConfig};
+use crate::backend::{AudioBackend, AudioDevice, BackendStats, DeviceDirection, EngineConfig};
 use crate::{AudioError, Result};
 use loader::{
     ACCESS_RW_INTERLEAVED, AlsaLib, FORMAT_S16_LE, PCM_NONBLOCK, PcmHandle, STREAM_CAPTURE,
@@ -26,7 +26,6 @@ const READ_BUDGET: Duration = Duration::from_millis(200);
 /// The library is loaded on `start`, so the binary starts without
 /// `libasound.so.2` and this backend reports the loader error instead.
 pub(crate) struct AlsaBackend {
-    device: CString,
     library: Option<AlsaLib>,
     capture: PcmHandle,
     playback: PcmHandle,
@@ -38,15 +37,7 @@ pub(crate) struct AlsaBackend {
 
 impl AlsaBackend {
     pub(crate) fn new() -> Self {
-        Self::with_device("default").expect("default is a valid device name")
-    }
-
-    pub(crate) fn with_device(device: &str) -> Result<Self> {
-        let device = CString::new(device).map_err(|_| {
-            AudioError::Backend("the ALSA device name contains a NUL byte".to_string())
-        })?;
-        Ok(Self {
-            device,
+        Self {
             library: None,
             capture: ptr::null_mut(),
             playback: ptr::null_mut(),
@@ -54,14 +45,13 @@ impl AlsaBackend {
             stats: BackendStats::default(),
             latency_ms: 0,
             capture_paused: false,
-        })
+        }
     }
 
-    fn open(&self, library: &AlsaLib, stream: c_int) -> Result<PcmHandle> {
+    fn open(&self, library: &AlsaLib, device: &CString, stream: c_int) -> Result<PcmHandle> {
         let mut handle = ptr::null_mut();
         // SAFETY: `device` is NUL-terminated and the out pointer is valid.
-        let code =
-            unsafe { (library.open)(&mut handle, self.device.as_ptr(), stream, PCM_NONBLOCK) };
+        let code = unsafe { (library.open)(&mut handle, device.as_ptr(), stream, PCM_NONBLOCK) };
         if code < 0 {
             return Err(backend_error(library, "open", code));
         }
@@ -158,13 +148,106 @@ impl Drop for ParamsGuard<'_> {
     }
 }
 
+/// Every PCM name `libasound` reports, with its description and direction.
+pub(crate) fn list_devices() -> Result<Vec<AudioDevice>> {
+    let library = AlsaLib::load()?;
+    let mut hints: *mut *mut c_void = ptr::null_mut();
+    let interface = c"pcm";
+    let code = unsafe { (library.device_name_hint)(-1, interface.as_ptr(), &mut hints) };
+    if code < 0 {
+        return Err(backend_error(&library, "list devices", code));
+    }
+    if hints.is_null() {
+        return Ok(Vec::new());
+    }
+    let guard = HintsGuard {
+        library: &library,
+        hints,
+    };
+    let mut devices = Vec::new();
+    let mut index = 0;
+    loop {
+        let hint = unsafe { *guard.hints.add(index) };
+        if hint.is_null() {
+            break;
+        }
+        index += 1;
+        let Some(name) = hint_string(&library, hint, "NAME") else {
+            continue;
+        };
+        let name = name.trim().to_string();
+        // `default` follows the sound server. `plughw` is the user-facing
+        // hardware name that accepts our mono 48 kHz format on every device;
+        // dmix, dsnoop, hw, front and the surround aliases are duplicates or
+        // cannot convert, so they stay out of the picker.
+        if name != "default" && !name.starts_with("plughw:") {
+            continue;
+        }
+        let description = hint_string(&library, hint, "DESC").unwrap_or_default();
+        let description = description
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let direction = match hint_string(&library, hint, "IOID").as_deref() {
+            Some("Input") => DeviceDirection::Input,
+            Some("Output") => DeviceDirection::Output,
+            _ => DeviceDirection::Both,
+        };
+        devices.push(AudioDevice {
+            name,
+            description,
+            direction,
+        });
+    }
+    drop(guard);
+    devices.sort_by(|left, right| {
+        (left.name != "default", &left.name).cmp(&(right.name != "default", &right.name))
+    });
+    devices.dedup_by(|left, right| left.name == right.name && left.direction == right.direction);
+    Ok(devices)
+}
+
+struct HintsGuard<'a> {
+    library: &'a AlsaLib,
+    hints: *mut *mut c_void,
+}
+
+impl Drop for HintsGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the hints came from `device_name_hint` and are freed once.
+        unsafe { (self.library.device_name_free_hint)(self.hints) };
+    }
+}
+
+fn hint_string(library: &AlsaLib, hint: *const c_void, id: &str) -> Option<String> {
+    let id = CString::new(id).ok()?;
+    let value = unsafe { (library.device_name_get_hint)(hint, id.as_ptr()) };
+    if value.is_null() {
+        return None;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(value) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: `snd_device_name_get_hint` returns malloc'ed memory.
+    unsafe { libc::free(value.cast()) };
+    Some(text)
+}
+
 impl AudioBackend for AlsaBackend {
     fn start(&mut self, config: &EngineConfig) -> Result<()> {
         config.validate()?;
         let _ = self.stop();
         let library = AlsaLib::load()?;
-        let capture = self.open(&library, STREAM_CAPTURE)?;
-        let playback = match self.open(&library, STREAM_PLAYBACK) {
+        let capture_device = CString::new(config.capture_device.as_str()).map_err(|_| {
+            AudioError::Backend("the capture device name contains a NUL byte".to_string())
+        })?;
+        let playback_device = CString::new(config.playback_device.as_str()).map_err(|_| {
+            AudioError::Backend("the playback device name contains a NUL byte".to_string())
+        })?;
+        let capture = self.open(&library, &capture_device, STREAM_CAPTURE)?;
+        let playback = match self.open(&library, &playback_device, STREAM_PLAYBACK) {
             Ok(handle) => handle,
             Err(error) => {
                 close_handle(&library, capture);
@@ -409,10 +492,18 @@ mod tests {
     use super::AlsaBackend;
     use crate::backend::{AudioBackend, EngineConfig};
 
+    fn null_config() -> EngineConfig {
+        EngineConfig {
+            capture_device: "null".to_string(),
+            playback_device: "null".to_string(),
+            ..EngineConfig::default()
+        }
+    }
+
     #[test]
     fn the_null_pcm_captures_silence_and_accepts_playback() {
-        let config = EngineConfig::default();
-        let mut backend = AlsaBackend::with_device("null").expect("device name");
+        let config = null_config();
+        let mut backend = AlsaBackend::new();
         backend.start(&config).expect("the null PCM opens");
 
         let frame = backend
@@ -435,8 +526,19 @@ mod tests {
 
     #[test]
     fn a_backend_that_was_never_started_refuses_to_read() {
-        let mut backend = AlsaBackend::with_device("null").expect("device name");
+        let mut backend = AlsaBackend::new();
         assert!(backend.read_capture().is_err());
         assert!(backend.write_playback(&[0i16; 960]).is_err());
+    }
+
+    #[test]
+    fn a_missing_capture_device_is_reported() {
+        let mut config = null_config();
+        config.capture_device = "ovvc-no-such-device".to_string();
+        let mut backend = AlsaBackend::new();
+        let error = backend
+            .start(&config)
+            .expect_err("the device must fail to open");
+        assert!(error.to_string().contains("ALSA"), "{error}");
     }
 }

@@ -5144,6 +5144,7 @@ name = "ovvc-audio"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "libloading 0.9.1",
  "opus-pure",
  "ovvc-core",

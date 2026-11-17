@@ -881,6 +881,8 @@ fn engine_config(config: &ovvc_config::Config) -> Result<EngineConfig, String> {
         jitter_depth: DEFAULT_JITTER_DEPTH,
         capture_pipeline: pipelines.capture,
         playback_pipeline: pipelines.playback,
+        capture_device: settings.capture_device.clone(),
+        playback_device: settings.playback_device.clone(),
     })
 }
 

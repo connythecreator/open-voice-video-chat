@@ -41,9 +41,9 @@ pub mod pipewire;
 pub mod alsa;
 
 pub use backend::{
-    AudioBackend, BackendKind, BackendStats, EngineConfig, NullBackend, alsa_compiled,
-    backend_candidates, build_backend, build_backend_with_tone, compiled_backends,
-    pipewire_compiled, resolved_backend, validate_backend,
+    AudioBackend, AudioDevice, BackendKind, BackendStats, DeviceDirection, EngineConfig,
+    NullBackend, alsa_compiled, backend_candidates, build_backend, build_backend_with_tone,
+    compiled_backends, list_devices, pipewire_compiled, resolved_backend, validate_backend,
 };
 pub use codec::{OpusCodec, OpusDecoder, OpusEncoder};
 pub use engine::{AudioEngine, EngineStats};

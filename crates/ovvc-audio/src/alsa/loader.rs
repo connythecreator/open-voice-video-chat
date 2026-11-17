@@ -45,6 +45,9 @@ type FnStart = unsafe extern "C" fn(PcmHandle) -> c_int;
 type FnStrError = unsafe extern "C" fn(c_int) -> *const c_char;
 type FnGetPeriod = unsafe extern "C" fn(*const c_void, *mut c_ulong, *mut c_int) -> c_int;
 type FnGetBuffer = unsafe extern "C" fn(*const c_void, *mut c_ulong) -> c_int;
+type FnDeviceHint = unsafe extern "C" fn(c_int, *const c_char, *mut *mut *mut c_void) -> c_int;
+type FnDeviceFreeHint = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
+type FnDeviceGetHint = unsafe extern "C" fn(*const c_void, *const c_char) -> *mut c_char;
 
 /// The symbols the backend uses, resolved once per `libasound` load.
 pub(crate) struct AlsaLib {
@@ -72,6 +75,9 @@ pub(crate) struct AlsaLib {
     pub(crate) strerror: FnStrError,
     pub(crate) get_period_size: FnGetPeriod,
     pub(crate) get_buffer_size: FnGetBuffer,
+    pub(crate) device_name_hint: FnDeviceHint,
+    pub(crate) device_name_free_hint: FnDeviceFreeHint,
+    pub(crate) device_name_get_hint: FnDeviceGetHint,
 }
 
 impl AlsaLib {
@@ -137,6 +143,9 @@ impl AlsaLib {
                 strerror: symbol!(b"snd_strerror", FnStrError),
                 get_period_size: symbol!(b"snd_pcm_hw_params_get_period_size", FnGetPeriod),
                 get_buffer_size: symbol!(b"snd_pcm_hw_params_get_buffer_size", FnGetBuffer),
+                device_name_hint: symbol!(b"snd_device_name_hint", FnDeviceHint),
+                device_name_free_hint: symbol!(b"snd_device_name_free_hint", FnDeviceFreeHint),
+                device_name_get_hint: symbol!(b"snd_device_name_get_hint", FnDeviceGetHint),
                 _library: library,
             })
         }

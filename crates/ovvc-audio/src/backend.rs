@@ -9,6 +9,7 @@ use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::MediaError;
 use ovvc_media::loopback::{AudioSink, AudioSource, NullSink, SyntheticSource};
 use ovvc_media::pipeline::{AudioNodeKind, AudioPipeline, PipelineRole};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{AudioError, Result};
 
@@ -33,6 +34,12 @@ pub struct EngineConfig {
     /// The per-peer playback graph, from decoders through the mixer to the
     /// speaker.
     pub playback_pipeline: AudioPipeline,
+    /// ALSA capture device name. `"default"` follows the desktop server and
+    /// the system default source.
+    pub capture_device: String,
+    /// ALSA playback device name. `"default"` follows the desktop server and
+    /// the system default sink.
+    pub playback_device: String,
 }
 
 impl Default for EngineConfig {
@@ -46,6 +53,8 @@ impl Default for EngineConfig {
             jitter_depth: 3,
             capture_pipeline: pipelines.capture,
             playback_pipeline: pipelines.playback,
+            capture_device: "default".to_string(),
+            playback_device: "default".to_string(),
         }
     }
 }
@@ -93,6 +102,20 @@ impl EngineConfig {
                 "jitter depth {} is outside 1..=16",
                 self.jitter_depth
             )));
+        }
+        for (label, device) in [
+            ("capture_device", &self.capture_device),
+            ("playback_device", &self.playback_device),
+        ] {
+            if device.is_empty() || device.len() > 256 {
+                return Err(AudioError::Config(format!(
+                    "{label} must be 1 to 256 bytes, got {}",
+                    device.len()
+                )));
+            }
+            if device.contains('\0') {
+                return Err(AudioError::Config(format!("{label} contains a NUL byte")));
+            }
         }
         validate_pipeline(&self.capture_pipeline, PipelineRole::Capture, "capture")?;
         validate_pipeline(&self.playback_pipeline, PipelineRole::Playback, "playback")?;
@@ -274,6 +297,38 @@ impl AudioBackend for NullBackend {
             xruns: 0,
             latency_ms: u64::from(self.config.frame_ms),
         }
+    }
+}
+
+/// One capture or playback device a picker can offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDevice {
+    /// The name to store in the config and pass to the backend.
+    pub name: String,
+    /// A human-readable description for the picker.
+    pub description: String,
+    pub direction: DeviceDirection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceDirection {
+    Input,
+    Output,
+    Both,
+}
+
+/// The devices the local backend can open.
+///
+/// The portable backend is ALSA, so this asks `libasound` for its PCM hints.
+/// A non-Linux build has no device names to choose and returns an empty list.
+pub fn list_devices() -> Result<Vec<AudioDevice>> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::alsa::list_devices()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(Vec::new())
     }
 }
 
@@ -530,6 +585,45 @@ mod tests {
     fn a_non_linux_build_refuses_an_explicit_alsa_backend() {
         assert!(validate_backend(BackendKind::Alsa).is_err());
         assert!(!compiled_backends().contains(&"alsa"));
+    }
+
+    #[test]
+    fn the_device_list_is_available_and_has_both_directions() {
+        let devices = list_devices().expect("device enumeration");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                !devices.is_empty(),
+                "a Linux box with libasound should list at least the default PCM"
+            );
+            assert!(
+                devices.iter().any(|device| device.name == "default"),
+                "the system default must be offered in {devices:?}"
+            );
+            assert!(
+                devices
+                    .iter()
+                    .all(|device| device.name == "default" || device.name.starts_with("plughw:")),
+                "the picker must not expose raw ALSA aliases: {devices:?}"
+            );
+            assert!(
+                devices.iter().any(|device| matches!(
+                    device.direction,
+                    DeviceDirection::Input | DeviceDirection::Both
+                )),
+                "no capture device in {devices:?}"
+            );
+            assert!(
+                devices.iter().any(|device| matches!(
+                    device.direction,
+                    DeviceDirection::Output | DeviceDirection::Both
+                )),
+                "no playback device in {devices:?}"
+            );
+        }
+        for device in devices {
+            assert!(!device.name.is_empty());
+        }
     }
 
     #[test]
