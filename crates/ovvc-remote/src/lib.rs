@@ -24,13 +24,13 @@ use ovvc_client::{
 };
 use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::CoreError;
+#[cfg(unix)]
+use ovvc_ipc::default_socket_path;
 use ovvc_ipc::{
     CAP_CAPABILITIES, DaemonCapabilities, DaemonClient, DaemonEvent, DaemonStatusDto, Endpoint,
     ErrorKind, IPC_PROTOCOL, NotificationReason, NotificationSettings, Op, PolicyView, Reply,
     VoiceAudioStats, default_endpoint, endpoint_ready, protocol_major, read_daemon_info,
 };
-#[cfg(unix)]
-use ovvc_ipc::default_socket_path;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
@@ -2182,9 +2182,8 @@ fn daemon_binary() -> ClientResult<PathBuf> {
     if let Some(sibling) = std::env::current_exe()
         .ok()
         .and_then(|exe| {
-            exe.parent().map(|parent| {
-                parent.join(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX))
-            })
+            exe.parent()
+                .map(|parent| parent.join(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX)))
         })
         .filter(|path| path.is_file())
     {

@@ -1145,7 +1145,11 @@ fn resolve_endpoint(
     explicit: Option<Endpoint>,
 ) -> Option<Endpoint> {
     explicit
-        .or_else(|| config.and_then(|config| config.socket.clone()).map(Endpoint::Unix))
+        .or_else(|| {
+            config
+                .and_then(|config| config.socket.clone())
+                .map(Endpoint::Unix)
+        })
         .or_else(|| data_dir.map(ovvc_remote::resolve_endpoint))
 }
 

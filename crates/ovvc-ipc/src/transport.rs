@@ -314,9 +314,7 @@ impl Listener {
         #[cfg(not(any(unix, windows)))]
         {
             let _ = self;
-            Err(unsupported(
-                "this platform has no local daemon transport",
-            ))
+            Err(unsupported("this platform has no local daemon transport"))
         }
     }
 }

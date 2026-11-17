@@ -525,7 +525,10 @@ mod tests {
             .wait_connected(Duration::from_millis(250))
             .await
             .expect_err("a named pipe cannot be opened on Unix");
-        assert!(error.message.contains("did not become reachable"), "{error:?}");
+        assert!(
+            error.message.contains("did not become reachable"),
+            "{error:?}"
+        );
         let state = client.state();
         assert!(
             state

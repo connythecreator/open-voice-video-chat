@@ -166,9 +166,8 @@ mod main {
         profile: Option<&str>,
     ) {
         let sibling = std::env::current_exe().ok().and_then(|exe| {
-            exe.parent().map(|parent| {
-                parent.join(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX))
-            })
+            exe.parent()
+                .map(|parent| parent.join(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX)))
         });
         let binary = match sibling.filter(|path| path.is_file()) {
             Some(path) => path,

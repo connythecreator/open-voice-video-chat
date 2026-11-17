@@ -6,13 +6,13 @@
 //! teardown are identical, so they live here; each test keeps only the command
 //! line and configuration that it is actually exercising.
 
+use ovvc_ipc::Endpoint;
+#[cfg(not(unix))]
+use ovvc_ipc::endpoint_ready;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-use ovvc_ipc::Endpoint;
-#[cfg(not(unix))]
-use ovvc_ipc::endpoint_ready;
 use tempfile::TempDir;
 
 /// The daemon binary Cargo built for this test target.
@@ -269,7 +269,10 @@ pub fn isolate(command: &mut Command, root: &Path) {
         // discover the developer's own configuration and data directory.
         .env("USERPROFILE", root.join("home"))
         .env("APPDATA", root.join("home").join("AppData").join("Roaming"))
-        .env("LOCALAPPDATA", root.join("home").join("AppData").join("Local"))
+        .env(
+            "LOCALAPPDATA",
+            root.join("home").join("AppData").join("Local"),
+        )
         .env("ProgramData", root.join("programdata"))
         .env("XDG_CONFIG_HOME", root.join("home").join(".config"))
         .env(

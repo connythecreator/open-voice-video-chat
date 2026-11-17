@@ -24,8 +24,8 @@ use ovvc_core::{
 use ovvc_crypto::{CryptoError, KeyTopology, MediaKeyring};
 use ovvc_ipc::{
     ChannelTreeDto, ConnectionStateDto, DAEMON_CAPABILITIES, DaemonCapabilities, DaemonEvent,
-    DaemonStatusDto, Endpoint, IpcError, NetworkOptionsDto, NotificationSettings, Op,
-    PeerSnapshot, PolicyView, Reply, VoiceAudioStats,
+    DaemonStatusDto, Endpoint, IpcError, NetworkOptionsDto, NotificationSettings, Op, PeerSnapshot,
+    PolicyView, Reply, VoiceAudioStats,
 };
 use ovvc_media::CallTopology;
 use ovvc_media::call::CallId;
