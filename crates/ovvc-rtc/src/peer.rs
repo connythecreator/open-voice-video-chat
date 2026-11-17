@@ -20,7 +20,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{self, Sender};
 use tokio::sync::oneshot;
 
-use crate::candidates::{local_host_addresses, remote_candidate};
+use crate::candidates::local_host_addresses;
 use crate::config::RtcConfig;
 use crate::error::{Result, RtcError};
 use crate::manager::{RtcEvent, RtcPeerStats};
@@ -570,6 +570,7 @@ fn fail(shared: &PeerShared, event_tx: &Sender<RtcEvent>, remote: AuthorId, mess
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::candidates::remote_candidate;
     use ovvc_core::ChannelId;
     use tokio::sync::mpsc;
 
