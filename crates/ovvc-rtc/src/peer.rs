@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use ovvc_core::{AuthorId, CallId};
 use ovvc_crypto::MediaKeyring;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
-use str0m::media::{Direction, MediaKind};
+use str0m::format::Codec;
+use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
@@ -223,10 +224,8 @@ impl PeerHandle {
         self.send(PeerCommand::AddCandidate(candidate)).await
     }
 
-    pub(crate) async fn write_media(&self, _payload: Vec<u8>, _frame_ms: u16) -> Result<()> {
-        Err(RtcError::WebRtc(
-            "media writing is not wired into the str0m driver yet".to_string(),
-        ))
+    pub(crate) async fn write_media(&self, payload: Vec<u8>, frame_ms: u16) -> Result<()> {
+        self.send(PeerCommand::WriteMedia { payload, frame_ms }).await
     }
 
     pub(crate) async fn stats(&self) -> Result<RtcPeerStats> {
@@ -397,6 +396,8 @@ async fn driver_loop(
     crypto: MediaCrypto,
 ) {
     let mut pending_offer: Option<SdpPendingOffer> = None;
+    let mut mid: Option<Mid> = None;
+    let mut rtp_time = MediaTime::new(0, Frequency::FORTY_EIGHT_KHZ);
     let mut remote_applied = false;
     let mut pending_candidates: Vec<Candidate> = Vec::new();
 
@@ -429,7 +430,7 @@ async fn driver_loop(
                 match command {
                     PeerCommand::CreateOffer => {
                         let mut change = rtc.sdp_api();
-                        let _mid = change.add_media(
+                        let new_mid = change.add_media(
                             MediaKind::Audio,
                             Direction::SendRecv,
                             None,
@@ -439,6 +440,7 @@ async fn driver_loop(
                         match change.apply() {
                             Some((offer, pending)) => {
                                 pending_offer = Some(pending);
+                                mid = Some(new_mid);
                                 let signal = RtcSignal::Offer {
                                     sdp: offer.to_sdp_string(),
                                 };
@@ -453,8 +455,13 @@ async fn driver_loop(
                         }
                     }
                     PeerCommand::ApplyOffer(offer) => {
+                        let offered_mid = offer
+                            .media_lines
+                            .first()
+                            .map(|line| line.mid());
                         match rtc.sdp_api().accept_offer(offer) {
                             Ok(answer) => {
+                                mid = offered_mid;
                                 remote_applied = true;
                                 for candidate in pending_candidates.drain(..) {
                                     rtc.add_remote_candidate(candidate);
@@ -494,11 +501,45 @@ async fn driver_loop(
                         }
                     }
                     PeerCommand::WriteMedia { payload, frame_ms } => {
-                        let _ = (payload, frame_ms);
-                        let _ = event_tx.try_send(RtcEvent::Error(format!(
-                            "peer {} media writing is not wired yet",
-                            remote.short()
-                        )));
+                        let Some(mid) = mid else {
+                            let _ = event_tx.try_send(RtcEvent::Error(format!(
+                                "peer {} has no negotiated audio media yet",
+                                remote.short()
+                            )));
+                            continue;
+                        };
+                        let Some(mut writer) = rtc.writer(mid) else {
+                            let _ = event_tx.try_send(RtcEvent::Error(format!(
+                                "peer {} has no writer for the audio media",
+                                remote.short()
+                            )));
+                            continue;
+                        };
+                        let Some(pt) = writer
+                            .payload_params()
+                            .find(|params| params.spec().codec == Codec::Opus)
+                            .map(|params| params.pt())
+                        else {
+                            let _ = event_tx.try_send(RtcEvent::Error(format!(
+                                "peer {} has no negotiated Opus payload type",
+                                remote.short()
+                            )));
+                            continue;
+                        };
+                        let media_time = rtp_time;
+                        rtp_time = MediaTime::new(
+                            media_time.numer() + u64::from(frame_ms) * 48,
+                            Frequency::FORTY_EIGHT_KHZ,
+                        );
+                        if let Err(err) = writer.write(pt, Instant::now(), media_time, payload) {
+                            fail(
+                                &shared,
+                                &event_tx,
+                                remote,
+                                format!("media write: {err}"),
+                            );
+                            return;
+                        }
                     }
                     PeerCommand::Stats(reply) => {
                         let _ = reply.send(shared.stats(remote));

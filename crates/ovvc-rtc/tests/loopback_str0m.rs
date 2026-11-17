@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use ovvc_core::{AuthorId, CallId, ChannelId};
 use ovvc_crypto::MediaKeyring;
+use ovvc_media::packet::{MediaKind, MediaPacket};
 use ovvc_rtc::{RtcConfig, RtcEvent, RtcManager, RtcSignal, WireFingerprint};
 use tokio::sync::mpsc;
 
@@ -101,6 +102,44 @@ async fn connect_managers(
         low.stats().await,
         high.stats().await
     );
+}
+
+async fn route_from_a(
+    rx: &mut mpsc::Receiver<RtcEvent>,
+    b: &mut RtcManager,
+    c: &mut RtcManager,
+    a_id: AuthorId,
+    b_id: AuthorId,
+    c_id: AuthorId,
+) {
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            RtcEvent::Signal { to, signal } if to == b_id => {
+                b.on_signal(a_id, signal).await.expect("b signal");
+            }
+            RtcEvent::Signal { to, signal } if to == c_id => {
+                c.on_signal(a_id, signal).await.expect("c signal");
+            }
+            RtcEvent::Error(message) => panic!("a manager error: {message}"),
+            _ => {}
+        }
+    }
+}
+
+async fn route_to_a(
+    rx: &mut mpsc::Receiver<RtcEvent>,
+    a: &mut RtcManager,
+    from: AuthorId,
+) {
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            RtcEvent::Signal { signal, .. } => {
+                a.on_signal(from, signal).await.expect("a signal");
+            }
+            RtcEvent::Error(message) => panic!("manager error: {message}"),
+            _ => {}
+        }
+    }
 }
 
 async fn wait_for_offer(rx: &mut mpsc::Receiver<RtcEvent>) -> Option<String> {
@@ -344,6 +383,255 @@ async fn last_wire_fingerprint_returns_the_ciphertext() {
         manager.last_wire_fingerprint(a_id),
         Some(WireFingerprint::of(b"authentic"))
     );
+}
+
+async fn wait_for_media(rx: &mut mpsc::Receiver<RtcEvent>) -> Option<Vec<u8>> {
+    for _ in 0..100 {
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                RtcEvent::Media { packet, .. } => return Some(packet.payload),
+                RtcEvent::Error(message) => panic!("media error: {message}"),
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    None
+}
+
+#[tokio::test]
+async fn two_managers_carry_an_opus_payload_over_rtp() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([9; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    let packet = MediaPacket::new(
+        MediaKind::Audio,
+        call_id,
+        low,
+        1,
+        1_000,
+        b"opus-frame".to_vec(),
+    )
+    .expect("packet");
+    low_manager.send_audio(&packet).await.expect("send");
+
+    assert_eq!(
+        wait_for_media(&mut high_rx).await.as_deref(),
+        Some(&b"opus-frame"[..])
+    );
+}
+
+#[tokio::test]
+async fn a_peer_without_a_key_receives_no_media_and_the_sender_reports_once() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([9; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    let packet = MediaPacket::new(
+        MediaKind::Audio,
+        call_id,
+        low,
+        1,
+        1_000,
+        b"no-key".to_vec(),
+    )
+    .expect("packet");
+    low_manager.send_audio(&packet).await.expect("send");
+
+    let mut errors = 0;
+    let mut media = 0;
+    for _ in 0..50 {
+        while let Ok(event) = low_rx.try_recv() {
+            if let RtcEvent::Error(message) = event
+                && message.contains("media key")
+            {
+                errors += 1;
+            }
+        }
+        while let Ok(event) = high_rx.try_recv() {
+            if matches!(event, RtcEvent::Media { .. }) {
+                media += 1;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(errors, 1, "the missing key is reported once");
+    assert_eq!(media, 0, "no media is written without a key");
+}
+
+#[tokio::test]
+async fn rotation_drops_old_epoch_media_and_carries_new_epoch_media() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([9; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    let old_frame = low_manager
+        .keyring()
+        .read()
+        .expect("low keyring")
+        .encrypt_for(high, b"old frame")
+        .expect("encrypt old");
+    low_manager
+        .keyring()
+        .write()
+        .expect("low keyring")
+        .adopt_hub(None, 2)
+        .expect("rotate low");
+    high_manager
+        .keyring()
+        .write()
+        .expect("high keyring")
+        .adopt_hub(None, 2)
+        .expect("rotate high");
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    high_manager
+        .ingest_rtp_payload(low, 200, 2_000, &old_frame)
+        .expect("old ingest");
+    let mut old_media = 0;
+    while let Ok(event) = high_rx.try_recv() {
+        if matches!(event, RtcEvent::Media { .. }) {
+            old_media += 1;
+        }
+    }
+    assert_eq!(old_media, 0, "old-epoch media must be dropped");
+    assert!(
+        high_manager.stats().await.decrypt_errors > 0,
+        "the old epoch must be counted"
+    );
+
+    let packet = MediaPacket::new(
+        MediaKind::Audio,
+        call_id,
+        low,
+        2,
+        1_100,
+        b"new frame".to_vec(),
+    )
+    .expect("packet");
+    low_manager.send_audio(&packet).await.expect("send");
+    assert_eq!(
+        wait_for_media(&mut high_rx).await.as_deref(),
+        Some(&b"new frame"[..])
+    );
+}
+
+#[tokio::test]
+async fn send_audio_to_only_targets_the_listed_peers() {
+    let a_id = author(1);
+    let b_id = author(2);
+    let c_id = author(3);
+    let call_id = CallId::for_channel(ChannelId([9; 16]));
+    let (a_tx, mut a_rx) = mpsc::channel(64);
+    let (b_tx, mut b_rx) = mpsc::channel(64);
+    let (c_tx, mut c_rx) = mpsc::channel(64);
+    let mut a = manager(a_id, call_id, test_config(), a_tx);
+    let mut b = manager(b_id, call_id, test_config(), b_tx);
+    let mut c = manager(c_id, call_id, test_config(), c_tx);
+    install_matching_keys(&a.keyring(), &b.keyring(), a_id, b_id);
+    install_matching_keys(&a.keyring(), &c.keyring(), a_id, c_id);
+
+    a.ensure_peer(b_id).await.expect("a to b");
+    a.ensure_peer(c_id).await.expect("a to c");
+    b.ensure_peer(a_id).await.expect("b to a");
+    c.ensure_peer(a_id).await.expect("c to a");
+
+    for _ in 0..500 {
+        route_from_a(&mut a_rx, &mut b, &mut c, a_id, b_id, c_id).await;
+        route_to_a(&mut b_rx, &mut a, b_id).await;
+        route_to_a(&mut c_rx, &mut a, c_id).await;
+
+        let stats = a.stats().await;
+        let b_connected = stats
+            .peers
+            .iter()
+            .any(|peer| peer.author == b_id && peer.state == "connected");
+        let c_connected = stats
+            .peers
+            .iter()
+            .any(|peer| peer.author == c_id && peer.state == "connected");
+        if b_connected && c_connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let packet = MediaPacket::new(
+        MediaKind::Audio,
+        call_id,
+        a_id,
+        1,
+        1_000,
+        b"targeted".to_vec(),
+    )
+    .expect("packet");
+    a.send_audio_to(&packet, &[b_id])
+        .await
+        .expect("targeted send");
+
+    assert_eq!(
+        wait_for_media(&mut b_rx).await.as_deref(),
+        Some(&b"targeted"[..])
+    );
+    let mut c_media = 0;
+    while let Ok(event) = c_rx.try_recv() {
+        if matches!(event, RtcEvent::Media { .. }) {
+            c_media += 1;
+        }
+    }
+    assert_eq!(c_media, 0, "the unlisted peer must receive nothing");
 }
 
 #[tokio::test]

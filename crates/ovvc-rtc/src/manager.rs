@@ -6,11 +6,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use ovvc_core::{AuthorId, CallId, MAX_MEDIA_PLAINTEXT_BYTES};
-use ovvc_crypto::MediaKeyring;
+use ovvc_crypto::{CryptoError, MediaKeyring};
 use ovvc_media::packet::{MediaKind, MediaPacket};
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::Candidate;
@@ -139,6 +139,9 @@ pub struct RtcManager {
     /// When each peer's current negotiation started and how many attempts have
     /// already been made, so a lost offer or answer is retried with backoff.
     negotiation: HashMap<AuthorId, Negotiation>,
+    /// The epoch in which a missing-key error was last reported for a peer, so
+    /// one broken peer cannot flood the daemon every frame.
+    missing_key_reported: Mutex<HashMap<AuthorId, u32>>,
 }
 
 impl RtcManager {
@@ -166,6 +169,7 @@ impl RtcManager {
             keys,
             decrypt_errors: Arc::new(AtomicU64::new(0)),
             negotiation: HashMap::new(),
+            missing_key_reported: Mutex::new(HashMap::new()),
         })
     }
 
@@ -459,8 +463,71 @@ impl RtcManager {
                 packet.payload.len()
             )));
         }
-        let _ = targets;
+
+        for remote in targets {
+            let Some(handle) = self.peers.get(remote) else {
+                continue;
+            };
+            if handle.failed() || handle.state() != PeerState::Connected {
+                continue;
+            }
+            let ciphertext = match self.encrypt_for_peer(*remote, &packet.payload) {
+                Ok(ciphertext) => ciphertext,
+                Err(err) => {
+                    self.report_send_key_error(*remote, err);
+                    continue;
+                }
+            };
+            if let Err(err) = handle
+                .write_media(ciphertext, self.config.audio_frame_ms)
+                .await
+            {
+                self.emit_error(format!(
+                    "peer {} send failed: {err}",
+                    remote.short()
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// Seal one Opus payload for `remote`, or explain why it cannot be sealed.
+    fn encrypt_for_peer(
+        &self,
+        remote: AuthorId,
+        plaintext: &[u8],
+    ) -> std::result::Result<Vec<u8>, CryptoError> {
+        match self.keys.read() {
+            Ok(keys) => keys.encrypt_for(remote, plaintext),
+            // A poisoned keyring is no better than a missing key: refuse to
+            // send rather than fall back to plaintext.
+            Err(_) => Err(CryptoError::NoPeerKey),
+        }
+    }
+
+    /// Report a send-side key failure, rate-limited to once per peer per epoch.
+    fn report_send_key_error(&self, remote: AuthorId, err: CryptoError) {
+        match err {
+            CryptoError::NoPeerKey | CryptoError::WrongEpoch => {
+                let epoch = self.keys.read().map(|keys| keys.epoch()).unwrap_or(0);
+                let first_for_epoch = self
+                    .missing_key_reported
+                    .lock()
+                    .map(|mut reported| reported.insert(remote, epoch) != Some(epoch))
+                    .unwrap_or(false);
+                if !first_for_epoch {
+                    return;
+                }
+                self.emit_error(format!(
+                    "peer {} has no usable media key at epoch {epoch}; media not sent",
+                    remote.short()
+                ));
+            }
+            other => self.emit_error(format!(
+                "peer {} media encryption failed: {other}",
+                remote.short()
+            )),
+        }
     }
 
     /// Read the connection statistics for every live peer.
