@@ -663,19 +663,13 @@ impl Daemon {
                     .is_some_and(|guild_id| guilds.iter().any(|guild| guild.id == guild_id))
             });
             if online_by_default {
+                let options = online_network_options(&self.config);
                 for guild in &guilds {
                     if !saved
                         .iter()
                         .any(|entry| entry.guild_id == guild.id.to_hex())
                     {
-                        saved.push(SavedNetwork::new(
-                            guild.id,
-                            true,
-                            &NetworkOptionsDto {
-                                listen: vec!["/ip4/0.0.0.0/tcp/0".to_string()],
-                                ..NetworkOptionsDto::default()
-                            },
-                        ));
+                        saved.push(SavedNetwork::new(guild.id, true, &options));
                     }
                 }
             }
@@ -860,6 +854,26 @@ impl Daemon {
 /// An unknown profile is an error rather than a silent bitrate fallback; the
 /// configuration layer validates the name too, so this only fires for a config
 /// assembled in code.
+/// The network options the daemon uses when it brings a guild online.
+///
+/// A configured listen address is used as written, so an invite can name a
+/// stable endpoint. With no configured address the node binds an ephemeral
+/// wildcard port, which is what a desktop wants by default.
+fn online_network_options(config: &ovvc_config::Config) -> NetworkOptionsDto {
+    let network = &config.daemon.network;
+    NetworkOptionsDto {
+        listen: if network.listen.is_empty() {
+            vec!["/ip4/0.0.0.0/tcp/0".to_string()]
+        } else {
+            network.listen.clone()
+        },
+        relay: network.relay.clone(),
+        upnp: network.upnp,
+        natpmp: network.natpmp,
+        ..NetworkOptionsDto::default()
+    }
+}
+
 fn engine_config(config: &ovvc_config::Config) -> Result<EngineConfig, String> {
     let settings = &config.audio;
     let profile = ovvc_media::VoiceProfile::from_name(&settings.profile)
@@ -4675,6 +4689,22 @@ fn classify_client_message(message: &str) -> ErrorClass {
 mod tests {
     use super::*;
     use tokio::sync::watch;
+
+    #[test]
+    fn a_configured_listen_address_is_used_for_online_guilds() {
+        let mut config = ovvc_config::Config::default();
+        config.daemon.network.listen = vec!["/ip4/192.0.2.10/tcp/41000".to_string()];
+        config.daemon.network.upnp = true;
+        let options = online_network_options(&config);
+        assert_eq!(
+            options.listen,
+            vec!["/ip4/192.0.2.10/tcp/41000".to_string()]
+        );
+        assert!(options.upnp);
+
+        let default = online_network_options(&ovvc_config::Config::default());
+        assert_eq!(default.listen, vec!["/ip4/0.0.0.0/tcp/0".to_string()]);
+    }
 
     fn test_daemon(dir: &std::path::Path) -> Daemon {
         test_daemon_with_config(dir, ovvc_config::Config::default())
