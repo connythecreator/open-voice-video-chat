@@ -151,8 +151,7 @@ impl MediaCipher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ovvc_core::AuthorId;
-    use ovvc_media::CallId;
+    use ovvc_core::{AuthorId, CallId};
     use rand::rngs::OsRng;
     use x25519_dalek::{PublicKey, StaticSecret};
 

@@ -16,7 +16,8 @@ pub enum MediaError {
     #[error("author is not in this call")]
     NotInCall,
 
-    /// A media payload exceeds [`crate::packet::MAX_MEDIA_PAYLOAD`].
+    /// A media payload exceeds the cap for its context: the packet cap for a
+    /// wire packet, or the plaintext cap for a jitter frame.
     #[error("media payload is too large: {0} bytes")]
     PacketTooLarge(usize),
 

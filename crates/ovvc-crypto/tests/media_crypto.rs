@@ -1,11 +1,10 @@
 //! End-to-end behaviour of the pairwise media key schedule and cipher.
 
-use ovvc_core::AuthorId;
+use ovvc_core::{AuthorId, CallId};
 use ovvc_crypto::{
     CryptoError, HEADER_BYTES, MAX_CIPHERTEXT_BYTES, MAX_PLAINTEXT_BYTES, MediaCipher,
     MediaKeyring, ReplayWindow, TAG_BYTES, WIRE_OVERHEAD_BYTES, derive_pairwise,
 };
-use ovvc_media::CallId;
 use rand::rngs::OsRng;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -383,7 +382,7 @@ fn keyring_round_trip_rotate_and_clear() {
     let old_frame = alice.encrypt_for(b, b"before rotate").unwrap();
     let old_peer_public = bob.public_key();
 
-    assert_eq!(alice.rotate(), 2);
+    assert_eq!(alice.adopt_hub(None, 2).unwrap(), 2);
     assert_eq!(alice.epoch(), 2);
     assert!(!alice.has_peer(b));
     assert_eq!(alice.peer_epoch(b), None);
@@ -392,7 +391,7 @@ fn keyring_round_trip_rotate_and_clear() {
         Err(CryptoError::WrongEpoch)
     ));
 
-    assert_eq!(bob.rotate(), 2);
+    assert_eq!(bob.adopt_hub(None, 2).unwrap(), 2);
     alice.install_peer(b, 2, bob.public_key()).unwrap();
     bob.install_peer(a, 2, alice.public_key()).unwrap();
     let new_frame = alice.encrypt_for(b, b"after rotate").unwrap();
@@ -469,17 +468,21 @@ fn a_fresh_keyring_can_align_with_a_long_lived_call_epoch() {
 
     // A call that has rotated many times, as it would after a long series of
     // joins and leaves, sits far beyond a new member's epoch two.
-    for _ in 0..100 {
-        existing.rotate();
-    }
-    joiner.rotate();
+    existing.adopt_hub(None, 101).unwrap();
+    joiner.adopt_hub(None, 2).unwrap();
     assert_eq!(joiner.epoch(), 2);
     assert_eq!(existing.epoch(), 101);
 
-    joiner.rotate_to(existing.epoch()).unwrap();
+    // Adopting an epoch the keyring already reached is a no-op, so a
+    // reconcile tick can repeat it.
+    joiner.adopt_hub(None, existing.epoch()).unwrap();
     assert_eq!(joiner.epoch(), existing.epoch());
+    assert_eq!(
+        joiner.adopt_hub(None, existing.epoch()).unwrap(),
+        existing.epoch()
+    );
     assert!(matches!(
-        joiner.rotate_to(existing.epoch()),
+        joiner.adopt_hub(None, 100),
         Err(CryptoError::WrongEpoch)
     ));
 
@@ -491,26 +494,6 @@ fn a_fresh_keyring_can_align_with_a_long_lived_call_epoch() {
         .unwrap();
     let frame = existing.encrypt_for(b, b"aligned").unwrap();
     assert_eq!(joiner.decrypt_from(a, &frame).unwrap(), b"aligned");
-}
-
-#[test]
-fn the_largest_wire_payload_fits_a_media_packet() {
-    assert_eq!(MAX_CIPHERTEXT_BYTES, ovvc_media::MAX_MEDIA_PAYLOAD);
-    assert_eq!(
-        MAX_PLAINTEXT_BYTES + WIRE_OVERHEAD_BYTES,
-        ovvc_media::MAX_MEDIA_PAYLOAD
-    );
-    let (sender, _) = matching_ciphers(18, 1);
-    let frame = sender.encrypt(&vec![0u8; MAX_PLAINTEXT_BYTES]).unwrap();
-    ovvc_media::MediaPacket::new(
-        ovvc_media::MediaKind::Audio,
-        call(18),
-        author(1),
-        1,
-        0,
-        frame,
-    )
-    .expect("the largest sealed frame must fit the media payload cap");
 }
 
 #[test]

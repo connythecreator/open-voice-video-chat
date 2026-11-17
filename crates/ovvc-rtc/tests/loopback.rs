@@ -5,13 +5,14 @@
 //! emitted by one manager is handed to the other, and the received
 //! [`RtcEvent::Media`] is compared with the payload that was written.
 
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use ovvc_core::AuthorId;
-use ovvc_media::call::CallId;
+use ovvc_core::{AuthorId, CallId, MAX_MEDIA_PLAINTEXT_BYTES};
+use ovvc_crypto::MediaKeyring;
 use ovvc_media::packet::{MediaKind, MediaPacket};
-use ovvc_rtc::{RtcConfig, RtcEvent, RtcManager, RtcSignal};
-use tokio::sync::mpsc::{self, Receiver};
+use ovvc_rtc::{RtcConfig, RtcEvent, RtcManager, RtcSignal, WireFingerprint};
+use tokio::sync::mpsc::{self, Receiver, Sender};
 
 fn author(byte: u8) -> AuthorId {
     AuthorId([byte; 32])
@@ -24,6 +25,16 @@ fn test_config() -> RtcConfig {
         allow_loopback_candidates: true,
         ..RtcConfig::default()
     }
+}
+
+fn manager(
+    author: AuthorId,
+    call_id: CallId,
+    config: RtcConfig,
+    tx: Sender<RtcEvent>,
+) -> RtcManager {
+    let keys = Arc::new(RwLock::new(MediaKeyring::generate(author, call_id)));
+    RtcManager::new(author, call_id, config, keys, tx).expect("manager")
 }
 
 /// Two managers and the event loop that connects them.
@@ -42,8 +53,8 @@ impl Harness {
     fn new(a_id: AuthorId, b_id: AuthorId, call_id: CallId) -> Self {
         let (a_tx, a_rx) = mpsc::channel(64);
         let (b_tx, b_rx) = mpsc::channel(64);
-        let a = RtcManager::new(a_id, call_id, test_config(), a_tx).expect("manager a");
-        let b = RtcManager::new(b_id, call_id, test_config(), b_tx).expect("manager b");
+        let a = manager(a_id, call_id, test_config(), a_tx);
+        let b = manager(b_id, call_id, test_config(), b_tx);
         Self {
             a,
             b,
@@ -193,11 +204,15 @@ async fn two_managers_carry_an_opus_payload_over_rtp() {
     // Opus plaintext, and it carries the wire header and tag.
     let wire = harness
         .b
-        .last_wire_payload(a_id)
+        .last_wire_fingerprint(a_id)
         .expect("a received RTP payload was recorded");
-    assert_ne!(wire, payload, "the RTP payload must not be plaintext");
+    assert_ne!(
+        wire,
+        WireFingerprint::of(&payload),
+        "the RTP payload must not be plaintext"
+    );
     assert_eq!(
-        wire.len(),
+        wire.len,
         payload.len() + ovvc_crypto::WIRE_OVERHEAD_BYTES,
         "the wire payload carries the crypto header and tag"
     );
@@ -222,7 +237,7 @@ async fn the_lower_author_offers_and_the_higher_waits() {
     let call_id = CallId([3; 16]);
 
     let (tx, mut rx) = mpsc::channel(64);
-    let mut lower = RtcManager::new(low, call_id, test_config(), tx).expect("manager");
+    let mut lower = manager(low, call_id, test_config(), tx);
     lower.ensure_peer(high).await.expect("ensure peer");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -247,7 +262,7 @@ async fn the_lower_author_offers_and_the_higher_waits() {
     lower.close().await;
 
     let (tx, mut rx) = mpsc::channel(64);
-    let mut higher = RtcManager::new(high, call_id, test_config(), tx).expect("manager");
+    let mut higher = manager(high, call_id, test_config(), tx);
     higher.ensure_peer(low).await.expect("ensure peer");
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
@@ -475,8 +490,20 @@ async fn rotation_drops_old_epoch_media_and_carries_new_epoch_media() {
             .expect("encrypt")
     };
 
-    let a_epoch = harness.a.rotate_keyring().expect("rotate a");
-    let b_epoch = harness.b.rotate_keyring().expect("rotate b");
+    let a_epoch = harness
+        .a
+        .keyring()
+        .write()
+        .expect("a keyring")
+        .adopt_hub(None, 2)
+        .expect("rotate a");
+    let b_epoch = harness
+        .b
+        .keyring()
+        .write()
+        .expect("b keyring")
+        .adopt_hub(None, 2)
+        .expect("rotate b");
     assert_eq!((a_epoch, b_epoch), (2, 2));
     // Peers must publish and install the new epoch's public keys.
     harness.install_matching_keys();
@@ -523,12 +550,40 @@ async fn rotation_drops_old_epoch_media_and_carries_new_epoch_media() {
 }
 
 #[tokio::test]
+async fn an_oversized_plaintext_payload_is_refused_before_encryption() {
+    let call_id = CallId([30; 16]);
+    let local = author(1);
+    let (tx, _rx) = mpsc::channel(8);
+    let manager = manager(local, call_id, test_config(), tx);
+
+    // The packet cap allows a sealed frame, so construction accepts this;
+    // the RTC transport is the plaintext boundary and must refuse it.
+    let packet = MediaPacket::new(
+        MediaKind::Audio,
+        call_id,
+        local,
+        1,
+        0,
+        vec![0u8; MAX_MEDIA_PLAINTEXT_BYTES + 1],
+    )
+    .expect("the packet cap carries one sealed frame");
+    let error = manager
+        .send_audio(&packet)
+        .await
+        .expect_err("plaintext above the limit must be refused");
+    assert!(
+        error.to_string().contains("at most 1200"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
 async fn close_is_idempotent() {
     let local = author(1);
     let remote = author(2);
     let call_id = CallId([5; 16]);
     let (tx, _rx) = mpsc::channel(64);
-    let mut manager = RtcManager::new(local, call_id, test_config(), tx).expect("manager");
+    let mut manager = manager(local, call_id, test_config(), tx);
 
     manager.ensure_peer(remote).await.expect("ensure peer");
     manager.close().await;
@@ -547,7 +602,7 @@ async fn a_turn_server_with_credentials_builds_a_peer() {
         turn_credential: "secret".to_owned(),
         ..test_config()
     };
-    let mut manager = RtcManager::new(author(2), CallId([11; 16]), config, tx).expect("manager");
+    let mut manager = manager(author(2), CallId([11; 16]), config, tx);
     // The higher author answers, so this only builds the PeerConnection. The
     // old code failed here with "turn server credentials required".
     manager
@@ -564,7 +619,7 @@ async fn a_lost_offer_is_reoffered_by_the_reconcile_tick() {
         negotiation_timeout_ms: 100,
         ..test_config()
     };
-    let mut manager = RtcManager::new(author(1), CallId([12; 16]), config, tx).expect("manager");
+    let mut manager = manager(author(1), CallId([12; 16]), config, tx);
     manager.ensure_peer(author(2)).await.expect("ensure peer");
 
     let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -605,8 +660,7 @@ async fn a_lost_offer_is_reoffered_by_the_reconcile_tick() {
 #[tokio::test]
 async fn a_loopback_candidate_is_refused_unless_enabled() {
     let (tx, mut rx) = mpsc::channel(64);
-    let mut manager =
-        RtcManager::new(author(2), CallId([13; 16]), RtcConfig::default(), tx).expect("manager");
+    let mut manager = manager(author(2), CallId([13; 16]), RtcConfig::default(), tx);
 
     manager
         .on_signal(
@@ -639,7 +693,7 @@ async fn a_private_candidate_is_refused_when_lan_candidates_are_off() {
         allow_lan_candidates: false,
         ..RtcConfig::default()
     };
-    let mut manager = RtcManager::new(author(2), CallId([14; 16]), config, tx).expect("manager");
+    let mut manager = manager(author(2), CallId([14; 16]), config, tx);
 
     manager
         .on_signal(
@@ -668,8 +722,7 @@ async fn a_private_candidate_is_refused_when_lan_candidates_are_off() {
 #[tokio::test]
 async fn a_candidate_embedded_in_remote_sdp_is_refused() {
     let (tx, mut rx) = mpsc::channel(64);
-    let mut manager =
-        RtcManager::new(author(2), CallId([15; 16]), RtcConfig::default(), tx).expect("manager");
+    let mut manager = manager(author(2), CallId([15; 16]), RtcConfig::default(), tx);
 
     let result = manager
         .on_signal(

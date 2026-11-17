@@ -20,7 +20,7 @@ pub const MIN_NEGOTIATION_TIMEOUT_MS: u64 = 100;
 pub const MAX_NEGOTIATION_TIMEOUT_MS: u64 = 300_000;
 
 /// Frame durations Opus is allowed to carry in this transport.
-pub const ALLOWED_FRAME_MS: [u16; 3] = [10, 20, 40];
+pub const ALLOWED_FRAME_MS: [u16; 3] = ovvc_media::SUPPORTED_FRAME_MS;
 
 /// Lowest Opus bitrate the transport accepts, in kbps.
 pub const MIN_BITRATE_KBPS: u16 = 8;
@@ -281,22 +281,28 @@ mod tests {
             ice_servers: vec!["stun:stun.example.org:3478".to_owned()],
             ..RtcConfig::default()
         };
-        assert!(
-            config.validate().is_ok(),
-            "STUN alone needs no credentials"
-        );
+        assert!(config.validate().is_ok(), "STUN alone needs no credentials");
     }
 
     #[test]
     fn negotiation_timeout_is_bounded() {
-        for timeout in [MIN_NEGOTIATION_TIMEOUT_MS, 5_000, MAX_NEGOTIATION_TIMEOUT_MS] {
+        for timeout in [
+            MIN_NEGOTIATION_TIMEOUT_MS,
+            5_000,
+            MAX_NEGOTIATION_TIMEOUT_MS,
+        ] {
             let config = RtcConfig {
                 negotiation_timeout_ms: timeout,
                 ..RtcConfig::default()
             };
             assert!(config.validate().is_ok(), "{timeout} ms must be accepted");
         }
-        for timeout in [0, 1, MIN_NEGOTIATION_TIMEOUT_MS - 1, MAX_NEGOTIATION_TIMEOUT_MS + 1] {
+        for timeout in [
+            0,
+            1,
+            MIN_NEGOTIATION_TIMEOUT_MS - 1,
+            MAX_NEGOTIATION_TIMEOUT_MS + 1,
+        ] {
             let config = RtcConfig {
                 negotiation_timeout_ms: timeout,
                 ..RtcConfig::default()

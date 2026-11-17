@@ -19,10 +19,9 @@
 //! [`ovvc_crypto::MediaKeyring`] before it is written, and opened again before
 //! it becomes a [`RtcEvent::Media`]. A peer with no installed key sends
 //! nothing and its received frames are dropped and counted; plaintext is never
-//! written or emitted. The daemon publishes [`RtcManager::public_key`] in the
-//! signed control frame, installs each authenticated peer key with
-//! [`RtcManager::install_peer_key`], and calls
-//! [`RtcManager::rotate_keyring`] to move epoch.
+//! written or emitted. The manager takes the call's shared keyring in
+//! [`RtcManager::new`], so the daemon publishes its epoch key and installs
+//! authenticated peer keys through [`RtcManager::keyring`].
 //!
 //! # Offerer rule
 //!
@@ -62,5 +61,5 @@ pub use config::{
     ALLOWED_FRAME_MS, MAX_BITRATE_KBPS, MAX_ICE_URL_BYTES, MIN_BITRATE_KBPS, RtcConfig,
 };
 pub use error::{Result, RtcError};
-pub use manager::{RtcEvent, RtcManager, RtcPeerStats, RtcStats};
+pub use manager::{RtcEvent, RtcManager, RtcPeerStats, RtcStats, WireFingerprint};
 pub use signal::{MAX_CANDIDATE_BYTES, MAX_MID_BYTES, MAX_SDP_BYTES, RtcSignal};

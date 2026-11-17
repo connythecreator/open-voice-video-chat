@@ -10,6 +10,11 @@ keywords.workspace = true
 categories.workspace = true
 publish.workspace = true
 
+[features]
+# The binary packet codec is kept for the fuzz targets; the live transport
+# uses the checked serde representation.
+fuzz = []
+
 [dependencies]
 ovvc-core = { path = "../ovvc-core" }
 serde.workspace = true

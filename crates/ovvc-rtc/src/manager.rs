@@ -21,10 +21,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use ovvc_core::AuthorId;
+use ovvc_core::{AuthorId, CallId, MAX_MEDIA_PLAINTEXT_BYTES};
 use ovvc_crypto::{CryptoError, MediaKeyring};
-use ovvc_media::call::CallId;
-use ovvc_media::packet::{MAX_MEDIA_PAYLOAD, MediaKind, MediaPacket};
+use ovvc_media::packet::{MediaKind, MediaPacket};
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
@@ -32,8 +31,8 @@ use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::error::TrySendError;
 
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
@@ -77,6 +76,35 @@ const NEGOTIATION_MAX_DOUBLINGS: u32 = 3;
 
 type PeerMap = HashMap<AuthorId, Arc<Peer>>;
 type SharedPeers = Arc<Mutex<PeerMap>>;
+type PendingCandidates = HashMap<AuthorId, Vec<RTCIceCandidateInit>>;
+
+/// A length and digest of the last RTP payload read from a peer.
+///
+/// The live path must not copy every audio frame just for diagnostics, so it
+/// records 16 bytes instead. When E2EE is active the digest is of ciphertext,
+/// never plaintext. The digest is FNV-1a and is only meant for tests and
+/// debugging; it is not a security primitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireFingerprint {
+    /// Payload length in bytes.
+    pub len: usize,
+    /// FNV-1a digest of the payload.
+    pub hash: u64,
+}
+
+impl WireFingerprint {
+    pub fn of(bytes: &[u8]) -> Self {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self {
+            len: bytes.len(),
+            hash,
+        }
+    }
+}
 
 /// What the manager reports to the daemon.
 #[derive(Debug, Clone)]
@@ -137,9 +165,9 @@ struct PeerShared {
     failed: AtomicBool,
     /// Frames from this peer that failed to authenticate or decrypt.
     decrypt_errors: AtomicU64,
-    /// The most recent RTP payload read from this peer before decryption.
-    /// When E2EE is active this is ciphertext, never plaintext.
-    last_wire_payload: Mutex<Option<Vec<u8>>>,
+    /// A fingerprint of the most recent RTP payload read from this peer
+    /// before decryption.
+    last_wire: Mutex<Option<WireFingerprint>>,
 }
 
 impl PeerShared {
@@ -148,7 +176,7 @@ impl PeerShared {
             state: Mutex::new(RTCPeerConnectionState::New),
             failed: AtomicBool::new(false),
             decrypt_errors: AtomicU64::new(0),
-            last_wire_payload: Mutex::new(None),
+            last_wire: Mutex::new(None),
         }
     }
 
@@ -181,9 +209,36 @@ struct Peer {
     /// Whether a remote description has been applied. Candidates that arrive
     /// before this point are buffered.
     has_remote: AtomicBool,
+    /// The media-section mids from the remote SDP, in SDP order, so a
+    /// candidate is attached to the section its mid names rather than to
+    /// section zero.
+    mids: Mutex<Vec<String>>,
 }
 
 impl Peer {
+    /// The m-line index for a candidate's mid.
+    ///
+    /// With no mid, a single-section SDP is unambiguous and index zero is
+    /// correct; a multi-section SDP leaves the index unknown rather than
+    /// attaching the candidate to the wrong section.
+    fn mline_index(&self, mid: Option<&str>) -> Option<u16> {
+        let mids = self.mids.lock().ok()?;
+        match mid {
+            Some(mid) => mids
+                .iter()
+                .position(|candidate| candidate == mid)
+                .and_then(|index| u16::try_from(index).ok()),
+            None if mids.len() == 1 => Some(0),
+            None => None,
+        }
+    }
+
+    fn set_mids(&self, mids: Vec<String>) {
+        if let Ok(mut current) = self.mids.lock() {
+            *current = mids;
+        }
+    }
+
     async fn payload_type(&self) -> Option<u8> {
         let mut cached = self.payload_type.lock().await;
         if let Some(payload_type) = *cached {
@@ -213,6 +268,7 @@ struct PeerHandler {
     event_tx: Sender<RtcEvent>,
     shared: Arc<PeerShared>,
     peers: Weak<Mutex<PeerMap>>,
+    pending: Weak<Mutex<PendingCandidates>>,
     crypto: MediaCrypto,
 }
 
@@ -230,6 +286,11 @@ impl PeerHandler {
             .lock()
             .ok()
             .and_then(|mut peers| peers.remove(&self.remote));
+        if let Some(pending) = self.pending.upgrade()
+            && let Ok(mut pending) = pending.lock()
+        {
+            pending.remove(&self.remote);
+        }
         if let Some(peer) = removed {
             tokio::spawn(async move {
                 let _ = peer.pc.close().await;
@@ -326,8 +387,8 @@ impl TrackReader {
     /// emitted. Plaintext is never produced from a frame that failed to
     /// authenticate.
     fn deliver(&self, seq: u16, timestamp_ms: u64, payload: &[u8]) -> DeliverOutcome {
-        if let Ok(mut last) = self.shared.last_wire_payload.lock() {
-            *last = Some(payload.to_vec());
+        if let Ok(mut last) = self.shared.last_wire.lock() {
+            *last = Some(WireFingerprint::of(payload));
         }
         let plaintext = match self.crypto.keys.read() {
             Ok(keyring) => keyring.decrypt_from(self.from, payload),
@@ -425,8 +486,9 @@ pub struct RtcManager {
     /// one broken peer cannot flood the daemon every frame.
     missing_key_reported: Mutex<HashMap<AuthorId, u32>>,
     /// Candidates that arrived before the peer or its remote description
-    /// existed. Drained when the description is applied.
-    pending_candidates: HashMap<AuthorId, Vec<RTCIceCandidateInit>>,
+    /// existed. Shared with the peer handlers so every teardown can clear
+    /// them; drained when the description is applied.
+    pending_candidates: Arc<Mutex<PendingCandidates>>,
     /// When each peer's current negotiation started and how many attempts have
     /// already been made, so a lost offer or answer is retried with backoff.
     negotiation: HashMap<AuthorId, Negotiation>,
@@ -436,14 +498,14 @@ impl RtcManager {
     /// Create a manager for `call_id`.
     ///
     /// The configuration is validated here, so a bad frame size or ICE URL
-    /// fails before any socket is opened. A fresh media keyring is generated
-    /// at epoch one; publish [`public_key`](Self::public_key) and install each
-    /// peer's authenticated key with [`install_peer_key`](Self::install_peer_key)
-    /// before media can flow.
+    /// fails before any socket is opened. The keyring is passed in rather than
+    /// installed later, so a manager can never build a peer connection before
+    /// the call's media keys exist.
     pub fn new(
         local_author: AuthorId,
         call_id: CallId,
         config: RtcConfig,
+        keys: Arc<RwLock<MediaKeyring>>,
         event_tx: Sender<RtcEvent>,
     ) -> Result<Self> {
         config.validate()?;
@@ -453,77 +515,18 @@ impl RtcManager {
             config,
             event_tx,
             peers: Arc::new(Mutex::new(PeerMap::new())),
-            keys: Arc::new(RwLock::new(MediaKeyring::generate(local_author, call_id))),
+            keys,
             decrypt_errors: Arc::new(AtomicU64::new(0)),
             missing_key_reported: Mutex::new(HashMap::new()),
-            pending_candidates: HashMap::new(),
+            pending_candidates: Arc::new(Mutex::new(PendingCandidates::new())),
             negotiation: HashMap::new(),
         })
     }
 
     /// The keyring shared with the daemon, so it can install peer keys and
-    /// rotate keys without rebuilding the manager.
+    /// adopt a new epoch without rebuilding the manager.
     pub fn keyring(&self) -> Arc<RwLock<MediaKeyring>> {
         Arc::clone(&self.keys)
-    }
-
-    /// Replace the keyring, for a daemon that constructs and owns one itself.
-    ///
-    /// Call this before the first peer is ensured: a receive task already
-    /// spawned keeps the keyring it was built with.
-    pub fn set_keyring(&mut self, keyring: Arc<RwLock<MediaKeyring>>) {
-        self.keys = keyring;
-    }
-
-    /// The local public key to publish in a signed control frame.
-    pub fn public_key(&self) -> Result<[u8; 32]> {
-        self.keys
-            .read()
-            .map(|keys| keys.public_key())
-            .map_err(|_| RtcError::Poisoned)
-    }
-
-    /// The current media key epoch.
-    pub fn key_epoch(&self) -> Result<u32> {
-        self.keys
-            .read()
-            .map(|keys| keys.epoch())
-            .map_err(|_| RtcError::Poisoned)
-    }
-
-    /// Install a peer's public key, authenticated by its signed control frame,
-    /// for the given epoch. Only the local epoch is accepted.
-    pub fn install_peer_key(
-        &mut self,
-        author: AuthorId,
-        epoch: u32,
-        public: [u8; 32],
-    ) -> Result<()> {
-        self.keys
-            .write()
-            .map_err(|_| RtcError::Poisoned)?
-            .install_peer(author, epoch, public)
-            .map_err(|err| RtcError::Crypto(err.to_string()))
-    }
-
-    /// Forget a peer's key. Media to and from that peer stops until a new key
-    /// is installed.
-    pub fn remove_peer_key(&mut self, author: AuthorId) -> Result<()> {
-        self.keys
-            .write()
-            .map_err(|_| RtcError::Poisoned)?
-            .remove_peer(author);
-        Ok(())
-    }
-
-    /// Move to the next epoch with a fresh local keypair. Every peer key is
-    /// cleared, so publish the new [`public_key`](Self::public_key) and install
-    /// each peer's new key before expecting media. Returns the new epoch.
-    pub fn rotate_keyring(&mut self) -> Result<u32> {
-        self.keys
-            .write()
-            .map(|mut keys| keys.rotate())
-            .map_err(|_| RtcError::Poisoned)
     }
 
     /// The crypto context handed to every peer connection this manager builds.
@@ -544,11 +547,8 @@ impl RtcManager {
             return Err(RtcError::SelfPeer);
         }
         self.reap_failed(remote).await;
-        if self.peer_opt(remote).is_some() {
-            let connected = self
-                .peer_opt(remote)
-                .is_some_and(|peer| peer.shared.state() == RTCPeerConnectionState::Connected);
-            if connected {
+        if let Some(peer) = self.peer_opt(remote) {
+            if peer.shared.state() == RTCPeerConnectionState::Connected {
                 // Keep a fresh, zero-attempt schedule so a later drop out of
                 // `connected` is noticed and renegotiated rather than being
                 // mistaken for a live peer forever.
@@ -567,23 +567,40 @@ impl RtcManager {
             // The offer or answer was lost, or the peer stalled in
             // new/connecting. Drop it and build a fresh connection so a new
             // offer is sent; the attempts count backs the next retry off.
-            self.recycle_peer(remote).await;
+            self.cleanup_peer(remote, true).await;
         }
 
+        self.install_new_peer(remote).await?;
+
+        if self.local_author < remote
+            && let Err(err) = self.emit_offer(remote).await
+        {
+            self.cleanup_peer(remote, false).await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Build, insert and schedule a fresh peer connection for `remote`.
+    ///
+    /// Both the ensure path and an inbound offer go through here, so attempt
+    /// counting and negotiation bookkeeping cannot drift apart.
+    async fn install_new_peer(&mut self, remote: AuthorId) -> Result<()> {
         let attempts = self
             .negotiation
             .get(&remote)
             .map(|negotiation| negotiation.attempts + 1)
             .unwrap_or(0);
-        let peer = build_peer(
-            self.local_author,
+        let peer = build_peer(PeerBuild {
+            local: self.local_author,
             remote,
-            self.call_id,
-            &self.config,
-            self.event_tx.clone(),
-            Arc::downgrade(&self.peers),
-            self.crypto(),
-        )
+            call_id: self.call_id,
+            config: &self.config,
+            event_tx: self.event_tx.clone(),
+            peers: Arc::downgrade(&self.peers),
+            pending: Arc::downgrade(&self.pending_candidates),
+            crypto: self.crypto(),
+        })
         .await?;
         self.insert_peer(remote, peer)?;
         self.negotiation.insert(
@@ -593,13 +610,6 @@ impl RtcManager {
                 attempts,
             },
         );
-
-        if self.local_author < remote
-            && let Err(err) = self.emit_offer(remote).await
-        {
-            self.drop_peer(remote).await;
-            return Err(err);
-        }
         Ok(())
     }
 
@@ -619,14 +629,24 @@ impl RtcManager {
         Duration::from_millis(self.config.negotiation_timeout_ms)
     }
 
-    /// Restart a stalled negotiation without resetting its backoff score.
-    async fn recycle_peer(&mut self, remote: AuthorId) {
+    /// Remove one peer connection and everything scoped to it.
+    ///
+    /// `keep_negotiation` leaves the retry schedule in place, which is what a
+    /// stalled or failed connection needs so the next install backs off.
+    /// Every teardown clears buffered candidates, because they belong to the
+    /// connection's ICE credentials and must not reach its replacement.
+    async fn cleanup_peer(&mut self, remote: AuthorId, keep_negotiation: bool) {
         let removed = self
             .peers
             .lock()
             .ok()
             .and_then(|mut peers| peers.remove(&remote));
-        self.pending_candidates.remove(&remote);
+        if let Ok(mut pending) = self.pending_candidates.lock() {
+            pending.remove(&remote);
+        }
+        if !keep_negotiation {
+            self.negotiation.remove(&remote);
+        }
         if let Some(peer) = removed {
             peer.shared.failed.store(true, Ordering::SeqCst);
             let _ = peer.pc.close().await;
@@ -651,10 +671,13 @@ impl RtcManager {
             RtcSignal::Offer { sdp } => self.on_offer(from, sdp).await,
             RtcSignal::Answer { sdp } => self.on_answer(from, sdp).await,
             RtcSignal::Candidate { candidate, mid } => {
+                // The index is resolved from the applied remote SDP once the
+                // peer exists; hard-coding zero would attach a second media
+                // section's candidate to the first one.
                 let init = RTCIceCandidateInit {
                     candidate,
                     sdp_mid: mid,
-                    sdp_mline_index: Some(0),
+                    sdp_mline_index: None,
                     ..Default::default()
                 };
                 self.on_candidate(from, init).await;
@@ -697,9 +720,9 @@ impl RtcManager {
         if packet.payload.is_empty() {
             return Err(RtcError::Packet("empty Opus payload".to_owned()));
         }
-        if packet.payload.len() > MAX_MEDIA_PAYLOAD {
+        if packet.payload.len() > MAX_MEDIA_PLAINTEXT_BYTES {
             return Err(RtcError::Packet(format!(
-                "payload is {} bytes, at most {MAX_MEDIA_PAYLOAD} are accepted",
+                "payload is {} bytes, at most {MAX_MEDIA_PLAINTEXT_BYTES} are accepted",
                 packet.payload.len()
             )));
         }
@@ -825,9 +848,10 @@ impl RtcManager {
     /// Feed one RTP payload through the same authenticate-and-emit path the
     /// remote track uses.
     ///
-    /// This exists so the media boundary can be exercised without a live
-    /// `PeerConnection`. A frame with no key, from the wrong epoch, replayed or
-    /// tampered with is counted and dropped; the call still returns `Ok`.
+    /// This is a test and diagnostics hook for exercising decryption without a
+    /// live `PeerConnection`. A frame with no key, from the wrong epoch,
+    /// replayed or tampered with is counted and dropped; the call still
+    /// returns `Ok`.
     pub fn ingest_rtp_payload(
         &self,
         from: AuthorId,
@@ -847,23 +871,19 @@ impl RtcManager {
         Ok(())
     }
 
-    /// The most recent RTP payload read from `remote` before decryption.
+    /// A fingerprint of the most recent RTP payload read from `remote` before
+    /// decryption.
     ///
-    /// When E2EE is active this is ciphertext, so it is safe to expose for
-    /// diagnostics. Returns `None` when no frame has been read yet.
-    pub fn last_wire_payload(&self, remote: AuthorId) -> Option<Vec<u8>> {
-        self.peer_opt(remote).and_then(|peer| {
-            peer.shared
-                .last_wire_payload
-                .lock()
-                .ok()
-                .and_then(|last| last.clone())
-        })
+    /// When E2EE is active the fingerprint is of ciphertext, never plaintext.
+    /// Returns `None` when no frame has been read yet.
+    pub fn last_wire_fingerprint(&self, remote: AuthorId) -> Option<WireFingerprint> {
+        self.peer_opt(remote)
+            .and_then(|peer| peer.shared.last_wire.lock().ok().and_then(|last| *last))
     }
 
     /// Close and forget the peer for `remote`. Safe to call when absent.
     pub async fn remove_peer(&mut self, remote: AuthorId) {
-        self.drop_peer(remote).await;
+        self.cleanup_peer(remote, false).await;
     }
 
     /// Close every peer. Safe to call more than once.
@@ -872,7 +892,9 @@ impl RtcManager {
             Ok(mut peers) => peers.drain().map(|(_, peer)| peer).collect(),
             Err(_) => return,
         };
-        self.pending_candidates.clear();
+        if let Ok(mut pending) = self.pending_candidates.lock() {
+            pending.clear();
+        }
         self.negotiation.clear();
         if let Ok(mut reported) = self.missing_key_reported.lock() {
             reported.clear();
@@ -956,31 +978,9 @@ impl RtcManager {
         });
         if self.peer_opt(from).is_none() || stalled {
             if stalled {
-                self.recycle_peer(from).await;
+                self.cleanup_peer(from, true).await;
             }
-            let peer = build_peer(
-                self.local_author,
-                from,
-                self.call_id,
-                &self.config,
-                self.event_tx.clone(),
-                Arc::downgrade(&self.peers),
-                self.crypto(),
-            )
-            .await?;
-            self.insert_peer(from, peer)?;
-            let attempts = self
-                .negotiation
-                .get(&from)
-                .map(|negotiation| negotiation.attempts + 1)
-                .unwrap_or(0);
-            self.negotiation.insert(
-                from,
-                Negotiation {
-                    started: Instant::now(),
-                    attempts,
-                },
-            );
+            self.install_new_peer(from).await?;
         }
 
         let peer = self.peer_opt(from).ok_or(RtcError::UnknownPeer(from))?;
@@ -988,6 +988,7 @@ impl RtcManager {
             // A duplicate offer on a connected peer is glare; ignore it.
             return Ok(());
         }
+        let mids = sdp_mids(&sdp);
         let description = match RTCSessionDescription::offer(sdp) {
             Ok(description) => description,
             Err(err) => {
@@ -1001,6 +1002,7 @@ impl RtcManager {
                 .fail_peer(from, format!("failed to apply offer: {err}"))
                 .await;
         }
+        peer.set_mids(mids);
         peer.has_remote.store(true, Ordering::SeqCst);
 
         let answer = match peer.pc.create_answer(None).await {
@@ -1039,6 +1041,7 @@ impl RtcManager {
         if peer.has_remote.load(Ordering::SeqCst) {
             return Ok(());
         }
+        let mids = sdp_mids(&sdp);
         let description = match RTCSessionDescription::answer(sdp) {
             Ok(description) => description,
             Err(err) => {
@@ -1052,6 +1055,7 @@ impl RtcManager {
                 .fail_peer(from, format!("failed to apply answer: {err}"))
                 .await;
         }
+        peer.set_mids(mids);
         peer.has_remote.store(true, Ordering::SeqCst);
         self.drain_pending(from, &peer).await;
         self.touch_negotiation(from);
@@ -1060,7 +1064,10 @@ impl RtcManager {
 
     async fn on_candidate(&mut self, from: AuthorId, candidate: RTCIceCandidateInit) {
         if let Err(reason) = validate_candidate(&candidate.candidate, &self.config) {
-            self.emit_error(format!("candidate from {} rejected: {reason}", from.short()));
+            self.emit_error(format!(
+                "candidate from {} rejected: {reason}",
+                from.short()
+            ));
             return;
         }
         let Some(peer) = self.peer_opt(from) else {
@@ -1073,23 +1080,32 @@ impl RtcManager {
         }
         // A rejected candidate is normally a stale one; it does not take the
         // peer down.
+        let candidate = resolve_mline_index(&peer, candidate);
         if let Err(err) = peer.pc.add_ice_candidate(candidate).await {
             self.emit_error(format!("candidate from {} rejected: {err}", from.short()));
         }
     }
 
     fn buffer_candidate(&mut self, from: AuthorId, candidate: RTCIceCandidateInit) {
-        let buffered = self.pending_candidates.entry(from).or_default();
+        let Ok(mut pending) = self.pending_candidates.lock() else {
+            return;
+        };
+        let buffered = pending.entry(from).or_default();
         if buffered.len() < MAX_PENDING_CANDIDATES {
             buffered.push(candidate);
         }
     }
 
     async fn drain_pending(&mut self, from: AuthorId, peer: &Arc<Peer>) {
-        let Some(candidates) = self.pending_candidates.remove(&from) else {
+        let candidates = match self.pending_candidates.lock() {
+            Ok(mut pending) => pending.remove(&from),
+            Err(_) => None,
+        };
+        let Some(candidates) = candidates else {
             return;
         };
         for candidate in candidates {
+            let candidate = resolve_mline_index(peer, candidate);
             if let Err(err) = peer.pc.add_ice_candidate(candidate).await {
                 self.emit_error(format!(
                     "buffered candidate from {} rejected: {err}",
@@ -1101,7 +1117,7 @@ impl RtcManager {
 
     async fn fail_peer(&mut self, remote: AuthorId, message: String) -> Result<()> {
         self.emit_error(format!("peer {}: {message}", remote.short()));
-        self.drop_peer(remote).await;
+        self.cleanup_peer(remote, false).await;
         Ok(())
     }
 
@@ -1128,38 +1144,56 @@ impl RtcManager {
             .map(|peer| peer.shared.failed.load(Ordering::SeqCst))
             .unwrap_or(false);
         if failed {
-            self.drop_peer(remote).await;
-        }
-    }
-
-    async fn drop_peer(&mut self, remote: AuthorId) {
-        let removed = self
-            .peers
-            .lock()
-            .ok()
-            .and_then(|mut peers| peers.remove(&remote));
-        self.pending_candidates.remove(&remote);
-        self.negotiation.remove(&remote);
-        if let Some(peer) = removed {
-            peer.shared.failed.store(true, Ordering::SeqCst);
-            let _ = peer.pc.close().await;
+            self.cleanup_peer(remote, false).await;
         }
     }
 
     /// Remove a peer from the shared map without awaiting its close. Used from
-    /// `send_audio`, which has only `&self`; the close runs in a task.
+    /// `send_audio`, which has only `&self`; the close runs in a task. The
+    /// retry schedule survives so a send failure still backs off.
     fn remove_shared(&self, remote: AuthorId) {
         let removed = self
             .peers
             .lock()
             .ok()
             .and_then(|mut peers| peers.remove(&remote));
+        if let Ok(mut pending) = self.pending_candidates.lock() {
+            pending.remove(&remote);
+        }
         if let Some(peer) = removed {
             tokio::spawn(async move {
                 let _ = peer.pc.close().await;
             });
         }
     }
+}
+
+/// Resolve a candidate's media-section index from the peer's remote SDP.
+///
+/// A candidate that already names an index keeps it. A single-section SDP has
+/// an unambiguous index zero; a multi-section SDP needs a mid, because
+/// guessing zero would attach the candidate to the wrong section.
+fn resolve_mline_index(peer: &Peer, mut candidate: RTCIceCandidateInit) -> RTCIceCandidateInit {
+    if candidate.sdp_mline_index.is_none() {
+        candidate.sdp_mline_index = peer.mline_index(candidate.sdp_mid.as_deref());
+    }
+    candidate
+}
+
+/// The `a=mid:` values from an SDP, in media-section order.
+fn sdp_mids(sdp: &str) -> Vec<String> {
+    let mut mids: Vec<String> = Vec::new();
+    for line in sdp.lines() {
+        let line = line.trim();
+        if line.starts_with("m=") {
+            mids.push(String::new());
+        } else if let Some(mid) = line.strip_prefix("a=mid:")
+            && let Some(current) = mids.last_mut()
+        {
+            *current = mid.trim().to_string();
+        }
+    }
+    mids
 }
 
 /// Validate a trickled candidate before it reaches the ICE agent.
@@ -1198,8 +1232,7 @@ fn address_allowed(address: IpAddr, config: &RtcConfig) -> bool {
             if v4.is_loopback() {
                 return config.allow_loopback_candidates;
             }
-            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local()
-            {
+            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local() {
                 return false;
             }
             if v4.is_private() {
@@ -1246,15 +1279,29 @@ fn validate_remote_sdp(sdp: &str, config: &RtcConfig) -> std::result::Result<(),
 }
 
 /// Build the `PeerConnection`, local Opus track and sender for one remote.
-async fn build_peer(
+/// Everything one peer connection needs from the manager that builds it.
+struct PeerBuild<'a> {
     local: AuthorId,
     remote: AuthorId,
     call_id: CallId,
-    config: &RtcConfig,
+    config: &'a RtcConfig,
     event_tx: Sender<RtcEvent>,
     peers: Weak<Mutex<PeerMap>>,
+    pending: Weak<Mutex<PendingCandidates>>,
     crypto: MediaCrypto,
-) -> Result<Peer> {
+}
+
+async fn build_peer(build: PeerBuild<'_>) -> Result<Peer> {
+    let PeerBuild {
+        local,
+        remote,
+        call_id,
+        config,
+        event_tx,
+        peers,
+        pending,
+        crypto,
+    } = build;
     let mut media = MediaEngine::default();
     media
         .register_default_codecs()
@@ -1292,6 +1339,7 @@ async fn build_peer(
         event_tx,
         shared: Arc::clone(&shared),
         peers,
+        pending,
         crypto,
     });
 
@@ -1344,6 +1392,7 @@ async fn build_peer(
         shared,
         payload_type: AsyncMutex::new(None),
         has_remote: AtomicBool::new(false),
+        mids: Mutex::new(Vec::new()),
     })
 }
 
@@ -1446,4 +1495,37 @@ fn derive_ssrc(local: AuthorId, remote: AuthorId, call_id: CallId) -> u32 {
         hash = hash.wrapping_mul(0x0100_0193);
     }
     hash | 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdp_mids_are_read_in_media_section_order() {
+        let sdp = "v=0\r\n\
+                   m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+                   a=mid:audio\r\n\
+                   m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+                   a=mid:video\r\n";
+        assert_eq!(sdp_mids(sdp), vec!["audio", "video"]);
+    }
+
+    #[test]
+    fn an_sdp_without_mids_reports_one_section() {
+        assert_eq!(sdp_mids("v=0\r\nm=audio 9 RTP/SAVPF 111\r\n"), vec![""]);
+        assert!(sdp_mids("v=0\r\n").is_empty());
+    }
+
+    #[test]
+    fn a_wire_fingerprint_distinguishes_payloads() {
+        let plaintext = b"opus frame";
+        let sealed = b"sealed opus frame with a tag";
+        assert_eq!(WireFingerprint::of(plaintext).len, plaintext.len());
+        assert_ne!(WireFingerprint::of(plaintext), WireFingerprint::of(sealed));
+        assert_eq!(
+            WireFingerprint::of(plaintext),
+            WireFingerprint::of(b"opus frame")
+        );
+    }
 }

@@ -4625,7 +4625,6 @@ dependencies = [
  "blake3",
  "chacha20poly1305",
  "ovvc-core",
- "ovvc-media",
  "rand 0.8.8",
  "serde",
  "thiserror 2.0.21",

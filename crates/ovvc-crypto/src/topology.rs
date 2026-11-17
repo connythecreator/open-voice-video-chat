@@ -7,12 +7,11 @@
 //! recipient. No leaf holds a key for another leaf.
 //!
 //! This type is deliberately in `ovvc-crypto` rather than `ovvc-media`: it is
-//! a key-selection rule, not a call-membership rule. The media plane decides
-//! the topology, and the daemon uses this to decide which published peer keys
-//! it actually installs.
+//! a key-selection rule, not a call-membership rule. The media plane elects a
+//! hub, and the daemon uses this to decide which published peer keys it
+//! actually installs.
 
 use ovvc_core::{AuthorId, HubPolicy};
-use ovvc_media::CallTopology;
 
 /// The pairwise key set for one call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,29 +24,29 @@ pub enum KeyTopology {
 }
 
 impl KeyTopology {
-    /// The key set implied by a call topology.
+    /// The key set implied by an elected hub.
     ///
     /// A two-member mesh is a direct pair and uses one pairwise key, which is
-    /// the same key set as `AllPairs` for two members.
-    pub fn for_call(topology: &CallTopology) -> Self {
-        match topology {
-            CallTopology::Mesh => Self::AllPairs,
-            CallTopology::Star { hub, .. } => Self::Star { hub: *hub },
+    /// the same key set as `AllPairs` for two members. A mesh has no hub, so
+    /// `None` is the all-pairs set.
+    pub fn for_call(hub: Option<AuthorId>) -> Self {
+        match hub {
+            Some(hub) => Self::Star { hub },
+            None => Self::AllPairs,
         }
     }
 
-    /// The key set implied by a call topology and the commune hub policy.
+    /// The key set implied by an elected hub and the commune hub policy.
     ///
     /// A trusted hub decrypts and mixes, so the leaf-to-hub key is enough. A
     /// ciphertext-only hub must not see the media, so every leaf keeps an
     /// all-pairs key set and the hub only relays opaque per-recipient frames.
     /// That is the paranoid star the policy allows, and it costs the leaf an
     /// uplink per recipient.
-    pub fn for_call_with_hub(topology: &CallTopology, policy: HubPolicy) -> Self {
-        match topology {
-            CallTopology::Mesh => Self::AllPairs,
-            CallTopology::Star { hub, .. } if policy.can_decrypt() => Self::Star { hub: *hub },
-            CallTopology::Star { .. } => Self::AllPairs,
+    pub fn for_call_with_hub(hub: Option<AuthorId>, policy: HubPolicy) -> Self {
+        match hub {
+            Some(hub) if policy.can_decrypt() => Self::Star { hub },
+            _ => Self::AllPairs,
         }
     }
 
@@ -133,26 +132,20 @@ mod tests {
     #[test]
     fn a_two_member_call_uses_one_pairwise_key_under_either_topology() {
         let members = [author(1), author(2)];
-        let direct = KeyTopology::for_call(&CallTopology::Mesh);
-        let star = KeyTopology::for_call(&CallTopology::Star {
-            hub: author(1),
-            leaves: vec![author(2)],
-        });
+        let direct = KeyTopology::for_call(None);
+        let star = KeyTopology::for_call(Some(author(1)));
         assert_eq!(direct.peers_for(author(2), &members), vec![author(1)]);
         assert_eq!(star.peers_for(author(2), &members), vec![author(1)]);
     }
 
     #[test]
     fn a_ciphertext_only_hub_keeps_the_all_pairs_key_set() {
-        let topology = CallTopology::Star {
-            hub: author(2),
-            leaves: vec![author(1), author(3)],
-        };
-        let trusted = KeyTopology::for_call_with_hub(&topology, HubPolicy::elected());
+        let hub = Some(author(2));
+        let trusted = KeyTopology::for_call_with_hub(hub, HubPolicy::elected());
         assert_eq!(trusted, KeyTopology::Star { hub: author(2) });
         // The same star with a hub that cannot decrypt is a relay: every leaf
         // seals for every recipient, because the hub cannot re-seal.
-        let relayed = KeyTopology::for_call_with_hub(&topology, HubPolicy::pairwise());
+        let relayed = KeyTopology::for_call_with_hub(hub, HubPolicy::pairwise());
         assert_eq!(relayed, KeyTopology::AllPairs);
         let members = [author(1), author(2), author(3)];
         assert_eq!(
@@ -165,10 +158,7 @@ mod tests {
     fn a_star_key_set_never_contains_a_leaf_other_than_the_hub() {
         let hub = author(2);
         let members = [author(1), hub, author(3), author(4)];
-        let keys = KeyTopology::for_call(&CallTopology::Star {
-            hub,
-            leaves: vec![author(1), author(3), author(4)],
-        });
+        let keys = KeyTopology::for_call(Some(hub));
         for leaf in [author(1), author(3), author(4)] {
             assert_eq!(keys.peers_for(leaf, &members), vec![hub]);
             for peer in keys.peers_for(leaf, &members) {

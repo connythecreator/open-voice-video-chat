@@ -14,9 +14,14 @@ use crate::error::{MediaError, Result};
 pub const MEDIA_VERSION: u8 = 1;
 
 /// The largest payload a single packet may carry.
-pub const MAX_MEDIA_PAYLOAD: usize = 1200;
+///
+/// The live path is a sealed frame, so the cap is the plaintext limit plus
+/// the crypto header and tag. The plaintext limit itself is enforced by the
+/// encoder and the RTC transport.
+pub const MAX_MEDIA_PAYLOAD: usize = ovvc_core::MAX_MEDIA_PACKET_BYTES;
 
 /// Fixed header size: version, kind, call id, author, seq, timestamp, length.
+#[cfg(any(test, feature = "fuzz"))]
 const HEADER_LEN: usize = 1 + 1 + 16 + 32 + 2 + 8 + 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -26,6 +31,7 @@ pub enum MediaKind {
     Screen,
 }
 
+#[cfg(any(test, feature = "fuzz"))]
 impl MediaKind {
     const fn to_byte(self) -> u8 {
         match self {
@@ -45,7 +51,25 @@ impl MediaKind {
     }
 }
 
+/// The fields a serialized packet carries.
+///
+/// Deserialization goes through [`MediaPacket::try_from`] so a packet from
+/// the wire cannot claim a version or a payload the live path would not
+/// accept. The binary [`encode`](MediaPacket::encode) form is test and fuzz
+/// only; the live transport uses serde.
+#[derive(serde::Deserialize)]
+struct MediaPacketFields {
+    version: u8,
+    kind: MediaKind,
+    call_id: CallId,
+    author: AuthorId,
+    seq: u16,
+    timestamp_ms: u64,
+    payload: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "MediaPacketFields")]
 pub struct MediaPacket {
     pub version: u8,
     pub kind: MediaKind,
@@ -54,6 +78,34 @@ pub struct MediaPacket {
     pub seq: u16,
     pub timestamp_ms: u64,
     pub payload: Vec<u8>,
+}
+
+impl TryFrom<MediaPacketFields> for MediaPacket {
+    type Error = String;
+
+    fn try_from(fields: MediaPacketFields) -> std::result::Result<Self, Self::Error> {
+        if fields.version != MEDIA_VERSION {
+            return Err(format!(
+                "unsupported media version {}, expected {MEDIA_VERSION}",
+                fields.version
+            ));
+        }
+        if fields.payload.len() > MAX_MEDIA_PAYLOAD {
+            return Err(format!(
+                "packet payload is {} bytes, above the {MAX_MEDIA_PAYLOAD}-byte limit",
+                fields.payload.len()
+            ));
+        }
+        Ok(Self {
+            version: fields.version,
+            kind: fields.kind,
+            call_id: fields.call_id,
+            author: fields.author,
+            seq: fields.seq,
+            timestamp_ms: fields.timestamp_ms,
+            payload: fields.payload,
+        })
+    }
 }
 
 impl MediaPacket {
@@ -78,7 +130,10 @@ impl MediaPacket {
             payload,
         })
     }
+}
 
+#[cfg(any(test, feature = "fuzz"))]
+impl MediaPacket {
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.payload.len() > MAX_MEDIA_PAYLOAD {
             return Err(MediaError::PacketTooLarge(self.payload.len()));
@@ -284,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn postcard_round_trips_every_kind_and_decode_rejects_a_wrong_version() {
+    fn serde_round_trips_and_refuses_an_invalid_wire_packet() {
         for kind in [MediaKind::Audio, MediaKind::Video, MediaKind::Screen] {
             let original = packet(kind);
             let bytes = postcard::to_allocvec(&original).expect("postcard encode");
@@ -292,13 +347,16 @@ mod tests {
             assert_eq!(decoded, original);
         }
 
-        // The postcard path carries the version unchanged; the wire decoder
-        // must still refuse a packet from a future version.
-        let mut encoded = packet(MediaKind::Audio).encode().expect("encode");
-        encoded[0] = MEDIA_VERSION + 1;
-        assert!(matches!(
-            MediaPacket::decode(&encoded),
-            Err(MediaError::Malformed(_))
-        ));
+        // Deserialization is the live path, so it must enforce the same
+        // version and payload cap the binary decoder does.
+        let mut future = packet(MediaKind::Audio);
+        future.version = MEDIA_VERSION + 1;
+        let bytes = postcard::to_allocvec(&future).expect("postcard encode");
+        assert!(postcard::from_bytes::<MediaPacket>(&bytes).is_err());
+
+        let mut oversized = packet(MediaKind::Audio);
+        oversized.payload = vec![0; MAX_MEDIA_PAYLOAD + 1];
+        let bytes = postcard::to_allocvec(&oversized).expect("postcard encode");
+        assert!(postcard::from_bytes::<MediaPacket>(&bytes).is_err());
     }
 }

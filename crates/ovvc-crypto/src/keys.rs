@@ -1,7 +1,6 @@
 //! X25519 key agreement and the pairwise media KDF.
 
-use ovvc_core::AuthorId;
-use ovvc_media::CallId;
+use ovvc_core::{AuthorId, CallId};
 use rand::rngs::OsRng;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;

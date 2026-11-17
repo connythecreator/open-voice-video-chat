@@ -71,10 +71,11 @@ pub const WIRE_OVERHEAD_BYTES: usize = HEADER_BYTES + TAG_BYTES;
 
 /// Largest plaintext a single media frame may carry.
 ///
-/// This is derived from the media packet's payload cap rather than equalling
-/// it: the sealed payload is [`MAX_CIPHERTEXT_BYTES`], which must still fit in
-/// one [`ovvc_media::MAX_MEDIA_PAYLOAD`]-sized packet on the libp2p path.
-pub const MAX_PLAINTEXT_BYTES: usize = ovvc_media::MAX_MEDIA_PAYLOAD - WIRE_OVERHEAD_BYTES;
+/// The limit is the one the encoder and the RTC transport enforce, so a frame
+/// they accept is never refused here. The sealed payload is
+/// [`MAX_CIPHERTEXT_BYTES`], which must still fit in one `MediaPacket` on the
+/// libp2p path.
+pub const MAX_PLAINTEXT_BYTES: usize = ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 
 /// Largest complete wire payload: `HEADER_BYTES + MAX_PLAINTEXT_BYTES + TAG_BYTES`.
 pub const MAX_CIPHERTEXT_BYTES: usize = HEADER_BYTES + MAX_PLAINTEXT_BYTES + TAG_BYTES;
@@ -84,7 +85,6 @@ const _: () = assert!(NONCE_BYTES == HEADER_BYTES);
 const _: () = assert!(MEDIA_KEY_VERSION == 1);
 const _: () = assert!(NONCE_BYTES == 12);
 const _: () = assert!(TAG_BYTES == 16);
-const _: () = assert!(MAX_PLAINTEXT_BYTES == 1172);
-const _: () = assert!(WIRE_OVERHEAD_BYTES == 28);
-const _: () = assert!(MAX_CIPHERTEXT_BYTES == 1200);
-const _: () = assert!(MAX_CIPHERTEXT_BYTES == ovvc_media::MAX_MEDIA_PAYLOAD);
+const _: () = assert!(MAX_PLAINTEXT_BYTES == 1200);
+const _: () = assert!(WIRE_OVERHEAD_BYTES == ovvc_core::MEDIA_WIRE_OVERHEAD_BYTES);
+const _: () = assert!(MAX_CIPHERTEXT_BYTES == ovvc_core::MAX_MEDIA_PACKET_BYTES);
