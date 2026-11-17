@@ -4,6 +4,7 @@ pub mod error;
 pub mod identity;
 pub mod invite;
 pub mod markdown;
+pub mod media;
 pub mod mentions;
 pub mod model;
 pub mod policy;
@@ -20,6 +21,9 @@ pub use diagnostic::{Diagnostic, ErrorClass};
 pub use error::{CoreError, Result};
 pub use identity::Identity;
 pub use invite::{Invite, InviteBody};
+pub use media::{
+    CallId, MAX_MEDIA_PACKET_BYTES, MAX_MEDIA_PLAINTEXT_BYTES, MEDIA_WIRE_OVERHEAD_BYTES,
+};
 pub use mentions::{has_mention_syntax, parse_mentions};
 pub use model::{
     AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView, DirectConversation,

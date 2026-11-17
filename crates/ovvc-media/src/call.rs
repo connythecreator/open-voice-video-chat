@@ -6,13 +6,14 @@
 //! frames. No audio and no network live here.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use ovvc_core::{AuthorId, CallScope, ChannelId, HubPolicy};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{NegotiatedCodec, ProfileSet, negotiate};
 use crate::error::{MediaError, Result};
+
+pub use ovvc_core::CallId;
 
 /// The default mesh limit: calls at or below this size are fully connected.
 /// A larger `Auto` call is a flat star. The limit is a parameter of
@@ -21,52 +22,6 @@ pub const MESH_LIMIT: usize = 6;
 
 /// A member that has not sent a heartbeat for longer than this is dropped.
 pub const VOICE_MEMBER_TIMEOUT_MS: u64 = 20_000;
-
-const CALL_ID_DOMAIN: &[u8] = b"ovvc/voice-call/v1\0";
-
-/// A deterministic identifier for the call in a channel.
-///
-/// It is derived from the channel id so every member computes the same id
-/// without another round trip. A channel has at most one call at a time.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct CallId(pub [u8; 16]);
-
-impl CallId {
-    pub fn for_channel(channel: ChannelId) -> Self {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(CALL_ID_DOMAIN);
-        hasher.update(&channel.0);
-        let digest = hasher.finalize();
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&digest.as_bytes()[..16]);
-        Self(out)
-    }
-
-    pub fn to_hex(&self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(32);
-        for byte in self.0 {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-        out
-    }
-}
-
-impl fmt::Display for CallId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.to_hex())
-    }
-}
-
-impl fmt::Debug for CallId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("CallId")
-            .field(&self.to_hex())
-            .finish()
-    }
-}
 
 /// The per-member flags a client publishes to the call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +121,21 @@ pub fn topology_for_with_limit(
     CallTopology::flat_star(root, members)
 }
 
+/// Derive a topology and the hub it elected in one place.
+///
+/// Both the live call and the signalled snapshot use this, so the two cannot
+/// disagree about which member is the hub.
+pub(crate) fn derive_topology(
+    members: &[AuthorId],
+    scope: CallScope,
+    hub: Option<AuthorId>,
+    mesh_limit: usize,
+) -> (CallTopology, Option<AuthorId>) {
+    let topology = topology_for_with_limit(members, scope, hub, mesh_limit);
+    let hub = topology.hub();
+    (topology, hub)
+}
+
 impl CallTopology {
     /// Build the flat star for `members` around `hub`.
     ///
@@ -201,9 +171,7 @@ impl CallTopology {
             .collect();
         leaves.sort();
         leaves.dedup();
-        let deep = parents
-            .iter()
-            .any(|(_, parent)| *parent != hub);
+        let deep = parents.iter().any(|(_, parent)| *parent != hub);
         let members: Vec<AuthorId> = std::iter::once(hub).chain(leaves.iter().copied()).collect();
         (CallTopology::flat_star(hub, &members), deep)
     }
@@ -232,9 +200,7 @@ impl CallTopology {
     pub fn parent_of(&self, author: AuthorId) -> Option<AuthorId> {
         match self {
             CallTopology::Mesh => None,
-            CallTopology::Star { hub, leaves } => {
-                leaves.contains(&author).then_some(*hub)
-            }
+            CallTopology::Star { hub, leaves } => leaves.contains(&author).then_some(*hub),
         }
     }
 
@@ -332,8 +298,9 @@ impl VoiceSnapshot {
         mesh_limit: usize,
     ) {
         let members: Vec<AuthorId> = self.members.iter().map(|member| member.author).collect();
-        self.topology = topology_for_with_limit(&members, scope, hub, mesh_limit);
-        self.hub = self.topology.hub();
+        let (topology, elected) = derive_topology(&members, scope, hub, mesh_limit);
+        self.topology = topology;
+        self.hub = elected;
         self.scope = scope;
         self.hub_policy = hub_policy;
         self.key_epoch = key_epoch;
@@ -414,7 +381,10 @@ pub enum VoiceChange {
     Joined(AuthorId),
     Left(AuthorId),
     Updated(AuthorId),
-    SpeakingChanged { author: AuthorId, speaking: bool },
+    SpeakingChanged {
+        author: AuthorId,
+        speaking: bool,
+    },
     Expired(AuthorId),
     /// The media hub, topology or key epoch changed without a membership
     /// change. The snapshot carries the new hub and epoch.
@@ -510,8 +480,9 @@ impl VoiceCall {
 
     fn recompute(&mut self, now_ms: u64) {
         let members: Vec<AuthorId> = self.members.keys().copied().collect();
-        self.topology = topology_for_with_limit(&members, self.scope, self.hub, self.mesh_limit);
-        self.hub = self.topology.hub();
+        let (topology, hub) = derive_topology(&members, self.scope, self.hub, self.mesh_limit);
+        self.topology = topology;
+        self.hub = hub;
         self.codec = negotiate(
             self.members.values().map(|member| member.profiles),
             self.members.values().any(|member| member.state.video),
@@ -835,16 +806,6 @@ mod tests {
     }
 
     #[test]
-    fn call_id_is_deterministic_and_hex_formatted() {
-        let first = CallId::for_channel(channel());
-        let second = CallId::for_channel(channel());
-        assert_eq!(first, second);
-        assert_ne!(first, CallId::for_channel(other_channel()));
-        assert_eq!(first.to_hex().len(), 32);
-        assert_eq!(first.to_string(), first.to_hex());
-    }
-
-    #[test]
     fn two_members_join_into_a_mesh_with_opus() {
         let mut plane = VoicePlane::new();
         join(&mut plane, channel(), author(1), 100);
@@ -987,6 +948,27 @@ mod tests {
     }
 
     #[test]
+    fn the_call_and_a_stamped_snapshot_derive_the_same_hub() {
+        let mut plane = VoicePlane::with_policy(CallScope::Star, HubPolicy::default());
+        for index in 1..=4 {
+            join(&mut plane, channel(), author(index), 0);
+        }
+        let hub = author(3);
+        assert!(plane.set_hub(channel(), Some(hub), 10));
+
+        let snapshot = plane.snapshot(channel()).expect("call");
+        assert_eq!(snapshot.hub, Some(hub));
+        assert_eq!(snapshot.topology.hub(), Some(hub));
+
+        // The control plane stamps a snapshot with the elected hub. It must
+        // arrive at the topology the call already computed.
+        let mut stamped = snapshot.clone();
+        stamped.apply_hub(CallScope::Star, HubPolicy::default(), Some(hub), 4);
+        assert_eq!(stamped.hub, snapshot.hub);
+        assert_eq!(stamped.topology, snapshot.topology);
+    }
+
+    #[test]
     fn six_members_use_a_mesh_and_seven_a_flat_star() {
         let mut plane = VoicePlane::new();
         for index in 1..=6 {
@@ -1073,11 +1055,7 @@ mod tests {
             }
         );
 
-        let mut plane = VoicePlane::with_policy_and_limit(
-            CallScope::Auto,
-            HubPolicy::default(),
-            2,
-        );
+        let mut plane = VoicePlane::with_policy_and_limit(CallScope::Auto, HubPolicy::default(), 2);
         for index in 1..=3 {
             join(&mut plane, channel(), author(index), 0);
         }
@@ -1092,8 +1070,7 @@ mod tests {
         let b = author(3);
         let c = author(4);
         // `b` names `a` and `c` names `b`, so the input describes a chain.
-        let (topology, deep) =
-            CallTopology::flatten_star(hub, &[(a, hub), (b, a), (c, b)]);
+        let (topology, deep) = CallTopology::flatten_star(hub, &[(a, hub), (b, a), (c, b)]);
         assert!(deep, "the caller can see the input was deeper than one hop");
         assert_eq!(
             topology,
@@ -1110,7 +1087,13 @@ mod tests {
         // A one-level list is not flagged as deeper.
         let (flat, deep) = CallTopology::flatten_star(hub, &[(a, hub), (b, hub)]);
         assert!(!deep);
-        assert_eq!(flat, CallTopology::Star { hub, leaves: vec![a, b] });
+        assert_eq!(
+            flat,
+            CallTopology::Star {
+                hub,
+                leaves: vec![a, b]
+            }
+        );
     }
 
     #[test]

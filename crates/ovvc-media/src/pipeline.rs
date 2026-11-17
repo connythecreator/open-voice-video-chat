@@ -4,8 +4,9 @@
 //! [`AudioPipeline`], a list of [`AudioNode`]s wired by name, and the crate
 //! validates it before anything is run. A node names its inputs rather than
 //! holding pointers, so the same graph survives serialisation, editing and a
-//! restart. The graph is deliberately tiny and transport-free; the daemon is
-//! responsible for turning a validated order into real audio.
+//! restart. The graph is transport-free; `ovvc-audio` executes the capture and
+//! playback endpoints, the mixer and the first `Gain`, and its configuration
+//! loader rejects every other node kind rather than claiming to run it.
 //!
 //! A pipeline has one or more input roots and a single output. Capture graphs
 //! have exactly one microphone root; playback graphs use one decoder root per
@@ -921,10 +922,6 @@ mod tests {
             };
             let _ = pipeline.validate();
             let _ = pipeline.topological_order();
-
-            let mut engine = crate::engine::shipped_audio_engine();
-            engine.name = id.to_string();
-            let _ = engine.validate();
         }
     }
 }

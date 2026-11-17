@@ -11,14 +11,12 @@
 //! * [`level`] — frame RMS and hysteresis-based speaking detection;
 //! * [`loopback`] — a null-backend synthetic source, null sink and harness
 //!   that drive encode, packet, jitter and decode without a sound card;
-//! * [`engine`] — capability descriptors for the shipped and custom engines;
-//! * [`pipeline`] — the user-editable, declarative audio graph.
+//! * [`pipeline`] — the declarative capture and playback gain graph.
 //!
 //! A later Opus/cpal stage drives these types but none of them require either.
 
 pub mod call;
 pub mod codec;
-pub mod engine;
 pub mod error;
 pub mod jitter;
 pub mod level;
@@ -31,11 +29,7 @@ pub use call::{
     VoiceCall, VoiceChange, VoiceMember, VoiceMemberState, VoicePlane, VoiceSnapshot, VoiceUpdate,
     topology_for, topology_for_with_limit,
 };
-pub use codec::{NegotiatedCodec, ProfileSet, VoiceProfile, negotiate};
-pub use engine::{
-    AudioCodecInfo, AudioEngineInfo, VideoCodecInfo, VideoEngineInfo, shipped_audio_engine,
-    shipped_video_engine,
-};
+pub use codec::{NegotiatedCodec, ProfileSet, SUPPORTED_FRAME_MS, VoiceProfile, negotiate};
 pub use error::{MediaError, Result};
 pub use jitter::{
     DEFAULT_DEPTH, JitterBuffer, JitterStats, MAX_BUFFERED, MediaFrame, PushOutcome,
