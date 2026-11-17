@@ -14,6 +14,7 @@ use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, ChannelView, DirectConversation, ErrorClass, GuildId,
     GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
 };
+use ovvc_frontend::{Presence, VOICE_CAPACITY, format_date, reaction_label};
 use ovvc_ipc::{PolicyView, SearchHit, VoiceAudioStats};
 
 use crate::markdown;
@@ -188,12 +189,7 @@ fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(kind)
-                        .size(11.0)
-                        .strong()
-                        .color(colour),
-                );
+                ui.label(RichText::new(kind).size(11.0).strong().color(colour));
                 ui.label(RichText::new(text).size(11.0).color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("[ dismiss ]").clicked() {
@@ -588,7 +584,7 @@ fn dm_row(
     let marker = state
         .presence
         .get(&conversation.peer.author)
-        .map(|status| theme::presence_glyph(*status))
+        .map(|status| Presence::from(*status).glyph())
         .unwrap_or("-");
     painter.text(
         rect.left_center() + egui::vec2(6.0, 0.0),
@@ -616,8 +612,8 @@ fn presence_menu(
     t: &theme::Palette,
 ) {
     let current = state.own_presence;
-    let glyph = theme::presence_glyph(current);
-    let label = format!("{glyph} {}", presence_label(current));
+    let glyph = Presence::from(current).glyph();
+    let label = format!("{glyph} {}", Presence::from(current).name());
     ui.menu_button(
         RichText::new(label)
             .size(11.0)
@@ -631,7 +627,10 @@ fn presence_menu(
             ] {
                 let marker = if status == current { "*" } else { " " };
                 if ui
-                    .button(format!("{marker} {glyph} {}", presence_label(status)))
+                    .button(format!(
+                        "{marker} {glyph} {}",
+                        Presence::from(status).name()
+                    ))
                     .clicked()
                 {
                     state.own_presence = status;
@@ -643,15 +642,6 @@ fn presence_menu(
             }
         },
     );
-}
-
-fn presence_label(status: PresenceStatus) -> &'static str {
-    match status {
-        PresenceStatus::Online => "online",
-        PresenceStatus::Away => "away",
-        PresenceStatus::DoNotDisturb => "dnd",
-        PresenceStatus::Offline => "offline",
-    }
 }
 
 // --- member panel ----------------------------------------------------------
@@ -747,7 +737,7 @@ fn draw_member_panel(
                             .horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(
-                                    RichText::new(theme::presence_glyph(status))
+                                    RichText::new(Presence::from(status).glyph())
                                         .size(12.0)
                                         .color(t.presence_color(status)),
                                 );
@@ -805,7 +795,10 @@ fn current_user_card(
         PresenceStatus::Offline
     };
 
-    let avatar_rect = egui::Rect::from_min_size(rect.left_top() + egui::vec2(6.0, 5.0), egui::vec2(40.0, 40.0));
+    let avatar_rect = egui::Rect::from_min_size(
+        rect.left_top() + egui::vec2(6.0, 5.0),
+        egui::vec2(40.0, 40.0),
+    );
     let mut avatar_ui = ui.new_child(egui::UiBuilder::new().max_rect(avatar_rect));
     avatar_tile(&mut avatar_ui, author, t.accent, status, t);
 
@@ -835,8 +828,8 @@ fn current_user_card(
         text_ui.label(
             RichText::new(format!(
                 "{} {}  ! daemon",
-                theme::presence_glyph(PresenceStatus::Offline),
-                presence_label(PresenceStatus::Offline)
+                Presence::from(PresenceStatus::Offline).glyph(),
+                Presence::from(PresenceStatus::Offline).name()
             ))
             .size(10.0)
             .color(t.red),
@@ -949,11 +942,9 @@ fn draw_central(
                     }
                     ChannelKind::Forum => {
                         ui.label(
-                            RichText::new(
-                                "-- forum channel: no thread UI yet --",
-                            )
-                            .size(11.0)
-                            .color(t.yellow),
+                            RichText::new("-- forum channel: no thread UI yet --")
+                                .size(11.0)
+                                .color(t.yellow),
                         );
                     }
                     _ => {}
@@ -1186,12 +1177,6 @@ fn onboarding(
         }
     });
 }
-
-/// Calls at or below this size are fully connected under the automatic scope.
-/// Above it the control plane reports a flat star and the media path forwards
-/// each leaf through the elected hub. Mirrors `ovvc_media::MESH_LIMIT` so the
-/// panel does not grow a media dependency to render one number.
-const VOICE_CAPACITY: usize = 6;
 
 /// The voice-channel panel: join/leave, the three local flags, the roster and
 /// the daemon's audio counters. It replaces the transcript, because a voice
@@ -1469,10 +1454,7 @@ fn voice_media_line(topology: &ovvc_control::CallTopology) -> String {
         ovvc_control::CallTopology::Mesh => "media: mesh  keys: all-pairs".to_string(),
         ovvc_control::CallTopology::Star { leaves, .. } => {
             let noun = if leaves.len() == 1 { "leaf" } else { "leaves" };
-            format!(
-                "media: star  {} {noun}  keys: leaf->hub",
-                leaves.len()
-            )
+            format!("media: star  {} {noun}  keys: leaf->hub", leaves.len())
         }
     }
 }
@@ -1894,8 +1876,8 @@ fn message_control_band(
     }
 
     if !message.deleted {
-        let react = egui::Button::new(RichText::new("[ react ]").size(10.0).color(t.muted))
-            .frame(false);
+        let react =
+            egui::Button::new(RichText::new("[ react ]").size(10.0).color(t.muted)).frame(false);
         let _ = egui::containers::menu::MenuButton::from_button(react).ui(&mut band, |ui| {
             for (emoji, label) in [
                 ("\u{1f44d}", "+1"),
@@ -1919,8 +1901,7 @@ fn message_control_band(
         });
     }
 
-    let more =
-        egui::Button::new(RichText::new("[ more ]").size(10.0).color(t.muted)).frame(false);
+    let more = egui::Button::new(RichText::new("[ more ]").size(10.0).color(t.muted)).frame(false);
     let _ = egui::containers::menu::MenuButton::from_button(more).ui(&mut band, |ui| {
         if !message.deleted && ui.button("[ reply ]").clicked() {
             actions.push(Action::Reply {
@@ -2009,17 +1990,13 @@ fn avatar_tile(
         egui::CornerRadius::ZERO,
         t.presence_color(presence),
     );
-    response.on_hover_text(format!("{} [{}]", author, theme::presence_glyph(presence)))
+    response.on_hover_text(format!("{} [{}]", author, Presence::from(presence).glyph()))
 }
 
 /// Fifteen bits of stable noise from an author id, one per identicon cell in
 /// the left three columns of a five-cell-wide tile.
 fn identicon(seed: &[u8]) -> [bool; 15] {
-    let mut hash = 0x811c_9dc5u32;
-    for byte in seed {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
+    let mut hash = ovvc_theme::author_hash(seed);
     let mut bits = [false; 15];
     for bit in &mut bits {
         hash ^= hash << 13;
@@ -3101,87 +3078,6 @@ fn floor_is_empty(view: &PolicyView) -> bool {
         && floor.plugins.is_none()
 }
 
-/// One row per policy axis: guild value, client floor, effective value and
-/// whether the client floor raised it.
-fn policy_rows(view: &PolicyView) -> Vec<(&'static str, String, String, String, bool)> {
-    let guild = &view.guild;
-    let floor = &view.client_floor;
-    let effective = &view.effective;
-    let raised = |axis: &str| view.raised_by_client.iter().any(|name| name == axis);
-    vec![
-        (
-            "discovery",
-            format!("{:?}", guild.discovery),
-            floor
-                .discovery
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.discovery),
-            raised("discovery"),
-        ),
-        (
-            "transport",
-            format!("{:?}", guild.transport),
-            floor
-                .transport
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.transport),
-            raised("transport"),
-        ),
-        (
-            "padding",
-            format!("{:?}", guild.padding),
-            floor
-                .padding
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.padding),
-            raised("padding"),
-        ),
-        (
-            "author_identity",
-            format!("{:?}", guild.author_identity),
-            floor
-                .author_identity
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.author_identity),
-            raised("author_identity"),
-        ),
-        (
-            "timestamps",
-            format!("{:?}", guild.timestamps),
-            floor
-                .timestamps
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.timestamps),
-            raised("timestamps"),
-        ),
-        (
-            "hardware_keys",
-            format!("{:?}", guild.hardware_keys),
-            floor
-                .hardware_keys
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.hardware_keys),
-            raised("hardware_keys"),
-        ),
-        (
-            "plugins",
-            format!("{:?}", guild.plugins),
-            floor
-                .plugins
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.plugins),
-            raised("plugins"),
-        ),
-    ]
-}
-
 // --- full-page views -------------------------------------------------------
 
 /// A 34 px page header with a close control. The app top bar is not drawn
@@ -3208,10 +3104,8 @@ fn page_header(
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(close_label).size(11.0).color(t.muted),
-                            )
-                            .frame(false),
+                            egui::Button::new(RichText::new(close_label).size(11.0).color(t.muted))
+                                .frame(false),
                         )
                         .clicked()
                     {
@@ -3244,10 +3138,7 @@ fn settings_label(
 
 fn row_divider(ui: &mut egui::Ui, t: &theme::Palette) {
     ui.add_space(4.0);
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 1.0),
-        Sense::hover(),
-    );
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter()
         .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
 }
@@ -3275,8 +3166,7 @@ fn detail_slider(
     t: &theme::Palette,
 ) {
     let width = ui.available_width().min(300.0);
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click_and_drag());
     let track_y = rect.top() + 8.0;
     let left = rect.left() + 4.0;
     let right = rect.right() - 4.0;
@@ -3305,7 +3195,11 @@ fn detail_slider(
         painter.rect_filled(
             egui::Rect::from_center_size(egui::pos2(x, track_y), egui::vec2(2.0, 8.0)),
             egui::CornerRadius::ZERO,
-            if index as usize <= current { t.accent } else { t.border },
+            if index as usize <= current {
+                t.accent
+            } else {
+                t.border
+            },
         );
     }
     painter.rect_filled(
@@ -3344,12 +3238,12 @@ fn detail_slider(
     if response.clicked() {
         response.request_focus();
     }
-    if response.clicked() || response.dragged() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let fraction = ((pos.x - left) / (right - left)).clamp(0.0, 1.0);
-            let index = (fraction * 2.0).round() as usize;
-            set_detail_level(state, actions, DetailLevel::from_index(index));
-        }
+    if (response.clicked() || response.dragged())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let fraction = ((pos.x - left) / (right - left)).clamp(0.0, 1.0);
+        let index = (fraction * 2.0).round() as usize;
+        set_detail_level(state, actions, DetailLevel::from_index(index));
     }
     if response.has_focus() {
         let (left_key, right_key) = ui.input(|input| {
@@ -3495,14 +3389,15 @@ fn presence_buttons(
             let selected = status == state.own_presence;
             let label = format!(
                 "{} {}",
-                theme::presence_glyph(status),
-                presence_label(status)
+                Presence::from(status).glyph(),
+                Presence::from(status).name()
             );
-            let mut button = egui::Button::new(
-                RichText::new(label)
-                    .size(11.0)
-                    .color(if selected { t.select_fg } else { t.muted }),
-            );
+            let mut button =
+                egui::Button::new(RichText::new(label).size(11.0).color(if selected {
+                    t.select_fg
+                } else {
+                    t.muted
+                }));
             if selected {
                 button = button.fill(t.select_bg);
             }
@@ -4035,14 +3930,18 @@ fn settings_list(
                                 .size(10.0)
                                 .color(t.text),
                             );
-                            for (axis, guild, client, effective, raised) in policy_rows(view) {
+                            for row in ovvc_frontend::policy_axis_rows(view) {
                                 ui.label(
                                     RichText::new(format!(
-                                        "{axis:<16} guild {guild:<14} floor {client:<14} effective {effective}{}",
-                                        if raised { " *" } else { "" }
+                                        "{:<16} guild {:<14} floor {:<14} effective {}{}",
+                                        row.axis,
+                                        row.guild,
+                                        row.client_floor,
+                                        row.effective,
+                                        if row.raised { " *" } else { "" }
                                     ))
                                     .size(9.0)
-                                    .color(if raised { t.yellow } else { t.muted }),
+                                    .color(if row.raised { t.yellow } else { t.muted }),
                                 );
                             }
                             let floor = if floor_is_empty(view) {
@@ -4191,11 +4090,12 @@ fn draw_settings_page(
                     } else {
                         format!("{} {}", tab.icon(), tab.label())
                     };
-                    let mut button = egui::Button::new(
-                        RichText::new(text)
-                            .size(11.0)
-                            .color(if selected { t.select_fg } else { t.muted }),
-                    );
+                    let mut button =
+                        egui::Button::new(RichText::new(text).size(11.0).color(if selected {
+                            t.select_fg
+                        } else {
+                            t.muted
+                        }));
                     if selected {
                         button = button.fill(t.select_bg);
                     }
@@ -4207,11 +4107,9 @@ fn draw_settings_page(
                 if !compact {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(
-                                "tab / shift+tab: focus  left / right: tab  esc: close",
-                            )
-                            .size(9.0)
-                            .color(t.faint),
+                            RichText::new("tab / shift+tab: focus  left / right: tab  esc: close")
+                                .size(9.0)
+                                .color(t.faint),
                         );
                     });
                 }
@@ -4384,13 +4282,7 @@ fn setup_step_content(
                         ))
                         .layout(egui::Layout::left_to_right(Align::Center)),
                 );
-                avatar_tile(
-                    &mut preview,
-                    author,
-                    t.accent,
-                    PresenceStatus::Offline,
-                    t,
-                );
+                avatar_tile(&mut preview, author, t.accent, PresenceStatus::Offline, t);
                 ui.add_space(42.0);
                 ui.label(RichText::new("initials are used").size(11.0).color(t.muted));
             });
@@ -4450,11 +4342,7 @@ fn setup_step_content(
                     );
                 }
                 None => {
-                    ui.label(
-                        RichText::new("no theme selected")
-                            .size(10.0)
-                            .color(t.faint),
-                    );
+                    ui.label(RichText::new("no theme selected").size(10.0).color(t.faint));
                 }
             }
             row_divider(ui, t);
@@ -4646,13 +4534,9 @@ fn draw_setup_page(
             ui.horizontal_centered(|ui| {
                 ui.label(RichText::new("setup").size(14.0).strong().color(t.bright));
                 ui.label(
-                    RichText::new(format!(
-                        "{} / {}",
-                        step.index(),
-                        WizardStep::ALL.len()
-                    ))
-                    .size(11.0)
-                    .color(t.muted),
+                    RichText::new(format!("{} / {}", step.index(), WizardStep::ALL.len()))
+                        .size(11.0)
+                        .color(t.muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -5285,14 +5169,18 @@ fn draw_diagnostics_page(
                                 .size(10.0)
                                 .color(t.text),
                             );
-                            for (axis, guild, client, effective, raised) in policy_rows(view) {
+                            for row in ovvc_frontend::policy_axis_rows(view) {
                                 ui.label(
                                     RichText::new(format!(
-                                        "{axis:<16} guild {guild:<14} floor {client:<14} effective {effective}{}",
-                                        if raised { " *" } else { "" }
+                                        "{:<16} guild {:<14} floor {:<14} effective {}{}",
+                                        row.axis,
+                                        row.guild,
+                                        row.client_floor,
+                                        row.effective,
+                                        if row.raised { " *" } else { "" }
                                     ))
                                     .size(9.0)
-                                    .color(if raised { t.yellow } else { t.muted }),
+                                    .color(if row.raised { t.yellow } else { t.muted }),
                                 );
                             }
                             ui.label(
@@ -5351,6 +5239,9 @@ fn epoch_line(state: &AppState) -> String {
 
 // --- helpers ---------------------------------------------------------------
 
+// The GUI's historical preview width lets the ellipsis extend past `max`; the
+// terminal's bounded `ovvc_frontend::elide` keeps it inside the column budget,
+// so the two are deliberately not the same function.
 fn elide(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -5360,20 +5251,6 @@ fn elide(text: &str, max: usize) -> String {
     out
 }
 
-/// The bundled monospace faces have no emoji glyphs, so the common reactions
-/// fall back to their IRC shortcode. Exotic emoji still render as tofu, which
-/// is no worse than any other terminal.
-fn reaction_label(emoji: &str) -> String {
-    match emoji {
-        "\u{1f44d}" => "+1".to_string(),
-        "\u{1f44e}" => "-1".to_string(),
-        "\u{1f602}" => ":joy:".to_string(),
-        "\u{1f389}" => ":tada:".to_string(),
-        "\u{2764}\u{fe0f}" | "\u{2764}" => "<3".to_string(),
-        other => other.to_string(),
-    }
-}
-
 fn format_time(timestamp: u64) -> String {
     match time::OffsetDateTime::from_unix_timestamp(timestamp as i64) {
         Ok(time) => {
@@ -5381,20 +5258,6 @@ fn format_time(timestamp: u64) -> String {
             format!("{:02}:{:02}", clock.hour(), clock.minute())
         }
         Err(_) => "--:--".to_string(),
-    }
-}
-
-/// The date part of the transcript's day rules. UTC on purpose: every peer
-/// sees the same rule for the same signed timestamp.
-fn format_date(timestamp: u64) -> String {
-    match time::OffsetDateTime::from_unix_timestamp(timestamp as i64) {
-        Ok(time) => format!(
-            "{:04}-{:02}-{:02}",
-            time.year(),
-            u8::from(time.month()),
-            time.day()
-        ),
-        Err(_) => "---- -- --".to_string(),
     }
 }
 
@@ -5476,8 +5339,7 @@ mod tests {
         assert_eq!(bug_label, "! bug");
         assert_eq!(bug_colour, palette.red);
 
-        let (warning_label, warning_colour) =
-            alert_style(Some(ErrorClass::Operational), &palette);
+        let (warning_label, warning_colour) = alert_style(Some(ErrorClass::Operational), &palette);
         assert_eq!(warning_label, "! warning");
         assert_eq!(warning_colour, palette.yellow);
         assert_ne!(bug_label, warning_label);

@@ -401,80 +401,9 @@ pub enum ScreenView {
     Diagnostics,
 }
 
-/// How much detail the whole client shows. The level is global and persisted,
-/// and it changes which rows are visible, not their values.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DetailLevel {
-    #[default]
-    Simple,
-    Advanced,
-    Expert,
-}
-
-impl DetailLevel {
-    pub const ALL: [DetailLevel; 3] = [
-        DetailLevel::Simple,
-        DetailLevel::Advanced,
-        DetailLevel::Expert,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            DetailLevel::Simple => "simple",
-            DetailLevel::Advanced => "advanced",
-            DetailLevel::Expert => "expert",
-        }
-    }
-
-    pub const fn index(self) -> usize {
-        match self {
-            DetailLevel::Simple => 0,
-            DetailLevel::Advanced => 1,
-            DetailLevel::Expert => 2,
-        }
-    }
-
-    pub const fn from_index(index: usize) -> Self {
-        match index {
-            0 => DetailLevel::Simple,
-            1 => DetailLevel::Advanced,
-            _ => DetailLevel::Expert,
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "simple" => Some(DetailLevel::Simple),
-            "advanced" => Some(DetailLevel::Advanced),
-            "expert" => Some(DetailLevel::Expert),
-            _ => None,
-        }
-    }
-
-    /// The level persists next to the theme, so both frontends start in the
-    /// same level and a restart does not reset it.
-    pub fn path() -> Option<std::path::PathBuf> {
-        directories::ProjectDirs::from("org", "ovvc", "ovvc")
-            .map(|dirs| dirs.config_dir().join("detail-level"))
-    }
-
-    pub fn load() -> Self {
-        Self::path()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| Self::parse(&text))
-            .unwrap_or_default()
-    }
-
-    pub fn save(self) -> std::io::Result<()> {
-        let Some(path) = Self::path() else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, format!("{}\n", self.label()))
-    }
-}
+/// How much detail the whole client shows. The level is global, persisted in
+/// the shared configuration directory and owned by `ovvc-frontend`.
+pub use ovvc_frontend::DetailLevel;
 
 /// The tab open in the full-page settings view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2666,18 +2595,8 @@ pub fn fold_messages(events: &[SignedEvent]) -> Vec<MessageView> {
     messages
 }
 
-/// Render a minutes-past-midnight value as `HH:MM`.
-pub fn format_minute(minute: u16) -> String {
-    format!("{:02}:{:02}", minute / 60, minute % 60)
-}
-
-/// Parse `HH:MM` into minutes past midnight, rejecting nonsense.
-pub fn parse_minute(text: &str) -> Option<u16> {
-    let (hours, minutes) = text.trim().split_once(':')?;
-    let hours: u16 = hours.trim().parse().ok()?;
-    let minutes: u16 = minutes.trim().parse().ok()?;
-    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
-}
+/// Quiet-hours labels and parsing, shared with the other frontends.
+pub use ovvc_frontend::{format_minute, parse_minute};
 
 /// Split a text field into multiaddrs. Whitespace separates several addresses
 /// so the network tab needs one line per list rather than a row of fields.
@@ -3481,9 +3400,6 @@ mod tests {
         state.quiet_start.clear();
         assert!(state.commit_quiet_hours());
         assert_eq!(state.notification_settings.quiet_hours, None);
-        assert_eq!(parse_minute("23:59"), Some(23 * 60 + 59));
-        assert_eq!(parse_minute("24:00"), None);
-        assert_eq!(parse_minute("noon"), None);
     }
 
     #[test]

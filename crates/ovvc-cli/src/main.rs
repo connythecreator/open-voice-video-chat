@@ -11,16 +11,19 @@ use ovvc_client::{
     ClientEvent, Diagnostic, DirectConversation, ErrorClass, EventKind, GuildId, GuildMeta, Invite,
     MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
     MAX_PROFILE_PRONOUNS_BYTES, MemberProfile, Multiaddr, NetworkOptions, SignedEvent,
-    TimelineEntry, direct_guild_id, hash_bytes, human_size, parse_mentions, peer_id_for_author,
-    timeline,
+    TimelineEntry, direct_guild_id, hash_bytes, parse_mentions, peer_id_for_author, timeline,
 };
 use ovvc_config::{
     Config, ConfigLayer, ConfigPaths, LoadedConfig, Overrides, init as config_init,
     load as config_load,
 };
-use ovvc_control::{CallTopology, PresenceStatus, VoiceMember, VoiceMemberState, VoiceSnapshot};
+use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot};
+use ovvc_frontend::{
+    Presence, append_marker, human_size, media_label, member_markers, policy_axis_rows,
+    role_markers, topology_label,
+};
 use ovvc_ipc::{
-    DaemonCapabilities, IPC_PROTOCOL, IpcError, PolicyView, VoiceAudioStats, daemon_log_path,
+    DaemonCapabilities, IPC_PROTOCOL, IpcError, VoiceAudioStats, daemon_log_path,
     default_socket_path, read_daemon_info,
 };
 use ovvc_remote::{ConnectOptions, RemoteClient};
@@ -732,20 +735,20 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
         } => {
             let client = session.open()?;
             let guild = client.find_guild(&guild)?;
-            let Some(status) = presence_from_name(&status) else {
+            let Some(status) = Presence::parse(&status).map(Presence::status) else {
                 bail!("unknown presence {status:?}; try online, away, dnd or offline");
             };
             client.set_presence(guild.id, status)?;
             if hold == 0 || status == PresenceStatus::Offline {
                 outln!(
                     "presence {} (visible for up to 60 seconds unless refreshed)",
-                    presence_name(status)
+                    Presence::from(status).name()
                 );
                 return Ok(());
             }
             outln!(
                 "presence {} for {}s; ctrl-c stops refreshing",
-                presence_name(status),
+                Presence::from(status).name(),
                 hold.min(MAX_PRESENCE_HOLD_SECS)
             );
             if hold > MAX_PRESENCE_HOLD_SECS {
@@ -2105,7 +2108,7 @@ fn print_timeline_entry(entry: &TimelineEntry<'_>) {
                     "    file: {} ({}, {}, {})",
                     safe(&attachment.name),
                     attachment.mime,
-                    readable_size(attachment.size),
+                    human_size(attachment.size),
                     attachment.hash.short()
                 );
             }
@@ -2143,15 +2146,9 @@ fn print_message(event: &SignedEvent) {
             "    file: {} ({}, {})",
             safe(&attachment.name),
             attachment.mime,
-            readable_size(attachment.size)
+            human_size(attachment.size)
         );
     }
-}
-
-/// Human readable file size for a CLI attachment line, shared with the other
-/// frontends.
-fn readable_size(bytes: u64) -> String {
-    human_size(bytes)
 }
 
 /// Resolve `@name` / `@id-prefix` tokens in `text` against the guild roster.
@@ -2165,25 +2162,6 @@ fn mentions_for(client: &RemoteClient, guild_id: GuildId, text: &str) -> Result<
 /// The longest `presence --hold` this command accepts, so a typo cannot pin a
 /// presence for days.
 const MAX_PRESENCE_HOLD_SECS: u64 = 3600;
-
-fn presence_from_name(name: &str) -> Option<PresenceStatus> {
-    match name.trim().to_lowercase().as_str() {
-        "online" => Some(PresenceStatus::Online),
-        "away" => Some(PresenceStatus::Away),
-        "dnd" | "busy" | "do-not-disturb" => Some(PresenceStatus::DoNotDisturb),
-        "offline" | "invisible" => Some(PresenceStatus::Offline),
-        _ => None,
-    }
-}
-
-fn presence_name(status: PresenceStatus) -> &'static str {
-    match status {
-        PresenceStatus::Online => "online",
-        PresenceStatus::Away => "away",
-        PresenceStatus::DoNotDisturb => "dnd",
-        PresenceStatus::Offline => "offline",
-    }
-}
 
 /// Run one `ovvc voice` subcommand against the daemon.
 fn voice_command(session: &Session, guild: &str, command: VoiceCommand) -> Result<()> {
@@ -2332,46 +2310,6 @@ fn voice_set_flag(
     Ok(client.set_voice_state(guild_id, channel_id, state)?)
 }
 
-/// The signalled call topology.
-///
-/// The control plane elects a hub and reports a flat star above two members.
-/// The snapshot also carries `hub_policy` and `key_epoch`, so the label can
-/// name the key ring that the daemon actually installed.
-fn voice_topology_label(topology: &CallTopology) -> &'static str {
-    match topology {
-        CallTopology::Mesh => "mesh",
-        CallTopology::Star { .. } => "star",
-    }
-}
-
-/// The media path that is actually running, with the keyring truth.
-fn voice_media_label(topology: &CallTopology) -> &'static str {
-    match topology {
-        CallTopology::Mesh => "media path: mesh  keys all-pairs",
-        CallTopology::Star { .. } => {
-            "media path: mesh (hub forwarding pending)  keys all-pairs (leaf->hub pending)"
-        }
-    }
-}
-
-/// The one coordinator marker for a member, if any.
-fn voice_role_marker(
-    hub: Option<AuthorId>,
-    master: Option<AuthorId>,
-    backup: Option<AuthorId>,
-    author: AuthorId,
-) -> Option<&'static str> {
-    if hub == Some(author) {
-        Some("[hub]")
-    } else if master == Some(author) {
-        Some("[master]")
-    } else if backup == Some(author) {
-        Some("[backup]")
-    } else {
-        None
-    }
-}
-
 /// Print one call: header, coordinators, then every member with markers.
 fn print_voice_snapshot(
     client: &RemoteClient,
@@ -2384,7 +2322,7 @@ fn print_voice_snapshot(
         .into_iter()
         .map(|member| (member.author, member.display_name))
         .collect();
-    let topology = voice_topology_label(&snapshot.topology);
+    let topology = topology_label(&snapshot.topology);
     outln!(
         "call #{}  {} member(s)  topology {}",
         channels_name(client, guild_id, snapshot.channel_id),
@@ -2399,16 +2337,16 @@ fn print_voice_snapshot(
         snapshot.hub_policy.trust.name(),
         snapshot.key_epoch
     );
-    outln!("{}", voice_media_label(&snapshot.topology));
+    outln!("{}", media_label(&snapshot.topology));
     for member in &snapshot.members {
-        let mut markers = voice_member_markers(member);
-        if let Some(marker) = voice_role_marker(
+        let mut markers = member_markers(member.state);
+        for marker in role_markers(
             snapshot.hub,
             snapshot.master,
             snapshot.backup,
             member.author,
         ) {
-            push_marker(&mut markers, marker);
+            append_marker(&mut markers, marker);
         }
         let name = names
             .get(&member.author)
@@ -2437,31 +2375,6 @@ fn voice_author_name(names: &HashMap<AuthorId, String>, author: Option<AuthorId>
             .unwrap_or_else(|| author.short()),
         None => "none".to_string(),
     }
-}
-
-/// The bracketed state markers for one member, in a stable ASCII order.
-fn voice_member_markers(member: &VoiceMember) -> String {
-    let mut markers = String::new();
-    if member.state.speaking {
-        markers.push_str("[spk]");
-    }
-    if member.state.muted {
-        push_marker(&mut markers, "[mute]");
-    }
-    if member.state.deafened {
-        push_marker(&mut markers, "[deaf]");
-    }
-    if member.state.push_to_talk {
-        push_marker(&mut markers, "[ptt]");
-    }
-    markers
-}
-
-fn push_marker(markers: &mut String, marker: &str) {
-    if !markers.is_empty() {
-        markers.push(' ');
-    }
-    markers.push_str(marker);
 }
 
 /// One line with every counter the daemon reports for the local audio engine,
@@ -2520,18 +2433,14 @@ fn policy_command(session: &Session, guild: &str) -> Result<()> {
         "effective",
         "raised"
     );
-    for (axis, published, floor, effective) in policy_axis_rows(&view) {
-        let raised = if view.raised_by_client.iter().any(|name| name == axis) {
-            "*"
-        } else {
-            ""
-        };
+    for row in policy_axis_rows(&view) {
+        let raised = if row.raised { "*" } else { "" };
         outln!(
             "{:<16} {:<21} {:<21} {:<21} {}",
-            axis,
-            published,
-            floor,
-            effective,
+            row.axis,
+            row.guild,
+            row.client_floor,
+            row.effective,
             raised
         );
     }
@@ -2544,82 +2453,6 @@ fn policy_command(session: &Session, guild: &str) -> Result<()> {
     outln!("raised by client: {raised}");
     outln!("read model only; policy enforcement is not implemented");
     Ok(())
-}
-
-/// One row per axis: guild value, client floor, effective value.
-///
-/// `None` in the floor means the member has no opinion on that axis. The
-/// debug spelling is the enum variant name, which is compact enough for the
-/// terminal and stable across builds.
-fn policy_axis_rows(view: &PolicyView) -> Vec<(&'static str, String, String, String)> {
-    let guild = &view.guild;
-    let floor = &view.client_floor;
-    let effective = &view.effective;
-    vec![
-        (
-            "discovery",
-            format!("{:?}", guild.discovery),
-            floor
-                .discovery
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.discovery),
-        ),
-        (
-            "transport",
-            format!("{:?}", guild.transport),
-            floor
-                .transport
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.transport),
-        ),
-        (
-            "padding",
-            format!("{:?}", guild.padding),
-            floor
-                .padding
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.padding),
-        ),
-        (
-            "author_identity",
-            format!("{:?}", guild.author_identity),
-            floor
-                .author_identity
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.author_identity),
-        ),
-        (
-            "timestamps",
-            format!("{:?}", guild.timestamps),
-            floor
-                .timestamps
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.timestamps),
-        ),
-        (
-            "hardware_keys",
-            format!("{:?}", guild.hardware_keys),
-            floor
-                .hardware_keys
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.hardware_keys),
-        ),
-        (
-            "plugins",
-            format!("{:?}", guild.plugins),
-            floor
-                .plugins
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.plugins),
-        ),
-    ]
 }
 
 fn theme_command(preset: Option<String>, list: bool) -> Result<()> {
@@ -3256,6 +3089,7 @@ fn format_time(timestamp: u64) -> String {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use ovvc_control::CallTopology;
     use ovvc_core::Identity;
 
     use super::*;
@@ -3279,19 +3113,20 @@ mod tests {
             .map(|seed| Identity::from_seed([seed; 32]).author_id())
             .collect();
         let forwarding = CallTopology::Star { hub: root, leaves };
-        assert_eq!(voice_topology_label(&forwarding), "star");
-        assert_eq!(voice_topology_label(&CallTopology::Mesh), "mesh");
-        assert!(
-            voice_media_label(&forwarding).contains("forwarding pending"),
-            "the CLI must keep the forwarding caveat"
+        assert_eq!(topology_label(&forwarding), "star");
+        assert_eq!(topology_label(&CallTopology::Mesh), "mesh");
+        assert_eq!(
+            media_label(&forwarding),
+            "media star · 6 leaves · keys leaf->hub",
+            "the CLI must report the shipped star media path"
         );
         assert!(
-            voice_media_label(&forwarding).contains("keys all-pairs"),
-            "the CLI must state the actual keyring"
+            !media_label(&forwarding).contains("forwarding pending"),
+            "hub forwarding has shipped, so the old caveat is stale"
         );
         assert_eq!(
-            voice_media_label(&CallTopology::Mesh),
-            "media path: mesh  keys all-pairs"
+            media_label(&CallTopology::Mesh),
+            "media mesh · keys all-pairs"
         );
     }
 
@@ -3302,22 +3137,19 @@ mod tests {
         let member = Identity::from_seed([3u8; 32]).author_id();
 
         assert_eq!(
-            voice_role_marker(Some(hub), Some(hub), Some(backup), hub),
-            Some("[hub]")
+            role_markers(Some(hub), Some(hub), Some(backup), hub),
+            ["[hub]"]
         );
         assert_eq!(
-            voice_role_marker(None, Some(member), Some(backup), member),
-            Some("[master]"),
+            role_markers(None, Some(member), Some(backup), member),
+            ["[master]"],
             "a mesh or direct call still marks its coordinator"
         );
         assert_eq!(
-            voice_role_marker(Some(hub), Some(hub), Some(backup), backup),
-            Some("[backup]")
+            role_markers(Some(hub), Some(hub), Some(backup), backup),
+            ["[backup]"]
         );
-        assert_eq!(
-            voice_role_marker(Some(hub), Some(hub), Some(backup), member),
-            None
-        );
+        assert!(role_markers(Some(hub), Some(hub), Some(backup), member).is_empty());
     }
 
     #[test]

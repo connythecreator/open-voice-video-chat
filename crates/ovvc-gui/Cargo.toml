@@ -36,6 +36,7 @@ image = { version = "0.25", default-features = false, features = ["png"], option
 ovvc-control = { path = "../ovvc-control" }
 ovvc-config = { path = "../ovvc-config" }
 ovvc-core = { path = "../ovvc-core" }
+ovvc-frontend = { path = "../ovvc-frontend" }
 ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-theme = { path = "../ovvc-theme" }
 time.workspace = true

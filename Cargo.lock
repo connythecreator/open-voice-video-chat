@@ -4551,6 +4551,7 @@ dependencies = [
  "ovvc-config",
  "ovvc-control",
  "ovvc-core",
+ "ovvc-frontend",
  "ovvc-ipc",
  "ovvc-remote",
  "ovvc-theme",
@@ -4663,6 +4664,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ovvc-frontend"
+version = "0.1.0"
+dependencies = [
+ "ovvc-config",
+ "ovvc-control",
+ "ovvc-core",
+ "ovvc-ipc",
+ "ovvc-media",
+ "tempfile",
+ "time",
+]
+
+[[package]]
 name = "ovvc-gui"
 version = "0.1.0"
 dependencies = [
@@ -4676,6 +4690,7 @@ dependencies = [
  "ovvc-config",
  "ovvc-control",
  "ovvc-core",
+ "ovvc-frontend",
  "ovvc-ipc",
  "ovvc-media",
  "ovvc-theme",
@@ -4795,7 +4810,7 @@ name = "ovvc-theme"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "directories",
+ "ovvc-config",
  "serde",
  "tempfile",
  "toml",
@@ -4807,11 +4822,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "directories",
  "ovvc-client",
  "ovvc-config",
  "ovvc-control",
  "ovvc-core",
+ "ovvc-frontend",
  "ovvc-ipc",
  "ovvc-media",
  "ovvc-remote",
