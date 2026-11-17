@@ -78,7 +78,10 @@ fn printed(output: &Output, key: &str) -> Option<String> {
 
 #[test]
 fn help_and_version_are_available_without_a_terminal() {
-    let help = Command::new(BIN).arg("--help").output().expect("run --help");
+    let help = Command::new(BIN)
+        .arg("--help")
+        .output()
+        .expect("run --help");
     assert!(help.status.success());
     let stdout = String::from_utf8_lossy(&help.stdout);
     assert!(stdout.contains("Terminal client for ovvc"));
@@ -88,7 +91,10 @@ fn help_and_version_are_available_without_a_terminal() {
     assert!(stdout.contains("--socket"));
     assert!(stdout.contains("--data-dir"));
 
-    let version = Command::new(BIN).arg("--version").output().expect("run --version");
+    let version = Command::new(BIN)
+        .arg("--version")
+        .output()
+        .expect("run --version");
     assert!(version.status.success());
     assert!(String::from_utf8_lossy(&version.stdout).contains("ovvc-tui"));
 }

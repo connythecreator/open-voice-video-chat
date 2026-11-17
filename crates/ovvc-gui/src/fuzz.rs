@@ -166,14 +166,8 @@ impl World {
                 channel(OFFTOPIC_A, GUILD_A, "off-topic", &me),
             ],
         );
-        channels.insert(
-            GUILD_B,
-            vec![channel(GENERAL_B, GUILD_B, "general", &me)],
-        );
-        channels.insert(
-            DM_GUILD,
-            vec![channel(DM_CHANNEL, DM_GUILD, "dm", &me)],
-        );
+        channels.insert(GUILD_B, vec![channel(GENERAL_B, GUILD_B, "general", &me)]);
+        channels.insert(DM_GUILD, vec![channel(DM_CHANNEL, DM_GUILD, "dm", &me)]);
         let direct = vec![DirectConversation {
             guild: dm_guild.clone(),
             peer: member(DM_GUILD, &ada, "Ada"),
@@ -405,6 +399,9 @@ struct Fake {
     delayed: VecDeque<(usize, Message)>,
     frame: usize,
     ops_this_frame: Vec<Op>,
+    /// The requests from the frame that just finished, for tests that check
+    /// the application re-requested something.
+    last_ops: Vec<Op>,
     duplicate: Option<String>,
     looping: Option<String>,
     streaks: HashMap<String, usize>,
@@ -434,6 +431,7 @@ impl Fake {
             delayed: VecDeque::new(),
             frame: 0,
             ops_this_frame: Vec::new(),
+            last_ops: Vec::new(),
             duplicate: None,
             looping: None,
             streaks: HashMap::new(),
@@ -491,7 +489,7 @@ impl Fake {
             }
         }
         self.streaks.retain(|key, _| current.contains(key));
-        self.ops_this_frame.clear();
+        self.last_ops = std::mem::take(&mut self.ops_this_frame);
     }
 
     fn take_failure(&mut self) -> Option<String> {
@@ -526,10 +524,7 @@ impl Fake {
             });
             return;
         }
-        if self.error_chance > 0
-            && injectable_error(&op)
-            && self.rng.chance(self.error_chance)
-        {
+        if self.error_chance > 0 && injectable_error(&op) && self.rng.chance(self.error_chance) {
             self.queue(Message::Reply {
                 tag,
                 result: Err(IpcError::internal("fake daemon refused the request")),
@@ -607,16 +602,12 @@ impl Fake {
                         connected: online,
                         peer_id: Some("12D3KooWfuzz".to_string()),
                         listen_addresses: vec!["/ip4/127.0.0.1/tcp/41000".to_string()],
-                        external_addresses: vec![
-                            "/ip4/203.0.113.9/tcp/41000".to_string(),
-                        ],
+                        external_addresses: vec!["/ip4/203.0.113.9/tcp/41000".to_string()],
                         peers: vec![PeerSnapshot {
                             peer: "12D3KooWpeer".to_string(),
                             author: Some(self.world.ada.author_id()),
                             connected: online,
-                            addresses: vec![
-                                "/ip4/198.51.100.2/tcp/41000".to_string(),
-                            ],
+                            addresses: vec!["/ip4/198.51.100.2/tcp/41000".to_string()],
                         }],
                     }),
                 );
@@ -684,7 +675,10 @@ impl Fake {
                             )
                         })
                         .collect();
-                    EventPage { events, more: false }
+                    EventPage {
+                        events,
+                        more: false,
+                    }
                 };
                 self.reply(tag, Reply::HistoryPage(page));
             }
@@ -750,10 +744,9 @@ impl Fake {
                 let meta = guild(id, &name, &self.world.me);
                 let channel_id = ChannelId([self.world.next_channel; 16]);
                 self.world.next_channel = self.world.next_channel.wrapping_add(1);
-                self.world.channels.insert(
-                    id,
-                    vec![channel(channel_id, id, "general", &self.world.me)],
-                );
+                self.world
+                    .channels
+                    .insert(id, vec![channel(channel_id, id, "general", &self.world.me)]);
                 self.reply(tag, Reply::GuildCreated(meta));
             }
             Op::CreateChannel { guild_id, name } => {
@@ -833,12 +826,8 @@ impl Fake {
             } => {
                 self.sent_bodies.push(body.clone());
                 let me = self.world.me.clone();
-                let event = self.signed(
-                    &me,
-                    guild_id,
-                    Some(channel_id),
-                    EventKind::Message { body },
-                );
+                let event =
+                    self.signed(&me, guild_id, Some(channel_id), EventKind::Message { body });
                 self.reply(tag, Reply::Event(event));
             }
             Op::CreateInvite {
@@ -890,11 +879,7 @@ impl Fake {
         let mut view = channel(id, guild_id, &name, &self.world.me);
         view.kind = kind;
         view.parent = parent;
-        self.world
-            .channels
-            .entry(guild_id)
-            .or_default()
-            .push(view);
+        self.world.channels.entry(guild_id).or_default().push(view);
         ChannelMeta {
             id,
             guild_id,
@@ -1067,7 +1052,9 @@ impl Target {
 
     fn describe(&self) -> String {
         let label = if self.label.is_empty() {
-            self.value.clone().unwrap_or_else(|| "<unlabelled>".to_string())
+            self.value
+                .clone()
+                .unwrap_or_else(|| "<unlabelled>".to_string())
         } else {
             self.label.clone()
         };
@@ -1168,7 +1155,10 @@ impl FuzzHarness {
         self.harness.input_mut().screen_rect = Some(self.screen);
         let outcome = catch_unwind(AssertUnwindSafe(|| self.harness.step()));
         if let Err(payload) = outcome {
-            self.fail(format!("panicked while rendering: {}", panic_message(payload)));
+            self.fail(format!(
+                "panicked while rendering: {}",
+                panic_message(payload)
+            ));
         }
         self.frames += 1;
         if self.harness.output().shapes.is_empty() {
@@ -1198,10 +1188,7 @@ impl FuzzHarness {
                     return false;
                 }
                 node.data().supports_action(AccessAction::Click)
-                    || matches!(
-                        node.role(),
-                        Role::TextInput | Role::MultilineTextInput
-                    )
+                    || matches!(node.role(), Role::TextInput | Role::MultilineTextInput)
             })
             .filter_map(|node| {
                 let rect = node.rect();
@@ -1241,11 +1228,7 @@ impl FuzzHarness {
     }
 
     fn text_targets(&self) -> Vec<Target> {
-        let mut targets: Vec<Target> = self
-            .targets()
-            .into_iter()
-            .filter(Target::is_text)
-            .collect();
+        let mut targets: Vec<Target> = self.targets().into_iter().filter(Target::is_text).collect();
         targets.sort_by(|a, b| {
             a.rect
                 .top()
@@ -1287,7 +1270,10 @@ impl FuzzHarness {
             });
         }
         self.step();
-        self.harness.input_mut().events.push(Event::PointerMoved(to));
+        self.harness
+            .input_mut()
+            .events
+            .push(Event::PointerMoved(to));
         self.step();
         self.harness.input_mut().events.push(Event::PointerButton {
             pos: to,
@@ -1488,12 +1474,14 @@ impl FuzzHarness {
         for frame in 0..frames {
             if frame == 150 {
                 self.fake.borrow_mut().disconnect();
-                self.log.push(format!("frame {frame}: fake bridge disconnect"));
+                self.log
+                    .push(format!("frame {frame}: fake bridge disconnect"));
                 reconnect_at = Some(frame + 8);
             }
             if reconnect_at == Some(frame) {
                 self.fake.borrow_mut().reconnect();
-                self.log.push(format!("frame {frame}: fake bridge reconnect"));
+                self.log
+                    .push(format!("frame {frame}: fake bridge reconnect"));
             }
 
             if frame % 37 == 0 {
@@ -1504,10 +1492,7 @@ impl FuzzHarness {
                 self.step();
                 let after = self.state().dialog;
                 if before != Dialog::None && after != Dialog::None {
-                    self.fail(format!(
-                        "Escape did not close the {:?} dialog",
-                        before
-                    ));
+                    self.fail(format!("Escape did not close the {:?} dialog", before));
                 }
                 continue;
             }
@@ -1539,13 +1524,16 @@ impl FuzzHarness {
                                 SINGLELINE_WORDS
                             };
                             let word = words[rng.below(words.len())];
-                            self.log
-                                .push(format!("frame {frame}: type {word:?} into {:?}", target.role));
+                            self.log.push(format!(
+                                "frame {frame}: type {word:?} into {:?}",
+                                target.role
+                            ));
                             self.type_text(word);
                         }
                         None => {
                             let inputs = self.text_targets();
-                            if let Some(target) = inputs.get(rng.below(inputs.len().max(1))).cloned()
+                            if let Some(target) =
+                                inputs.get(rng.below(inputs.len().max(1))).cloned()
                             {
                                 self.log
                                     .push(format!("frame {frame}: focus {}", target.describe()));
@@ -1641,9 +1629,7 @@ impl FuzzHarness {
                     .push(format!("frame {}: backend peer event", self.frames));
             }
             _ => {
-                fake.queue(Message::BridgeError(
-                    "the fake bridge hiccuped".to_string(),
-                ));
+                fake.queue(Message::BridgeError("the fake bridge hiccuped".to_string()));
                 self.log
                     .push(format!("frame {}: backend bridge error", self.frames));
             }
@@ -1722,9 +1708,7 @@ fn check_invariants(state: &AppState, modal_frames: &mut usize) -> Option<String
     }
     if let Some(channel_id) = state.selected_channel {
         let Some(guild_id) = state.selected_guild else {
-            return Some(format!(
-                "channel {channel_id:?} is selected with no guild"
-            ));
+            return Some(format!("channel {channel_id:?} is selected with no guild"));
         };
         match state
             .channels
@@ -1764,18 +1748,12 @@ fn check_invariants(state: &AppState, modal_frames: &mut usize) -> Option<String
     if let Some(error) = &state.error
         && error.len() > MAX_STRIP
     {
-        return Some(format!(
-            "the error strip grew to {} bytes",
-            error.len()
-        ));
+        return Some(format!("the error strip grew to {} bytes", error.len()));
     }
     if let Some(notice) = &state.notice
         && notice.len() > MAX_STRIP
     {
-        return Some(format!(
-            "the notice strip grew to {} bytes",
-            notice.len()
-        ));
+        return Some(format!("the notice strip grew to {} bytes", notice.len()));
     }
     if state.dialog != Dialog::None {
         *modal_frames += 1;
@@ -1910,7 +1888,10 @@ fn profile_edit_rejects_an_invalid_link_and_saves_a_valid_one() {
     run.type_text("not a link");
     run.step();
     run.click_label_or_fail("[ save ]");
-    assert!(run.state().profile_editing, "an invalid draft must stay editable");
+    assert!(
+        run.state().profile_editing,
+        "an invalid draft must stay editable"
+    );
     assert_eq!(run.fake.borrow().set_profile_calls, 0);
     assert!(
         run.state()
@@ -1994,7 +1975,8 @@ fn switching_commune_closes_the_profile_and_its_draft() {
         .expect("the profile window close button");
     let title = pos2(close.rect.left() - 200.0, close.rect.center().y);
     let after = pos2(title.x, title.y + 380.0);
-    run.log.push(format!("drag the profile window {title:?} -> {after:?}"));
+    run.log
+        .push(format!("drag the profile window {title:?} -> {after:?}"));
     run.drag(title, after);
     run.click_label_or_fail("[2] Second Commune");
     assert_eq!(run.state().selected_guild, Some(GUILD_B));
@@ -2245,9 +2227,9 @@ fn the_sidebar_lists_direct_messages_under_their_own_header_and_selects_one() {
     });
 
     let texts = run.visible_texts();
-    let header = run.node_with_label("direct messages").unwrap_or_else(|| {
-        panic!("the direct messages section header; text: {texts:?}")
-    });
+    let header = run
+        .node_with_label("direct messages")
+        .unwrap_or_else(|| panic!("the direct messages section header; text: {texts:?}"));
     let row = run
         .node_with_label("direct message with Ada")
         .expect("the Ada DM row");
@@ -2288,7 +2270,9 @@ fn the_sidebar_lists_direct_messages_under_their_own_header_and_selects_one() {
     assert_eq!(run.state().selected_guild, Some(DM_GUILD));
     let ada = run.fake.borrow().world.ada.author_id();
     assert_eq!(
-        run.state().selected_dm().map(|conversation| conversation.peer.author),
+        run.state()
+            .selected_dm()
+            .map(|conversation| conversation.peer.author),
         Some(ada)
     );
     run.wait_for("the DM channel", |state| {
@@ -2454,6 +2438,27 @@ fn disconnect_and_reconnect_keeps_the_window_usable() {
             .sent_bodies
             .iter()
             .any(|body| body == "still here after reconnect")
+    );
+}
+
+#[test]
+fn a_lagged_event_stream_requests_history_and_control_again() {
+    let mut run = FuzzHarness::new(49);
+    run.fake.borrow_mut().error_chance = 0;
+    // The fake has no event backlog to lag, so inject the message the bridge
+    // sends when the broadcast channel reports `Lagged`.
+    run.fake.borrow_mut().queue(Message::Resync);
+    run.step();
+    // The next poll finishes the resync frame and keeps its requests.
+    run.step();
+    let ops = run.fake.borrow().last_ops.clone();
+    assert!(
+        ops.iter().any(|op| matches!(op, Op::HistoryBefore { .. })),
+        "a dropped event stream must re-request history: {ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(op, Op::ControlJoin { .. })),
+        "a dropped event stream must re-request control state: {ops:?}"
     );
 }
 

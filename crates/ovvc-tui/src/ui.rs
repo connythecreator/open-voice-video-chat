@@ -40,14 +40,55 @@ fn faint(t: &Palette) -> Style {
 /// `app` is mutable because the draw pass is the only place that knows how the
 /// transcript wrapped at the current width, so it is where a pending
 /// jump-to-message request is turned into a scroll offset.
+/// The scroll position the draw pass resolved from the wrapped transcript.
+/// The caller applies it after drawing, so rendering never writes app state
+/// behind the caller's back.
+#[derive(Default)]
+struct ScrollLayout {
+    scroll_back: usize,
+    top_anchor: Option<(ovvc_client::EventId, u16)>,
+    status: Option<String>,
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    match app.screen {
-        Screen::Onboarding => draw_onboarding(frame, app),
-        Screen::Chat => draw_chat(frame, app),
-        Screen::Settings => draw_settings(frame, app),
-        Screen::Setup => draw_setup(frame, app),
-        Screen::NetworkMap => draw_network_map(frame, app),
-        Screen::Diagnostics => draw_diagnostics(frame, app),
+    let scroll = match app.screen {
+        Screen::Onboarding => {
+            draw_onboarding(frame, app);
+            None
+        }
+        Screen::Chat => Some(draw_chat(frame, app)),
+        Screen::Settings => {
+            draw_settings(frame, app);
+            None
+        }
+        Screen::Setup => {
+            draw_setup(frame, app);
+            None
+        }
+        Screen::NetworkMap => {
+            draw_network_map(frame, app);
+            None
+        }
+        Screen::Diagnostics => {
+            draw_diagnostics(frame, app);
+            None
+        }
+    };
+
+    if let Some(scroll) = scroll {
+        app.scroll_back = scroll.scroll_back;
+        app.top_anchor = scroll.top_anchor;
+        if let Some(status) = scroll.status {
+            app.status = status;
+        }
+        // The draw pass consumed both requests, whether or not the target was
+        // still in the loaded transcript.
+        if app.jump_to.is_some() {
+            app.jump_to = None;
+        }
+        if app.anchor_to.is_some() {
+            app.anchor_to = None;
+        }
     }
 
     if matches!(app.screen, Screen::Onboarding | Screen::Chat)
@@ -59,13 +100,48 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 // --- chat ---------------------------------------------------------------
 
-fn draw_chat(frame: &mut Frame, app: &mut App) {
+fn fixed_height(rows: &[Constraint]) -> u16 {
+    rows.iter()
+        .map(|row| match row {
+            Constraint::Length(height) | Constraint::Min(height) => *height,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// One row per optional status strip plus the general status line.
+fn status_constraints(app: &App) -> Vec<Constraint> {
+    let mut rows = Vec::new();
+    if app.error.is_some() {
+        rows.push(Constraint::Length(1));
+    }
+    if app.voice_status_line().is_some() {
+        rows.push(Constraint::Length(1));
+    }
+    rows.push(Constraint::Length(1));
+    rows
+}
+
+/// One row per typing or reply strip, then the input line and its hint.
+fn composer_constraints(app: &App, typing: &[ovvc_client::AuthorId]) -> Vec<Constraint> {
+    let mut rows = Vec::new();
+    if !typing.is_empty() {
+        rows.push(Constraint::Length(1));
+    }
+    if app.reply.is_some() {
+        rows.push(Constraint::Length(1));
+    }
+    rows.push(Constraint::Min(1));
+    rows.push(Constraint::Length(1));
+    rows
+}
+
+fn draw_chat(frame: &mut Frame, app: &App) -> ScrollLayout {
     let t = theme::palette();
-    // The error strip and the call line each take a row while they have
-    // something to say. One row for the top border and one for the general
-    // status line are always present.
-    let status_height =
-        1 + 1 + u16::from(app.error.is_some()) + u16::from(app.voice_status_line().is_some());
+    // Compute each region's rows once and pass them down, rather than
+    // recomputing the same arithmetic in the status and composer functions.
+    let status_rows = status_constraints(app);
+    let status_height = 1 + fixed_height(&status_rows);
     let [top, tabs, body, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(2),
@@ -96,7 +172,8 @@ fn draw_chat(frame: &mut Frame, app: &mut App) {
         .current_channel()
         .map(|channel| app.typing_in(channel.id))
         .unwrap_or_default();
-    let composer_height = 4 + u16::from(app.reply.is_some()) + u16::from(!typing.is_empty());
+    let composer_rows = composer_constraints(app, &typing);
+    let composer_height = 2 + fixed_height(&composer_rows);
     let [header, header_rule, messages, composer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -107,10 +184,18 @@ fn draw_chat(frame: &mut Frame, app: &mut App) {
 
     draw_channel_header(frame, app, header, t);
     draw_hairline(frame, header_rule, t);
-    draw_messages(frame, app, messages);
-    draw_composer(frame, app, composer, t, &typing);
+    let scroll = draw_messages(frame, app, messages, app.jump_to, app.anchor_to);
+    draw_composer(frame, app, composer, t, &typing, &composer_rows);
 
-    draw_status(frame, app, status, t);
+    draw_status(
+        frame,
+        app,
+        status,
+        t,
+        &status_rows,
+        scroll.status.as_deref().unwrap_or(&app.status),
+    );
+    scroll
 }
 
 fn draw_top_bar(frame: &mut Frame, _app: &App, area: Rect, t: &Palette) {
@@ -373,16 +458,6 @@ fn current_user_card_lines(app: &App, width: usize, t: &Palette) -> Vec<Line<'st
     lines
 }
 
-fn strip_roles(markers: &str) -> String {
-    markers
-        .replace("[hub]", "")
-        .replace("[master]", "")
-        .replace("[backup]", "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// The direct/relayed label for a media link. Only WebRTC measures whether a
 /// candidate pair goes through TURN, so the libp2p fallback reports unknown
 /// rather than claiming a direct path it never observed.
@@ -497,11 +572,7 @@ fn draw_members(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
             lines.push(Line::from(Span::styled(" -- empty --", faint(t))));
         }
         for row in &roster.rows {
-            let markers = if app.detail_level == DetailLevel::Expert {
-                row.markers.clone()
-            } else {
-                strip_roles(&row.markers)
-            };
+            let markers = row.markers(app.detail_level == DetailLevel::Expert);
             let color = if row.speaking { t.bright } else { t.text };
             let mut spans = vec![Span::raw(" ")];
             if !markers.is_empty() {
@@ -656,7 +727,13 @@ fn draw_hairline(frame: &mut Frame, area: Rect, t: &Palette) {
     );
 }
 
-fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
+fn draw_messages(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    jump_to: Option<ovvc_client::EventId>,
+    anchor_to: Option<(ovvc_client::EventId, u16)>,
+) -> ScrollLayout {
     let t = theme::palette();
     frame.render_widget(Block::default().style(surface(t.chat)), area);
     let inner = Rect {
@@ -669,9 +746,11 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
     let rendered = message_lines(app, inner.width as usize);
     let height = inner.height as usize;
     let total = rendered.lines.len();
+    let mut scroll_back = app.scroll_back;
+    let mut status = None;
 
     // A pending jump is resolved here, where the wrapped layout is known.
-    if let Some(target) = app.jump_to.take() {
+    if let Some(target) = jump_to {
         match rendered
             .anchors
             .iter()
@@ -681,10 +760,10 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
             Some(anchor) => {
                 // Put the message at the top of the window (or as close as the
                 // end of the transcript allows).
-                app.scroll_back = total.saturating_sub(anchor.saturating_add(height));
+                scroll_back = total.saturating_sub(anchor.saturating_add(height));
             }
             None => {
-                app.status = "that message is no longer loaded; try /history".to_string();
+                status = Some("that message is no longer loaded; try /history".to_string());
             }
         }
     }
@@ -693,13 +772,13 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
     // the window back on the same row. `scroll_back` is measured from the
     // bottom, so without this the view would drift when the reader is at the
     // very top.
-    if let Some((id, row)) = app.anchor_to.take()
+    if let Some((id, row)) = anchor_to
         && let Some((_, line)) = rendered.anchors.iter().find(|(anchor, _)| *anchor == id)
     {
-        app.scroll_back = anchored_scroll_back(total, height, *line, row as usize);
+        scroll_back = anchored_scroll_back(total, height, *line, row as usize);
     }
 
-    let end = total.saturating_sub(app.scroll_back.min(total));
+    let end = total.saturating_sub(scroll_back.min(total));
     let start = end.saturating_sub(height);
 
     let mut visible: Vec<Line> = rendered
@@ -717,13 +796,18 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // Remember the first message on screen so a prepend can anchor on it.
-    app.top_anchor = rendered
+    let top_anchor = rendered
         .anchors
         .iter()
         .find(|(_, line)| *line >= start)
         .map(|(id, line)| (*id, (line - start + pad) as u16));
 
     frame.render_widget(Paragraph::new(visible).style(surface(t.chat)), inner);
+    ScrollLayout {
+        scroll_back,
+        top_anchor,
+        status,
+    }
 }
 
 struct Rendered {
@@ -1031,7 +1115,14 @@ fn new_messages_line(width: usize, t: &Palette) -> Line<'static> {
     ])
 }
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
+fn draw_status(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    t: &Palette,
+    constraints: &[Constraint],
+    status: &str,
+) {
     let block = Block::default()
         .borders(Borders::TOP)
         .border_style(Style::new().fg(t.border))
@@ -1040,19 +1131,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
     frame.render_widget(block, area);
 
     let voice = app.voice_status_line();
-
-    // A daemon error and a live call each get their own row. The call line no
-    // longer shares a row with the online/place/channel prefix, which is what
-    // pushed the E2EE badge past the right edge at 80 to 140 columns.
-    let mut heights = Vec::with_capacity(3);
-    if app.error.is_some() {
-        heights.push(Constraint::Length(1));
-    }
-    if voice.is_some() {
-        heights.push(Constraint::Length(1));
-    }
-    heights.push(Constraint::Length(1));
-    let rows = Layout::vertical(heights).split(inner);
+    let rows = Layout::vertical(constraints.to_vec()).split(inner);
     let mut row = 0;
 
     if let Some(message) = &app.error {
@@ -1148,12 +1227,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
             t.faint
         }),
     ));
-    if !app.status.is_empty() {
+    if !status.is_empty() {
         left_spans.push(Span::styled("|", Style::new().fg(t.border)));
-        left_spans.push(Span::styled(
-            format!(" {} ", app.status),
-            Style::new().fg(t.text),
-        ));
+        left_spans.push(Span::styled(format!(" {status} "), Style::new().fg(t.text)));
     }
     frame.render_widget(
         Paragraph::new(Line::from(left_spans)).style(surface(t.panel)),
@@ -1167,6 +1243,7 @@ fn draw_composer(
     area: Rect,
     t: &Palette,
     typing: &[ovvc_client::AuthorId],
+    constraints: &[Constraint],
 ) {
     let focused = app.focus == Focus::Composer;
     let block = Block::default()
@@ -1176,16 +1253,7 @@ fn draw_composer(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let mut constraints = Vec::new();
-    if !typing.is_empty() {
-        constraints.push(Constraint::Length(1));
-    }
-    if app.reply.is_some() {
-        constraints.push(Constraint::Length(1));
-    }
-    constraints.push(Constraint::Min(1));
-    constraints.push(Constraint::Length(1));
-    let rows = Layout::vertical(constraints).split(inner);
+    let rows = Layout::vertical(constraints.to_vec()).split(inner);
     let mut row = 0;
 
     if !typing.is_empty() {
@@ -1771,7 +1839,7 @@ fn settings_body(app: &App, t: &Palette) -> Vec<Line<'static>> {
         muted(t),
     )));
     lines.push(Line::from(Span::styled(
-        " [ / ] or l: detail level   enter: open   esc: close",
+        " alt+[ / alt+] / alt+l: detail level   enter: open   esc: close",
         muted(t),
     )));
     lines
@@ -1867,10 +1935,6 @@ fn draw_setup(frame: &mut Frame, app: &App) {
             )));
             lines.push(prompt_line(&app.input, "enter a display name", t));
             lines.push(Line::from(Span::styled(
-                " pronouns        optional",
-                muted(t),
-            )));
-            lines.push(Line::from(Span::styled(
                 format!(
                     " identity key    {}   read only",
                     app.client.author_id().short()
@@ -1937,13 +2001,13 @@ fn draw_setup(frame: &mut Frame, app: &App) {
                 .listen
                 .first()
                 .map(|address| address.to_string())
-                .unwrap_or_else(|| "/ip4/0.0.0.0/tcp/41000".to_string());
+                .unwrap_or_else(|| "(daemon default)".to_string());
             lines.push(Line::from(Span::styled(
                 format!(" listen address    {listen}"),
                 Style::new().fg(t.text),
             )));
             lines.push(Line::from(Span::styled(
-                " fixed port        TCP 41000; forward it for a friend outside your network",
+                " forward the listen port for a friend outside your network",
                 faint(t),
             )));
             lines.push(Line::from(Span::styled(

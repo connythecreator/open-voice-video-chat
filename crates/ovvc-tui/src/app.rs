@@ -205,7 +205,7 @@ pub struct App {
     /// The global detail level, persisted next to the GUI's copy.
     pub detail_level: DetailLevel,
     pub settings_tab: SettingsTab,
-    /// The setup step, 1 to 7, and the name being collected.
+    /// The setup step, 1 to 6, and the name being collected.
     pub setup_step: usize,
     pub setup_name: String,
     /// The theme picked in setup. The TUI palette is installed once at start,
@@ -579,7 +579,7 @@ impl App {
             Some(guild) => self.client.list_categories(guild).unwrap_or_default(),
             None => Vec::new(),
         };
-        self.notifications = self.client.notification_settings().unwrap_or_default();
+        self.refresh_notifications();
         self.channel_index = previous
             .and_then(|id| self.channels.iter().position(|channel| channel.id == id))
             .unwrap_or(0);
@@ -1122,6 +1122,19 @@ impl App {
         }
     }
 
+    /// Step the global level by `delta`. Clamping at the ends is the rule on
+    /// both screens; `wrap` is kept for a caller that explicitly wants a loop.
+    fn step_detail(&mut self, delta: isize, wrap: bool) {
+        let current = self.detail_level.index() as isize;
+        let last = DetailLevel::ALL.len() as isize - 1;
+        let index = if wrap {
+            (current + delta).rem_euclid(last + 1)
+        } else {
+            (current + delta).clamp(0, last)
+        };
+        self.set_detail_level(DetailLevel::from_index(index as usize));
+    }
+
     fn on_settings_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Chat,
@@ -1139,13 +1152,14 @@ impl App {
                     .unwrap_or(0);
                 self.settings_tab = SettingsTab::ALL[(current + 1).min(SettingsTab::ALL.len() - 1)];
             }
-            KeyCode::Char('[') => {
-                let index = self.detail_level.index().saturating_sub(1);
-                self.set_detail_level(DetailLevel::from_index(index));
+            KeyCode::Char('[') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.step_detail(-1, false);
             }
-            KeyCode::Char(']') | KeyCode::Char('l') => {
-                let index = (self.detail_level.index() + 1).min(2);
-                self.set_detail_level(DetailLevel::from_index(index));
+            KeyCode::Char(']') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.step_detail(1, false);
+            }
+            KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.step_detail(1, false);
             }
             KeyCode::Char('u') => self.settings_tab = SettingsTab::User,
             KeyCode::Char('v') => self.settings_tab = SettingsTab::VoiceVideo,
@@ -1158,40 +1172,48 @@ impl App {
         }
     }
 
+    /// Validate the current setup step and move on, finishing at the last one.
+    fn setup_advance(&mut self) {
+        if self.setup_step == 1 {
+            let name = self.input.text().trim().to_string();
+            if name.is_empty() {
+                self.status = "a display name is required".to_string();
+                return;
+            }
+            self.setup_name = name;
+        }
+        if self.setup_step == 6 {
+            if !self.setup_name.is_empty() {
+                self.profile = self.setup_name.clone();
+                if let Err(error) = profile::save(&self.data_dir, &self.setup_name) {
+                    self.status = format!("could not save profile: {error}");
+                }
+            }
+            if let Some(index) = self.setup_theme
+                && let Some(preset) = ovvc_theme::Preset::all().get(index).copied()
+            {
+                let _ = ovvc_theme::save_preset(preset);
+            }
+            self.screen = Screen::Chat;
+            self.status = "setup finished".to_string();
+        } else {
+            self.setup_step = (self.setup_step + 1).min(6);
+        }
+    }
+
     fn on_setup_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
                 self.screen = Screen::Chat;
                 self.status = "setup cancelled; nothing was applied".to_string();
             }
-            KeyCode::Char('n') | KeyCode::Down | KeyCode::Enter => {
-                if self.setup_step == 1 {
-                    let name = self.input.text().trim().to_string();
-                    if name.is_empty() {
-                        self.status = "a display name is required".to_string();
-                        return;
-                    }
-                    self.setup_name = name;
-                }
-                if self.setup_step == 6 {
-                    if !self.setup_name.is_empty() {
-                        self.profile = self.setup_name.clone();
-                        if let Err(error) = profile::save(&self.data_dir, &self.setup_name) {
-                            self.status = format!("could not save profile: {error}");
-                        }
-                    }
-                    if let Some(index) = self.setup_theme
-                        && let Some(preset) = ovvc_theme::Preset::all().get(index).copied()
-                    {
-                        let _ = ovvc_theme::save_preset(preset);
-                    }
-                    self.screen = Screen::Chat;
-                    self.status = "setup finished".to_string();
-                } else {
-                    self.setup_step = (self.setup_step + 1).min(6);
-                }
-            }
-            KeyCode::Char('p') | KeyCode::Up => {
+            KeyCode::Enter => self.setup_advance(),
+            // Step 1 is the name field, so `n` and `p` are characters there,
+            // not move keys. The arrow keys never type, so they still move.
+            KeyCode::Down => self.setup_advance(),
+            KeyCode::Char('n') if self.setup_step != 1 => self.setup_advance(),
+            KeyCode::Up => self.setup_step = self.setup_step.saturating_sub(1).max(1),
+            KeyCode::Char('p') if self.setup_step != 1 => {
                 self.setup_step = self.setup_step.saturating_sub(1).max(1);
             }
             KeyCode::Char(character)
@@ -1417,24 +1439,19 @@ impl App {
             _ => {}
         }
 
-        // The global level is a text control in the TUI. It is changed with
-        // `[` and `]` or `l` when the composer is empty, so it never steals a
-        // bracket from a message draft.
-        if self.input.is_empty() && !key.modifiers.contains(KeyModifiers::CONTROL) {
+        // The global level is a modifier control: Alt with `[`, `]` or `l`.
+        // Requiring Alt keeps a bracket or an `l` in a message draft a
+        // character, not a screen change.
+        if key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+        {
             match key.code {
                 KeyCode::Char('[') => {
-                    let index = self.detail_level.index().saturating_sub(1);
-                    self.set_detail_level(DetailLevel::from_index(index));
+                    self.step_detail(-1, false);
                     return;
                 }
-                KeyCode::Char(']') => {
-                    let index = (self.detail_level.index() + 1).min(2);
-                    self.set_detail_level(DetailLevel::from_index(index));
-                    return;
-                }
-                KeyCode::Char('l') => {
-                    let index = (self.detail_level.index() + 1) % 3;
-                    self.set_detail_level(DetailLevel::from_index(index));
+                KeyCode::Char(']') | KeyCode::Char('l') => {
+                    self.step_detail(1, false);
                     return;
                 }
                 _ => {}
@@ -1574,6 +1591,16 @@ impl App {
         }
     }
 
+    /// Refresh everything a posted message changes. Every post path uses this,
+    /// so a new send cannot forget one of the refreshes.
+    fn after_post(&mut self) {
+        self.scroll_back = 0;
+        self.reload_messages();
+        self.mark_seen_if_at_bottom();
+        self.reload_members();
+        self.unread_dirty = true;
+    }
+
     fn send_message(&mut self, body: &str, reply_to: Option<EventId>) -> bool {
         let Some((guild, channel)) = self.current_ids() else {
             self.status = "create or join a commune before sending".to_string();
@@ -1585,11 +1612,7 @@ impl App {
             .post_message_full(guild, channel, body, reply_to, &mentions)
         {
             Ok(_) => {
-                self.scroll_back = 0;
-                self.reload_messages();
-                self.mark_seen_if_at_bottom();
-                self.reload_members();
-                self.unread_dirty = true;
+                self.after_post();
                 true
             }
             Err(error) => {
@@ -1623,13 +1646,7 @@ impl App {
             .client
             .post_message_full(guild, channel, body, Some(target), &mentions)
         {
-            Ok(_) => {
-                self.scroll_back = 0;
-                self.reload_messages();
-                self.mark_seen_if_at_bottom();
-                self.reload_members();
-                self.unread_dirty = true;
-            }
+            Ok(_) => self.after_post(),
             Err(error) => self.status = format!("reply failed: {error}"),
         }
     }
@@ -1732,11 +1749,7 @@ impl App {
             .post_message_rich(guild, channel, &caption, None, &mentions, &attachments)
         {
             Ok(_) => {
-                self.scroll_back = 0;
-                self.reload_messages();
-                self.mark_seen_if_at_bottom();
-                self.reload_members();
-                self.unread_dirty = true;
+                self.after_post();
                 self.status = format!("attached {}", path.display());
             }
             Err(error) => self.status = format!("send failed: {error}"),

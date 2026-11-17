@@ -14,13 +14,15 @@
 
 #![cfg(feature = "ui")]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use egui::{Context, RawInput, Rect, pos2, vec2};
 use ovvc_control::{CallTopology, PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelKind, ChannelMeta, DirectConversation, EventBody, EventId,
-    EventKind, GuildId, GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
+    ChannelId, ChannelKind, ChannelMeta, DirectConversation, EventBody, EventId, EventKind,
+    GuildId, GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
 };
 use ovvc_gui::state::{
     Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardCommune,
@@ -91,6 +93,19 @@ fn channel(id: ChannelId, name: &str) -> ChannelMeta {
     }
 }
 
+fn channel_view(id: ChannelId, name: &str) -> ovvc_core::ChannelView {
+    let meta = channel(id, name);
+    ovvc_core::ChannelView {
+        id: meta.id,
+        guild_id: meta.guild_id,
+        name: meta.name,
+        created_by: meta.created_by,
+        created_at: meta.created_at,
+        kind: ovvc_core::ChannelKind::Text,
+        parent: None,
+    }
+}
+
 fn member(identity: &Identity, name: &str) -> MemberInfo {
     MemberInfo {
         guild_id: GUILD,
@@ -139,11 +154,14 @@ fn with_guilds() -> AppState {
 fn populated_state() -> AppState {
     let mut state = with_guilds();
     state.apply_reply(
-        RequestTag::Channels(GUILD),
-        Ok(Reply::Channels(vec![
-            channel(GENERAL, "general"),
-            channel(OFFTOPIC, "off-topic"),
-        ])),
+        RequestTag::ChannelTree(GUILD),
+        Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+            categories: Vec::new(),
+            channels: vec![
+                channel_view(GENERAL, "general"),
+                channel_view(OFFTOPIC, "off-topic"),
+            ],
+        })),
     );
     state.apply_reply(
         RequestTag::Members(GUILD),
@@ -199,11 +217,15 @@ fn populated_state() -> AppState {
         },
     );
     state.apply_reply(
-        RequestTag::History {
+        RequestTag::HistoryBefore {
             guild_id: GUILD,
             channel_id: GENERAL,
+            cursor: None,
         },
-        Ok(Reply::Events(vec![first, second, third_message, reaction])),
+        Ok(Reply::HistoryPage(ovvc_core::EventPage {
+            events: vec![first, second, third_message, reaction],
+            more: false,
+        })),
     );
 
     state.apply_event(DaemonEvent::Event {
@@ -521,6 +543,32 @@ fn harness_with(state: AppState, size: [f32; 2]) -> egui_kittest::Harness<'stati
         )
 }
 
+/// A harness that keeps the intents the UI emits, for tests that check the
+/// action rather than a state write the application now owns.
+fn harness_collecting(
+    state: AppState,
+    size: [f32; 2],
+) -> (
+    egui_kittest::Harness<'static, AppState>,
+    Rc<RefCell<Vec<Action>>>,
+) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&actions);
+    let harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(size[0], size[1]))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .build_ui_state(
+            move |ui, state| {
+                let mut emitted = Vec::new();
+                ovvc_gui::ui::draw(ui, state, &mut emitted);
+                sink.borrow_mut().append(&mut emitted);
+            },
+            state,
+        );
+    (harness, actions)
+}
+
 /// Every AccessKit label and value in the frame, the same text an assistive
 /// technology reads and the fuzz harness asserts on.
 fn visible_texts(harness: &egui_kittest::Harness<'_, AppState>) -> Vec<String> {
@@ -577,14 +625,14 @@ fn the_global_detail_slider_changes_the_level() {
     let mut state = populated_state();
     state.screen = ScreenView::Settings;
     state.settings_tab = SettingsTab::User;
-    let mut harness = harness_with(state, [1180.0, 760.0]);
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
     harness.run();
 
     let rect = harness
         .query_by_label("detail level slider")
         .expect("the detail slider should be in the accessibility tree")
         .rect();
-    // The slider is global. Clicking the right end selects expert.
+    // The slider is global. Clicking the right end asks for expert.
     let pos = egui::pos2(rect.right() - 3.0, rect.center().y);
     let events = harness.input_mut();
     events.events.push(egui::Event::PointerMoved(pos));
@@ -601,7 +649,15 @@ fn the_global_detail_slider_changes_the_level() {
         modifiers: egui::Modifiers::default(),
     });
     harness.run();
-    assert_eq!(harness.state().detail_level, DetailLevel::Expert);
+    assert!(
+        actions
+            .borrow()
+            .contains(&Action::SetDetailLevel(DetailLevel::Expert)),
+        "the slider must emit the level change: {:?}",
+        actions.borrow()
+    );
+    // The application owns the write; the render pass must not change it.
+    assert_eq!(harness.state().detail_level, DetailLevel::Simple);
 }
 
 #[test]
@@ -770,7 +826,7 @@ fn setup_creates_or_joins_a_commune_without_the_cli() {
 }
 
 #[test]
-fn network_settings_expose_the_fixed_port_public_address_and_relay() {
+fn network_settings_expose_the_listen_port_public_address_and_relay() {
     use egui_kittest::kittest::Queryable;
 
     let mut state = populated_state();
@@ -793,8 +849,8 @@ fn network_settings_expose_the_fixed_port_public_address_and_relay() {
     }
     let texts = visible_texts(&harness);
     assert!(
-        texts.iter().any(|text| text.contains("TCP 41000")),
-        "the fixed listen port should be explained: {texts:?}"
+        texts.iter().any(|text| text.contains("listen port")),
+        "the listen port should be explained: {texts:?}"
     );
     assert!(
         texts.iter().any(|text| text.contains("UPnP")),
@@ -834,11 +890,13 @@ fn the_invite_dialog_names_the_address_and_the_join_path() {
     assert!(
         texts
             .iter()
-            .any(|text| text.contains("forward TCP 41000")),
+            .any(|text| text.contains("forward the listen port")),
         "invite should explain the remote path: {texts:?}"
     );
     assert!(
-        harness.query_by_label("[ join a friend instead ]").is_some(),
+        harness
+            .query_by_label("[ join a friend instead ]")
+            .is_some(),
         "invite should offer the join path"
     );
 }
@@ -1015,8 +1073,11 @@ fn unicode_names_and_channels_render() {
     let ctx = context();
     let mut state = with_guilds();
     state.apply_reply(
-        RequestTag::Channels(GUILD),
-        Ok(Reply::Channels(vec![channel(GENERAL, "\u{1f680}-launch")])),
+        RequestTag::ChannelTree(GUILD),
+        Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+            categories: Vec::new(),
+            channels: vec![channel_view(GENERAL, "\u{1f680}-launch")],
+        })),
     );
     state.apply_reply(
         RequestTag::Members(GUILD),
@@ -1053,19 +1114,6 @@ fn rendering_is_stable_across_many_frames() {
     for _ in 0..30 {
         render(&ctx, &mut state, [1180.0, 760.0]);
     }
-}
-
-#[test]
-fn author_colours_are_deterministic() {
-    let author: AuthorId = other().author_id();
-    let first = ovvc_gui::ui::author_color(author);
-    let second = ovvc_gui::ui::author_color(author);
-    assert_eq!(first, second);
-
-    let distinct = (0u8..32)
-        .map(|seed| ovvc_gui::ui::author_color(Identity::from_seed([seed; 32]).author_id()))
-        .collect::<std::collections::HashSet<_>>();
-    assert!(distinct.len() > 1, "every author got the same colour");
 }
 
 #[test]
@@ -1371,7 +1419,9 @@ fn the_reply_band_is_reserved_and_does_not_oscillate_on_hover() {
     // the button disappear and come back on alternating frames.
     {
         let events = harness.input_mut();
-        events.events.push(egui::Event::PointerMoved(first.center()));
+        events
+            .events
+            .push(egui::Event::PointerMoved(first.center()));
     }
     harness.step();
 

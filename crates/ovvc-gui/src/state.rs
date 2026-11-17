@@ -28,14 +28,9 @@ pub enum RequestTag {
     Identity,
     Guilds,
     Status,
-    Channels(GuildId),
     ChannelTree(GuildId),
     CreateCategory(GuildId),
     Members(GuildId),
-    History {
-        guild_id: GuildId,
-        channel_id: ChannelId,
-    },
     HistoryBefore {
         guild_id: GuildId,
         channel_id: ChannelId,
@@ -43,10 +38,6 @@ pub enum RequestTag {
     },
     Unread(GuildId),
     Search(GuildId),
-    Control {
-        guild_id: GuildId,
-        session_id: SessionId,
-    },
     JoinControl {
         guild_id: GuildId,
         session_id: SessionId,
@@ -92,11 +83,6 @@ pub enum RequestTag {
         guild_id: GuildId,
         channel_id: ChannelId,
     },
-    /// The daemon's audio counters for a call, sampled once a second.
-    VoiceAudio {
-        guild_id: GuildId,
-        channel_id: ChannelId,
-    },
     /// Every direct conversation in the local store.
     DirectMessages,
     /// Unread counts for one direct conversation, so its sidebar row can be
@@ -121,6 +107,10 @@ pub enum Message {
     Event(DaemonEvent),
     DaemonState(ConnectionState),
     BridgeError(String),
+    /// The event stream fell behind and dropped events, so the window asks the
+    /// daemon for the selected guild's state again instead of waiting for the
+    /// next reconnect.
+    Resync,
     /// A file read off the disk, ready to be sent with the next message.
     AttachmentStaged {
         path: PathBuf,
@@ -154,10 +144,6 @@ pub enum Action {
     CreateGuild {
         name: String,
     },
-    CreateChannel {
-        guild_id: GuildId,
-        name: String,
-    },
     CreateChannelIn {
         guild_id: GuildId,
         name: String,
@@ -187,8 +173,6 @@ pub enum Action {
     },
     /// Send a message with files the composer has already read.
     SendRichMessage {
-        /// The composer's send id, matched back on the daemon's reply.
-        send_id: u64,
         guild_id: GuildId,
         channel_id: ChannelId,
         body: String,
@@ -230,11 +214,6 @@ pub enum Action {
         emoji: String,
         mine: bool,
     },
-    MarkRead {
-        guild_id: GuildId,
-        channel_id: ChannelId,
-        event_id: EventId,
-    },
     LoadOlder {
         guild_id: GuildId,
         channel_id: ChannelId,
@@ -249,11 +228,6 @@ pub enum Action {
         channel_id: ChannelId,
         event_id: EventId,
     },
-    JoinControl {
-        guild_id: GuildId,
-        session_id: SessionId,
-        display_name: String,
-    },
     /// Join a voice channel's call.
     VoiceJoin {
         guild_id: GuildId,
@@ -267,6 +241,9 @@ pub enum Action {
         guild_id: GuildId,
         channel_id: ChannelId,
     },
+    /// Set push-to-talk, whether or not this window is in a call. The
+    /// application owns the write and publishes it when there is a call.
+    SetPushToTalk(bool),
     /// Publish the local member's three call flags. When this window is not in
     /// that call, the flags are only remembered for the next join.
     SetVoiceState {
@@ -314,10 +291,6 @@ pub enum Action {
         channel_id: ChannelId,
         muted: bool,
     },
-    SetGuildMuted {
-        guild_id: GuildId,
-        muted: bool,
-    },
     /// Close the getting-started window and remember the chosen name.
     FinishWizard,
     /// Close the setup flow without applying anything, and remember that it
@@ -328,7 +301,6 @@ pub enum Action {
     JoinGuild {
         code: String,
     },
-    RefreshMembers(GuildId),
     /// Take the guild online with the addresses typed in the network tab.
     Connect {
         guild_id: GuildId,
@@ -1020,28 +992,6 @@ impl AppState {
             .contains(&channel_id)
     }
 
-    pub fn is_muted_guild(&self, guild_id: GuildId) -> bool {
-        self.notification_settings.muted_guilds.contains(&guild_id)
-    }
-
-    pub fn toggle_mute_channel(&mut self, channel_id: ChannelId) {
-        let muted = &mut self.notification_settings.muted_channels;
-        if let Some(index) = muted.iter().position(|id| *id == channel_id) {
-            muted.remove(index);
-        } else {
-            muted.push(channel_id);
-        }
-    }
-
-    pub fn toggle_mute_guild(&mut self, guild_id: GuildId) {
-        let muted = &mut self.notification_settings.muted_guilds;
-        if let Some(index) = muted.iter().position(|id| *id == guild_id) {
-            muted.remove(index);
-        } else {
-            muted.push(guild_id);
-        }
-    }
-
     /// Set a channel's muted flag to an explicit value, so the same intent can
     /// be sent to the daemon without racing another window's copy.
     pub fn set_channel_muted(&mut self, channel_id: ChannelId, muted: bool) {
@@ -1051,17 +1001,6 @@ impl AppState {
                 list.push(channel_id);
             }
         } else if let Some(index) = list.iter().position(|id| *id == channel_id) {
-            list.remove(index);
-        }
-    }
-
-    pub fn set_guild_muted(&mut self, guild_id: GuildId, muted: bool) {
-        let list = &mut self.notification_settings.muted_guilds;
-        if muted {
-            if !list.contains(&guild_id) {
-                list.push(guild_id);
-            }
-        } else if let Some(index) = list.iter().position(|id| *id == guild_id) {
             list.remove(index);
         }
     }
@@ -1294,6 +1233,9 @@ impl AppState {
                 }
             }
             Message::BridgeError(error) => self.error = Some(error),
+            // The application answers a resync by clearing its request flags,
+            // not by folding it into the view state.
+            Message::Resync => {}
             Message::AttachmentStaged { path, result } => match result {
                 Ok(staged) => {
                     self.staged_attachments.push(staged);
@@ -1419,21 +1361,6 @@ impl AppState {
                     }
                 }
             }
-            (RequestTag::Channels(guild_id), Reply::Channels(channels)) => {
-                let views = channels
-                    .into_iter()
-                    .map(|channel| ChannelView {
-                        id: channel.id,
-                        guild_id: channel.guild_id,
-                        name: channel.name,
-                        created_by: channel.created_by,
-                        created_at: channel.created_at,
-                        kind: ChannelKind::Text,
-                        parent: None,
-                    })
-                    .collect();
-                self.apply_channel_tree(guild_id, Vec::new(), views);
-            }
             (RequestTag::ChannelTree(guild_id), Reply::ChannelTree(tree)) => {
                 self.apply_channel_tree(guild_id, tree.categories, tree.channels);
             }
@@ -1463,20 +1390,6 @@ impl AppState {
                 if self.selected_guild == Some(guild_id) {
                     self.members = members;
                     self.members_stale = false;
-                }
-            }
-            (
-                RequestTag::History {
-                    guild_id,
-                    channel_id,
-                },
-                Reply::Events(events),
-            ) => {
-                if self.selected_guild == Some(guild_id)
-                    && self.selected_channel == Some(channel_id)
-                {
-                    self.load_page(events, false, false);
-                    self.loaded_channel = Some(channel_id);
                 }
             }
             (
@@ -1528,11 +1441,7 @@ impl AppState {
                 self.search_hits = hits;
             }
             (
-                RequestTag::Control {
-                    guild_id,
-                    session_id,
-                }
-                | RequestTag::JoinControl {
+                RequestTag::JoinControl {
                     guild_id,
                     session_id,
                 },
@@ -1803,17 +1712,6 @@ impl AppState {
                         }
                     }
                 }
-            }
-            (
-                RequestTag::VoiceAudio {
-                    guild_id,
-                    channel_id,
-                },
-                Reply::VoiceAudio(stats),
-            ) if self.selected_guild == Some(guild_id)
-                && self.voice.channel == Some(channel_id) =>
-            {
-                self.voice.audio = stats;
             }
             _ => {}
         }
@@ -2825,11 +2723,15 @@ mod tests {
             message_event(GuildId([1; 32]), ChannelId([2; 16]), "two", 2),
         ];
         state.apply_reply(
-            RequestTag::History {
+            RequestTag::HistoryBefore {
                 guild_id: GuildId([1; 32]),
                 channel_id: ChannelId([2; 16]),
+                cursor: None,
             },
-            Ok(Reply::Events(events)),
+            Ok(Reply::HistoryPage(ovvc_core::EventPage {
+                events,
+                more: false,
+            })),
         );
         assert_eq!(state.messages.len(), 2);
         assert_eq!(state.messages[0].body, "one");
@@ -2907,16 +2809,20 @@ mod tests {
         state.selected_guild = Some(GuildId([1; 32]));
         state.selected_channel = Some(ChannelId([3; 16]));
         state.apply_reply(
-            RequestTag::History {
+            RequestTag::HistoryBefore {
                 guild_id: GuildId([1; 32]),
                 channel_id: ChannelId([2; 16]),
+                cursor: None,
             },
-            Ok(Reply::Events(vec![message_event(
-                GuildId([1; 32]),
-                ChannelId([2; 16]),
-                "old",
-                1,
-            )])),
+            Ok(Reply::HistoryPage(ovvc_core::EventPage {
+                events: vec![message_event(
+                    GuildId([1; 32]),
+                    ChannelId([2; 16]),
+                    "old",
+                    1,
+                )],
+                more: false,
+            })),
         );
         assert!(state.messages.is_empty());
     }
@@ -3380,7 +3286,12 @@ mod tests {
         assert_eq!(state.quiet_start, "22:00");
         assert_eq!(state.quiet_end, "07:00");
         assert!(state.is_muted_channel(ChannelId([2; 16])));
-        assert!(state.is_muted_guild(GuildId([1; 32])));
+        assert!(
+            state
+                .notification_settings
+                .muted_guilds
+                .contains(&GuildId([1; 32]))
+        );
 
         state.quiet_start = "06:30".to_string();
         state.quiet_end.clear();
