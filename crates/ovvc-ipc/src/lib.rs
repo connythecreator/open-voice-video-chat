@@ -15,6 +15,7 @@ pub mod codec;
 pub mod paths;
 #[cfg(unix)]
 pub mod server;
+pub mod transport;
 pub mod types;
 
 #[cfg(unix)]
@@ -26,5 +27,9 @@ pub use codec::{
 pub use paths::{
     DAEMON_INFO_FILE, DAEMON_LOG_FILE, DAEMON_LOG_PREVIOUS, DaemonInfo, daemon_log_path,
     default_data_dir, default_socket_path, read_daemon_info, remove_daemon_info, write_daemon_info,
+};
+pub use transport::{
+    Endpoint, Listener, PeerIdentity, Stream, connect, default_pipe_name, endpoint_ready,
+    pipe_sddl, remove_endpoint,
 };
 pub use types::*;
