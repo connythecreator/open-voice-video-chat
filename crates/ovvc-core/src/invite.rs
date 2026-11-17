@@ -1,11 +1,10 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 use crate::identity::Identity;
-use crate::model::{AuthorId, GuildId, decode_canonical, now_unix};
+use crate::model::{AuthorId, GuildId, decode_canonical, now_unix, verify_signature};
 
 const INVITE_VERSION: u8 = 1;
 const INVITE_SIGNING_DOMAIN: &[u8] = b"ovvc/invite/v1\0";
@@ -60,14 +59,11 @@ impl Invite {
                 self.body.version
             )));
         }
-        if self.signature.len() != 64 {
-            return Err(CoreError::InvalidSignature);
-        }
-        let signature = Signature::from_slice(&self.signature)?;
-        let verifying_key = VerifyingKey::from_bytes(&self.body.host.0)?;
-        verifying_key
-            .verify_strict(&signing_bytes(&self.body)?, &signature)
-            .map_err(|_| CoreError::InvalidSignature)?;
+        verify_signature(
+            &self.body.host.0,
+            &signing_bytes(&self.body)?,
+            &self.signature,
+        )?;
         if let Some(expires_at) = self.body.expires_at
             && now_unix() >= expires_at
         {

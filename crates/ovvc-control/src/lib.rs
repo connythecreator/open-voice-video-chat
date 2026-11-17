@@ -42,6 +42,12 @@
 //! so `ovvc-ipc` bumps its own major in step and refuses a 6.x frontend at the
 //! handshake rather than letting it misdecode a control frame.
 //!
+//! Protocol version 8 removes the unused `ControlKind::State` variant and the
+//! parallel `Topology` and codec fields from `ControlSnapshot`. Removing the
+//! variant shifts the postcard indices of every later kind, and the snapshot
+//! shape changes too, so `ovvc-ipc` bumps its major again and refuses a 7.x
+//! frontend at the handshake.
+//!
 //! The crate deliberately contains no networking. The daemon decides how a
 //! frame reaches a peer, and [`session::ControlSession`] decides what it means.
 
@@ -56,7 +62,7 @@ pub use error::{ControlError, Result};
 pub use frame::{
     CONTROL_VERSION, Capabilities, CodecDecision, ControlFrame, ControlKind, MAX_CANDIDATE_BYTES,
     MAX_CONTROL_BYTES, MAX_RTC_MID_BYTES, MAX_SDP_BYTES, NonceSource, PresenceStatus, Role,
-    RosterMember, SessionId, Topology, now_ms,
+    RosterMember, SessionId, now_ms,
 };
 pub use replay::{RateLimiter, ReplayGuard};
 pub use session::{ControlSession, ControlSnapshot, SessionEffect, TypingState};

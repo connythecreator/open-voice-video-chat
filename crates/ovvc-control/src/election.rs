@@ -495,11 +495,17 @@ impl Election {
         }
     }
 
-    pub fn view(&self) -> ElectionView {
+    /// The visible election state at `now_ms`.
+    ///
+    /// The caller supplies the clock so a snapshot taken between ticks still
+    /// hides candidates whose freshness window has elapsed. Using the clock of
+    /// the last election call would return a view that is older than the
+    /// caller asked for.
+    pub fn view(&self, now_ms: u64) -> ElectionView {
         let mut candidates: Vec<_> = self
             .claims
             .iter()
-            .filter(|(_, claim)| self.visible(claim, self.now_ms))
+            .filter(|(_, claim)| self.visible(claim, now_ms))
             .map(|(author, claim)| Candidate {
                 author: *author,
                 priority: claim.priority,
@@ -638,8 +644,11 @@ impl Election {
         // keeps its claim and its liveness, but it cannot be the replacement's
         // backup or take the role straight back on the next heartbeat.
         if let Some(claim) = self.claims.get_mut(&author) {
-            claim.degraded_until_ms = now_ms
-                .saturating_add(self.config.health_sustain_ms.max(self.config.preemption_dampen_ms));
+            claim.degraded_until_ms = now_ms.saturating_add(
+                self.config
+                    .health_sustain_ms
+                    .max(self.config.preemption_dampen_ms),
+            );
         }
         self.term = self.term.saturating_add(1);
         self.last_change_ms = now_ms;
@@ -1323,7 +1332,7 @@ mod tests {
         election.claim(bob, Priority::local(), 0);
         assert_eq!(election.master().unwrap().author, bob);
         assert_eq!(
-            election.view().candidates.first().unwrap().author,
+            election.view(0).candidates.first().unwrap().author,
             bob,
             "eligible candidates sort before ineligible ones"
         );
@@ -1485,7 +1494,11 @@ mod tests {
         assert_eq!(election.master().unwrap().author, bob);
         assert_eq!(election.backup().unwrap().author, carol);
         assert!(
-            !election.view().candidates.iter().any(|c| c.author == alice),
+            !election
+                .view(21_001)
+                .candidates
+                .iter()
+                .any(|c| c.author == alice),
             "a dead master must not remain a candidate"
         );
         assert!(!election.claims.contains_key(&alice));
@@ -1511,7 +1524,7 @@ mod tests {
         ));
         assert!(election.master().is_none());
         assert!(election.backup().is_none());
-        assert!(election.view().candidates.is_empty());
+        assert!(election.view(21_001).candidates.is_empty());
     }
 
     #[test]
@@ -1608,7 +1621,10 @@ mod tests {
             } if new == carol
         ));
         assert_eq!(election.master().unwrap().author, carol);
-        assert!(election.backup().is_none(), "the dead backup is not promoted");
+        assert!(
+            election.backup().is_none(),
+            "the dead backup is not promoted"
+        );
     }
 
     #[test]
@@ -1665,7 +1681,7 @@ mod tests {
         assert_ne!(election.master().unwrap().author, bob);
         assert!(
             !election
-                .view()
+                .view(6200)
                 .candidates
                 .iter()
                 .any(|candidate| candidate.author == alice),

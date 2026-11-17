@@ -67,8 +67,12 @@ impl SyncCursor {
         })
     }
 
-    /// The cursor at `event`. Paging backwards returns events strictly older
-    /// than this position.
+    /// The cursor at `event`, used for paging backwards.
+    ///
+    /// This is the same `(lamport, event_id)` position as [`Self::after`]. A
+    /// forward query from it returns events newer than `event`, and a
+    /// backwards query returns events strictly older, so neither direction
+    /// repeats the event itself.
     pub fn at(event: &SignedEvent) -> Result<Self> {
         Self::after(event)
     }

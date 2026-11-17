@@ -3,9 +3,8 @@ use std::collections::{HashMap, VecDeque};
 use ovvc_core::AuthorId;
 
 use crate::error::{ControlError, Result};
-use crate::frame::{ControlFrame, SessionId};
+use crate::frame::{CLOCK_WINDOW_MS, ControlFrame, SessionId};
 
-const REPLAY_WINDOW_MS: u64 = 5 * 60 * 1000;
 const MAX_NONCES_PER_SESSION: usize = 256;
 const MAX_TRACKED_SESSIONS: usize = 4096;
 
@@ -67,7 +66,7 @@ impl ReplayGuard {
             return;
         }
         self.last_prune_ms = now_ms;
-        let cutoff = now_ms.saturating_sub(REPLAY_WINDOW_MS);
+        let cutoff = now_ms.saturating_sub(CLOCK_WINDOW_MS);
         self.entries.retain(|_, nonces| {
             nonces.retain(|(_, timestamp)| *timestamp >= cutoff);
             !nonces.is_empty()
@@ -195,16 +194,17 @@ mod tests {
         let mut guard = ReplayGuard::new();
         let first = frame(&identity, 1);
         guard.check_and_record(&first, now).unwrap();
-        // Prune happens after 30 s and drops frames older than five minutes.
+        // Prune happens after 30 s and drops frames older than the clock
+        // window.
         guard
-            .check_and_record(&frame(&identity, 2), now + REPLAY_WINDOW_MS + 31_000)
+            .check_and_record(&frame(&identity, 2), now + CLOCK_WINDOW_MS + 31_000)
             .unwrap();
         // The old entry is gone, so the same nonce can be recorded again only
         // if it is still inside the freshness window; here it is not, which is
         // why the guard alone does not replace check_freshness.
         let old = first;
         guard
-            .check_and_record(&old, now + REPLAY_WINDOW_MS + 31_000)
+            .check_and_record(&old, now + CLOCK_WINDOW_MS + 31_000)
             .unwrap();
     }
 }

@@ -29,9 +29,15 @@ use serde::{Deserialize, Serialize};
 /// are not postcard-compatible, so the major number is bumped rather than
 /// relying on the frame version check, which runs after decode.
 ///
-/// Compatibility is decided on the major number alone, so a 7.x client and a
-/// 7.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "7.0";
+/// Version 8.0 removes the unused parallel control state: `ControlKind::State`
+/// and `ControlSnapshot`'s `topology` and `codec` fields. Removing the variant
+/// shifts every later `ControlKind` index, and removing struct fields changes
+/// the snapshot shape, so a 7.x peer would misdecode after a successful
+/// handshake and the major number is bumped.
+///
+/// Compatibility is decided on the major number alone, so an 8.x client and an
+/// 8.y daemon keep talking when only additive frames changed.
+pub const IPC_PROTOCOL: &str = "8.0";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -93,7 +99,11 @@ pub const IPC_PROTOCOL: &str = "7.0";
 ///    `Priority.recent_failures`, and `Priority` is embedded in
 ///    `ElectionView`, `ControlSnapshot` and `ControlFrame`. The shape change
 ///    is not postcard-compatible, so the major number is bumped.
-pub const IPC_VERSION: u16 = 18;
+/// 19: protocol 8.0. `ControlKind::State` and `ControlSnapshot`'s `topology`
+///    and `codec` fields were removed. Removing a variant shifts the later
+///    postcard variant indices and removing fields changes the snapshot, so
+///    the major number is bumped.
+pub const IPC_VERSION: u16 = 19;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -1087,19 +1097,20 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "7.0");
-        assert_eq!(IPC_VERSION, 18);
-        assert_eq!(protocol_major(IPC_PROTOCOL), Some(7));
-        // A 6.x daemon cannot decode control v7's Priority fields.
+        assert_eq!(IPC_PROTOCOL, "8.0");
+        assert_eq!(IPC_VERSION, 19);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(8));
+        // A 7.x daemon cannot decode the changed control snapshot shape.
+        assert_ne!(protocol_major("7.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("6.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("5.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("4.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("3.1"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("2.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("1.0"), protocol_major(IPC_PROTOCOL));
-        // A 7.0 client and a 7.y daemon share a major and keep talking.
-        assert_eq!(protocol_major("7.0"), protocol_major(IPC_PROTOCOL));
-        assert_eq!(protocol_major("7.3"), protocol_major(IPC_PROTOCOL));
+        // An 8.0 client and an 8.y daemon share a major and keep talking.
+        assert_eq!(protocol_major("8.0"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(protocol_major("8.3"), protocol_major(IPC_PROTOCOL));
     }
 
     #[test]
@@ -1181,7 +1192,12 @@ mod tests {
         assert!(DAEMON_CAPABILITIES.contains(&CAP_CAPABILITIES));
         assert!(!CLIENT_CAPABILITIES.contains(&CAP_CAPABILITIES));
         let welcome = Welcome::for_daemon("0.1.0", AuthorId([1u8; 32]), "00", None, "/d", "/s");
-        assert!(welcome.capabilities.iter().any(|name| name == CAP_CAPABILITIES));
+        assert!(
+            welcome
+                .capabilities
+                .iter()
+                .any(|name| name == CAP_CAPABILITIES)
+        );
     }
 
     #[test]
@@ -1231,6 +1247,28 @@ mod tests {
             guild_id: GuildId([4u8; 32]),
         };
         assert_eq!(roundtrip(&op), op);
+    }
+
+    #[test]
+    fn a_control_snapshot_roundtrips_after_the_shape_change() {
+        use ovvc_control::{ControlSession, ElectionConfig};
+
+        let guild = GuildId([4u8; 32]);
+        let snapshot = ControlSession::new(
+            guild,
+            SessionId::for_guild(guild),
+            ElectionConfig::default(),
+            [],
+        )
+        .snapshot(0);
+
+        let reply = Reply::Control(snapshot.clone());
+        assert_eq!(roundtrip(&reply), reply);
+        let event = DaemonEvent::ControlState {
+            guild_id: guild,
+            snapshot,
+        };
+        assert_eq!(roundtrip(&event), event);
     }
 
     #[test]

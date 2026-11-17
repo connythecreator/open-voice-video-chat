@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ControlError, Result};
 
 /// Version 7 extends `Priority` with the memory and recent-failure samples
-/// the daemon feeds into the election.
-pub const CONTROL_VERSION: u16 = 7;
+/// the daemon feeds into the election. Version 8 removes the unused `State`
+/// kind, which shifts the postcard variant indices that follow it.
+pub const CONTROL_VERSION: u16 = 8;
 /// Control frames carry a roster, a codec decision, a typing marker or an
 /// SDP/ICE signal, never media itself. A frame larger than this is a protocol
 /// error, not a big payload.
@@ -25,7 +26,10 @@ pub const MAX_CANDIDATE_BYTES: usize = 2 * 1024;
 pub const MAX_RTC_MID_BYTES: usize = 64;
 /// Frames older or newer than this window are refused. A correct clock is not
 /// assumed, but a frame cannot be replayed hours later either.
-const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
+///
+/// The replay guard uses the same window, because a nonce older than this is
+/// already refused by [`ControlFrame::check_freshness`].
+pub(crate) const CLOCK_WINDOW_MS: u64 = 5 * 60 * 1000;
 const CONTROL_SIGNING_DOMAIN: &[u8] = b"ovvc/control/v1\0";
 const VOICE_SESSION_DOMAIN: &[u8] = b"ovvc/voice-session/v1\0";
 pub const MAX_DISPLAY_NAME_BYTES: usize = 100;
@@ -167,16 +171,6 @@ impl Role {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum Topology {
-    #[default]
-    Mesh,
-    Star {
-        center: AuthorId,
-    },
-    ForwardingMesh,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodecDecision {
     pub audio: String,
@@ -208,14 +202,6 @@ pub enum ControlKind {
     Heartbeat {
         role: Role,
         priority: crate::election::Priority,
-    },
-    /// A coordinator's authoritative view. Peers accept only a higher term.
-    State {
-        master: Option<AuthorId>,
-        backup: Option<AuthorId>,
-        term: u64,
-        topology: Topology,
-        codec: Option<CodecDecision>,
     },
     Roster {
         members: Vec<RosterMember>,
@@ -471,8 +457,8 @@ impl ControlFrame {
         if self.timestamp_ms == 0 {
             return Err(ControlError::Stale);
         }
-        let too_old = now_ms.saturating_sub(self.timestamp_ms) > MAX_CLOCK_SKEW_MS;
-        let too_new = self.timestamp_ms.saturating_sub(now_ms) > MAX_CLOCK_SKEW_MS;
+        let too_old = now_ms.saturating_sub(self.timestamp_ms) > CLOCK_WINDOW_MS;
+        let too_new = self.timestamp_ms.saturating_sub(now_ms) > CLOCK_WINDOW_MS;
         if too_old || too_new {
             return Err(ControlError::Stale);
         }
@@ -532,23 +518,6 @@ fn validate_kind(kind: &ControlKind) -> Result<()> {
                 return Err(ControlError::Invalid(
                     "display name contains control characters".to_string(),
                 ));
-            }
-        }
-        ControlKind::State {
-            topology, codec, ..
-        } => {
-            if let Topology::Star { center } = topology
-                && center.0.iter().all(|byte| *byte == 0)
-            {
-                return Err(ControlError::Invalid(
-                    "star topology has an empty centre".to_string(),
-                ));
-            }
-            if let Some(codec) = codec
-                && (codec.audio.len() > 64
-                    || codec.video.as_ref().is_some_and(|video| video.len() > 64))
-            {
-                return Err(ControlError::Invalid("codec name is too long".to_string()));
             }
         }
         ControlKind::Roster { members } if members.len() > 4096 => {
@@ -709,11 +678,11 @@ mod tests {
         frame.verify().unwrap();
         frame.check_freshness(now).unwrap();
         assert!(matches!(
-            frame.check_freshness(now + MAX_CLOCK_SKEW_MS + 1),
+            frame.check_freshness(now + CLOCK_WINDOW_MS + 1),
             Err(ControlError::Stale)
         ));
         assert!(matches!(
-            frame.check_freshness(now.saturating_sub(MAX_CLOCK_SKEW_MS + 1)),
+            frame.check_freshness(now.saturating_sub(CLOCK_WINDOW_MS + 1)),
             Err(ControlError::Stale)
         ));
     }

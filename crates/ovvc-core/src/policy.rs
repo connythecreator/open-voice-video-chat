@@ -22,6 +22,13 @@ use crate::error::{CoreError, Result};
 /// version 1 policy is refused rather than silently reinterpreted.
 pub const POLICY_VERSION: u16 = 2;
 
+/// The trust tier the local daemon advertises.
+///
+/// Tiers are not assigned yet, so this is the highest tier any production
+/// peer can claim. A hub floor above it would validate but leave every peer
+/// ineligible, which is a policy that cannot run rather than a stricter one.
+pub const TRUST_TIER: u8 = 1;
+
 /// The largest threshold or erasure-coding set the format allows. Keeping the
 /// caps small bounds the policy frame and the work a peer must do to validate
 /// it.
@@ -479,26 +486,37 @@ impl GuildPolicy {
     /// Raise each axis to the stricter of the guild policy and the member's
     /// own minimum. The result can never be weaker than `self`.
     pub fn with_client_floor(&self, floor: &ClientPolicyFloor) -> Self {
+        // Destructure without `..` so a new floor axis cannot be added
+        // without deciding what raising it means here.
+        let ClientPolicyFloor {
+            discovery,
+            transport,
+            padding,
+            author_identity,
+            timestamps,
+            hardware_keys,
+            plugins,
+        } = *floor;
         let mut policy = self.clone();
-        if let Some(value) = floor.discovery {
+        if let Some(value) = discovery {
             policy.discovery = policy.discovery.stricter(value);
         }
-        if let Some(value) = floor.transport {
+        if let Some(value) = transport {
             policy.transport = policy.transport.stricter(value);
         }
-        if let Some(value) = floor.padding {
+        if let Some(value) = padding {
             policy.padding = policy.padding.stricter(value);
         }
-        if let Some(value) = floor.author_identity {
+        if let Some(value) = author_identity {
             policy.author_identity = policy.author_identity.stricter(value);
         }
-        if let Some(value) = floor.timestamps {
+        if let Some(value) = timestamps {
             policy.timestamps = policy.timestamps.stricter(value);
         }
-        if let Some(value) = floor.hardware_keys {
+        if let Some(value) = hardware_keys {
             policy.hardware_keys = policy.hardware_keys.stricter(value);
         }
-        if let Some(value) = floor.plugins {
+        if let Some(value) = plugins {
             policy.plugins = policy.plugins.stricter(value);
         }
         policy
@@ -868,21 +886,25 @@ impl MediaPolicy {
                 "a ciphertext-only hub cannot mix audio".to_string(),
             ));
         }
-        // The local daemon advertises trust tier 1. A floor above that would
-        // validate but leave every production peer ineligible, which is a
-        // policy that cannot run rather than a stricter one.
-        if self.hub.min_trust_tier > 1 {
-            return Err(CoreError::InvalidInput(
-                "hub min_trust_tier must be 0 or 1 until trust tiers are assigned".to_string(),
-            ));
+        // A floor above the tier the local daemon advertises would leave every
+        // production peer ineligible.
+        if self.hub.min_trust_tier > TRUST_TIER {
+            return Err(CoreError::InvalidInput(format!(
+                "hub min_trust_tier must be 0 or {TRUST_TIER} until trust tiers are assigned"
+            )));
         }
-        // The legacy topology field must not contradict the new scope.
-        if matches!(self.call_scope, CallScope::Mesh)
-            && !matches!(self.topology, MediaTopology::Mesh)
-        {
-            return Err(CoreError::InvalidInput(
-                "legacy media topology must be mesh when call_scope is mesh".to_string(),
-            ));
+        // The legacy topology field must not contradict the new scope. `Auto`
+        // and `Star` accept any legacy value because `call_scope` and `hub` are
+        // authoritative there; a mesh scope is the case where the old field
+        // would tell a reader there is a hub when the policy says there is not.
+        match (self.call_scope, self.topology) {
+            (CallScope::Mesh, MediaTopology::Mesh) => {}
+            (CallScope::Mesh, _) => {
+                return Err(CoreError::InvalidInput(
+                    "legacy media topology must be mesh when call_scope is mesh".to_string(),
+                ));
+            }
+            (CallScope::Auto | CallScope::Star, _) => {}
         }
         if self.codecs.is_empty() {
             return Err(CoreError::InvalidInput(

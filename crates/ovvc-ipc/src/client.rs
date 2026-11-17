@@ -37,10 +37,15 @@ enum Inbound {
 
 enum SessionEnd {
     Shutdown,
-    Disconnected { reason: String, was_connected: bool },
+    Disconnected {
+        reason: String,
+        was_connected: bool,
+    },
     /// The daemon refused this client for a reason another retry will not
     /// change, such as a rejected handshake or a protocol major mismatch.
-    Rejected { reason: String },
+    Rejected {
+        reason: String,
+    },
 }
 
 /// A reconnecting client for the local daemon.
@@ -444,7 +449,11 @@ fn fail_pending(
     }
 }
 
-async fn reader_loop(mut reader: OwnedReadHalf, inbound: mpsc::Sender<Inbound>, max_frame_bytes: usize) {
+async fn reader_loop(
+    mut reader: OwnedReadHalf,
+    inbound: mpsc::Sender<Inbound>,
+    max_frame_bytes: usize,
+) {
     loop {
         match read_frame_limited(&mut reader, max_frame_bytes).await {
             Ok(Frame::Response { id, result }) => {

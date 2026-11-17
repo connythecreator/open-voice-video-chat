@@ -32,6 +32,15 @@ pub enum ControlError {
     #[error("control frame from another guild or session")]
     WrongSession,
 
+    /// A voice frame arrived from a guild member who is not in the call. The
+    /// payload names the frame kind, for example "voice coordinator frame".
+    #[error("{0} from a member outside the call")]
+    OutsideCall(&'static str),
+
+    /// An RTC signal arrived from a guild member who is not in the call.
+    #[error("rtc signalling from a member outside the call")]
+    RtcOutsideCall,
+
     #[error("invalid control frame: {0}")]
     Invalid(String),
 

@@ -306,9 +306,15 @@ fn direct_guild_id_is_order_independent_stable_and_pair_specific() {
     let carol = Identity::from_seed([3u8; 32]).author_id();
 
     assert_eq!(direct_guild_id(&alice, &bob), direct_guild_id(&bob, &alice));
-    assert_ne!(direct_guild_id(&alice, &bob), direct_guild_id(&alice, &carol));
+    assert_ne!(
+        direct_guild_id(&alice, &bob),
+        direct_guild_id(&alice, &carol)
+    );
     assert_ne!(direct_guild_id(&alice, &bob), direct_guild_id(&bob, &carol));
-    assert_ne!(direct_guild_id(&alice, &alice), direct_guild_id(&alice, &bob));
+    assert_ne!(
+        direct_guild_id(&alice, &alice),
+        direct_guild_id(&alice, &bob)
+    );
 
     assert_eq!(
         direct_guild_id(&alice, &bob).to_hex(),

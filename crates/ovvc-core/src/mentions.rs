@@ -37,11 +37,7 @@ pub fn parse_mentions(text: &str, members: &[MemberInfo]) -> Vec<AuthorId> {
         let mut authors = name_match.authors;
         let mut consumed = name_match.consumed;
         if authors.is_empty() {
-            let token_len = after
-                .char_indices()
-                .find(|(_, c)| !(c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '.'))
-                .map(|(index, _)| index)
-                .unwrap_or(after.len());
+            let token_len = mention_token_len(after);
             authors = ids_matching(&after[..token_len], members);
             consumed = token_len;
         }
@@ -66,10 +62,38 @@ pub fn parse_mentions(text: &str, members: &[MemberInfo]) -> Vec<AuthorId> {
     mentions
 }
 
-/// Whether `text` contains an `@` token this parser could resolve. Used by
-/// composer UIs to decide whether a mention lookup is worth doing.
+/// Whether `text` contains an `@`, the cheap pre-check a composer uses before
+/// doing a roster lookup.
+///
+/// This can be true for text that turns out to resolve to no member, such as
+/// "mail me at @home"; the roster is needed to decide that, which is the work
+/// the check exists to avoid.
 pub fn has_mention_syntax(text: &str) -> bool {
     text.contains('@')
+}
+
+/// A character that may continue a channel name or a name-shaped token.
+pub(crate) fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// A character that may continue an `@` token. A mention also accepts `.`,
+/// so display names like `mary.jane` are matched as one token.
+pub(crate) fn is_mention_char(c: char) -> bool {
+    is_word_char(c) || c == '.'
+}
+
+/// Bytes at the start of `text` that pass `is_token`.
+pub(crate) fn token_len(text: &str, is_token: impl Fn(char) -> bool) -> usize {
+    text.char_indices()
+        .find(|(_, c)| !is_token(*c))
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+/// Bytes at the start of `text` that can continue an `@` token.
+pub(crate) fn mention_token_len(text: &str) -> usize {
+    token_len(text, is_mention_char)
 }
 
 struct NameMatch {
@@ -95,7 +119,7 @@ fn names_matching(after: &str, members: &[MemberInfo]) -> NameMatch {
         let boundary = lowered_after[lowered.len()..]
             .chars()
             .next()
-            .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'));
+            .is_none_or(|c| !is_mention_char(c));
         if !boundary {
             continue;
         }
