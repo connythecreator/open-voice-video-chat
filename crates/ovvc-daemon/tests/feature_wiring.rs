@@ -160,14 +160,27 @@ async fn a_default_build_reports_null_and_a_pipewire_build_reports_auto() {
             "a pipewire build must report live audio: {report:?}"
         );
     } else {
-        assert_eq!(
-            report.audio_backends_compiled,
-            vec!["null".to_string()],
+        // ALSA is compiled on Linux even without the pipewire feature, so a
+        // default build lists it beside null. The claim under test is that it
+        // must not name PipeWire.
+        assert!(
+            report.audio_backends_compiled.contains(&"null".to_string()),
+            "the null backend is always compiled: {report:?}"
+        );
+        assert!(
+            !report
+                .audio_backends_compiled
+                .contains(&"pipewire".to_string()),
             "a default build must not claim PipeWire: {report:?}"
         );
+        let expected_selected = if ovvc_audio::alsa_compiled() {
+            "auto"
+        } else {
+            "null"
+        };
         assert_eq!(
-            report.audio_backend_selected, "null",
-            "auto must resolve to the silent null backend and say so"
+            report.audio_backend_selected, expected_selected,
+            "auto resolves to null only when no live backend is compiled: {report:?}"
         );
         assert!(
             !report

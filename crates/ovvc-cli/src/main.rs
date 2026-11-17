@@ -23,9 +23,10 @@ use ovvc_frontend::{
     role_markers, topology_label,
 };
 use ovvc_ipc::{
-    DaemonCapabilities, IPC_PROTOCOL, IpcError, VoiceAudioStats, daemon_log_path, read_daemon_info,
+    AudioDeviceDto, DaemonCapabilities, IPC_PROTOCOL, IpcError, VoiceAudioStats, daemon_log_path,
+    read_daemon_info,
 };
-use ovvc_remote::{ConnectOptions, RemoteClient, resolve_socket_path};
+use ovvc_remote::{AudioDeviceState, ConnectOptions, RemoteClient, resolve_socket_path};
 use ovvc_theme::{Preset, Theme};
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -273,6 +274,15 @@ enum Command {
         #[command(subcommand)]
         command: VoiceCommand,
     },
+    /// List the daemon's audio devices or choose the capture and playback
+    /// devices.
+    ///
+    /// The choice is stored by the daemon and applies to calls started from
+    /// every frontend, and a live call switches devices without leaving it.
+    Audio {
+        #[command(subcommand)]
+        command: AudioCommand,
+    },
     /// Show the policy a commune applies to this client.
     ///
     /// Prints the guild policy, the local client floor, the effective policy
@@ -404,6 +414,21 @@ enum VoiceCommand {
     Status {
         /// Voice channel name, full channel id, or a unique prefix.
         channel: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AudioCommand {
+    /// List capture and playback devices, marking the current selection.
+    Devices,
+    /// Choose the capture and playback devices.
+    Set {
+        /// Capture device name, as shown by `audio devices`.
+        #[arg(long, value_name = "NAME")]
+        input: String,
+        /// Playback device name, as shown by `audio devices`.
+        #[arg(long, value_name = "NAME")]
+        output: String,
     },
 }
 
@@ -796,6 +821,7 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
             Ok(())
         }
         Command::Voice { guild, command } => voice_command(session, &guild, command),
+        Command::Audio { command } => audio_command(session, command),
         Command::Policy { guild } => policy_command(session, &guild),
         Command::Theme { preset, list } => theme_command(preset, list),
         Command::Attach {
@@ -2269,6 +2295,68 @@ fn voice_command(session: &Session, guild: &str, command: VoiceCommand) -> Resul
 
 fn on_word(on: bool) -> &'static str {
     if on { "on" } else { "off" }
+}
+
+/// Run one `ovvc audio` subcommand against the daemon.
+fn audio_command(session: &Session, command: AudioCommand) -> Result<()> {
+    let client = session.open()?;
+    match command {
+        AudioCommand::Devices => {
+            let state = client
+                .audio_devices()
+                .context("reading the audio devices from the daemon")?;
+            print_audio_devices(&state);
+        }
+        AudioCommand::Set { input, output } => {
+            let state = client
+                .set_audio_devices(&input, &output)
+                .context("choosing the audio devices")?;
+            outln!("capture device: {}", safe(&state.capture_device));
+            outln!("playback device: {}", safe(&state.playback_device));
+        }
+    }
+    Ok(())
+}
+
+/// Print both device groups, marking the current choice.
+///
+/// A current name the daemon did not enumerate is still printed, so a stored
+/// device that is currently unplugged does not look like it was never chosen.
+fn print_audio_devices(state: &AudioDeviceState) {
+    print_audio_device_group(&state.devices, &state.capture_device, true);
+    print_audio_device_group(&state.devices, &state.playback_device, false);
+    outln!(
+        "current: capture={} playback={}",
+        safe(&state.capture_device),
+        safe(&state.playback_device)
+    );
+}
+
+fn print_audio_device_group(devices: &[AudioDeviceDto], current: &str, input: bool) {
+    outln!("{} devices:", if input { "capture" } else { "playback" });
+    let mut listed = false;
+    for device in devices
+        .iter()
+        .filter(|device| if input { device.input } else { device.output })
+    {
+        listed = true;
+        let marker = if device.name == current { "*" } else { " " };
+        let description = if device.description.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", device.description)
+        };
+        outln!("{marker} {}{description}", safe(&device.name));
+    }
+    if !listed {
+        outln!("  (no devices reported)");
+    }
+    let current_is_listed = devices
+        .iter()
+        .any(|device| device.name == current && (if input { device.input } else { device.output }));
+    if !current_is_listed {
+        outln!("* {}  (current)", safe(current));
+    }
 }
 
 /// Leave any call in this guild that still contains the local member, apart

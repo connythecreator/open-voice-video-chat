@@ -4,6 +4,7 @@
 //! and never open the store themselves, which keeps redb single-writer and
 //! lets a CLI, TUI and GUI run side by side.
 
+mod audio_devices;
 mod capacity;
 mod control_hub;
 mod daemon;
