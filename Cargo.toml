@@ -112,6 +112,8 @@ egui = "0.37"
 
 # libp2p-noise 0.46.1 selects snow's ring resolver on native targets, which
 # pulls ring into the control plane. The vendored copy uses snow's pure-Rust
-# default resolver, so only the WebRTC media path still builds ring.
+# default resolver. str0m-rust-crypto is vendored so the DTLS provider does not
+# pull in dimpl's rcgen feature and its aws-lc-sys CMake build.
 [patch.crates-io]
 libp2p-noise = { path = "vendor/libp2p-noise" }
+str0m-rust-crypto = { path = "vendor/str0m-rust-crypto" }

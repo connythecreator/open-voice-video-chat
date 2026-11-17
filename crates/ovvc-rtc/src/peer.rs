@@ -263,6 +263,7 @@ pub(crate) async fn spawn_peer(
 
     let mut rtc = Rtc::builder()
         .set_stats_interval(Some(Duration::from_secs(1)))
+        .set_dtls_cert(crate::dtls::certificate()?)
         .build(Instant::now());
 
     let mut sockets: Vec<(SocketAddr, Arc<UdpSocket>)> = Vec::new();
