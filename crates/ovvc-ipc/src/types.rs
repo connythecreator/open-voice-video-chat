@@ -8,6 +8,8 @@ use ovvc_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::transport::Endpoint;
+
 /// The protocol version exchanged in `Hello` and `Welcome`, as `major.minor`.
 ///
 /// The flat counter in [`IPC_VERSION`] records each shape change but is not
@@ -35,9 +37,16 @@ use serde::{Deserialize, Serialize};
 /// the snapshot shape, so a 7.x peer would misdecode after a successful
 /// handshake and the major number is bumped.
 ///
-/// Compatibility is decided on the major number alone, so an 8.x client and an
-/// 8.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "8.0";
+/// Version 9.0 is the first handshake whose `Welcome` names a typed
+/// [`Endpoint`] instead of a display-only socket string, so a client can open
+/// either a Unix socket or a Windows named pipe. Postcard is not
+/// self-describing, so an old daemon's `Welcome` cannot be read by a new
+/// client; the major bump makes the existing handshake refuse that daemon
+/// instead of failing later.
+///
+/// Compatibility is decided on the major number alone, so a 9.x client and a
+/// 9.y daemon keep talking when only additive frames changed.
+pub const IPC_PROTOCOL: &str = "9.0";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -103,7 +112,10 @@ pub const IPC_PROTOCOL: &str = "8.0";
 ///    and `codec` fields were removed. Removing a variant shifts the later
 ///    postcard variant indices and removing fields changes the snapshot, so
 ///    the major number is bumped.
-pub const IPC_VERSION: u16 = 19;
+/// 20: protocol 9.0. `Welcome.socket: String` became `Welcome.endpoint:
+///    Endpoint`, the transport abstraction shared by Unix sockets and Windows
+///    named pipes. This is also a postcard-incompatible shape change.
+pub const IPC_VERSION: u16 = 20;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -272,7 +284,9 @@ pub struct Welcome {
     pub public_key_hex: String,
     pub peer_id: Option<String>,
     pub data_dir: String,
-    pub socket: String,
+    /// Where this daemon listens. A client can use it to reattach, and the
+    /// display form is in [`Endpoint`]'s `Display` implementation.
+    pub endpoint: Endpoint,
 }
 
 impl Welcome {
@@ -283,7 +297,7 @@ impl Welcome {
         public_key_hex: impl Into<String>,
         peer_id: Option<String>,
         data_dir: impl Into<String>,
-        socket: impl Into<String>,
+        endpoint: Endpoint,
     ) -> Self {
         Self {
             protocol: IPC_PROTOCOL.to_string(),
@@ -297,7 +311,7 @@ impl Welcome {
             public_key_hex: public_key_hex.into(),
             peer_id,
             data_dir: data_dir.into(),
-            socket: socket.into(),
+            endpoint,
         }
     }
 }
@@ -1081,7 +1095,7 @@ mod tests {
             "00",
             None,
             "/tmp/ovvc",
-            "/tmp/ovvc/daemon.sock",
+            Endpoint::Unix("/tmp/ovvc/daemon.sock".into()),
         );
         assert_eq!(welcome.protocol, IPC_PROTOCOL);
         assert_eq!(
@@ -1097,10 +1111,13 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "8.0");
-        assert_eq!(IPC_VERSION, 19);
-        assert_eq!(protocol_major(IPC_PROTOCOL), Some(8));
-        // A 7.x daemon cannot decode the changed control snapshot shape.
+        assert_eq!(IPC_PROTOCOL, "9.0");
+        assert_eq!(IPC_VERSION, 20);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(9));
+        // An 8.x daemon has a string `socket` where this build expects a typed
+        // endpoint, so both the control snapshot and the welcome are unsafe to
+        // decode from an older peer.
+        assert_ne!(protocol_major("8.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("7.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("6.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("5.0"), protocol_major(IPC_PROTOCOL));
@@ -1108,9 +1125,9 @@ mod tests {
         assert_ne!(protocol_major("3.1"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("2.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("1.0"), protocol_major(IPC_PROTOCOL));
-        // An 8.0 client and an 8.y daemon share a major and keep talking.
-        assert_eq!(protocol_major("8.0"), protocol_major(IPC_PROTOCOL));
-        assert_eq!(protocol_major("8.3"), protocol_major(IPC_PROTOCOL));
+        // A 9.0 client and a 9.y daemon share a major and keep talking.
+        assert_eq!(protocol_major("9.0"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(protocol_major("9.3"), protocol_major(IPC_PROTOCOL));
     }
 
     #[test]
@@ -1191,7 +1208,14 @@ mod tests {
         // in the client registry.
         assert!(DAEMON_CAPABILITIES.contains(&CAP_CAPABILITIES));
         assert!(!CLIENT_CAPABILITIES.contains(&CAP_CAPABILITIES));
-        let welcome = Welcome::for_daemon("0.1.0", AuthorId([1u8; 32]), "00", None, "/d", "/s");
+        let welcome = Welcome::for_daemon(
+            "0.1.0",
+            AuthorId([1u8; 32]),
+            "00",
+            None,
+            "/d",
+            Endpoint::Unix("/s".into()),
+        );
         assert!(
             welcome
                 .capabilities

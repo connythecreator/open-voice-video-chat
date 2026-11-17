@@ -516,7 +516,7 @@ mod tests {
             "00",
             None,
             "/tmp/ovvc",
-            "/tmp/ovvc/daemon.sock",
+            crate::transport::Endpoint::Unix("/tmp/ovvc/daemon.sock".into()),
         );
         welcome.protocol = protocol.to_string();
         welcome
