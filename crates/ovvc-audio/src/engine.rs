@@ -18,11 +18,11 @@
 use std::collections::BTreeMap;
 
 use ovvc_core::AuthorId;
+use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::MediaError;
 use ovvc_media::call::CallId;
 use ovvc_media::jitter::{JitterBuffer, JitterStats};
 use ovvc_media::level::SpeakingDetector;
-use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::packet::{MediaKind, MediaPacket};
 use ovvc_media::pipeline::MAX_SOURCES;
 
