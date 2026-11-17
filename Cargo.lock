@@ -5281,6 +5281,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ovvc-egui-widgets"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "egui",
+ "ovvc-control",
+ "ovvc-theme",
+ "tempfile",
+]
+
+[[package]]
 name = "ovvc-frontend"
 version = "0.1.0"
 dependencies = [
@@ -5307,6 +5318,7 @@ dependencies = [
  "ovvc-config",
  "ovvc-control",
  "ovvc-core",
+ "ovvc-egui-widgets",
  "ovvc-frontend",
  "ovvc-ipc",
  "ovvc-media",

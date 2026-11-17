@@ -1,0 +1,24 @@
+[package]
+name = "ovvc-egui-widgets"
+description = "Shared egui terminal widgets for the ovvc frontends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ovvc_egui_widgets"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+egui.workspace = true
+ovvc-control = { path = "../ovvc-control" }
+ovvc-theme = { path = "../ovvc-theme" }
+
+[dev-dependencies]
+tempfile.workspace = true

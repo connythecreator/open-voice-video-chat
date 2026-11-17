@@ -21,6 +21,7 @@ members = [
     "crates/ovvc-cli",
     "crates/ovvc-server",
     "crates/ovvc-gui",
+    "crates/ovvc-egui-widgets",
 ]
 
 [workspace.package]
