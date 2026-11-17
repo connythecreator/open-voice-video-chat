@@ -4185,14 +4185,9 @@ fn is_stale_voice_control(
     if !members.contains(&frame.from) || frame.verify().is_err() {
         return false;
     }
-    let ovvc_control::ControlError::Invalid(message) = error else {
-        return false;
-    };
     matches!(
-        message.as_str(),
-        "voice coordinator frame from a member outside the call"
-            | "voice key from a member outside the call"
-            | "rtc signalling from a member outside the call"
+        error,
+        ovvc_control::ControlError::OutsideCall(_) | ovvc_control::ControlError::RtcOutsideCall
     )
 }
 
@@ -4329,6 +4324,8 @@ fn classify_control_error(error: &ovvc_control::ControlError) -> ErrorClass {
         | ControlError::TooLarge(_)
         | ControlError::UnsupportedVersion(_)
         | ControlError::Postcard(_)
+        | ControlError::OutsideCall(_)
+        | ControlError::RtcOutsideCall
         | ControlError::Invalid(_) => ErrorClass::Security,
         ControlError::RateLimited | ControlError::Media(_) => ErrorClass::Operational,
         ControlError::Core(error) => ErrorClass::from_core_error(error),
@@ -5179,15 +5176,9 @@ mod tests {
             1,
         )
         .expect("sign a member frame");
-        let stale = ovvc_control::ControlError::Invalid(
-            "voice coordinator frame from a member outside the call".to_string(),
-        );
-        let key = ovvc_control::ControlError::Invalid(
-            "voice key from a member outside the call".to_string(),
-        );
-        let rtc = ovvc_control::ControlError::Invalid(
-            "rtc signalling from a member outside the call".to_string(),
-        );
+        let stale = ovvc_control::ControlError::OutsideCall("voice coordinator frame");
+        let key = ovvc_control::ControlError::OutsideCall("voice key");
+        let rtc = ovvc_control::ControlError::RtcOutsideCall;
         for error in [&stale, &key, &rtc] {
             assert!(
                 is_stale_voice_control(error, &frame, &members),
