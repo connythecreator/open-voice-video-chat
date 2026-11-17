@@ -212,6 +212,11 @@ cargo +nightly fuzz run fuzz_event
 
 ## Documentation
 
+Development happens in this checkout, which has no git remote. The published
+tree is a separate `open-voice-video-chat` checkout, and
+[CONTRIBUTING.md](CONTRIBUTING.md#repositories) describes how changes move
+between them.
+
 * [Architecture](docs/ARCHITECTURE.md)
 * [Protocol](docs/PROTOCOL.md)
 * [Media](docs/MEDIA.md)

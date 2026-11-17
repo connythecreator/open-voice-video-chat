@@ -18,6 +18,16 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 * Report a security problem privately, following [SECURITY.md](SECURITY.md).
   Do not open a public issue for a vulnerability.
 
+## Repositories
+
+This checkout is the development tree and has no git remote. The published
+code lives in a separate checkout, `open-voice-video-chat`
+(https://github.com/connythecreator/open-voice-video-chat), which is a
+different history with its own `origin`. Changes move between the two
+deliberately, by fetching the public ref and cherry-picking the commits, so
+`git pull` here will not bring anything in. Do not assume that a change in one
+checkout exists in the other.
+
 ## Build and test
 
 The workspace needs Rust 1.95 or newer, a C compiler for `ring`, and the GUI
