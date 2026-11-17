@@ -6,14 +6,20 @@ const BIN: &str = env!("CARGO_BIN_EXE_ovvc-server");
 
 #[test]
 fn help_and_version_describe_the_optional_relay() {
-    let help = Command::new(BIN).arg("--help").output().expect("run --help");
+    let help = Command::new(BIN)
+        .arg("--help")
+        .output()
+        .expect("run --help");
     assert!(help.status.success());
     let stdout = String::from_utf8_lossy(&help.stdout);
     assert!(stdout.contains("Optional relay server for ovvc"));
     assert!(stdout.contains("--listen"));
     assert!(stdout.contains("--identity"));
 
-    let version = Command::new(BIN).arg("--version").output().expect("run --version");
+    let version = Command::new(BIN)
+        .arg("--version")
+        .output()
+        .expect("run --version");
     assert!(version.status.success());
     assert!(String::from_utf8_lossy(&version.stdout).contains("ovvc-server"));
 }
@@ -32,6 +38,9 @@ fn an_invalid_listen_address_fails_before_serving() {
         .expect("run with a bad address");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("invalid listen multiaddr"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("invalid listen multiaddr"),
+        "stderr: {stderr}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use futures::StreamExt;
 use libp2p::connection_limits::{self, ConnectionLimits};
 use libp2p::kad::store::MemoryStore;
@@ -54,10 +54,15 @@ const SYNC_BATCH: u32 = 500;
 /// response limit (10 MiB) and small enough that a slow page does not stall
 /// the event loop. A single oversized event is still sent on its own.
 const SYNC_MAX_BYTES: usize = 768 * 1024;
-/// A single sync walk may not page forever. If it does, restart from the
-/// beginning after a pause; duplicate events are cheap because imports dedupe.
+/// A single sync walk may not page forever. If it does, pause and resume from
+/// the cursor reached so far; duplicate events are cheap because imports
+/// dedupe.
 const SYNC_MAX_PAGES: u32 = 200;
 const SYNC_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Delay before retrying a Hello that could not be sent safely, or that timed
+/// out. Kept separate from `SYNC_RETRY_DELAY` so the two concerns can diverge
+/// without one silently changing the other's pacing.
+const HELLO_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Safety net: periodically re-walk a peer's history even when nothing failed.
 /// Incoming deliveries are already live; this closes any gap left by a lost
 /// delivery or a page that raced a concurrent write.
@@ -186,6 +191,11 @@ enum WireResponse {
     Error {
         message: String,
     },
+    /// The request named a guild this node does not serve.
+    ///
+    /// A typed refusal keeps the caller's quarantine and retry path off the
+    /// error text: rewording an `Error` message used to disable it silently.
+    GuildMismatch,
 }
 
 #[derive(NetworkBehaviour)]
@@ -284,6 +294,26 @@ pub struct NodeConfig {
     pub enable_natpmp: bool,
 }
 
+impl NodeConfig {
+    /// A node for `identity` in `guild_id`, with networking off.
+    ///
+    /// The seed is taken here so callers do not reach for an inner identity
+    /// field or derive the transport key themselves. Set the fields they need
+    /// before calling [`start`].
+    pub fn new(identity: &Identity, guild_id: GuildId, store: SharedStorage) -> Self {
+        Self {
+            identity_seed: identity.seed(),
+            guild_id,
+            store,
+            listen: Vec::new(),
+            dial: Vec::new(),
+            relay: None,
+            enable_upnp: false,
+            enable_natpmp: false,
+        }
+    }
+}
+
 /// A point-in-time view of a running node.
 ///
 /// Frontends that already consume [`NodeEvent`] do not need this, but a
@@ -296,8 +326,8 @@ pub struct NodeStatusSnapshot {
     pub external: Vec<Multiaddr>,
     pub connected: Vec<PeerId>,
     /// Addresses this node has learned for peers, including peers that have
-    /// not completed Hello. Stored in insertion order: `dial_peer_addrs`
-    /// ranks and caps them when it dials.
+    /// not completed Hello. Sorted best first, matching what
+    /// `dial_peer_addrs` would prefer.
     pub dial: Vec<Multiaddr>,
     /// The same addresses, kept apart by peer so a caller can ask what this
     /// node would dial for one peer rather than for all of them.
@@ -349,6 +379,16 @@ impl NodeStatus {
                 inner.dial.push(address.clone());
             }
         }
+        // `known_addrs` is a map, so iteration order says nothing about which
+        // address is reachable. Rank the flattened view the same way the dial
+        // path does, or a caller showing this list would present arbitrary
+        // addresses as "best first".
+        let external = inner.external.clone();
+        inner.dial.sort_by(|left, right| {
+            address_score(right, external.contains(right))
+                .cmp(&address_score(left, external.contains(left)))
+                .then_with(|| left.to_string().cmp(&right.to_string()))
+        });
     }
 }
 
@@ -462,10 +502,7 @@ impl Drop for NodeHandle {
 /// routing table as well as in `known_addrs`, and only the real behaviour
 /// shows what it actually stores (fully-qualified `/p2p/<peer>` addresses).
 fn build_swarm(identity_seed: [u8; 32], enable_upnp: bool) -> Result<(Swarm<Behaviour>, PeerId)> {
-    let mut seed = identity_seed;
-    let keypair = libp2p::identity::Keypair::ed25519_from_bytes(&mut seed)
-        .context("creating libp2p identity")?;
-    let peer_id = keypair.public().to_peer_id();
+    let (keypair, peer_id) = crate::transport_identity(identity_seed)?;
     let swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
         .with_tcp(
@@ -479,7 +516,7 @@ fn build_swarm(identity_seed: [u8; 32], enable_upnp: bool) -> Result<(Swarm<Beha
                 mdns::tokio::Behaviour::new(mdns::Config::default(), key.public().to_peer_id())
                     .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
             let identify = identify::Behaviour::new(identify::Config::new(
-                "/ovvc/identify/1".to_string(),
+                crate::IDENTIFY_PROTOCOL.to_string(),
                 key.public(),
             ));
             let ping = ping::Behaviour::new(ping::Config::new());
@@ -1307,14 +1344,71 @@ struct PendingBlob {
 /// Candidates are sorted by peer id so two runs of the same topology ask the
 /// same peer first, which keeps a failed fetch reproducible in tests.
 fn next_blob_peer(swarm: &Swarm<Behaviour>, state: &NodeState, tried: &[PeerId]) -> Option<PeerId> {
-    let mut candidates: Vec<PeerId> = state
-        .peer_guilds
-        .keys()
-        .copied()
-        .filter(|peer| swarm.is_connected(peer) && !tried.contains(peer))
+    next_blob_peer_from(
+        state
+            .peer_guilds
+            .keys()
+            .copied()
+            .filter(|peer| swarm.is_connected(peer)),
+        tried,
+    )
+}
+
+/// Pick the next candidate from an already-filtered peer set.
+///
+/// Kept free of the swarm so the retry policy can be tested without a network:
+/// a peer that returned an unusable chunk is in `tried`, so the next call must
+/// move on rather than ask it again.
+fn next_blob_peer_from(
+    peers: impl IntoIterator<Item = PeerId>,
+    tried: &[PeerId],
+) -> Option<PeerId> {
+    let mut candidates: Vec<PeerId> = peers
+        .into_iter()
+        .filter(|peer| !tried.contains(peer))
         .collect();
     candidates.sort();
     candidates.into_iter().next()
+}
+
+/// The reason a blob response cannot be trusted, if any.
+///
+/// These are integrity failures: the response does not answer the request, or
+/// the bytes cannot belong to the attachment. They say this peer is buggy or
+/// hostile, so the fetch moves to another peer instead of failing outright.
+fn blob_response_problem(
+    pending: &PendingBlob,
+    hash: AttachmentId,
+    offset: u64,
+    total: u64,
+    data: &[u8],
+) -> Option<String> {
+    if hash != pending.hash || offset != pending.offset {
+        return Some(format!(
+            "blob response for {hash} at {offset} did not match the request"
+        ));
+    }
+    if total > MAX_ATTACHMENT_BYTES {
+        return Some(format!(
+            "blob is {total} bytes, over the {MAX_ATTACHMENT_BYTES} limit"
+        ));
+    }
+    if let Some(known) = pending.total
+        && known != total
+    {
+        return Some(format!(
+            "blob size changed mid-download: {known} then {total}"
+        ));
+    }
+    if data.len() as u64 > BLOB_CHUNK_BYTES as u64
+        || pending.data.len() as u64 + data.len() as u64 > total
+        || (data.is_empty() && total > 0)
+    {
+        return Some(format!(
+            "blob chunk at {offset} is not usable ({total} byte blob)"
+        ));
+    }
+    None
 }
 
 /// Point `pending` at a fresh peer, restarting the download from byte zero.
@@ -1347,7 +1441,11 @@ fn start_blob_fetch(
     hash: AttachmentId,
     reply: oneshot::Sender<std::result::Result<Vec<u8>, String>>,
 ) {
-    match store.lock().expect("store mutex poisoned").get_blob(hash) {
+    match store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_blob(hash)
+    {
         Ok(Some(bytes)) => {
             let _ = reply.send(Ok(bytes));
             return;
@@ -1405,13 +1503,20 @@ fn send_delivery(
     state.deliveries.insert(request_id, (peer, event, attempts));
 }
 
+/// Exponential backoff shared by delivery, sync and reconnect retries.
+///
+/// Doubles from `base` for each attempt, caps the shift so the multiply cannot
+/// overflow, and stops at [`RECONNECT_MAX`].
+fn backoff_delay(base: Duration, attempts: u32) -> Duration {
+    base.saturating_mul(1u32 << attempts.min(4))
+        .min(RECONNECT_MAX)
+}
+
 fn schedule_delivery_retry(state: &mut NodeState, peer: PeerId, event: SignedEvent, attempts: u32) {
     if attempts >= DELIVERY_MAX_ATTEMPTS {
         return;
     }
-    let delay = DELIVERY_RETRY_BASE
-        .saturating_mul(1u32 << attempts.min(4))
-        .min(RECONNECT_MAX);
+    let delay = backoff_delay(DELIVERY_RETRY_BASE, attempts);
     state.delivery_retries.push(PendingDelivery {
         at: Instant::now() + delay,
         peer,
@@ -1422,6 +1527,11 @@ fn schedule_delivery_retry(state: &mut NodeState, peer: PeerId, event: SignedEve
 
 fn hello_in_flight(state: &NodeState, peer: &PeerId) -> bool {
     state.hello_in_flight.values().any(|value| value == peer)
+}
+
+/// Queue one Hello retry at the shared handshake pace.
+fn schedule_hello_retry(state: &mut NodeState, peer: PeerId, now: Instant) {
+    state.hello_retry.insert(peer, now + HELLO_RETRY_DELAY);
 }
 
 /// Whether a Hello for `peer` can be sent without it possibly leaving over a
@@ -1561,9 +1671,7 @@ fn start_sync(
 
 fn schedule_sync_retry(state: &mut NodeState, peer: PeerId, cursor: SyncCursor, page: u32) {
     let attempts = state.sync_attempts.entry(peer).or_insert(0);
-    let delay = SYNC_RETRY_DELAY
-        .saturating_mul(1u32 << (*attempts).min(4))
-        .min(RECONNECT_MAX);
+    let delay = backoff_delay(SYNC_RETRY_DELAY, *attempts);
     *attempts = attempts.saturating_add(1);
     state.sync_retry.insert(
         peer,
@@ -1739,7 +1847,7 @@ fn import_and_announce(
 ) -> std::result::Result<bool, String> {
     match store
         .lock()
-        .expect("store mutex poisoned")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .import_event(event.clone())
     {
         Ok(imported) => {
@@ -1807,7 +1915,7 @@ fn run_maintenance(
             // connection the peer dialled. Keep the retry queued and let the
             // peer's own Hello prove it; if the inbound connection later
             // closes the retry becomes safe.
-            state.hello_retry.insert(peer, now + SYNC_RETRY_DELAY);
+            schedule_hello_retry(state, peer, now);
         }
     }
 
@@ -1902,9 +2010,7 @@ fn run_maintenance(
         .collect();
     for peer in due_redials {
         let attempts = state.reconnect_attempts.entry(peer).or_insert(0);
-        let delay = RECONNECT_MIN
-            .saturating_mul(1u32 << (*attempts).min(4))
-            .min(RECONNECT_MAX);
+        let delay = backoff_delay(RECONNECT_MIN, *attempts);
         *attempts = attempts.saturating_add(1);
         state.reconnect_at.insert(peer, now + delay);
         let Some(addresses) = state.known_addrs.get(&peer).cloned() else {
@@ -2091,9 +2197,7 @@ fn handle_request_response(
                         let _ = swarm.close_connection(connection_id);
                         reject_peer_unless_proven(state, peer);
                     } else {
-                        state
-                            .hello_retry
-                            .insert(peer, Instant::now() + SYNC_RETRY_DELAY);
+                        schedule_hello_retry(state, peer, Instant::now());
                     }
                 } else {
                     // The peer is gone; ConnectionClosed schedules the redial.
@@ -2158,12 +2262,7 @@ fn handle_request(
                     state.tag
                 );
                 mark_wrong_guild(state, *peer, parse_addrs(&peer_addrs));
-                return (
-                    WireResponse::Error {
-                        message: "guild mismatch".to_string(),
-                    },
-                    true,
-                );
+                return (WireResponse::GuildMismatch, true);
             }
             trace_net!(
                 "[{}] hello from {peer} accepted for guild {guild_id}",
@@ -2218,20 +2317,14 @@ fn handle_request(
             limit,
         } => {
             if requested_guild != guild_id {
-                return (
-                    WireResponse::Error {
-                        message: "guild mismatch".to_string(),
-                    },
-                    false,
-                );
+                return (WireResponse::GuildMismatch, false);
             }
             let limit = (limit.max(1) as usize).min(SYNC_BATCH as usize);
-            match store.lock().expect("store mutex poisoned").events_after(
-                guild_id,
-                cursor,
-                limit,
-                SYNC_MAX_BYTES,
-            ) {
+            match store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .events_after(guild_id, cursor, limit, SYNC_MAX_BYTES)
+            {
                 Ok(page) => (
                     WireResponse::Events {
                         events: page.events,
@@ -2249,12 +2342,7 @@ fn handle_request(
         }
         WireRequest::Control { frame } => {
             if frame.guild_id != guild_id {
-                return (
-                    WireResponse::Error {
-                        message: "guild mismatch".to_string(),
-                    },
-                    false,
-                );
+                return (WireResponse::GuildMismatch, false);
             }
             let now = now_ms();
             if let Err(error) = frame.verify().and_then(|()| frame.check_freshness(now)) {
@@ -2288,7 +2376,11 @@ fn handle_request(
                     false,
                 );
             }
-            match store.lock().expect("store mutex poisoned").get_blob(hash) {
+            match store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_blob(hash)
+            {
                 Ok(Some(bytes)) => {
                     let total = bytes.len() as u64;
                     if offset > total {
@@ -2346,12 +2438,7 @@ fn handle_request(
         }
         WireRequest::Deliver { event } => {
             if event.body.guild_id != guild_id {
-                return (
-                    WireResponse::Error {
-                        message: "guild mismatch".to_string(),
-                    },
-                    false,
-                );
+                return (WireResponse::GuildMismatch, false);
             }
             match import_and_announce(swarm, state, store, event_tx, guild_id, event, Some(*peer)) {
                 // Ok includes duplicates: delivery is idempotent.
@@ -2561,52 +2648,25 @@ fn handle_response(
                 // A late chunk from a fetch whose caller went away.
                 return;
             };
-            let fail = |pending: PendingBlob, message: String| {
-                let _ = pending.reply.send(Err(message));
-            };
-            if hash != pending.hash || offset != pending.offset {
-                fail(
-                    pending,
-                    format!("blob response for {hash} at {offset} did not match the request"),
-                );
-                return;
-            }
-            if total > MAX_ATTACHMENT_BYTES {
-                fail(
-                    pending,
-                    format!("blob is {total} bytes, over the {MAX_ATTACHMENT_BYTES} limit"),
-                );
-                return;
-            }
-            if let Some(known) = pending.total
-                && known != total
-            {
-                fail(
-                    pending,
-                    format!("blob size changed mid-download: {known} then {total}"),
-                );
+            if let Some(message) = blob_response_problem(&pending, hash, offset, total, &data) {
+                retry_blob_or_fail(swarm, state, pending, message);
                 return;
             }
             pending.total = Some(total);
-            if data.len() as u64 > BLOB_CHUNK_BYTES as u64
-                || pending.data.len() as u64 + data.len() as u64 > total
-                || (data.is_empty() && total > 0)
-            {
-                fail(
-                    pending,
-                    format!("blob chunk at {offset} is not usable ({total} byte blob)"),
-                );
-                return;
-            }
             pending.data.extend_from_slice(&data);
             if pending.data.len() as u64 == total {
                 if hash_bytes(&pending.data) != hash {
-                    fail(pending, "blob contents do not match its hash".to_string());
+                    retry_blob_or_fail(
+                        swarm,
+                        state,
+                        pending,
+                        "blob contents do not match its hash".to_string(),
+                    );
                     return;
                 }
                 if let Err(error) = store
                     .lock()
-                    .expect("store mutex poisoned")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .put_blob(hash, &pending.data)
                 {
                     let _ = event_tx.send(NodeEvent::Error(format!(
@@ -2631,6 +2691,16 @@ fn handle_response(
             state.fetch_blobs.insert(request_id, pending);
         }
         WireResponse::Ack => {}
+        WireResponse::GuildMismatch => {
+            // A guild mismatch names the connection, not the request, so a blob
+            // fetch in flight over it is moved to another peer.
+            let retried_blob = fetching.is_some();
+            if let Some(pending) = fetching {
+                retry_blob_or_fail(swarm, state, pending, "guild mismatch".to_string());
+            }
+            show_guild_mismatch(state, event_tx, &peer, retried_blob);
+            quarantine_guild_mismatch(swarm, state, connection_id, peer, pending, delivered);
+        }
         WireResponse::Error { message } => {
             let mut retried_blob = false;
             if let Some(mut pending) = fetching {
@@ -2651,9 +2721,11 @@ fn handle_response(
             // any connection to that peer, and this one reached a port of
             // another guild. The request is retried over the peer's other
             // addresses, so the refusal belongs in the trace, not in a banner
-            // the user can do nothing about. A peer the user asked for, which
-            // has never proved this guild, is the exception: its invite or
-            // dial address really is wrong.
+            // the user can do nothing about.
+            //
+            // A peer older than the typed `GuildMismatch` still reports this as
+            // text, so the sentinel stays accepted for compatibility. Our own
+            // nodes send the typed refusal and never depend on this match.
             let guild_mismatch = message.contains("guild mismatch");
             let worth_showing = !retried_blob
                 && (!guild_mismatch
@@ -2662,38 +2734,87 @@ fn handle_response(
                 let _ = event_tx.send(NodeEvent::Error(format!("{peer}: {message}")));
             }
             if guild_mismatch {
-                // The connection this request travelled over reached a node of
-                // another guild, which means the address behind it is one this
-                // guild does not answer on. Set that address aside and close
-                // only this connection: the peer may hold a good one too.
-                // Retrying the same address cannot work, but the peer's other
-                // addresses may, so the request is retried through the normal
-                // path rather than dropped.
-                let address = state.connection_addrs.get(&connection_id).cloned();
-                trace_net!(
-                    "[{}] {peer} answered guild mismatch over {address:?}",
-                    state.tag
-                );
-                if let Some(address) = address {
-                    mark_wrong_guild(state, peer, [address]);
-                }
-                let _ = swarm.close_connection(connection_id);
-                state.sync_retry.remove(&peer);
-                match (pending, delivered) {
-                    (Some(pending), _) => {
-                        schedule_sync_retry(state, peer, pending.cursor, pending.page)
-                    }
-                    (None, Some((delivered_peer, event, attempts))) => {
-                        schedule_delivery_retry(state, delivered_peer, event, attempts)
-                    }
-                    (None, None) => schedule_mismatch_retry(state, peer),
-                }
+                quarantine_guild_mismatch(swarm, state, connection_id, peer, pending, delivered);
             } else if let Some(pending) = pending {
                 schedule_sync_retry(state, peer, pending.cursor, pending.page);
             } else if let Some(delivery) = delivered {
                 let (delivered_peer, event, attempts) = delivery;
                 schedule_delivery_retry(state, delivered_peer, event, attempts);
             }
+        }
+    }
+}
+
+/// Send a node-level error for a refusal the user may be able to act on.
+///
+/// A mismatch on a peer the user explicitly asked for, which has never proved
+/// this guild, is a wrong invite or dial address. Everything else is routine
+/// discovery noise and stays in the trace.
+fn show_guild_mismatch(
+    state: &NodeState,
+    event_tx: &mpsc::UnboundedSender<NodeEvent>,
+    peer: &PeerId,
+    retried_blob: bool,
+) {
+    if !retried_blob && state.wanted.contains(peer) && !state.peer_guilds.contains_key(peer) {
+        let _ = event_tx.send(NodeEvent::Error(format!("{peer}: guild mismatch")));
+    }
+}
+
+/// Set the refusing address aside and retry the request through the normal
+/// path.
+///
+/// The connection this request travelled over reached a node of another guild,
+/// which means the address behind it is one this guild does not answer on. Set
+/// that address aside and close only this connection: the peer may hold a good
+/// one too. Retrying the same address cannot work, but the peer's other
+/// addresses may.
+fn quarantine_guild_mismatch(
+    swarm: &mut Swarm<Behaviour>,
+    state: &mut NodeState,
+    connection_id: ConnectionId,
+    peer: PeerId,
+    pending: Option<PendingSync>,
+    delivered: Option<(PeerId, SignedEvent, u32)>,
+) {
+    let address = state.connection_addrs.get(&connection_id).cloned();
+    trace_net!(
+        "[{}] {peer} answered guild mismatch over {address:?}",
+        state.tag
+    );
+    if let Some(address) = address {
+        mark_wrong_guild(state, peer, [address]);
+    }
+    let _ = swarm.close_connection(connection_id);
+    state.sync_retry.remove(&peer);
+    match (pending, delivered) {
+        (Some(pending), _) => schedule_sync_retry(state, peer, pending.cursor, pending.page),
+        (None, Some((delivered_peer, event, attempts))) => {
+            schedule_delivery_retry(state, delivered_peer, event, attempts)
+        }
+        (None, None) => schedule_mismatch_retry(state, peer),
+    }
+}
+
+/// Continue a blob fetch on another peer, or report the failure to the caller
+/// when every candidate has been tried.
+///
+/// An integrity failure (a chunk outside the request, a changed size, or bytes
+/// that do not hash to the attachment id) says this peer is buggy or hostile,
+/// not that the blob is unavailable. Moving to the next peer keeps one bad
+/// source from denying a fetch the rest of the guild could serve.
+fn retry_blob_or_fail(
+    swarm: &mut Swarm<Behaviour>,
+    state: &mut NodeState,
+    mut pending: PendingBlob,
+    message: String,
+) {
+    match next_blob_request(swarm, state, &mut pending) {
+        Some(request_id) => {
+            state.fetch_blobs.insert(request_id, pending);
+        }
+        None => {
+            let _ = pending.reply.send(Err(message));
         }
     }
 }
@@ -3396,10 +3517,15 @@ fn ranked_addresses(addresses: Vec<String>, external: &HashSet<String>) -> Vec<S
     let mut seen = HashSet::new();
     let mut scored: Vec<(i32, String)> = addresses
         .into_iter()
-        .filter(|address| is_dialable(address))
         .filter(|address| seen.insert(address.clone()))
         .filter_map(|address| {
             let parsed = address.parse::<Multiaddr>().ok()?;
+            // Use the same dialability rule as the dial path, so an address
+            // this node would refuse does not take an announcement slot from
+            // one every receiver could use.
+            if !is_dialable_addr(&parsed) {
+                return None;
+            }
             let score = address_score(&parsed, external.contains(&address));
             Some((score, address))
         })
@@ -3461,20 +3587,99 @@ fn ipv6_score(ip: Ipv6Addr) -> i32 {
     }
 }
 
-/// Docker's default bridge and the first compose network. They are real
-/// addresses inside one host, but they are usually the least useful thing to
-/// announce, so they rank below loopback's score plus every LAN address.
+/// Docker's private range (172.16.0.0/12), which includes the default bridge
+/// and the first compose networks. These are real addresses inside one host,
+/// but they are usually the least useful thing to announce, so they rank below
+/// loopback's score plus every LAN address.
 fn is_docker_bridge(ip: Ipv4Addr) -> bool {
     let [first, second, ..] = ip.octets();
-    first == 172 && (second == 17 || second == 18)
+    first == 172 && (16..=31).contains(&second)
 }
 
 fn is_loopback_str(address: &str) -> bool {
     address.starts_with("/ip4/127.") || address.starts_with("/ip6/::1/")
 }
 
-fn is_dialable(address: &str) -> bool {
-    !address.starts_with("/ip4/0.0.0.0/") && !address.starts_with("/ip6/::/")
+#[cfg(test)]
+mod blob_tests {
+    use super::*;
+
+    fn pending_blob(peer: PeerId, tried: Vec<PeerId>, hash: AttachmentId) -> PendingBlob {
+        let (reply, _receiver) = oneshot::channel();
+        PendingBlob {
+            peer,
+            tried,
+            hash,
+            offset: 0,
+            total: None,
+            data: Vec::new(),
+            reply,
+        }
+    }
+
+    /// A peer that answers with the wrong bytes must not fail the fetch while
+    /// other peers could still serve it. The handler marks the bad peer as
+    /// tried, and the next candidate is chosen from the remainder.
+    #[test]
+    fn an_integrity_failure_moves_to_the_next_peer() {
+        let mut peers = vec![PeerId::random(), PeerId::random()];
+        peers.sort();
+        let hash = AttachmentId([9u8; 32]);
+        let pending = pending_blob(peers[0], vec![peers[0]], hash);
+
+        let problem = blob_response_problem(&pending, AttachmentId([8u8; 32]), 0, 4, b"junk")
+            .expect("a response for another hash is an integrity failure");
+        assert!(problem.contains("did not match the request"));
+        assert_eq!(
+            next_blob_peer_from(peers.clone(), &pending.tried),
+            Some(peers[1]),
+            "the peer that sent unusable bytes must not be asked again"
+        );
+
+        let mut all_tried = pending;
+        all_tried.tried.push(peers[1]);
+        assert_eq!(
+            next_blob_peer_from(peers, &all_tried.tried),
+            None,
+            "once every peer has been tried the fetch must fail instead of looping"
+        );
+    }
+
+    #[test]
+    fn oversized_missized_and_empty_chunks_are_integrity_failures() {
+        let peer = PeerId::random();
+        let hash = AttachmentId([7u8; 32]);
+
+        let pending = pending_blob(peer, vec![peer], hash);
+        assert!(
+            blob_response_problem(&pending, hash, 0, MAX_ATTACHMENT_BYTES + 1, b"x").is_some(),
+            "a blob over the attachment limit must not be accepted"
+        );
+        assert!(
+            blob_response_problem(&pending, hash, 1, 4, b"data").is_some(),
+            "a chunk at the wrong offset must not be accepted"
+        );
+        assert!(
+            blob_response_problem(&pending, hash, 0, 4, b"").is_some(),
+            "an empty chunk for a non-empty blob must not be accepted"
+        );
+
+        let mut partial = pending_blob(peer, vec![peer], hash);
+        partial.total = Some(4);
+        partial.data = vec![1, 2, 3];
+        assert!(
+            blob_response_problem(&partial, hash, 0, 4, b"xx").is_some(),
+            "a chunk that would overrun the announced total must not be accepted"
+        );
+        assert!(
+            blob_response_problem(&partial, hash, 0, 5, b"x").is_some(),
+            "a size that changes mid-download must not be accepted"
+        );
+        assert!(
+            blob_response_problem(&partial, hash, 0, 4, b"x").is_none(),
+            "a usable final byte must be accepted"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4042,14 +4247,21 @@ mod address_tests {
             author.as_bytes().to_vec()
         );
 
+        assert!(is_docker_bridge(Ipv4Addr::new(172, 16, 0, 1)));
         assert!(is_docker_bridge(Ipv4Addr::new(172, 17, 0, 1)));
         assert!(is_docker_bridge(Ipv4Addr::new(172, 18, 0, 1)));
-        assert!(!is_docker_bridge(Ipv4Addr::new(172, 19, 0, 1)));
+        assert!(is_docker_bridge(Ipv4Addr::new(172, 19, 0, 1)));
+        assert!(is_docker_bridge(Ipv4Addr::new(172, 31, 255, 1)));
+        assert!(!is_docker_bridge(Ipv4Addr::new(172, 32, 0, 1)));
+        assert!(!is_docker_bridge(Ipv4Addr::new(192, 168, 1, 1)));
         assert!(is_loopback_str("/ip4/127.0.0.1/tcp/1"));
         assert!(is_loopback_str("/ip6/::1/tcp/1"));
         assert!(!is_loopback_str("/ip4/192.0.2.5/tcp/1"));
-        assert!(!is_dialable("/ip4/0.0.0.0/tcp/1"));
-        assert!(is_dialable("/ip4/192.0.2.5/tcp/1"));
+        assert!(!is_dialable_addr(&"/ip4/0.0.0.0/tcp/1".parse().unwrap()));
+        assert!(is_dialable_addr(&"/ip4/192.0.2.5/tcp/1".parse().unwrap()));
+        assert!(!is_dialable_addr(
+            &"/ip4/192.0.2.5/udp/1/quic-v1".parse().unwrap()
+        ));
 
         assert!(benign_dial_error(&DialError::NoAddresses));
         assert!(benign_dial_error(&DialError::Aborted));
