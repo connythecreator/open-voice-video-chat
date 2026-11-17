@@ -110,8 +110,14 @@ libc = "0.2"
 windows-sys = "0.61"
 ksni = "0.3.7"
 notify-rust = "4.19"
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+# The windowing backend is target-specific. Keep the common renderer features
+# here and let ovvc-gui add x11/wayland on Linux and dx12 on Windows.
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu"] }
 egui = "0.37"
+# eframe 0.37 has no `dx12` feature of its own; its `wgpu` feature reaches
+# wgpu through egui-wgpu/default. Naming `dx12` on the wgpu dependency makes
+# the Windows backend explicit instead of relying on that default.
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12"] }
 
 # libp2p-noise 0.46.1 selects snow's ring resolver on native targets, which
 # pulls ring into the control plane. The vendored copy uses snow's pure-Rust

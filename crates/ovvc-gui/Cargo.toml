@@ -24,7 +24,7 @@ default = ["desktop"]
 # so the headless render tests and the render fuzzer can build this alone.
 ui = ["dep:egui"]
 # The eframe application shell on top of `ui`.
-desktop = ["ui", "dep:eframe", "dep:image"]
+desktop = ["ui", "dep:eframe", "dep:image", "dep:wgpu"]
 
 [dependencies]
 anyhow.workspace = true
@@ -41,6 +41,15 @@ ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-theme = { path = "../ovvc-theme" }
 time.workspace = true
 tokio = { workspace = true }
+
+# eframe needs a platform windowing backend. Linux keeps X11/Wayland; Windows
+# needs DX12 explicitly or wgpu panics at startup with no implemented backend.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { workspace = true, optional = true, features = ["x11", "wayland"] }
+
+[target.'cfg(windows)'.dependencies]
+eframe = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
 egui_kittest = { version = "0.37.0", features = ["wgpu"] }

@@ -9,7 +9,7 @@ use std::time::Duration;
 use ovvc_core::{
     Attachment, AuthorId, ChannelId, EventId, GuildId, MAX_ATTACHMENT_BYTES, attachment_for_file,
 };
-use ovvc_ipc::{DaemonClient, Op, Reply};
+use ovvc_ipc::{DaemonClient, Endpoint, Op, Reply};
 
 use crate::state::{Message, RequestTag, StagedAttachment};
 
@@ -45,15 +45,20 @@ impl Bridge {
     /// Start the daemon client on its own runtime and thread.
     ///
     /// `ctx` is used only to wake egui when a reply or event arrives.
-    pub fn start(socket: PathBuf, ctx: egui::Context) -> Self {
-        Self::start_with_cache(socket, ctx, attachment_cache_dir())
+    pub fn start(endpoint: impl Into<Endpoint>, ctx: egui::Context) -> Self {
+        Self::start_with_cache(endpoint, ctx, attachment_cache_dir())
     }
 
     /// Start the bridge with an explicit download directory.
     ///
     /// Tests use this so a download lands in a temporary directory instead of
     /// the person's cache; the running application always passes the real one.
-    pub fn start_with_cache(socket: PathBuf, ctx: egui::Context, cache_dir: PathBuf) -> Self {
+    pub fn start_with_cache(
+        endpoint: impl Into<Endpoint>,
+        ctx: egui::Context,
+        cache_dir: PathBuf,
+    ) -> Self {
+        let endpoint = endpoint.into();
         let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
         let (message_tx, inbox) = tokio::sync::mpsc::unbounded_channel();
         let spawned = std::thread::Builder::new()
@@ -72,7 +77,7 @@ impl Bridge {
                         return;
                     }
                 };
-                runtime.block_on(supervisor(socket, cache_dir, command_rx, message_tx, ctx));
+                runtime.block_on(supervisor(endpoint, cache_dir, command_rx, message_tx, ctx));
             });
         if let Err(error) = spawned {
             // The thread could not start; the UI will simply stay offline.
@@ -136,13 +141,13 @@ impl Bridge {
 }
 
 async fn supervisor(
-    socket: PathBuf,
+    endpoint: Endpoint,
     cache_dir: PathBuf,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
     messages: tokio::sync::mpsc::UnboundedSender<Message>,
     ctx: egui::Context,
 ) {
-    let client = Arc::new(DaemonClient::new(socket));
+    let client = Arc::new(DaemonClient::new(endpoint));
     let mut events = client.subscribe();
     let mut ticker = tokio::time::interval(Duration::from_millis(750));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

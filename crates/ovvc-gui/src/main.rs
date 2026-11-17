@@ -3,14 +3,14 @@
 #[cfg(feature = "desktop")]
 mod main {
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use anyhow::{Context, Result};
     use clap::Parser;
     use eframe::egui;
     use ovvc_config::Config;
     use ovvc_gui::app::App;
-    use ovvc_ipc::{default_data_dir, default_socket_path, read_daemon_info};
+    use ovvc_ipc::{Endpoint, default_data_dir, default_endpoint, endpoint_ready};
 
     #[derive(Debug, Parser)]
     #[command(name = "ovvc-gui", version, about = "Desktop client for ovvc")]
@@ -19,9 +19,14 @@ mod main {
         #[arg(long, env = "OVVC_DATA_DIR")]
         data_dir: Option<PathBuf>,
 
-        /// Daemon socket. Defaults to the per-user runtime path.
+        /// Daemon socket. Defaults to the per-user runtime path on Unix.
         #[arg(long, env = "OVVC_SOCKET")]
         socket: Option<PathBuf>,
+
+        /// Daemon endpoint: `unix:/path` or `pipe:\\.\pipe\name`. Overrides
+        /// `--socket` and defaults to the per-user endpoint.
+        #[arg(long, env = "OVVC_ENDPOINT")]
+        endpoint: Option<String>,
 
         /// Read configuration from this file instead of the user config file.
         /// Forwarded to a daemon this process starts.
@@ -72,18 +77,25 @@ mod main {
         let config = loaded.config;
         let client_config = Some(config.client.clone());
         let data_dir = resolve_data_dir(&config)?;
-        let socket = resolve_socket(&config, &data_dir);
+        let endpoint = resolve_endpoint(&args, &config, &data_dir)?;
 
         if args.print_paths {
             println!("data_dir={}", data_dir.display());
-            println!("socket={}", socket.display());
+            println!(
+                "socket={}",
+                endpoint
+                    .as_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            );
+            println!("endpoint={endpoint}");
             return Ok(());
         }
 
-        if !args.no_spawn_daemon && !wait_for_socket(&socket, Duration::from_millis(600)) {
+        if !args.no_spawn_daemon && !endpoint_ready(&endpoint, Duration::from_millis(600)) {
             spawn_daemon(
                 &data_dir,
-                &socket,
+                &endpoint,
                 args.config.as_deref(),
                 args.profile.as_deref(),
             );
@@ -97,13 +109,13 @@ mod main {
             renderer: eframe::Renderer::Wgpu,
             ..Default::default()
         };
-        let socket_for_app = socket.clone();
+        let endpoint_for_app = endpoint.clone();
         let screenshot = args.screenshot;
         eframe::run_native(
             "ovvc",
             options,
             Box::new(move |context| {
-                let mut app = App::new(context, socket_for_app, client_config);
+                let mut app = App::new(context, endpoint_for_app, client_config);
                 if let Some(path) = screenshot {
                     app.screenshot_to(path);
                 }
@@ -122,47 +134,52 @@ mod main {
         default_data_dir().context("could not determine a per-user data directory")
     }
 
-    /// The resolved control socket: the config value, then the daemon's
-    /// discovery record, then the per-user runtime path.
-    fn resolve_socket(config: &Config, data_dir: &Path) -> PathBuf {
-        config.socket.clone().unwrap_or_else(|| {
-            read_daemon_info(data_dir)
-                .ok()
-                .flatten()
-                .map(|info| PathBuf::from(info.socket))
-                .unwrap_or_else(|| default_socket_path(data_dir))
-        })
-    }
-
-    fn wait_for_socket(socket: &Path, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if std::os::unix::net::UnixStream::connect(socket).is_ok() {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+    /// The resolved control endpoint: the explicit flag, then the config value
+    /// as a Unix socket, then the daemon's discovery record, then the per-user
+    /// default. A build that cannot open the chosen kind fails here instead of
+    /// opening a window that can never reach its daemon.
+    fn resolve_endpoint(args: &Args, config: &Config, data_dir: &Path) -> Result<Endpoint> {
+        let endpoint = match args.endpoint.as_deref() {
+            Some(raw) => raw
+                .parse::<Endpoint>()
+                .with_context(|| format!("parsing --endpoint {raw:?}"))?,
+            None => match config.socket.clone() {
+                Some(socket) => Endpoint::Unix(socket),
+                None => default_endpoint(data_dir),
+            },
+        };
+        if !endpoint.is_supported() {
+            anyhow::bail!(
+                "this build cannot use {endpoint}; pass an endpoint for this platform \
+                 (`unix:/path` or `pipe:\\\\.\\pipe\\name`)"
+            );
         }
+        Ok(endpoint)
     }
 
     /// Start the sibling daemon binary. The GUI stays usable if this fails; it
     /// simply shows the offline onboarding screen instead.
-    fn spawn_daemon(data_dir: &Path, socket: &Path, config: Option<&Path>, profile: Option<&str>) {
-        let sibling = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|parent| parent.join("ovvc-daemon")));
+    fn spawn_daemon(
+        data_dir: &Path,
+        endpoint: &Endpoint,
+        config: Option<&Path>,
+        profile: Option<&str>,
+    ) {
+        let sibling = std::env::current_exe().ok().and_then(|exe| {
+            exe.parent().map(|parent| {
+                parent.join(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX))
+            })
+        });
         let binary = match sibling.filter(|path| path.is_file()) {
             Some(path) => path,
-            None => PathBuf::from("ovvc-daemon"),
+            None => PathBuf::from(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX)),
         };
         let mut command = std::process::Command::new(&binary);
         command
             .arg("--data-dir")
             .arg(data_dir)
-            .arg("--socket")
-            .arg(socket);
+            .arg("--endpoint")
+            .arg(endpoint.to_string());
         // A daemon started from this window reads the same configuration and
         // profile the window was given, so `--config` is not silently lost.
         if let Some(config) = config {
@@ -188,7 +205,7 @@ mod main {
             .spawn()
         {
             Ok(_) => {
-                let _ = wait_for_socket(socket, Duration::from_secs(3));
+                let _ = endpoint_ready(endpoint, Duration::from_secs(3));
             }
             Err(error) => {
                 eprintln!(

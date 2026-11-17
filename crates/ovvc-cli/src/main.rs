@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use directories::ProjectDirs;
 use ovvc_client::{
     Attachment, AttachmentId, AuthorId, ChannelId, ChannelKind, ChannelMeta, ClientError,
     ClientEvent, Diagnostic, DirectConversation, ErrorClass, EventKind, GuildId, GuildMeta, Invite,
@@ -23,9 +22,10 @@ use ovvc_frontend::{
     role_markers, topology_label,
 };
 use ovvc_ipc::{
-    DaemonCapabilities, IPC_PROTOCOL, IpcError, VoiceAudioStats, daemon_log_path, read_daemon_info,
+    DaemonCapabilities, Endpoint, IPC_PROTOCOL, IpcError, VoiceAudioStats, daemon_log_path,
+    read_daemon_info,
 };
-use ovvc_remote::{ConnectOptions, RemoteClient, resolve_socket_path};
+use ovvc_remote::{ConnectOptions, RemoteClient};
 use ovvc_theme::{Preset, Theme};
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -138,6 +138,11 @@ struct Cli {
     /// the daemon's discovery record or the per-user runtime path.
     #[arg(long, global = true, env = "OVVC_SOCKET", value_name = "FILE")]
     socket: Option<PathBuf>,
+
+    /// Daemon endpoint: `unix:/path` or `pipe:\\.\pipe\name`. Overrides
+    /// `--socket`.
+    #[arg(long, global = true, env = "OVVC_ENDPOINT", value_name = "ENDPOINT")]
+    endpoint: Option<String>,
 
     /// Read configuration from this file instead of the user config file.
     #[arg(long, global = true, value_name = "FILE")]
@@ -449,6 +454,7 @@ fn run() -> Result<()> {
     let globals = Globals {
         data_dir: cli.data_dir,
         socket: cli.socket,
+        endpoint: cli.endpoint,
         config: cli.config,
         profile: cli.profile,
     };
@@ -466,6 +472,7 @@ fn run() -> Result<()> {
                 &loaded.config,
                 globals.config.clone(),
                 globals.profile.clone(),
+                endpoint_override(globals.endpoint.as_deref())?,
             );
             run_command(&session, command)
         }
@@ -1040,6 +1047,7 @@ fn channel_command(session: &Session, command: ChannelCommand) -> Result<()> {
 struct Globals {
     data_dir: Option<PathBuf>,
     socket: Option<PathBuf>,
+    endpoint: Option<String>,
     config: Option<PathBuf>,
     profile: Option<String>,
 }
@@ -1072,9 +1080,10 @@ impl Session {
         config: &Config,
         config_path: Option<PathBuf>,
         profile: Option<String>,
+        endpoint: Option<Endpoint>,
     ) -> Self {
         let connect = ConnectOptions {
-            socket: resolve_socket(Some(config), Some(&data_dir)),
+            endpoint: resolve_endpoint(Some(config), Some(&data_dir), endpoint),
             // A daemon this command starts must read the same layered
             // configuration and profile the command itself did, otherwise
             // `--config` would silently stop applying once the daemon is
@@ -1112,23 +1121,32 @@ fn resolve_data_dir(globals: &Globals, config: &Config) -> Result<PathBuf> {
     if let Some(path) = &config.data_dir {
         return Ok(path.clone());
     }
-    ProjectDirs::from("org", "ovvc", "ovvc")
-        .map(|dirs| dirs.data_dir().to_path_buf())
-        .context("could not determine a data directory; pass --data-dir")
+    ovvc_ipc::default_data_dir().context("could not determine a data directory; pass --data-dir")
 }
 
-/// The one control-socket choice shared by `doctor` and every command.
+/// Parse an explicit `--endpoint`/`OVVC_ENDPOINT` value.
+fn endpoint_override(raw: Option<&str>) -> Result<Option<Endpoint>> {
+    raw.map(|raw| {
+        raw.parse::<Endpoint>()
+            .with_context(|| format!("parsing --endpoint {raw:?}"))
+    })
+    .transpose()
+}
+
+/// The one control choice shared by `doctor` and every command.
 ///
-/// An explicit configured socket wins, because it is a deliberate choice and
-/// a daemon spawned for this client listens there. Without one, the daemon's
-/// discovery record wins over the per-user runtime path, because a daemon may
-/// have been started with its own `--socket`. `doctor` used to prefer the
-/// record even when the configuration named a different socket, so it could
-/// report a healthy daemon that no command would ever reach.
-fn resolve_socket(config: Option<&Config>, data_dir: Option<&Path>) -> Option<PathBuf> {
-    config
-        .and_then(|config| config.socket.clone())
-        .or_else(|| data_dir.map(resolve_socket_path))
+/// An explicit endpoint wins, then a configured socket, because both are
+/// deliberate choices and a daemon spawned for this client listens there.
+/// Without either, the daemon's discovery record wins over the per-user
+/// default, because a daemon may have been started with its own endpoint.
+fn resolve_endpoint(
+    config: Option<&Config>,
+    data_dir: Option<&Path>,
+    explicit: Option<Endpoint>,
+) -> Option<Endpoint> {
+    explicit
+        .or_else(|| config.and_then(|config| config.socket.clone()).map(Endpoint::Unix))
+        .or_else(|| data_dir.map(ovvc_remote::resolve_endpoint))
 }
 
 fn init(session: &Session) -> Result<()> {
@@ -1442,9 +1460,7 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
         .data_dir
         .clone()
         .or_else(|| config.and_then(|config| config.data_dir.clone()))
-        .or_else(|| {
-            ProjectDirs::from("org", "ovvc", "ovvc").map(|dirs| dirs.data_dir().to_path_buf())
-        });
+        .or_else(ovvc_ipc::default_data_dir);
     let data_dir = match data_dir {
         Some(dir) => {
             let existed = dir.exists();
@@ -1473,11 +1489,18 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
         }
     };
 
-    // Probe the same socket a command would attach to, so a configured socket
-    // cannot be reported healthy while commands reach a different daemon.
-    let socket = resolve_socket(config, data_dir.as_deref());
-    match &socket {
-        Some(socket) => match socket.parent() {
+    // Probe the same endpoint a command would attach to, so a configured
+    // socket cannot be reported healthy while commands reach a different
+    // daemon.
+    let endpoint = match endpoint_override(globals.endpoint.as_deref()) {
+        Ok(explicit) => resolve_endpoint(config, data_dir.as_deref(), explicit),
+        Err(error) => {
+            checks.push(check("endpoint", "fail", format!("{error:#}")));
+            None
+        }
+    };
+    match &endpoint {
+        Some(Endpoint::Unix(socket)) => match socket.parent() {
             Some(parent) => match check_data_dir(parent) {
                 Ok(()) if parent.exists() => checks.push(check(
                     "socket",
@@ -1497,10 +1520,15 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
                 "socket path has no parent directory",
             )),
         },
+        Some(Endpoint::NamedPipe(name)) => checks.push(check(
+            "socket",
+            "ok",
+            format!("named pipe {name} (path checked when the daemon binds it)"),
+        )),
         None => checks.push(check(
             "socket",
             "warn",
-            "no socket path could be determined",
+            "no socket or pipe endpoint could be determined",
         )),
     }
 
@@ -1519,15 +1547,16 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
         if !identity {
             checks.push(check("daemon", "warn", "no identity yet; run `ovvc init`"));
         } else {
-            match &socket {
-                Some(socket) => {
+            match &endpoint {
+                Some(endpoint) => {
                     let options = ConnectOptions {
                         spawn_daemon: false,
                         online: false,
-                        socket: Some(socket.clone()),
+                        endpoint: Some(endpoint.clone()),
                         config: globals.config.clone(),
                         profile: globals.profile.clone(),
                         timeout: std::time::Duration::from_secs(2),
+                        ..ConnectOptions::default()
                     };
                     let probe = RemoteClient::attach(dir, options)
                         .map_err(|error| error.to_string())
@@ -1565,12 +1594,12 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
                             checks.push(check(
                                 "daemon",
                                 "warn",
-                                format!("not reachable at {} ({state}): {error}", socket.display()),
+                                format!("not reachable at {endpoint} ({state}): {error}"),
                             ));
                         }
                     }
                 }
-                None => checks.push(check("daemon", "warn", "no socket path to probe")),
+                None => checks.push(check("daemon", "warn", "no socket or pipe to probe")),
             }
         }
     } else {
