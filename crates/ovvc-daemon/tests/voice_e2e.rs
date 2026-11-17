@@ -15,17 +15,14 @@
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_control::{CallTopology, ControlSnapshot, SessionId, VoiceSnapshot};
 use ovvc_core::{AuthorId, ChannelId, ChannelKind, GuildId};
 use ovvc_ipc::{ConnectionStateDto, DaemonClient, ErrorKind, NetworkOptionsDto, Op, Reply};
-use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
 const STARTUP: Duration = Duration::from_secs(15);
 const BUDGET: Duration = Duration::from_secs(30);
 const SHUTDOWN: Duration = Duration::from_secs(10);
@@ -38,59 +35,23 @@ fn serial() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-struct DaemonProcess {
-    child: Child,
-    /// Kept alive so the data directory and socket outlive the process.
-    _dir: TempDir,
-    socket: PathBuf,
-}
+#[path = "support/mod.rs"]
+mod support;
+use support::DaemonProcess;
 
 impl DaemonProcess {
     fn start() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let socket = dir.path().join("daemon.sock");
-        let child = Command::new(BIN)
+        let data_dir = dir.path().to_path_buf();
+        let mut command = Command::new(support::BIN);
+        command
             .arg("--data-dir")
-            .arg(dir.path())
+            .arg(&data_dir)
             .arg("--socket")
-            .arg(&socket)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn ovvc-daemon");
-        Self {
-            child,
-            _dir: dir,
-            socket,
-        }
-    }
-
-    fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    async fn wait_exit(&mut self, budget: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + budget;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => return Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                Ok(None) => return None,
-                Err(error) => panic!("waiting for daemon: {error}"),
-            }
-        }
-    }
-}
-
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+            .arg(&socket);
+        let child = support::spawn(&mut command);
+        DaemonProcess::new(child, dir, socket, data_dir)
     }
 }
 
@@ -269,7 +230,10 @@ where
 }
 
 fn voice_member(snapshot: &VoiceSnapshot, author: AuthorId) -> Option<&ovvc_control::VoiceMember> {
-    snapshot.members.iter().find(|member| member.author == author)
+    snapshot
+        .members
+        .iter()
+        .find(|member| member.author == author)
 }
 
 async fn shutdown(mut daemon: DaemonProcess, client: &DaemonClient) {
@@ -363,8 +327,7 @@ async fn voice_signalling_crosses_two_real_daemons() {
     );
     let on_a = wait_for(BUDGET, "B in A's call snapshot", || async {
         let snapshot = voice_snapshot(&client_a, guild_id, voice_channel).await;
-        snapshot
-            .filter(|snapshot| voice_member(snapshot, author_b).is_some())
+        snapshot.filter(|snapshot| voice_member(snapshot, author_b).is_some())
     })
     .await;
     assert!(
@@ -373,8 +336,7 @@ async fn voice_signalling_crosses_two_real_daemons() {
     );
     let on_b = wait_for(BUDGET, "B in its own call snapshot", || async {
         let snapshot = voice_snapshot(&client_b, guild_id, voice_channel).await;
-        snapshot
-            .filter(|snapshot| voice_member(snapshot, author_b).is_some())
+        snapshot.filter(|snapshot| voice_member(snapshot, author_b).is_some())
     })
     .await;
     assert!(voice_member(&on_b, author_b).is_some());
@@ -424,18 +386,8 @@ async fn voice_signalling_crosses_two_real_daemons() {
             .then_some(snapshot)
     })
     .await;
-    let master = election
-        .election
-        .master
-        .as_ref()
-        .expect("a master")
-        .author;
-    let backup = election
-        .election
-        .backup
-        .as_ref()
-        .expect("a backup")
-        .author;
+    let master = election.election.master.as_ref().expect("a master").author;
+    let backup = election.election.backup.as_ref().expect("a backup").author;
     assert_ne!(
         master, backup,
         "the election must name two distinct coordinators"
@@ -510,8 +462,9 @@ async fn voice_signalling_crosses_two_real_daemons() {
     );
     wait_for(BUDGET, "B muted in A's call", || async {
         let snapshot = voice_snapshot(&client_a, guild_id, voice_channel).await;
-        snapshot
-            .filter(|snapshot| voice_member(snapshot, author_b).is_some_and(|member| member.state.muted))
+        snapshot.filter(|snapshot| {
+            voice_member(snapshot, author_b).is_some_and(|member| member.state.muted)
+        })
     })
     .await;
 

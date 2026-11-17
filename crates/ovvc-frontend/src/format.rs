@@ -19,7 +19,10 @@ pub fn reaction_label(emoji: &str) -> String {
 /// The date part of the transcript's day rules. UTC on purpose: every peer
 /// sees the same rule for the same signed timestamp.
 pub fn format_date(timestamp: u64) -> String {
-    match time::OffsetDateTime::from_unix_timestamp(timestamp as i64) {
+    let Ok(seconds) = i64::try_from(timestamp) else {
+        return "---- -- --".to_string();
+    };
+    match time::OffsetDateTime::from_unix_timestamp(seconds) {
         Ok(time) => format!(
             "{:04}-{:02}-{:02}",
             time.year(),

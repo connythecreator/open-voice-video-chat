@@ -2,6 +2,7 @@
 
 use ovvc_control::{CallTopology, VoiceMemberState};
 use ovvc_core::AuthorId;
+use ovvc_core::HubPolicy;
 
 /// The largest fully connected call under the automatic scope. Re-exported
 /// from the media crate so the frontends cannot drift from the election rule.
@@ -16,14 +17,20 @@ pub fn topology_label(topology: &CallTopology) -> &'static str {
 }
 
 /// The media path that is actually running, with the key rule that goes with
-/// it. A star forwards leaf traffic through the hub and keys only leaf-to-hub
-/// pairs; a mesh keeps one key for every pair.
-pub fn media_label(topology: &CallTopology) -> String {
+/// it. A star that lets the hub decrypt keys only leaf-to-hub pairs. A star
+/// with a pairwise or ciphertext-only policy still keys every pair, and the
+/// label must not claim otherwise.
+pub fn media_label(topology: &CallTopology, hub_policy: HubPolicy) -> String {
+    let key_rule = if topology.hub().is_some() && hub_policy.can_decrypt() {
+        "keys leaf->hub"
+    } else {
+        "keys all-pairs"
+    };
     match topology {
-        CallTopology::Mesh => "media mesh · keys all-pairs".to_string(),
+        CallTopology::Mesh => format!("media mesh · {key_rule}"),
         CallTopology::Star { leaves, .. } => {
             let noun = if leaves.len() == 1 { "leaf" } else { "leaves" };
-            format!("media star · {} {noun} · keys leaf->hub", leaves.len())
+            format!("media star · {} {noun} · {key_rule}", leaves.len())
         }
     }
 }
@@ -123,17 +130,32 @@ mod tests {
             leaves: leaves.clone(),
         };
         assert_eq!(topology_label(&star), "star");
-        assert_eq!(media_label(&star), "media star · 2 leaves · keys leaf->hub");
+        assert_eq!(
+            media_label(&star, HubPolicy::elected()),
+            "media star · 2 leaves · keys leaf->hub"
+        );
 
         let single = CallTopology::Star {
             hub,
             leaves: vec![author(2)],
         };
-        assert_eq!(media_label(&single), "media star · 1 leaf · keys leaf->hub");
+        assert_eq!(
+            media_label(&single, HubPolicy::elected()),
+            "media star · 1 leaf · keys leaf->hub"
+        );
+        // A ciphertext-only hub forwards without decrypting, so the peers key
+        // every pair and the label must say so.
+        assert_eq!(
+            media_label(&star, HubPolicy::pairwise()),
+            "media star · 2 leaves · keys all-pairs"
+        );
 
         let mesh = CallTopology::Mesh;
         assert_eq!(topology_label(&mesh), "mesh");
-        assert_eq!(media_label(&mesh), "media mesh · keys all-pairs");
+        assert_eq!(
+            media_label(&mesh, HubPolicy::elected()),
+            "media mesh · keys all-pairs"
+        );
     }
 
     #[test]

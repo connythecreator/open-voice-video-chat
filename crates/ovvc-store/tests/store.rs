@@ -5,10 +5,10 @@ use std::io::Write;
 use ovvc_core::error::CoreError;
 use ovvc_core::model::now_unix;
 use ovvc_core::{
-    ChannelId, ChannelKind, EventBody, EventId, EventKind, GuildId, Identity, MAX_PROFILE_ABOUT_BYTES,
-    MAX_PROFILE_LINKS, SignedEvent, Storage, SyncCursor, direct_guild_id,
+    ChannelId, ChannelKind, EventBody, EventId, EventKind, GuildId, Identity,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS, SignedEvent, Storage, SyncCursor, direct_guild_id,
 };
-use ovvc_store::Store;
+use ovvc_store::{RECORD_CHECKSUM_FLAG, SEGMENT_MAGIC, Store};
 use tempfile::tempdir;
 
 fn identity(seed: u8) -> Identity {
@@ -48,8 +48,8 @@ fn guild_channel_and_message_roundtrip() {
         let event = store
             .post_message(created.guild.id, created.general.id, "hello world", &alice)
             .unwrap();
-        assert_eq!(event.body.seq, 2);
-        assert_eq!(event.body.lamport, 3);
+        assert_eq!(event.body.seq, 3);
+        assert_eq!(event.body.lamport, 4);
         assert_eq!(store.list_members(created.guild.id).unwrap().len(), 1);
         created
     };
@@ -73,6 +73,48 @@ fn guild_channel_and_message_roundtrip() {
 }
 
 #[test]
+fn a_leave_is_recorded_until_the_member_joins_again() {
+    let alice = identity(40);
+    let bob = identity(41);
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let created = store.create_guild("people", &alice).unwrap();
+    store
+        .append_member_joined(created.guild.id, "bob", &bob)
+        .unwrap();
+
+    assert!(
+        !store
+            .has_departed(created.guild.id, bob.author_id())
+            .unwrap()
+    );
+    store.leave_guild(created.guild.id, &bob).unwrap();
+    assert!(
+        store
+            .has_departed(created.guild.id, bob.author_id())
+            .unwrap(),
+        "a leave must be visible to the rejoin guard"
+    );
+    assert!(
+        !store
+            .list_members(created.guild.id)
+            .unwrap()
+            .iter()
+            .any(|member| member.author == bob.author_id())
+    );
+
+    store
+        .append_member_joined(created.guild.id, "bob", &bob)
+        .unwrap();
+    assert!(
+        !store
+            .has_departed(created.guild.id, bob.author_id())
+            .unwrap(),
+        "a fresh join clears the departure marker"
+    );
+}
+
+#[test]
 fn multiple_authors_order_and_verify() {
     let alice = identity(3);
     let bob = identity(4);
@@ -80,8 +122,9 @@ fn multiple_authors_order_and_verify() {
     let mut store = Store::open(dir.path()).unwrap();
     let created = store.create_guild("people", &alice).unwrap();
     store
-        .add_member(created.guild.id, bob.author_id(), "bob")
-        .unwrap();
+        .append_member_joined(created.guild.id, "bob", &bob)
+        .unwrap()
+        .expect("bob was not on the roster yet");
 
     let first = store
         .post_message(created.guild.id, created.general.id, "from alice", &alice)
@@ -323,7 +366,7 @@ fn events_after_pages_across_a_lamport_tie() {
     alice_store.import_event(b).unwrap();
     bob_store.import_event(a).unwrap();
 
-    let expected = 4; // guild, channel, and the two tied messages
+    let expected = 5; // guild, channel, founder join, and the two tied messages
     for store in [&alice_store, &bob_store] {
         let mut cursor = SyncCursor::start();
         let mut seen = Vec::new();
@@ -436,12 +479,7 @@ fn torn_tail_is_repaired_and_later_appends_survive() {
         created
     };
 
-    let segment = dir
-        .path()
-        .join("guilds")
-        .join(created.guild.id.to_hex())
-        .join("events")
-        .join("00000001.seg");
+    let segment = guild_events_dir(dir.path(), created.guild.id).join("00000001.seg");
     let clean_len = fs::metadata(&segment).unwrap().len();
     {
         let mut file = fs::OpenOptions::new().append(true).open(&segment).unwrap();
@@ -509,12 +547,7 @@ fn zero_filled_tail_is_treated_as_torn() {
         created
     };
 
-    let segment = dir
-        .path()
-        .join("guilds")
-        .join(created.guild.id.to_hex())
-        .join("events")
-        .join("00000001.seg");
+    let segment = guild_events_dir(dir.path(), created.guild.id).join("00000001.seg");
     let clean_len = fs::metadata(&segment).unwrap().len();
     {
         let mut file = fs::OpenOptions::new().append(true).open(&segment).unwrap();
@@ -564,13 +597,7 @@ fn a_lost_guild_does_not_keep_its_index_rows_alive() {
         (kept_guild, lost_guild, lost_event)
     };
 
-    fs::remove_dir_all(
-        dir.path()
-            .join("guilds")
-            .join(lost_guild.guild.id.to_hex())
-            .join("events"),
-    )
-    .unwrap();
+    fs::remove_dir_all(guild_events_dir(dir.path(), lost_guild.guild.id)).unwrap();
 
     let store = Store::open(dir.path()).unwrap();
     assert!(!store.has_event(lost_event.id().unwrap()).unwrap());
@@ -612,12 +639,7 @@ fn a_corrupt_signature_at_the_tail_is_truncated_on_open() {
         created
     };
 
-    let segment = dir
-        .path()
-        .join("guilds")
-        .join(created.guild.id.to_hex())
-        .join("events")
-        .join("00000001.seg");
+    let segment = guild_events_dir(dir.path(), created.guild.id).join("00000001.seg");
     let mut bytes = fs::read(&segment).unwrap();
     // The postcard payload ends with the signature, so the final byte is part
     // of it. Flipping it leaves a decodable, unverifiable record.
@@ -840,9 +862,6 @@ fn guild_events_dir(root: &std::path::Path, guild_id: ovvc_core::GuildId) -> std
     root.join("guilds").join(guild_id.to_hex()).join("events")
 }
 
-const SEGMENT_MAGIC: &[u8; 8] = b"OVVCSG01";
-const RECORD_CHECKSUM_FLAG: u32 = 0x8000_0000;
-
 /// One record in a segment file, with the offsets a test needs to corrupt or
 /// split it without duplicating the on-disk framing rules everywhere.
 struct SegmentRecord {
@@ -889,11 +908,14 @@ fn message_bodies(store: &Store, guild_id: GuildId, channel_id: ChannelId) -> Ve
         .collect()
 }
 
-/// A record on disk gets the same validation as a peer import. A validly signed
-/// event with an absurd Lamport clock must not be able to poison the guild
-/// clock just because it was written into the segment file.
+/// Import rules can tighten between releases. A record already on disk must
+/// not turn the whole store into a `CorruptLog`: recovery indexes what is
+/// structurally sound and logs and skips a record that current domain rules
+/// reject. A validly signed event with an absurd Lamport clock must still not
+/// be able to poison the guild clock just because it was written into the
+/// segment file.
 #[test]
-fn recovery_rejects_records_that_would_fail_import() {
+fn recovery_skips_records_that_would_fail_current_import_rules() {
     let alice = identity(40);
     let mallory = identity(41);
     let dir = tempdir().unwrap();
@@ -915,18 +937,37 @@ fn recovery_rejects_records_that_would_fail_import() {
             name: "pwned".to_string(),
         },
     };
-    let poison = mallory.sign_body(poison).unwrap().to_bytes().unwrap();
+    let poison = mallory.sign_body(poison).unwrap();
+    let poison_id = poison.id().unwrap();
+    let poison = poison.to_bytes().unwrap();
 
     let segment = guild_events_dir(dir.path(), created.guild.id).join("00000001.seg");
     let mut bytes = fs::read(&segment).unwrap();
     bytes.extend_from_slice(&(poison.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&poison);
     fs::write(&segment, bytes).unwrap();
+    let logged_len = fs::metadata(&segment).unwrap().len();
 
+    let mut store = Store::open(dir.path()).expect("a rejected old record must not stop the open");
     assert!(
-        Store::open(dir.path()).is_err(),
-        "recovery must reject a log record that import_event would reject"
+        !store.has_event(poison_id).unwrap(),
+        "the rejected record must not be indexed"
     );
+    assert_eq!(
+        store.get_guild(created.guild.id).unwrap().unwrap().name,
+        "recovery-validation",
+        "the rejected creation must not overwrite the guild metadata"
+    );
+    assert_eq!(
+        fs::metadata(&segment).unwrap().len(),
+        logged_len,
+        "recovery skips the record rather than truncating it"
+    );
+    // The store is still usable, so the skip did not leave the log in a state
+    // where the next append fails.
+    store
+        .post_message(created.guild.id, created.general.id, "still works", &alice)
+        .unwrap();
 }
 
 /// Reads are canonicalised through `GuildId::to_hex()`. A directory with any
@@ -940,10 +981,14 @@ fn non_canonical_guild_directory_is_rejected() {
         let mut store = Store::open(dir.path()).unwrap();
         store.create_guild("canonical", &alice).unwrap()
     };
-    let lower = dir.path().join("guilds").join(created.guild.id.to_hex());
-    let upper = dir
-        .path()
-        .join("guilds")
+    let events = guild_events_dir(dir.path(), created.guild.id);
+    let lower = events
+        .parent()
+        .expect("events dir has a parent")
+        .to_path_buf();
+    let upper = lower
+        .parent()
+        .expect("guild dir has a parent")
         .join(created.guild.id.to_hex().to_uppercase());
     fs::rename(lower, upper).unwrap();
 
@@ -1198,7 +1243,11 @@ fn metadata_converges_regardless_of_arrival_order() {
             .unwrap();
         (created.guild.id, created.general.id, page.events)
     };
-    assert_eq!(events.len(), 4, "guild, channel, and two profile events");
+    assert_eq!(
+        events.len(),
+        5,
+        "guild, channel, founder join, and two profile events"
+    );
 
     // A later rename by the founder, and an older one that arrives after it.
     let rename = alice
@@ -1242,8 +1291,9 @@ fn metadata_converges_regardless_of_arrival_order() {
         events[0].clone(),
         rename.clone(),
         events[1].clone(),
-        events[3].clone(),
+        events[4].clone(),
         events[2].clone(),
+        events[3].clone(),
         stale.clone(),
     ];
     orders.push(second);
@@ -1292,7 +1342,7 @@ fn leaving_tombstones_the_roster_row_until_a_newer_join() {
             .unwrap();
         (created.guild.id, created.general.id, page.events)
     };
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 4);
 
     let leave = alice
         .sign_body(EventBody {
@@ -1371,6 +1421,72 @@ fn leaving_tombstones_the_roster_row_until_a_newer_join() {
         .find(|member| member.author == alice.author_id())
         .expect("a newer join re-adds the member");
     assert_eq!(member.display_name, "Alice again");
+}
+
+/// Posting is not joining. An author whose join has not synced does not
+/// appear in `list_members` just because a message of theirs arrived; the
+/// roster only changes through membership events.
+#[test]
+fn a_message_from_a_non_member_does_not_create_a_roster_row() {
+    let alice = identity(86);
+    let bob = identity(87);
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let created = store.create_guild("roster", &alice).unwrap();
+
+    let founders: Vec<_> = store
+        .list_members(created.guild.id)
+        .unwrap()
+        .into_iter()
+        .map(|member| member.author)
+        .collect();
+    assert_eq!(
+        founders,
+        vec![alice.author_id()],
+        "the founder joins when the commune is created"
+    );
+
+    let lamport = store.guild_lamport(created.guild.id).unwrap() + 1;
+    let message = bob
+        .sign_body(EventBody {
+            version: 1,
+            guild_id: created.guild.id,
+            channel_id: Some(created.general.id),
+            author: bob.author_id(),
+            seq: 0,
+            lamport,
+            timestamp: now_unix(),
+            prev: None,
+            kind: EventKind::Message {
+                body: "not a member yet".to_string(),
+            },
+        })
+        .unwrap();
+    assert!(store.import_event(message).unwrap());
+    let members: Vec<_> = store
+        .list_members(created.guild.id)
+        .unwrap()
+        .into_iter()
+        .map(|member| member.author)
+        .collect();
+    assert_eq!(
+        members,
+        vec![alice.author_id()],
+        "a message must not put its author on the roster"
+    );
+
+    // The same author joins through the normal event path.
+    store
+        .append_member_joined(created.guild.id, "bob", &bob)
+        .unwrap()
+        .expect("bob was not on the roster yet");
+    let members: Vec<_> = store
+        .list_members(created.guild.id)
+        .unwrap()
+        .into_iter()
+        .map(|member| member.author)
+        .collect();
+    assert!(members.contains(&bob.author_id()));
 }
 
 #[test]
@@ -1583,6 +1699,128 @@ fn imported_modifications_must_match_the_target_author_and_channel() {
     assert!(
         b.import_event(wrong_channel).is_err(),
         "a modification indexed under a different channel must be rejected"
+    );
+}
+
+/// Local writes and peer imports share one rule per target kind. The same
+/// mistake must fail on both paths, otherwise a peer could store something a
+/// local author could not write.
+#[test]
+fn local_and_import_paths_apply_the_same_target_rules() {
+    let alice = identity(84);
+    let mallory = identity(85);
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let created = store.create_guild("parity", &alice).unwrap();
+    let message = store
+        .post_message(created.guild.id, created.general.id, "target", &alice)
+        .unwrap();
+    let message_id = message.id().unwrap();
+    let other = store
+        .create_channel(created.guild.id, "other", &alice)
+        .unwrap();
+    let creation_id = store
+        .events_after(created.guild.id, SyncCursor::start(), 10, usize::MAX)
+        .unwrap()
+        .events
+        .into_iter()
+        .find(|event| matches!(event.body.kind, EventKind::GuildCreated { .. }))
+        .expect("the guild creation is indexed")
+        .id()
+        .unwrap();
+    let lamport = store.guild_lamport(created.guild.id).unwrap() + 1;
+    let forged = |channel_id: Option<ChannelId>, kind: EventKind| {
+        mallory
+            .sign_body(EventBody {
+                version: 1,
+                guild_id: created.guild.id,
+                channel_id,
+                author: mallory.author_id(),
+                seq: 0,
+                lamport,
+                timestamp: now_unix(),
+                prev: None,
+                kind,
+            })
+            .unwrap()
+    };
+
+    // Edit/delete: only the author.
+    assert!(
+        store
+            .edit_message(created.guild.id, message_id, "hijacked", &mallory)
+            .is_err()
+    );
+    assert!(
+        store
+            .import_event(forged(
+                Some(created.general.id),
+                EventKind::MessageEdited {
+                    target: message_id,
+                    body: "hijacked".to_string(),
+                },
+            ))
+            .is_err()
+    );
+
+    // Reaction: the target must be a message in the declared channel.
+    assert!(
+        store
+            .add_reaction(created.guild.id, creation_id, "x", &mallory)
+            .is_err()
+    );
+    assert!(
+        store
+            .import_event(forged(
+                Some(other.id),
+                EventKind::ReactionAdded {
+                    target: creation_id,
+                    emoji: "x".to_string(),
+                },
+            ))
+            .is_err()
+    );
+
+    // Read marker: a local target must be in the marker's channel.
+    assert!(
+        store
+            .mark_read(created.guild.id, other.id, message_id, &alice)
+            .is_err()
+    );
+    assert!(
+        store
+            .import_event(forged(
+                Some(other.id),
+                EventKind::ReadUpTo {
+                    event_id: message_id
+                },
+            ))
+            .is_err()
+    );
+
+    // Direct message: the peer must be somebody else, and the guild id must
+    // be the one the pair derives.
+    assert!(
+        store
+            .announce_direct_message(
+                created.guild.id,
+                created.general.id,
+                alice.author_id(),
+                direct_guild_id(&alice.author_id(), &alice.author_id()),
+                &alice,
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .import_event(forged(
+                Some(created.general.id),
+                EventKind::DirectMessageOpened {
+                    peer: mallory.author_id(),
+                    dm: direct_guild_id(&mallory.author_id(), &mallory.author_id()),
+                },
+            ))
+            .is_err()
     );
 }
 
@@ -2104,7 +2342,12 @@ fn a_removed_guild_directory_is_pruned_from_the_index() {
         (kept, lost, lost_event)
     };
 
-    fs::remove_dir_all(dir.path().join("guilds").join(lost.guild.id.to_hex())).unwrap();
+    fs::remove_dir_all(
+        guild_events_dir(dir.path(), lost.guild.id)
+            .parent()
+            .expect("events dir has a parent"),
+    )
+    .unwrap();
 
     let store = Store::open(dir.path()).unwrap();
     assert!(!store.has_event(lost_event.id().unwrap()).unwrap());
@@ -2158,7 +2401,7 @@ fn recovery_indexes_multi_guild_multi_segment_idempotently() {
         fs::write(events.join("00000002.seg"), second).unwrap();
     }
 
-    let expected = 5; // guild creation, channel creation, three messages
+    let expected = 6; // guild, channel, founder join, three messages
     for pass in 0..2 {
         let store = Store::open(dir.path()).unwrap();
         for (index, guild_id) in [a.guild.id, b.guild.id].into_iter().enumerate() {
@@ -2440,8 +2683,8 @@ fn categories_and_channel_layout_survive_any_import_order() {
     };
     assert_eq!(
         events.len(),
-        6,
-        "guild, general, category, channel, rename, move"
+        7,
+        "guild, general, founder join, category, channel, rename, move"
     );
 
     // A second store receives the tail events in the opposite order. The
@@ -2453,8 +2696,9 @@ fn categories_and_channel_layout_survive_any_import_order() {
     importer.import_event(events[1].clone()).unwrap();
     importer.import_event(events[2].clone()).unwrap();
     importer.import_event(events[3].clone()).unwrap();
-    importer.import_event(events[5].clone()).unwrap();
     importer.import_event(events[4].clone()).unwrap();
+    importer.import_event(events[6].clone()).unwrap();
+    importer.import_event(events[5].clone()).unwrap();
 
     let categories = importer.list_categories(guild).unwrap();
     assert_eq!(categories, vec![category.clone()]);
@@ -2486,7 +2730,9 @@ fn profile_is_event_backed_and_derived_activity_is_folded() {
     let dir = tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     let created = store.create_guild("profiles", &alice).unwrap();
-    store.set_display_name(created.guild.id, "Alice", &alice).unwrap();
+    store
+        .set_display_name(created.guild.id, "Alice", &alice)
+        .unwrap();
     store
         .post_message(created.guild.id, created.general.id, "one", &alice)
         .unwrap();
@@ -2560,7 +2806,11 @@ fn profile_fields_are_validated_before_appending() {
     let alice = identity(72);
     let dir = tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
-    let guild = store.create_guild("profile limits", &alice).unwrap().guild.id;
+    let guild = store
+        .create_guild("profile limits", &alice)
+        .unwrap()
+        .guild
+        .id;
 
     let too_long = "x".repeat(MAX_PROFILE_ABOUT_BYTES + 1);
     assert!(matches!(
@@ -2571,12 +2821,19 @@ fn profile_fields_are_validated_before_appending() {
         store.set_profile(guild, &alice, "", "line\nbreak", &[]),
         Err(CoreError::InvalidInput(_))
     ));
-    let too_many: Vec<String> = (0..=MAX_PROFILE_LINKS).map(|_| "https://a".to_string()).collect();
+    let too_many: Vec<String> = (0..=MAX_PROFILE_LINKS)
+        .map(|_| "https://a".to_string())
+        .collect();
     assert!(matches!(
         store.set_profile(guild, &alice, "", "", &too_many),
         Err(CoreError::InvalidInput(_))
     ));
-    for bad in ["ftp://example.com", "example.com", "https://", "https://a b"] {
+    for bad in [
+        "ftp://example.com",
+        "example.com",
+        "https://",
+        "https://a b",
+    ] {
         assert!(
             store
                 .set_profile(guild, &alice, "", "", &[bad.to_string()])
@@ -2720,9 +2977,7 @@ fn direct_guild_creation_and_announcement_are_validated() {
         "a chosen id must not overwrite an existing guild"
     );
     assert_eq!(
-        store
-            .append_member_joined(dm_id, "Alice", &alice)
-            .unwrap(),
+        store.append_member_joined(dm_id, "Alice", &alice).unwrap(),
         None,
         "joining twice is idempotent"
     );
@@ -2841,7 +3096,10 @@ fn direct_guild_id_is_stable() {
     let alice = identity(1).author_id();
     let bob = identity(2).author_id();
     assert_eq!(direct_guild_id(&alice, &bob), direct_guild_id(&bob, &alice));
-    assert_ne!(direct_guild_id(&alice, &bob), direct_guild_id(&alice, &alice));
+    assert_ne!(
+        direct_guild_id(&alice, &bob),
+        direct_guild_id(&alice, &alice)
+    );
     assert_eq!(
         direct_guild_id(&alice, &bob).to_hex(),
         "b7dcbc6e7c704c0542a7ad26533eaa29fb707b6829ee98475b646f54179aac13"

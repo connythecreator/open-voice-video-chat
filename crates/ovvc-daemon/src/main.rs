@@ -8,6 +8,7 @@ mod capacity;
 mod control_hub;
 mod daemon;
 mod daemon_log;
+mod fsutil;
 mod network_state;
 mod notifications;
 mod settings;
@@ -79,6 +80,23 @@ struct Args {
     /// opening the app puts you back online without another click.
     #[arg(long)]
     online: bool,
+
+    /// How often a guild that should be online but is not is retried, in
+    /// seconds. A test that holds a port uses a short interval; production
+    /// leaves the default.
+    #[arg(long, value_name = "SECS", default_value_t = NETWORK_REPAIR_INTERVAL.as_secs())]
+    network_repair_secs: u64,
+
+    /// Synthetic tone, in hertz, for the null audio backend. This is a
+    /// diagnostic and test fixture, not a call setting; without it the null
+    /// device is silent.
+    #[arg(long, value_name = "HZ")]
+    audio_test_tone_hz: Option<f32>,
+
+    /// Binary the tray's "Open ovvc GUI" entry runs. Defaults to a sibling of
+    /// this executable, then `ovvc-gui` on `PATH`.
+    #[arg(long, value_name = "FILE")]
+    gui_binary: Option<PathBuf>,
 }
 
 /// Whether this daemon should start the tray task.
@@ -197,6 +215,7 @@ async fn run() -> Result<()> {
         data_dir.clone(),
         socket.clone(),
         shutdown_tx.clone(),
+        args.audio_test_tone_hz,
     ));
 
     let info = DaemonInfo {
@@ -231,7 +250,11 @@ async fn run() -> Result<()> {
     let audio = tokio::spawn(audio_pump(Arc::clone(&daemon)));
     let rtc = tokio::spawn(rtc_pump(Arc::clone(&daemon)));
     let media = tokio::spawn(media_tick(Arc::clone(&daemon), shutdown_rx.clone()));
-    let ticker = tokio::spawn(expiry_tick(Arc::clone(&daemon), shutdown_rx.clone()));
+    let ticker = tokio::spawn(expiry_tick(
+        Arc::clone(&daemon),
+        repair_interval(args.network_repair_secs),
+        shutdown_rx.clone(),
+    ));
     let accept = tokio::spawn(accept_loop(
         listener,
         Arc::clone(&daemon),
@@ -260,6 +283,7 @@ async fn run() -> Result<()> {
             socket.clone(),
             shutdown_tx.clone(),
             Arc::clone(&daemon),
+            args.gui_binary.clone(),
         )
     } else {
         None
@@ -275,20 +299,15 @@ async fn run() -> Result<()> {
     rtc.abort();
     resume.abort();
     // Close every audio device and peer connection before the process exits.
-    // The pumps are already gone, so the workers only have to observe `Stop`.
-    daemon.stop_all_audio().await;
-    daemon.stop_all_rtc().await;
-    daemon.clear_all_crypto().await;
+    // `stop_all_calls` joins each audio service thread with a bounded wait, so
+    // a slow device closes cleanly rather than being abandoned mid-teardown.
+    daemon.stop_all_calls().await;
     if let Some(notifier) = notifier {
         notifier.abort();
     }
     if let Some(tray) = tray {
         tray.abort();
     }
-
-    // Give already-queued responses and the shutdown reply a moment to reach
-    // the socket before the process tears the runtime down.
-    tokio::time::sleep(Duration::from_millis(150)).await;
 
     for guild in client.list_guilds().unwrap_or_default() {
         client.disconnect(guild.id);
@@ -388,16 +407,12 @@ async fn rtc_pump(daemon: Arc<Daemon>) {
     }
 }
 
-/// The retry cadence for a guild that should be online but is not. The
-/// environment override exists so a test can prove the retry without waiting
-/// half a minute; production leaves it unset.
-fn repair_interval() -> Duration {
-    std::env::var("OVVC_NETWORK_REPAIR_SECS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .map(Duration::from_secs)
-        .unwrap_or(NETWORK_REPAIR_INTERVAL)
+/// The retry cadence for a guild that should be online but is not.
+///
+/// The `--network-repair-secs` flag carries this. Production defaults to half
+/// a minute, while a test that holds a port shortens it explicitly.
+fn repair_interval(seconds: u64) -> Duration {
+    Duration::from_secs(seconds.max(1))
 }
 
 /// Pump the star hub's per-listener mixer at the Opus frame period.
@@ -421,21 +436,25 @@ async fn media_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
     }
 }
 
-async fn expiry_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
+async fn expiry_tick(
+    daemon: Arc<Daemon>,
+    repair_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut interval = tokio::time::interval(CONTROL_TICK);
     // A slow tick must not be followed by a burst of catch-up ticks. Besides
     // doubling the heartbeat and media work, a burst samples CPU and transport
     // counters over a few milliseconds and turns ordinary load into a spurious
     // health breach.
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut repair = tokio::time::interval(repair_interval());
+    let mut repair = tokio::time::interval(repair_interval);
     repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first interval tick is immediate. Hold it back briefly so the
     // startup resume is the only thing starting nodes during boot, then let
     // the first repair run soon after. A saved listen port can still be held
     // for a moment by a daemon that is shutting down, and without this early
     // pass a failed resume would stay dark until the next full interval.
-    tokio::time::sleep(repair_interval().min(Duration::from_secs(5))).await;
+    tokio::time::sleep(repair_interval.min(Duration::from_secs(5))).await;
     loop {
         tokio::select! {
             _ = interval.tick() => daemon.expire_control().await,

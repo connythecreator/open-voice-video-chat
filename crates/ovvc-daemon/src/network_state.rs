@@ -92,13 +92,11 @@ pub fn load(data_dir: &Path) -> Vec<SavedNetwork> {
 /// written, so a crash leaves the previous answer rather than a truncated one.
 pub fn save_all(data_dir: &Path, guilds: &[SavedNetwork]) -> std::io::Result<()> {
     let path = network_path(data_dir);
-    let temporary = path.with_extension("json.tmp");
     let file = NetworkFile {
         guilds: guilds.to_vec(),
     };
     let bytes = serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?;
-    fs::write(&temporary, bytes)?;
-    fs::rename(&temporary, &path)
+    crate::fsutil::write_atomic(&path, &bytes)
 }
 
 #[cfg(test)]

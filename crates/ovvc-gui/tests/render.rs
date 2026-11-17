@@ -454,11 +454,11 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
     harness.run();
     let texts = visible_texts(&harness);
     assert!(
-        texts.iter().any(|text| text.contains("media: star")),
+        texts.iter().any(|text| text.contains("media star")),
         "the panel should name the star media path: {texts:?}"
     );
     assert!(
-        texts.iter().any(|text| text.contains("keys: leaf->hub")),
+        texts.iter().any(|text| text.contains("keys leaf->hub")),
         "the panel should name the star key rule: {texts:?}"
     );
     assert!(

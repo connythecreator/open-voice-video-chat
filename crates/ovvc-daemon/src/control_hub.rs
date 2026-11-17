@@ -83,12 +83,6 @@ impl ControlHub {
         self.local_priority
     }
 
-    /// The local capacity with the current call size recorded. The count is
-    /// informational only, so it never changes the ranking.
-    fn local_priority_for_call(&self, call_size: usize) -> Priority {
-        priority_for_call(self.local_priority, call_size)
-    }
-
     fn ensure_session(
         &mut self,
         guild_id: GuildId,
@@ -211,7 +205,7 @@ impl ControlHub {
             .voice
             .first()
             .map_or(1, |call| call.members.len());
-        let priority = self.local_priority_for_call(call_size);
+        let priority = priority_for_call(self.local_priority, call_size);
         let claim = self.sign(
             guild_id,
             session_id,
@@ -558,9 +552,10 @@ impl ControlHub {
             let role = state.session.role_for(author);
             if state.session.voice_call_size() > 0 && state.session.may_coordinate(author) {
                 // A free function rather than a `&self` helper: `state`
-                // already holds the session map, and borrowing all of `self`
-                // here would conflict. The priority field is copied first.
-                let priority = priority_for_call(self.local_priority, state.session.voice_call_size());
+                // borrows the session map, so a helper taking all of `self`
+                // would conflict. The priority field is copied first.
+                let priority =
+                    priority_for_call(self.local_priority, state.session.voice_call_size());
                 let frame = ControlFrame::sign(
                     &identity,
                     key.0,

@@ -696,7 +696,7 @@ impl App {
         Some(VoiceRoster {
             capacity: capacity_hint(snapshot),
             topology: ovvc_frontend::topology_label(&snapshot.topology),
-            media: ovvc_frontend::media_label(&snapshot.topology),
+            media: ovvc_frontend::media_label(&snapshot.topology, snapshot.hub_policy),
             hub: hub_label(snapshot),
             rows: roster_entries(snapshot),
         })
@@ -943,11 +943,14 @@ mod tests {
         assert_eq!(snapshot.hub, Some(author(1)));
         assert!(matches!(snapshot.topology, CallTopology::Star { .. }));
         assert_eq!(
-            ovvc_frontend::media_label(&snapshot.topology),
+            ovvc_frontend::media_label(&snapshot.topology, snapshot.hub_policy),
             "media star · 1 leaf · keys leaf->hub",
             "the panel must report the star media path, not a pending mesh"
         );
-        assert!(!ovvc_frontend::media_label(&snapshot.topology).contains("forwarding pending"));
+        assert!(
+            !ovvc_frontend::media_label(&snapshot.topology, snapshot.hub_policy)
+                .contains("forwarding pending")
+        );
         let hub = hub_label(&snapshot);
         assert!(hub.contains("hub"));
         assert!(hub.contains("backup"));

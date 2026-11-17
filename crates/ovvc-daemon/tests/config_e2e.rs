@@ -13,16 +13,11 @@
 // cannot block the executor it is running on.
 #![allow(clippy::await_holding_lock)]
 
-use std::io::Read;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ovvc_ipc::{DaemonClient, Op, Reply};
-use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
 const STARTUP: Duration = Duration::from_secs(15);
 const SHUTDOWN: Duration = Duration::from_secs(10);
 
@@ -34,115 +29,30 @@ fn serial() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-struct DaemonProcess {
-    child: Child,
-    _root: TempDir,
-    data_dir: PathBuf,
-    socket: PathBuf,
-}
+#[path = "support/mod.rs"]
+mod support;
+use support::DaemonProcess;
 
 impl DaemonProcess {
     fn start() -> Self {
-        let root = tempfile::tempdir().expect("temp dir");
         // The explicit file lives outside the auto-discovered config directory,
         // and no user config file exists, so only `--config` can supply these
-        // paths. HOME and the XDG variables point into the temp root so a
-        // regression that ignores the flag cannot reach the developer's own
-        // data directory or socket.
-        let config_dir = root.path().join("config");
-        let inputs = root.path().join("inputs");
-        let data_dir = root.path().join("data");
-        let run_dir = root.path().join("run");
-        let home = root.path().join("home");
-        std::fs::create_dir_all(&config_dir).expect("config dir");
-        std::fs::create_dir_all(&inputs).expect("inputs dir");
-        std::fs::create_dir_all(&run_dir).expect("run dir");
-        std::fs::create_dir_all(home.join("runtime")).expect("home runtime dir");
-
-        let socket = run_dir.join("daemon.sock");
-        let config_file = inputs.join("explicit.toml");
-        std::fs::write(
-            &config_file,
-            format!(
-                "data_dir = {:?}\nsocket = {:?}\n",
-                data_dir.display().to_string(),
-                socket.display().to_string()
-            ),
+        // paths.
+        DaemonProcess::start_with_config(
+            |data_dir, socket| {
+                format!(
+                    "data_dir = {:?}\nsocket = {:?}\n",
+                    data_dir.display().to_string(),
+                    socket.display().to_string()
+                )
+            },
+            &[],
+            false,
         )
-        .expect("write config");
-
-        // Clear the environment bindings so the config file is the only thing
-        // choosing the data directory and socket.
-        let child = Command::new(BIN)
-            .arg("--config")
-            .arg(&config_file)
-            .env("OVVC_CONFIG_DIR", &config_dir)
-            .env("OVVC_SYSTEM_CONFIG", config_dir.join("system.toml"))
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", home.join(".local").join("share"))
-            .env("XDG_RUNTIME_DIR", home.join("runtime"))
-            .env_remove("OVVC_DATA_DIR")
-            .env_remove("OVVC_SOCKET")
-            .env_remove("OVVC_PROFILE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ovvc-daemon");
-
-        Self {
-            child,
-            _root: root,
-            data_dir,
-            socket,
-        }
-    }
-
-    async fn wait_for_socket(&mut self, budget: Duration) -> bool {
-        let deadline = Instant::now() + budget;
-        loop {
-            if self.socket.exists() {
-                return true;
-            }
-            if let Ok(Some(status)) = self.child.try_wait() {
-                let mut stderr = String::new();
-                if let Some(mut pipe) = self.child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
-                panic!("daemon exited before binding its socket: {status}\n{stderr}");
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    async fn wait_exit(&mut self, budget: Duration) -> bool {
-        let deadline = Instant::now() + budget;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return true,
-                Ok(None) if Instant::now() >= deadline => return false,
-                Ok(None) => {}
-                Err(error) => panic!("waiting for daemon: {error}"),
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
     }
 }
 
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn daemon_reads_data_dir_and_socket_from_config() {
     let _guard = serial();
     let mut daemon = DaemonProcess::start();
@@ -171,7 +81,7 @@ async fn daemon_reads_data_dir_and_socket_from_config() {
         other => panic!("unexpected shutdown reply: {other:?}"),
     }
     assert!(
-        daemon.wait_exit(SHUTDOWN).await,
+        daemon.wait_exit(SHUTDOWN).await.is_some(),
         "daemon did not stop after ShutdownDaemon"
     );
 }

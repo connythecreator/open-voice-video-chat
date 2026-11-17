@@ -20,19 +20,14 @@
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_control::{CallTopology, VoiceSnapshot};
 use ovvc_core::{AuthorId, ChannelId, ChannelKind, GuildId};
 use ovvc_ipc::{DaemonClient, DaemonEvent, NetworkOptionsDto, Op, Reply, VoiceAudioStats};
-use tempfile::TempDir;
 use tokio::sync::broadcast;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
 const STARTUP: Duration = Duration::from_secs(15);
 const BUDGET: Duration = Duration::from_secs(45);
 const FAILOVER_BUDGET: Duration = Duration::from_secs(30);
@@ -47,124 +42,45 @@ fn serial() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-struct DaemonProcess {
-    child: Child,
-    /// Kept alive so the data directory, config and socket outlive the process.
-    _root: TempDir,
-    socket: PathBuf,
-}
+#[path = "support/mod.rs"]
+mod support;
+use support::DaemonProcess;
 
 impl DaemonProcess {
     fn start(transport: &str) -> Self {
-        let root = tempfile::tempdir().expect("temp dir");
-        let config_dir = root.path().join("config");
-        let data_dir = root.path().join("data");
-        let run_dir = root.path().join("run");
-        let home = root.path().join("home");
-        fs::create_dir_all(&config_dir).expect("config dir");
-        fs::create_dir_all(&run_dir).expect("run dir");
-        fs::create_dir_all(home.join("runtime")).expect("home runtime dir");
-
-        let socket = run_dir.join("daemon.sock");
-        let config_file = root.path().join("daemon.toml");
-        fs::write(
-            &config_file,
-            format!(
-                "version = 2\n\
-                 data_dir = {:?}\n\
-                 socket = {:?}\n\
-                 [audio]\n\
-                 backend = \"null\"\n\
-                 sample_rate = 48000\n\
-                 frame_ms = 20\n\
-                 profile = \"voice-standard\"\n\
-                 [media]\n\
-                 transport = {:?}\n\
-                 ice_servers = []\n\
-                 force_relay = false\n\
-                 allow_loopback_candidates = true\n\
-                 allow_lan_candidates = true\n\
-                 [policy.media]\n\
-                 call_scope = \"star\"\n\
-                 [policy.media.hub]\n\
-                 mode = \"elected\"\n\
-                 trust = \"trusted\"\n\
-                 allow_mixing = true\n\
-                 allow_video_forwarding = true\n\
-                 min_trust_tier = 0\n",
-                data_dir.display().to_string(),
-                socket.display().to_string(),
-                transport
-            ),
+        DaemonProcess::start_with_config(
+            |data_dir, socket| {
+                format!(
+                    "version = 2\n\
+                     data_dir = {:?}\n\
+                     socket = {:?}\n\
+                     [audio]\n\
+                     backend = \"null\"\n\
+                     sample_rate = 48000\n\
+                     frame_ms = 20\n\
+                     profile = \"voice-standard\"\n\
+                     [media]\n\
+                     transport = {:?}\n\
+                     ice_servers = []\n\
+                     force_relay = false\n\
+                     allow_loopback_candidates = true\n\
+                     allow_lan_candidates = true\n\
+                     [policy.media]\n\
+                     call_scope = \"star\"\n\
+                     [policy.media.hub]\n\
+                     mode = \"elected\"\n\
+                     trust = \"trusted\"\n\
+                     allow_mixing = true\n\
+                     allow_video_forwarding = true\n\
+                     min_trust_tier = 0\n",
+                    data_dir.display().to_string(),
+                    socket.display().to_string(),
+                    transport
+                )
+            },
+            &["--audio-test-tone-hz", TEST_TONE_HZ],
+            false,
         )
-        .expect("write daemon config");
-
-        // Isolate discovery and configuration from the developer's own files.
-        let child = Command::new(BIN)
-            .arg("--config")
-            .arg(&config_file)
-            .env("OVVC_AUDIO_TEST_TONE", TEST_TONE_HZ)
-            .env("OVVC_CONFIG_DIR", &config_dir)
-            .env("OVVC_SYSTEM_CONFIG", config_dir.join("system.toml"))
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", home.join(".local").join("share"))
-            .env("XDG_RUNTIME_DIR", home.join("runtime"))
-            .env_remove("OVVC_DATA_DIR")
-            .env_remove("OVVC_SOCKET")
-            .env_remove("OVVC_PROFILE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ovvc-daemon");
-        Self {
-            child,
-            _root: root,
-            socket,
-        }
-    }
-
-    fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    /// Stop the daemon abruptly, as a machine failure would.
-    fn kill(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    async fn wait_for_socket(&mut self, budget: Duration) -> bool {
-        let deadline = Instant::now() + budget;
-        loop {
-            if self.socket.exists() {
-                return true;
-            }
-            if let Ok(Some(status)) = self.child.try_wait() {
-                let mut stderr = String::new();
-                if let Some(mut pipe) = self.child.stderr.take() {
-                    use std::io::Read;
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
-                panic!("daemon exited before binding its socket: {status}\n{stderr}");
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-}
-
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 }
 
@@ -253,10 +169,7 @@ async fn connection(client: &DaemonClient, guild_id: GuildId) -> ovvc_ipc::Conne
     )
 }
 
-async fn wait_listening(
-    client: &DaemonClient,
-    guild_id: GuildId,
-) -> ovvc_ipc::ConnectionStateDto {
+async fn wait_listening(client: &DaemonClient, guild_id: GuildId) -> ovvc_ipc::ConnectionStateDto {
     wait_for(BUDGET, "a listen address", || async {
         let state = connection(client, guild_id).await;
         (!state.listen_addresses.is_empty()).then_some(state)
@@ -535,7 +448,11 @@ async fn three_daemon_star_carries_media_only_through_the_hub() {
     ];
 
     let converged = wait_for(BUDGET, "three daemons to agree on the star", || {
-        converged_star([&clients[0], &clients[1], &clients[2]], guild_id, channel_id)
+        converged_star(
+            [&clients[0], &clients[1], &clients[2]],
+            guild_id,
+            channel_id,
+        )
     })
     .await;
     let hub = converged.0.hub.expect("a hub");
@@ -637,9 +554,7 @@ async fn three_daemon_star_carries_media_only_through_the_hub() {
     })
     .await;
     assert!(
-        survivors
-            .iter()
-            .any(|index| authors[*index] == new_hub),
+        survivors.iter().any(|index| authors[*index] == new_hub),
         "the new hub is not one of the surviving leaves"
     );
 
@@ -702,7 +617,11 @@ async fn webrtc_star_carries_media_only_through_the_hub() {
     ];
 
     let converged = wait_for(BUDGET, "three daemons to agree on the star", || {
-        converged_star([&clients[0], &clients[1], &clients[2]], guild_id, channel_id)
+        converged_star(
+            [&clients[0], &clients[1], &clients[2]],
+            guild_id,
+            channel_id,
+        )
     })
     .await;
     let hub = converged.0.hub.expect("a hub");
@@ -711,11 +630,11 @@ async fn webrtc_star_carries_media_only_through_the_hub() {
         .position(|author| *author == hub)
         .expect("the hub is one of the three daemons");
 
-    for index in 0..3 {
+    for (index, receiver) in events.iter_mut().enumerate() {
         let is_hub = index == hub_index;
         let label = if is_hub { "hub" } else { "leaf" };
         let playback = wait_audio_event(
-            &mut events[index],
+            receiver,
             guild_id,
             channel_id,
             &format!("{label} to play the WebRTC star mix"),
@@ -743,8 +662,8 @@ async fn webrtc_star_carries_media_only_through_the_hub() {
         }
     }
 
-    for index in 0..3 {
-        let _ = clients[index].call(Op::ShutdownDaemon).await;
+    for client in clients.iter() {
+        let _ = client.call(Op::ShutdownDaemon).await;
     }
     for daemon in &mut daemons {
         daemon.kill();

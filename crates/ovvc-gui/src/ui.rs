@@ -1442,9 +1442,12 @@ fn draw_voice_panel(
                     .color(t.muted),
                 );
                 ui.label(
-                    RichText::new(voice_media_line(&snapshot.topology))
-                        .size(10.0)
-                        .color(t.muted),
+                    RichText::new(ovvc_frontend::media_label(
+                        &snapshot.topology,
+                        snapshot.hub_policy,
+                    ))
+                    .size(10.0)
+                    .color(t.muted),
                 );
                 ui.label(
                     RichText::new(format!(
@@ -1574,17 +1577,6 @@ fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
     match topology {
         ovvc_control::CallTopology::Mesh => "mesh",
         ovvc_control::CallTopology::Star { .. } => "star",
-    }
-}
-
-/// The media path that is running, with the key rule that goes with it.
-fn voice_media_line(topology: &ovvc_control::CallTopology) -> String {
-    match topology {
-        ovvc_control::CallTopology::Mesh => "media: mesh  keys: all-pairs".to_string(),
-        ovvc_control::CallTopology::Star { leaves, .. } => {
-            let noun = if leaves.len() == 1 { "leaf" } else { "leaves" };
-            format!("media: star  {} {noun}  keys: leaf->hub", leaves.len())
-        }
     }
 }
 
@@ -5589,13 +5581,17 @@ mod tests {
         };
         assert_eq!(voice_topology(&ovvc_control::CallTopology::Mesh), "mesh");
         assert_eq!(voice_topology(&star), "star");
-        let star_line = voice_media_line(&star);
+        // The media path and key rule come from the shared frontend label.
+        let star_line = ovvc_frontend::media_label(&star, ovvc_core::HubPolicy::elected());
         assert!(star_line.contains("star"), "{star_line}");
         assert!(star_line.contains("1 leaf"), "{star_line}");
         assert!(star_line.contains("leaf->hub"), "{star_line}");
         assert!(!star_line.contains("forwarding pending"), "{star_line}");
         assert!(!star_line.contains("all-pairs"), "{star_line}");
-        let mesh_line = voice_media_line(&ovvc_control::CallTopology::Mesh);
+        let mesh_line = ovvc_frontend::media_label(
+            &ovvc_control::CallTopology::Mesh,
+            ovvc_core::HubPolicy::elected(),
+        );
         assert!(mesh_line.contains("mesh"), "{mesh_line}");
         assert!(mesh_line.contains("all-pairs"), "{mesh_line}");
     }

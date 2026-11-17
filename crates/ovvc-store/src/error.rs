@@ -59,7 +59,8 @@ mod tests {
         let io: CoreError = StoreError::Io(std::io::Error::other("disk")).into();
         assert!(matches!(io, CoreError::Io(_)));
 
-        let postcard: CoreError = StoreError::Postcard(postcard::Error::DeserializeUnexpectedEnd).into();
+        let postcard: CoreError =
+            StoreError::Postcard(postcard::Error::DeserializeUnexpectedEnd).into();
         assert!(matches!(postcard, CoreError::Postcard(_)));
     }
 
@@ -78,11 +79,15 @@ mod tests {
 
     #[test]
     fn display_names_the_failure_class() {
-        assert!(StoreError::Io(std::io::Error::other("disk"))
-            .to_string()
-            .contains("io error"));
-        assert!(StoreError::Postcard(postcard::Error::DeserializeUnexpectedEnd)
-            .to_string()
-            .contains("serialization error"));
+        assert!(
+            StoreError::Io(std::io::Error::other("disk"))
+                .to_string()
+                .contains("io error")
+        );
+        assert!(
+            StoreError::Postcard(postcard::Error::DeserializeUnexpectedEnd)
+                .to_string()
+                .contains("serialization error")
+        );
     }
 }

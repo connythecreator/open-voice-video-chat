@@ -14,18 +14,13 @@
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_control::{CallTopology, ControlSnapshot, SessionId, VoiceSnapshot};
 use ovvc_core::{AuthorId, CallScope, ChannelId, ChannelKind, GuildId, HubMode};
 use ovvc_ipc::{ConnectionStateDto, DaemonClient, NetworkOptionsDto, Op, Reply};
-use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
 const STARTUP: Duration = Duration::from_secs(15);
 const BUDGET: Duration = Duration::from_secs(30);
 const FAILOVER_BUDGET: Duration = Duration::from_secs(30);
@@ -59,73 +54,14 @@ fn serial() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-struct DaemonProcess {
-    child: Child,
-    /// Kept alive so the data directory and socket outlive the process.
-    _dir: TempDir,
-    socket: PathBuf,
-}
+#[path = "support/mod.rs"]
+mod support;
+use support::DaemonProcess;
 
 impl DaemonProcess {
-    fn start_with_config(config: Option<&str>) -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let socket = dir.path().join("daemon.sock");
-        let mut command = Command::new(BIN);
-        command
-            .arg("--data-dir")
-            .arg(dir.path())
-            .arg("--socket")
-            .arg(&socket)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(config) = config {
-            let path = dir.path().join("config.toml");
-            fs::write(&path, config).expect("write daemon config");
-            command.arg("--config").arg(&path);
-        }
-        let child = command.spawn().expect("spawn ovvc-daemon");
-        Self {
-            child,
-            _dir: dir,
-            socket,
-        }
-    }
-
-    fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    /// Stop the daemon abruptly, as a machine failure would. The caller must
-    /// already have moved every client that still matters to another daemon.
-    fn kill(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    async fn wait_exit(&mut self, budget: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + budget;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => return Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                Ok(None) => return None,
-                Err(error) => panic!("waiting for daemon: {error}"),
-            }
-        }
-    }
-}
-
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+    fn start_with_policy(config: Option<&str>) -> Self {
+        let config = config.expect("the hub tests always pass a policy");
+        DaemonProcess::start_with_config(|_, _| config.to_string(), &[], true)
     }
 }
 
@@ -415,7 +351,10 @@ fn assert_star(snapshot: &VoiceSnapshot, members: &[AuthorId], label: &str) -> A
     assert_eq!(*topology_hub, hub, "{label} topology hub is not the hub");
     assert_eq!(leaves.len(), 2, "{label} star does not have two leaves");
     for leaf in leaves {
-        assert_ne!(*leaf, *topology_hub, "{label} hub is listed as its own leaf");
+        assert_ne!(
+            *leaf, *topology_hub,
+            "{label} hub is listed as its own leaf"
+        );
         assert!(members.contains(leaf), "{label} leaf is not a member");
     }
     hub
@@ -424,9 +363,9 @@ fn assert_star(snapshot: &VoiceSnapshot, members: &[AuthorId], label: &str) -> A
 #[tokio::test(flavor = "multi_thread")]
 async fn three_daemons_elect_a_star_hub_and_backup() {
     let _guard = serial();
-    let daemon_a = DaemonProcess::start_with_config(Some(STAR_CONFIG));
-    let daemon_b = DaemonProcess::start_with_config(Some(STAR_CONFIG));
-    let daemon_c = DaemonProcess::start_with_config(Some(STAR_CONFIG));
+    let daemon_a = DaemonProcess::start_with_policy(Some(STAR_CONFIG));
+    let daemon_b = DaemonProcess::start_with_policy(Some(STAR_CONFIG));
+    let daemon_c = DaemonProcess::start_with_policy(Some(STAR_CONFIG));
     let client_a = connect_client(&daemon_a).await;
     let client_b = connect_client(&daemon_b).await;
     let client_c = connect_client(&daemon_c).await;
@@ -573,9 +512,9 @@ struct StarLab {
 /// Start three daemons, join one commune and one voice channel, and return
 /// the three identities in process order A, B, C.
 async fn start_star_lab() -> StarLab {
-    let daemon_a = DaemonProcess::start_with_config(Some(STAR_CONFIG));
-    let daemon_b = DaemonProcess::start_with_config(Some(STAR_CONFIG));
-    let daemon_c = DaemonProcess::start_with_config(Some(STAR_CONFIG));
+    let daemon_a = DaemonProcess::start_with_policy(Some(STAR_CONFIG));
+    let daemon_b = DaemonProcess::start_with_policy(Some(STAR_CONFIG));
+    let daemon_c = DaemonProcess::start_with_policy(Some(STAR_CONFIG));
     let client_a = connect_client(&daemon_a).await;
     let client_b = connect_client(&daemon_b).await;
     let client_c = connect_client(&daemon_c).await;
@@ -703,7 +642,11 @@ async fn killing_the_master_then_the_backup_never_elects_a_dead_peer() {
         .copied()
         .find(|author| *author != hub && *author != backup)
         .expect("the third member");
-    let hub_index = lab.authors.iter().position(|author| *author == hub).unwrap();
+    let hub_index = lab
+        .authors
+        .iter()
+        .position(|author| *author == hub)
+        .unwrap();
     let backup_index = lab
         .authors
         .iter()
@@ -772,21 +715,25 @@ async fn killing_the_master_then_the_backup_never_elects_a_dead_peer() {
     // dead A as master or backup.
     lab.daemons[backup_index].kill();
     let survivor = &lab.clients[third_index];
-    let snapshot = wait_for(FAILOVER_BUDGET, "the last member to take over", || async move {
-        let snapshot = voice_snapshot(survivor, guild_id, channel_id).await?;
-        let control = control_snapshot(survivor, guild_id, channel_id).await;
-        let candidates: Vec<AuthorId> = control
-            .election
-            .candidates
-            .iter()
-            .map(|candidate| candidate.author)
-            .collect();
-        (snapshot.master == Some(third)
-            && snapshot.hub == Some(third)
-            && snapshot.backup.is_none()
-            && candidates == vec![third])
+    let snapshot = wait_for(
+        FAILOVER_BUDGET,
+        "the last member to take over",
+        || async move {
+            let snapshot = voice_snapshot(survivor, guild_id, channel_id).await?;
+            let control = control_snapshot(survivor, guild_id, channel_id).await;
+            let candidates: Vec<AuthorId> = control
+                .election
+                .candidates
+                .iter()
+                .map(|candidate| candidate.author)
+                .collect();
+            (snapshot.master == Some(third)
+                && snapshot.hub == Some(third)
+                && snapshot.backup.is_none()
+                && candidates == vec![third])
             .then_some(snapshot)
-    })
+        },
+    )
     .await;
     assert_eq!(snapshot.master, Some(third));
     assert_eq!(snapshot.hub, Some(third));
@@ -799,8 +746,7 @@ async fn killing_the_master_then_the_backup_never_elects_a_dead_peer() {
         "the dead members to time out of the call",
         || async move {
             let snapshot = voice_snapshot(survivor, guild_id, channel_id).await?;
-            (snapshot.members.len() == 1 && snapshot.members[0].author == third)
-                .then_some(snapshot)
+            (snapshot.members.len() == 1 && snapshot.members[0].author == third).then_some(snapshot)
         },
     )
     .await;
@@ -835,7 +781,11 @@ async fn killing_the_backup_then_the_master_does_not_promote_the_dead_backup() {
         .copied()
         .find(|author| *author != hub && *author != backup)
         .expect("the third member");
-    let hub_index = lab.authors.iter().position(|author| *author == hub).unwrap();
+    let hub_index = lab
+        .authors
+        .iter()
+        .position(|author| *author == hub)
+        .unwrap();
     let backup_index = lab
         .authors
         .iter()
