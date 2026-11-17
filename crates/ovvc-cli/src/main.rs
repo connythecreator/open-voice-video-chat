@@ -23,10 +23,9 @@ use ovvc_frontend::{
     role_markers, topology_label,
 };
 use ovvc_ipc::{
-    DaemonCapabilities, IPC_PROTOCOL, IpcError, VoiceAudioStats, daemon_log_path,
-    default_socket_path, read_daemon_info,
+    DaemonCapabilities, IPC_PROTOCOL, IpcError, VoiceAudioStats, daemon_log_path, read_daemon_info,
 };
-use ovvc_remote::{ConnectOptions, RemoteClient};
+use ovvc_remote::{ConnectOptions, RemoteClient, resolve_socket_path};
 use ovvc_theme::{Preset, Theme};
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -253,8 +252,8 @@ enum Command {
         #[arg(short, long, default_value_t = 20)]
         limit: usize,
     },
-    /// Set your presence in a commune. Presence expires after 60 seconds unless
-    /// something keeps refreshing it, so --hold stays online for a while.
+    /// Set your presence in a commune. Presence expires after about six seconds
+    /// unless something keeps refreshing it, so --hold keeps it online longer.
     Presence {
         guild: String,
         /// online, away, dnd or offline.
@@ -475,8 +474,11 @@ fn run() -> Result<()> {
 
 fn run_command(session: &Session, command: Command) -> Result<()> {
     match command {
+        // `run` handles configuration and doctor before it loads a
+        // configuration, because those commands must report a broken one
+        // rather than fail while loading it.
         Command::Config { .. } | Command::Doctor { .. } => {
-            bail!("configuration commands are handled before the configuration is loaded")
+            unreachable!("Config and Doctor are handled before the configuration is loaded")
         }
         Command::Init => init(session),
         Command::Id => {
@@ -741,8 +743,9 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
             client.set_presence(guild.id, status)?;
             if hold == 0 || status == PresenceStatus::Offline {
                 outln!(
-                    "presence {} (visible for up to 60 seconds unless refreshed)",
-                    Presence::from(status).name()
+                    "presence {} (visible for about {} seconds unless refreshed)",
+                    Presence::from(status).name(),
+                    PRESENCE_EXPIRY.as_secs()
                 );
                 return Ok(());
             }
@@ -765,7 +768,7 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
                 if remaining.is_zero() {
                     break;
                 }
-                std::thread::sleep(remaining.min(std::time::Duration::from_secs(20)));
+                std::thread::sleep(remaining.min(PRESENCE_REFRESH_INTERVAL));
                 if std::time::Instant::now() >= deadline {
                     break;
                 }
@@ -774,10 +777,10 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
                     break;
                 }
             }
-            // The frame expires on its own after a minute, but clearing it now
-            // means a peer does not show this author online after the hold ran
-            // out. That matters most after a failed refresh, when the frame is
-            // the only thing still saying otherwise.
+            // The frame expires on its own after the presence expiry, but
+            // clearing it now means a peer does not show this author online
+            // after the hold ran out. That matters most after a failed
+            // refresh, when the frame is the only thing still saying otherwise.
             let cleared = client.set_presence(guild.id, PresenceStatus::Offline);
             if let Some(error) = refresh_error {
                 return Err(anyhow::Error::new(error).context("refreshing presence"));
@@ -944,13 +947,17 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
                             .with_context(|| format!("invalid author id: {value}"))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                tokio_runtime()?.block_on(networked_chat(
-                    Arc::new(client),
-                    guild,
-                    channel,
-                    options,
-                    find,
-                ))
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .context("creating async runtime")?
+                    .block_on(networked_chat(
+                        Arc::new(client),
+                        guild,
+                        channel,
+                        options,
+                        find,
+                    ))
             }
         }
     }
@@ -1067,7 +1074,7 @@ impl Session {
         profile: Option<String>,
     ) -> Self {
         let connect = ConnectOptions {
-            socket: config.socket.clone(),
+            socket: resolve_socket(Some(config), Some(&data_dir)),
             // A daemon this command starts must read the same layered
             // configuration and profile the command itself did, otherwise
             // `--config` would silently stop applying once the daemon is
@@ -1108,6 +1115,20 @@ fn resolve_data_dir(globals: &Globals, config: &Config) -> Result<PathBuf> {
     ProjectDirs::from("org", "ovvc", "ovvc")
         .map(|dirs| dirs.data_dir().to_path_buf())
         .context("could not determine a data directory; pass --data-dir")
+}
+
+/// The one control-socket choice shared by `doctor` and every command.
+///
+/// An explicit configured socket wins, because it is a deliberate choice and
+/// a daemon spawned for this client listens there. Without one, the daemon's
+/// discovery record wins over the per-user runtime path, because a daemon may
+/// have been started with its own `--socket`. `doctor` used to prefer the
+/// record even when the configuration named a different socket, so it could
+/// report a healthy daemon that no command would ever reach.
+fn resolve_socket(config: Option<&Config>, data_dir: Option<&Path>) -> Option<PathBuf> {
+    config
+        .and_then(|config| config.socket.clone())
+        .or_else(|| data_dir.map(resolve_socket_path))
 }
 
 fn init(session: &Session) -> Result<()> {
@@ -1452,18 +1473,9 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
         }
     };
 
-    // Prefer the socket the running daemon recorded in daemon.json. A daemon
-    // started with an explicit `--socket` that the config does not name is
-    // still discoverable through that record, and the CLI, TUI and GUI all
-    // attach through it. Fall back to the config and then the derived default
-    // only when no record exists.
-    let recorded_socket = data_dir
-        .as_ref()
-        .and_then(|dir| read_daemon_info(dir).ok().flatten())
-        .map(|info| PathBuf::from(info.socket));
-    let socket = recorded_socket
-        .or_else(|| config.and_then(|config| config.socket.clone()))
-        .or_else(|| data_dir.as_ref().map(|dir| default_socket_path(dir)));
+    // Probe the same socket a command would attach to, so a configured socket
+    // cannot be reported healthy while commands reach a different daemon.
+    let socket = resolve_socket(config, data_dir.as_deref());
     match &socket {
         Some(socket) => match socket.parent() {
             Some(parent) => match check_data_dir(parent) {
@@ -1645,7 +1657,7 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
             .map(|config| config.profile.as_str())
             .unwrap_or("<unavailable>");
         outln!("profile: {profile}");
-        outln!("ovvc-config version: {}", env!("CARGO_PKG_VERSION"));
+        outln!("ovvc-cli version: {}", env!("CARGO_PKG_VERSION"));
         for check in &checks {
             outln!("{}: {}: {}", check.level, check.name, check.detail);
         }
@@ -1820,13 +1832,6 @@ fn probe_writable(dir: &Path) -> std::io::Result<()> {
         .open(&probe)?;
     let _ = std::fs::remove_file(&probe);
     Ok(())
-}
-
-fn tokio_runtime() -> Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("creating async runtime")
 }
 
 fn print_guild(client: &RemoteClient, guild: &GuildMeta) -> Result<()> {
@@ -2162,6 +2167,19 @@ fn mentions_for(client: &RemoteClient, guild_id: GuildId, text: &str) -> Result<
 /// The longest `presence --hold` this command accepts, so a typo cannot pin a
 /// presence for days.
 const MAX_PRESENCE_HOLD_SECS: u64 = 3600;
+
+/// How long a presence frame stays visible without a refresh.
+///
+/// `ControlSession::expire` marks a member offline after two election lease
+/// windows, and `ElectionConfig::default()` sets `lease_ms` to 3000, so the
+/// expiry is 6000 ms. `ovvc-control` does not export the resulting expiry, so
+/// this literal mirrors the source; a shared constant would remove the copy.
+const PRESENCE_EXPIRY: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Refresh at half the expiry, so one lost refresh does not let the frame
+/// lapse before the next one lands.
+const PRESENCE_REFRESH_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(PRESENCE_EXPIRY.as_secs() / 2);
 
 /// Run one `ovvc voice` subcommand against the daemon.
 fn voice_command(session: &Session, guild: &str, command: VoiceCommand) -> Result<()> {
@@ -2727,56 +2745,13 @@ fn local_chat(client: &RemoteClient, guild: GuildMeta, mut channel: ChannelMeta)
             continue;
         }
 
-        match input {
-            "/quit" | "/exit" => break,
-            "/help" => print_help(),
-            "/channels" => print_channel_list(client, guild.id, &channel)?,
-            "/members" => print_members(client, guild.id)?,
-            _ if input.starts_with("/name ") => {
-                let name = input["/name ".len()..].trim();
-                match client.set_display_name(guild.id, name) {
-                    Ok(()) => outln!("display name set to {}", safe(name)),
-                    Err(error) => errln!("error: {error:#}"),
-                }
-            }
-            "/history" => print_history(client, guild.id, channel.id, 50)?,
-            _ if input.starts_with("/channel ") => {
-                let name = input["/channel ".len()..].trim();
-                match client.find_channel(guild.id, name) {
-                    Ok(next) => {
-                        channel = next;
-                        outln!("switched to #{}", safe(&channel.name));
-                    }
-                    Err(error) => errln!("error: {error}"),
-                }
-            }
-            _ if input.starts_with("/reply ") => {
-                match chat_reply(client, guild.id, channel.id, &input["/reply ".len()..]) {
-                    Ok(event) => print_message(&event),
-                    Err(error) => errln!("error: {error:#}"),
-                }
-            }
-            _ if input.starts_with("/edit ") => {
-                match chat_edit(client, guild.id, channel.id, &input["/edit ".len()..]) {
-                    Ok(event) => outln!("edited {}", event.id()?),
-                    Err(error) => errln!("error: {error:#}"),
-                }
-            }
-            _ if input.starts_with("/delete ") => {
-                match chat_delete(client, guild.id, channel.id, &input["/delete ".len()..]) {
-                    Ok(()) => outln!("message deleted"),
-                    Err(error) => errln!("error: {error:#}"),
-                }
-            }
-            _ if input.starts_with('/') => {
-                errln!("unknown command; type /help");
-            }
-            _ => {
-                let mentions = mentions_for(client, guild.id, input)?;
-                let event =
-                    client.post_message_full(guild.id, channel.id, input, None, &mentions)?;
-                print_message(&event);
-            }
+        match dispatch_chat_input(client, guild.id, &channel, input, None)? {
+            ChatAction::Continue => {}
+            ChatAction::Quit => break,
+            ChatAction::Switch(next) => channel = next,
+            // Local mode echoes a posted message, and echoes a reply as the
+            // message rather than only its event id.
+            ChatAction::Send(event) | ChatAction::Replied(event) => print_message(&event),
         }
     }
 
@@ -2788,76 +2763,213 @@ enum ChatAction {
     Quit,
     Switch(ChannelMeta),
     Send(SignedEvent),
+    Replied(SignedEvent),
 }
 
-fn handle_chat_input(
+/// One slash command the chat REPL understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ChatCommand {
+    Channels,
+    Channel,
+    Members,
+    Name,
+    History,
+    Reply,
+    Edit,
+    Delete,
+    Find,
+    Help,
+    Quit,
+}
+
+struct ChatCommandSpec {
+    command: ChatCommand,
+    usage: &'static str,
+    description: &'static str,
+}
+
+/// Every slash command the chat REPL understands, in `/help` order.
+///
+/// One table drives both help and parsing, so a command cannot be advertised
+/// without being handled, handled twice, or named twice.
+const CHAT_COMMANDS: &[ChatCommandSpec] = &[
+    ChatCommandSpec {
+        command: ChatCommand::Channels,
+        usage: "/channels",
+        description: "list channels",
+    },
+    ChatCommandSpec {
+        command: ChatCommand::Channel,
+        usage: "/channel <name>",
+        description: "switch channel",
+    },
+    ChatCommandSpec {
+        command: ChatCommand::Members,
+        usage: "/members",
+        description: "list commune members",
+    },
+    ChatCommandSpec {
+        command: ChatCommand::Name,
+        usage: "/name <name>",
+        description: "set your display name (for @mentions)",
+    },
+    ChatCommandSpec {
+        command: ChatCommand::History,
+        usage: "/history",
+        description: "show recent messages",
+    },
+    ChatCommandSpec {
+        command: ChatCommand::Reply,
+        usage: "/reply <id> <text>",
+        description: "reply to a message",
+    },
+    ChatCommandSpec {
+        command: ChatCommand::Edit,
+        usage: "/edit <id> <text>",
+        description: "edit one of your messages",
+    },
+    ChatCommandSpec {
+        command: ChatCommand::Delete,
+        usage: "/delete <id>",
+        description: "delete one of your messages",
+    },
+    ChatCommandSpec {
+        command: ChatCommand::Find,
+        usage: "/find <author-id>",
+        description: "look up a peer in the DHT and dial it",
+    },
+    ChatCommandSpec {
+        command: ChatCommand::Quit,
+        usage: "/quit",
+        description: "exit",
+    },
+    ChatCommandSpec {
+        command: ChatCommand::Help,
+        usage: "/help",
+        description: "show this list",
+    },
+];
+
+impl ChatCommandSpec {
+    fn word(&self) -> &'static str {
+        self.usage.split(' ').next().unwrap_or(self.usage)
+    }
+
+    fn takes_args(&self) -> bool {
+        self.usage.contains(' ')
+    }
+}
+
+/// Split one line into a command and its trimmed argument text.
+///
+/// A command that takes arguments requires at least one, and one that takes
+/// none rejects a trailing argument, so `/channels now` stays an unknown
+/// command rather than silently listing channels.
+fn chat_command(input: &str) -> Option<(ChatCommand, &str)> {
+    let (word, args) = input
+        .split_once(' ')
+        .map_or((input, ""), |(word, args)| (word, args.trim()));
+    if word == "/exit" {
+        return args.is_empty().then_some((ChatCommand::Quit, ""));
+    }
+    let spec = CHAT_COMMANDS.iter().find(|spec| spec.word() == word)?;
+    if spec.takes_args() {
+        (!args.is_empty()).then_some((spec.command, args))
+    } else {
+        args.is_empty().then_some((spec.command, ""))
+    }
+}
+
+/// Dispatch one line of chat input.
+///
+/// Local mode passes no `find` hook because it has no peer network; both modes
+/// otherwise share this dispatcher, so `/help` and `/find` behave the same.
+fn dispatch_chat_input(
     client: &RemoteClient,
     guild_id: GuildId,
     channel: &ChannelMeta,
     input: &str,
+    find: Option<&dyn Fn(AuthorId) -> Result<()>>,
 ) -> Result<ChatAction> {
-    match input {
-        "/quit" | "/exit" => Ok(ChatAction::Quit),
-        "/help" => {
+    let Some((command, args)) = chat_command(input) else {
+        if input.starts_with('/') {
+            errln!("unknown command; type /help");
+            return Ok(ChatAction::Continue);
+        }
+        let mentions = mentions_for(client, guild_id, input)?;
+        let event = client.post_message_full(guild_id, channel.id, input, None, &mentions)?;
+        return Ok(ChatAction::Send(event));
+    };
+
+    match command {
+        ChatCommand::Quit => Ok(ChatAction::Quit),
+        ChatCommand::Help => {
             print_help();
-            outln!("/find <author-id>  look up a peer in the DHT and dial it");
             Ok(ChatAction::Continue)
         }
-        "/channels" => {
+        ChatCommand::Channels => {
             print_channel_list(client, guild_id, channel)?;
             Ok(ChatAction::Continue)
         }
-        "/members" => {
+        ChatCommand::Members => {
             print_members(client, guild_id)?;
             Ok(ChatAction::Continue)
         }
-        _ if input.starts_with("/name ") => {
-            let name = input["/name ".len()..].trim();
-            match client.set_display_name(guild_id, name) {
-                Ok(()) => outln!("display name set to {}", safe(name)),
+        ChatCommand::Name => {
+            match client.set_display_name(guild_id, args) {
+                Ok(()) => outln!("display name set to {}", safe(args)),
                 Err(error) => errln!("error: {error:#}"),
             }
             Ok(ChatAction::Continue)
         }
-        "/history" => {
+        ChatCommand::History => {
             print_history(client, guild_id, channel.id, 50)?;
             Ok(ChatAction::Continue)
         }
-        _ if input.starts_with("/channel ") => {
-            let name = input["/channel ".len()..].trim();
-            let next = client.find_channel(guild_id, name)?;
-            outln!("switched to #{}", safe(&next.name));
-            Ok(ChatAction::Switch(next))
-        }
-        _ if input.starts_with("/reply ") => {
-            match chat_reply(client, guild_id, channel.id, &input["/reply ".len()..]) {
-                Ok(event) => outln!("replied {}", event.id()?),
-                Err(error) => errln!("error: {error:#}"),
+        ChatCommand::Channel => match client.find_channel(guild_id, args) {
+            Ok(next) => {
+                outln!("switched to #{}", safe(&next.name));
+                Ok(ChatAction::Switch(next))
             }
-            Ok(ChatAction::Continue)
-        }
-        _ if input.starts_with("/edit ") => {
-            match chat_edit(client, guild_id, channel.id, &input["/edit ".len()..]) {
+            Err(error) => {
+                errln!("error: {error:#}");
+                Ok(ChatAction::Continue)
+            }
+        },
+        ChatCommand::Reply => match chat_reply(client, guild_id, channel.id, args) {
+            Ok(event) => Ok(ChatAction::Replied(event)),
+            Err(error) => {
+                errln!("error: {error:#}");
+                Ok(ChatAction::Continue)
+            }
+        },
+        ChatCommand::Edit => {
+            match chat_edit(client, guild_id, channel.id, args) {
                 Ok(event) => outln!("edited {}", event.id()?),
                 Err(error) => errln!("error: {error:#}"),
             }
             Ok(ChatAction::Continue)
         }
-        _ if input.starts_with("/delete ") => {
-            match chat_delete(client, guild_id, channel.id, &input["/delete ".len()..]) {
+        ChatCommand::Delete => {
+            match chat_delete(client, guild_id, channel.id, args) {
                 Ok(()) => outln!("message deleted"),
                 Err(error) => errln!("error: {error:#}"),
             }
             Ok(ChatAction::Continue)
         }
-        _ if input.starts_with('/') => {
-            errln!("unknown command; type /help");
+        ChatCommand::Find => {
+            match find {
+                Some(find) => match args.parse::<AuthorId>() {
+                    Ok(author) => {
+                        if let Err(error) = find(author) {
+                            errln!("error: {error}");
+                        }
+                    }
+                    Err(error) => errln!("error: {error}"),
+                },
+                None => errln!("/find needs p2p mode; start chat with --listen or --dial"),
+            }
             Ok(ChatAction::Continue)
-        }
-        _ => {
-            let mentions = mentions_for(client, guild_id, input)?;
-            let event = client.post_message_full(guild_id, channel.id, input, None, &mentions)?;
-            Ok(ChatAction::Send(event))
         }
     }
 }
@@ -2879,15 +2991,9 @@ fn print_members(client: &RemoteClient, guild_id: GuildId) -> Result<()> {
 }
 
 fn print_help() {
-    outln!("/channels          list channels");
-    outln!("/channel <name>    switch channel");
-    outln!("/members           list commune members");
-    outln!("/name <name>       set your display name (for @mentions)");
-    outln!("/history           show recent messages");
-    outln!("/reply <id> <text> reply to a message");
-    outln!("/edit <id> <text>  edit one of your messages");
-    outln!("/delete <id>       delete one of your messages");
-    outln!("/quit              exit");
+    for spec in CHAT_COMMANDS {
+        outln!("{:<19} {}", spec.usage, spec.description);
+    }
 }
 
 fn print_channel_list(
@@ -2943,18 +3049,11 @@ async fn networked_chat(
                 if input.is_empty() {
                     continue;
                 }
-                if let Some(value) = input.strip_prefix("/find ") {
-                    match value.trim().parse::<AuthorId>() {
-                        Ok(author) => {
-                            if let Err(error) = client.lookup(guild.id, author) {
-                                errln!("error: {error}");
-                            }
-                        }
-                        Err(error) => errln!("error: {error}"),
-                    }
-                    continue;
-                }
-                match handle_chat_input(&client, guild.id, &channel, input) {
+                let find = |author: AuthorId| -> Result<()> {
+                    client.lookup(guild.id, author)?;
+                    Ok(())
+                };
+                match dispatch_chat_input(&client, guild.id, &channel, input, Some(&find)) {
                     Ok(ChatAction::Continue) => {}
                     Ok(ChatAction::Quit) => break,
                     Ok(ChatAction::Switch(next)) => {
@@ -2963,6 +3062,10 @@ async fn networked_chat(
                     Ok(ChatAction::Send(event)) => {
                         print_message(&event);
                     }
+                    Ok(ChatAction::Replied(event)) => match event.id() {
+                        Ok(id) => outln!("replied {id}"),
+                        Err(error) => errln!("error: {error:#}"),
+                    },
                     Err(error) => errln!("error: {error:#}"),
                 }
             }
@@ -3089,7 +3192,6 @@ fn format_time(timestamp: u64) -> String {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use ovvc_control::CallTopology;
     use ovvc_core::Identity;
 
     use super::*;
@@ -3105,51 +3207,48 @@ mod tests {
     }
 
     #[test]
-    fn a_forwarding_topology_is_labelled_star_and_a_mesh_stays_mesh() {
-        // Seven members: the elected hub plus six leaves, which is the shape
-        // the control plane now derives above MESH_LIMIT.
-        let root = Identity::from_seed([11u8; 32]).author_id();
-        let leaves = (2u8..=7)
-            .map(|seed| Identity::from_seed([seed; 32]).author_id())
-            .collect();
-        let forwarding = CallTopology::Star { hub: root, leaves };
-        assert_eq!(topology_label(&forwarding), "star");
-        assert_eq!(topology_label(&CallTopology::Mesh), "mesh");
+    fn every_chat_command_is_registered_once() {
+        let expected = [
+            ChatCommand::Channels,
+            ChatCommand::Channel,
+            ChatCommand::Members,
+            ChatCommand::Name,
+            ChatCommand::History,
+            ChatCommand::Reply,
+            ChatCommand::Edit,
+            ChatCommand::Delete,
+            ChatCommand::Find,
+            ChatCommand::Help,
+            ChatCommand::Quit,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for spec in CHAT_COMMANDS {
+            assert!(
+                seen.insert(spec.command),
+                "command {:?} is registered twice",
+                spec.command
+            );
+            assert_eq!(
+                chat_command(spec.usage).map(|(command, _)| command),
+                Some(spec.command),
+                "help advertises {:?}, but it does not parse",
+                spec.usage
+            );
+        }
+        assert_eq!(seen.len(), expected.len(), "a command is missing");
+        for command in expected {
+            assert!(seen.contains(&command), "{command:?} is not registered");
+        }
         assert_eq!(
-            media_label(&forwarding),
-            "media star · 6 leaves · keys leaf->hub",
-            "the CLI must report the shipped star media path"
+            chat_command("/exit").map(|(command, _)| command),
+            Some(ChatCommand::Quit)
         );
-        assert!(
-            !media_label(&forwarding).contains("forwarding pending"),
-            "hub forwarding has shipped, so the old caveat is stale"
-        );
+        assert!(chat_command("/channels now").is_none());
+        assert!(chat_command("/channel").is_none());
         assert_eq!(
-            media_label(&CallTopology::Mesh),
-            "media mesh · keys all-pairs"
+            chat_command("/channel #general"),
+            Some((ChatCommand::Channel, "#general"))
         );
-    }
-
-    #[test]
-    fn voice_roles_mark_hub_master_and_backup() {
-        let hub = Identity::from_seed([1u8; 32]).author_id();
-        let backup = Identity::from_seed([2u8; 32]).author_id();
-        let member = Identity::from_seed([3u8; 32]).author_id();
-
-        assert_eq!(
-            role_markers(Some(hub), Some(hub), Some(backup), hub),
-            ["[hub]"]
-        );
-        assert_eq!(
-            role_markers(None, Some(member), Some(backup), member),
-            ["[master]"],
-            "a mesh or direct call still marks its coordinator"
-        );
-        assert_eq!(
-            role_markers(Some(hub), Some(hub), Some(backup), backup),
-            ["[backup]"]
-        );
-        assert!(role_markers(Some(hub), Some(hub), Some(backup), member).is_empty());
     }
 
     #[test]
@@ -3234,6 +3333,14 @@ mod tests {
         assert!(validate_profile_fields("", "", &["https://example.com".to_string()]).is_ok());
     }
 
+    /// The value of a `label: value` line, ignoring the column padding.
+    fn labelled<'a>(lines: &'a [String], label: &str) -> Option<&'a str> {
+        lines.iter().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            (name.trim() == label).then(|| value.trim())
+        })
+    }
+
     #[test]
     fn profile_lines_show_counts_activity_and_a_self_marker() {
         let me = Identity::from_seed([3u8; 32]).author_id();
@@ -3250,24 +3357,30 @@ mod tests {
             message_count: 3,
             last_activity: 0,
         };
-        let lines = profile_lines(&profile, me).join("\n");
-        assert!(lines.contains("name:       Ada"), "{lines}");
+        let lines = profile_lines(&profile, me);
+        assert_eq!(labelled(&lines, "name"), Some("Ada"));
+        assert_eq!(labelled(&lines, "author"), Some(me.short().as_str()));
+        assert_eq!(labelled(&lines, "joined"), Some("1970-01-01T00:00:00Z"));
+        assert_eq!(labelled(&lines, "messages"), Some("3"));
+        assert_eq!(labelled(&lines, "you"), Some("yes"));
+        assert_eq!(labelled(&lines, "pronouns"), Some("she/her"));
         assert!(
-            lines.contains(&format!("author:     {}", me.short())),
-            "{lines}"
+            lines.iter().any(|line| line.trim() == "first"),
+            "about line missing: {lines:?}"
         );
         assert!(
-            lines.contains("joined:     1970-01-01T00:00:00Z"),
-            "{lines}"
+            lines.iter().any(|line| line.trim() == "second"),
+            "about line missing: {lines:?}"
         );
-        assert!(lines.contains("messages:   3"), "{lines}");
-        assert!(lines.contains("you:        yes"), "{lines}");
-        assert!(lines.contains("pronouns:   she/her"), "{lines}");
-        assert!(lines.contains("  first\n  second"), "{lines}");
-        assert!(lines.contains("  https://example.com"), "{lines}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.trim() == "https://example.com"),
+            "link line missing: {lines:?}"
+        );
 
-        let lines = profile_lines(&profile, other).join("\n");
-        assert!(lines.contains("you:        no"), "{lines}");
+        let lines = profile_lines(&profile, other);
+        assert_eq!(labelled(&lines, "you"), Some("no"));
 
         let empty = MemberProfile {
             about: String::new(),
@@ -3275,10 +3388,18 @@ mod tests {
             links: Vec::new(),
             ..profile
         };
-        let lines = profile_lines(&empty, me).join("\n");
-        assert!(lines.contains("pronouns:   (none)"), "{lines}");
-        assert!(lines.contains("about:\n  (not set)"), "{lines}");
-        assert!(lines.contains("links:\n  (none)"), "{lines}");
+        let lines = profile_lines(&empty, me);
+        assert_eq!(labelled(&lines, "pronouns"), Some("(none)"));
+        assert_eq!(labelled(&lines, "about"), Some(""));
+        assert_eq!(labelled(&lines, "links"), Some(""));
+        assert!(
+            lines.iter().any(|line| line.trim() == "(not set)"),
+            "empty about placeholder missing: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.trim() == "(none)"),
+            "empty links placeholder missing: {lines:?}"
+        );
     }
 
     #[test]

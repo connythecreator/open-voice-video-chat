@@ -530,6 +530,14 @@ fn field<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         .find_map(|line| line.strip_prefix(prefix).map(str::trim))
 }
 
+/// The value of a `label: value` line, ignoring the display padding.
+fn labelled<'a>(text: &'a str, label: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name.trim() == label).then(|| value.trim())
+    })
+}
+
 /// Extract message bodies from `ovvc history` output.
 ///
 /// History renders `[<rfc3339>] <event-short> <author-short>: <body>`. The
@@ -1251,13 +1259,12 @@ fn networked_replies_and_mentions_propagate() {
 }
 
 #[test]
-fn search_presence_theme_and_attachments_work_through_the_cli() {
+fn search_finds_messages_and_reports_no_matches() {
     let _guard = serial();
-    let machine = Machine::new("e2e-cli-features", IP_A);
+    let machine = Machine::new("e2e-search", IP_A);
     machine.create_guild("Features");
     machine.send("Features", "general", "the quick brown fox");
 
-    // --- search -----------------------------------------------------------
     let search = machine.ok(&["search", "Features", "quick"]);
     assert!(
         search.stdout.contains("quick brown fox"),
@@ -1275,8 +1282,14 @@ fn search_presence_theme_and_attachments_work_through_the_cli() {
         "an empty search should say so:\n{}",
         missing.describe()
     );
+}
 
-    // --- attach, history and download ------------------------------------
+#[test]
+fn attachments_round_trip_through_the_cli() {
+    let _guard = serial();
+    let machine = Machine::new("e2e-attachments", IP_A);
+    machine.create_guild("Features");
+
     let source = machine.path().join("note.txt");
     std::fs::write(&source, b"attachment bytes\n").expect("write the attachment");
     let source_arg = source.display().to_string();
@@ -1377,8 +1390,14 @@ fn search_presence_theme_and_attachments_work_through_the_cli() {
         std::fs::read(&by_hash).expect("read the file saved by hash"),
         b"attachment bytes\n"
     );
+}
 
-    // --- presence ---------------------------------------------------------
+#[test]
+fn presence_sets_holds_and_clears_the_status() {
+    let _guard = serial();
+    let machine = Machine::new("e2e-presence", IP_A);
+    machine.create_guild("Features");
+
     let presence = machine.ok(&["presence", "Features", "away"]);
     assert!(
         presence.stdout.contains("presence away"),
@@ -1399,8 +1418,14 @@ fn search_presence_theme_and_attachments_work_through_the_cli() {
         "an unknown presence must be an error:\n{}",
         unknown.describe()
     );
+}
 
-    // --- theme ------------------------------------------------------------
+#[test]
+fn theme_presets_are_written_and_listed() {
+    let _guard = serial();
+    let machine = Machine::new("e2e-theme", IP_A);
+    machine.create_guild("Features");
+
     let theme_file = machine.path().join("theme.toml");
     let set = Command::new(BIN)
         .arg("--data-dir")
@@ -1434,9 +1459,9 @@ fn search_presence_theme_and_attachments_work_through_the_cli() {
 }
 
 #[test]
-fn member_profiles_and_direct_messages_work_through_the_cli() {
+fn member_profiles_work_through_the_cli() {
     let _guard = serial();
-    let mut pair = connect_pair("e2e-profiles-dms");
+    let mut pair = connect_pair("e2e-profiles");
     let a_author = pair.a.author_id();
     let b_author = pair.b.author_id();
     let a_short = &a_author[..8];
@@ -1462,9 +1487,15 @@ fn member_profiles_and_direct_messages_work_through_the_cli() {
         NET,
         "peer person",
     );
-    assert!(
-        b_member.contains("name:       bea") && b_member.contains("you:        no"),
-        "A did not render B's profile correctly:\n{b_member}"
+    assert_eq!(
+        labelled(&b_member, "name"),
+        Some("bea"),
+        "A did not render B's name:\n{b_member}"
+    );
+    assert_eq!(
+        labelled(&b_member, "you"),
+        Some("no"),
+        "A rendered B's profile as its own:\n{b_member}"
     );
 
     // --- profile publishing and member lookup ----------------------------
@@ -1493,19 +1524,31 @@ fn member_profiles_and_direct_messages_work_through_the_cli() {
     );
 
     let member = pair.a.ok(&["member", &pair.guild, a_short]);
+    assert_eq!(labelled(&member.stdout, "name"), Some("ada"));
+    assert!(
+        !labelled(&member.stdout, "joined")
+            .unwrap_or_default()
+            .is_empty()
+    );
+    assert!(
+        !labelled(&member.stdout, "messages")
+            .unwrap_or_default()
+            .is_empty()
+    );
+    assert!(
+        !labelled(&member.stdout, "activity")
+            .unwrap_or_default()
+            .is_empty()
+    );
+    assert_eq!(labelled(&member.stdout, "pronouns"), Some("she/her"));
+    assert_eq!(labelled(&member.stdout, "you"), Some("yes"));
     for needle in [
-        "name:       ada",
-        "joined:     ",
-        "messages:   ",
-        "activity:   ",
-        "pronouns:   she/her",
-        "you:        yes",
-        "  terminal person",
-        "  https://example.com",
-        "  https://second.example",
+        "terminal person",
+        "https://example.com",
+        "https://second.example",
     ] {
         assert!(
-            member.stdout.contains(needle),
+            member.stdout.lines().any(|line| line.trim() == needle),
             "member output is missing {needle:?}:\n{}",
             member.describe()
         );
@@ -1519,8 +1562,9 @@ fn member_profiles_and_direct_messages_work_through_the_cli() {
         NET,
         "terminal person",
     );
-    assert!(
-        member.contains("you:        no"),
+    assert_eq!(
+        labelled(&member, "you"),
+        Some("no"),
         "B rendered A's profile as its own:\n{member}"
     );
 
@@ -1531,7 +1575,25 @@ fn member_profiles_and_direct_messages_work_through_the_cli() {
         unknown.describe()
     );
 
-    // --- direct messages --------------------------------------------------
+    pair.a_chat.quit_and_wait();
+    pair.b_chat.quit_and_wait();
+}
+
+#[test]
+fn direct_messages_work_through_the_cli() {
+    let _guard = serial();
+    let mut pair = connect_pair("e2e-direct-messages");
+    let a_author = pair.a.author_id();
+    let b_author = pair.b.author_id();
+    let a_short = &a_author[..8];
+    let b_short = &b_author[..8];
+
+    // A resolves the peer by display name, so B must name itself first; the
+    // positional `profile` form is what announces a joined member's roster
+    // row.
+    pair.b.ok(&["profile", &pair.guild, "bea"]);
+    wait_for_cli(&pair.a, &["member", &pair.guild, b_short], NET, "bea");
+
     let opened = pair.a.ok(&["dm", &pair.guild, "bea"]);
     assert!(
         opened.stdout.contains("opened direct message with"),
