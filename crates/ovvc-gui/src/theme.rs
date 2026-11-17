@@ -292,11 +292,6 @@ pub fn save_preset(preset: Preset) -> Result<()> {
         .map(|_path| ())
 }
 
-/// Where the theme file lives unless `OVVC_THEME` overrides it.
-pub fn default_path() -> Option<PathBuf> {
-    ovvc_theme::default_path()
-}
-
 pub fn theme_path() -> Option<PathBuf> {
     ovvc_theme::theme_path()
 }

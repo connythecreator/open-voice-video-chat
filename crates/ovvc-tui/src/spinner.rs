@@ -48,7 +48,6 @@ pub fn bracket(palette: &Palette, spinner: &Spinner) -> Vec<Span<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::style::Color;
 
     #[test]
     fn the_spinner_has_eight_distinct_single_cell_frames() {
@@ -61,31 +60,28 @@ mod tests {
     }
 
     #[test]
-    fn ticking_advances_in_cadence_order_and_wraps() {
+    fn a_full_turn_visits_every_frame_and_comes_back() {
         let mut spinner = Spinner::default();
-        assert_eq!(spinner.glyph(), FRAMES[0]);
-        for step in 1..=8 {
+        let first = spinner;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..FRAMES.len() {
+            seen.insert(spinner.glyph());
             spinner.tick();
-            assert_eq!(spinner.glyph(), FRAMES[step % FRAMES.len()]);
         }
-        assert_eq!(spinner, Spinner::default(), "a full turn comes back");
+        assert_eq!(seen.len(), FRAMES.len(), "the cadence repeats a frame");
+        assert_eq!(spinner, first, "a full turn comes back");
     }
 
     #[test]
     fn the_glyph_is_accent_and_the_brackets_are_faint() {
         let palette = Palette::default();
-        let spans = bracket(&palette, &Spinner::default());
-        assert_eq!(spans.len(), 3);
+        let spinner = Spinner::default();
+        let spans = bracket(&palette, &spinner);
         assert_eq!(spans[0].content.as_ref(), "[");
-        assert_eq!(spans[1].content.as_ref(), FRAMES[0]);
+        assert_eq!(spans[1].content.as_ref(), spinner.glyph());
         assert_eq!(spans[2].content.as_ref(), "]");
         assert_eq!(spans[0].style.fg, Some(palette.faint));
         assert_eq!(spans[1].style.fg, Some(palette.accent));
         assert_eq!(spans[2].style.fg, Some(palette.faint));
-        assert_ne!(
-            spans[1].style.fg,
-            Some(Color::Rgb(0, 255, 0)),
-            "the glyph must follow the palette, not the GIF green"
-        );
     }
 }

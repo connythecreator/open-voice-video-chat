@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use ovvc_client::{AuthorId, ChannelId, ChannelKind, GuildId, VoiceAudioStats};
 use ovvc_control::{VoiceChange, VoiceMemberState, VoiceSnapshot};
-use ovvc_frontend::{VOICE_CAPACITY, append_marker, member_markers, role_markers};
+use ovvc_frontend::{VOICE_CAPACITY, append_marker, member_markers};
 use ratatui::crossterm::event::KeyCode;
 
 use super::{App, Overlay};
@@ -149,13 +149,48 @@ pub fn parse_voice_command(rest: &str) -> VoiceCommand {
     }
 }
 
+/// A coordinator role a call member can carry. The render pass shows it only
+/// at the expert level, and never has to strip a literal marker back out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoleMarker {
+    Hub,
+    Master,
+    Backup,
+}
+
+impl RoleMarker {
+    const fn label(self) -> &'static str {
+        match self {
+            RoleMarker::Hub => "[hub]",
+            RoleMarker::Master => "[master]",
+            RoleMarker::Backup => "[backup]",
+        }
+    }
+}
+
 /// One line of the call roster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RosterRow {
     pub author: AuthorId,
+    /// Speaking, mute, deaf and push-to-talk markers, which every level shows.
     pub markers: String,
-    pub master: bool,
+    /// Coordinator roles, ordered hub/master then backup.
+    pub roles: Vec<RoleMarker>,
     pub speaking: bool,
+}
+
+impl RosterRow {
+    /// The bracketed markers for this row. Coordinator roles are expert detail;
+    /// the state markers are always shown.
+    pub fn markers(&self, show_roles: bool) -> String {
+        let mut markers = self.markers.clone();
+        if show_roles {
+            for role in &self.roles {
+                append_marker(&mut markers, role.label());
+            }
+        }
+        markers
+    }
 }
 
 /// The roster for the selected voice channel.
@@ -201,21 +236,19 @@ pub fn roster_entries(snapshot: &VoiceSnapshot) -> Vec<RosterRow> {
         .members
         .iter()
         .map(|member| {
-            let mut markers = member_markers(member.state);
-            let is_hub = snapshot.hub == Some(member.author);
-            let is_master = snapshot.master == Some(member.author);
-            for marker in role_markers(
-                snapshot.hub,
-                snapshot.master,
-                snapshot.backup,
-                member.author,
-            ) {
-                append_marker(&mut markers, marker);
+            let mut roles = Vec::new();
+            if snapshot.hub == Some(member.author) {
+                roles.push(RoleMarker::Hub);
+            } else if snapshot.master == Some(member.author) {
+                roles.push(RoleMarker::Master);
+            }
+            if snapshot.backup == Some(member.author) {
+                roles.push(RoleMarker::Backup);
             }
             RosterRow {
                 author: member.author,
-                markers,
-                master: is_hub || is_master,
+                markers: member_markers(member.state),
+                roles,
                 speaking: member.state.speaking,
             }
         })
@@ -922,12 +955,14 @@ mod tests {
         let rows = roster_entries(&snapshot);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].author, author(1));
-        assert_eq!(rows[0].markers, "[spk] [hub]");
-        assert!(rows[0].master);
+        assert_eq!(rows[0].markers(false), "[spk]");
+        assert_eq!(rows[0].markers(true), "[spk] [hub]");
+        assert_eq!(rows[0].roles, [RoleMarker::Hub]);
         assert!(rows[0].speaking);
         assert_eq!(rows[1].author, author(2));
-        assert_eq!(rows[1].markers, "[mute] [backup]");
-        assert!(!rows[1].master);
+        assert_eq!(rows[1].markers(false), "[mute]");
+        assert_eq!(rows[1].markers(true), "[mute] [backup]");
+        assert_eq!(rows[1].roles, [RoleMarker::Backup]);
         assert!(!rows[1].speaking);
     }
 

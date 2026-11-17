@@ -12,11 +12,12 @@ use ovvc_core::{ChannelId, EventId, GuildId};
 use ovvc_ipc::{NetworkOptionsDto, Op};
 
 use crate::bridge::Bridge;
-use crate::state::{
-    Action, AppState, RequestTag, WizardCommune, WizardStep, address_problem, parse_addresses,
-};
 #[cfg(test)]
-use crate::state::{Message, StagedAttachment};
+use crate::state::StagedAttachment;
+use crate::state::{
+    Action, AppState, Message, RequestTag, WizardCommune, WizardStep, address_problem,
+    parse_addresses,
+};
 use crate::theme;
 use crate::ui;
 
@@ -305,7 +306,13 @@ impl App {
 
     fn frame(&mut self, root: &mut egui::Ui) {
         for message in self.bridge.poll() {
-            self.state.apply_message(message);
+            match message {
+                // A dropped event means the view may have missed a message or
+                // a control change, so ask for both again rather than leaving
+                // the window stale until the next reconnect.
+                Message::Resync => self.resync(),
+                other => self.state.apply_message(other),
+            }
         }
         if self.state.connected && !self.was_connected {
             // A fresh daemon connection may have new guilds or a new identity.
@@ -318,7 +325,6 @@ impl App {
         self.was_connected = self.state.connected;
 
         self.expire_notice();
-        self.sync_requests();
         self.sync_push_to_talk(root.ctx());
 
         let mut actions = Vec::new();
@@ -326,7 +332,21 @@ impl App {
         for action in actions {
             self.handle_action(action);
         }
+        // The request pass runs after the actions so a click that changes the
+        // selection is serviced from that state, not from a flag written at the
+        // call site. Order between drawing and requesting no longer matters.
+        self.sync_requests();
         self.sync_typing();
+    }
+
+    /// Forget what has been requested so the next request pass reloads the
+    /// selected guild's history and control state.
+    fn resync(&mut self) {
+        self.loaded_guild = None;
+        self.requested_history = None;
+        self.requested_control = None;
+        self.requested_policy = None;
+        self.state.members_stale = true;
     }
 
     /// Send a push-to-talk hold transition when the key or the call state
@@ -469,7 +489,7 @@ impl App {
             .map(|conversation| conversation.guild.id)
             .collect();
         for guild_id in dm_guilds {
-            // The selected DM already gets its counts through `load_guild`'s
+            // The selected DM already gets its counts through `enter_guild`'s
             // ordinary UnreadCounts request.
             if Some(guild_id) == self.state.selected_guild {
                 continue;
@@ -512,22 +532,16 @@ impl App {
             );
         }
         if self.loaded_guild != Some(guild_id) {
-            self.loaded_guild = Some(guild_id);
-            // A selection can change twice before this runs (a guild joined and
-            // then switched back), so drop the remembered request and let
-            // `load_guild` ask again rather than leaving the policy tab on "not
-            // loaded yet" with a stale id.
-            self.requested_policy = None;
-            self.load_guild(guild_id);
+            self.enter_guild(guild_id);
         }
         if self.state.members_stale {
             self.state.members_stale = false;
             self.bridge
                 .send(Op::ListMembers { guild_id }, RequestTag::Members(guild_id));
         }
-        // Setup created the first commune. Bring it online on the fixed listen
-        // address and open the invite once the daemon reports a dialable one,
-        // so the next thing the person sees is the code to send a friend.
+        // Setup created the first commune. Bring it online on the configured
+        // listen address and open the invite once the daemon reports a dialable
+        // one, so the next thing the person sees is the code to send a friend.
         if self.first_run_invite {
             if !self.state.invite_code.is_empty() {
                 self.first_run_invite = false;
@@ -653,7 +667,22 @@ impl App {
         }
     }
 
-    fn load_guild(&mut self, guild_id: GuildId) {
+    /// Enter a guild: reset the per-guild view, load the guild and request the
+    /// whole set the selected guild needs. Every entry path goes through here,
+    /// so a new path cannot forget one of the requests.
+    fn enter_guild(&mut self, guild_id: GuildId) {
+        // The daemon keeps a call running until it receives a leave frame, so
+        // hang up before the state layer forgets which call it belonged to.
+        self.leave_voice_call();
+        // A selection can change twice before this runs (a guild joined and
+        // then switched back), so this also drops stale per-guild state.
+        self.state.select_guild(guild_id);
+        self.loaded_guild = Some(guild_id);
+        self.requested_history = None;
+        self.requested_control = None;
+        self.requested_policy = None;
+        self.state.members_stale = false;
+
         // Asking for the connection snapshot here counts as this frame's poll,
         // otherwise the poll block below asks for the same snapshot again in
         // the same frame the guild was first loaded.
@@ -670,19 +699,14 @@ impl App {
             Op::ConnectionState { guild_id },
             RequestTag::Connection(guild_id),
         );
-        if self.requested_policy != Some(guild_id) {
-            self.requested_policy = Some(guild_id);
-            self.bridge.send(
-                Op::Policy { guild_id },
-                RequestTag::Policy(guild_id),
-            );
-        }
+        self.requested_policy = Some(guild_id);
+        self.bridge
+            .send(Op::Policy { guild_id }, RequestTag::Policy(guild_id));
     }
 
     fn request_history(&mut self, guild_id: GuildId, channel_id: ChannelId) {
-        // Record it here rather than at each call site: a click handled after
-        // `sync_requests` has already run must not leave the flag cleared, or
-        // the next frame's sync sends the same page a second time.
+        // Record that this pair has been asked for, so the next request pass
+        // does not send the same page again.
         self.requested_history = Some((guild_id, channel_id));
         self.bridge.send(
             Op::HistoryBefore {
@@ -759,9 +783,7 @@ impl App {
         address_problem(&self.state.network_listen)
             .or_else(|| address_problem(&self.state.network_dial))
             .or_else(|| single_address_problem(&self.state.network_relay, "relay address"))
-            .or_else(|| {
-                single_address_problem(&self.state.network_public, "public invite address")
-            })
+            .or_else(|| single_address_problem(&self.state.network_public, "public invite address"))
     }
 
     /// Take any guild other than `keep` offline, so only one guild node binds
@@ -777,6 +799,34 @@ impl App {
         self.bridge.send(
             Op::Disconnect { guild_id: online },
             RequestTag::Disconnect(online),
+        );
+    }
+
+    /// Publish the three call flags after the application has written them.
+    /// Before a join there is nothing to publish: the flags are remembered and
+    /// sent with `VoiceJoin`.
+    fn publish_voice_state(&self, guild_id: GuildId, channel_id: ChannelId) {
+        if self.state.voice.channel != Some(channel_id) {
+            return;
+        }
+        let author = self.state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
+        let previous = self.state.voice.local_state(author);
+        let state = self.state.voice.member_state(previous);
+        self.bridge.send(
+            Op::SetVoiceState {
+                guild_id,
+                channel_id,
+                muted: state.muted,
+                deafened: state.deafened,
+                push_to_talk: state.push_to_talk,
+                speaking: state.speaking,
+                video: state.video,
+                screen_share: state.screen_share,
+            },
+            RequestTag::SetVoiceState {
+                guild_id,
+                channel_id,
+            },
         );
     }
 
@@ -828,12 +878,7 @@ impl App {
                 {
                     return;
                 }
-                self.leave_voice_call();
-                self.state.select_guild(guild_id);
-                self.loaded_guild = Some(guild_id);
-                self.requested_history = None;
-                self.requested_control = None;
-                self.load_guild(guild_id);
+                self.enter_guild(guild_id);
             }
             Action::SelectChannel {
                 guild_id,
@@ -848,7 +893,6 @@ impl App {
                     return;
                 }
                 self.state.select_channel(Some(channel_id));
-                self.request_history(guild_id, channel_id);
             }
             Action::OpenSearchHit {
                 guild_id,
@@ -859,14 +903,9 @@ impl App {
                 // going through the same switch as a guild click keeps the
                 // loaded-guild bookkeeping in one shape if it ever can.
                 if self.state.selected_guild != Some(guild_id) {
-                    self.leave_voice_call();
-                    self.state.select_guild(guild_id);
-                    self.loaded_guild = Some(guild_id);
-                    self.requested_control = None;
-                    self.load_guild(guild_id);
+                    self.enter_guild(guild_id);
                 }
                 self.state.open_search_hit(channel_id, event_id);
-                self.request_history(guild_id, channel_id);
             }
             Action::CreateGuild { name } => {
                 // The reply selects the new guild, so hang up the old call now
@@ -874,12 +913,6 @@ impl App {
                 self.leave_voice_call();
                 self.bridge
                     .send(Op::CreateGuild { name }, RequestTag::CreateGuild);
-            }
-            Action::CreateChannel { guild_id, name } => {
-                self.bridge.send(
-                    Op::CreateChannel { guild_id, name },
-                    RequestTag::CreateChannel(guild_id),
-                );
             }
             Action::CreateChannelIn {
                 guild_id,
@@ -988,13 +1021,6 @@ impl App {
                     RequestTag::SetNotificationSettings,
                 );
             }
-            Action::SetGuildMuted { guild_id, muted } => {
-                self.state.set_guild_muted(guild_id, muted);
-                self.bridge.send(
-                    Op::SetGuildMuted { guild_id, muted },
-                    RequestTag::SetNotificationSettings,
-                );
-            }
             Action::FinishWizard => {
                 self.state.wizard_done = true;
                 self.state.wizard_step = None;
@@ -1011,14 +1037,12 @@ impl App {
                             // The first commune is created here rather than
                             // left for the person to find. Once the reply
                             // selects it, sync_requests brings it online on the
-                            // fixed port and opens the invite.
+                            // configured listen address and opens the invite.
                             self.first_run_invite = true;
                             self.first_run_connect_sent = false;
                             self.first_run_invite_sent = false;
-                            self.bridge.send(
-                                Op::CreateGuild { name: commune },
-                                RequestTag::CreateGuild,
-                            );
+                            self.bridge
+                                .send(Op::CreateGuild { name: commune }, RequestTag::CreateGuild);
                         }
                     }
                     WizardCommune::Join => {
@@ -1077,7 +1101,6 @@ impl App {
                 );
             }
             Action::SendRichMessage {
-                send_id,
                 guild_id,
                 channel_id,
                 body,
@@ -1085,6 +1108,15 @@ impl App {
                 mentions,
                 attachments,
             } => {
+                // The send id and the in-flight copy belong to the application,
+                // not the composer, so every constructor of this action gets
+                // the same bookkeeping and two sends cannot clear each other's
+                // chips.
+                let send_id = self.state.next_send_id;
+                self.state.next_send_id = self.state.next_send_id.wrapping_add(1);
+                self.state
+                    .pending_attachments
+                    .insert(send_id, attachments.clone());
                 self.bridge.send_rich(
                     guild_id,
                     channel_id,
@@ -1167,23 +1199,6 @@ impl App {
                 };
                 self.bridge.send(op, RequestTag::Reaction);
             }
-            Action::MarkRead {
-                guild_id,
-                channel_id,
-                event_id,
-            } => {
-                self.marked_read.insert(channel_id, event_id);
-                self.state.unread.insert(channel_id, 0);
-                self.state.mark_dm_read(guild_id);
-                self.bridge.send(
-                    Op::MarkRead {
-                        guild_id,
-                        channel_id,
-                        event_id,
-                    },
-                    RequestTag::MarkRead,
-                );
-            }
             Action::Search { guild_id, query } => {
                 self.state.searching = true;
                 self.state.searched_query = Some(query.clone());
@@ -1218,23 +1233,6 @@ impl App {
                         guild_id,
                         channel_id,
                         cursor: Some(cursor),
-                    },
-                );
-            }
-            Action::JoinControl {
-                guild_id,
-                session_id,
-                display_name,
-            } => {
-                self.bridge.send(
-                    Op::ControlJoin {
-                        guild_id,
-                        session_id,
-                        display_name,
-                    },
-                    RequestTag::JoinControl {
-                        guild_id,
-                        session_id,
                     },
                 );
             }
@@ -1306,28 +1304,14 @@ impl App {
                 self.state.voice.muted = muted;
                 self.state.voice.deafened = deafened;
                 self.state.voice.push_to_talk = push_to_talk;
-                // Before a join there is nothing to publish: the flags are
-                // remembered and sent with `VoiceJoin`.
-                if self.state.voice.channel == Some(channel_id) {
-                    let author = self.state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
-                    let previous = self.state.voice.local_state(author);
-                    let state = self.state.voice.member_state(previous);
-                    self.bridge.send(
-                        Op::SetVoiceState {
-                            guild_id,
-                            channel_id,
-                            muted: state.muted,
-                            deafened: state.deafened,
-                            push_to_talk: state.push_to_talk,
-                            speaking: state.speaking,
-                            video: state.video,
-                            screen_share: state.screen_share,
-                        },
-                        RequestTag::SetVoiceState {
-                            guild_id,
-                            channel_id,
-                        },
-                    );
+                self.publish_voice_state(guild_id, channel_id);
+            }
+            Action::SetPushToTalk(push_to_talk) => {
+                self.state.voice.push_to_talk = push_to_talk;
+                if let (Some(guild_id), Some(channel_id)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.publish_voice_state(guild_id, channel_id);
                 }
             }
             Action::SetDisplayName {
@@ -1416,10 +1400,6 @@ impl App {
                     },
                     RequestTag::JoinGuild,
                 );
-            }
-            Action::RefreshMembers(guild_id) => {
-                self.bridge
-                    .send(Op::ListMembers { guild_id }, RequestTag::Members(guild_id));
             }
             Action::Connect { guild_id } => {
                 if let Some(problem) = self.network_address_problem() {

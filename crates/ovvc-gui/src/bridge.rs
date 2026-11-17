@@ -210,7 +210,13 @@ async fn supervisor(
                         let _ = messages.send(Message::Event(event));
                         ctx.request_repaint();
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Events were dropped, so the view cannot trust its
+                        // incremental state. Ask the application to request the
+                        // guild's history and control snapshot again.
+                        let _ = messages.send(Message::Resync);
+                        ctx.request_repaint();
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }

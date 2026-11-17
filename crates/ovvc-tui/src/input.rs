@@ -115,7 +115,12 @@ mod tests {
     use super::Input;
 
     fn plain_line(input: &Input) -> String {
-        input.line().spans.iter().map(|span| span.content.as_ref()).collect()
+        input
+            .line()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
     }
 
     #[test]
