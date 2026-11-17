@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use toml::map::Entry;
 use toml::{Table, Value};
 
-use crate::config::{Config, DEFAULT_PROFILE, valid_profile_name};
+use crate::config::{CONFIG_VERSION, Config, DEFAULT_PROFILE, valid_profile_name};
 use crate::error::{ConfigError, Result};
 
 /// The deepest `extends` chain the loader accepts.
@@ -25,6 +25,23 @@ use crate::error::{ConfigError, Result};
 /// A chain this long is already pathological; the cap exists so a runaway or
 /// hostile chain returns an error instead of exhausting the stack.
 const MAX_PROFILE_DEPTH: usize = 32;
+
+/// The per-user configuration directory.
+///
+/// `OVVC_CONFIG_DIR` wins over the platform configuration directory so a
+/// portable install or a test harness can keep everything in one place. An
+/// empty value is ignored, so an exported-but-blank variable behaves like an
+/// unset one. The theme crate uses this same resolver, which keeps
+/// `config.toml` and `theme.toml` in one directory.
+pub fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("OVVC_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            directories::ProjectDirs::from("org", "ovvc", "ovvc")
+                .map(|project| project.config_dir().to_path_buf())
+        })
+}
 
 /// Where the system, user and profile files live.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,14 +59,7 @@ impl ConfigPaths {
     /// `OVVC_CONFIG_DIR` wins over the platform configuration directory so a
     /// portable install or a test harness can keep everything in one place.
     pub fn discover() -> Result<Self> {
-        let config_dir = std::env::var_os("OVVC_CONFIG_DIR")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                directories::ProjectDirs::from("org", "ovvc", "ovvc")
-                    .map(|project| project.config_dir().to_path_buf())
-            })
-            .ok_or(ConfigError::NoConfigDir)?;
+        let config_dir = config_dir().ok_or(ConfigError::NoConfigDir)?;
 
         let system = std::env::var_os("OVVC_SYSTEM_CONFIG")
             .filter(|path| !path.is_empty())
@@ -573,10 +583,12 @@ fn migrate(raw: &mut Value) -> Result<()> {
     // a version 1 document from the media keys too, otherwise a partial v1
     // file that names only `max_bitrate_kbps` never reaches the migration.
     match raw.get("version") {
-        None | Some(Value::Integer(1)) | Some(Value::Integer(2)) => {}
-        Some(Value::Integer(version)) if *version > 2 => {
+        None => {}
+        Some(Value::Integer(version)) if *version == 1 || *version == i64::from(CONFIG_VERSION) => {
+        }
+        Some(Value::Integer(version)) if *version > i64::from(CONFIG_VERSION) => {
             return Err(ConfigError::Invalid(format!(
-                "version: {version} is newer than the supported version 2"
+                "version: {version} is newer than the supported version {CONFIG_VERSION}"
             )));
         }
         Some(Value::Integer(version)) => {
@@ -597,10 +609,11 @@ fn migrate(raw: &mut Value) -> Result<()> {
         .and_then(|media| media.get("version"))
         .and_then(Value::as_integer);
     if let Some(version) = media_version
-        && version > 2
+        && version > i64::from(ovvc_core::POLICY_VERSION)
     {
         return Err(ConfigError::Invalid(format!(
-            "policy.media.version: {version} is newer than the supported version 2"
+            "policy.media.version: {version} is newer than the supported version {}",
+            ovvc_core::POLICY_VERSION
         )));
     }
     let legacy_media = raw
@@ -614,7 +627,7 @@ fn migrate(raw: &mut Value) -> Result<()> {
     if is_v1 {
         migrate_v1_media(raw);
     }
-    set_key(raw, &["version"], Value::Integer(2));
+    set_key(raw, &["version"], Value::Integer(i64::from(CONFIG_VERSION)));
     Ok(())
 }
 

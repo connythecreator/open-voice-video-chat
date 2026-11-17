@@ -109,15 +109,10 @@ impl Default for Palette {
 
 impl Palette {
     pub fn author_color(&self, seed: &[u8]) -> Color32 {
-        let mut hash = 0x811c_9dc5u32;
-        for byte in seed {
-            hash ^= u32::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0193);
-        }
         if self.authors.is_empty() {
             return self.text;
         }
-        self.authors[(hash as usize) % self.authors.len()]
+        self.authors[(ovvc_theme::author_hash(seed) as usize) % self.authors.len()]
     }
 
     pub fn presence_color(&self, status: ovvc_control::PresenceStatus) -> Color32 {
@@ -308,64 +303,15 @@ pub fn theme_path() -> Option<PathBuf> {
 
 /// Load the configured theme, falling back to the built-in palette on any
 /// problem. The GUI must still start when the file is missing or malformed.
-pub fn load() -> Palette {
-    let Some(path) = theme_path() else {
-        return Palette::default();
-    };
-    match load_from(&path) {
-        Ok(Some(palette)) => palette,
-        Ok(None) => Palette::default(),
-        Err(error) => {
-            eprintln!("ovvc-gui: {error:#} (using the built-in theme)");
-            Palette::default()
-        }
-    }
-}
-
-/// Parse a preset name, reporting an unknown one but still allowing the
-/// caller to fall back to the legacy `theme.toml` path.
-fn configured_preset(client: Option<&ovvc_config::ClientConfig>) -> Option<Preset> {
-    let name = client?.theme.as_deref()?;
-    match Preset::from_name(name) {
-        Some(preset) => Some(preset),
-        None => {
-            eprintln!("ovvc-gui: unknown client.theme {name:?} (using theme.toml or the built-in theme)");
-            None
-        }
-    }
-}
-
-/// Load the client theme named by the layered configuration.
-///
-/// `client.theme_file` is layered on top of `client.theme`, and a missing or
-/// broken file falls back to the configured preset rather than silently using
-/// the legacy `theme.toml`. With neither key set the `theme.toml`/`OVVC_THEME`
-/// path applies, matching the terminal frontend.
 pub fn load_configured(client: Option<&ovvc_config::ClientConfig>) -> Palette {
-    let preset = configured_preset(client);
-    if let Some(path) = client.and_then(|client| client.theme_file.as_deref()) {
-        let base = preset.map(|preset| preset.theme()).unwrap_or_default();
-        match ovvc_theme::load_from_over(path, base) {
-            Ok(Some(theme)) => return Palette::from(&theme),
-            Ok(None) => {
-                eprintln!(
-                    "ovvc-gui: client.theme_file {} does not exist (using the configured fallback)",
-                    path.display()
-                );
-            }
-            Err(error) => {
-                eprintln!("ovvc-gui: client.theme_file: {error:#} (using the configured fallback)");
-            }
-        }
-        if let Some(preset) = preset {
-            return Palette::from(&preset.theme());
-        }
-        return load();
-    }
-    if let Some(preset) = preset {
-        return Palette::from(&preset.theme());
-    }
-    load()
+    let theme = ovvc_theme::load_configured(
+        ovvc_theme::ThemeConfig {
+            preset_name: client.and_then(|client| client.theme.as_deref()),
+            theme_file: client.and_then(|client| client.theme_file.as_deref()),
+        },
+        |message| eprintln!("ovvc-gui: {message}"),
+    );
+    Palette::from(&theme)
 }
 
 /// A missing file returns `Ok(None)`; anything else that goes wrong is an
@@ -374,15 +320,6 @@ pub fn load_from(path: &Path) -> Result<Option<Palette>> {
     ovvc_theme::load_from(path)
         .with_context(|| format!("loading {}", path.display()))
         .map(|theme| theme.map(|theme| Palette::from(&theme)))
-}
-
-pub fn presence_glyph(status: ovvc_control::PresenceStatus) -> &'static str {
-    match status {
-        ovvc_control::PresenceStatus::Online => "*",
-        ovvc_control::PresenceStatus::Away => "~",
-        ovvc_control::PresenceStatus::DoNotDisturb => "!",
-        ovvc_control::PresenceStatus::Offline => "-",
-    }
 }
 
 #[cfg(test)]

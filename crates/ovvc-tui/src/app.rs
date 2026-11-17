@@ -14,6 +14,7 @@ use ovvc_client::{
     peer_id_for_author,
 };
 use ovvc_control::{ControlKind, PresenceStatus};
+use ovvc_frontend::{Presence, parse_minute};
 use ovvc_ipc::PolicyView;
 use ovvc_remote::Frontend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -48,77 +49,8 @@ pub enum Screen {
     Diagnostics,
 }
 
-/// The global detail level, shared with the GUI through the same config file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum DetailLevel {
-    #[default]
-    Simple,
-    Advanced,
-    Expert,
-}
-
-impl DetailLevel {
-    pub const ALL: [DetailLevel; 3] = [
-        DetailLevel::Simple,
-        DetailLevel::Advanced,
-        DetailLevel::Expert,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            DetailLevel::Simple => "simple",
-            DetailLevel::Advanced => "advanced",
-            DetailLevel::Expert => "expert",
-        }
-    }
-
-    pub const fn index(self) -> usize {
-        match self {
-            DetailLevel::Simple => 0,
-            DetailLevel::Advanced => 1,
-            DetailLevel::Expert => 2,
-        }
-    }
-
-    pub const fn from_index(index: usize) -> Self {
-        match index {
-            0 => DetailLevel::Simple,
-            1 => DetailLevel::Advanced,
-            _ => DetailLevel::Expert,
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "simple" => Some(DetailLevel::Simple),
-            "advanced" => Some(DetailLevel::Advanced),
-            "expert" => Some(DetailLevel::Expert),
-            _ => None,
-        }
-    }
-
-    pub fn path() -> Option<std::path::PathBuf> {
-        directories::ProjectDirs::from("org", "ovvc", "ovvc")
-            .map(|dirs| dirs.config_dir().join("detail-level"))
-    }
-
-    pub fn load() -> Self {
-        Self::path()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| Self::parse(&text))
-            .unwrap_or_default()
-    }
-
-    pub fn save(self) -> std::io::Result<()> {
-        let Some(path) = Self::path() else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, format!("{}\n", self.label()))
-    }
-}
+/// The global detail level, shared with the GUI through `ovvc-frontend`.
+pub use ovvc_frontend::DetailLevel;
 
 /// The four full-page settings tabs. The order matches the design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1205,8 +1137,7 @@ impl App {
                     .iter()
                     .position(|tab| *tab == self.settings_tab)
                     .unwrap_or(0);
-                self.settings_tab =
-                    SettingsTab::ALL[(current + 1).min(SettingsTab::ALL.len() - 1)];
+                self.settings_tab = SettingsTab::ALL[(current + 1).min(SettingsTab::ALL.len() - 1)];
             }
             KeyCode::Char('[') => {
                 let index = self.detail_level.index().saturating_sub(1);
@@ -2078,7 +2009,7 @@ impl App {
                                 index + 1,
                                 channel,
                                 crate::ui::display_name(self, hit.event.body.author),
-                                crate::ui::elide(&ovvc_core::markdown::plain(&hit.body), 64)
+                                ovvc_frontend::elide(&ovvc_core::markdown::plain(&hit.body), 64)
                             ));
                         }
                         if body.is_empty() {
@@ -2124,7 +2055,7 @@ impl App {
                 }
             }
             "presence" => {
-                let Some(status) = presence_from_name(rest) else {
+                let Some(status) = Presence::parse(rest).map(Presence::status) else {
                     self.status = "usage: /presence <online|away|dnd|offline>".to_string();
                     return;
                 };
@@ -3447,39 +3378,13 @@ fn channel_kind_of(channels: &[ChannelView], channel_id: ChannelId) -> ChannelKi
         .unwrap_or_default()
 }
 
-fn presence_from_name(name: &str) -> Option<PresenceStatus> {
-    match name.trim().to_lowercase().as_str() {
-        "online" => Some(PresenceStatus::Online),
-        "away" => Some(PresenceStatus::Away),
-        "dnd" | "busy" | "do-not-disturb" => Some(PresenceStatus::DoNotDisturb),
-        "offline" | "invisible" => Some(PresenceStatus::Offline),
-        _ => None,
-    }
-}
-
-fn presence_name(status: PresenceStatus) -> &'static str {
-    match status {
-        PresenceStatus::Online => "online",
-        PresenceStatus::Away => "away",
-        PresenceStatus::DoNotDisturb => "dnd",
-        PresenceStatus::Offline => "offline",
-    }
-}
-
-fn on_off(value: bool) -> &'static str {
-    if value { "on" } else { "off" }
-}
-
 /// The policy overlay body: one row per axis with the raised marker.
 fn policy_lines(view: &PolicyView) -> Vec<String> {
-    let guild = &view.guild;
-    let floor = &view.client_floor;
-    let effective = &view.effective;
     let mut lines = vec![
         format!(
             "commune policy (read-only): {} ({})",
-            guild.profile.name(),
-            guild.topology.name()
+            view.guild.profile.name(),
+            view.guild.topology.name()
         ),
         String::new(),
         format!(
@@ -3487,80 +3392,14 @@ fn policy_lines(view: &PolicyView) -> Vec<String> {
             "axis", "guild", "client floor", "effective", "raised"
         ),
     ];
-    let rows = [
-        (
-            "discovery",
-            format!("{:?}", guild.discovery),
-            floor
-                .discovery
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.discovery),
-        ),
-        (
-            "transport",
-            format!("{:?}", guild.transport),
-            floor
-                .transport
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.transport),
-        ),
-        (
-            "padding",
-            format!("{:?}", guild.padding),
-            floor
-                .padding
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.padding),
-        ),
-        (
-            "author_identity",
-            format!("{:?}", guild.author_identity),
-            floor
-                .author_identity
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.author_identity),
-        ),
-        (
-            "timestamps",
-            format!("{:?}", guild.timestamps),
-            floor
-                .timestamps
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.timestamps),
-        ),
-        (
-            "hardware_keys",
-            format!("{:?}", guild.hardware_keys),
-            floor
-                .hardware_keys
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.hardware_keys),
-        ),
-        (
-            "plugins",
-            format!("{:?}", guild.plugins),
-            floor
-                .plugins
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.plugins),
-        ),
-    ];
-    for (axis, published, client, effective) in rows {
-        let raised = if view.raised_by_client.iter().any(|name| name == axis) {
-            "*"
-        } else {
-            ""
-        };
+    for row in ovvc_frontend::policy_axis_rows(view) {
         lines.push(format!(
             "{:<16} {:<21} {:<21} {:<21} {}",
-            axis, published, client, effective, raised
+            row.axis,
+            row.guild,
+            row.client_floor,
+            row.effective,
+            if row.raised { "*" } else { "" }
         ));
     }
     lines.push(String::new());
@@ -3581,17 +3420,6 @@ fn toggle_id<T: PartialEq + Copy>(list: &mut Vec<T>, id: T, mute: bool) {
     } else {
         list.retain(|item| *item != id);
     }
-}
-
-fn format_minute(minute: u16) -> String {
-    format!("{:02}:{:02}", minute / 60, minute % 60)
-}
-
-fn parse_minute(text: &str) -> Option<u16> {
-    let (hours, minutes) = text.trim().split_once(':')?;
-    let hours: u16 = hours.trim().parse().ok()?;
-    let minutes: u16 = minutes.trim().parse().ok()?;
-    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
 }
 
 fn is_dialable(address: &str) -> bool {

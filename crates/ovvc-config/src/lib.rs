@@ -25,6 +25,6 @@ pub use config::{
 };
 pub use error::{ConfigError, Result};
 pub use load::{
-    ConfigLayer, ConfigPaths, ConfigSource, LoadedConfig, Overrides, init, load,
+    ConfigLayer, ConfigPaths, ConfigSource, LoadedConfig, Overrides, config_dir, init, load,
     system_dropin_files,
 };
