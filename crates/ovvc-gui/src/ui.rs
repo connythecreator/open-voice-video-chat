@@ -2049,6 +2049,11 @@ fn message_control_band(
             ui.ctx().copy_text(message.event_id.to_string());
             ui.close();
         }
+        if !message.deleted && ui.button("[ copy text ]").clicked() {
+            // Copy the message as it was written, before Markdown rendering.
+            ui.ctx().copy_text(message.body.clone());
+            ui.close();
+        }
     });
 }
 

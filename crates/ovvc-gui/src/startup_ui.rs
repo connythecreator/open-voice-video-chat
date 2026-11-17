@@ -55,11 +55,10 @@ pub fn draw(
             }
 
             ui.add_space(4.0);
-            let stage_top = if phase == Phase::Failure { 138.0 } else { 92.0 };
             ui.scope_builder(
                 UiBuilder::new()
                     .max_rect(Rect::from_min_size(
-                        pos2(full.min.x + 16.0, full.min.y + stage_top),
+                        pos2(full.min.x + 16.0, full.min.y + stage_top(phase)),
                         vec2(width - 32.0, 80.0),
                     ))
                     .layout(Layout::top_down(Align::Min)),
@@ -72,14 +71,8 @@ pub fn draw(
             );
 
             if startup.details_open() {
-                let log_top = if phase == Phase::Failure {
-                    230.0
-                } else {
-                    184.0
-                };
-                let top = full.min.y + log_top;
-                let bottom = full.min.y + height - 48.0;
-                let pane_height = (bottom - top).max(80.0);
+                let pane_height = log_height(height, phase);
+                let top = full.min.y + log_top(phase);
                 ui.scope_builder(
                     UiBuilder::new()
                         .max_rect(Rect::from_min_size(
@@ -108,6 +101,27 @@ pub fn draw(
             );
         },
     );
+}
+
+/// The top of the stage list for the current phase. The failure header is
+/// taller than the progress header, so it pushes the stages down.
+pub fn stage_top(phase: Phase) -> f32 {
+    if phase == Phase::Failure { 138.0 } else { 92.0 }
+}
+
+/// The top of the expanded log pane.
+pub fn log_top(phase: Phase) -> f32 {
+    if phase == Phase::Failure {
+        230.0
+    } else {
+        184.0
+    }
+}
+
+/// The scroll-area height that leaves the log pane's 12px frame margins and
+/// the footer band free. This is the inner height `log_pane` is given.
+pub fn log_height(height: f32, phase: Phase) -> f32 {
+    (height - 40.0 - log_top(phase) - 24.0).max(56.0)
 }
 
 fn draw_strip(ui: &mut egui::Ui, full: Rect, startup: &Startup, t: &theme::Palette) {
@@ -147,10 +161,12 @@ fn draw_progress_header(
     t: &theme::Palette,
 ) {
     let (title, action) = if phase == Phase::Slow {
-        (
-            "still syncing",
-            "commune sync is taking longer than usual".to_string(),
-        )
+        let slow = if matches!(startup.stage(Stage::Dms), StageState::Active) {
+            "direct message sync is taking longer than usual"
+        } else {
+            "commune sync is taking longer than usual"
+        };
+        ("still syncing", slow.to_string())
     } else {
         ("starting up", current_action(startup, state))
     };
@@ -205,11 +221,6 @@ fn draw_failure_header(
     ui.horizontal(|ui| {
         ui.add_space(16.0);
         ui.label(RichText::new(class).size(10.0).strong().color(t.yellow));
-    });
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        ui.label(RichText::new(&failure.message).size(10.0).color(t.text));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(16.0);
             let label = if startup.details_open() {
@@ -221,6 +232,20 @@ fn draw_failure_header(
                 actions.push(StartupAction::ToggleDetails);
             }
         });
+    });
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        ui.allocate_ui_with_layout(
+            vec2(width - 32.0, 28.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(&failure.message).size(10.0).color(t.text))
+                        .wrap(),
+                );
+            },
+        );
     });
 }
 
@@ -320,7 +345,12 @@ fn draw_footer(
                 }
             }
             Phase::Slow => {
-                if widgets::bracket_button(ui, "details", t).clicked() {
+                let details = if startup.details_open() {
+                    "hide details"
+                } else {
+                    "details"
+                };
+                if widgets::bracket_button(ui, details, t).clicked() {
                     actions.push(StartupAction::ToggleDetails);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -387,5 +417,34 @@ fn failure_title(failure: &Failure) -> &'static str {
         Stage::Plugins => "could not load plugins",
         Stage::Commune => "could not reach the commune",
         Stage::Dms => "could not sync direct messages",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_pane_fits_between_the_stage_rule_and_the_footer() {
+        for (height, phase) in [
+            (448.0, Phase::Loading),
+            (474.0, Phase::Slow),
+            (500.0, Phase::Failure),
+        ] {
+            let top = log_top(phase);
+            let pane = log_height(height, phase);
+            assert!(
+                top + pane + 24.0 <= height - 40.0,
+                "{phase:?} at {height}: pane ends at {} past the footer at {}",
+                top + pane + 24.0,
+                height - 40.0
+            );
+        }
+    }
+
+    #[test]
+    fn the_failure_stages_sit_below_the_failure_header() {
+        assert!(stage_top(Phase::Failure) > 102.0);
+        assert!(stage_top(Phase::Failure) > stage_top(Phase::Loading));
     }
 }

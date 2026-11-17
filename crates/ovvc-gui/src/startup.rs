@@ -152,6 +152,10 @@ pub struct Startup {
     dm_list: bool,
     dm_guilds: Vec<GuildId>,
     dm_unread: HashSet<GuildId>,
+    /// Every guild whose unread counts have arrived, even before the direct
+    /// conversation list names it. The selected guild's ordinary `Unread`
+    /// reply can land before `DirectMessages`.
+    unread_seen: HashSet<GuildId>,
     dm_unread_logged: bool,
     /// Set by the settings stage; kept so a retry can re-evaluate plugins.
     settings_ready: bool,
@@ -183,6 +187,7 @@ impl Startup {
             dm_list: false,
             dm_guilds: Vec::new(),
             dm_unread: HashSet::new(),
+            unread_seen: HashSet::new(),
             dm_unread_logged: false,
             settings_ready: true,
         };
@@ -327,6 +332,22 @@ impl Startup {
             Message::DaemonState(state) => {
                 if state.connected {
                     self.log_ok("commune", "daemon connected");
+                } else if state.terminal && self.failure.is_none() {
+                    // A rejected handshake or protocol mismatch will not fix
+                    // itself. Do not spend the whole timeout pretending to
+                    // sync, and do not offer open offline for a refusal.
+                    if let Some(error) = &state.last_error {
+                        self.log_error("commune", error);
+                    }
+                    self.fail(
+                        Failure {
+                            class: ErrorClass::Operational,
+                            message: "the daemon refused this client, restart it".to_string(),
+                            stage: Stage::Commune,
+                            log_path: None,
+                        },
+                        now,
+                    );
                 } else if let Some(error) = &state.last_error {
                     self.log_warn("commune", error);
                 }
@@ -360,7 +381,7 @@ impl Startup {
                 self.identity = true;
                 self.log_ok("commune", "identity ready");
             }
-            (RequestTag::Identity, Err(error)) => self.reply_error(Stage::Settings, error, now),
+            (RequestTag::Identity, Err(error)) => self.reply_error(Stage::Commune, error, now),
             (RequestTag::Guilds, Ok(Reply::Guilds(guilds))) => {
                 self.guild_count = Some(guilds.len());
                 if guilds.is_empty() {
@@ -402,6 +423,17 @@ impl Startup {
                     .iter()
                     .map(|conversation| conversation.guild.id)
                     .collect();
+                // A selected DM's ordinary unread reply may have arrived
+                // before this list, when its guild id was not yet known.
+                let already_seen: Vec<GuildId> = self
+                    .dm_guilds
+                    .iter()
+                    .copied()
+                    .filter(|id| self.unread_seen.contains(id))
+                    .collect();
+                for id in already_seen {
+                    self.dm_unread.insert(id);
+                }
                 self.log_ok(
                     "dms",
                     &format!("direct conversations: {}", conversations.len()),
@@ -410,12 +442,20 @@ impl Startup {
             (RequestTag::DirectMessages, Err(error)) => self.reply_error(Stage::Dms, error, now),
             (RequestTag::DmUnread(guild_id), Ok(Reply::Unread(_)))
             | (RequestTag::Unread(guild_id), Ok(Reply::Unread(_))) => {
+                self.unread_seen.insert(*guild_id);
                 if self.dm_guilds.iter().any(|id| id == guild_id) {
                     self.dm_unread.insert(*guild_id);
                 }
             }
-            (RequestTag::DmUnread(_), Err(error)) | (RequestTag::Unread(_), Err(error)) => {
-                self.reply_error(Stage::Dms, error, now);
+            (RequestTag::DmUnread(_), Err(error)) => self.reply_error(Stage::Dms, error, now),
+            (RequestTag::Unread(guild_id), Err(error)) => {
+                // The selected commune's unread counts are not part of the
+                // commune gate. Only a DM unread failure belongs to DMs.
+                if self.dm_guilds.iter().any(|id| id == guild_id) {
+                    self.reply_error(Stage::Dms, error, now);
+                } else {
+                    self.log_warn("commune", &error.message);
+                }
             }
             _ => {}
         }
@@ -541,6 +581,7 @@ impl Startup {
                 self.dm_list = false;
                 self.dm_guilds.clear();
                 self.dm_unread.clear();
+                self.unread_seen.clear();
                 self.dm_unread_logged = false;
                 self.stages[Stage::Dms.index()] = StageState::Active;
                 self.log_info("dms", "retrying the direct message sync");
@@ -581,6 +622,19 @@ impl Startup {
             },
             now,
         );
+    }
+
+    /// Name the daemon log on a bug-class failure. The status reply may arrive
+    /// after the failure, so the app feeds this in when it becomes available.
+    pub fn attach_log_path(&mut self, path: &str) {
+        let Some(failure) = self.failure.as_mut() else {
+            return;
+        };
+        if !failure.class.is_bug() || failure.log_path.is_some() {
+            return;
+        }
+        failure.log_path = Some(path.to_string());
+        self.push_log("startup", &format!("bug, see {path}"), Tone::Error);
     }
 
     pub fn elapsed(&self, now: Instant) -> Duration {
@@ -1075,6 +1129,99 @@ mod tests {
         assert_eq!(startup.desired_size(now), [560.0, 448.0]);
         startup.tick(Progress::default(), now + TIMEOUT);
         assert_eq!(startup.desired_size(now + TIMEOUT), [560.0, 500.0]);
+    }
+
+    #[test]
+    fn a_selected_dm_unread_reply_can_arrive_before_the_dm_list() {
+        let now = Instant::now();
+        let mut startup = Startup::new(Plugins { allowed: 0 }, now);
+        sync_commune(&mut startup, now);
+        startup.tick(connected(), now);
+        let dm_guild = GuildId([3; 32]);
+        // The selected DM's ordinary Unread reply lands before the list.
+        startup.observe(
+            &reply(
+                RequestTag::Unread(dm_guild),
+                Reply::Unread(Default::default()),
+            ),
+            now,
+        );
+        startup.tick(connected(), now);
+        assert_eq!(startup.stage(Stage::Dms), &StageState::Active);
+        startup.observe(
+            &reply(
+                RequestTag::DirectMessages,
+                Reply::DirectMessages(vec![DirectConversation {
+                    guild: GuildMeta {
+                        id: dm_guild,
+                        ..guild()
+                    },
+                    peer: member(),
+                }]),
+            ),
+            now,
+        );
+        startup.tick(connected(), now);
+        assert_eq!(startup.stage(Stage::Dms), &StageState::Done("ready".into()));
+        assert!(startup.gate_ready());
+    }
+
+    #[test]
+    fn a_commune_unread_error_does_not_fail_the_dm_stage() {
+        let now = Instant::now();
+        let mut startup = Startup::new(Plugins { allowed: 0 }, now);
+        sync_commune(&mut startup, now);
+        startup.tick(connected(), now);
+        startup.observe(
+            &failed_reply(RequestTag::Unread(GUILD), ErrorKind::Network),
+            now,
+        );
+        assert!(startup.failure().is_none());
+        assert!(matches!(startup.stage(Stage::Dms), StageState::Active));
+    }
+
+    #[test]
+    fn a_terminal_daemon_refusal_fails_immediately() {
+        let now = Instant::now();
+        let mut startup = Startup::new(Plugins { allowed: 0 }, now);
+        startup.observe(
+            &Message::DaemonState(ovvc_ipc::ConnectionState {
+                terminal: true,
+                connected: false,
+                last_error: Some("protocol mismatch".to_string()),
+                ..Default::default()
+            }),
+            now,
+        );
+        let failure = startup.failure().expect("failure");
+        assert_eq!(failure.class, ErrorClass::Operational);
+        assert!(failure.message.contains("refused"));
+        assert_eq!(startup.phase(now), Phase::Failure);
+        assert!(!startup.can_open(now + TIMEOUT));
+    }
+
+    #[test]
+    fn a_security_failure_cannot_open_offline() {
+        let now = Instant::now();
+        let mut startup = Startup::new(Plugins { allowed: 0 }, now);
+        startup.observe(
+            &failed_reply(RequestTag::Guilds, ErrorKind::InvalidSignature),
+            now,
+        );
+        assert!(!startup.open_offline(now));
+    }
+
+    #[test]
+    fn a_bug_failure_names_the_daemon_log() {
+        let now = Instant::now();
+        let mut startup = Startup::new(Plugins { allowed: 0 }, now);
+        startup.observe(&failed_reply(RequestTag::Guilds, ErrorKind::Internal), now);
+        startup.attach_log_path("/tmp/daemon.log");
+        assert_eq!(
+            startup.failure().expect("failure").log_path.as_deref(),
+            Some("/tmp/daemon.log")
+        );
+        assert!(startup.log_text().contains("/tmp/daemon.log"));
     }
 
     #[test]

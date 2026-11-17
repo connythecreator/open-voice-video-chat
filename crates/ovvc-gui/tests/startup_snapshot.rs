@@ -39,17 +39,22 @@ fn snapshot(name: &str, preview: Preview, size: [f32; 2]) {
     let _guard = SNAPSHOT_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // The kittest UI-state harness wraps the content in a central panel with
+    // an 8px outer margin. Render 16px larger and crop the margin so the
+    // saved image is the real designed surface, not an inset one.
     let mut harness = Harness::builder()
-        .with_size(vec2(size[0], size[1]))
+        .with_size(vec2(size[0] + 16.0, size[1] + 16.0))
         .with_context_setup(ovvc_gui::theme::install)
         .with_max_steps(3)
         .build_ui_state(frame, preview);
     harness.run();
     let image = harness.render().expect("the load surface must render");
+    let cropped =
+        image::imageops::crop_imm(&image, 8, 8, size[0] as u32, size[1] as u32).to_image();
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/design-preview");
     std::fs::create_dir_all(&dir).expect("create the preview directory");
     let path = dir.join(name);
-    image.save(&path).expect("write the preview PNG");
+    cropped.save(&path).expect("write the preview PNG");
     eprintln!("startup preview: {}", path.display());
 }
 
