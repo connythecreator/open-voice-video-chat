@@ -86,6 +86,41 @@ not hide a behavioural change.
 * Keep a public comment accurate. If a private note is referenced, move the
   useful content into `docs/` and remove the private reference.
 
+## Cross-platform changes
+
+Windows is a supported target in progress, so every change is considered
+against it, not only the changes that look platform-specific:
+
+* Keep the Windows cross-check green. It compiles every target without a
+  Windows host:
+
+  ```sh
+  CC_x86_64_pc_windows_msvc=clang-cl \
+  AR_x86_64_pc_windows_msvc=/usr/lib/llvm-21/bin/llvm-lib \
+  cargo check --workspace --all-targets --target x86_64-pc-windows-msvc
+  ```
+
+  `cargo xwin build -p ovvc-daemon -p ovvc-cli --target
+  x86_64-pc-windows-msvc` links real executables for a runtime check, and
+  `cargo xwin test` runs the Windows-gated tests under Wine.
+* Build local IPC on `ovvc_ipc::Endpoint`, `resolve_endpoint` and
+  `require_supported`, not on raw socket paths. A new frontend or spawn path
+  goes through the shared resolver so it cannot drift from the others.
+* Prefer portable code over a `#[cfg]` wall. Gate only what is genuinely
+  platform-specific, such as the DBus tray, the PipeWire and ALSA device
+  paths, and process tests that assert Unix socket or signal semantics, and
+  name the reason and the follow-up in a comment.
+* A platform change needs a test at its layer. Where behaviour differs by
+  target, add a Windows-gated test that can run under Wine, and a
+  host-independent unit test for the decision logic.
+* Do not change the Unix path while adding Windows support. The Unix socket
+  permissions, the peer uid check, socket removal and the discovery record are
+  part of the contract, and a cross-platform change should leave them as they
+  were.
+* When a Windows gap closes or opens, update the platform status in
+  [README.md](README.md) and [docs/ROADMAP.md](docs/ROADMAP.md). Do not claim
+  runtime verification that has not run on a Windows host.
+
 ## Wire format changes
 
 ovvc refuses an incompatible peer at the boundary instead of misreading a
