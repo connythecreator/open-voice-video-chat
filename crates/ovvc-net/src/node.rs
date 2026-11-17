@@ -48,7 +48,11 @@ macro_rules! trace_net {
     };
 }
 
-const PROTOCOL: &str = "/ovvc/1";
+/// Version 2 adds `WireResponse::GuildMismatch`. An older node cannot decode
+/// the variant, so the protocol name changes and the connection fails at
+/// negotiation instead of timing out on a response it cannot read. This node
+/// still understands the old `Error` text from a legacy peer.
+const PROTOCOL: &str = "/ovvc/2";
 const SYNC_BATCH: u32 = 500;
 /// Keep one sync response comfortably below the request-response codec's
 /// response limit (10 MiB) and small enough that a slow page does not stall

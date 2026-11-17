@@ -4060,7 +4060,14 @@ impl Daemon {
             match hub.heartbeat(now) {
                 Ok(outgoing) => {
                     for frame in outgoing {
-                        self.client.broadcast_control(&frame);
+                        if let Err(error) = self.client.broadcast_control(&frame) {
+                            self.log_only(
+                                ErrorClass::Operational,
+                                Some(frame.guild_id),
+                                "control heartbeat",
+                                format!("could not send control heartbeat: {error}"),
+                            );
+                        }
                     }
                 }
                 Err(error) => {
@@ -4122,11 +4129,19 @@ impl Daemon {
             self.emit(event);
         }
         for frame in outcome.outgoing {
-            match frame.kind.rtc_target() {
+            let result = match frame.kind.rtc_target() {
                 // SDP and ICE candidates are addressed to one author and
                 // carry private addresses, so they never go to the guild.
                 Some((_, to)) => self.client.send_control_to(frame.guild_id, to, &frame),
                 None => self.client.broadcast_control(&frame),
+            };
+            if let Err(error) = result {
+                self.log_only(
+                    ErrorClass::Operational,
+                    Some(frame.guild_id),
+                    "control send",
+                    format!("could not send control frame: {error}"),
+                );
             }
         }
     }
