@@ -160,15 +160,34 @@ async fn a_default_build_reports_null_and_a_pipewire_build_reports_auto() {
             "a pipewire build must report live audio: {report:?}"
         );
     } else {
-        assert_eq!(
-            report.audio_backends_compiled,
-            vec!["null".to_string()],
+        let compiled = &report.audio_backends_compiled;
+        assert!(
+            compiled.contains(&"null".to_string()),
+            "a default build must always report the null backend: {report:?}"
+        );
+        assert!(
+            !compiled.contains(&"pipewire".to_string()),
             "a default build must not claim PipeWire: {report:?}"
         );
-        assert_eq!(
-            report.audio_backend_selected, "null",
-            "auto must resolve to the silent null backend and say so"
-        );
+        // The ALSA backend is compiled on Linux and loads libasound at run
+        // time, so a default Linux build reports it without claiming a live
+        // call path.
+        if cfg!(target_os = "linux") {
+            assert!(
+                compiled.contains(&"alsa".to_string()),
+                "the ALSA backend is compiled on Linux: {report:?}"
+            );
+            assert_eq!(
+                report.audio_backend_selected, "auto",
+                "auto is the configured selection, and Linux has a live backend behind it: \
+                 {report:?}"
+            );
+        } else {
+            assert_eq!(
+                report.audio_backend_selected, "null",
+                "without a live backend auto resolves to null and says so"
+            );
+        }
         assert!(
             !report
                 .features
