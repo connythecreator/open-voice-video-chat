@@ -88,30 +88,15 @@ impl RtcConfig {
                 self.audio_bitrate_kbps
             )));
         }
-        for url in &self.ice_servers {
-            validate_ice_url(url)?;
+        if !self.ice_servers.is_empty() {
+            return Err(RtcError::Config(
+                "ice_servers is not supported in this phase: str0m gathers host candidates only, so STUN and TURN are not available".to_string(),
+            ));
         }
-        // `rtc` refuses to build a PeerConnection for a turn:/turns: URL with
-        // empty credentials. Surface that here so a bad configuration fails
-        // when the call starts, not one second later in the reconcile loop.
-        if self.ice_servers.iter().any(|url| is_turn_url(url)) {
-            if self.turn_username.is_empty() || self.turn_credential.is_empty() {
-                return Err(RtcError::Config(
-                    "a turn:/turns: ICE server requires both turn_username and turn_credential"
-                        .to_string(),
-                ));
-            }
-            for (field, value) in [
-                ("turn_username", &self.turn_username),
-                ("turn_credential", &self.turn_credential),
-            ] {
-                if value.len() > MAX_TURN_CREDENTIAL_BYTES {
-                    return Err(RtcError::Config(format!(
-                        "{field} is {} bytes, at most {MAX_TURN_CREDENTIAL_BYTES} are accepted",
-                        value.len()
-                    )));
-                }
-            }
+        if self.force_relay {
+            return Err(RtcError::Config(
+                "force_relay is not supported in this phase: str0m has no TURN client".to_string(),
+            ));
         }
         if !(MIN_NEGOTIATION_TIMEOUT_MS..=MAX_NEGOTIATION_TIMEOUT_MS)
             .contains(&self.negotiation_timeout_ms)
@@ -125,26 +110,6 @@ impl RtcConfig {
     }
 }
 
-fn is_turn_url(url: &str) -> bool {
-    url.starts_with("turn:") || url.starts_with("turns:")
-}
-
-fn validate_ice_url(url: &str) -> Result<()> {
-    let scheme_ok =
-        url.starts_with("stun:") || url.starts_with("turns:") || url.starts_with("turn:");
-    if !scheme_ok {
-        return Err(RtcError::Config(format!(
-            "ICE server URL {url:?} must start with stun:, turns: or turn:"
-        )));
-    }
-    if url.len() > MAX_ICE_URL_BYTES {
-        return Err(RtcError::Config(format!(
-            "ICE server URL {url:?} is {} bytes, at most {MAX_ICE_URL_BYTES} are accepted",
-            url.len()
-        )));
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -202,89 +167,6 @@ mod tests {
     }
 
     #[test]
-    fn ice_urls_must_use_a_supported_scheme() {
-        for url in [
-            "stun:stun.example.org:3478",
-            "turn:turn.example.org:3478",
-            "turns:turn.example.org:5349",
-        ] {
-            let config = RtcConfig {
-                ice_servers: vec![url.to_owned()],
-                turn_username: "alice".to_owned(),
-                turn_credential: "secret".to_owned(),
-                ..RtcConfig::default()
-            };
-            assert!(config.validate().is_ok(), "{url} must be accepted");
-        }
-        for url in [
-            "",
-            "http://example.org",
-            "STUN:stun.example.org",
-            "stun.example.org",
-            "turn",
-        ] {
-            let config = RtcConfig {
-                ice_servers: vec![url.to_owned()],
-                ..RtcConfig::default()
-            };
-            assert!(config.validate().is_err(), "{url} must be rejected");
-        }
-    }
-
-    #[test]
-    fn ice_urls_are_bounded() {
-        let at_limit = format!("stun:{}", "a".repeat(MAX_ICE_URL_BYTES - 5));
-        assert_eq!(at_limit.len(), MAX_ICE_URL_BYTES);
-        let config = RtcConfig {
-            ice_servers: vec![at_limit],
-            ..RtcConfig::default()
-        };
-        assert!(config.validate().is_ok());
-
-        let over_limit = format!("stun:{}", "a".repeat(MAX_ICE_URL_BYTES - 4));
-        assert_eq!(over_limit.len(), MAX_ICE_URL_BYTES + 1);
-        let config = RtcConfig {
-            ice_servers: vec![over_limit],
-            ..RtcConfig::default()
-        };
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn force_relay_is_carried_without_changing_validation() {
-        let config = RtcConfig {
-            force_relay: true,
-            ice_servers: vec!["turn:turn.example.org:3478".to_owned()],
-            turn_username: "alice".to_owned(),
-            turn_credential: "secret".to_owned(),
-            ..RtcConfig::default()
-        };
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn a_turn_server_requires_both_credentials() {
-        for (username, credential) in [("", ""), ("alice", ""), ("", "secret")] {
-            let config = RtcConfig {
-                ice_servers: vec!["turn:turn.example.org:3478".to_owned()],
-                turn_username: username.to_owned(),
-                turn_credential: credential.to_owned(),
-                ..RtcConfig::default()
-            };
-            assert!(
-                config.validate().is_err(),
-                "turn with username {username:?} and credential {credential:?} must be refused"
-            );
-        }
-
-        let config = RtcConfig {
-            ice_servers: vec!["stun:stun.example.org:3478".to_owned()],
-            ..RtcConfig::default()
-        };
-        assert!(config.validate().is_ok(), "STUN alone needs no credentials");
-    }
-
-    #[test]
     fn negotiation_timeout_is_bounded() {
         for timeout in [
             MIN_NEGOTIATION_TIMEOUT_MS,
@@ -309,5 +191,36 @@ mod tests {
             };
             assert!(config.validate().is_err(), "{timeout} ms must be refused");
         }
+    }
+
+    #[test]
+    fn ice_servers_are_rejected_in_the_str0m_phase() {
+        let config = RtcConfig {
+            ice_servers: vec!["stun:stun.example.org:3478".to_owned()],
+            ..RtcConfig::default()
+        };
+        let err = config.validate().expect_err("STUN must be rejected");
+        assert!(
+            matches!(&err, RtcError::Config(message) if message.contains("STUN")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn force_relay_is_rejected_in_the_str0m_phase() {
+        let config = RtcConfig {
+            force_relay: true,
+            ..RtcConfig::default()
+        };
+        let err = config.validate().expect_err("force_relay must be rejected");
+        assert!(
+            matches!(&err, RtcError::Config(message) if message.contains("TURN")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn defaults_remain_valid() {
+        assert!(RtcConfig::default().validate().is_ok());
     }
 }
