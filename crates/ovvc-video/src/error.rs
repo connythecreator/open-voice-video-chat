@@ -21,6 +21,8 @@ pub enum VideoError {
     UnsupportedFormat(&'static str),
     #[error("video capture failed: {0}")]
     Capture(String),
+    #[error("video encode failed: {0}")]
+    Encoder(String),
 }
 
 pub type Result<T> = std::result::Result<T, VideoError>;

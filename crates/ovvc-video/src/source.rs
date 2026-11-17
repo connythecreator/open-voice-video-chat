@@ -122,7 +122,9 @@ impl VideoSource for SyntheticSource {
                         }
                     }
                     SourceKind::Screen => {
-                        if ((column / 16) + (row / 16) + (self.frame as usize / 2)).is_multiple_of(2) {
+                        if ((column / 16) + (row / 16) + (self.frame as usize / 2))
+                            .is_multiple_of(2)
+                        {
                             220
                         } else {
                             40

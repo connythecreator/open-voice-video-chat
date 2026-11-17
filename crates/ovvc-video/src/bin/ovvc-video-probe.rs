@@ -1,16 +1,18 @@
 //! Capture a real webcam or a synthetic source through the video pipeline.
 //!
 //! With `--camera 0` on a Linux build made with `--features v4l2`, the probe
-//! opens the camera, converts each frame to I420 and reports the frame count,
-//! checksum and optionally a PPM preview. Without a camera it runs the
-//! synthetic source on every platform.
+//! opens the camera, converts each frame to I420, encodes it with the pure-Rust
+//! AV1 encoder and reports the packet count, checksum, timing and optionally a
+//! PPM preview. Without a camera it runs the synthetic source on every
+//! platform.
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use clap::Parser;
 use ovvc_video::source::SyntheticSource;
-use ovvc_video::{PassthroughEncoder, VideoPacket, VideoPipeline, VideoSource};
+use ovvc_video::{PassthroughEncoder, VideoEncoder, VideoFrame, VideoPipeline, VideoSource};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -26,7 +28,7 @@ struct Args {
     #[arg(long)]
     device: Option<PathBuf>,
 
-    /// Frames to capture.
+    /// Encoded packets to collect.
     #[arg(long, default_value_t = 30)]
     frames: u64,
 
@@ -36,9 +38,25 @@ struct Args {
     #[arg(long, default_value_t = 480)]
     height: u32,
 
-    /// Write the first frame to this PPM file.
+    /// Encoder: `av1` (pure Rust) or `raw` (I420 passthrough).
+    #[arg(long, default_value = "av1")]
+    encoder: String,
+
+    /// AV1 target bitrate in kilobits per second.
+    #[arg(long, default_value_t = 800)]
+    bitrate: u32,
+
+    /// rav1e speed preset, 0 slowest to 10 fastest.
+    #[arg(long, default_value_t = 10)]
+    speed: u8,
+
+    /// Write the latest frame to this PPM file.
     #[arg(long)]
     ppm: Option<PathBuf>,
+
+    /// Write the encoded packets to this IVF file for a decoder.
+    #[arg(long)]
+    ivf: Option<PathBuf>,
 
     /// List the camera's formats and exit.
     #[arg(long)]
@@ -61,11 +79,14 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let source = open_source(&args)?;
     let info = *source.info();
-    let mut pipeline = VideoPipeline::new(source, PassthroughEncoder);
+    let encoder = build_encoder(&args)?;
+    let codec = encoder.codec();
+    let mut pipeline = VideoPipeline::new(source, encoder);
+    let started = Instant::now();
     let mut checksum = 0xcbf29ce484222325u64;
-    let mut first: Option<VideoPacket> = None;
     let mut captured = 0u64;
-    for _ in 0..args.frames {
+    let mut encoded: Vec<Vec<u8>> = Vec::new();
+    while captured < args.frames {
         let Some(packet) = pipeline.next_packet()? else {
             break;
         };
@@ -73,19 +94,62 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             checksum ^= u64::from(*byte);
             checksum = checksum.wrapping_mul(0x100000001b3);
         }
-        captured += 1;
-        if first.is_none() {
-            first = Some(packet);
+        if args.ivf.is_some() {
+            encoded.push(packet.payload.clone());
         }
+        captured += 1;
     }
-    if let (Some(path), Some(packet)) = (&args.ppm, &first) {
-        write_ppm(path, packet)?;
+    let elapsed_ms = started.elapsed().as_millis();
+    if let Some(path) = &args.ivf {
+        let fourcc = if codec == "av1" { "AV01" } else { "I420" };
+        write_ivf(
+            path,
+            fourcc,
+            info.width,
+            info.height,
+            info.frame_rate_num,
+            info.frame_rate_den,
+            &encoded,
+        )?;
+    }
+    if let (Some(path), Some(frame)) = (&args.ppm, pipeline.last_frame()) {
+        write_ppm(path, frame)?;
     }
     println!(
-        "source={:?} width={} height={} format={:?} frames={captured} codec=raw checksum={checksum:016x}",
+        "source={:?} width={} height={} format={:?} packets={captured} codec={codec} \
+         checksum={checksum:016x} elapsed_ms={elapsed_ms}",
         info.kind, info.width, info.height, info.format,
     );
     Ok(())
+}
+
+fn build_encoder(args: &Args) -> Result<Box<dyn VideoEncoder>, Box<dyn std::error::Error>> {
+    match args.encoder.as_str() {
+        "raw" => Ok(Box::new(PassthroughEncoder)),
+        "av1" => {
+            #[cfg(feature = "av1")]
+            {
+                let bitrate_bps = args.bitrate.saturating_mul(1000).min(i32::MAX as u32) as i32;
+                Ok(Box::new(ovvc_video::Rav1eEncoder::new(
+                    ovvc_video::Rav1eSettings {
+                        bitrate_bps,
+                        speed: args.speed,
+                        ..ovvc_video::Rav1eSettings::default()
+                    },
+                )))
+            }
+            #[cfg(not(feature = "av1"))]
+            {
+                Err(
+                    "this build has no AV1 encoder; rebuild with the av1 feature or use \
+                     --encoder raw"
+                        .to_string()
+                        .into(),
+                )
+            }
+        }
+        other => Err(format!("unsupported encoder {other:?}; expected av1 or raw").into()),
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
@@ -147,13 +211,41 @@ fn open_source(args: &Args) -> Result<Box<dyn VideoSource>, Box<dyn std::error::
     Ok(Box::new(SyntheticSource::camera(args.width, args.height)))
 }
 
-fn write_ppm(path: &PathBuf, packet: &VideoPacket) -> std::io::Result<()> {
-    let width = packet.width as usize;
-    let height = packet.height as usize;
-    let luma = &packet.payload[..width * height];
+fn write_ivf(
+    path: &PathBuf,
+    fourcc: &str,
+    width: u32,
+    height: u32,
+    rate_num: u32,
+    rate_den: u32,
+    packets: &[Vec<u8>],
+) -> std::io::Result<()> {
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    file.write_all(b"DKIF")?;
+    file.write_all(&0u16.to_le_bytes())?;
+    file.write_all(&32u16.to_le_bytes())?;
+    file.write_all(fourcc.as_bytes())?;
+    file.write_all(&(width as u16).to_le_bytes())?;
+    file.write_all(&(height as u16).to_le_bytes())?;
+    file.write_all(&rate_den.to_le_bytes())?;
+    file.write_all(&rate_num.to_le_bytes())?;
+    file.write_all(&(packets.len() as u32).to_le_bytes())?;
+    file.write_all(&0u32.to_le_bytes())?;
+    for (index, packet) in packets.iter().enumerate() {
+        file.write_all(&(packet.len() as u32).to_le_bytes())?;
+        file.write_all(&(index as u64).to_le_bytes())?;
+        file.write_all(packet)?;
+    }
+    file.flush()
+}
+
+fn write_ppm(path: &PathBuf, frame: &VideoFrame) -> std::io::Result<()> {
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let luma = &frame.data[..width * height];
     let chroma = width * height / 4;
-    let u = &packet.payload[width * height..width * height + chroma];
-    let v = &packet.payload[width * height + chroma..width * height + 2 * chroma];
+    let u = &frame.data[width * height..width * height + chroma];
+    let v = &frame.data[width * height + chroma..width * height + 2 * chroma];
     let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
     write!(file, "P6\n{width} {height}\n255\n")?;
     let mut rgb = Vec::with_capacity(width * height * 3);

@@ -15,6 +15,13 @@ pub mod frame;
 pub mod pipeline;
 pub mod source;
 
+/// The pure-Rust AV1 encoder.
+#[cfg(feature = "av1")]
+pub mod rav1e_encoder;
+
+#[cfg(feature = "av1")]
+pub use rav1e_encoder::{Rav1eEncoder, Rav1eSettings};
+
 /// The Linux V4L2 webcam source.
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
 pub mod v4l2;
