@@ -1,0 +1,21 @@
+[package]
+name = "ovvc-nat"
+description = "NAT traversal toolkit: classification, prediction, mapping, punching and bounded scanning"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "net", "time", "sync"] }
+thiserror.workspace = true
+rand.workspace = true
+serde.workspace = true
+portmapper = "0.20"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
