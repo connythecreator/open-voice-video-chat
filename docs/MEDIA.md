@@ -163,16 +163,20 @@ a leaf can decrypt only its own mix.
 
 Two transports carry the same encrypted packet.
 
-**WebRTC.** `ovvc-rtc` uses `webrtc-rs` 0.21.1. Each remote author gets a
-`PeerConnection`, the Opus payload is written as a 20 ms RTP sample, and the
-remote track is read back into a `MediaPacket` event for the daemon. Every RTP
+**WebRTC.** `ovvc-rtc` uses `str0m` 0.25 with its pure-Rust `rust-crypto`
+backend. Each remote author gets a sans-IO driver task with one UDP socket per
+local IPv4 address. The Opus payload is written as a 20 ms RTP sample, and the
+remote media is read back into a `MediaPacket` event for the daemon. Every RTP
 payload is sealed before it is written and opened before it becomes an event,
 so plaintext is never written or emitted. The lower author id creates the
 offer, and the higher side creates its connection but emits nothing until the
 offer arrives. A failed peer is reported and removed without stopping the rest
-of the call. SDP and ICE values travel in signed control frames. The manager
-binds an IPv4 wildcard and an IPv4 loopback UDP socket per peer and does not
-gather IPv6 candidates.
+of the call. SDP and ICE values travel in signed control frames. The DTLS
+certificate is generated in-process with `rcgen` and a P-256 `p256`/`ecdsa`
+signer, so neither aws-lc nor CMake is required. This phase gathers host and
+loopback candidates only, rejects a non-empty `ice_servers` or `force_relay` in
+`RtcConfig::validate`, and does not gather IPv6 candidates. STUN and TURN are a
+follow-up design.
 
 **libp2p fallback.** The same `MediaPacket` can travel directly over the libp2p
 request-response path. The payload is sealed with the same keyring, so the
@@ -215,7 +219,7 @@ authenticated epoch it sees so a joiner is not locked out.
 
 A media frame for the wrong call, the wrong kind, or over the payload limit is
 dropped and counted as a bad packet. A decode error plays a concealed frame
-instead of aborting the audio pass. One failing WebRTC peer never stops the
+instead of aborting the audio pass. One failing media peer never stops the
 others.
 
 ## Audio backends and pipelines
@@ -246,8 +250,9 @@ playback side without tearing down audio state.
   work, not a shipped backend.
 * No per-message ratchet and no explicit key confirmation. An install of the
   wrong key fails later at authentication.
-* No IPv6 ICE candidates from the WebRTC manager. It binds IPv4 wildcard and
-  loopback sockets per peer.
+* No STUN or TURN and no IPv6 ICE candidates in this phase. The manager gathers
+  IPv4 host and loopback candidates only, and rejects a non-empty `ice_servers`
+  or `force_relay` instead of silently falling back.
 * No simulcast and no multi-resolution video, because there is no video path.
 * One audio device per daemon. Two clients on one machine share the microphone
   and speaker, so a repeatable call test uses the null backend and separate

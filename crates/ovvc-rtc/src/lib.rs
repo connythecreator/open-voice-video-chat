@@ -47,6 +47,8 @@
 //!   are not gathered in this phase.
 //! * The driver records a fingerprint of the last wire payload rather than
 //!   copying every frame for diagnostics.
+//! * The DTLS certificate is generated in-process with `rcgen` and RustCrypto's
+//!   `p256`/`ecdsa`, so neither `aws-lc` nor CMake is required.
 
 mod candidates;
 pub mod config;

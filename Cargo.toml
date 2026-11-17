@@ -84,8 +84,9 @@ lto = "thin"
 anyhow = "1"
 base64 = "0.22"
 # The pure feature keeps BLAKE3 on the Rust intrinsic path instead of
-# compiling SSE/AVX2 or NEON C with a host compiler. ring still needs a C
-# compiler for the WebRTC media path, but BLAKE3 no longer adds one.
+# compiling SSE/AVX2 or NEON C with a host compiler. The media and control
+# planes are pure Rust, so BLAKE3 is the last place a host compiler could be
+# pulled in.
 blake3 = { version = "1", features = ["pure"] }
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }

@@ -30,9 +30,9 @@ checkout exists in the other.
 
 ## Build and test
 
-The workspace needs Rust 1.95 or newer, a C compiler for `ring` on the WebRTC
-media path, pkg-config for the GUI and live-audio builds, and the GUI libraries
-listed in the [README](README.md). CMake is not used.
+The workspace needs Rust 1.95 or newer, pkg-config for the GUI and live-audio
+builds, and the GUI libraries listed in the [README](README.md). No C compiler
+or CMake is needed for the default build.
 
 ```sh
 cargo build --workspace
