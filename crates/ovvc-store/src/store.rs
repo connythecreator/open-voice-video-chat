@@ -2,6 +2,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use rand::RngCore;
 use rand::rngs::OsRng;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
@@ -15,7 +18,7 @@ use ovvc_core::identity::Identity;
 use ovvc_core::model::{
     AuthorId, AuthorState, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView,
     EVENT_VERSION, EventBody, EventId, EventKind, GuildClock, GuildId, GuildMeta, MAX_EMOJI_BYTES,
-    MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_LINK_BYTES,
+    MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
     MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, SignedEvent, direct_guild_id, now_unix,
     supported_event_version,
 };
@@ -159,6 +162,93 @@ fn validate_profile(about: &str, pronouns: &str, links: &[String]) -> Result<()>
     Ok(())
 }
 
+/// The channel a message event was written in.
+///
+/// Every event that names a message target must agree with the target's own
+/// channel. Local writes sign their event into that channel and imports are
+/// given one in the body, so both paths run this one check rather than each
+/// keeping its own copy of the rule.
+fn message_target_channel(target: &SignedEvent, action: &str) -> Result<ChannelId> {
+    if !target.body.kind.is_message() {
+        return Err(CoreError::InvalidInput(format!("{action} target is not a message")).into());
+    }
+    target
+        .body
+        .channel_id
+        .ok_or_else(|| CoreError::InvalidInput(format!("{action} target has no channel")).into())
+}
+
+/// The shared edit/delete rule: the target is a message, a declared channel
+/// agrees with it, and only its author may change it.
+fn modification_target_channel(
+    target: &SignedEvent,
+    author: AuthorId,
+    declared: Option<ChannelId>,
+    action: &str,
+) -> Result<ChannelId> {
+    let channel_id = message_target_channel(target, action)?;
+    if declared.is_some_and(|declared| declared != channel_id) {
+        return Err(CoreError::InvalidInput(format!(
+            "{action} names a different channel than its target"
+        ))
+        .into());
+    }
+    if target.body.author != author {
+        return Err(CoreError::InvalidInput(
+            "only the author may edit or delete a message".to_string(),
+        )
+        .into());
+    }
+    Ok(channel_id)
+}
+
+/// The shared reaction rule: any member may react, but the target must be a
+/// message in the channel the reaction was written into.
+fn reaction_target_channel(
+    target: &SignedEvent,
+    declared: Option<ChannelId>,
+    action: &str,
+) -> Result<ChannelId> {
+    let channel_id = message_target_channel(target, action)?;
+    if declared.is_some_and(|declared| declared != channel_id) {
+        return Err(CoreError::InvalidInput(
+            "a reaction must target a message in the same channel".to_string(),
+        )
+        .into());
+    }
+    Ok(channel_id)
+}
+
+/// A read marker may name an event that has not synced yet, but one that is
+/// local must belong to the marker's channel.
+fn read_marker_target(event: &SignedEvent, channel_id: ChannelId) -> Result<()> {
+    if event.body.channel_id != Some(channel_id) {
+        return Err(CoreError::InvalidInput(
+            "read marker names an event in another channel".to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The shared direct-message announcement rule: the peer is somebody else and
+/// the DM id is the one that pair derives.
+fn direct_message_target(author: AuthorId, peer: AuthorId, dm: GuildId) -> Result<()> {
+    if peer == author {
+        return Err(CoreError::InvalidInput(
+            "a direct-message announcement names its own author as the peer".to_string(),
+        )
+        .into());
+    }
+    if dm != direct_guild_id(&author, &peer) {
+        return Err(CoreError::InvalidInput(
+            "direct-message commune id does not match the two authors".to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// How far ahead of the local guild clock an imported event may be. A peer
 /// that has a longer history than us syncs that history first, so a genuine
 /// event is never far ahead; an absurd value would poison our own clock (every
@@ -210,6 +300,14 @@ pub struct Store {
     db: Database,
     root: PathBuf,
     logs: HashMap<GuildId, AppendLog>,
+    /// A test-only fault injector for the index commit. It lets the durability
+    /// tests leave the payload durable but the index behind, which is the state
+    /// a real failed commit produces.
+    #[cfg(test)]
+    fail_index_commit: AtomicBool,
+    /// How many times recovery has run. Only the durability tests read it.
+    #[cfg(test)]
+    recoveries: AtomicUsize,
 }
 
 impl Store {
@@ -233,6 +331,10 @@ impl Store {
             db,
             root: root.to_path_buf(),
             logs: HashMap::new(),
+            #[cfg(test)]
+            fail_index_commit: AtomicBool::new(false),
+            #[cfg(test)]
+            recoveries: AtomicUsize::new(0),
         };
         store.initialize_tables()?;
         store.recover()?;
@@ -267,35 +369,11 @@ impl Store {
     fn create_guild_inner(&mut self, name: &str, identity: &Identity) -> Result<CreatedGuild> {
         let name = validate_name(name, "commune name")?;
         let guild_id = random_guild_id();
-        let channel_id = random_channel_id();
-
-        let guild_event = self.append_new_event(
-            guild_id,
-            None,
-            EventKind::GuildCreated {
-                name: name.to_string(),
-            },
-            identity,
-        )?;
-        let channel_event = self.append_new_event(
-            guild_id,
-            Some(channel_id),
-            EventKind::ChannelCreated {
-                name: "general".to_string(),
-            },
-            identity,
-        )?;
-
-        let guild = self
-            .get_guild_inner(guild_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("commune {guild_id}")))?;
-        let general = self
-            .get_channel_inner(guild_id, channel_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("channel {channel_id}")))?;
-
-        debug_assert_eq!(guild.created_at, guild_event.body.timestamp);
-        debug_assert_eq!(general.created_at, channel_event.body.timestamp);
-        Ok(CreatedGuild { guild, general })
+        // The founder joins through the same `MemberJoined` event as every
+        // other member. Posting a message is not what puts somebody on the
+        // roster, so the creation path has to say so explicitly.
+        let display_name = identity.author_id().short();
+        self.create_guild_with_id_inner(guild_id, name, &display_name, identity)
     }
 
     /// Create a guild under an id chosen by the caller.
@@ -313,10 +391,9 @@ impl Store {
         let name = validate_name(name, "commune name")?;
         let display_name = validate_name(display_name, "display name")?;
         if self.get_guild_inner(guild_id)?.is_some() {
-            return Err(CoreError::InvalidInput(format!(
-                "commune {guild_id} already exists"
-            ))
-            .into());
+            return Err(
+                CoreError::InvalidInput(format!("commune {guild_id} already exists")).into(),
+            );
         }
         let channel_id = random_channel_id();
 
@@ -624,21 +701,7 @@ impl Store {
         let event = self
             .get_event_inner(guild_id, target)?
             .ok_or_else(|| CoreError::NotFound(format!("message {target}")))?;
-        if !event.body.kind.is_message() {
-            return Err(CoreError::InvalidInput(format!(
-                "{action} target {target} is not a message"
-            ))
-            .into());
-        }
-        if event.body.author != author {
-            return Err(CoreError::InvalidInput(
-                "only the author may edit or delete a message".to_string(),
-            )
-            .into());
-        }
-        event.body.channel_id.ok_or_else(|| {
-            CoreError::InvalidInput(format!("message {target} has no channel")).into()
-        })
+        modification_target_channel(&event, author, None, action)
     }
 
     fn edit_message_inner(
@@ -688,15 +751,7 @@ impl Store {
         let event = self
             .get_event_inner(guild_id, target)?
             .ok_or_else(|| CoreError::NotFound(format!("message {target}")))?;
-        if !event.body.kind.is_message() {
-            return Err(CoreError::InvalidInput(format!(
-                "{action} target {target} is not a message"
-            ))
-            .into());
-        }
-        event.body.channel_id.ok_or_else(|| {
-            CoreError::InvalidInput(format!("message {target} has no channel")).into()
-        })
+        reaction_target_channel(&event, None, action)
     }
 
     fn add_reaction_inner(
@@ -751,13 +806,8 @@ impl Store {
         // identity may have read it on another device. When it is local it
         // must belong to the same channel, otherwise the count would skip
         // unrelated history.
-        if let Some(event) = self.get_event_inner(guild_id, event_id)?
-            && event.body.channel_id != Some(channel_id)
-        {
-            return Err(CoreError::InvalidInput(
-                "read marker names an event in another channel".to_string(),
-            )
-            .into());
+        if let Some(event) = self.get_event_inner(guild_id, event_id)? {
+            read_marker_target(&event, channel_id)?;
         }
         self.append_new_event(
             guild_id,
@@ -855,22 +905,8 @@ impl Store {
         // Ed25519 verification. An oversized body must be rejected without
         // first hashing and verifying it.
         self.validate_import(&event)?;
-        let event_id = event.verify()?;
-        if self.has_event_inner(event_id)? {
-            return Ok(false);
-        }
-
-        let guild_id = event.body.guild_id;
-        let payload = event.to_bytes()?;
-        let guild_dir = self.guild_dir(guild_id);
-        create_dir_private(&guild_dir)?;
-        let log = log_for(&self.root, &mut self.logs, guild_id)?;
-        let location = log.append(&payload)?;
-
-        let txn = self.db.begin_write()?;
-        insert_event_indexes(&txn, event_id, location, &event)?;
-        txn.commit()?;
-        Ok(true)
+        event.verify()?;
+        self.append_signed_event(event)
     }
 
     /// Everything a peer-supplied event must satisfy before it is allowed into
@@ -959,8 +995,8 @@ impl Store {
                 }
                 // A second, conflicting creation of an existing guild is an
                 // attempt to overwrite its identity. Only the founder may
-                // restate it (which the deterministic metadata work will make
-                // a max-tuple operation).
+                // restate it, and `claim_metadata` keeps the newer
+                // `(lamport, event id)` when two peers disagree on order.
                 if let Some(existing) = guild
                     && existing.founder != body.author
                 {
@@ -1177,10 +1213,10 @@ impl Store {
                 // timeline fold ignores an edit whose target is missing or was
                 // written by somebody else.
                 if let Some(target_event) = self.get_event_inner(body.guild_id, *target)? {
-                    self.validate_modification_target(
+                    modification_target_channel(
                         &target_event,
                         body.author,
-                        channel_id,
+                        Some(channel_id),
                         "message edit",
                     )?;
                 }
@@ -1197,10 +1233,10 @@ impl Store {
                 };
                 self.validate_channel(body.guild_id, channel_id)?;
                 if let Some(target_event) = self.get_event_inner(body.guild_id, *target)? {
-                    self.validate_modification_target(
+                    modification_target_channel(
                         &target_event,
                         body.author,
-                        channel_id,
+                        Some(channel_id),
                         "message deletion",
                     )?;
                 }
@@ -1221,18 +1257,7 @@ impl Store {
                 // message in this channel; an unknown target is accepted as an
                 // orphan and shown only if the message syncs later.
                 if let Some(target_event) = self.get_event_inner(body.guild_id, *target)? {
-                    if !target_event.body.kind.is_message() {
-                        return Err(CoreError::InvalidInput(format!(
-                            "reaction target {target} is not a message"
-                        ))
-                        .into());
-                    }
-                    if target_event.body.channel_id != Some(channel_id) {
-                        return Err(CoreError::InvalidInput(
-                            "a reaction must target a message in the same channel".to_string(),
-                        )
-                        .into());
-                    }
+                    reaction_target_channel(&target_event, Some(channel_id), "reaction")?;
                 }
             }
             EventKind::ReadUpTo { event_id } => {
@@ -1246,13 +1271,8 @@ impl Store {
                     .into());
                 };
                 self.validate_channel(body.guild_id, channel_id)?;
-                if let Some(event) = self.get_event_inner(body.guild_id, *event_id)?
-                    && event.body.channel_id != Some(channel_id)
-                {
-                    return Err(CoreError::InvalidInput(
-                        "read marker names an event in another channel".to_string(),
-                    )
-                    .into());
+                if let Some(event) = self.get_event_inner(body.guild_id, *event_id)? {
+                    read_marker_target(&event, channel_id)?;
                 }
             }
             EventKind::MemberProfileUpdated {
@@ -1276,21 +1296,10 @@ impl Store {
                     .into());
                 };
                 self.validate_channel(body.guild_id, channel_id)?;
-                if *peer == body.author {
-                    return Err(CoreError::InvalidInput(
-                        "a direct-message announcement names its own author as the peer".to_string(),
-                    )
-                    .into());
-                }
                 // The id is a function of the pair, so a peer cannot point an
                 // announcement at an arbitrary guild the recipient would then
                 // join. This is also what lets the recipient recreate it.
-                if *dm != direct_guild_id(&body.author, peer) {
-                    return Err(CoreError::InvalidInput(
-                        "direct-message commune id does not match the two authors".to_string(),
-                    )
-                    .into());
-                }
+                direct_message_target(body.author, *peer, *dm)?;
             }
             EventKind::Unknown { .. } => {
                 // An event kind from a newer binary. It is signed and belongs
@@ -1372,34 +1381,6 @@ impl Store {
                 )
                 .into());
             }
-        }
-        Ok(())
-    }
-
-    /// Rules for an edit/delete whose target is already stored locally.
-    fn validate_modification_target(
-        &self,
-        target: &SignedEvent,
-        author: AuthorId,
-        channel_id: ChannelId,
-        action: &str,
-    ) -> Result<()> {
-        if !target.body.kind.is_message() {
-            return Err(
-                CoreError::InvalidInput(format!("{action} target is not a message")).into(),
-            );
-        }
-        if target.body.channel_id != Some(channel_id) {
-            return Err(CoreError::InvalidInput(format!(
-                "{action} names a different channel than its target"
-            ))
-            .into());
-        }
-        if target.body.author != author {
-            return Err(CoreError::InvalidInput(
-                "only the author may edit or delete a message".to_string(),
-            )
-            .into());
         }
         Ok(())
     }
@@ -1486,33 +1467,6 @@ impl Store {
         Ok(self.read_guild_clock(guild_id)?.last_lamport)
     }
 
-    fn add_member_inner(
-        &mut self,
-        guild_id: GuildId,
-        author: AuthorId,
-        display_name: &str,
-    ) -> Result<()> {
-        if self.get_guild_inner(guild_id)?.is_none() {
-            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
-        }
-        let member = MemberInfo {
-            guild_id,
-            author,
-            display_name: display_name.to_string(),
-            joined_at: now_unix(),
-        };
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(MEMBERS)?;
-            table.insert(
-                member_key(guild_id, author).as_slice(),
-                postcard::to_allocvec(&member)?.as_slice(),
-            )?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
     fn get_member_inner(&self, guild_id: GuildId, author: AuthorId) -> Result<Option<MemberInfo>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(MEMBERS)?;
@@ -1533,9 +1487,12 @@ impl Store {
         }
         let display_name = validate_name(display_name, "display name")?.to_string();
         let author = identity.author_id();
-        if let Some(member) = self.get_member_inner(guild_id, author)?
-            && member.display_name == display_name
-        {
+        // A local rename decorates a roster row; it does not create one.
+        // Membership enters through the event log, not through this call.
+        let member = self
+            .get_member_inner(guild_id, author)?
+            .ok_or_else(|| CoreError::NotFound(format!("member {author} in commune {guild_id}")))?;
+        if member.display_name == display_name {
             return Ok(None);
         }
 
@@ -1561,10 +1518,9 @@ impl Store {
         }
         let author = identity.author_id();
         if self.get_member_inner(guild_id, author)?.is_none() {
-            return Err(CoreError::NotFound(format!(
-                "member {author} in commune {guild_id}"
-            ))
-            .into());
+            return Err(
+                CoreError::NotFound(format!("member {author} in commune {guild_id}")).into(),
+            );
         }
         validate_profile(about, pronouns, links)?;
         self.append_new_event(
@@ -1586,11 +1542,7 @@ impl Store {
     /// the message count and last activity. The whole guild is walked, so this
     /// is O(log) in the guild's event count and allocates only what the fold
     /// needs; calling it once per opened profile page is fine.
-    fn member_profile_inner(
-        &self,
-        guild_id: GuildId,
-        author: AuthorId,
-    ) -> Result<MemberProfile> {
+    fn member_profile_inner(&self, guild_id: GuildId, author: AuthorId) -> Result<MemberProfile> {
         let member = self
             .get_member_inner(guild_id, author)?
             .ok_or_else(|| CoreError::NotFound(format!("member {author} in commune {guild_id}")))?;
@@ -1669,23 +1621,9 @@ impl Store {
         }
         self.validate_channel(guild_id, channel_id)?;
         let author = identity.author_id();
-        if peer == author {
-            return Err(
-                CoreError::InvalidInput("a direct message needs another member".to_string())
-                    .into(),
-            );
-        }
+        direct_message_target(author, peer, dm)?;
         if self.get_member_inner(guild_id, peer)?.is_none() {
-            return Err(CoreError::NotFound(format!(
-                "member {peer} in commune {guild_id}"
-            ))
-            .into());
-        }
-        if dm != direct_guild_id(&author, &peer) {
-            return Err(CoreError::InvalidInput(
-                "direct-message commune id does not match the two authors".to_string(),
-            )
-            .into());
+            return Err(CoreError::NotFound(format!("member {peer} in commune {guild_id}")).into());
         }
         self.append_new_event(
             guild_id,
@@ -2065,19 +2003,77 @@ impl Store {
             kind,
         };
         let event = identity.sign_body(body)?;
-        let event_id = event.id()?;
-        let payload = event.to_bytes()?;
+        self.append_signed_event(event.clone())?;
+        Ok(event)
+    }
 
+    /// Append an already signed event to its guild log and index it.
+    ///
+    /// Returns `false` when the event id is already stored. That check is what
+    /// stops a retried append from writing the same record twice; the log and
+    /// index are addressed by event id, not by call order.
+    fn append_signed_event(&mut self, event: SignedEvent) -> Result<bool> {
+        let event_id = event.id()?;
+        if self.has_event_inner(event_id)? {
+            return Ok(false);
+        }
+
+        let guild_id = event.body.guild_id;
+        let payload = event.to_bytes()?;
         let guild_dir = self.guild_dir(guild_id);
         create_dir_private(&guild_dir)?;
         let log = log_for(&self.root, &mut self.logs, guild_id)?;
         let location = log.append(&payload)?;
 
-        let txn = self.db.begin_write()?;
-        insert_event_indexes(&txn, event_id, location, &event)?;
-        txn.commit()?;
+        self.commit_event_indexes(event_id, location, &event)?;
+        Ok(true)
+    }
 
-        Ok(event)
+    /// Commit the location and the index rows as one step.
+    ///
+    /// The payload is already durable in the segment log by the time this
+    /// runs. If the index transaction fails, the record would otherwise stay
+    /// invisible until the next open, and a retry could append it again and
+    /// sign a second event at the same `(seq, lamport, prev)`. Recover straight
+    /// away so the event is visible and the author and guild clocks advance
+    /// before the call returns.
+    fn commit_event_indexes(
+        &mut self,
+        event_id: EventId,
+        location: EventLocation,
+        event: &SignedEvent,
+    ) -> Result<()> {
+        match self.try_commit_event_indexes(event_id, location, event) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.recover()?;
+                if self.has_event_inner(event_id)? {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    fn try_commit_event_indexes(
+        &self,
+        event_id: EventId,
+        location: EventLocation,
+        event: &SignedEvent,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_index_commit.swap(false, Ordering::SeqCst) {
+            // Leave the rows in an uncommitted transaction, exactly as a
+            // failed commit does, then report the failure.
+            let txn = self.db.begin_write()?;
+            insert_event_indexes(&txn, event_id, location, event)?;
+            return Err(CoreError::Backend("injected index commit failure".to_string()).into());
+        }
+        let txn = self.db.begin_write()?;
+        insert_event_indexes(&txn, event_id, location, event)?;
+        txn.commit()?;
+        Ok(())
     }
 
     fn read_author_state(&self, guild_id: GuildId, author: AuthorId) -> Result<AuthorState> {
@@ -2103,6 +2099,8 @@ impl Store {
     }
 
     fn recover(&mut self) -> Result<()> {
+        #[cfg(test)]
+        self.recoveries.fetch_add(1, Ordering::SeqCst);
         let guilds_dir = self.root.join("guilds");
         create_dir_private(&guilds_dir)?;
 
@@ -2203,11 +2201,13 @@ impl Store {
         drop(valid_ids);
         drop(visited_guilds);
 
-        // Pass two validates and indexes one event at a time. A record is not
-        // trustworthy merely because it is on disk: it runs through the same
-        // domain checks as a peer import. Events that were already indexed need
-        // only the cheap checks; genuinely new records also have their
-        // signature verified before they are indexed.
+        // Pass two validates and indexes one event at a time. Structural
+        // problems still stop the open: a record that belongs to another guild
+        // or cannot be decoded is corruption. The domain import rules are
+        // different, because they can tighten between releases. A record that
+        // is already on disk must not make the store impossible to open, so a
+        // new record that current rules reject is logged and skipped rather
+        // than indexed. Already indexed records are left exactly as they were.
         for (guild_id, path) in &guilds {
             scan_guild_streaming(path, false, |location, event| {
                 let event_id = event.id()?;
@@ -2221,8 +2221,13 @@ impl Store {
                     }
                     .into());
                 }
-                self.validate_import(&event)?;
                 if self.has_event_inner(event_id)? {
+                    return Ok(());
+                }
+                if let Err(error) = self.validate_import(&event) {
+                    eprintln!(
+                        "ovvc-store: skipping event {event_id} in commune {guild_id}: {error}"
+                    );
                     return Ok(());
                 }
                 event.verify()?;
@@ -2544,28 +2549,6 @@ fn insert_event_indexes(
     }
 
     let member_meta_key = member_meta_key(body.guild_id, body.author);
-    let member_tombstoned =
-        current_metadata(txn, &member_meta_key)?.is_some_and(|source| source.removed);
-    let existing_member = {
-        let table = txn.open_table(MEMBERS)?;
-        table
-            .get(member_key(body.guild_id, body.author).as_slice())?
-            .is_some()
-    };
-    if !existing_member && !member_tombstoned {
-        let member = MemberInfo {
-            guild_id: body.guild_id,
-            author: body.author,
-            display_name: body.author.short(),
-            joined_at: body.timestamp,
-        };
-        let mut table = txn.open_table(MEMBERS)?;
-        let value = postcard::to_allocvec(&member)?;
-        table.insert(
-            member_key(body.guild_id, body.author).as_slice(),
-            value.as_slice(),
-        )?;
-    }
 
     match &body.kind {
         EventKind::GuildCreated { name } => {
@@ -2699,6 +2682,12 @@ fn insert_event_indexes(
             }
         }
         EventKind::MemberJoined { display_name } | EventKind::MemberRenamed { display_name } => {
+            // Membership is event-backed: a roster row only comes from a
+            // joining or renaming event. Ordinary traffic (messages,
+            // reactions, profile updates) never creates one. A rename is
+            // allowed to create the row so that a rename which arrives before
+            // its join still converges on the same name; once the join is
+            // seen, `list_members` agrees either way.
             if claim_metadata(txn, &member_meta_key, source)? {
                 let existing = {
                     let table = txn.open_table(MEMBERS)?;
@@ -2711,7 +2700,7 @@ fn insert_event_indexes(
                     guild_id: body.guild_id,
                     author: body.author,
                     display_name: display_name.trim().to_string(),
-                    // A rename keeps the original join time.
+                    // A rename or repeated join keeps the original join time.
                     joined_at: existing
                         .map(|member| member.joined_at)
                         .unwrap_or(body.timestamp),
@@ -2875,9 +2864,17 @@ fn validate_name<'a>(name: &'a str, kind: &str) -> Result<&'a str> {
     Ok(name)
 }
 
+/// Report an internal store error through the public `Storage` boundary.
+///
+/// Every wrapper below funnels through this one function, so the conversion
+/// cannot drift between methods.
+fn core_result<T>(result: Result<T>) -> CoreResult<T> {
+    result.map_err(Into::into)
+}
+
 impl Storage for Store {
     fn create_guild(&mut self, name: &str, identity: &Identity) -> CoreResult<CreatedGuild> {
-        self.create_guild_inner(name, identity).map_err(Into::into)
+        core_result(self.create_guild_inner(name, identity))
     }
 
     fn create_guild_with_id(
@@ -2887,8 +2884,7 @@ impl Storage for Store {
         display_name: &str,
         identity: &Identity,
     ) -> CoreResult<CreatedGuild> {
-        self.create_guild_with_id_inner(guild_id, name, display_name, identity)
-            .map_err(Into::into)
+        core_result(self.create_guild_with_id_inner(guild_id, name, display_name, identity))
     }
 
     fn create_channel(
@@ -2897,9 +2893,10 @@ impl Storage for Store {
         name: &str,
         identity: &Identity,
     ) -> CoreResult<ChannelMeta> {
-        self.create_channel_inner(guild_id, name, identity)
-            .map(|(channel, _)| channel)
-            .map_err(Into::into)
+        core_result(
+            self.create_channel_inner(guild_id, name, identity)
+                .map(|(channel, _)| channel),
+        )
     }
 
     fn create_channel_with_event(
@@ -2908,9 +2905,10 @@ impl Storage for Store {
         name: &str,
         identity: &Identity,
     ) -> CoreResult<(ChannelMeta, Option<SignedEvent>)> {
-        self.create_channel_inner(guild_id, name, identity)
-            .map(|(channel, event)| (channel, Some(event)))
-            .map_err(Into::into)
+        core_result(
+            self.create_channel_inner(guild_id, name, identity)
+                .map(|(channel, event)| (channel, Some(event))),
+        )
     }
 
     fn create_channel_in(
@@ -2921,9 +2919,10 @@ impl Storage for Store {
         parent: Option<ChannelId>,
         identity: &Identity,
     ) -> CoreResult<(ChannelMeta, Option<SignedEvent>)> {
-        self.create_channel_in_inner(guild_id, name, kind, parent, identity)
-            .map(|(channel, event)| (channel, Some(event)))
-            .map_err(Into::into)
+        core_result(
+            self.create_channel_in_inner(guild_id, name, kind, parent, identity)
+                .map(|(channel, event)| (channel, Some(event))),
+        )
     }
 
     fn rename_channel(
@@ -2933,9 +2932,10 @@ impl Storage for Store {
         name: &str,
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
-        self.rename_channel_inner(guild_id, channel_id, name, identity)
-            .map(Some)
-            .map_err(Into::into)
+        core_result(
+            self.rename_channel_inner(guild_id, channel_id, name, identity)
+                .map(Some),
+        )
     }
 
     fn move_channel(
@@ -2945,9 +2945,10 @@ impl Storage for Store {
         parent: Option<ChannelId>,
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
-        self.move_channel_inner(guild_id, channel_id, parent, identity)
-            .map(Some)
-            .map_err(Into::into)
+        core_result(
+            self.move_channel_inner(guild_id, channel_id, parent, identity)
+                .map(Some),
+        )
     }
 
     fn create_category(
@@ -2956,17 +2957,18 @@ impl Storage for Store {
         name: &str,
         identity: &Identity,
     ) -> CoreResult<(CategoryMeta, Option<SignedEvent>)> {
-        self.create_category_inner(guild_id, name, identity)
-            .map(|(category, event)| (category, Some(event)))
-            .map_err(Into::into)
+        core_result(
+            self.create_category_inner(guild_id, name, identity)
+                .map(|(category, event)| (category, Some(event))),
+        )
     }
 
     fn list_categories(&self, guild_id: GuildId) -> CoreResult<Vec<CategoryMeta>> {
-        self.list_categories_inner(guild_id).map_err(Into::into)
+        core_result(self.list_categories_inner(guild_id))
     }
 
     fn list_channel_views(&self, guild_id: GuildId) -> CoreResult<Vec<ChannelView>> {
-        self.list_channel_views_inner(guild_id).map_err(Into::into)
+        core_result(self.list_channel_views_inner(guild_id))
     }
 
     fn post_message(
@@ -2976,8 +2978,7 @@ impl Storage for Store {
         body: &str,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
-        self.post_message_inner(guild_id, channel_id, body, identity)
-            .map_err(Into::into)
+        core_result(self.post_message_inner(guild_id, channel_id, body, identity))
     }
 
     fn post_message_rich(
@@ -2990,7 +2991,7 @@ impl Storage for Store {
         attachments: &[Attachment],
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
-        self.post_message_rich_inner(
+        core_result(self.post_message_rich_inner(
             guild_id,
             channel_id,
             body,
@@ -2998,8 +2999,7 @@ impl Storage for Store {
             mentions,
             attachments,
             identity,
-        )
-        .map_err(Into::into)
+        ))
     }
 
     fn edit_message(
@@ -3009,8 +3009,7 @@ impl Storage for Store {
         body: &str,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
-        self.edit_message_inner(guild_id, target, body, identity)
-            .map_err(Into::into)
+        core_result(self.edit_message_inner(guild_id, target, body, identity))
     }
 
     fn delete_message(
@@ -3019,8 +3018,7 @@ impl Storage for Store {
         target: EventId,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
-        self.delete_message_inner(guild_id, target, identity)
-            .map_err(Into::into)
+        core_result(self.delete_message_inner(guild_id, target, identity))
     }
 
     fn add_reaction(
@@ -3030,8 +3028,7 @@ impl Storage for Store {
         emoji: &str,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
-        self.add_reaction_inner(guild_id, target, emoji, identity)
-            .map_err(Into::into)
+        core_result(self.add_reaction_inner(guild_id, target, emoji, identity))
     }
 
     fn remove_reaction(
@@ -3041,8 +3038,7 @@ impl Storage for Store {
         emoji: &str,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
-        self.remove_reaction_inner(guild_id, target, emoji, identity)
-            .map_err(Into::into)
+        core_result(self.remove_reaction_inner(guild_id, target, emoji, identity))
     }
 
     fn mark_read(
@@ -3052,8 +3048,7 @@ impl Storage for Store {
         event_id: EventId,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
-        self.mark_read_inner(guild_id, channel_id, event_id, identity)
-            .map_err(Into::into)
+        core_result(self.mark_read_inner(guild_id, channel_id, event_id, identity))
     }
 
     fn unread_counts(
@@ -3061,16 +3056,15 @@ impl Storage for Store {
         guild_id: GuildId,
         author: AuthorId,
     ) -> CoreResult<HashMap<ChannelId, usize>> {
-        self.unread_counts_inner(guild_id, author)
-            .map_err(Into::into)
+        core_result(self.unread_counts_inner(guild_id, author))
     }
 
     fn import_event(&mut self, event: SignedEvent) -> CoreResult<bool> {
-        self.import_event_inner(event).map_err(Into::into)
+        core_result(self.import_event_inner(event))
     }
 
     fn has_event(&self, event_id: EventId) -> CoreResult<bool> {
-        self.has_event_inner(event_id).map_err(Into::into)
+        core_result(self.has_event_inner(event_id))
     }
 
     fn events_after(
@@ -3080,12 +3074,11 @@ impl Storage for Store {
         limit: usize,
         max_bytes: usize,
     ) -> CoreResult<EventPage> {
-        self.events_after_inner(guild_id, cursor, limit, max_bytes)
-            .map_err(Into::into)
+        core_result(self.events_after_inner(guild_id, cursor, limit, max_bytes))
     }
 
     fn guild_lamport(&self, guild_id: GuildId) -> CoreResult<u64> {
-        self.guild_lamport_inner(guild_id).map_err(Into::into)
+        core_result(self.guild_lamport_inner(guild_id))
     }
 
     fn add_member(
@@ -3094,20 +3087,25 @@ impl Storage for Store {
         author: AuthorId,
         display_name: &str,
     ) -> CoreResult<()> {
-        self.add_member_inner(guild_id, author, display_name)
-            .map_err(Into::into)
+        // Membership is event-backed. The trait still declares this method,
+        // but a roster row may only come from a signed `MemberJoined`, so the
+        // store refuses to create one out of band.
+        let _ = (guild_id, author, display_name);
+        Err(CoreError::InvalidInput(
+            "membership is event-backed; append a MemberJoined event".to_string(),
+        ))
     }
 
     fn list_guilds(&self) -> CoreResult<Vec<GuildMeta>> {
-        self.list_guilds_inner().map_err(Into::into)
+        core_result(self.list_guilds_inner())
     }
 
     fn get_guild(&self, guild_id: GuildId) -> CoreResult<Option<GuildMeta>> {
-        self.get_guild_inner(guild_id).map_err(Into::into)
+        core_result(self.get_guild_inner(guild_id))
     }
 
     fn list_channels(&self, guild_id: GuildId) -> CoreResult<Vec<ChannelMeta>> {
-        self.list_channels_inner(guild_id).map_err(Into::into)
+        core_result(self.list_channels_inner(guild_id))
     }
 
     fn get_channel(
@@ -3115,12 +3113,11 @@ impl Storage for Store {
         guild_id: GuildId,
         channel_id: ChannelId,
     ) -> CoreResult<Option<ChannelMeta>> {
-        self.get_channel_inner(guild_id, channel_id)
-            .map_err(Into::into)
+        core_result(self.get_channel_inner(guild_id, channel_id))
     }
 
     fn list_members(&self, guild_id: GuildId) -> CoreResult<Vec<MemberInfo>> {
-        self.list_members_inner(guild_id).map_err(Into::into)
+        core_result(self.list_members_inner(guild_id))
     }
 
     fn append_member_joined(
@@ -3129,8 +3126,7 @@ impl Storage for Store {
         display_name: &str,
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
-        self.append_member_joined_inner(guild_id, display_name, identity)
-            .map_err(Into::into)
+        core_result(self.append_member_joined_inner(guild_id, display_name, identity))
     }
 
     fn set_profile(
@@ -3141,17 +3137,11 @@ impl Storage for Store {
         pronouns: &str,
         links: &[String],
     ) -> CoreResult<SignedEvent> {
-        self.set_profile_inner(guild_id, about, pronouns, links, identity)
-            .map_err(Into::into)
+        core_result(self.set_profile_inner(guild_id, about, pronouns, links, identity))
     }
 
-    fn member_profile(
-        &self,
-        guild_id: GuildId,
-        author: AuthorId,
-    ) -> CoreResult<MemberProfile> {
-        self.member_profile_inner(guild_id, author)
-            .map_err(Into::into)
+    fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> CoreResult<MemberProfile> {
+        core_result(self.member_profile_inner(guild_id, author))
     }
 
     fn announce_direct_message(
@@ -3162,8 +3152,7 @@ impl Storage for Store {
         dm: GuildId,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
-        self.announce_direct_message_inner(guild_id, channel_id, peer, dm, identity)
-            .map_err(Into::into)
+        core_result(self.announce_direct_message_inner(guild_id, channel_id, peer, dm, identity))
     }
 
     fn set_display_name(
@@ -3172,8 +3161,7 @@ impl Storage for Store {
         display_name: &str,
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
-        self.set_display_name_inner(guild_id, display_name, identity)
-            .map_err(Into::into)
+        core_result(self.set_display_name_inner(guild_id, display_name, identity))
     }
 
     fn leave_guild(
@@ -3181,8 +3169,7 @@ impl Storage for Store {
         guild_id: GuildId,
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
-        self.leave_guild_inner(guild_id, identity)
-            .map_err(Into::into)
+        core_result(self.leave_guild_inner(guild_id, identity))
     }
 
     fn history(
@@ -3191,8 +3178,7 @@ impl Storage for Store {
         channel_id: ChannelId,
         limit: usize,
     ) -> CoreResult<Vec<SignedEvent>> {
-        self.history_inner(guild_id, channel_id, limit)
-            .map_err(Into::into)
+        core_result(self.history_inner(guild_id, channel_id, limit))
     }
 
     fn history_before(
@@ -3202,19 +3188,101 @@ impl Storage for Store {
         cursor: Option<SyncCursor>,
         limit: usize,
     ) -> CoreResult<EventPage> {
-        self.history_before_inner(guild_id, channel_id, cursor, limit)
-            .map_err(Into::into)
+        core_result(self.history_before_inner(guild_id, channel_id, cursor, limit))
     }
 
     fn get_event(&self, guild_id: GuildId, event_id: EventId) -> CoreResult<Option<SignedEvent>> {
-        self.get_event_inner(guild_id, event_id).map_err(Into::into)
+        core_result(self.get_event_inner(guild_id, event_id))
     }
 
     fn put_blob(&mut self, id: AttachmentId, bytes: &[u8]) -> CoreResult<()> {
-        self.put_blob_inner(id, bytes).map_err(Into::into)
+        core_result(self.put_blob_inner(id, bytes))
     }
 
     fn get_blob(&self, id: AttachmentId) -> CoreResult<Option<Vec<u8>>> {
-        self.get_blob_inner(id).map_err(Into::into)
+        core_result(self.get_blob_inner(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ovvc_core::Storage;
+
+    /// A failed index commit must not leave the payload invisible or let a
+    /// retry sign a second event at the same sequence.
+    #[test]
+    fn a_failed_index_commit_is_recovered_before_the_call_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let identity = Identity::from_seed([9u8; 32]);
+        let created = store.create_guild("durable", &identity).unwrap();
+        let recoveries = store.recoveries.load(Ordering::SeqCst);
+
+        store.fail_index_commit.store(true, Ordering::SeqCst);
+        let event = store
+            .post_message(created.guild.id, created.general.id, "durable", &identity)
+            .unwrap();
+
+        assert!(
+            store.recoveries.load(Ordering::SeqCst) > recoveries,
+            "the failed commit must trigger recovery immediately"
+        );
+        let event_id = event.id().unwrap();
+        assert!(
+            store.has_event(event_id).unwrap(),
+            "the durable payload must be indexed before the call returns"
+        );
+        let events = store
+            .events_after(created.guild.id, SyncCursor::start(), 100, usize::MAX)
+            .unwrap()
+            .events;
+        assert!(events.iter().any(|stored| stored.id().unwrap() == event_id));
+    }
+
+    /// Retrying an append with an event that is already stored must reuse it,
+    /// not write a second copy or advance the author's sequence.
+    #[test]
+    fn a_retried_append_reuses_the_stored_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let identity = Identity::from_seed([10u8; 32]);
+        let created = store.create_guild("retry", &identity).unwrap();
+        let first = store
+            .post_message(created.guild.id, created.general.id, "once", &identity)
+            .unwrap();
+
+        let segment = store
+            .guild_dir(created.guild.id)
+            .join("events")
+            .join("00000001.seg");
+        let len_before = std::fs::metadata(&segment).unwrap().len();
+        let count_before = store
+            .events_after(created.guild.id, SyncCursor::start(), 100, usize::MAX)
+            .unwrap()
+            .events
+            .len();
+
+        assert!(
+            !store.append_signed_event(first.clone()).unwrap(),
+            "the same event id must not be appended twice"
+        );
+        assert_eq!(std::fs::metadata(&segment).unwrap().len(), len_before);
+        assert_eq!(
+            store
+                .events_after(created.guild.id, SyncCursor::start(), 100, usize::MAX)
+                .unwrap()
+                .events
+                .len(),
+            count_before
+        );
+
+        // The retry did not move the author's state either, so the next write
+        // follows the stored event rather than forking from a stale sequence.
+        let next = store
+            .post_message(created.guild.id, created.general.id, "next", &identity)
+            .unwrap();
+        assert_eq!(next.body.seq, first.body.seq + 1);
+        assert_eq!(next.body.prev, Some(first.id().unwrap()));
     }
 }

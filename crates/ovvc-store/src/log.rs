@@ -8,7 +8,9 @@ use ovvc_core::model::{SignedEvent, supported_event_version};
 use crate::error::Result;
 use crate::fsutil::create_dir_private;
 
-const SEGMENT_MAGIC: &[u8; 8] = b"OVVCSG01";
+/// The header that names a segment file. Part of the on-disk contract, so it
+/// is exported for compatibility tests as well as the append path.
+pub const SEGMENT_MAGIC: &[u8; 8] = b"OVVCSG01";
 const SEGMENT_HEADER_LEN: u64 = 8;
 const MAX_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 /// Largest record the scanner will allocate for. A `u32` length prefix on a
@@ -25,7 +27,7 @@ const MAX_RECORD_BYTES: u64 = 1024 * 1024;
 /// mixes both spellings: records written before the checksum change keep their
 /// original framing, and records appended after an upgrade carry the flag. The
 /// segment magic is therefore unchanged and existing stores open as before.
-const RECORD_CHECKSUM_FLAG: u32 = 0x8000_0000;
+pub const RECORD_CHECKSUM_FLAG: u32 = 0x8000_0000;
 const RECORD_LENGTH_MASK: u32 = !RECORD_CHECKSUM_FLAG;
 const RECORD_CRC_LEN: u64 = 4;
 
@@ -668,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn event_locations_roundtrip_through_eight_bytes() {
+    fn event_locations_roundtrip_through_sixteen_bytes() {
         let location = EventLocation {
             segment: 3,
             offset: 4,
@@ -677,7 +679,9 @@ mod tests {
         let bytes = location.to_bytes();
         assert_eq!(EventLocation::from_bytes(&bytes).unwrap(), location);
         let error = EventLocation::from_bytes(&bytes[..15]).unwrap_err();
-        assert!(matches!(error, StoreError::Core(CoreError::InvalidInput(ref m)) if m.contains("16 bytes")));
+        assert!(
+            matches!(error, StoreError::Core(CoreError::InvalidInput(ref m)) if m.contains("16 bytes"))
+        );
     }
 
     #[test]
@@ -706,7 +710,10 @@ mod tests {
         let mut log = AppendLog::open(dir.path()).unwrap();
         let bytes = vec![0u8; MAX_RECORD_BYTES as usize + 1];
         let error = log.append(&bytes).unwrap_err();
-        assert!(matches!(error, StoreError::Core(CoreError::EventTooLarge(_))));
+        assert!(matches!(
+            error,
+            StoreError::Core(CoreError::EventTooLarge(_))
+        ));
     }
 
     #[test]
@@ -716,8 +723,18 @@ mod tests {
         let mut log = AppendLog::open(dir.path()).unwrap();
         let location = log.append(&event.to_bytes().unwrap()).unwrap();
 
-        let missing = read_event(dir.path(), EventLocation { offset: 2, ..location }).unwrap_err();
-        assert!(matches!(missing, StoreError::Core(CoreError::CorruptLog { .. })));
+        let missing = read_event(
+            dir.path(),
+            EventLocation {
+                offset: 2,
+                ..location
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            missing,
+            StoreError::Core(CoreError::CorruptLog { .. })
+        ));
 
         let oversized = read_event(
             dir.path(),
@@ -727,7 +744,10 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(oversized, StoreError::Core(CoreError::CorruptLog { .. })));
+        assert!(matches!(
+            oversized,
+            StoreError::Core(CoreError::CorruptLog { .. })
+        ));
 
         let mismatch = read_event(
             dir.path(),
@@ -737,7 +757,10 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(mismatch, StoreError::Core(CoreError::CorruptLog { .. })));
+        assert!(matches!(
+            mismatch,
+            StoreError::Core(CoreError::CorruptLog { .. })
+        ));
     }
 
     #[test]
@@ -749,7 +772,11 @@ mod tests {
         drop(log);
 
         let path = segment_path(&dir.path().join("events"), location.segment);
-        let mut file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
         use std::io::{Read, Seek, SeekFrom};
         file.seek(SeekFrom::Start(location.offset + 1)).unwrap();
         let mut byte = [0u8; 1];
@@ -759,7 +786,10 @@ mod tests {
         file.sync_all().unwrap();
 
         let error = read_event(dir.path(), location).unwrap_err();
-        assert!(matches!(error, StoreError::Core(CoreError::CorruptLog { .. })));
+        assert!(matches!(
+            error,
+            StoreError::Core(CoreError::CorruptLog { .. })
+        ));
     }
 
     #[test]
@@ -808,7 +838,10 @@ mod tests {
         fs::create_dir_all(&events).unwrap();
         fs::write(segment_path(&events, 1), b"NOTOVVC!").unwrap();
         let error = scan_guild_streaming(dir.path(), false, |_, _| Ok(())).unwrap_err();
-        assert!(matches!(error, StoreError::Core(CoreError::CorruptLog { .. })));
+        assert!(matches!(
+            error,
+            StoreError::Core(CoreError::CorruptLog { .. })
+        ));
     }
 
     #[test]
