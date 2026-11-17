@@ -23,7 +23,7 @@ use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 
-use crate::backend::{BackendKind, EngineConfig, build_backend_with_tone};
+use crate::backend::{BackendKind, EngineConfig, backend_candidates, build_backend_with_tone};
 use crate::engine::AudioEngine;
 use crate::error::{AudioError, Result};
 
@@ -318,34 +318,36 @@ fn run_service(
 
 /// Build a backend and start it exactly once through the engine.
 ///
-/// An `auto` call that cannot open PipeWire falls back to the null backend,
-/// which is the documented behaviour of [`BackendKind::Auto`]. A codec or
-/// configuration failure is never retried on the null device.
+/// `auto` tries PipeWire, then ALSA, then null, stopping at the first backend
+/// that starts, which is the documented behaviour of [`BackendKind::Auto`]. A
+/// codec or configuration failure is never retried on the next backend.
 fn open_engine(config: &AudioCallConfig) -> Result<(AudioEngine, &'static str)> {
-    let (backend, backend_name) =
-        build_backend_with_tone(config.backend, &config.engine, config.test_tone_hz)?;
-    match AudioEngine::new(
-        config.call_id,
-        config.local_author,
-        config.engine.clone(),
-        backend,
-    ) {
-        Ok(engine) => Ok((engine, backend_name)),
-        Err(AudioError::Backend(_))
-            if config.backend == BackendKind::Auto && backend_name == "pipewire" =>
-        {
-            let (backend, backend_name) =
-                build_backend_with_tone(BackendKind::Null, &config.engine, config.test_tone_hz)?;
-            let engine = AudioEngine::new(
-                config.call_id,
-                config.local_author,
-                config.engine.clone(),
-                backend,
-            )?;
-            Ok((engine, backend_name))
+    let mut last_error = None;
+    for kind in backend_candidates(config.backend) {
+        let (backend, backend_name) =
+            match build_backend_with_tone(kind, &config.engine, config.test_tone_hz) {
+                Ok(pair) => pair,
+                Err(error) if config.backend == BackendKind::Auto => {
+                    last_error = Some(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+        match AudioEngine::new(
+            config.call_id,
+            config.local_author,
+            config.engine.clone(),
+            backend,
+        ) {
+            Ok(engine) => return Ok((engine, backend_name)),
+            Err(error @ AudioError::Backend(_)) if config.backend == BackendKind::Auto => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => Err(error),
     }
+    Err(last_error
+        .unwrap_or_else(|| AudioError::Backend("no audio backend was available".to_string())))
 }
 
 fn service_loop(

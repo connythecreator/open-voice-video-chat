@@ -31,7 +31,7 @@ pub const DEFAULT_PROFILE: &str = "default";
 const AUDIO_PROFILES: [&str; 3] = ["voice-standard", "voice-low", "voice-minimal"];
 
 /// Device backends the daemon understands.
-const AUDIO_BACKENDS: [&str; 3] = ["auto", "pipewire", "null"];
+const AUDIO_BACKENDS: [&str; 4] = ["auto", "pipewire", "alsa", "null"];
 
 /// Sample rates the audio pipeline accepts, in hertz.
 ///
@@ -290,7 +290,7 @@ impl ClientConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
     pub engine: String,
-    /// Device backend: `"auto"`, `"pipewire"` or `"null"`.
+    /// Device backend: `"auto"`, `"pipewire"`, `"alsa"` or `"null"`.
     pub backend: String,
     pub pipeline: Option<PathBuf>,
     pub sample_rate: u32,
@@ -792,9 +792,9 @@ mod tests {
         );
 
         config.audio.pipeline = None;
-        config.audio.backend = "alsa".to_string();
+        config.audio.backend = "jack".to_string();
         assert!(config.validate().is_err());
-        for backend in ["auto", "pipewire", "null"] {
+        for backend in ["auto", "pipewire", "alsa", "null"] {
             config.audio.backend = backend.to_string();
             assert!(config.validate().is_ok(), "{backend} should be accepted");
         }
@@ -885,10 +885,16 @@ mod tests {
         );
 
         config.media.turn_username = Some("alice".to_string());
-        assert!(config.validate().is_err(), "the credential is still missing");
+        assert!(
+            config.validate().is_err(),
+            "the credential is still missing"
+        );
 
         config.media.turn_credential = Some(String::new());
-        assert!(config.validate().is_err(), "an empty credential is not usable");
+        assert!(
+            config.validate().is_err(),
+            "an empty credential is not usable"
+        );
 
         config.media.turn_credential = Some("secret".to_string());
         config.validate().unwrap();
@@ -900,7 +906,10 @@ mod tests {
         config.validate().unwrap();
 
         config.media.turn_credential = Some("x".repeat(MAX_TURN_CREDENTIAL_BYTES + 1));
-        assert!(config.validate().is_err(), "oversized credentials are refused");
+        assert!(
+            config.validate().is_err(),
+            "oversized credentials are refused"
+        );
     }
 
     #[test]

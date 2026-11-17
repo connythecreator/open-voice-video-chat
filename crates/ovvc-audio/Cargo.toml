@@ -28,6 +28,9 @@ opus-pure = "0.2.3"
 # instead of trying to build pipewire-sys (and its pkg-config lookup) there.
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = { version = "0.10.1", optional = true, features = ["v0_3_49"] }
+# The ALSA backend is always compiled on Linux and loads libasound at runtime,
+# so the build needs no ALSA headers and the binary starts without the library.
+libloading = "0.9"
 
 [features]
 # The PipeWire device backend is optional so the workspace builds on machines

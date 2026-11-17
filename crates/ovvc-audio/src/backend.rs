@@ -285,13 +285,15 @@ impl AudioBackend for NullBackend {
 /// "the device is broken".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendKind {
-    /// Use PipeWire when it is compiled in and starts, otherwise null.
+    /// Use PipeWire, then ALSA, then null, stopping at the first that starts.
     #[default]
     Auto,
     /// A hardware-free backend, silent in production and measured by tests.
     Null,
     /// The native PipeWire capture and playback device.
     PipeWire,
+    /// The portable ALSA device, loaded from `libasound.so.2` at runtime.
+    Alsa,
 }
 
 impl BackendKind {
@@ -301,6 +303,7 @@ impl BackendKind {
             "auto" => Some(Self::Auto),
             "null" => Some(Self::Null),
             "pipewire" => Some(Self::PipeWire),
+            "alsa" => Some(Self::Alsa),
             _ => None,
         }
     }
@@ -311,6 +314,7 @@ impl BackendKind {
             Self::Auto => "auto",
             Self::Null => "null",
             Self::PipeWire => "pipewire",
+            Self::Alsa => "alsa",
         }
     }
 }
@@ -320,15 +324,49 @@ pub fn pipewire_compiled() -> bool {
     cfg!(all(target_os = "linux", feature = "pipewire"))
 }
 
+/// Whether this build compiled the ALSA backend.
+///
+/// ALSA is always compiled on Linux. It loads `libasound.so.2` at runtime, so
+/// the build needs no headers and the binary starts on a machine without the
+/// library; [`BackendKind::Alsa`] then reports a backend error instead.
+pub fn alsa_compiled() -> bool {
+    cfg!(target_os = "linux")
+}
+
 /// The device backends this build compiled in, in a stable order with `null`
 /// first. The daemon reports this so a user can see that a default build has
 /// no live device before a call rather than after a silent one.
 pub fn compiled_backends() -> Vec<&'static str> {
     let mut backends = vec!["null"];
+    if alsa_compiled() {
+        backends.push("alsa");
+    }
     if pipewire_compiled() {
         backends.push("pipewire");
     }
     backends
+}
+
+/// The backends to try for `kind`, best first.
+///
+/// `auto` tries the native PipeWire backend when it is compiled, then the
+/// portable ALSA backend on Linux, then null. An explicit kind is alone, so a
+/// configuration mistake cannot silently fall back to a different device.
+pub fn backend_candidates(kind: BackendKind) -> Vec<BackendKind> {
+    match kind {
+        BackendKind::Auto => {
+            let mut candidates = Vec::new();
+            if pipewire_compiled() {
+                candidates.push(BackendKind::PipeWire);
+            }
+            if alsa_compiled() {
+                candidates.push(BackendKind::Alsa);
+            }
+            candidates.push(BackendKind::Null);
+            candidates
+        }
+        explicit => vec![explicit],
+    }
 }
 
 /// The backend a call will try to open.
@@ -343,7 +381,8 @@ pub fn resolved_backend(kind: BackendKind) -> &'static str {
     match kind {
         BackendKind::Null => "null",
         BackendKind::PipeWire => "pipewire",
-        BackendKind::Auto if pipewire_compiled() => "auto",
+        BackendKind::Alsa => "alsa",
+        BackendKind::Auto if alsa_compiled() || pipewire_compiled() => "auto",
         BackendKind::Auto => "null",
     }
 }
@@ -360,6 +399,9 @@ pub fn validate_backend(kind: BackendKind) -> Result<()> {
             "built without the pipewire feature; rebuild with `--features pipewire` or set \
              [audio] backend = \"null\""
                 .to_string(),
+        )),
+        BackendKind::Alsa if !alsa_compiled() => Err(AudioError::Backend(
+            "the ALSA backend is Linux only; use the null backend on this platform".to_string(),
         )),
         _ => Ok(()),
     }
@@ -401,8 +443,27 @@ pub fn build_backend_with_tone(
     match kind {
         BackendKind::Null => Ok((null_backend(config, tone_hz), "null")),
         BackendKind::PipeWire => pipewire_backend(config, tone_hz),
+        BackendKind::Alsa => alsa_backend(config, tone_hz),
         BackendKind::Auto => Ok(auto_backend(config, tone_hz)),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn alsa_backend(
+    _config: &EngineConfig,
+    _tone_hz: Option<f32>,
+) -> Result<(Box<dyn AudioBackend>, &'static str)> {
+    Ok((Box::new(crate::alsa::AlsaBackend::new()), "alsa"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn alsa_backend(
+    _config: &EngineConfig,
+    _tone_hz: Option<f32>,
+) -> Result<(Box<dyn AudioBackend>, &'static str)> {
+    Err(AudioError::Backend(
+        "the ALSA backend is Linux only".to_string(),
+    ))
 }
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -426,25 +487,19 @@ fn pipewire_backend(
     ))
 }
 
-#[cfg(all(target_os = "linux", feature = "pipewire"))]
-fn auto_backend(
-    _config: &EngineConfig,
-    _tone_hz: Option<f32>,
-) -> (Box<dyn AudioBackend>, &'static str) {
-    // The service falls back to null when starting the device fails. The
-    // choice is made here only when the build cannot open a device at all.
-    (
-        Box::new(crate::pipewire::PipeWireBackend::new()),
-        "pipewire",
-    )
-}
-
-#[cfg(not(all(target_os = "linux", feature = "pipewire")))]
 fn auto_backend(
     config: &EngineConfig,
     tone_hz: Option<f32>,
 ) -> (Box<dyn AudioBackend>, &'static str) {
-    (null_backend(config, tone_hz), "null")
+    // The service retries the remaining candidates when starting this one
+    // fails. If even building the first candidate fails, null is the only
+    // backend left.
+    let kind = backend_candidates(BackendKind::Auto)
+        .into_iter()
+        .next()
+        .unwrap_or(BackendKind::Null);
+    build_backend_with_tone(kind, config, tone_hz)
+        .unwrap_or_else(|_| (null_backend(config, tone_hz), "null"))
 }
 
 fn backend_error(err: MediaError) -> AudioError {
@@ -455,6 +510,56 @@ fn backend_error(err: MediaError) -> AudioError {
 mod tests {
     use super::*;
     use ovvc_media::pipeline::MAX_SOURCES;
+
+    #[test]
+    fn the_alsa_backend_has_a_stable_name_and_parses() {
+        assert_eq!(BackendKind::parse("alsa"), Some(BackendKind::Alsa));
+        assert_eq!(BackendKind::Alsa.as_str(), "alsa");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_build_always_offers_alsa() {
+        assert!(compiled_backends().contains(&"alsa"));
+        assert!(validate_backend(BackendKind::Alsa).is_ok());
+        assert_eq!(resolved_backend(BackendKind::Auto), "auto");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_non_linux_build_refuses_an_explicit_alsa_backend() {
+        assert!(validate_backend(BackendKind::Alsa).is_err());
+        assert!(!compiled_backends().contains(&"alsa"));
+    }
+
+    #[test]
+    fn auto_tries_pipewire_then_alsa_then_null() {
+        let mut expected = Vec::new();
+        if pipewire_compiled() {
+            expected.push(BackendKind::PipeWire);
+        }
+        if alsa_compiled() {
+            expected.push(BackendKind::Alsa);
+        }
+        expected.push(BackendKind::Null);
+        assert_eq!(backend_candidates(BackendKind::Auto), expected);
+    }
+
+    #[test]
+    fn an_explicit_backend_is_the_only_candidate() {
+        assert_eq!(
+            backend_candidates(BackendKind::Null),
+            vec![BackendKind::Null]
+        );
+        assert_eq!(
+            backend_candidates(BackendKind::Alsa),
+            vec![BackendKind::Alsa]
+        );
+        assert_eq!(
+            backend_candidates(BackendKind::PipeWire),
+            vec![BackendKind::PipeWire]
+        );
+    }
 
     #[test]
     fn the_default_config_values_are_the_documented_ones() {
@@ -610,34 +715,39 @@ mod tests {
             ("auto", BackendKind::Auto),
             ("null", BackendKind::Null),
             ("pipewire", BackendKind::PipeWire),
+            ("alsa", BackendKind::Alsa),
             ("  AUTO  ", BackendKind::Auto),
             (" Null ", BackendKind::Null),
             ("PipeWire", BackendKind::PipeWire),
+            (" ALSA ", BackendKind::Alsa),
         ] {
             assert_eq!(BackendKind::parse(name), Some(kind), "{name:?}");
         }
-        assert_eq!(BackendKind::parse("alsa"), None);
+        assert_eq!(BackendKind::parse("bogus"), None);
         assert_eq!(BackendKind::parse(""), None);
 
-        for kind in [BackendKind::Auto, BackendKind::Null, BackendKind::PipeWire] {
+        for kind in [
+            BackendKind::Auto,
+            BackendKind::Null,
+            BackendKind::PipeWire,
+            BackendKind::Alsa,
+        ] {
             assert_eq!(BackendKind::parse(kind.as_str()), Some(kind));
         }
     }
 
     #[test]
-    fn null_builds_a_silent_backend_and_auto_prefers_it_without_pipewire() {
+    fn null_builds_a_silent_backend_and_auto_prefers_the_first_candidate() {
         let config = EngineConfig::default();
         let (_backend, name) = build_backend(BackendKind::Null, &config).expect("null backend");
         assert_eq!(name, "null");
 
         let (_backend, auto_name) =
             build_backend(BackendKind::Auto, &config).expect("auto backend");
-        assert!(
-            matches!(auto_name, "null" | "pipewire"),
-            "unexpected auto backend {auto_name}"
-        );
-        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
-        assert_eq!(auto_name, "null");
+        let expected = backend_candidates(BackendKind::Auto)
+            .first()
+            .map(|kind| kind.as_str());
+        assert_eq!(Some(auto_name), expected);
     }
 
     #[test]
@@ -648,18 +758,21 @@ mod tests {
         assert!(validate_backend(BackendKind::Null).is_ok());
         assert!(validate_backend(BackendKind::Auto).is_ok());
 
+        if alsa_compiled() {
+            assert!(backends.contains(&"alsa"));
+            assert_eq!(resolved_backend(BackendKind::Alsa), "alsa");
+            assert!(validate_backend(BackendKind::Alsa).is_ok());
+        } else {
+            assert!(!backends.contains(&"alsa"));
+            assert!(validate_backend(BackendKind::Alsa).is_err());
+        }
+
         if pipewire_compiled() {
             assert!(backends.contains(&"pipewire"));
             assert_eq!(resolved_backend(BackendKind::PipeWire), "pipewire");
-            assert_eq!(
-                resolved_backend(BackendKind::Auto),
-                "auto",
-                "auto must not claim a device it may fall back from"
-            );
             assert!(validate_backend(BackendKind::PipeWire).is_ok());
         } else {
             assert!(!backends.contains(&"pipewire"));
-            assert_eq!(resolved_backend(BackendKind::Auto), "null");
             let error = validate_backend(BackendKind::PipeWire)
                 .expect_err("an explicit pipewire backend must be refused");
             assert!(
@@ -669,6 +782,17 @@ mod tests {
                 "unexpected error: {error}"
             );
         }
+
+        let expected_auto = if alsa_compiled() || pipewire_compiled() {
+            "auto"
+        } else {
+            "null"
+        };
+        assert_eq!(
+            resolved_backend(BackendKind::Auto),
+            expected_auto,
+            "auto must not claim a device it may fall back from"
+        );
     }
 
     #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
