@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 use ovvc_core::{AuthorId, CallId, MAX_MEDIA_PLAINTEXT_BYTES};
 use ovvc_crypto::MediaKeyring;
 use ovvc_media::packet::{MediaKind, MediaPacket};
+use str0m::change::{SdpAnswer, SdpOffer};
+use str0m::Candidate;
 use tokio::sync::mpsc::Sender;
 
+use crate::candidates::{remote_candidate, validate_remote_candidate, validate_remote_sdp};
 use crate::config::RtcConfig;
 use crate::error::{Result, RtcError};
 use crate::peer::{self, MediaCrypto, PeerHandle, PeerState};
@@ -21,6 +24,9 @@ use crate::signal::RtcSignal;
 
 /// Attempts after which the negotiation retry stops doubling.
 const NEGOTIATION_MAX_DOUBLINGS: u32 = 3;
+
+/// Bound on candidates buffered for an author with no peer yet.
+const MAX_PENDING_CANDIDATES: usize = 32;
 
 /// A length and digest of the last RTP payload read from a peer.
 ///
@@ -123,6 +129,8 @@ pub struct RtcManager {
     config: RtcConfig,
     event_tx: Sender<RtcEvent>,
     peers: HashMap<AuthorId, PeerHandle>,
+    /// Candidates that arrived before the peer existed, drained once it does.
+    pending_candidates: HashMap<AuthorId, Vec<Candidate>>,
     /// Per-call media keys. A frame is sealed for each remote author before it
     /// is written and opened again after it is read.
     keys: Arc<RwLock<MediaKeyring>>,
@@ -154,6 +162,7 @@ impl RtcManager {
             config,
             event_tx,
             peers: HashMap::new(),
+            pending_candidates: HashMap::new(),
             keys,
             decrypt_errors: Arc::new(AtomicU64::new(0)),
             negotiation: HashMap::new(),
@@ -226,7 +235,17 @@ impl RtcManager {
             self.crypto(),
         )
         .await?;
-        self.peers.insert(remote, handle);
+        self.peers.insert(remote, handle.clone());
+        if let Some(candidates) = self.pending_candidates.remove(&remote) {
+            for candidate in candidates {
+                if let Err(err) = handle.add_candidate(candidate).await {
+                    self.emit_error(format!(
+                        "peer {} buffered candidate rejected: {err}",
+                        remote.short()
+                    ));
+                }
+            }
+        }
         self.negotiation.insert(
             remote,
             Negotiation {
@@ -259,6 +278,7 @@ impl RtcManager {
     /// stalled or failed connection needs so the next install backs off.
     async fn cleanup_peer(&mut self, remote: AuthorId, keep_negotiation: bool) {
         let removed = self.peers.remove(&remote);
+        self.pending_candidates.remove(&remote);
         if !keep_negotiation {
             self.negotiation.remove(&remote);
         }
@@ -288,16 +308,133 @@ impl RtcManager {
     }
 
     /// Apply a signalling message received from `from`.
+    ///
+    /// Malformed signals and messages for an author this manager has no peer
+    /// for are returned as errors. A message that is well-formed but cannot be
+    /// applied to the peer is reported as [`RtcEvent::Error`] and the peer is
+    /// removed; the remaining peers are untouched.
     pub async fn on_signal(&mut self, from: AuthorId, signal: RtcSignal) -> Result<()> {
         signal.validate()?;
         if from == self.local_author {
             return Err(RtcError::SelfPeer);
         }
         self.reap_failed(from).await;
-        let _ = (from, signal);
-        Err(RtcError::WebRtc(
-            "signal handling is not wired into the str0m manager yet".to_string(),
-        ))
+
+        match signal {
+            RtcSignal::Offer { sdp } => self.on_offer(from, sdp).await,
+            RtcSignal::Answer { sdp } => self.on_answer(from, sdp).await,
+            RtcSignal::Candidate { candidate, .. } => {
+                self.on_candidate(from, candidate).await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn on_offer(&mut self, from: AuthorId, sdp: String) -> Result<()> {
+        if from > self.local_author {
+            return Err(RtcError::Signal(format!(
+                "unexpected offer from {}: the lower author must offer",
+                from.short()
+            )));
+        }
+        if let Err(message) = validate_remote_sdp(&sdp, &self.config) {
+            self.emit_error(format!("offer from {} rejected: {message}", from.short()));
+            return Err(RtcError::Signal(message));
+        }
+
+        if !self.peers.contains_key(&from) {
+            self.install_new_peer(from).await?;
+        } else if self
+            .peers
+            .get(&from)
+            .is_some_and(|handle| handle.state() == PeerState::Connected)
+        {
+            // A duplicate offer on a connected peer is glare; ignore it.
+            return Ok(());
+        }
+
+        let handle = self
+            .peers
+            .get(&from)
+            .cloned()
+            .ok_or(RtcError::UnknownPeer(from))?;
+        let offer = match SdpOffer::from_sdp_string(&sdp) {
+            Ok(offer) => offer,
+            Err(err) => {
+                self.emit_error(format!("peer {}: invalid offer SDP: {err}", from.short()));
+                self.cleanup_peer(from, false).await;
+                return Err(RtcError::Signal(format!("invalid offer SDP: {err}")));
+            }
+        };
+        if let Err(err) = handle.apply_offer(offer).await {
+            self.emit_error(format!("peer {}: failed to apply offer: {err}", from.short()));
+            self.cleanup_peer(from, false).await;
+            return Err(err);
+        }
+        self.touch_negotiation(from);
+        Ok(())
+    }
+
+    async fn on_answer(&mut self, from: AuthorId, sdp: String) -> Result<()> {
+        if let Err(message) = validate_remote_sdp(&sdp, &self.config) {
+            self.emit_error(format!("answer from {} rejected: {message}", from.short()));
+            return Err(RtcError::Signal(message));
+        }
+        let handle = self
+            .peers
+            .get(&from)
+            .cloned()
+            .ok_or(RtcError::UnknownPeer(from))?;
+        let answer = match SdpAnswer::from_sdp_string(&sdp) {
+            Ok(answer) => answer,
+            Err(err) => {
+                self.emit_error(format!("peer {}: invalid answer SDP: {err}", from.short()));
+                self.cleanup_peer(from, false).await;
+                return Err(RtcError::Signal(format!("invalid answer SDP: {err}")));
+            }
+        };
+        if let Err(err) = handle.apply_answer(answer).await {
+            self.emit_error(format!("peer {}: failed to apply answer: {err}", from.short()));
+            self.cleanup_peer(from, false).await;
+            return Err(err);
+        }
+        self.touch_negotiation(from);
+        Ok(())
+    }
+
+    async fn on_candidate(&mut self, from: AuthorId, candidate: String) {
+        if let Err(reason) = validate_remote_candidate(&candidate, &self.config) {
+            self.emit_error(format!("candidate from {} rejected: {reason}", from.short()));
+            return;
+        }
+        let candidate = match remote_candidate(&candidate) {
+            Ok(candidate) => candidate,
+            Err(err) => {
+                self.emit_error(format!("candidate from {} rejected: {err}", from.short()));
+                return;
+            }
+        };
+
+        if let Some(handle) = self.peers.get(&from).cloned() {
+            if let Err(err) = handle.add_candidate(candidate).await {
+                self.emit_error(format!("candidate from {} rejected: {err}", from.short()));
+            }
+        } else {
+            let buffered = self.pending_candidates.entry(from).or_default();
+            if buffered.len() < MAX_PENDING_CANDIDATES {
+                buffered.push(candidate);
+            }
+        }
+    }
+
+    fn touch_negotiation(&mut self, remote: AuthorId) {
+        if let Some(negotiation) = self.negotiation.get_mut(&remote) {
+            negotiation.started = Instant::now();
+        }
+    }
+
+    fn emit_error(&self, message: String) {
+        let _ = self.event_tx.try_send(RtcEvent::Error(message));
     }
 
     /// Write the Opus payload to every live peer.
