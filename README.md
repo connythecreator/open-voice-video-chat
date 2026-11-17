@@ -82,12 +82,12 @@ the policy view is read-only.
   egui 0.37 and eframe 0.37 stack requires it. Install with
   [rustup](https://rustup.rs/).
 * **A C compiler** for `ring` (WebRTC and libp2p). CMake is not used. pkg-config
-  is only needed for the live audio backend.
+  is required by the GUI build and the live audio backend.
 * **Linux GUI development libraries** for the desktop client. On Debian or
   Ubuntu:
 
   ```sh
-  sudo apt-get install build-essential \
+  sudo apt-get install build-essential pkg-config \
     libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev \
     libwayland-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev
   ```
