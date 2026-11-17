@@ -672,8 +672,16 @@ impl App {
     /// so a new path cannot forget one of the requests.
     fn enter_guild(&mut self, guild_id: GuildId) {
         // The daemon keeps a call running until it receives a leave frame, so
-        // hang up before the state layer forgets which call it belonged to.
-        self.leave_voice_call();
+        // hang up when the guild actually changes. A resync of the same guild
+        // must not drop a live call.
+        if self
+            .state
+            .voice
+            .guild
+            .is_some_and(|current| current != guild_id)
+        {
+            self.leave_voice_call();
+        }
         // A selection can change twice before this runs (a guild joined and
         // then switched back), so this also drops stale per-guild state.
         self.state.select_guild(guild_id);

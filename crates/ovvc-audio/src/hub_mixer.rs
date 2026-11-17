@@ -91,7 +91,7 @@ use ovvc_media::MediaError;
 use ovvc_media::jitter::{JitterBuffer, PushOutcome};
 use ovvc_media::pipeline::MAX_SOURCES;
 
-use crate::backend::{EngineConfig, pipeline_gain};
+use crate::backend::EngineConfig;
 use crate::codec::{OpusDecoder, OpusEncoder};
 use crate::error::{AudioError, Result};
 
@@ -458,22 +458,19 @@ impl HubMixer {
         }
 
         let local_playback = self.build_local_mix(&decoded);
-        // The hub's local playback goes through `AudioEngine::play_local_mix`,
-        // which applies the playback gain. The per-listener mixes leave this
-        // process already encoded, so the same gain has to be applied here or
-        // the leaves hear a different level from the hub.
-        let playback_gain = pipeline_gain(&self.config.playback_pipeline);
+        // The playback gain belongs to the listener that plays the mix. The
+        // hub applies its own gain in `play_local_mix`, and each leaf applies
+        // its own when it decodes this downlink, so scaling here would apply
+        // the hub's gain twice.
         let mut listener_frames = Vec::with_capacity(self.listeners.len());
         for (listener, sink) in self.listeners.iter_mut() {
-            let (mut mixed, sources) = mix_excluding(&decoded, *listener, frame_samples);
+            let (mixed, sources) = mix_excluding(&decoded, *listener, frame_samples);
             if sources == 0 {
                 // The only source that produced this tick was this listener's
                 // own stream, so there is nothing to send. This is the
                 // self-exclusion rule at frame level.
                 continue;
             }
-            scale(&mut mixed, playback_gain);
-
             let payload = sink.encoder.encode(&mixed)?;
             let (peak, sum_squares) = energy(&mixed);
             sink.frames_encoded = sink.frames_encoded.saturating_add(1);
@@ -605,17 +602,6 @@ fn energy(samples: &[i16]) -> (i16, f64) {
         sum_squares += value * value;
     }
     (peak, sum_squares)
-}
-
-/// Scale a mix by a linear gain, clamping to the `i16` range.
-fn scale(samples: &mut [i16], gain: f32) {
-    if (gain - 1.0).abs() < f32::EPSILON {
-        return;
-    }
-    for sample in samples {
-        let value = (f32::from(*sample) * gain).round();
-        *sample = value.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-    }
 }
 
 fn rms_of(sum_squares: f64, count: usize) -> f32 {
@@ -1168,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn the_playback_gain_reaches_every_listener_mix() {
+    fn the_hub_leaves_the_playback_gain_to_each_leaf() {
         use ovvc_media::pipeline::AudioNodeKind;
 
         let with_gain = |gain: f32| {
@@ -1201,19 +1187,15 @@ mod tests {
         let unity_mix = find_listener(&unity_frame, LEAF_B).expect("unity listener frame");
         let halved_mix = find_listener(&halved_frame, LEAF_B).expect("halved listener frame");
 
-        // The pre-encode mix records the gain exactly; Opus's own gain
-        // adaptation makes the decoded energy a poor comparison for one frame.
-        assert!(
-            halved_mix.peak <= unity_mix.peak * 3 / 5 && halved_mix.peak >= unity_mix.peak * 2 / 5,
-            "the 0.5 playback gain did not reach the listener mix: {} vs {}",
-            halved_mix.peak,
-            unity_mix.peak
+        // The leaf applies its own playback gain in `pump_playback`. If the
+        // hub scaled the downlink as well, the leaf's gain would apply twice.
+        assert_eq!(
+            halved_mix.peak, unity_mix.peak,
+            "the hub must not bake its playback gain into a leaf downlink"
         );
-        assert!(
-            halved_mix.rms < unity_mix.rms * 0.7,
-            "the listener RMS ignored the playback gain: {} vs {}",
-            halved_mix.rms,
-            unity_mix.rms
+        assert_eq!(
+            halved_mix.rms, unity_mix.rms,
+            "the hub must not scale a listener mix by its own playback gain"
         );
     }
 }

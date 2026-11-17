@@ -73,6 +73,48 @@ fn guild_channel_and_message_roundtrip() {
 }
 
 #[test]
+fn a_leave_is_recorded_until_the_member_joins_again() {
+    let alice = identity(40);
+    let bob = identity(41);
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let created = store.create_guild("people", &alice).unwrap();
+    store
+        .append_member_joined(created.guild.id, "bob", &bob)
+        .unwrap();
+
+    assert!(
+        !store
+            .has_departed(created.guild.id, bob.author_id())
+            .unwrap()
+    );
+    store.leave_guild(created.guild.id, &bob).unwrap();
+    assert!(
+        store
+            .has_departed(created.guild.id, bob.author_id())
+            .unwrap(),
+        "a leave must be visible to the rejoin guard"
+    );
+    assert!(
+        !store
+            .list_members(created.guild.id)
+            .unwrap()
+            .iter()
+            .any(|member| member.author == bob.author_id())
+    );
+
+    store
+        .append_member_joined(created.guild.id, "bob", &bob)
+        .unwrap();
+    assert!(
+        !store
+            .has_departed(created.guild.id, bob.author_id())
+            .unwrap(),
+        "a fresh join clears the departure marker"
+    );
+}
+
+#[test]
 fn multiple_authors_order_and_verify() {
     let alice = identity(3);
     let bob = identity(4);

@@ -546,6 +546,16 @@ pub trait Storage: Send {
     /// membership; a peer cannot make someone a member by posting.
     fn list_members(&self, guild_id: GuildId) -> Result<Vec<MemberInfo>>;
 
+    /// Whether the latest membership metadata for `author` records a leave.
+    ///
+    /// Backends that do not track membership metadata return `false`. Callers
+    /// use this to avoid undoing a deliberate leave when a later event from
+    /// the same guild arrives.
+    fn has_departed(&self, guild_id: GuildId, author: AuthorId) -> Result<bool> {
+        let _ = (guild_id, author);
+        Ok(false)
+    }
+
     /// Record `identity`'s display name in a guild.
     ///
     /// When the stored name differs this appends a signed `MemberRenamed`

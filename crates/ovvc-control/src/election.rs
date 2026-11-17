@@ -540,11 +540,29 @@ impl Election {
                 Ordering::Equal
             }
         });
+        // A caller can ask for a view between ticks. If the master or backup
+        // has since gone silent, naming it would let a snapshot route media
+        // to a member its own candidate list has already dropped.
+        let master = self.master.clone().filter(|candidate| {
+            self.claims
+                .get(&candidate.author)
+                .is_some_and(|claim| claim.is_live(now_ms, self.config.claim_timeout_ms))
+        });
+        let backup = self.backup.clone().filter(|candidate| {
+            self.claims
+                .get(&candidate.author)
+                .is_some_and(|claim| self.visible(claim, now_ms))
+        });
+        let lease_until_ms = if master.is_some() {
+            self.lease_until_ms
+        } else {
+            0
+        };
         ElectionView {
             term: self.term,
-            master: self.master.clone(),
-            backup: self.backup.clone(),
-            lease_until_ms: self.lease_until_ms,
+            master,
+            backup,
+            lease_until_ms,
             candidates,
         }
     }
@@ -1546,6 +1564,35 @@ mod tests {
         assert!(election.master().is_none());
         assert!(election.backup().is_none());
         assert!(election.view(21_001).candidates.is_empty());
+    }
+
+    #[test]
+    fn a_view_between_ticks_does_not_name_an_expired_master() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        election.claim(alice, priority(5), 1000);
+        election.claim(bob, priority(4), 1000);
+        election.tick(1000);
+        assert_eq!(
+            election.master().map(|candidate| candidate.author),
+            Some(alice)
+        );
+
+        let later = 1000 + election.config.claim_timeout_ms + 1;
+        let view = election.view(later);
+        assert!(
+            view.master.is_none(),
+            "an expired master must not be named between ticks"
+        );
+        assert_eq!(view.lease_until_ms, 0);
+        assert!(
+            !view
+                .candidates
+                .iter()
+                .any(|candidate| candidate.author == alice),
+            "the same view must not list the expired master as a candidate"
+        );
     }
 
     #[test]

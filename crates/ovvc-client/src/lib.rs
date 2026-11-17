@@ -1927,6 +1927,12 @@ impl Runtime {
             if !members.iter().any(|member| member.author == peer) {
                 return;
             }
+            // A later event in a direct guild must not undo a deliberate
+            // leave. The leave tombstone outranks the peer's roster entry
+            // until this identity joins again.
+            if store.has_departed(guild_id, me).unwrap_or(false) {
+                return;
+            }
             drop(store);
             self.display_name_shared_with(peer)
         };
@@ -2261,6 +2267,48 @@ mod tests {
             }
             other => panic!("expected a local Event, got {other:?}"),
         }
+    }
+
+    /// A later event in a direct guild must not undo a deliberate leave. The
+    /// rejoin path exists for an imported log that arrives out of order, not
+    /// for reopening a conversation the user closed.
+    #[test]
+    fn a_later_direct_event_does_not_undo_a_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::open_local(dir.path()).unwrap();
+        let me = client.author_id();
+        let peer = Identity::from_seed([9u8; 32]);
+        let dm = direct_guild_id(&me, &peer.author_id());
+
+        client
+            .runtime
+            .ensure_direct_guild(dm, "peer", "me")
+            .unwrap();
+        client
+            .store()
+            .append_member_joined(dm, "peer", &peer)
+            .unwrap();
+        client.leave_guild(dm).unwrap();
+
+        let roster = client.store().list_members(dm).unwrap();
+        assert!(
+            !roster.iter().any(|member| member.author == me),
+            "the leave must remove this identity from the roster"
+        );
+        assert!(
+            roster
+                .iter()
+                .any(|member| member.author == peer.author_id()),
+            "the peer stays on the roster"
+        );
+
+        client.runtime.maybe_join_direct_guild(dm, peer.author_id());
+
+        let roster = client.store().list_members(dm).unwrap();
+        assert!(
+            !roster.iter().any(|member| member.author == me),
+            "a later event must not rejoin a direct conversation we left"
+        );
     }
 
     /// The transport proves who sent a media frame. A packet claiming another

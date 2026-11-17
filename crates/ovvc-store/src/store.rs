@@ -1476,6 +1476,15 @@ impl Store {
         Ok(Some(postcard::from_bytes(value.value())?))
     }
 
+    fn has_departed_inner(&self, guild_id: GuildId, author: AuthorId) -> Result<bool> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(META_SOURCE)?;
+        let Some(value) = table.get(member_meta_key(guild_id, author).as_slice())? else {
+            return Ok(false);
+        };
+        Ok(postcard::from_bytes::<EventSource>(value.value())?.removed)
+    }
+
     fn set_display_name_inner(
         &mut self,
         guild_id: GuildId,
@@ -3103,6 +3112,10 @@ impl Storage for Store {
 
     fn list_members(&self, guild_id: GuildId) -> CoreResult<Vec<MemberInfo>> {
         core_result(self.list_members_inner(guild_id))
+    }
+
+    fn has_departed(&self, guild_id: GuildId, author: AuthorId) -> CoreResult<bool> {
+        core_result(self.has_departed_inner(guild_id, author))
     }
 
     fn append_member_joined(

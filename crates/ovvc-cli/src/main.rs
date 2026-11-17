@@ -2354,7 +2354,7 @@ fn print_voice_snapshot(
         snapshot.hub_policy.trust.name(),
         snapshot.key_epoch
     );
-    outln!("{}", media_label(&snapshot.topology));
+    outln!("{}", media_label(&snapshot.topology, snapshot.hub_policy));
     for member in &snapshot.members {
         let mut markers = member_markers(member.state);
         for marker in role_markers(
