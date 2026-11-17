@@ -84,9 +84,9 @@
 use std::collections::BTreeMap;
 
 use ovvc_core::AuthorId;
+use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::MediaError;
 use ovvc_media::jitter::{JitterBuffer, PushOutcome};
-use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::pipeline::MAX_SOURCES;
 
 use crate::backend::EngineConfig;

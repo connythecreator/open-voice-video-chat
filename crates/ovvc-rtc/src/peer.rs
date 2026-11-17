@@ -69,10 +69,7 @@ pub(crate) enum PeerCommand {
     ApplyOffer(SdpOffer),
     ApplyAnswer(SdpAnswer),
     AddCandidate(Candidate),
-    WriteMedia {
-        payload: Vec<u8>,
-        frame_ms: u16,
-    },
+    WriteMedia { payload: Vec<u8>, frame_ms: u16 },
     Stats(oneshot::Sender<RtcPeerStats>),
     Close(oneshot::Sender<()>),
 }
@@ -85,10 +82,7 @@ pub(crate) struct MediaCrypto {
 }
 
 impl MediaCrypto {
-    pub(crate) fn new(
-        keys: Arc<RwLock<MediaKeyring>>,
-        decrypt_errors: Arc<AtomicU64>,
-    ) -> Self {
+    pub(crate) fn new(keys: Arc<RwLock<MediaKeyring>>, decrypt_errors: Arc<AtomicU64>) -> Self {
         Self {
             keys,
             decrypt_errors,
@@ -100,6 +94,7 @@ impl MediaCrypto {
 pub(crate) struct PeerShared {
     state: Mutex<PeerState>,
     failed: AtomicBool,
+    remote_applied: AtomicBool,
     decrypt_errors: AtomicU64,
     call_decrypt_errors: Arc<AtomicU64>,
     last_wire: Mutex<Option<WireFingerprint>>,
@@ -119,6 +114,7 @@ impl PeerShared {
         Self {
             state: Mutex::new(PeerState::New),
             failed: AtomicBool::new(false),
+            remote_applied: AtomicBool::new(false),
             decrypt_errors: AtomicU64::new(0),
             call_decrypt_errors: decrypt_errors,
             last_wire: Mutex::new(None),
@@ -135,6 +131,14 @@ impl PeerShared {
 
     pub(crate) fn failed(&self) -> bool {
         self.failed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn remote_applied(&self) -> bool {
+        self.remote_applied.load(Ordering::SeqCst)
+    }
+
+    fn mark_remote_applied(&self) {
+        self.remote_applied.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn record_wire_payload(&self, payload: &[u8]) {
@@ -200,6 +204,10 @@ impl PeerHandle {
         self.shared.failed()
     }
 
+    pub(crate) fn remote_applied(&self) -> bool {
+        self.shared.remote_applied()
+    }
+
     pub(crate) fn last_wire_fingerprint(&self) -> Option<WireFingerprint> {
         self.shared.last_wire_fingerprint()
     }
@@ -225,7 +233,8 @@ impl PeerHandle {
     }
 
     pub(crate) async fn write_media(&self, payload: Vec<u8>, frame_ms: u16) -> Result<()> {
-        self.send(PeerCommand::WriteMedia { payload, frame_ms }).await
+        self.send(PeerCommand::WriteMedia { payload, frame_ms })
+            .await
     }
 
     pub(crate) async fn stats(&self) -> Result<RtcPeerStats> {
@@ -284,9 +293,7 @@ pub(crate) async fn spawn_peer(
                 candidate: added.to_sdp_string(),
                 mid: None,
             };
-            let _ = event_tx
-                .send(RtcEvent::Signal { to: remote, signal })
-                .await;
+            let _ = event_tx.send(RtcEvent::Signal { to: remote, signal }).await;
         }
         sockets.push((local_addr, Arc::new(socket)));
     }
@@ -304,22 +311,17 @@ pub(crate) async fn spawn_peer(
         let input_tx = input_tx.clone();
         readers.push(tokio::spawn(async move {
             let mut buf = [0u8; 2000];
-            loop {
-                match socket.recv_from(&mut buf).await {
-                    Ok((n, source)) => {
-                        let Ok(destination) = socket.local_addr() else {
-                            break;
-                        };
-                        let inbound = Inbound {
-                            source,
-                            destination,
-                            contents: buf[..n].to_vec(),
-                        };
-                        if input_tx.send(inbound).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
+            while let Ok((n, source)) = socket.recv_from(&mut buf).await {
+                let Ok(destination) = socket.local_addr() else {
+                    break;
+                };
+                let inbound = Inbound {
+                    source,
+                    destination,
+                    contents: buf[..n].to_vec(),
+                };
+                if input_tx.send(inbound).await.is_err() {
+                    break;
                 }
             }
         }));
@@ -366,16 +368,7 @@ async fn driver(
     crypto: MediaCrypto,
 ) {
     driver_loop(
-        rtc,
-        sockets,
-        input_rx,
-        commands,
-        shared,
-        event_tx,
-        remote,
-        local,
-        call_id,
-        crypto,
+        rtc, sockets, input_rx, commands, shared, event_tx, remote, local, call_id, crypto,
     )
     .await;
     for reader in readers {
@@ -404,13 +397,7 @@ async fn driver_loop(
 
     loop {
         let timeout = match drain_output(
-            &mut rtc,
-            &sockets,
-            &shared,
-            &event_tx,
-            remote,
-            &crypto,
-            call_id,
+            &mut rtc, &sockets, &shared, &event_tx, remote, &crypto, call_id,
         )
         .await
         {
@@ -464,6 +451,7 @@ async fn driver_loop(
                             Ok(answer) => {
                                 mid = offered_mid;
                                 remote_applied = true;
+                                shared.mark_remote_applied();
                                 for candidate in pending_candidates.drain(..) {
                                     rtc.add_remote_candidate(candidate);
                                 }
@@ -482,6 +470,12 @@ async fn driver_loop(
                     }
                     PeerCommand::ApplyAnswer(answer) => {
                         let Some(pending) = pending_offer.take() else {
+                            // A duplicate or crossed answer on a peer that
+                            // already applied one is stale signalling, not a
+                            // session failure.
+                            if remote_applied || shared.state() == PeerState::Connected {
+                                continue;
+                            }
                             fail(&shared, &event_tx, remote, "answer without a pending offer".to_string());
                             return;
                         };
@@ -490,6 +484,7 @@ async fn driver_loop(
                             return;
                         }
                         remote_applied = true;
+                        shared.mark_remote_applied();
                         for candidate in pending_candidates.drain(..) {
                             rtc.add_remote_candidate(candidate);
                         }
@@ -509,7 +504,7 @@ async fn driver_loop(
                             )));
                             continue;
                         };
-                        let Some(mut writer) = rtc.writer(mid) else {
+                        let Some(writer) = rtc.writer(mid) else {
                             let _ = event_tx.try_send(RtcEvent::Error(format!(
                                 "peer {} has no writer for the audio media",
                                 remote.short()
@@ -560,10 +555,9 @@ async fn driver_loop(
                 };
                 let contents = match contents.as_slice().try_into() {
                     Ok(contents) => contents,
-                    Err(_) => {
-                        fail(&shared, &event_tx, remote, "UDP packet larger than str0m accepts".to_string());
-                        return;
-                    }
+                    // A malformed or unrelated datagram on the advertised port
+                    // is not a session failure; drop it and keep reading.
+                    Err(_) => continue,
                 };
                 let input = Input::Receive(
                     Instant::now(),
@@ -574,9 +568,11 @@ async fn driver_loop(
                         contents,
                     },
                 );
-                if let Err(err) = rtc.handle_input(input) {
-                    fail(&shared, &event_tx, remote, format!("network input: {err}"));
-                    return;
+                if rtc.handle_input(input).is_err() {
+                    // A single unparseable or unauthenticated datagram must not
+                    // tear down the peer; the ICE/DTLS state machines keep
+                    // their own timers and retries.
+                    continue;
                 }
             }
             _ = sleep => {
@@ -615,19 +611,11 @@ async fn drain_output(
             Output::Event(event) => match event {
                 Event::Connected => shared.set_state(PeerState::Connected),
                 Event::IceConnectionStateChange(ice_state) => {
-                    let state = PeerState::from_ice(ice_state);
-                    shared.set_state(state);
-                    if state == PeerState::Disconnected {
-                        let _ = event_tx.try_send(RtcEvent::Error(format!(
-                            "peer {} disconnected",
-                            remote.short()
-                        )));
-                    }
+                    apply_ice_state(shared, ice_state);
                 }
                 Event::MediaData(data) => {
                     let seq = **data.seq_range.start() as u16;
-                    let timestamp_ms =
-                        data.time.numer() * 1_000 / u64::from(data.time.denom());
+                    let timestamp_ms = data.time.numer() * 1_000 / u64::from(data.time.denom());
                     let _ = crate::media::deliver_media(
                         crypto,
                         shared,
@@ -645,14 +633,15 @@ async fn drain_output(
                             peer.selected_candidate_pair
                                 .and_then(|pair| pair.current_round_trip_time)
                         });
-                        cache.rtt_ms = rtt
-                            .map(|duration| duration.as_millis() as u32)
-                            .unwrap_or(0);
+                        cache.rtt_ms = rtt.map(|duration| duration.as_millis() as u32).unwrap_or(0);
                     }
                 }
                 Event::MediaIngressStats(stats) => {
                     if let Ok(mut cache) = shared.stats.lock() {
                         cache.bytes_received = stats.bytes;
+                        if let Some(lost) = estimate_packets_lost(stats.loss, stats.packets) {
+                            cache.packets_lost = lost;
+                        }
                     }
                 }
                 Event::MediaEgressStats(stats) => {
@@ -666,9 +655,23 @@ async fn drain_output(
     }
 }
 
+fn apply_ice_state(shared: &PeerShared, ice_state: IceConnectionState) {
+    shared.set_state(PeerState::from_ice(ice_state));
+}
+
+/// Estimate the cumulative lost packet count from the RTCP loss fraction and
+/// the total packets received. str0m exposes a fraction, not a count.
+fn estimate_packets_lost(loss: Option<f32>, packets: u64) -> Option<i64> {
+    loss.filter(|loss| loss.is_finite() && *loss >= 0.0)
+        .map(|loss| (f64::from(loss) * packets as f64).round() as i64)
+}
+
 fn fail(shared: &PeerShared, event_tx: &Sender<RtcEvent>, remote: AuthorId, message: String) {
     shared.mark_failed();
-    let _ = event_tx.try_send(RtcEvent::Error(format!("peer {}: {message}", remote.short())));
+    let _ = event_tx.try_send(RtcEvent::Error(format!(
+        "peer {}: {message}",
+        remote.short()
+    )));
 }
 
 #[cfg(test)]
@@ -761,5 +764,71 @@ mod tests {
         );
         assert!(!a.failed());
         assert!(!b.failed());
+    }
+
+    #[test]
+    fn lost_packets_are_estimated_from_the_ingress_fraction() {
+        assert_eq!(estimate_packets_lost(Some(0.1), 100), Some(10));
+        assert_eq!(estimate_packets_lost(Some(0.0), 100), Some(0));
+        assert_eq!(estimate_packets_lost(None, 100), None);
+        assert_eq!(estimate_packets_lost(Some(-0.1), 100), None);
+        assert_eq!(estimate_packets_lost(Some(f32::NAN), 100), None);
+    }
+
+    #[test]
+    fn a_transient_disconnect_is_not_reported_as_a_failure() {
+        let shared = PeerShared::new(Arc::new(AtomicU64::new(0)));
+        apply_ice_state(&shared, IceConnectionState::Disconnected);
+        assert_eq!(shared.state(), PeerState::Disconnected);
+        assert!(!shared.failed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_malformed_datagram_does_not_fail_the_peer() {
+        let low = AuthorId([3; 32]);
+        let high = AuthorId([4; 32]);
+        let call_id = CallId::for_channel(ChannelId([12; 16]));
+        let keyring = Arc::new(RwLock::new(MediaKeyring::generate(low, call_id)));
+        let crypto = MediaCrypto::new(Arc::clone(&keyring), Arc::new(AtomicU64::new(0)));
+        let (tx, mut rx) = mpsc::channel(64);
+        let peer = spawn_peer(low, high, call_id, &test_config(), tx, crypto)
+            .await
+            .expect("peer");
+
+        let mut loopback = None;
+        for _ in 0..8 {
+            match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+                Ok(Some(RtcEvent::Signal {
+                    signal: RtcSignal::Candidate { candidate, .. },
+                    ..
+                })) => {
+                    let fields: Vec<&str> = candidate.split_whitespace().collect();
+                    if fields.len() >= 6 {
+                        let ip: std::net::IpAddr = fields[4].parse().expect("candidate ip");
+                        let port: u16 = fields[5].parse().expect("candidate port");
+                        if ip.is_loopback() {
+                            loopback = Some(SocketAddr::new(ip, port));
+                            break;
+                        }
+                    }
+                }
+                Ok(Some(_)) | Ok(None) | Err(_) => continue,
+            }
+        }
+        let address = loopback.expect("a loopback candidate");
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket");
+        socket
+            .send_to(&[0xff], address)
+            .expect("malformed datagram");
+        socket
+            .send_to(&[0x16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], address)
+            .expect("dtls-looking datagram");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !peer.failed(),
+            "a malformed datagram must not fail the peer"
+        );
+        peer.close().await;
     }
 }

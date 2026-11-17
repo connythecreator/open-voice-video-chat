@@ -110,7 +110,6 @@ impl RtcConfig {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
