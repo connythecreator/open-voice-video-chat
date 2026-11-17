@@ -36,17 +36,20 @@ pub mod pipewire;
 
 pub use backend::{
     AudioBackend, BackendKind, BackendStats, EngineConfig, NullBackend, build_backend,
-    compiled_backends, pipewire_compiled, resolved_backend, validate_backend,
+    build_backend_with_tone, compiled_backends, pipewire_compiled, resolved_backend,
+    validate_backend,
 };
 pub use codec::{OpusCodec, OpusDecoder, OpusEncoder};
 pub use engine::{AudioEngine, EngineStats};
 pub use error::{AudioError, Result};
 pub use hub_mixer::{
-    HubMixFrame, HubMixer, HubMixerStats, ListenerFrame, ListenerStats, ReceiveOutcome, SourceStats,
+    HubMixFrame, HubMixer, HubMixerStats, ListenerFrame, ListenerOutcome, ListenerStats,
+    ReceiveOutcome, SourceStats,
 };
 pub use pipeline_config::{PipelineConfig, default_pipelines};
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub use pipewire::PipeWireBackend;
 pub use service::{
-    AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats, spawn,
+    AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
+    SendOutcome, spawn,
 };

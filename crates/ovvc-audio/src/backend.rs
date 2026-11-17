@@ -1,13 +1,13 @@
 //! Device backends for capture and playback.
 //!
 //! The engine talks to one [`AudioBackend`], never to a device API directly.
-//! This task ships [`NullBackend`], which drives the synthetic source and null
-//! sink from `ovvc-media` so the whole engine can run in CI. A PipeWire
-//! backend implements the same trait later without touching the engine.
+//! [`NullBackend`] drives the synthetic source and null sink from `ovvc-media`
+//! so the whole engine can run in CI, and `PipeWireBackend` implements the
+//! same trait when the `pipewire` feature is compiled in.
 
+use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::MediaError;
 use ovvc_media::loopback::{AudioSink, AudioSource, NullSink, SyntheticSource};
-use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::pipeline::{AudioNodeKind, AudioPipeline, PipelineRole};
 
 use crate::error::{AudioError, Result};
@@ -107,7 +107,7 @@ impl EngineConfig {
     }
 }
 
-/// Validate one processing graph and its role.
+/// Validate one processing graph, its role and the shape the engine runs.
 fn validate_pipeline(pipeline: &AudioPipeline, role: PipelineRole, label: &str) -> Result<()> {
     pipeline
         .validate()
@@ -118,34 +118,18 @@ fn validate_pipeline(pipeline: &AudioPipeline, role: PipelineRole, label: &str) 
             pipeline.role
         )));
     }
-    for node in &pipeline.nodes {
-        if node.kind != AudioNodeKind::Gain {
-            continue;
-        }
-        if let Some(raw) = node.params.get("gain") {
-            let gain = raw.trim().parse::<f32>().map_err(|_| {
-                AudioError::Config(format!(
-                    "pipeline node {:?} has a non-numeric gain {raw:?}",
-                    node.id
-                ))
-            })?;
-            if !gain.is_finite() || gain < 0.0 {
-                return Err(AudioError::Config(format!(
-                    "pipeline node {:?} has gain {gain}, expected a finite value >= 0",
-                    node.id
-                )));
-            }
-        }
-    }
+    crate::pipeline_config::require_executable(pipeline, role)
+        .map_err(|message| AudioError::Config(format!("{label} pipeline {message}")))?;
     Ok(())
 }
 
-/// The linear gain a pipeline's first `Gain` node asks for.
+/// The linear gain a pipeline's `Gain` node asks for.
 ///
-/// `params["gain"]` is parsed as a linear multiplier and defaults to 1.0 when
-/// the node is missing or has no setting. Configuration validation has already
-/// rejected non-finite and negative values, so a failed parse here is only
-/// possible for a hand-built engine and falls back to unity.
+/// Configuration validation accepts exactly one gain in the position the
+/// engine executes, so this reads the only one. `params["gain"]` is parsed as
+/// a linear multiplier and defaults to 1.0 when the node has no setting. A
+/// hand-built engine that skipped validation falls back to unity rather than
+/// failing mid-frame.
 pub(crate) fn pipeline_gain(pipeline: &AudioPipeline) -> f32 {
     for node in &pipeline.nodes {
         if node.kind == AudioNodeKind::Gain {
@@ -384,62 +368,83 @@ pub fn validate_backend(kind: BackendKind) -> Result<()> {
 /// The null backend a service opens.
 ///
 /// Without a device the source is silent, because a tone belongs to a test
-/// fixture rather than a call. A test starts the process with
-/// `OVVC_AUDIO_TEST_TONE=<hz>` to make the synthetic source audible, which is
-/// how the two-daemon audio test proves a packet crossed the transport and
-/// decoded.
-fn null_backend(config: &EngineConfig) -> Box<dyn AudioBackend> {
-    let tone = std::env::var("OVVC_AUDIO_TEST_TONE")
-        .ok()
-        .and_then(|value| value.trim().parse::<f32>().ok())
-        .filter(|hz| hz.is_finite() && *hz > 0.0);
-    match tone {
+/// fixture rather than a call. [`build_backend_with_tone`] carries the tone a
+/// test asked for, so the library never reads a process-global test hook.
+fn null_backend(config: &EngineConfig, tone_hz: Option<f32>) -> Box<dyn AudioBackend> {
+    match tone_hz {
         Some(hz) => Box::new(NullBackend::with_tone(config.clone(), hz)),
         None => Box::new(NullBackend::silent(config.clone())),
     }
 }
 
-/// Build and start a backend of the requested kind.
+/// Build an unstarted backend of the requested kind.
 ///
-/// Returns the backend and the name of the device actually chosen, so a
-/// caller can report when [`BackendKind::Auto`] fell back to `"null"`. The
-/// null backend is silent unless `OVVC_AUDIO_TEST_TONE` asks for a tone.
+/// Returns the backend and the name of the device it will try to open. An
+/// auto build on a PipeWire host returns `pipewire`; the service falls back to
+/// null if starting it fails. The engine owns the single
+/// [`AudioBackend::start`] call, which keeps a backend that starts itself from
+/// being opened twice. The null backend is silent; [`build_backend_with_tone`]
+/// supplies a fixture tone.
 pub fn build_backend(
     kind: BackendKind,
     config: &EngineConfig,
 ) -> Result<(Box<dyn AudioBackend>, &'static str)> {
+    build_backend_with_tone(kind, config, None)
+}
+
+/// Build an unstarted backend that emits `tone_hz` when it is the null one.
+pub fn build_backend_with_tone(
+    kind: BackendKind,
+    config: &EngineConfig,
+    tone_hz: Option<f32>,
+) -> Result<(Box<dyn AudioBackend>, &'static str)> {
     match kind {
-        BackendKind::Null => Ok((null_backend(config), "null")),
-        BackendKind::PipeWire => pipewire_backend(config),
-        BackendKind::Auto => Ok(auto_backend(config)),
+        BackendKind::Null => Ok((null_backend(config, tone_hz), "null")),
+        BackendKind::PipeWire => pipewire_backend(config, tone_hz),
+        BackendKind::Auto => Ok(auto_backend(config, tone_hz)),
     }
 }
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
-fn pipewire_backend(config: &EngineConfig) -> Result<(Box<dyn AudioBackend>, &'static str)> {
-    let mut backend = crate::pipewire::PipeWireBackend::new();
-    backend.start(config)?;
-    Ok((Box::new(backend), "pipewire"))
+fn pipewire_backend(
+    _config: &EngineConfig,
+    _tone_hz: Option<f32>,
+) -> Result<(Box<dyn AudioBackend>, &'static str)> {
+    Ok((
+        Box::new(crate::pipewire::PipeWireBackend::new()),
+        "pipewire",
+    ))
 }
 
 #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
-fn pipewire_backend(_config: &EngineConfig) -> Result<(Box<dyn AudioBackend>, &'static str)> {
+fn pipewire_backend(
+    _config: &EngineConfig,
+    _tone_hz: Option<f32>,
+) -> Result<(Box<dyn AudioBackend>, &'static str)> {
     Err(AudioError::Backend(
         "built without the pipewire feature".to_string(),
     ))
 }
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
-fn auto_backend(config: &EngineConfig) -> (Box<dyn AudioBackend>, &'static str) {
-    match pipewire_backend(config) {
-        Ok(pair) => pair,
-        Err(_) => (null_backend(config), "null"),
-    }
+fn auto_backend(
+    _config: &EngineConfig,
+    _tone_hz: Option<f32>,
+) -> (Box<dyn AudioBackend>, &'static str) {
+    // The service falls back to null when starting the device fails. The
+    // choice is made here only when the build cannot open a device at all.
+    (
+        Box::new(crate::pipewire::PipeWireBackend::new()),
+        "pipewire",
+    )
 }
 
 #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
-fn auto_backend(config: &EngineConfig) -> (Box<dyn AudioBackend>, &'static str) {
-    (null_backend(config), "null")
+fn auto_backend(
+    config: &EngineConfig,
+    tone_hz: Option<f32>,
+) -> (Box<dyn AudioBackend>, &'static str) {
+    (null_backend(config, tone_hz), "null")
 }
 
 fn backend_error(err: MediaError) -> AudioError {
@@ -658,7 +663,9 @@ mod tests {
             let error = validate_backend(BackendKind::PipeWire)
                 .expect_err("an explicit pipewire backend must be refused");
             assert!(
-                error.to_string().contains("built without the pipewire feature"),
+                error
+                    .to_string()
+                    .contains("built without the pipewire feature"),
                 "unexpected error: {error}"
             );
         }

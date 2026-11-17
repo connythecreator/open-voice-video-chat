@@ -29,10 +29,8 @@ pub fn load(data_dir: &Path) -> NotificationSettings {
 /// rather than a half-written one that fails to parse.
 pub fn save(data_dir: &Path, settings: &NotificationSettings) -> std::io::Result<()> {
     let path = settings_path(data_dir);
-    let temporary = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
-    fs::write(&temporary, bytes)?;
-    fs::rename(&temporary, &path)
+    crate::fsutil::write_atomic(&path, &bytes)
 }
 
 /// Whether a message in `channel_id` should be swallowed entirely.

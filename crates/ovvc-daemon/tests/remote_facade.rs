@@ -7,10 +7,10 @@
 
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::path::Path;
+use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ovvc_client::{Attachment, Identity, QuietHours, hash_bytes};
 use ovvc_control::{PresenceStatus, SessionId};
@@ -20,7 +20,6 @@ use ovvc_core::{
 };
 use ovvc_remote::{Frontend, RemoteClient};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
 const BUDGET: Duration = Duration::from_secs(20);
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -31,15 +30,13 @@ fn serial() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-struct DaemonProcess {
-    child: Child,
-    dir: tempfile::TempDir,
-    socket: PathBuf,
-}
+#[path = "support/mod.rs"]
+mod support;
+use support::DaemonProcess;
 
 impl DaemonProcess {
     fn start() -> Self {
-        Self::start_with_config(None)
+        Self::start_layered(None)
     }
 
     /// Start a daemon whose layered configuration contains `config_toml`.
@@ -47,7 +44,7 @@ impl DaemonProcess {
     /// The config directory, system file and `HOME` all point into the temp
     /// directory, so a developer's real `~/.config/ovvc/config.toml` or
     /// `OVVC_PROFILE` cannot change what these assertions see.
-    fn start_with_config(config_toml: Option<&str>) -> Self {
+    fn start_layered(config_toml: Option<&str>) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let config_dir = dir.path().join("config");
         std::fs::create_dir_all(&config_dir).expect("config dir");
@@ -55,9 +52,11 @@ impl DaemonProcess {
             std::fs::write(config_dir.join("config.toml"), text).expect("config file");
         }
         let socket = dir.path().join("daemon.sock");
-        let child = Command::new(BIN)
+        let data_dir = dir.path().to_path_buf();
+        let mut command = Command::new(support::BIN);
+        command
             .arg("--data-dir")
-            .arg(dir.path())
+            .arg(&data_dir)
             .arg("--socket")
             .arg(&socket)
             .env("OVVC_CONFIG_DIR", &config_dir)
@@ -67,52 +66,9 @@ impl DaemonProcess {
             .env_remove("OVVC_PROFILE")
             .env_remove("OVVC_THEME")
             .env_remove("OVVC_DATA_DIR")
-            .env_remove("OVVC_SOCKET")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn ovvc-daemon");
-        Self { child, dir, socket }
-    }
-
-    fn wait_ready(&self) -> bool {
-        let deadline = Instant::now() + BUDGET;
-        while Instant::now() < deadline {
-            if std::os::unix::net::UnixStream::connect(&self.socket).is_ok() {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        false
-    }
-
-    fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    #[allow(dead_code)]
-    fn wait_exit(&mut self, budget: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + budget;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => return Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                _ => return None,
-            }
-        }
-    }
-}
-
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        let _ = &self.dir;
+            .env_remove("OVVC_SOCKET");
+        let child = support::spawn(&mut command);
+        DaemonProcess::new(child, dir, socket, data_dir)
     }
 }
 
@@ -129,7 +85,7 @@ fn attach_remote(socket: &Path, data_dir: &Path) -> RemoteClient {
 fn every_frontend_operation_roundtrips_over_the_socket() {
     let _serial = serial();
     let daemon = DaemonProcess::start();
-    assert!(daemon.wait_ready(), "daemon did not become ready");
+    assert!(daemon.wait_ready(BUDGET), "daemon did not become ready");
     let client = attach_remote(daemon.socket(), daemon.dir.path());
 
     // Inherent-only surface.
@@ -372,12 +328,12 @@ fn every_frontend_operation_roundtrips_over_the_socket() {
 #[test]
 fn a_configured_client_floor_raises_the_effective_policy() {
     let _serial = serial();
-    let daemon = DaemonProcess::start_with_config(Some(
+    let daemon = DaemonProcess::start_layered(Some(
         "[policy.client_floor]\n\
          transport = \"tor\"\n\
          padding = \"buckets\"\n",
     ));
-    assert!(daemon.wait_ready(), "daemon did not become ready");
+    assert!(daemon.wait_ready(BUDGET), "daemon did not become ready");
     let client = attach_remote(daemon.socket(), daemon.dir.path());
 
     let guild = client.create_guild("floor").unwrap();
@@ -395,9 +351,12 @@ fn a_configured_client_floor_raises_the_effective_policy() {
         view.raised_by_client,
         vec!["transport".to_string(), "padding".to_string()]
     );
-    assert_eq!(view.client_floor, ClientPolicyFloor {
-        transport: Some(TransportPolicy::Tor),
-        padding: Some(PaddingPolicy::Buckets),
-        ..ClientPolicyFloor::default()
-    });
+    assert_eq!(
+        view.client_floor,
+        ClientPolicyFloor {
+            transport: Some(TransportPolicy::Tor),
+            padding: Some(PaddingPolicy::Buckets),
+            ..ClientPolicyFloor::default()
+        }
+    );
 }

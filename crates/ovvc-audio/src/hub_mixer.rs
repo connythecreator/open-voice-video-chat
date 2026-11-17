@@ -47,7 +47,9 @@
 //! // 5. Once per frame period:
 //! if let Some(frame) = mixer.pump()? {
 //!     if let Some(samples) = frame.local_playback {
-//!         backend.write_playback(&samples)?;
+//!         // PlaybackCommand writes through the engine's device thread, whose
+//!         // `play_local_mix` applies the playback gain.
+//!         send_playback(samples);
 //!     }
 //!     for listener in frame.listener_frames {
 //!         let packet = MediaPacket::new(
@@ -84,12 +86,12 @@
 use std::collections::BTreeMap;
 
 use ovvc_core::AuthorId;
+use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::MediaError;
 use ovvc_media::jitter::{JitterBuffer, PushOutcome};
-use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::pipeline::MAX_SOURCES;
 
-use crate::backend::EngineConfig;
+use crate::backend::{EngineConfig, pipeline_gain};
 use crate::codec::{OpusDecoder, OpusEncoder};
 use crate::error::{AudioError, Result};
 
@@ -114,6 +116,24 @@ impl ReceiveOutcome {
     /// Whether the frame entered the jitter buffer.
     pub fn accepted(self) -> bool {
         matches!(self, Self::Accepted)
+    }
+}
+
+/// What happened to a listener offered to [`HubMixer::add_listener`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerOutcome {
+    /// The listener was registered.
+    Added,
+    /// The author was already registered, which is not a failure.
+    AlreadyPresent,
+    /// The listener table already holds [`MAX_SOURCES`] entries.
+    AtCapacity,
+}
+
+impl ListenerOutcome {
+    /// Whether the listener is now registered.
+    pub fn registered(self) -> bool {
+        matches!(self, Self::Added | Self::AlreadyPresent)
     }
 }
 
@@ -255,10 +275,10 @@ impl HubMixer {
     /// Build a hub mixer for `hub` from the same [`EngineConfig`] the call's
     /// [`AudioEngine`](crate::engine::AudioEngine) uses.
     ///
-    /// Only the codec and jitter fields are read: sample rate, frame length,
-    /// bitrate and jitter depth. The capture and playback pipelines are
-    /// validated with the rest of the config but are not applied here; the
-    /// hub has no device of its own.
+    /// The codec and jitter fields come from the same config, and the
+    /// playback pipeline's one gain is applied to every per-listener mix so a
+    /// leaf hears the level the hub's own `play_local_mix` produces. The hub
+    /// has no capture pipeline of its own; the engine owns the microphone.
     pub fn new(hub: AuthorId, config: &EngineConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self {
@@ -292,18 +312,19 @@ impl HubMixer {
 
     /// Register a leaf to receive a per-listener mix.
     ///
-    /// Returns `Ok(true)` when the listener was added and `Ok(false)` when it
-    /// was already registered or the [`MAX_SOURCES`] listener limit is
-    /// reached. An encoder failure is returned, so a call cannot silently run
-    /// with a listener that will never receive audio. Registering a listener
-    /// does not create a source; the first [`receive`](Self::receive) from
-    /// that author does.
-    pub fn add_listener(&mut self, listener: AuthorId) -> Result<bool> {
+    /// Returns [`ListenerOutcome::Added`] for a new listener,
+    /// [`ListenerOutcome::AlreadyPresent`] for a repeat registration, and
+    /// [`ListenerOutcome::AtCapacity`] when the [`MAX_SOURCES`] listener limit
+    /// is reached. An encoder failure is returned, so a call cannot silently
+    /// run with a listener that will never receive audio. Registering a
+    /// listener does not create a source; the first [`receive`](Self::receive)
+    /// from that author does.
+    pub fn add_listener(&mut self, listener: AuthorId) -> Result<ListenerOutcome> {
         if self.listeners.contains_key(&listener) {
-            return Ok(false);
+            return Ok(ListenerOutcome::AlreadyPresent);
         }
         if self.listeners.len() >= MAX_SOURCES {
-            return Ok(false);
+            return Ok(ListenerOutcome::AtCapacity);
         }
         let encoder = OpusEncoder::new(
             self.config.sample_rate,
@@ -322,7 +343,7 @@ impl HubMixer {
                 samples: 0,
             },
         );
-        Ok(true)
+        Ok(ListenerOutcome::Added)
     }
 
     /// Stop sending a mix to `listener`. Returns `true` when it was registered.
@@ -437,15 +458,21 @@ impl HubMixer {
         }
 
         let local_playback = self.build_local_mix(&decoded);
+        // The hub's local playback goes through `AudioEngine::play_local_mix`,
+        // which applies the playback gain. The per-listener mixes leave this
+        // process already encoded, so the same gain has to be applied here or
+        // the leaves hear a different level from the hub.
+        let playback_gain = pipeline_gain(&self.config.playback_pipeline);
         let mut listener_frames = Vec::with_capacity(self.listeners.len());
         for (listener, sink) in self.listeners.iter_mut() {
-            let (mixed, sources) = mix_excluding(&decoded, *listener, frame_samples);
+            let (mut mixed, sources) = mix_excluding(&decoded, *listener, frame_samples);
             if sources == 0 {
                 // The only source that produced this tick was this listener's
                 // own stream, so there is nothing to send. This is the
                 // self-exclusion rule at frame level.
                 continue;
             }
+            scale(&mut mixed, playback_gain);
 
             let payload = sink.encoder.encode(&mixed)?;
             let (peak, sum_squares) = energy(&mixed);
@@ -580,6 +607,17 @@ fn energy(samples: &[i16]) -> (i16, f64) {
     (peak, sum_squares)
 }
 
+/// Scale a mix by a linear gain, clamping to the `i16` range.
+fn scale(samples: &mut [i16], gain: f32) {
+    if (gain - 1.0).abs() < f32::EPSILON {
+        return;
+    }
+    for sample in samples {
+        let value = (f32::from(*sample) * gain).round();
+        *sample = value.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+    }
+}
+
 fn rms_of(sum_squares: f64, count: usize) -> f32 {
     if count == 0 {
         0.0
@@ -678,10 +716,17 @@ mod tests {
         const TICKS: usize = 30;
 
         let mut mixer = mixer();
-        assert!(mixer.add_listener(LEAF_A).expect("listener a"));
-        assert!(mixer.add_listener(LEAF_B).expect("listener b"));
-        assert!(
-            !mixer.add_listener(LEAF_A).expect("duplicate listener"),
+        assert_eq!(
+            mixer.add_listener(LEAF_A).expect("listener a"),
+            ListenerOutcome::Added
+        );
+        assert_eq!(
+            mixer.add_listener(LEAF_B).expect("listener b"),
+            ListenerOutcome::Added
+        );
+        assert_eq!(
+            mixer.add_listener(LEAF_A).expect("duplicate listener"),
+            ListenerOutcome::AlreadyPresent,
             "a listener must only be registered once"
         );
 
@@ -801,8 +846,14 @@ mod tests {
     #[test]
     fn a_listener_who_is_the_only_source_receives_no_echo() {
         let mut mixer = mixer();
-        assert!(mixer.add_listener(LEAF_A).expect("listener a"));
-        assert!(mixer.add_listener(LEAF_B).expect("listener b"));
+        assert_eq!(
+            mixer.add_listener(LEAF_A).expect("listener a"),
+            ListenerOutcome::Added
+        );
+        assert_eq!(
+            mixer.add_listener(LEAF_B).expect("listener b"),
+            ListenerOutcome::Added
+        );
 
         let [mut encoder_a, ..] = encoders();
         let payload = encode(&mut encoder_a, TONE_A);
@@ -839,8 +890,14 @@ mod tests {
     #[test]
     fn the_hub_voice_reaches_every_listener_but_not_local_playback() {
         let mut mixer = mixer();
-        assert!(mixer.add_listener(LEAF_A).expect("listener a"));
-        assert!(mixer.add_listener(LEAF_B).expect("listener b"));
+        assert_eq!(
+            mixer.add_listener(LEAF_A).expect("listener a"),
+            ListenerOutcome::Added
+        );
+        assert_eq!(
+            mixer.add_listener(LEAF_B).expect("listener b"),
+            ListenerOutcome::Added
+        );
 
         let [.., mut encoder_hub] = encoders();
         let payload = encode(&mut encoder_hub, TONE_HUB);
@@ -869,7 +926,10 @@ mod tests {
     #[test]
     fn jitter_reorders_frames_before_the_mix() {
         let mut mixer = mixer();
-        assert!(mixer.add_listener(LEAF_B).expect("listener b"));
+        assert_eq!(
+            mixer.add_listener(LEAF_B).expect("listener b"),
+            ListenerOutcome::Added
+        );
 
         let [mut encoder_a, ..] = encoders();
         let second = encode(&mut encoder_a, TONE_B);
@@ -913,7 +973,10 @@ mod tests {
     #[test]
     fn a_lost_leaf_frame_is_concealed_with_plc_and_the_mix_continues() {
         let mut mixer = mixer();
-        assert!(mixer.add_listener(LEAF_B).expect("listener b"));
+        assert_eq!(
+            mixer.add_listener(LEAF_B).expect("listener b"),
+            ListenerOutcome::Added
+        );
 
         let [mut encoder_a, ..] = encoders();
         let first = encode(&mut encoder_a, TONE_A);
@@ -954,7 +1017,10 @@ mod tests {
     #[test]
     fn a_corrupt_leaf_frame_is_counted_and_the_other_sources_still_mix() {
         let mut mixer = mixer();
-        assert!(mixer.add_listener(LEAF_B).expect("listener b"));
+        assert_eq!(
+            mixer.add_listener(LEAF_B).expect("listener b"),
+            ListenerOutcome::Added
+        );
 
         let [mut encoder_a, mut encoder_b, ..] = encoders();
         let good = encode(&mut encoder_b, TONE_B);
@@ -1022,8 +1088,14 @@ mod tests {
     #[test]
     fn removing_a_listener_or_source_stops_its_output() {
         let mut mixer = mixer();
-        assert!(mixer.add_listener(LEAF_A).expect("listener a"));
-        assert!(mixer.add_listener(LEAF_B).expect("listener b"));
+        assert_eq!(
+            mixer.add_listener(LEAF_A).expect("listener a"),
+            ListenerOutcome::Added
+        );
+        assert_eq!(
+            mixer.add_listener(LEAF_B).expect("listener b"),
+            ListenerOutcome::Added
+        );
 
         let [mut encoder_a, mut encoder_b, ..] = encoders();
         let payload_a = encode(&mut encoder_a, TONE_A);
@@ -1073,5 +1145,75 @@ mod tests {
             ..EngineConfig::default()
         };
         assert!(HubMixer::new(HUB, &config).is_err());
+    }
+
+    #[test]
+    fn a_listener_beyond_the_capacity_is_reported_rather_than_silently_dropped() {
+        let mut mixer = mixer();
+        for index in 0..MAX_SOURCES {
+            let mut author = [0u8; 32];
+            author[0] = index as u8;
+            assert_eq!(
+                mixer.add_listener(AuthorId(author)).expect("listener"),
+                ListenerOutcome::Added
+            );
+        }
+        let extra = AuthorId([0xFE; 32]);
+        assert_eq!(
+            mixer.add_listener(extra).expect("listener"),
+            ListenerOutcome::AtCapacity,
+            "the caller must be able to tell capacity from a duplicate"
+        );
+        assert!(!mixer.add_listener(extra).expect("repeat").registered());
+    }
+
+    #[test]
+    fn the_playback_gain_reaches_every_listener_mix() {
+        use ovvc_media::pipeline::AudioNodeKind;
+
+        let with_gain = |gain: f32| {
+            let mut config = config();
+            let node = config
+                .playback_pipeline
+                .nodes
+                .iter_mut()
+                .find(|node| node.kind == AudioNodeKind::Gain)
+                .expect("the playback graph has one gain");
+            node.params.insert("gain".to_string(), gain.to_string());
+            HubMixer::new(HUB, &config).expect("mixer")
+        };
+        let mut unity = with_gain(1.0);
+        let mut halved = with_gain(0.5);
+        for mixer in [&mut unity, &mut halved] {
+            assert_eq!(
+                mixer.add_listener(LEAF_B).expect("listener"),
+                ListenerOutcome::Added
+            );
+        }
+
+        let [mut encoder_a, ..] = encoders();
+        let payload = encode(&mut encoder_a, TONE_A);
+        unity.receive(LEAF_A, 0, payload.clone()).expect("unity");
+        halved.receive(LEAF_A, 0, payload).expect("halved");
+
+        let unity_frame = unity.pump().expect("pump").expect("unity tick");
+        let halved_frame = halved.pump().expect("pump").expect("halved tick");
+        let unity_mix = find_listener(&unity_frame, LEAF_B).expect("unity listener frame");
+        let halved_mix = find_listener(&halved_frame, LEAF_B).expect("halved listener frame");
+
+        // The pre-encode mix records the gain exactly; Opus's own gain
+        // adaptation makes the decoded energy a poor comparison for one frame.
+        assert!(
+            halved_mix.peak <= unity_mix.peak * 3 / 5 && halved_mix.peak >= unity_mix.peak * 2 / 5,
+            "the 0.5 playback gain did not reach the listener mix: {} vs {}",
+            halved_mix.peak,
+            unity_mix.peak
+        );
+        assert!(
+            halved_mix.rms < unity_mix.rms * 0.7,
+            "the listener RMS ignored the playback gain: {} vs {}",
+            halved_mix.rms,
+            unity_mix.rms
+        );
     }
 }

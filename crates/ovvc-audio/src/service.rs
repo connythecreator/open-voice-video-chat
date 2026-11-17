@@ -23,7 +23,7 @@ use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 
-use crate::backend::{BackendKind, EngineConfig, build_backend};
+use crate::backend::{BackendKind, EngineConfig, build_backend_with_tone};
 use crate::engine::AudioEngine;
 use crate::error::{AudioError, Result};
 
@@ -57,6 +57,10 @@ pub struct AudioCallConfig {
     pub engine: EngineConfig,
     /// Which device backend to open.
     pub backend: BackendKind,
+    /// A synthetic tone for the null backend, in hertz. `None` is a silent
+    /// null device. This is a fixture setting supplied by the caller, not a
+    /// process-global hook, so the library never reads the environment.
+    pub test_tone_hz: Option<f32>,
     /// Initial mute gate, applied before the first capture frame so a member
     /// joining muted cannot transmit for a tick while `SetState` is in flight.
     pub muted: bool,
@@ -81,6 +85,7 @@ impl std::fmt::Debug for AudioCallConfig {
             .field("local_author", &self.local_author)
             .field("engine", &self.engine)
             .field("backend", &self.backend)
+            .field("test_tone_hz", &self.test_tone_hz)
             .field("muted", &self.muted)
             .field("deafened", &self.deafened)
             .field("push_to_talk", &self.push_to_talk)
@@ -106,6 +111,9 @@ pub struct AudioEventEnvelope {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioCommand {
     /// A packet received from a remote peer.
+    ///
+    /// [`AudioHandle::send`] moves this to the bounded media queue rather than
+    /// the control queue, so a media flood cannot starve `Stop` or `SetState`.
     Media(MediaPacket),
     /// Replace the mute, deafen and push-to-talk gates.
     SetState {
@@ -177,10 +185,36 @@ pub struct AudioStats {
     pub rms: f32,
 }
 
+/// Commands the service thread handles on its unbounded control queue.
+///
+/// Media is excluded by construction: [`AudioHandle::send`] moves it to the
+/// bounded media queue, so the control loop never has a media arm that cannot
+/// be reached.
+enum ServiceCommand {
+    SetState {
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    },
+    PushToTalkHeld(bool),
+    Playback(Vec<i16>),
+    Stop,
+}
+
+/// Whether a command reached the service thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// The command was queued.
+    Delivered,
+    /// The bounded media queue was full, so the packet was dropped. The call
+    /// keeps running; the packet is superseded by the next frame.
+    Dropped,
+}
+
 /// A cloneable command handle to a running service.
 #[derive(Debug, Clone)]
 pub struct AudioHandle {
-    control: mpsc::UnboundedSender<AudioCommand>,
+    control: mpsc::UnboundedSender<ServiceCommand>,
     media: mpsc::Sender<MediaPacket>,
 }
 
@@ -188,20 +222,36 @@ impl AudioHandle {
     /// Send a command to the service thread.
     ///
     /// Media is offered to a bounded queue and dropped when the queue is full,
-    /// so one flooding call member cannot grow memory without bound. Lifecycle
-    /// and state commands go on an unbounded control queue and cannot be lost
-    /// behind that media. A closed control queue means the thread has exited,
-    /// which lets a caller detect a stopped call rather than silently dropping
-    /// commands.
-    pub fn send(&self, command: AudioCommand) -> Result<()> {
-        match command {
-            AudioCommand::Media(packet) => match self.media.try_send(packet) {
-                Ok(()) => Ok(()),
-                Err(TrySendError::Full(_)) => Ok(()),
-                Err(TrySendError::Closed(_)) => Err(stopped()),
+    /// so one flooding call member cannot grow memory without bound. A full
+    /// queue returns [`SendOutcome::Dropped`] so the caller can count the
+    /// loss. Lifecycle and state commands go on an unbounded control queue and
+    /// cannot be lost behind that media. A closed control queue means the
+    /// thread has exited, which lets a caller detect a stopped call rather
+    /// than silently dropping commands.
+    pub fn send(&self, command: AudioCommand) -> Result<SendOutcome> {
+        let command = match command {
+            AudioCommand::Media(packet) => {
+                return match self.media.try_send(packet) {
+                    Ok(()) => Ok(SendOutcome::Delivered),
+                    Err(TrySendError::Full(_)) => Ok(SendOutcome::Dropped),
+                    Err(TrySendError::Closed(_)) => Err(stopped()),
+                };
+            }
+            AudioCommand::SetState {
+                muted,
+                deafened,
+                push_to_talk,
+            } => ServiceCommand::SetState {
+                muted,
+                deafened,
+                push_to_talk,
             },
-            command => self.control.send(command).map_err(|_| stopped()),
-        }
+            AudioCommand::PushToTalkHeld(held) => ServiceCommand::PushToTalkHeld(held),
+            AudioCommand::Playback(samples) => ServiceCommand::Playback(samples),
+            AudioCommand::Stop => ServiceCommand::Stop,
+        };
+        self.control.send(command).map_err(|_| stopped())?;
+        Ok(SendOutcome::Delivered)
     }
 }
 
@@ -248,7 +298,7 @@ pub fn spawn(config: AudioCallConfig) -> Result<(AudioHandle, std::thread::JoinH
 
 fn run_service(
     config: AudioCallConfig,
-    commands: mpsc::UnboundedReceiver<AudioCommand>,
+    commands: mpsc::UnboundedReceiver<ServiceCommand>,
     media: mpsc::Receiver<MediaPacket>,
 ) {
     let guild_id = config.guild_id;
@@ -266,18 +316,44 @@ fn run_service(
     }
 }
 
-fn service_loop(
-    config: AudioCallConfig,
-    mut commands: mpsc::UnboundedReceiver<AudioCommand>,
-    mut media: mpsc::Receiver<MediaPacket>,
-) -> Result<()> {
-    let (backend, backend_name) = build_backend(config.backend, &config.engine)?;
-    let mut engine = AudioEngine::new(
+/// Build a backend and start it exactly once through the engine.
+///
+/// An `auto` call that cannot open PipeWire falls back to the null backend,
+/// which is the documented behaviour of [`BackendKind::Auto`]. A codec or
+/// configuration failure is never retried on the null device.
+fn open_engine(config: &AudioCallConfig) -> Result<(AudioEngine, &'static str)> {
+    let (backend, backend_name) =
+        build_backend_with_tone(config.backend, &config.engine, config.test_tone_hz)?;
+    match AudioEngine::new(
         config.call_id,
         config.local_author,
         config.engine.clone(),
         backend,
-    )?;
+    ) {
+        Ok(engine) => Ok((engine, backend_name)),
+        Err(AudioError::Backend(_))
+            if config.backend == BackendKind::Auto && backend_name == "pipewire" =>
+        {
+            let (backend, backend_name) =
+                build_backend_with_tone(BackendKind::Null, &config.engine, config.test_tone_hz)?;
+            let engine = AudioEngine::new(
+                config.call_id,
+                config.local_author,
+                config.engine.clone(),
+                backend,
+            )?;
+            Ok((engine, backend_name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn service_loop(
+    config: AudioCallConfig,
+    mut commands: mpsc::UnboundedReceiver<ServiceCommand>,
+    mut media: mpsc::Receiver<MediaPacket>,
+) -> Result<()> {
+    let (mut engine, backend_name) = open_engine(&config)?;
     // Apply the join-time gates before the first capture or playback step, so
     // a member who joins muted, deafened or on push-to-talk never sends or
     // plays a frame while the daemon's initial SetState is in flight.
@@ -330,7 +406,7 @@ fn service_loop(
 #[allow(clippy::too_many_arguments)]
 fn drive(
     engine: &mut AudioEngine,
-    commands: &mut mpsc::UnboundedReceiver<AudioCommand>,
+    commands: &mut mpsc::UnboundedReceiver<ServiceCommand>,
     media: &mut mpsc::Receiver<MediaPacket>,
     events: &broadcast::Sender<AudioEventEnvelope>,
     envelope: &impl Fn(AudioEvent) -> AudioEventEnvelope,
@@ -344,7 +420,7 @@ fn drive(
         let mut stop = false;
         loop {
             match commands.try_recv() {
-                Ok(AudioCommand::SetState {
+                Ok(ServiceCommand::SetState {
                     muted,
                     deafened,
                     push_to_talk,
@@ -353,8 +429,8 @@ fn drive(
                     engine.set_deafened(deafened)?;
                     engine.set_push_to_talk(push_to_talk);
                 }
-                Ok(AudioCommand::PushToTalkHeld(held)) => engine.set_push_to_talk_held(held),
-                Ok(AudioCommand::Playback(samples)) => {
+                Ok(ServiceCommand::PushToTalkHeld(held)) => engine.set_push_to_talk_held(held),
+                Ok(ServiceCommand::Playback(samples)) => {
                     // An empty mix is a valid tick with nothing ready; it must
                     // not be written as a zero-length device frame.
                     if !samples.is_empty() {
@@ -362,13 +438,7 @@ fn drive(
                         energy.accumulate(&samples);
                     }
                 }
-                Ok(AudioCommand::Media(packet)) => {
-                    // Media sent through the control channel is still
-                    // accepted; it is rare (tests and old callers) and the
-                    // bounded queue below is the production path.
-                    engine.receive(&packet)?;
-                }
-                Ok(AudioCommand::Stop) => {
+                Ok(ServiceCommand::Stop) => {
                     stop = true;
                     break;
                 }
@@ -499,6 +569,7 @@ mod tests {
                 ..EngineConfig::default()
             },
             backend: BackendKind::Null,
+            test_tone_hz: None,
             muted: false,
             deafened: false,
             push_to_talk: false,

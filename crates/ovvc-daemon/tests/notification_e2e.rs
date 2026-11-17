@@ -15,18 +15,15 @@
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_core::{AuthorId, ChannelId, EventId, GuildId};
 use ovvc_ipc::{DaemonClient, DaemonEvent, NetworkOptionsDto, NotificationReason, Op, Reply};
-use tempfile::TempDir;
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
 const STARTUP: Duration = Duration::from_secs(15);
 const SYNC_BUDGET: Duration = Duration::from_secs(45);
 const SHUTDOWN: Duration = Duration::from_secs(10);
@@ -39,59 +36,23 @@ fn serial() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-struct DaemonProcess {
-    child: Child,
-    /// Held so the daemon's data directory outlives the process.
-    _dir: TempDir,
-    socket: PathBuf,
-}
+#[path = "support/mod.rs"]
+mod support;
+use support::DaemonProcess;
 
 impl DaemonProcess {
     fn start() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let socket = dir.path().join("daemon.sock");
-        let child = Command::new(BIN)
+        let data_dir = dir.path().to_path_buf();
+        let mut command = Command::new(support::BIN);
+        command
             .arg("--data-dir")
-            .arg(dir.path())
+            .arg(&data_dir)
             .arg("--socket")
-            .arg(&socket)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn ovvc-daemon");
-        Self {
-            child,
-            _dir: dir,
-            socket,
-        }
-    }
-
-    fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    async fn wait_exit(&mut self, budget: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + budget;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => return Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                Ok(None) => return None,
-                Err(error) => panic!("waiting for daemon: {error}"),
-            }
-        }
-    }
-}
-
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+            .arg(&socket);
+        let child = support::spawn(&mut command);
+        DaemonProcess::new(child, dir, socket, data_dir)
     }
 }
 

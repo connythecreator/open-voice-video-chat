@@ -19,9 +19,6 @@
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -30,9 +27,7 @@ use ovvc_control::{
 };
 use ovvc_core::{AuthorId, CallScope, ChannelId, ChannelKind, GuildId, HubMode};
 use ovvc_ipc::{ConnectionStateDto, DaemonClient, NetworkOptionsDto, Op, Reply};
-use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
 const STARTUP: Duration = Duration::from_secs(15);
 const BUDGET: Duration = Duration::from_secs(45);
 /// Shorter than the 20 s voice member timeout, so an epoch change observed
@@ -40,8 +35,7 @@ const BUDGET: Duration = Duration::from_secs(45);
 /// member timing out of the roster.
 const TAKEOVER_BUDGET: Duration = Duration::from_secs(15);
 const SHUTDOWN: Duration = Duration::from_secs(10);
-/// The synthetic source's tone, in hertz. The daemon reads this from the
-/// environment only for tests.
+/// The synthetic source's tone, in hertz, passed to the daemon explicitly.
 const TEST_TONE_HZ: &str = "440";
 /// The tone's RMS is around 8,500 in signed 16-bit units. A decoded peer
 /// sample well above this floor cannot be a silent frame.
@@ -52,7 +46,7 @@ const SILENT_RMS: f32 = 1.0;
 
 /// A commune whose media policy elects a trusted hub and starts a star as soon
 /// as the call has three members. The audio backend is the hardware-free null
-/// backend with the test tone from `OVVC_AUDIO_TEST_TONE`, and media uses the
+/// backend with the synthetic tone passed on the command line, and media uses the
 /// libp2p transport so the control and media frames share the real peer
 /// connection the test already drives.
 const STAR_AUDIO_CONFIG: &str = r#"version = 2
@@ -85,115 +79,17 @@ fn serial() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-struct DaemonProcess {
-    child: Child,
-    /// Kept alive so the data directory, config and socket outlive the
-    /// process.
-    _root: TempDir,
-    socket: PathBuf,
-}
+#[path = "support/mod.rs"]
+mod support;
+use support::DaemonProcess;
 
 impl DaemonProcess {
     fn start() -> Self {
-        let root = tempfile::tempdir().expect("temp dir");
-        let config_dir = root.path().join("config");
-        let data_dir = root.path().join("data");
-        let run_dir = root.path().join("run");
-        let home = root.path().join("home");
-        fs::create_dir_all(&config_dir).expect("config dir");
-        fs::create_dir_all(&data_dir).expect("data dir");
-        fs::create_dir_all(&run_dir).expect("run dir");
-        fs::create_dir_all(home.join("runtime")).expect("home runtime dir");
-
-        let socket = run_dir.join("daemon.sock");
-        let config_file = root.path().join("daemon.toml");
-        fs::write(&config_file, STAR_AUDIO_CONFIG).expect("write config");
-
-        // Isolate discovery completely: the explicit file supplies the
-        // policy, and HOME/XDG point into the temp root so a regression cannot
-        // reach the developer's own configuration.
-        let child = Command::new(BIN)
-            .arg("--config")
-            .arg(&config_file)
-            .arg("--data-dir")
-            .arg(&data_dir)
-            .arg("--socket")
-            .arg(&socket)
-            .env("OVVC_AUDIO_TEST_TONE", TEST_TONE_HZ)
-            .env("OVVC_CONFIG_DIR", &config_dir)
-            .env("OVVC_SYSTEM_CONFIG", config_dir.join("system.toml"))
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", home.join(".local").join("share"))
-            .env("XDG_RUNTIME_DIR", home.join("runtime"))
-            .env_remove("OVVC_DATA_DIR")
-            .env_remove("OVVC_SOCKET")
-            .env_remove("OVVC_PROFILE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ovvc-daemon");
-        Self {
-            child,
-            _root: root,
-            socket,
-        }
-    }
-
-    fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    /// Stop the daemon abruptly, as a machine failure would.
-    fn kill(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    async fn wait_for_socket(&mut self, budget: Duration) -> bool {
-        let deadline = Instant::now() + budget;
-        loop {
-            if self.socket.exists() {
-                return true;
-            }
-            if let Ok(Some(status)) = self.child.try_wait() {
-                let mut stderr = String::new();
-                if let Some(mut pipe) = self.child.stderr.take() {
-                    use std::io::Read;
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
-                panic!("daemon exited before binding its socket: {status}\n{stderr}");
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    async fn wait_exit(&mut self, budget: Duration) -> bool {
-        let deadline = Instant::now() + budget;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return true,
-                Ok(None) if Instant::now() >= deadline => return false,
-                Ok(None) => {}
-                Err(error) => panic!("waiting for daemon: {error}"),
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-}
-
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        DaemonProcess::start_with_config(
+            |_, _| STAR_AUDIO_CONFIG.to_string(),
+            &["--audio-test-tone-hz", TEST_TONE_HZ],
+            true,
+        )
     }
 }
 
@@ -748,7 +644,7 @@ async fn shutdown(mut daemon: DaemonProcess, client: &DaemonClient) {
         matches!(reply, Reply::Unit).then_some(())
     });
     assert!(
-        daemon.wait_exit(SHUTDOWN).await,
+        daemon.wait_exit(SHUTDOWN).await.is_some(),
         "daemon did not exit after ShutdownDaemon"
     );
 }
