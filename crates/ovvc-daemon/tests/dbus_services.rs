@@ -198,7 +198,8 @@ fn tray_publishes_status_notifier_item_and_menu_actions_work() {
         })
         // Force the "Open ovvc" menu action down the spawn-error path; it
         // must log and leave the daemon running.
-        .env("OVVC_GUI", "/nonexistent/ovvc-gui")
+        .arg("--gui-binary")
+        .arg("/nonexistent/ovvc-gui")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(

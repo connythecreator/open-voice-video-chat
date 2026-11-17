@@ -14,8 +14,8 @@
 
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -51,65 +51,23 @@ fn serial() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-struct DaemonProcess {
-    child: Child,
-    dir: TempDir,
-    socket: PathBuf,
-}
+#[path = "support/mod.rs"]
+mod support;
+use support::DaemonProcess;
 
 impl DaemonProcess {
     fn start() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let socket = dir.path().join("daemon.sock");
-        let child = Command::new(BIN)
+        let data_dir = dir.path().to_path_buf();
+        let mut command = Command::new(support::BIN);
+        command
             .arg("--data-dir")
-            .arg(dir.path())
+            .arg(&data_dir)
             .arg("--socket")
-            .arg(&socket)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn ovvc-daemon");
-        Self { child, dir, socket }
-    }
-
-    fn wait_ready(&self, budget: Duration) -> bool {
-        let deadline = Instant::now() + budget;
-        while Instant::now() < deadline {
-            if std::os::unix::net::UnixStream::connect(&self.socket).is_ok() {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        false
-    }
-
-    fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    fn wait_exit(&mut self, budget: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + budget;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => return Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                _ => return None,
-            }
-        }
-    }
-}
-
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        let _ = &self.dir;
+            .arg(&socket);
+        let child = support::spawn(&mut command);
+        DaemonProcess::new(child, dir, socket, data_dir)
     }
 }
 
@@ -304,7 +262,7 @@ fn gui_drives_a_real_daemon_from_connect_to_shutdown() {
 
     bridge.send(Op::ShutdownDaemon, RequestTag::Shutdown);
     let status = daemon
-        .wait_exit(BUDGET)
+        .wait_exit_blocking(BUDGET)
         .expect("the daemon did not exit after ShutdownDaemon");
     assert!(status.success(), "daemon exited with {status}");
     assert!(
@@ -390,7 +348,7 @@ fn gui_takes_a_guild_online_and_shows_listen_addresses() {
 
     bridge.send(Op::ShutdownDaemon, RequestTag::Shutdown);
     daemon
-        .wait_exit(BUDGET)
+        .wait_exit_blocking(BUDGET)
         .expect("the daemon did not exit after ShutdownDaemon");
 }
 
@@ -520,7 +478,7 @@ fn an_idle_gui_keeps_its_presence_lease_alive() {
 
     bridge.send(Op::ShutdownDaemon, RequestTag::Shutdown);
     daemon
-        .wait_exit(BUDGET)
+        .wait_exit_blocking(BUDGET)
         .expect("the daemon did not exit after ShutdownDaemon");
 }
 
@@ -616,7 +574,7 @@ fn a_silent_member_is_expired_after_two_lease_windows() {
 
     bridge.send(Op::ShutdownDaemon, RequestTag::Shutdown);
     daemon
-        .wait_exit(BUDGET)
+        .wait_exit_blocking(BUDGET)
         .expect("the daemon did not exit after ShutdownDaemon");
 }
 
@@ -666,7 +624,7 @@ fn gui_surfaces_a_refused_join_in_the_error_strip() {
 
     bridge.send(Op::ShutdownDaemon, RequestTag::Shutdown);
     daemon
-        .wait_exit(BUDGET)
+        .wait_exit_blocking(BUDGET)
         .expect("the daemon did not exit after ShutdownDaemon");
 }
 
@@ -700,7 +658,7 @@ fn gui_survives_a_daemon_that_is_not_running_and_reconnects() {
 
     bridge.send(Op::ShutdownDaemon, RequestTag::Shutdown);
     let status = daemon
-        .wait_exit(BUDGET)
+        .wait_exit_blocking(BUDGET)
         .expect("the daemon did not exit after ShutdownDaemon");
     assert!(status.success(), "daemon exited with {status}");
 }
@@ -766,7 +724,9 @@ fn gui_reconnects_after_the_daemon_is_killed_and_restarted() {
 
     // Kill the daemon with no clean shutdown, the way a crash looks.
     daemon.child.kill().expect("kill ovvc-daemon");
-    let status = daemon.wait_exit(BUDGET).expect("the daemon did not die");
+    let status = daemon
+        .wait_exit_blocking(BUDGET)
+        .expect("the daemon did not die");
     assert!(!status.success(), "a killed daemon should not exit cleanly");
     assert!(
         pump(&mut bridge, &mut state, Duration::from_secs(10), |state| {
@@ -816,7 +776,7 @@ fn gui_reconnects_after_the_daemon_is_killed_and_restarted() {
 
     bridge.send(Op::ShutdownDaemon, RequestTag::Shutdown);
     let status = daemon
-        .wait_exit(BUDGET)
+        .wait_exit_blocking(BUDGET)
         .expect("the restarted daemon did not exit");
     assert!(status.success(), "daemon exited with {status}");
 }
@@ -904,7 +864,7 @@ fn the_daemon_refuses_an_invite_with_no_dialable_address() {
 
     bridge.send(Op::ShutdownDaemon, RequestTag::Shutdown);
     daemon
-        .wait_exit(BUDGET)
+        .wait_exit_blocking(BUDGET)
         .expect("the daemon did not exit after ShutdownDaemon");
 }
 
@@ -1089,13 +1049,14 @@ impl DaemonProcess {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn ovvc-daemon");
-        Self {
+        DaemonProcess::new(
             child,
-            // The caller owns the real directory; this empty one only satisfies
-            // the field so `Drop` stays uniform.
-            dir: tempfile::tempdir().expect("temp dir"),
-            socket: socket.to_path_buf(),
-        }
+            // The caller owns the real directory; this empty one only owns
+            // the process's temporary files.
+            tempfile::tempdir().expect("temp dir"),
+            socket.to_path_buf(),
+            dir.path().to_path_buf(),
+        )
     }
 }
 
@@ -1299,7 +1260,9 @@ fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
     assert!(pump(&mut bridge, &mut state, BUDGET, |state| state.connected));
 
     bridge.send(Op::Identity, RequestTag::Identity);
-    assert!(pump(&mut bridge, &mut state, BUDGET, |state| state.identity.is_some()));
+    assert!(pump(&mut bridge, &mut state, BUDGET, |state| state
+        .identity
+        .is_some()));
     let me = state.identity.expect("identity");
 
     bridge.send(
@@ -1330,7 +1293,10 @@ fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
         RequestTag::CreateCategory(guild_id),
     );
     assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
-        state.categories.iter().any(|category| category.name == "projects")
+        state
+            .categories
+            .iter()
+            .any(|category| category.name == "projects")
     }));
     let category = state
         .categories
@@ -1348,7 +1314,10 @@ fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
         },
         RequestTag::CreateChannel(guild_id),
     );
-    bridge.send(Op::ChannelTree { guild_id }, RequestTag::ChannelTree(guild_id));
+    bridge.send(
+        Op::ChannelTree { guild_id },
+        RequestTag::ChannelTree(guild_id),
+    );
     assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
         state.channels.iter().any(|channel| {
             channel.name == "standup"
@@ -1371,7 +1340,10 @@ fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
         },
         RequestTag::RenameChannel(guild_id),
     );
-    bridge.send(Op::ChannelTree { guild_id }, RequestTag::ChannelTree(guild_id));
+    bridge.send(
+        Op::ChannelTree { guild_id },
+        RequestTag::ChannelTree(guild_id),
+    );
     assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
         state.channels.iter().any(|channel| channel.name == "daily")
     }));
@@ -1384,7 +1356,10 @@ fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
         },
         RequestTag::MoveChannel(guild_id),
     );
-    bridge.send(Op::ChannelTree { guild_id }, RequestTag::ChannelTree(guild_id));
+    bridge.send(
+        Op::ChannelTree { guild_id },
+        RequestTag::ChannelTree(guild_id),
+    );
     assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
         state
             .channels
@@ -1486,10 +1461,7 @@ fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
         },
         RequestTag::MarkRead,
     );
-    bridge.send(
-        Op::UnreadCounts { guild_id },
-        RequestTag::Unread(guild_id),
-    );
+    bridge.send(Op::UnreadCounts { guild_id }, RequestTag::Unread(guild_id));
     assert!(pump(&mut bridge, &mut state, BUDGET, |state| {
         state.unread.get(&general).copied().unwrap_or(0) == 0
     }));
@@ -1565,6 +1537,6 @@ fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
     render_frame(&ctx, &mut state);
 
     bridge.send(Op::ShutdownDaemon, RequestTag::Shutdown);
-    let status = daemon.wait_exit(BUDGET).expect("daemon exited");
+    let status = daemon.wait_exit_blocking(BUDGET).expect("daemon exited");
     assert!(status.success());
 }

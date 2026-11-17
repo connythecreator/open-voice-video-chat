@@ -20,7 +20,7 @@
 #![allow(clippy::await_holding_lock)]
 
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -44,58 +44,23 @@ fn serial() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-struct DaemonProcess {
-    child: Child,
-    dir: TempDir,
-    socket: std::path::PathBuf,
-}
+#[path = "support/mod.rs"]
+mod support;
+use support::DaemonProcess;
 
 impl DaemonProcess {
     fn start() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let socket = dir.path().join("daemon.sock");
-        let child = Command::new(BIN)
+        let data_dir = dir.path().to_path_buf();
+        let mut command = Command::new(support::BIN);
+        command
             .arg("--data-dir")
-            .arg(dir.path())
+            .arg(&data_dir)
             .arg("--socket")
-            .arg(&socket)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn ovvc-daemon");
-        Self { child, dir, socket }
-    }
-
-    fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    fn data_dir(&self) -> &Path {
-        self.dir.path()
-    }
-
-    async fn wait_exit(&mut self, budget: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + budget;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => return Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                Ok(None) => return None,
-                Err(error) => panic!("waiting for daemon: {error}"),
-            }
-        }
-    }
-}
-
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+            .arg(&socket);
+        let child = support::spawn(&mut command);
+        DaemonProcess::new(child, dir, socket, data_dir)
     }
 }
 
@@ -875,8 +840,7 @@ async fn a_guild_whose_saved_port_is_busy_is_retried_without_a_restart() {
     std::fs::write(&path, serde_json::to_vec_pretty(&value).expect("encode"))
         .expect("write intent");
 
-    let mut second =
-        DaemonProcess::start_at_with_env(&data_dir, &[("OVVC_NETWORK_REPAIR_SECS", "1")]);
+    let mut second = DaemonProcess::start_at_with_args(&data_dir, &["--network-repair-secs", "1"]);
     let client = DaemonClient::new(second.socket());
     client
         .wait_connected(STARTUP)
@@ -895,7 +859,10 @@ async fn a_guild_whose_saved_port_is_busy_is_retried_without_a_restart() {
         line.contains(&format!("guild={}", guild_id.to_hex())),
         "the log line must name the guild: {line}"
     );
-    assert!(line.contains("pid="), "the log line must name the pid: {line}");
+    assert!(
+        line.contains("pid="),
+        "the log line must name the pid: {line}"
+    );
     assert!(
         line.contains("version="),
         "the log line must name the daemon version: {line}"
@@ -936,9 +903,9 @@ impl DaemonProcess {
         Self::start_at_with(data_dir, false)
     }
 
-    /// Restart with extra environment variables, for a test that needs to
+    /// Restart with extra command-line arguments, for a test that needs to
     /// shorten a production retry interval.
-    fn start_at_with_env(data_dir: &Path, env: &[(&str, &str)]) -> Self {
+    fn start_at_with_args(data_dir: &Path, args: &[&str]) -> Self {
         let dir = TempDir::new().expect("temp dir");
         let socket = dir.path().join("daemon.sock");
         let mut command = Command::new(BIN);
@@ -947,8 +914,8 @@ impl DaemonProcess {
             .arg(data_dir)
             .arg("--socket")
             .arg(&socket);
-        for (key, value) in env {
-            command.env(key, value);
+        for arg in args {
+            command.arg(arg);
         }
         let child = command
             .stdin(Stdio::null())
@@ -956,7 +923,7 @@ impl DaemonProcess {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn ovvc-daemon");
-        Self { child, dir, socket }
+        DaemonProcess::new(child, dir, socket, data_dir.to_path_buf())
     }
 
     /// Restart against an existing data directory, optionally as an
@@ -979,7 +946,7 @@ impl DaemonProcess {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn ovvc-daemon");
-        Self { child, dir, socket }
+        DaemonProcess::new(child, dir, socket, data_dir.to_path_buf())
     }
 }
 
@@ -1104,10 +1071,13 @@ async fn profile_ops_and_the_direct_message_list_roundtrip() {
     assert_eq!(profile.pronouns, "they/them");
     assert_eq!(profile.links, ["https://example.com"]);
 
-    let direct = expect(client.call(Op::ListDirectMessages).await, |reply| match reply {
-        Reply::DirectMessages(direct) => Some(direct.clone()),
-        _ => None,
-    });
+    let direct = expect(
+        client.call(Op::ListDirectMessages).await,
+        |reply| match reply {
+            Reply::DirectMessages(direct) => Some(direct.clone()),
+            _ => None,
+        },
+    );
     assert!(
         direct.is_empty(),
         "a shared guild is not a direct conversation"
