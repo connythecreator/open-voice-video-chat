@@ -52,6 +52,7 @@
 //! * The manager binds an IPv4 wildcard and an IPv4 loopback UDP socket per
 //!   peer. IPv6 candidates are not gathered.
 
+mod candidates;
 pub mod config;
 pub mod error;
 pub mod manager;

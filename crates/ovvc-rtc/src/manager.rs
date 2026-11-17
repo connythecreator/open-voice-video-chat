@@ -14,7 +14,6 @@
 //! settles.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -45,6 +44,7 @@ use webrtc::peer_connection::{
 };
 use webrtc::rtp_transceiver::RtpSender;
 
+use crate::candidates::{validate_remote_candidate, validate_remote_sdp};
 use crate::config::RtcConfig;
 use crate::error::{Result, RtcError};
 use crate::signal::RtcSignal;
@@ -1063,7 +1063,7 @@ impl RtcManager {
     }
 
     async fn on_candidate(&mut self, from: AuthorId, candidate: RTCIceCandidateInit) {
-        if let Err(reason) = validate_candidate(&candidate.candidate, &self.config) {
+        if let Err(reason) = validate_remote_candidate(&candidate.candidate, &self.config) {
             self.emit_error(format!(
                 "candidate from {} rejected: {reason}",
                 from.short()
@@ -1196,87 +1196,6 @@ fn sdp_mids(sdp: &str) -> Vec<String> {
     mids
 }
 
-/// Validate a trickled candidate before it reaches the ICE agent.
-///
-/// The address is the only field that can direct the local agent at another
-/// endpoint, so loopback, link-local, unspecified, multicast and (when LAN
-/// candidates are disabled) private addresses are refused.
-fn validate_candidate(candidate: &str, config: &RtcConfig) -> std::result::Result<(), String> {
-    let Some(address) = candidate_address(candidate) else {
-        return Err("candidate address is missing or not an IP literal".to_string());
-    };
-    if !address_allowed(address, config) {
-        return Err(format!("candidate address {address} is not permitted"));
-    }
-    Ok(())
-}
-
-/// Pull the address field out of `candidate:<foundation> <component>
-/// <transport> <priority> <address> <port> typ <type>`.
-fn candidate_address(candidate: &str) -> Option<IpAddr> {
-    let line = candidate.strip_prefix("a=").unwrap_or(candidate);
-    let mut fields = line.split_whitespace();
-    if !fields.next()?.starts_with("candidate:") {
-        return None;
-    }
-    let _component = fields.next()?;
-    let _transport = fields.next()?;
-    let _priority = fields.next()?;
-    fields.next()?.parse().ok()
-}
-
-/// Check one remote candidate address against the configured classes.
-fn address_allowed(address: IpAddr, config: &RtcConfig) -> bool {
-    match address {
-        IpAddr::V4(v4) => {
-            if v4.is_loopback() {
-                return config.allow_loopback_candidates;
-            }
-            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local() {
-                return false;
-            }
-            if v4.is_private() {
-                return config.allow_lan_candidates;
-            }
-            true
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return address_allowed(IpAddr::V4(v4), config);
-            }
-            if v6.is_loopback() {
-                return config.allow_loopback_candidates;
-            }
-            if v6.is_unspecified() || v6.is_multicast() {
-                return false;
-            }
-            let first = v6.segments()[0];
-            if first & 0xffc0 == 0xfe80 {
-                // Link-local: never a useful call endpoint.
-                return false;
-            }
-            if first & 0xfe00 == 0xfc00 {
-                // Unique local addresses behave like private IPv4.
-                return config.allow_lan_candidates;
-            }
-            true
-        }
-    }
-}
-
-/// Refuse a description that embeds a candidate the ICE agent must not dial.
-///
-/// Trickle ICE is preferred, but a peer can still put `a=candidate:` lines in
-/// its SDP, and `set_remote_description` hands those to the agent.
-fn validate_remote_sdp(sdp: &str, config: &RtcConfig) -> std::result::Result<(), String> {
-    for line in sdp.lines() {
-        let line = line.trim();
-        if let Some(candidate) = line.strip_prefix("a=candidate:") {
-            validate_candidate(&format!("candidate:{candidate}"), config)?;
-        }
-    }
-    Ok(())
-}
 
 /// Build the `PeerConnection`, local Opus track and sender for one remote.
 /// Everything one peer connection needs from the manager that builds it.
