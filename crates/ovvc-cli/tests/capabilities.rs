@@ -183,9 +183,7 @@ fn doctor_reports_runtime_capabilities_and_calls_video_a_descriptor() {
         backends.iter().any(|name| name == "null"),
         "the null backend must be reported: {capabilities}"
     );
-    let codecs = capabilities["audio_codecs"]
-        .as_array()
-        .expect("codec list");
+    let codecs = capabilities["audio_codecs"].as_array().expect("codec list");
     assert!(
         codecs.iter().any(|name| name == "opus"),
         "Opus must be reported: {capabilities}"
