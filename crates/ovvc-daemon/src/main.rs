@@ -1,8 +1,9 @@
 //! `ovvc-daemon`: the local process that owns ovvc state and networking.
 //!
-//! Start it once per user/data directory. Frontends attach over the Unix socket
-//! and never open the store themselves, which keeps redb single-writer and
-//! lets a CLI, TUI and GUI run side by side.
+//! Start it once per user/data directory. Frontends attach over a local
+//! transport (a Unix socket or a Windows named pipe) and never open the store
+//! themselves, which keeps redb single-writer and lets a CLI, TUI and GUI run
+//! side by side.
 
 mod capacity;
 mod control_hub;
@@ -22,14 +23,14 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use ovvc_client::Client;
 use ovvc_config::{ConfigPaths, LoadedConfig, Overrides, load};
-use ovvc_ipc::server::{bind_socket, peer_uid_allowed, remove_socket};
 use ovvc_ipc::{
-    CAP_VOICE, CAP_VOICE_AUDIO, CLIENT_CAPABILITIES, DaemonEvent, DaemonInfo, Frame, IPC_PROTOCOL,
-    MAX_HANDSHAKE_BYTES, Op, Welcome, capabilities_ok, default_data_dir, default_socket_path,
-    protocol_major, read_frame, read_frame_limited, remove_daemon_info, unknown_capabilities,
-    write_daemon_info, write_frame, write_frame_limited,
+    CAP_VOICE, CAP_VOICE_AUDIO, CLIENT_CAPABILITIES, DaemonEvent, DaemonInfo, Endpoint, Frame,
+    IPC_PROTOCOL, Listener, MAX_HANDSHAKE_BYTES, Op, Stream, Welcome, capabilities_ok,
+    default_data_dir, default_endpoint, protocol_major, read_frame, read_frame_limited,
+    remove_daemon_info, remove_endpoint, unknown_capabilities, write_daemon_info, write_frame,
+    write_frame_limited,
 };
-use tokio::net::UnixStream;
+use tokio::io::AsyncWrite;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::timeout;
 
@@ -49,9 +50,15 @@ struct Args {
     data_dir: Option<PathBuf>,
 
     /// Unix socket to listen on. Defaults to a per-user runtime path derived
-    /// from the data directory.
+    /// from the data directory. Use `--endpoint` on Windows.
     #[arg(long, env = "OVVC_SOCKET")]
     socket: Option<PathBuf>,
+
+    /// Transport endpoint: `unix:/path` or `pipe:\\.\pipe\name`. Overrides
+    /// `--socket`. Defaults to the per-user endpoint derived from the data
+    /// directory (a runtime socket on Unix, a per-user named pipe on Windows).
+    #[arg(long, env = "OVVC_ENDPOINT")]
+    endpoint: Option<String>,
 
     /// Read configuration from this file instead of the user config file.
     #[arg(long, value_name = "FILE")]
@@ -110,7 +117,6 @@ fn tray_requested(flag: bool, configured: bool) -> bool {
 }
 
 /// Load the layered configuration, naming the file in a failure.
-#[cfg(unix)]
 fn load_config(args: &Args) -> Result<LoadedConfig> {
     let paths = ConfigPaths::discover().context("locating configuration")?;
     let origin = args.config.clone().unwrap_or_else(|| paths.user.clone());
@@ -125,7 +131,6 @@ fn load_config(args: &Args) -> Result<LoadedConfig> {
         .with_context(|| format!("loading configuration from {}", origin.display()))
 }
 
-#[cfg(unix)]
 fn main() -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -134,17 +139,11 @@ fn main() -> Result<()> {
         .block_on(run())
 }
 
-#[cfg(not(unix))]
-fn main() -> Result<()> {
-    anyhow::bail!("the ovvc daemon IPC transport is Unix-only")
-}
-
-#[cfg(unix)]
 async fn run() -> Result<()> {
     let args = Args::parse();
-    // Load before choosing the data directory and socket: an explicit --config
-    // can point both of them somewhere else, and a broken file must stop the
-    // daemon rather than silently falling back to defaults.
+    // Load before choosing the data directory and endpoint: an explicit
+    // --config can point both of them somewhere else, and a broken file must
+    // stop the daemon rather than silently falling back to defaults.
     let loaded = load_config(&args)?;
 
     // Refuse a configured backend this binary cannot open before binding the
@@ -174,13 +173,14 @@ async fn run() -> Result<()> {
         let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    let socket = match args.socket.clone() {
-        Some(socket) => socket,
-        None => loaded
-            .config
-            .socket
-            .clone()
-            .unwrap_or_else(|| default_socket_path(&data_dir)),
+    let endpoint = match args.endpoint.as_deref() {
+        Some(raw) => raw
+            .parse::<Endpoint>()
+            .with_context(|| format!("parsing --endpoint {raw:?}"))?,
+        None => match args.socket.clone().or_else(|| loaded.config.socket.clone()) {
+            Some(socket) => Endpoint::Unix(socket),
+            None => default_endpoint(&data_dir),
+        },
     };
 
     // Notifications are opt-in. The tray is on by default through the
@@ -190,20 +190,17 @@ async fn run() -> Result<()> {
     let tray_enabled = tray_requested(args.tray, loaded.config.daemon.tray);
     let online = args.online || loaded.config.daemon.online;
 
-    // Bind first: if another daemon already owns this socket, it is still
+    // Bind first: if another daemon already owns this endpoint, it is still
     // holding the redb write lock and opening the store would only produce a
     // second, more confusing failure.
-    let listener = bind_socket(&socket).await.with_context(|| {
-        format!(
-            "binding daemon socket {} (is another ovvc-daemon running?)",
-            socket.display()
-        )
+    let listener = Listener::bind(&endpoint).await.with_context(|| {
+        format!("binding daemon endpoint {endpoint} (is another ovvc-daemon running?)")
     })?;
 
     let client = match Client::open_local(&data_dir) {
         Ok(client) => Arc::new(client),
         Err(error) => {
-            remove_socket(&socket);
+            remove_endpoint(&endpoint);
             return Err(error).context("opening local client");
         }
     };
@@ -213,7 +210,7 @@ async fn run() -> Result<()> {
         Arc::clone(&client),
         Arc::new(loaded.config.clone()),
         data_dir.clone(),
-        socket.clone(),
+        endpoint.clone(),
         shutdown_tx.clone(),
         args.audio_test_tone_hz,
     ));
@@ -222,7 +219,8 @@ async fn run() -> Result<()> {
         version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
         data_dir: data_dir.display().to_string(),
-        socket: socket.display().to_string(),
+        endpoint: endpoint.clone(),
+        socket: endpoint.socket_label(),
         started_at: daemon.started_at,
     };
     write_daemon_info(&data_dir, &info).context("writing daemon discovery record")?;
@@ -230,7 +228,7 @@ async fn run() -> Result<()> {
     eprintln!(
         "ovvc-daemon {} listening on {} (data: {})",
         env!("CARGO_PKG_VERSION"),
-        socket.display(),
+        endpoint,
         data_dir.display()
     );
     let present: Vec<String> = loaded
@@ -280,7 +278,7 @@ async fn run() -> Result<()> {
     let tray = if tray_enabled {
         tray::start(
             data_dir.clone(),
-            socket.clone(),
+            endpoint.clone(),
             shutdown_tx.clone(),
             Arc::clone(&daemon),
             args.gui_binary.clone(),
@@ -313,12 +311,11 @@ async fn run() -> Result<()> {
         client.disconnect(guild.id);
     }
     remove_daemon_info(&data_dir);
-    remove_socket(&socket);
+    remove_endpoint(&endpoint);
     eprintln!("ovvc-daemon stopped");
     Ok(())
 }
 
-#[cfg(unix)]
 async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
     #[cfg(unix)]
     {
@@ -345,7 +342,19 @@ async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
     }
     #[cfg(not(unix))]
     {
-        let _ = shutdown.changed().await;
+        // Windows has no SIGTERM by default. Ctrl+C is the console path; a
+        // console-less daemon is stopped through `Op::ShutdownDaemon`, which
+        // sends the watch value. A named shutdown event is a follow-up.
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow_and_update() {
+                        return;
+                    }
+                }
+                _ = tokio::signal::ctrl_c() => return,
+            }
+        }
     }
 }
 
@@ -468,9 +477,8 @@ async fn expiry_tick(
     }
 }
 
-#[cfg(unix)]
 async fn accept_loop(
-    listener: tokio::net::UnixListener,
+    mut listener: Listener,
     daemon: Arc<Daemon>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -482,7 +490,7 @@ async fn accept_loop(
                 }
             }
             accepted = listener.accept() => {
-                let (stream, _address) = match accepted {
+                let (stream, peer) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
                         daemon.report(
@@ -494,44 +502,34 @@ async fn accept_loop(
                         continue;
                     }
                 };
-                match peer_uid_allowed(&stream) {
-                    Ok(true) => {
-                        let daemon = Arc::clone(&daemon);
-                        let log_daemon = Arc::clone(&daemon);
-                        tokio::spawn(async move {
-                            if let Err(error) = serve_connection(stream, daemon).await {
-                                log_daemon.log_only(
-                                    ovvc_core::ErrorClass::Operational,
-                                    None,
-                                    "client session",
-                                    format!("client connection ended: {error}"),
-                                );
-                            }
-                        });
-                    }
-                    Ok(false) => {
-                        daemon.report(
-                            ovvc_core::ErrorClass::Security,
-                            None,
-                            "client auth",
-                            "refused a client from another OS user",
-                        );
-                    }
-                    Err(error) => daemon.log_only(
-                        ovvc_core::ErrorClass::Operational,
+                if peer.allowed() {
+                    let daemon = Arc::clone(&daemon);
+                    let log_daemon = Arc::clone(&daemon);
+                    tokio::spawn(async move {
+                        if let Err(error) = serve_connection(stream, daemon).await {
+                            log_daemon.log_only(
+                                ovvc_core::ErrorClass::Operational,
+                                None,
+                                "client session",
+                                format!("client connection ended: {error}"),
+                            );
+                        }
+                    });
+                } else {
+                    daemon.report(
+                        ovvc_core::ErrorClass::Security,
                         None,
                         "client auth",
-                        format!("could not read peer credentials: {error}"),
-                    ),
+                        format!("refused a client from another OS user: {}", peer.detail()),
+                    );
                 }
             }
         }
     }
 }
 
-#[cfg(unix)]
-async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Result<()> {
-    let (mut reader, mut writer) = stream.into_split();
+async fn serve_connection(stream: Stream, daemon: Arc<Daemon>) -> anyhow::Result<()> {
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
     // The handshake is read under the small pre-auth cap: an unauthenticated
     // peer must not be able to make the daemon allocate a post-handshake frame
@@ -680,11 +678,10 @@ async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Re
     Ok(())
 }
 
-#[cfg(unix)]
-async fn reject_handshake(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
-    reason: impl Into<String>,
-) -> anyhow::Result<()> {
+async fn reject_handshake<W>(writer: &mut W, reason: impl Into<String>) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     write_frame_limited(
         writer,
         &Frame::Rejected {
@@ -711,7 +708,6 @@ fn event_allowed(event: &DaemonEvent, capabilities: &[String]) -> bool {
     }
 }
 
-#[cfg(unix)]
 fn make_welcome(daemon: &Daemon) -> Welcome {
     let peer_id = daemon
         .client
@@ -726,7 +722,7 @@ fn make_welcome(daemon: &Daemon) -> Welcome {
         daemon.client.identity().public_key_hex(),
         peer_id,
         daemon.data_dir.display().to_string(),
-        daemon.socket.display().to_string(),
+        daemon.endpoint.clone(),
     );
     // Build the advertised names from the running daemon rather than the
     // compile-time constant, so a capability the build does not serve is not

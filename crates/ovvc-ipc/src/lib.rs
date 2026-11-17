@@ -11,7 +11,6 @@
 //! transport is a local trust boundary, but every frame is still parsed with a
 //! maximum size and the handshake refuses a version it does not understand.
 
-#[cfg(unix)]
 pub mod client;
 pub mod codec;
 pub mod paths;
@@ -20,7 +19,6 @@ pub mod server;
 pub mod transport;
 pub mod types;
 
-#[cfg(unix)]
 pub use client::DaemonClient;
 pub use codec::{
     FrameError, encode_frame, encode_frame_limited, read_frame, read_frame_limited, write_frame,

@@ -66,6 +66,18 @@ impl Endpoint {
         }
     }
 
+    /// The display string kept in `daemon.json` and the status DTO.
+    ///
+    /// Unix keeps the bare socket path so existing logs, tests and scripts
+    /// read the same value as before. Windows names the pipe with its `pipe:`
+    /// scheme so it is distinguishable from a path.
+    pub fn socket_label(&self) -> String {
+        match self {
+            Self::Unix(path) => path.display().to_string(),
+            Self::NamedPipe(name) => format!("pipe:{name}"),
+        }
+    }
+
     /// A short label for logs and error messages.
     pub fn label(&self) -> &'static str {
         match self {
