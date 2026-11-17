@@ -193,7 +193,9 @@ mod tests {
             .expect("candidate parses");
         assert_eq!(
             candidate.addr(),
-            "8.8.8.8:5000".parse::<std::net::SocketAddr>().expect("addr")
+            "8.8.8.8:5000"
+                .parse::<std::net::SocketAddr>()
+                .expect("addr")
         );
     }
 
@@ -217,10 +219,12 @@ mod tests {
         };
         assert!(validate_remote_candidate(candidate, &public_only).is_err());
         assert!(validate_remote_candidate(candidate, &RtcConfig::default()).is_ok());
-        assert!(validate_remote_candidate(
-            "candidate:1 1 udp 1 ::1 5000 typ host",
-            &RtcConfig::default()
-        )
-        .is_err());
+        assert!(
+            validate_remote_candidate(
+                "candidate:1 1 udp 1 ::1 5000 typ host",
+                &RtcConfig::default()
+            )
+            .is_err()
+        );
     }
 }

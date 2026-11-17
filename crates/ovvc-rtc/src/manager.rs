@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use ovvc_core::{AuthorId, CallId, MAX_MEDIA_PLAINTEXT_BYTES};
 use ovvc_crypto::{CryptoError, MediaKeyring};
 use ovvc_media::packet::{MediaKind, MediaPacket};
-use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::Candidate;
+use str0m::change::{SdpAnswer, SdpOffer};
 use tokio::sync::mpsc::Sender;
 
 use crate::candidates::{remote_candidate, validate_remote_candidate, validate_remote_sdp};
@@ -81,7 +81,8 @@ pub struct RtcPeerStats {
     /// Current round-trip time in milliseconds, or 0 when ICE has not measured
     /// one yet.
     pub rtt_ms: u32,
-    /// RTP packets reported lost on the inbound stream.
+    /// RTP packets lost on the inbound stream, estimated from the reported
+    /// loss fraction when the backend exposes a fraction rather than a count.
     pub packets_lost: i64,
     /// Whether the selected candidate pair uses a TURN relay.
     pub relayed: bool,
@@ -302,10 +303,7 @@ impl RtcManager {
     }
 
     async fn reap_failed(&mut self, remote: AuthorId) {
-        let failed = self
-            .peers
-            .get(&remote)
-            .is_some_and(PeerHandle::failed);
+        let failed = self.peers.get(&remote).is_some_and(PeerHandle::failed);
         if failed {
             self.cleanup_peer(remote, false).await;
         }
@@ -346,15 +344,26 @@ impl RtcManager {
             return Err(RtcError::Signal(message));
         }
 
-        if !self.peers.contains_key(&from) {
-            self.install_new_peer(from).await?;
-        } else if self
+        let connected = self
             .peers
             .get(&from)
-            .is_some_and(|handle| handle.state() == PeerState::Connected)
-        {
+            .is_some_and(|handle| handle.state() == PeerState::Connected);
+        if connected {
             // A duplicate offer on a connected peer is glare; ignore it.
             return Ok(());
+        }
+        let stalled = self
+            .peers
+            .get(&from)
+            .is_some_and(PeerHandle::remote_applied);
+        if stalled {
+            // The peer applied an earlier remote description but never
+            // connected. Rebuild it before applying the fresh offer so the
+            // new ICE credentials and DTLS state start clean.
+            self.cleanup_peer(from, true).await;
+        }
+        if !self.peers.contains_key(&from) {
+            self.install_new_peer(from).await?;
         }
 
         let handle = self
@@ -371,7 +380,10 @@ impl RtcManager {
             }
         };
         if let Err(err) = handle.apply_offer(offer).await {
-            self.emit_error(format!("peer {}: failed to apply offer: {err}", from.short()));
+            self.emit_error(format!(
+                "peer {}: failed to apply offer: {err}",
+                from.short()
+            ));
             self.cleanup_peer(from, false).await;
             return Err(err);
         }
@@ -398,7 +410,10 @@ impl RtcManager {
             }
         };
         if let Err(err) = handle.apply_answer(answer).await {
-            self.emit_error(format!("peer {}: failed to apply answer: {err}", from.short()));
+            self.emit_error(format!(
+                "peer {}: failed to apply answer: {err}",
+                from.short()
+            ));
             self.cleanup_peer(from, false).await;
             return Err(err);
         }
@@ -408,7 +423,10 @@ impl RtcManager {
 
     async fn on_candidate(&mut self, from: AuthorId, candidate: String) {
         if let Err(reason) = validate_remote_candidate(&candidate, &self.config) {
-            self.emit_error(format!("candidate from {} rejected: {reason}", from.short()));
+            self.emit_error(format!(
+                "candidate from {} rejected: {reason}",
+                from.short()
+            ));
             return;
         }
         let candidate = match remote_candidate(&candidate) {
@@ -482,10 +500,7 @@ impl RtcManager {
                 .write_media(ciphertext, self.config.audio_frame_ms)
                 .await
             {
-                self.emit_error(format!(
-                    "peer {} send failed: {err}",
-                    remote.short()
-                ));
+                self.emit_error(format!("peer {} send failed: {err}", remote.short()));
             }
         }
         Ok(())
@@ -576,10 +591,7 @@ impl RtcManager {
         timestamp_ms: u64,
         payload: &[u8],
     ) -> Result<()> {
-        let handle = self
-            .peers
-            .get(&from)
-            .ok_or(RtcError::UnknownPeer(from))?;
+        let handle = self.peers.get(&from).ok_or(RtcError::UnknownPeer(from))?;
         let crypto = self.crypto();
         let _ = crate::media::deliver_media(
             &crypto,

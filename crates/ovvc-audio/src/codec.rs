@@ -21,8 +21,8 @@
 //! [`JitterBuffer`]: ovvc_media::jitter::JitterBuffer
 
 use opus_pure::{Application, OpusDecoder as PureDecoder, OpusEncoder as PureEncoder};
-use ovvc_media::loopback::FrameCodec;
 use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
+use ovvc_media::loopback::FrameCodec;
 use ovvc_media::{MediaError, Result as MediaResult};
 
 use crate::error::{AudioError, Result};
@@ -314,8 +314,7 @@ mod tests {
     /// Encode one 120 ms frame with the raw crate API, bypassing this module's
     /// 10/20/40 ms validation.
     fn raw_120ms_packet() -> Vec<u8> {
-        let mut encoder =
-            PureEncoder::new(48_000, 1, Application::Voip).expect("encoder");
+        let mut encoder = PureEncoder::new(48_000, 1, Application::Voip).expect("encoder");
         let long_frame = vec![0i16; SAMPLES_PER_MS * 120];
         let mut output = vec![0u8; MAX_ENCODED_BYTES];
         let written = encoder

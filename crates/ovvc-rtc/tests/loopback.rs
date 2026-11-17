@@ -51,11 +51,7 @@ fn install_matching_keys(
         .expect("install a in b");
 }
 
-async fn route_signals(
-    to: &mut RtcManager,
-    from: AuthorId,
-    rx: &mut mpsc::Receiver<RtcEvent>,
-) {
+async fn route_signals(to: &mut RtcManager, from: AuthorId, rx: &mut mpsc::Receiver<RtcEvent>) {
     while let Ok(event) = rx.try_recv() {
         match event {
             RtcEvent::Signal { signal, .. } => {
@@ -126,11 +122,7 @@ async fn route_from_a(
     }
 }
 
-async fn route_to_a(
-    rx: &mut mpsc::Receiver<RtcEvent>,
-    a: &mut RtcManager,
-    from: AuthorId,
-) {
+async fn route_to_a(rx: &mut mpsc::Receiver<RtcEvent>, a: &mut RtcManager, from: AuthorId) {
     while let Ok(event) = rx.try_recv() {
         match event {
             RtcEvent::Signal { signal, .. } => {
@@ -147,6 +139,20 @@ async fn wait_for_offer(rx: &mut mpsc::Receiver<RtcEvent>) -> Option<String> {
         match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
             Ok(Some(RtcEvent::Signal {
                 signal: RtcSignal::Offer { sdp },
+                ..
+            })) => return Some(sdp),
+            Ok(Some(RtcEvent::Error(message))) => panic!("manager error: {message}"),
+            Ok(Some(_)) | Ok(None) | Err(_) => continue,
+        }
+    }
+    None
+}
+
+async fn wait_for_answer(rx: &mut mpsc::Receiver<RtcEvent>) -> Option<String> {
+    for _ in 0..40 {
+        match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+            Ok(Some(RtcEvent::Signal {
+                signal: RtcSignal::Answer { sdp },
                 ..
             })) => return Some(sdp),
             Ok(Some(RtcEvent::Error(message))) => panic!("manager error: {message}"),
@@ -461,15 +467,8 @@ async fn a_peer_without_a_key_receives_no_media_and_the_sender_reports_once() {
     )
     .await;
 
-    let packet = MediaPacket::new(
-        MediaKind::Audio,
-        call_id,
-        low,
-        1,
-        1_000,
-        b"no-key".to_vec(),
-    )
-    .expect("packet");
+    let packet = MediaPacket::new(MediaKind::Audio, call_id, low, 1, 1_000, b"no-key".to_vec())
+        .expect("packet");
     low_manager.send_audio(&packet).await.expect("send");
 
     let mut errors = 0;
@@ -851,4 +850,113 @@ async fn the_lower_author_offers_and_the_higher_waits() {
             Ok(None) | Err(_) => break,
         }
     }
+}
+
+#[tokio::test]
+async fn a_duplicate_answer_does_not_fail_a_connected_peer() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([13; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+
+    let mut answer = None;
+    let mut connected = false;
+    for _ in 0..500 {
+        while let Ok(event) = low_rx.try_recv() {
+            if let RtcEvent::Signal { signal, .. } = event {
+                high_manager
+                    .on_signal(low, signal)
+                    .await
+                    .expect("low signal");
+            }
+        }
+        while let Ok(event) = high_rx.try_recv() {
+            if let RtcEvent::Signal { signal, .. } = event {
+                if matches!(&signal, RtcSignal::Answer { .. }) {
+                    answer = Some(signal.clone());
+                }
+                low_manager
+                    .on_signal(high, signal)
+                    .await
+                    .expect("high signal");
+            }
+        }
+
+        let low_connected = low_manager
+            .stats()
+            .await
+            .peers
+            .iter()
+            .any(|peer| peer.author == high && peer.state == "connected");
+        let high_connected = high_manager
+            .stats()
+            .await
+            .peers
+            .iter()
+            .any(|peer| peer.author == low && peer.state == "connected");
+        if low_connected && high_connected {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(connected, "managers did not connect");
+
+    let answer = answer.expect("an answer was observed");
+    low_manager
+        .on_signal(high, answer)
+        .await
+        .expect("a duplicate answer must be ignored");
+    let stats = low_manager.stats().await;
+    assert!(
+        stats
+            .peers
+            .iter()
+            .any(|peer| peer.author == high && peer.state == "connected"),
+        "a duplicate answer must not drop the peer: {stats:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_answerer_rebuilds_on_a_stalled_reoffer() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([13; 16]));
+    let mut config = test_config();
+    config.negotiation_timeout_ms = 100;
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, config.clone(), low_tx);
+    let mut high_manager = manager(high, call_id, config, high_tx);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    let first_offer = wait_for_offer(&mut low_rx).await.expect("first offer");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    high_manager
+        .on_signal(low, RtcSignal::Offer { sdp: first_offer })
+        .await
+        .expect("first offer applies");
+    assert!(
+        wait_for_answer(&mut high_rx).await.is_some(),
+        "the first offer must be answered"
+    );
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    low_manager.ensure_peer(high).await.expect("low re-ensure");
+    let second_offer = wait_for_offer(&mut low_rx).await.expect("second offer");
+    high_manager
+        .on_signal(low, RtcSignal::Offer { sdp: second_offer })
+        .await
+        .expect("stalled re-offer applies");
+    assert!(
+        wait_for_answer(&mut high_rx).await.is_some(),
+        "the rebuilt answerer must answer the re-offer"
+    );
 }

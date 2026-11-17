@@ -71,8 +71,10 @@ jobs:
           else
             base="$(git rev-list --max-parents=0 HEAD)"
           fi
+          # Vendored crates keep their upstream formatting so a local rebase
+          # stays a one-line patch; only workspace files are gated here.
           mapfile -t files < <(git diff --name-only --diff-filter=ACMR \
-            "$base" HEAD -- '*.rs')
+            "$base" HEAD -- '*.rs' ':!vendor/**')
           if [ "${#files[@]}" -eq 0 ]; then
             echo "no Rust files changed"
             exit 0

@@ -20,7 +20,10 @@ use str0m::config::DtlsCert;
 
 use crate::error::{Result, RtcError};
 
-static CERTIFICATE: OnceLock<std::result::Result<(Vec<u8>, Vec<u8>), String>> = OnceLock::new();
+type CertificateBytes = (Vec<u8>, Vec<u8>);
+type CertificateResult = std::result::Result<CertificateBytes, String>;
+
+static CERTIFICATE: OnceLock<CertificateResult> = OnceLock::new();
 
 struct P256Key {
     key: SigningKey,
@@ -56,7 +59,7 @@ pub(crate) fn certificate() -> Result<DtlsCert> {
     })
 }
 
-fn generate() -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
+fn generate() -> CertificateResult {
     let key = loop {
         let mut secret = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut secret);
@@ -64,11 +67,7 @@ fn generate() -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
             break key;
         }
     };
-    let public = key
-        .verifying_key()
-        .to_sec1_point(false)
-        .as_bytes()
-        .to_vec();
+    let public = key.verifying_key().to_sec1_point(false).as_bytes().to_vec();
     let key = P256Key { key, public };
 
     let mut params = CertificateParams::new(Vec::<String>::new())
