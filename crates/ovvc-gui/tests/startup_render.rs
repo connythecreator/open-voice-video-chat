@@ -63,7 +63,12 @@ fn the_failure_variant_renders_with_its_actions() {
     let now = Instant::now();
     let mut startup = Startup::new(Plugins { allowed: 0 }, now);
     startup.tick(Progress::default(), now + TIMEOUT);
-    render(&mut startup, &AppState::new(), [420.0, 310.0], now + TIMEOUT);
+    render(
+        &mut startup,
+        &AppState::new(),
+        [420.0, 310.0],
+        now + TIMEOUT,
+    );
     assert!(startup.failure().is_some());
 }
 
@@ -73,7 +78,12 @@ fn the_failure_variant_with_details_renders() {
     let mut startup = Startup::new(Plugins { allowed: 0 }, now);
     startup.tick(Progress::default(), now + TIMEOUT);
     startup.set_details(true);
-    render(&mut startup, &AppState::new(), [560.0, 500.0], now + TIMEOUT);
+    render(
+        &mut startup,
+        &AppState::new(),
+        [560.0, 500.0],
+        now + TIMEOUT,
+    );
 }
 
 #[test]

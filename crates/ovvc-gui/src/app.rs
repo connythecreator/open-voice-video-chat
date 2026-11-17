@@ -12,7 +12,7 @@ use ovvc_core::{ChannelId, EventId, GuildId};
 use ovvc_ipc::{NetworkOptionsDto, Op};
 
 use crate::bridge::Bridge;
-use crate::startup::{Plugins, Progress, Startup, StartupAction};
+use crate::startup::{Progress, Startup, StartupAction};
 #[cfg(test)]
 use crate::state::StagedAttachment;
 use crate::state::{
@@ -98,6 +98,7 @@ pub struct App {
     /// details change resizes once rather than every frame.
     startup_size: [f32; 2],
     screenshot: Option<Screenshot>,
+    startup_screenshot: Option<Screenshot>,
 }
 
 /// A one-shot request for a real framebuffer capture.
@@ -234,7 +235,7 @@ impl App {
             let _ = socket;
             Box::new(SilentBackend) as Box<dyn Backend>
         };
-        let startup_transitioned = startup.is_open();
+        let startup_transitioned = startup.can_open(Instant::now());
         Self {
             state,
             bridge,
@@ -265,6 +266,7 @@ impl App {
             startup_transitioned,
             startup_size: [380.0, 244.0],
             screenshot: None,
+            startup_screenshot: None,
         }
     }
 
@@ -304,6 +306,7 @@ impl App {
             startup_transitioned: true,
             startup_size: [380.0, 244.0],
             screenshot: None,
+            startup_screenshot: None,
         }
     }
 
@@ -316,6 +319,17 @@ impl App {
     /// Save one frame of the real window to `path`, then close the app.
     pub fn screenshot_to(&mut self, path: PathBuf) {
         self.screenshot = Some(Screenshot {
+            path,
+            requested: false,
+            started: Instant::now(),
+        });
+    }
+
+    /// Save one frame of the startup load surface to `path`, then close.
+    /// This keeps the gate, so a run with no listening daemon shows the
+    /// loading or failure surface instead of the main window.
+    pub fn startup_screenshot_to(&mut self, path: PathBuf) {
+        self.startup_screenshot = Some(Screenshot {
             path,
             requested: false,
             started: Instant::now(),
@@ -356,19 +370,22 @@ impl App {
             now,
         );
 
-        if !self.startup.is_open() {
+        if !self.startup.can_open(now) {
             self.draw_startup(root, now);
             // The daemon still has to be asked for the data the gate is
             // waiting on, so the request pass runs while the load surface is
             // up and the main UI is not drawn.
             self.sync_requests();
+            self.capture_startup_screenshot(root);
             return;
         }
 
         if !self.startup_transitioned {
             self.startup_transitioned = true;
             let ctx = root.ctx();
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(760.0, 480.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                760.0, 480.0,
+            )));
             ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1180.0, 760.0)));
@@ -396,9 +413,10 @@ impl App {
         let size = self.startup.desired_size(now);
         if size != self.startup_size {
             self.startup_size = size;
-            root.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                egui::vec2(size[0], size[1]),
-            ));
+            root.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    size[0], size[1],
+                )));
         }
         let mut actions = Vec::new();
         crate::startup_ui::draw(root, &mut self.startup, &self.state, &mut actions, now);
@@ -407,12 +425,7 @@ impl App {
         }
     }
 
-    fn handle_startup_action(
-        &mut self,
-        action: StartupAction,
-        ctx: &egui::Context,
-        now: Instant,
-    ) {
+    fn handle_startup_action(&mut self, action: StartupAction, ctx: &egui::Context, now: Instant) {
         match action {
             StartupAction::ToggleDetails => self.startup.toggle_details(),
             StartupAction::CopyLog => ctx.copy_text(self.startup.log_text()),
@@ -462,6 +475,41 @@ impl App {
             );
         }
         self.ptt_held = wanted;
+    }
+
+    /// Save the load surface once it has painted a settled frame. The short
+    /// delay lets the spinner and the first log rows appear, so the capture is
+    /// the real surface rather than an empty first pass.
+    fn capture_startup_screenshot(&mut self, ui: &mut egui::Ui) {
+        let Some(pending) = self.startup_screenshot.as_mut() else {
+            return;
+        };
+        if pending.requested {
+            if pending.started.elapsed() > Duration::from_secs(10) {
+                eprintln!("ovvc-gui: startup screenshot timed out");
+                self.startup_screenshot = None;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+            return;
+        }
+        if pending.started.elapsed() < Duration::from_secs(1) {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+            return;
+        }
+        pending.requested = true;
+        let path = pending.path.clone();
+        let ctx = ui.ctx().clone();
+        let repaint = ctx.clone();
+        ctx.clone().request_screenshot(move |image| {
+            match save_png(&image, &path) {
+                Ok(()) => eprintln!("ovvc-gui: screenshot written to {}", path.display()),
+                Err(error) => eprintln!("ovvc-gui: could not write {}: {error}", path.display()),
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        });
+        repaint.request_repaint();
     }
 
     fn capture_screenshot(&mut self, ui: &mut egui::Ui) {

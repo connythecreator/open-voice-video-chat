@@ -8,8 +8,8 @@
 use std::time::Instant;
 
 use egui::{Align, Layout, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
-use ovvc_egui_widgets::widgets::{self, StageTone, Tone};
 use ovvc_egui_widgets::loading;
+use ovvc_egui_widgets::widgets::{self, StageTone, Tone};
 
 use crate::startup::{Failure, Phase, Stage, StageState, Startup, StartupAction};
 use crate::state::AppState;
@@ -41,7 +41,9 @@ pub fn draw(
 
     let body = Rect::from_min_max(pos2(full.min.x, full.min.y + 26.0), full.max);
     ui.scope_builder(
-        UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)),
+        UiBuilder::new()
+            .max_rect(body)
+            .layout(Layout::top_down(Align::Min)),
         |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.add_space(8.0);
@@ -53,10 +55,11 @@ pub fn draw(
             }
 
             ui.add_space(4.0);
+            let stage_top = if phase == Phase::Failure { 138.0 } else { 92.0 };
             ui.scope_builder(
                 UiBuilder::new()
                     .max_rect(Rect::from_min_size(
-                        pos2(full.min.x + 16.0, full.min.y + 92.0),
+                        pos2(full.min.x + 16.0, full.min.y + stage_top),
                         vec2(width - 32.0, 80.0),
                     ))
                     .layout(Layout::top_down(Align::Min)),
@@ -69,7 +72,12 @@ pub fn draw(
             );
 
             if startup.details_open() {
-                let top = full.min.y + 184.0;
+                let log_top = if phase == Phase::Failure {
+                    230.0
+                } else {
+                    184.0
+                };
+                let top = full.min.y + log_top;
                 let bottom = full.min.y + height - 48.0;
                 let pane_height = (bottom - top).max(80.0);
                 ui.scope_builder(
@@ -95,7 +103,7 @@ pub fn draw(
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     widgets::rule(ui, &t);
                     ui.add_space(8.0);
-                    draw_footer(ui, startup, width, phase, &t, actions);
+                    draw_footer(ui, startup, phase, &t, actions);
                 },
             );
         },
@@ -125,7 +133,7 @@ fn draw_strip(ui: &mut egui::Ui, full: Rect, startup: &Startup, t: &theme::Palet
             });
         },
     );
-    let drag = ui.interact(strip, egui::Id::new("startup-drag"), Sense::drag());
+    let drag = ui.interact(strip, egui::Id::unique("startup-drag"), Sense::drag());
     if drag.drag_started() {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
@@ -156,12 +164,7 @@ fn draw_progress_header(
             Layout::top_down(Align::Min),
             |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                ui.label(
-                    RichText::new(title)
-                        .size(14.0)
-                        .strong()
-                        .color(t.bright),
-                );
+                ui.label(RichText::new(title).size(14.0).strong().color(t.bright));
                 let action_color = if phase == Phase::Slow {
                     t.yellow
                 } else {
@@ -210,9 +213,9 @@ fn draw_failure_header(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(16.0);
             let label = if startup.details_open() {
-                "[ hide details ]"
+                "hide details"
             } else {
-                "[ details ]"
+                "details"
             };
             if widgets::bracket_button(ui, label, t).clicked() {
                 actions.push(StartupAction::ToggleDetails);
@@ -234,7 +237,7 @@ fn stage_row(stage: Stage, startup: &Startup) -> (&'static str, String, StageTon
         StageState::Done(status) => ("[x]", status.clone(), StageTone::Done),
         StageState::Active => ("[>]", "syncing".to_string(), StageTone::Active),
         StageState::Pending => ("[ ]", "waiting".to_string(), StageTone::Pending),
-        StageState::Failed => ("[!]", "failed".to_string(), StageTone::Failed),
+        StageState::Failed(reason) => ("[!]", reason.clone(), StageTone::Failed),
     }
 }
 
@@ -273,7 +276,6 @@ fn draw_log(ui: &mut egui::Ui, startup: &Startup, height: f32, t: &theme::Palett
 fn draw_footer(
     ui: &mut egui::Ui,
     startup: &Startup,
-    width: f32,
     phase: Phase,
     t: &theme::Palette,
     actions: &mut Vec<StartupAction>,
@@ -282,54 +284,74 @@ fn draw_footer(
         ui.add_space(16.0);
         match phase {
             Phase::Failure => {
-                let retry = widgets::bordered_button(ui, "[ retry ]", t, Tone::Primary);
-                if retry.clicked() {
-                    actions.push(StartupAction::Retry);
+                // A plugin policy failure cannot be retried from here: the
+                // configuration is read once at launch. Do not offer a control
+                // that cannot succeed.
+                let policy_block = startup.failure().is_some_and(|failure| {
+                    failure.stage == Stage::Plugins
+                        && matches!(failure.class, ovvc_core::diagnostic::ErrorClass::Policy)
+                });
+                if !policy_block {
+                    let retry = widgets::bordered_button(ui, "[ retry ]", t, Tone::Primary);
+                    if retry.clicked() {
+                        actions.push(StartupAction::Retry);
+                    }
+                    ui.add_space(8.0);
                 }
-                ui.add_space(8.0);
-                let offline = widgets::bordered_button(ui, "[ open offline ]", t, Tone::Normal);
-                if offline.clicked() {
-                    actions.push(StartupAction::OpenOffline);
+                // Security and policy failures are not bypassable by opening
+                // offline, so the button is absent rather than dead.
+                let offline_ok = startup.failure().is_some_and(|failure| {
+                    !matches!(
+                        failure.class,
+                        ovvc_core::diagnostic::ErrorClass::Security
+                            | ovvc_core::diagnostic::ErrorClass::Policy
+                    )
+                });
+                if offline_ok {
+                    let offline = widgets::bordered_button(ui, "[ open offline ]", t, Tone::Normal);
+                    if offline.clicked() {
+                        actions.push(StartupAction::OpenOffline);
+                    }
+                    ui.add_space(8.0);
                 }
-                ui.add_space(8.0);
                 let quit = widgets::bordered_button(ui, "[ quit ]", t, Tone::Quiet);
                 if quit.clicked() {
                     actions.push(StartupAction::Quit);
                 }
             }
             Phase::Slow => {
-                if widgets::bracket_button(ui, "[ details ]", t).clicked() {
+                if widgets::bracket_button(ui, "details", t).clicked() {
                     actions.push(StartupAction::ToggleDetails);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(16.0);
-                    if widgets::bracket_button(ui, "[ cancel ]", t).clicked() {
+                    if widgets::bracket_button(ui, "cancel", t).clicked() {
                         actions.push(StartupAction::Cancel);
                     }
                     ui.add_space(12.0);
-                    if widgets::bracket_button(ui, "[ open offline ]", t).clicked() {
+                    if widgets::bracket_button(ui, "open offline", t).clicked() {
                         actions.push(StartupAction::OpenOffline);
                     }
                 });
             }
             Phase::Loading => {
                 let details = if startup.details_open() {
-                    "[ hide details ]"
+                    "hide details"
                 } else {
-                    "[ details ]"
+                    "details"
                 };
                 if widgets::bracket_button(ui, details, t).clicked() {
                     actions.push(StartupAction::ToggleDetails);
                 }
                 if startup.details_open() {
                     ui.add_space(12.0);
-                    if widgets::bracket_button(ui, "[ copy log ]", t).clicked() {
+                    if widgets::bracket_button(ui, "copy log", t).clicked() {
                         actions.push(StartupAction::CopyLog);
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(16.0);
-                    if widgets::bracket_button(ui, "[ quit ]", t).clicked() {
+                    if widgets::bracket_button(ui, "quit", t).clicked() {
                         actions.push(StartupAction::Quit);
                     }
                 });
@@ -339,6 +361,9 @@ fn draw_footer(
 }
 
 fn current_action(startup: &Startup, state: &AppState) -> String {
+    if startup.gate_ready() {
+        return "opening the main window".to_string();
+    }
     match startup.stage(Stage::Commune) {
         StageState::Active => {
             if let Some(guild) = state
@@ -351,7 +376,7 @@ fn current_action(startup: &Startup, state: &AppState) -> String {
             }
         }
         StageState::Done(_) => "syncing direct messages".to_string(),
-        StageState::Failed => "startup stopped".to_string(),
+        StageState::Failed(_) => "startup stopped".to_string(),
         StageState::Pending => "attaching to the daemon".to_string(),
     }
 }
@@ -364,4 +389,3 @@ fn failure_title(failure: &Failure) -> &'static str {
         Stage::Dms => "could not sync direct messages",
     }
 }
-

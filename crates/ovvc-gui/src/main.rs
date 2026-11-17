@@ -48,6 +48,12 @@ mod main {
         /// pixels from external screen capture.
         #[arg(long)]
         screenshot: Option<PathBuf>,
+
+        /// Write one frame of the startup load surface to this PNG, then
+        /// exit. Pair with `--no-spawn-daemon` and a socket that is not
+        /// listening to keep the gate on screen long enough to capture it.
+        #[arg(long, value_name = "FILE")]
+        screenshot_startup: Option<PathBuf>,
     }
 
     /// Load every configuration layer with this process's explicit overrides.
@@ -94,16 +100,16 @@ mod main {
         }
 
         let screenshot = args.screenshot;
-        // The load surface is a small borderless window. Screenshot mode is a
-        // verification path for the main window, so it skips the gate and
-        // opens at the real size.
-        let loading_window = screenshot.is_none();
+        let startup_screenshot = args.screenshot_startup;
+        // The load surface is a small borderless window. A main-window
+        // screenshot is a verification path that skips the gate and opens at
+        // the real size; a load-surface screenshot keeps the gate.
+        let loading_window = screenshot.is_none() || startup_screenshot.is_some();
         let viewport = if loading_window {
             egui::ViewportBuilder::default()
                 .with_title("ovvc")
                 .with_inner_size([380.0, 244.0])
                 .with_min_inner_size([380.0, 244.0])
-                .with_resizable(false)
                 .with_decorations(false)
         } else {
             egui::ViewportBuilder::default()
@@ -117,7 +123,7 @@ mod main {
             ..Default::default()
         };
         let socket_for_app = socket.clone();
-        let startup = if screenshot.is_some() {
+        let startup = if screenshot.is_some() && startup_screenshot.is_none() {
             Startup::disabled()
         } else {
             Startup::new(plugin_policy, Instant::now())
@@ -129,6 +135,9 @@ mod main {
                 let mut app = App::new(context, socket_for_app, client_config, startup);
                 if let Some(path) = screenshot {
                     app.screenshot_to(path);
+                }
+                if let Some(path) = startup_screenshot {
+                    app.startup_screenshot_to(path);
                 }
                 Ok(Box::new(app))
             }),

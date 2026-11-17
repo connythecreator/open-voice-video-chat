@@ -9,8 +9,8 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use ovvc_core::diagnostic::ErrorClass;
 use ovvc_core::GuildId;
+use ovvc_core::diagnostic::ErrorClass;
 use ovvc_ipc::{ErrorKind, Reply};
 
 use crate::state::{Message, RequestTag};
@@ -23,6 +23,11 @@ pub const SLOW_AFTER: Duration = Duration::from_secs(6);
 /// condition. Twelve seconds matches the sample copy and leaves the daemon's
 /// own ten-second connect deadline room to answer first.
 pub const TIMEOUT: Duration = Duration::from_secs(12);
+
+/// How long the completed load surface stays on screen before the main window
+/// opens. The hold lets the last stage settle visually instead of flashing a
+/// four-out-of-four frame for a single paint.
+pub const HOLD: Duration = Duration::from_secs(1);
 
 /// The four startup stages, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,7 +66,7 @@ pub enum StageState {
     Pending,
     Active,
     Done(String),
-    Failed,
+    Failed(String),
 }
 
 /// An intent the load surface hands back to the application.
@@ -135,6 +140,9 @@ pub struct Startup {
     offline: bool,
     /// The gate has opened; the main window may be drawn.
     opened: bool,
+    /// When the gate first became ready, so the completed surface can be held
+    /// for [`HOLD`] before the transition.
+    opened_at: Option<Instant>,
     plugins: Plugins,
     identity: bool,
     guild_count: Option<usize>,
@@ -165,6 +173,7 @@ impl Startup {
             failure: None,
             offline: false,
             opened: false,
+            opened_at: None,
             plugins,
             identity: false,
             guild_count: None,
@@ -196,7 +205,11 @@ impl Startup {
         let mut startup = Self::new(Plugins { allowed: 0 }, now);
         startup.stages[Stage::Commune.index()] = StageState::Done("ready".to_string());
         startup.stages[Stage::Dms.index()] = StageState::Done("ready".to_string());
+        // The screenshot and fuzz paths are not a real load, so they bypass
+        // the one-second hold.
+        startup.offline = true;
         startup.opened = true;
+        startup.opened_at = Some(now);
         startup.details = false;
         startup
     }
@@ -238,6 +251,19 @@ impl Startup {
 
     pub fn is_open(&self) -> bool {
         self.opened || self.offline
+    }
+
+    /// Whether the main window may be drawn now. A completed load keeps the
+    /// surface on screen for [`HOLD`] first; an explicit offline start opens
+    /// immediately.
+    pub fn can_open(&self, now: Instant) -> bool {
+        if self.offline {
+            return true;
+        }
+        self.opened
+            && self
+                .opened_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= HOLD)
     }
 
     pub fn gate_ready(&self) -> bool {
@@ -291,6 +317,11 @@ impl Startup {
 
     /// Fold one bridge message into the gate before the view state sees it.
     pub fn observe(&mut self, message: &Message, now: Instant) {
+        // Once the gate has opened, the window owns its own error surface. A
+        // later bridge error must not shut the main window behind the loader.
+        if self.is_open() {
+            return;
+        }
         match message {
             Message::Reply { tag, result } => self.observe_reply(tag, result, now),
             Message::DaemonState(state) => {
@@ -442,6 +473,7 @@ impl Startup {
 
         if self.gate_ready() && !self.opened {
             self.opened = true;
+            self.opened_at = Some(now);
             self.log_good("startup", "opening the main window");
         }
 
@@ -477,6 +509,7 @@ impl Startup {
         self.plugins = plugins;
         self.offline = false;
         self.opened = false;
+        self.opened_at = None;
         self.active_since = now;
         match failure.stage {
             Stage::Settings => {
@@ -560,7 +593,6 @@ impl Startup {
             self.log_ok("plugins", "policy allows no plugins");
             return;
         }
-        self.stages[Stage::Plugins.index()] = StageState::Failed;
         self.log_error(
             "plugins",
             &format!(
@@ -607,19 +639,33 @@ impl Startup {
     }
 
     fn fail(&mut self, failure: Failure, now: Instant) {
+        if self.is_open() {
+            return;
+        }
+        let reason = if failure.message.contains("timed out") {
+            "timed out"
+        } else if failure.message == "startup cancelled" {
+            "cancelled"
+        } else if matches!(failure.class, ErrorClass::Policy) {
+            "policy"
+        } else {
+            "failed"
+        };
         if let Some(slot) = self.stages.get_mut(failure.stage.index()) {
-            *slot = StageState::Failed;
+            *slot = StageState::Failed(reason.to_string());
         }
         self.failure = Some(failure);
         self.active_since = now;
         self.opened = false;
+        self.opened_at = None;
     }
 
     fn finish(&mut self, stage: Stage, status: &str, now: Instant) {
         self.stages[stage.index()] = StageState::Done(status.to_string());
         self.active_since = now;
-        if self.gate_ready() {
+        if self.gate_ready() && !self.opened {
             self.opened = true;
+            self.opened_at = Some(now);
             self.log_good("startup", "opening the main window");
         }
     }
@@ -741,7 +787,10 @@ mod tests {
             ),
             now,
         );
-        startup.observe(&reply(RequestTag::Guilds, Reply::Guilds(vec![guild()])), now);
+        startup.observe(
+            &reply(RequestTag::Guilds, Reply::Guilds(vec![guild()])),
+            now,
+        );
         startup.observe(
             &reply(
                 RequestTag::ChannelTree(GUILD),
@@ -752,7 +801,10 @@ mod tests {
             ),
             now,
         );
-        startup.observe(&reply(RequestTag::Members(GUILD), Reply::Members(vec![member()])), now);
+        startup.observe(
+            &reply(RequestTag::Members(GUILD), Reply::Members(vec![member()])),
+            now,
+        );
         startup.observe(
             &reply(
                 RequestTag::Connection(GUILD),
@@ -773,7 +825,10 @@ mod tests {
     fn settings_and_plugins_settle_before_the_commune() {
         let now = Instant::now();
         let startup = Startup::new(Plugins { allowed: 0 }, now);
-        assert_eq!(startup.stage(Stage::Settings), &StageState::Done("ready".into()));
+        assert_eq!(
+            startup.stage(Stage::Settings),
+            &StageState::Done("ready".into())
+        );
         assert_eq!(
             startup.stage(Stage::Plugins),
             &StageState::Done("0 allowed".into())
@@ -798,7 +853,10 @@ mod tests {
             ),
             now,
         );
-        startup.observe(&reply(RequestTag::Guilds, Reply::Guilds(vec![guild()])), now);
+        startup.observe(
+            &reply(RequestTag::Guilds, Reply::Guilds(vec![guild()])),
+            now,
+        );
         startup.observe(
             &reply(
                 RequestTag::ChannelTree(GUILD),
@@ -811,7 +869,10 @@ mod tests {
         );
         startup.tick(connected(), now);
         assert_eq!(startup.stage(Stage::Commune), &StageState::Active);
-        startup.observe(&reply(RequestTag::Members(GUILD), Reply::Members(vec![member()])), now);
+        startup.observe(
+            &reply(RequestTag::Members(GUILD), Reply::Members(vec![member()])),
+            now,
+        );
         startup.tick(connected(), now);
         assert_eq!(startup.stage(Stage::Commune), &StageState::Active);
         startup.observe(
@@ -841,10 +902,19 @@ mod tests {
         let mut startup = Startup::new(Plugins { allowed: 0 }, now);
         startup.observe(&reply(RequestTag::Guilds, Reply::Guilds(Vec::new())), now);
         startup.tick(Progress::default(), now);
-        assert_eq!(startup.stage(Stage::Commune), &StageState::Done("none yet".into()));
+        assert_eq!(
+            startup.stage(Stage::Commune),
+            &StageState::Done("none yet".into())
+        );
         assert_eq!(startup.stage(Stage::Dms), &StageState::Active);
         assert!(!startup.is_open());
-        startup.observe(&reply(RequestTag::DirectMessages, Reply::DirectMessages(Vec::new())), now);
+        startup.observe(
+            &reply(
+                RequestTag::DirectMessages,
+                Reply::DirectMessages(Vec::new()),
+            ),
+            now,
+        );
         startup.tick(Progress::default(), now);
         assert_eq!(startup.stage(Stage::Dms), &StageState::Done("none".into()));
         assert!(startup.gate_ready());
@@ -872,7 +942,10 @@ mod tests {
             now,
         );
         startup.observe(
-            &reply(RequestTag::DmUnread(dm_guild), Reply::Unread(Default::default())),
+            &reply(
+                RequestTag::DmUnread(dm_guild),
+                Reply::Unread(Default::default()),
+            ),
             now,
         );
         startup.tick(connected(), now);
@@ -886,7 +959,13 @@ mod tests {
         let mut startup = Startup::new(Plugins { allowed: 0 }, now);
         sync_commune(&mut startup, now);
         startup.tick(connected(), now);
-        startup.observe(&reply(RequestTag::DirectMessages, Reply::DirectMessages(Vec::new())), now);
+        startup.observe(
+            &reply(
+                RequestTag::DirectMessages,
+                Reply::DirectMessages(Vec::new()),
+            ),
+            now,
+        );
         startup.tick(connected(), now);
         assert_eq!(startup.stage(Stage::Dms), &StageState::Done("none".into()));
         assert!(startup.gate_ready());
@@ -911,7 +990,10 @@ mod tests {
         assert_eq!(failure.stage, Stage::Commune);
         assert!(failure.message.contains("timed out"));
         assert_eq!(startup.phase(now + TIMEOUT), Phase::Failure);
-        assert!(matches!(startup.stage(Stage::Commune), StageState::Failed));
+        assert!(matches!(
+            startup.stage(Stage::Commune),
+            StageState::Failed(_)
+        ));
     }
 
     #[test]
@@ -925,7 +1007,10 @@ mod tests {
         );
 
         let mut startup = Startup::new(Plugins { allowed: 0 }, now);
-        startup.observe(&failed_reply(RequestTag::Guilds, ErrorKind::InvalidSignature), now);
+        startup.observe(
+            &failed_reply(RequestTag::Guilds, ErrorKind::InvalidSignature),
+            now,
+        );
         assert_eq!(
             startup.failure().expect("failure").class,
             ErrorClass::Security
@@ -960,7 +1045,10 @@ mod tests {
         startup.tick(Progress::default(), now + TIMEOUT);
         startup.retry(Plugins { allowed: 0 }, now + TIMEOUT);
         assert!(startup.failure().is_none());
-        assert_eq!(startup.stage(Stage::Settings), &StageState::Done("ready".into()));
+        assert_eq!(
+            startup.stage(Stage::Settings),
+            &StageState::Done("ready".into())
+        );
         assert_eq!(startup.stage(Stage::Commune), &StageState::Active);
         assert!(!startup.gate_ready());
     }
@@ -971,7 +1059,10 @@ mod tests {
         let mut startup = Startup::new(Plugins { allowed: 0 }, now);
         startup.cancel(now + SLOW_AFTER);
         assert_eq!(startup.phase(now + SLOW_AFTER), Phase::Failure);
-        assert_eq!(startup.failure().expect("failure").message, "startup cancelled");
+        assert_eq!(
+            startup.failure().expect("failure").message,
+            "startup cancelled"
+        );
         assert!(startup.open_offline(now + SLOW_AFTER));
     }
 
@@ -987,10 +1078,30 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_load_holds_the_surface_for_one_second() {
+        let now = Instant::now();
+        let mut startup = Startup::new(Plugins { allowed: 0 }, now);
+        startup.observe(&reply(RequestTag::Guilds, Reply::Guilds(Vec::new())), now);
+        startup.observe(
+            &reply(
+                RequestTag::DirectMessages,
+                Reply::DirectMessages(Vec::new()),
+            ),
+            now,
+        );
+        startup.tick(Progress::default(), now);
+        assert!(startup.gate_ready());
+        assert!(!startup.can_open(now));
+        assert!(!startup.can_open(now + HOLD - Duration::from_millis(1)));
+        assert!(startup.can_open(now + HOLD));
+    }
+
+    #[test]
     fn the_disabled_gate_is_already_open() {
         let startup = Startup::disabled();
         assert!(startup.is_open());
         assert!(startup.gate_ready());
+        assert!(startup.can_open(Instant::now()));
         assert_eq!(startup.done_count(), 4);
     }
 
@@ -1003,5 +1114,4 @@ mod tests {
         assert!(text.contains("policy allows no plugins"));
         assert!(text.lines().count() >= 3);
     }
-
 }
