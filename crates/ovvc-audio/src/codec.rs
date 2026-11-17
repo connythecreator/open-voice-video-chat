@@ -234,8 +234,8 @@ impl OpusCodec {
 
     /// Decode one payload, treating an empty payload as a lost frame.
     ///
-    /// An empty payload runs Opus loss concealment for one configured frame
-    /// (`opus_decode` with a null packet), which advances the decoder state.
+    /// An empty payload runs Opus loss concealment for one configured frame,
+    /// which advances the decoder state.
     /// A real packet must decode to exactly [`frame_samples`](Self::frame_samples);
     /// a longer packet is a codec error rather than a longer playback step.
     pub fn decode(&mut self, payload: &[u8]) -> Result<Vec<i16>> {
