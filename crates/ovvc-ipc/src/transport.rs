@@ -269,13 +269,26 @@ impl Listener {
                     windows::NamedPipeListener::bind(name)
                         .map(|inner| Self { inner })
                         .map_err(|error| {
-                            if error.raw_os_error() == Some(windows::ERROR_ACCESS_DENIED as i32) {
+                            if error.raw_os_error() != Some(windows::ERROR_ACCESS_DENIED as i32) {
+                                return error;
+                            }
+                            // Only a live pipe means another daemon. A policy
+                            // block or a bad DACL also denies access, and
+                            // calling that "another daemon" sends the user
+                            // looking in the wrong place.
+                            if windows::pipe_is_live(name) {
                                 io::Error::new(
                                     io::ErrorKind::AddrInUse,
                                     format!("another ovvc daemon is listening on {name}"),
                                 )
                             } else {
-                                error
+                                io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    format!(
+                                        "access denied creating the first instance of {name}; \
+                                         check the pipe DACL and local security policy"
+                                    ),
+                                )
                             }
                         })
                 }
@@ -430,7 +443,7 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<Stream> {
                     match tokio::net::windows::named_pipe::ClientOptions::new().open(name) {
                         Ok(client) => return Ok(Stream::NamedPipeClient(client)),
                         Err(error)
-                            if error.raw_os_error() == Some(windows::ERROR_PIPE_BUSY as i32)
+                            if windows::is_retryable_open_error(&error)
                                 && Instant::now() < deadline =>
                         {
                             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -541,7 +554,36 @@ pub mod windows {
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    pub use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY};
+    pub use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED,
+    };
+
+    /// Whether opening a pipe should be retried.
+    ///
+    /// A live daemon replaces its pending instance just after accepting, so a
+    /// client can briefly see `ERROR_FILE_NOT_FOUND` or
+    /// `ERROR_PIPE_NOT_CONNECTED` as well as `ERROR_PIPE_BUSY`. Retrying only
+    /// the busy code turned that window into a spurious failed attach.
+    /// Whether a pipe name can currently be opened by this user.
+    ///
+    /// Used to tell a live daemon from a policy denial when the first
+    /// instance cannot be created. Opening a pending instance and closing it
+    /// is harmless: the daemon sees one short connection.
+    pub(super) fn pipe_is_live(name: &str) -> bool {
+        tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(name)
+            .is_ok()
+    }
+
+    pub(super) fn is_retryable_open_error(error: &io::Error) -> bool {
+        matches!(
+            error.raw_os_error(),
+            Some(code)
+                if code == ERROR_PIPE_BUSY as i32
+                    || code == ERROR_FILE_NOT_FOUND as i32
+                    || code == ERROR_PIPE_NOT_CONNECTED as i32
+        )
+    }
 
     use super::{PeerIdentity, pipe_sddl};
 
@@ -763,6 +805,35 @@ pub mod windows {
         use std::time::Duration;
 
         use super::*;
+
+        #[test]
+        fn only_transient_open_errors_are_retried() {
+            for code in [
+                ERROR_PIPE_BUSY,
+                ERROR_FILE_NOT_FOUND,
+                ERROR_PIPE_NOT_CONNECTED,
+            ] {
+                let error = io::Error::from_raw_os_error(code as i32);
+                assert!(is_retryable_open_error(&error), "code {code}");
+            }
+            let denied = io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+            assert!(
+                !is_retryable_open_error(&denied),
+                "access denied is not transient"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_bound_pipe_is_reported_live_and_a_missing_one_is_not() {
+            let name = format!(r"\\.\pipe\ovvc-live-test-{}", std::process::id());
+            let listener = NamedPipeListener::bind(&name).expect("bind the test pipe");
+            assert!(pipe_is_live(&name), "a bound pipe must be reported live");
+            assert!(
+                !pipe_is_live(&format!("{name}-missing")),
+                "a missing pipe must not be reported live"
+            );
+            drop(listener);
+        }
 
         #[test]
         fn the_current_user_sid_is_well_formed() {

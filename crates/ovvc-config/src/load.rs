@@ -1369,7 +1369,7 @@ mod tests {
     #[test]
     fn the_windows_system_config_path_is_under_program_data() {
         assert_eq!(
-            program_data_config_path(Path::new(r"C:\ProgramData")),
+            crate::program_data_config_path(Path::new(r"C:\ProgramData")),
             PathBuf::from(r"C:\ProgramData")
                 .join("ovvc")
                 .join("config.toml")
@@ -1379,7 +1379,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_unix_system_config_path_is_etc() {
-        assert_eq!(system_config_path(), PathBuf::from("/etc/ovvc/config.toml"));
+        assert_eq!(
+            crate::system_config_path(),
+            PathBuf::from("/etc/ovvc/config.toml")
+        );
     }
 
     #[test]

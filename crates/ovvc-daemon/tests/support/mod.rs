@@ -104,6 +104,7 @@ impl DaemonProcess {
         DaemonProcess::new_with_endpoint(child, root.temp, endpoint, root.data)
     }
 
+    #[cfg(unix)]
     pub fn socket(&self) -> &Path {
         &self.socket
     }

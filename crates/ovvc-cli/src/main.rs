@@ -1509,31 +1509,46 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
         }
     };
     match &endpoint {
-        Some(Endpoint::Unix(socket)) => match socket.parent() {
-            Some(parent) => match check_data_dir(parent) {
-                Ok(()) if parent.exists() => checks.push(check(
-                    "socket",
-                    "ok",
-                    format!("{} is writable", parent.display()),
-                )),
-                Ok(()) => checks.push(check(
-                    "socket",
-                    "ok",
-                    format!("{} can be created", parent.display()),
-                )),
-                Err(detail) => checks.push(check("socket", "fail", detail)),
+        Some(endpoint) => match ovvc_ipc::require_supported(endpoint) {
+            Err(error) => checks.push(check("socket", "fail", error.to_string())),
+            Ok(()) => match endpoint {
+                Endpoint::Unix(socket) => match socket.parent() {
+                    Some(parent) => match check_data_dir(parent) {
+                        Ok(()) if parent.exists() => checks.push(check(
+                            "socket",
+                            "ok",
+                            format!("{} is writable", parent.display()),
+                        )),
+                        Ok(()) => checks.push(check(
+                            "socket",
+                            "ok",
+                            format!("{} can be created", parent.display()),
+                        )),
+                        Err(detail) => checks.push(check("socket", "fail", detail)),
+                    },
+                    None => checks.push(check(
+                        "socket",
+                        "warn",
+                        "socket path has no parent directory",
+                    )),
+                },
+                Endpoint::NamedPipe(name) => {
+                    let bound =
+                        ovvc_ipc::endpoint_ready(endpoint, std::time::Duration::from_millis(250));
+                    checks.push(check(
+                        "socket",
+                        "ok",
+                        if bound {
+                            format!("named pipe {name} is bound")
+                        } else {
+                            format!(
+                                "named pipe {name} is available; the daemon will bind it when it starts"
+                            )
+                        },
+                    ));
+                }
             },
-            None => checks.push(check(
-                "socket",
-                "warn",
-                "socket path has no parent directory",
-            )),
         },
-        Some(Endpoint::NamedPipe(name)) => checks.push(check(
-            "socket",
-            "ok",
-            format!("named pipe {name} (path checked when the daemon binds it)"),
-        )),
         None => checks.push(check(
             "socket",
             "warn",
