@@ -64,7 +64,7 @@ impl ConfigPaths {
         let system = std::env::var_os("OVVC_SYSTEM_CONFIG")
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/etc/ovvc/config.toml"));
+            .unwrap_or_else(system_config_path);
 
         // `OVVC_SYSTEM_CONFIG_DIR` names the drop-in directory directly, which
         // is useful when the system file is redirected somewhere unusual.
@@ -112,6 +112,34 @@ impl ConfigPaths {
     pub fn profile(&self, name: &str) -> PathBuf {
         self.profiles.join(format!("{name}.toml"))
     }
+}
+
+/// The machine-wide configuration file.
+///
+/// Unix installs use `/etc/ovvc/config.toml`. Windows uses
+/// `%ProgramData%\ovvc\config.toml`, which is the machine-wide location an
+/// administrator can write; per-user configuration stays under the user's
+/// project config directory. `OVVC_SYSTEM_CONFIG` overrides both.
+pub fn system_config_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let program_data = std::env::var_os("ProgramData")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        program_data_config_path(&program_data)
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/etc/ovvc/config.toml")
+    }
+}
+
+/// `%ProgramData%\ovvc\config.toml` from an explicit ProgramData root.
+///
+/// Split out so the Windows shape can be unit-tested on any host.
+pub fn program_data_config_path(program_data: &Path) -> PathBuf {
+    program_data.join("ovvc").join("config.toml")
 }
 
 /// The drop-in directory that sits beside a system configuration file.
@@ -1336,6 +1364,25 @@ mod tests {
         );
 
         assert_eq!(init(&target, true).unwrap(), target);
+    }
+
+    #[test]
+    fn the_windows_system_config_path_is_under_program_data() {
+        assert_eq!(
+            crate::program_data_config_path(Path::new(r"C:\ProgramData")),
+            PathBuf::from(r"C:\ProgramData")
+                .join("ovvc")
+                .join("config.toml")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_system_config_path_is_etc() {
+        assert_eq!(
+            crate::system_config_path(),
+            PathBuf::from("/etc/ovvc/config.toml")
+        );
     }
 
     #[test]

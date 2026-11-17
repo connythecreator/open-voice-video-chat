@@ -1,12 +1,12 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
-use tokio::net::UnixStream;
-use tokio::net::unix::OwnedReadHalf;
+use tokio::io::AsyncRead;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::codec::{FrameError, read_frame_limited, write_frame, write_frame_limited};
+use crate::transport::{self, Endpoint};
 use crate::types::{
     CLIENT_NAME, ConnectionState, DaemonEvent, EVENT_CHANNEL_CAPACITY, Frame, Hello, IPC_PROTOCOL,
     IpcError, MAX_FRAME_BYTES, MAX_HANDSHAKE_BYTES, Op, Reply, protocol_major,
@@ -54,37 +54,42 @@ enum SessionEnd {
 /// unreachable fail immediately with [`IpcError::not_connected`] rather than
 /// hanging, which lets a frontend show "daemon offline" without a timeout.
 pub struct DaemonClient {
-    socket: PathBuf,
+    endpoint: Endpoint,
     commands: mpsc::UnboundedSender<Command>,
     events: broadcast::Sender<DaemonEvent>,
     state: watch::Receiver<ConnectionState>,
 }
 
 impl DaemonClient {
-    /// Start a client for `socket` and connect in the background.
-    pub fn new(socket: impl AsRef<Path>) -> Self {
-        let socket = socket.as_ref().to_path_buf();
+    /// Start a client for `endpoint` and connect in the background.
+    pub fn new(endpoint: impl Into<Endpoint>) -> Self {
+        let endpoint = endpoint.into();
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (state_tx, state_rx) = watch::channel(ConnectionState::default());
-        let supervisor_socket = socket.clone();
+        let supervisor_endpoint = endpoint.clone();
         tokio::spawn(supervisor(
-            supervisor_socket,
+            supervisor_endpoint,
             command_rx,
             events.clone(),
             state_tx,
         ));
         Self {
-            socket,
+            endpoint,
             commands,
             events,
             state: state_rx,
         }
     }
 
-    /// The socket this client was created for.
-    pub fn socket(&self) -> &Path {
-        &self.socket
+    /// The endpoint this client was created for.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// The Unix socket path, when this client uses the Unix transport.
+    pub fn socket(&self) -> Option<&Path> {
+        self.endpoint.as_path()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<DaemonEvent> {
@@ -180,7 +185,7 @@ impl Drop for DaemonClient {
 }
 
 async fn supervisor(
-    socket: PathBuf,
+    endpoint: Endpoint,
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: broadcast::Sender<DaemonEvent>,
     state_tx: watch::Sender<ConnectionState>,
@@ -203,7 +208,7 @@ async fn supervisor(
             }
         }
 
-        match connect_once(&socket, &mut commands, &events, &state_tx, attempts).await {
+        match connect_once(&endpoint, &mut commands, &events, &state_tx, attempts).await {
             SessionEnd::Shutdown => return,
             SessionEnd::Rejected { reason } => {
                 let _ = state_tx.send(ConnectionState {
@@ -255,13 +260,13 @@ fn is_unexpected_eof(error: &FrameError) -> bool {
 }
 
 async fn connect_once(
-    socket: &Path,
+    endpoint: &Endpoint,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     events: &broadcast::Sender<DaemonEvent>,
     state_tx: &watch::Sender<ConnectionState>,
     attempts: u32,
 ) -> SessionEnd {
-    let stream = match UnixStream::connect(socket).await {
+    let stream = match transport::connect(endpoint).await {
         Ok(stream) => stream,
         Err(error) => {
             return SessionEnd::Disconnected {
@@ -270,7 +275,7 @@ async fn connect_once(
             };
         }
     };
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
     // `Hello::new` advertises `CLIENT_CAPABILITIES`; the daemon replies within
     // the small pre-auth cap, so an unauthenticated peer cannot make the
@@ -309,9 +314,8 @@ async fn connect_once(
             // the user with "early eof".
             let reason = if is_unexpected_eof(&error) {
                 format!(
-                    "{} at {}; the daemon closed the handshake, likely an older build. Restart ovvc-daemon from the same build.",
-                    error,
-                    socket.display()
+                    "{} at {endpoint}; the daemon closed the handshake, likely an older build. Restart ovvc-daemon from the same build.",
+                    error
                 )
             } else {
                 error.to_string()
@@ -449,11 +453,10 @@ fn fail_pending(
     }
 }
 
-async fn reader_loop(
-    mut reader: OwnedReadHalf,
-    inbound: mpsc::Sender<Inbound>,
-    max_frame_bytes: usize,
-) {
+async fn reader_loop<R>(mut reader: R, inbound: mpsc::Sender<Inbound>, max_frame_bytes: usize)
+where
+    R: AsyncRead + Unpin,
+{
     loop {
         match read_frame_limited(&mut reader, max_frame_bytes).await {
             Ok(Frame::Response { id, result }) => {
@@ -499,7 +502,7 @@ async fn reader_loop(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::codec::{read_frame, write_frame};
@@ -509,6 +512,34 @@ mod tests {
     use ovvc_core::AuthorId;
     use tokio::net::UnixListener;
 
+    use crate::transport::Endpoint;
+
+    #[tokio::test]
+    async fn a_named_pipe_endpoint_on_unix_reports_the_transport_as_unsupported() {
+        let endpoint = Endpoint::named_pipe("ovvc-unsupported-test");
+        let client = DaemonClient::new(endpoint.clone());
+        assert_eq!(client.endpoint(), &endpoint);
+        assert!(client.socket().is_none());
+
+        let error = client
+            .wait_connected(Duration::from_millis(250))
+            .await
+            .expect_err("a named pipe cannot be opened on Unix");
+        assert!(
+            error.message.contains("did not become reachable"),
+            "{error:?}"
+        );
+        let state = client.state();
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("named pipes are not available"),
+            "{state:?}"
+        );
+    }
+
     fn welcome(protocol: &str) -> Welcome {
         let mut welcome = Welcome::for_daemon(
             "0.1.0",
@@ -516,7 +547,7 @@ mod tests {
             "00",
             None,
             "/tmp/ovvc",
-            "/tmp/ovvc/daemon.sock",
+            crate::transport::Endpoint::Unix("/tmp/ovvc/daemon.sock".into()),
         );
         welcome.protocol = protocol.to_string();
         welcome

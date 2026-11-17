@@ -20,6 +20,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use ovvc_client::Multiaddr;
 use ovvc_config::{Config, LoadedConfig};
+use ovvc_ipc::Endpoint;
 use ovvc_remote::{ConnectOptions, Frontend, RemoteClient};
 use ratatui::crossterm::event::{self, Event};
 use ratatui::{DefaultTerminal, try_restore};
@@ -44,6 +45,11 @@ struct Cli {
     /// daemon's discovery record or the per-user runtime path.
     #[arg(long, env = "OVVC_SOCKET", value_name = "FILE")]
     socket: Option<PathBuf>,
+
+    /// Daemon endpoint: `unix:/path` or `pipe:\\.\pipe\name`. Overrides
+    /// `--socket`.
+    #[arg(long, env = "OVVC_ENDPOINT", value_name = "ENDPOINT")]
+    endpoint: Option<String>,
 
     /// Resolve the configuration, data directory and socket, print them as
     /// `data_dir=...` and `socket=...`, then exit without opening a terminal.
@@ -91,11 +97,18 @@ fn main() -> Result<()> {
     // agree on one data directory and one control socket.
     let loaded = load_effective_config(&cli)?;
     let data_dir = resolve_data_dir(&loaded.config)?;
-    let socket = resolve_socket(&loaded.config, &data_dir);
+    let endpoint = resolve_endpoint(&cli, &loaded.config, &data_dir)?;
 
     if cli.print_paths {
         println!("data_dir={}", data_dir.display());
-        println!("socket={}", socket.display());
+        println!(
+            "socket={}",
+            endpoint
+                .as_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "-".to_string())
+        );
+        println!("endpoint={endpoint}");
         return Ok(());
     }
 
@@ -107,7 +120,7 @@ fn main() -> Result<()> {
         .build()
         .context("starting the tokio runtime")?;
 
-    runtime.block_on(run(cli, loaded.config, data_dir, socket))
+    runtime.block_on(run(cli, loaded.config, data_dir, endpoint))
 }
 
 /// Load every configuration layer with this process's explicit overrides.
@@ -147,16 +160,24 @@ fn resolve_data_dir(config: &Config) -> Result<PathBuf> {
     ovvc_ipc::default_data_dir().context("could not determine the platform data directory")
 }
 
-/// The resolved control socket: the config value, then the daemon's discovery
-/// record, then the per-user runtime path.
-fn resolve_socket(config: &Config, data_dir: &Path) -> PathBuf {
-    config
-        .socket
-        .clone()
-        .unwrap_or_else(|| ovvc_remote::resolve_socket_path(data_dir))
+/// The resolved control endpoint: the explicit flag, then the config value as
+/// a Unix socket, then the daemon's discovery record, then the per-user
+/// default. A build that cannot open the chosen kind fails here instead of
+/// attaching to the wrong transport.
+fn resolve_endpoint(cli: &Cli, config: &Config, data_dir: &Path) -> Result<Endpoint> {
+    let explicit = match cli.endpoint.as_deref() {
+        Some(raw) => Some(
+            raw.parse::<Endpoint>()
+                .with_context(|| format!("parsing --endpoint {raw:?}"))?,
+        ),
+        None => None,
+    };
+    let endpoint = ovvc_ipc::resolve_endpoint(data_dir, explicit, config.socket.as_deref());
+    ovvc_ipc::require_supported(&endpoint).map_err(|error| anyhow::anyhow!(error))?;
+    Ok(endpoint)
 }
 
-async fn run(cli: Cli, config: Config, data_dir: PathBuf, socket: PathBuf) -> Result<()> {
+async fn run(cli: Cli, config: Config, data_dir: PathBuf, endpoint: Endpoint) -> Result<()> {
     // The palette is shared with the GUI. `client.theme_file` and
     // `client.theme` from the layered configuration win, and otherwise a
     // `theme.toml` or `OVVC_THEME` restyles both frontends from one file.
@@ -177,7 +198,7 @@ async fn run(cli: Cli, config: Config, data_dir: PathBuf, socket: PathBuf) -> Re
                 // profile the TUI was given, and listen on the data directory
                 // and socket this process resolved, so the auto-spawn path
                 // does not quietly fall back to the user defaults.
-                socket: Some(socket),
+                endpoint: Some(endpoint),
                 config: cli.config.clone(),
                 profile: cli.profile.clone(),
                 ..ConnectOptions::default()

@@ -1,7 +1,7 @@
 //! A daemon-attached frontend client.
 //!
 //! [`RemoteClient`] mirrors the local [`ovvc_client::Client`] surface, but
-//! every call becomes an [`ovvc_ipc::Op`] on the Unix socket. The daemon stays
+//! every call becomes an [`ovvc_ipc::Op`] on the local transport. The daemon stays
 //! the only process that opens redb, so several frontends (CLI, TUI, GUI) can
 //! share one data directory without fighting over the store lock.
 //!
@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::anyhow;
 use ovvc_client::{
@@ -25,10 +25,12 @@ use ovvc_client::{
 use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::CoreError;
 use ovvc_ipc::{
-    CAP_CAPABILITIES, DaemonCapabilities, DaemonClient, DaemonEvent, DaemonStatusDto, ErrorKind,
-    IPC_PROTOCOL, NotificationReason, NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats,
-    default_socket_path, protocol_major, read_daemon_info,
+    CAP_CAPABILITIES, DaemonCapabilities, DaemonClient, DaemonEvent, DaemonStatusDto, Endpoint,
+    ErrorKind, IPC_PROTOCOL, NotificationReason, NotificationSettings, Op, PolicyView, Reply,
+    VoiceAudioStats, endpoint_ready, protocol_major,
 };
+#[cfg(unix)]
+use ovvc_ipc::{default_socket_path, read_daemon_info};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
@@ -1106,14 +1108,18 @@ impl Frontend for Client {
 /// How [`RemoteClient::connect`] reaches the daemon.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// Start `ovvc-daemon` when nothing is listening on the socket.
+    /// Start `ovvc-daemon` when nothing is listening on the endpoint.
     pub spawn_daemon: bool,
     /// Ask a freshly spawned daemon to bring the peer network up (`--online`).
     /// Interactive frontends set this; a one-shot CLI command leaves it off,
     /// because `ovvc history` should not start listening for peers.
     pub online: bool,
-    /// Override socket discovery. By default the record in `daemon.json` is
-    /// used, falling back to the per-user runtime path.
+    /// Override endpoint discovery. By default the record in `daemon.json` is
+    /// used when this platform supports it, falling back to the per-user
+    /// endpoint.
+    pub endpoint: Option<Endpoint>,
+    /// Unix socket override, kept as a path for existing frontends and tests.
+    /// `endpoint` wins when both are set.
     pub socket: Option<PathBuf>,
     /// Configuration file handed to a daemon this frontend spawns. Without
     /// this, `--config` on the frontend would be lost the moment it started
@@ -1131,6 +1137,7 @@ impl Default for ConnectOptions {
         Self {
             spawn_daemon: true,
             online: false,
+            endpoint: None,
             socket: None,
             config: None,
             profile: None,
@@ -1139,7 +1146,7 @@ impl Default for ConnectOptions {
     }
 }
 
-/// A frontend client that talks to the local daemon over its Unix socket.
+/// A frontend client that talks to the local daemon over its transport.
 pub struct RemoteClient {
     client: DaemonClient,
     events: broadcast::Sender<ClientEvent>,
@@ -1148,7 +1155,7 @@ pub struct RemoteClient {
     public_key_hex: String,
     peer_id: Option<String>,
     data_dir: PathBuf,
-    socket: PathBuf,
+    endpoint: Endpoint,
     /// Kept last so it is shut down after the handles above.
     runtime: Option<tokio::runtime::Runtime>,
 }
@@ -1158,15 +1165,21 @@ impl RemoteClient {
     /// needed. Blocks until the handshake completes.
     pub fn attach(data_dir: impl AsRef<Path>, options: ConnectOptions) -> ClientResult<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
-        let socket = options
-            .socket
-            .clone()
-            .unwrap_or_else(|| resolve_socket_path(&data_dir));
+        let endpoint = ovvc_ipc::resolve_endpoint(
+            &data_dir,
+            options.endpoint.clone(),
+            options.socket.as_deref(),
+        );
+        // Refuse the other platform's transport before spawning a daemon that
+        // cannot bind it. Every frontend attaches through here, so this is the
+        // one guard they all get.
+        ovvc_ipc::require_supported(&endpoint)
+            .map_err(|error| ClientError::Network(anyhow!(error)))?;
 
-        if options.spawn_daemon && !socket_ready(&socket, Duration::from_millis(600)) {
+        if options.spawn_daemon && !endpoint_ready(&endpoint, Duration::from_millis(600)) {
             spawn_daemon(
                 &data_dir,
-                &socket,
+                &endpoint,
                 options.online,
                 options.config.as_deref(),
                 options.profile.as_deref(),
@@ -1183,7 +1196,7 @@ impl RemoteClient {
 
         let client = {
             let _enter = runtime.enter();
-            DaemonClient::new(&socket)
+            DaemonClient::new(endpoint.clone())
         };
         let connection = match drive(&runtime, client.wait_connected(options.timeout)) {
             Ok(connection) => connection,
@@ -1195,8 +1208,7 @@ impl RemoteClient {
                 let state = client.state();
                 let reason = state.last_error.unwrap_or(error.message);
                 return Err(ClientError::Network(anyhow!(
-                    "daemon at {} could not be attached: {reason}",
-                    socket.display()
+                    "daemon at {endpoint} could not be attached: {reason}"
                 )));
             }
         };
@@ -1204,15 +1216,13 @@ impl RemoteClient {
             Some(welcome) => welcome,
             None => {
                 return Err(ClientError::Network(anyhow!(
-                    "daemon at {} did not send a welcome",
-                    socket.display()
+                    "daemon at {endpoint} did not send a welcome"
                 )));
             }
         };
         if protocol_major(&welcome.protocol) != protocol_major(IPC_PROTOCOL) {
             return Err(ClientError::Network(anyhow!(
-                "daemon at {} speaks IPC protocol {:?}, this client speaks {IPC_PROTOCOL}",
-                socket.display(),
+                "daemon at {endpoint} speaks IPC protocol {:?}, this client speaks {IPC_PROTOCOL}",
                 welcome.protocol
             )));
         }
@@ -1252,7 +1262,7 @@ impl RemoteClient {
             public_key_hex: welcome.public_key_hex,
             peer_id: welcome.peer_id,
             data_dir,
-            socket,
+            endpoint,
             runtime: Some(runtime),
         })
     }
@@ -1303,8 +1313,20 @@ impl RemoteClient {
         &self.data_dir
     }
 
+    /// The transport this client attached to.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// The Unix socket path, when the daemon uses the Unix transport.
+    ///
+    /// Kept for the existing Unix frontends and tests; new code should use
+    /// [`Self::endpoint`] so it works on both transports.
+    #[cfg(unix)]
     pub fn socket(&self) -> &Path {
-        &self.socket
+        self.endpoint
+            .as_path()
+            .expect("a Unix remote client has a socket path")
     }
 
     pub fn list_guilds(&self) -> ClientResult<Vec<GuildMeta>> {
@@ -2082,6 +2104,7 @@ fn options_dto(options: &NetworkOptions) -> ovvc_ipc::NetworkOptionsDto {
 /// explicit `--socket`; otherwise the per-user runtime path derived from the
 /// data directory is used. Frontends call this before spawning a daemon so the
 /// socket they pass to it is the same one they then attach to.
+#[cfg(unix)]
 pub fn resolve_socket_path(data_dir: &Path) -> PathBuf {
     read_daemon_info(data_dir)
         .ok()
@@ -2090,23 +2113,10 @@ pub fn resolve_socket_path(data_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| default_socket_path(data_dir))
 }
 
-fn socket_ready(socket: &Path, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if std::os::unix::net::UnixStream::connect(socket).is_ok() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Start the sibling daemon binary, then wait for its socket.
+/// Start the sibling daemon binary, then wait for its endpoint.
 ///
 /// The frontend's `--config` and `--profile` are forwarded, so a daemon this
-/// process starts reads the same configuration the frontend did. The socket
+/// process starts reads the same configuration the frontend did. The endpoint
 /// and data directory are always passed explicitly, because the frontend may
 /// have chosen them from that same configuration.
 ///
@@ -2115,7 +2125,7 @@ fn socket_ready(socket: &Path, timeout: Duration) -> bool {
 /// daemon that starts and exits with a configuration error explains itself.
 fn spawn_daemon(
     data_dir: &Path,
-    socket: &Path,
+    endpoint: &Endpoint,
     online: bool,
     config: Option<&Path>,
     profile: Option<&str>,
@@ -2125,8 +2135,8 @@ fn spawn_daemon(
     command
         .arg("--data-dir")
         .arg(data_dir)
-        .arg("--socket")
-        .arg(socket);
+        .arg("--endpoint")
+        .arg(endpoint.to_string());
     if online {
         command.arg("--online");
     }
@@ -2144,12 +2154,11 @@ fn spawn_daemon(
         .map_err(|error| {
             ClientError::Network(anyhow!("could not start {}: {error}", binary.display()))
         })?;
-    if !socket_ready(socket, Duration::from_secs(5)) {
+    if !endpoint_ready(endpoint, Duration::from_secs(5)) {
         return Err(ClientError::Network(anyhow!(
-            "daemon {} (pid {}) did not open {} within 5 s; check its output",
+            "daemon {} (pid {}) did not open {endpoint} within 5 s; check its output",
             binary.display(),
-            child.id(),
-            socket.display()
+            child.id()
         )));
     }
     Ok(())
@@ -2161,7 +2170,10 @@ fn daemon_binary() -> ClientResult<PathBuf> {
     }
     if let Some(sibling) = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|parent| parent.join("ovvc-daemon")))
+        .and_then(|exe| {
+            exe.parent()
+                .map(|parent| parent.join(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX)))
+        })
         .filter(|path| path.is_file())
     {
         return Ok(sibling);
@@ -2318,6 +2330,73 @@ fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
 mod tests {
     use super::*;
     use ovvc_core::{Diagnostic, ErrorClass, GuildId};
+    use ovvc_ipc::{DaemonInfo, Endpoint, write_daemon_info};
+
+    fn record(dir: &Path, endpoint: Endpoint) {
+        let info = DaemonInfo {
+            version: "0.1.0".to_string(),
+            pid: 1,
+            data_dir: dir.display().to_string(),
+            socket: endpoint.socket_label(),
+            endpoint,
+            started_at: 0,
+        };
+        write_daemon_info(dir, &info).unwrap();
+    }
+
+    #[test]
+    fn attach_refuses_an_endpoint_this_platform_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = if cfg!(windows) {
+            Endpoint::Unix(PathBuf::from("/tmp/ovvc.sock"))
+        } else {
+            Endpoint::named_pipe("ovvc-foreign")
+        };
+        let error = match RemoteClient::attach(
+            dir.path(),
+            ConnectOptions {
+                spawn_daemon: false,
+                endpoint: Some(foreign),
+                timeout: Duration::from_millis(150),
+                ..ConnectOptions::default()
+            },
+        ) {
+            Ok(_) => panic!("an unsupported endpoint must not attach"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("this build cannot use"), "{text}");
+        assert!(text.contains("unix:/path"), "{text}");
+        assert!(text.contains(r"pipe:\\.\pipe\name"), "{text}");
+    }
+
+    #[test]
+    fn a_supported_discovery_endpoint_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = if cfg!(windows) {
+            Endpoint::named_pipe("ovvc-custom")
+        } else {
+            Endpoint::Unix(dir.path().join("custom.sock"))
+        };
+        record(dir.path(), endpoint.clone());
+        assert_eq!(ovvc_ipc::resolve_endpoint(dir.path(), None, None), endpoint);
+    }
+
+    #[test]
+    fn a_discovery_endpoint_for_another_platform_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = if cfg!(windows) {
+            Endpoint::Unix(PathBuf::from("/tmp/ovvc.sock"))
+        } else {
+            Endpoint::named_pipe("ovvc-foreign")
+        };
+        record(dir.path(), foreign);
+        assert_eq!(
+            ovvc_ipc::resolve_endpoint(dir.path(), None, None),
+            ovvc_ipc::default_endpoint(dir.path()),
+            "a record copied from another platform must not be trusted"
+        );
+    }
 
     #[test]
     fn a_diagnostic_event_keeps_its_class_and_log_path() {

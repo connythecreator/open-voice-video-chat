@@ -6,6 +6,9 @@
 //! teardown are identical, so they live here; each test keeps only the command
 //! line and configuration that it is actually exercising.
 
+use ovvc_ipc::Endpoint;
+#[cfg(not(unix))]
+use ovvc_ipc::endpoint_ready;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -18,22 +21,53 @@ pub const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
 /// A running daemon and the temporary root that owns its files.
 pub struct DaemonProcess {
     pub child: Child,
-    /// Kept alive so the data directory, config and socket outlive the
+    /// Kept alive so the data directory, config and endpoint outlive the
     /// process.
     pub dir: TempDir,
+    /// The Unix socket path, or its display form on Windows. Tests that need
+    /// transport-neutral behaviour use [`Self::endpoint`].
     pub socket: PathBuf,
+    /// The transport the daemon listens on.
+    pub endpoint: Endpoint,
     pub data_dir: PathBuf,
 }
 
 impl DaemonProcess {
-    /// Wrap an already spawned child.
+    /// Wrap an already spawned child listening on a Unix socket.
     pub fn new(child: Child, dir: TempDir, socket: PathBuf, data_dir: PathBuf) -> Self {
+        let endpoint = Endpoint::Unix(socket.clone());
         Self {
             child,
             dir,
             socket,
+            endpoint,
             data_dir,
         }
+    }
+
+    /// Wrap an already spawned child listening on any endpoint.
+    pub fn new_with_endpoint(
+        child: Child,
+        dir: TempDir,
+        endpoint: Endpoint,
+        data_dir: PathBuf,
+    ) -> Self {
+        let socket = endpoint
+            .as_path()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(endpoint.to_string()));
+        Self {
+            child,
+            dir,
+            socket,
+            endpoint,
+            data_dir,
+        }
+    }
+
+    /// The transport this daemon listens on.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
     }
 
     /// Start a daemon from an explicit config file under a fresh isolated
@@ -50,6 +84,7 @@ impl DaemonProcess {
     ) -> Self {
         let root = root();
         let socket = root.run.join("daemon.sock");
+        let endpoint = test_endpoint(&root.run);
         let config_file = root.temp.path().join("daemon.toml");
         std::fs::write(&config_file, config(&root.data, &socket)).expect("write daemon config");
         let mut command = Command::new(BIN);
@@ -58,17 +93,18 @@ impl DaemonProcess {
             command.arg(arg);
         }
         if pass_paths {
-            command
-                .arg("--data-dir")
-                .arg(&root.data)
-                .arg("--socket")
-                .arg(&socket);
+            command.arg("--data-dir").arg(&root.data);
+            #[cfg(unix)]
+            command.arg("--socket").arg(&socket);
+            #[cfg(not(unix))]
+            command.arg("--endpoint").arg(endpoint.to_string());
         }
         isolate(&mut command, root.temp.path());
         let child = spawn_captured(&mut command);
-        DaemonProcess::new(child, root.temp, socket, root.data)
+        DaemonProcess::new_with_endpoint(child, root.temp, endpoint, root.data)
     }
 
+    #[cfg(unix)]
     pub fn socket(&self) -> &Path {
         &self.socket
     }
@@ -77,23 +113,34 @@ impl DaemonProcess {
         &self.data_dir
     }
 
-    /// Poll until the Unix socket accepts a connection.
+    /// Poll until the endpoint accepts a connection.
     pub fn wait_ready(&self, budget: Duration) -> bool {
-        let deadline = Instant::now() + budget;
-        while Instant::now() < deadline {
-            if std::os::unix::net::UnixStream::connect(&self.socket).is_ok() {
-                return true;
+        #[cfg(unix)]
+        {
+            let deadline = Instant::now() + budget;
+            while Instant::now() < deadline {
+                if std::os::unix::net::UnixStream::connect(&self.socket).is_ok() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            false
         }
-        false
+        #[cfg(not(unix))]
+        {
+            endpoint_ready(&self.endpoint, budget)
+        }
     }
 
-    /// Poll until the socket path exists, or the child exits.
+    /// Poll until the endpoint is ready, or the child exits.
     pub async fn wait_for_socket(&mut self, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
         loop {
-            if self.socket.exists() {
+            #[cfg(unix)]
+            let ready = self.socket.exists();
+            #[cfg(not(unix))]
+            let ready = endpoint_ready(&self.endpoint, Duration::ZERO);
+            if ready {
                 return true;
             }
             if let Ok(Some(status)) = self.child.try_wait() {
@@ -172,6 +219,25 @@ pub struct Root {
     pub home: PathBuf,
 }
 
+/// The endpoint a test daemon listens on.
+fn test_endpoint(run: &Path) -> Endpoint {
+    #[cfg(unix)]
+    {
+        Endpoint::Unix(run.join("daemon.sock"))
+    }
+    #[cfg(windows)]
+    {
+        // A fixed SID shape keeps the pipe name stable between the harness and
+        // the daemon. The daemon builds its own DACL from its real token; this
+        // name only has to match what the test passes on the command line.
+        Endpoint::NamedPipe(ovvc_ipc::default_pipe_name(run, "S-1-5-21-0-0-0-1001"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Endpoint::Unix(run.join("daemon.sock"))
+    }
+}
+
 /// Create the config, data, run and HOME directories under one temp root.
 pub fn root() -> Root {
     let temp = tempfile::tempdir().expect("temp dir");
@@ -200,6 +266,15 @@ pub fn isolate(command: &mut Command, root: &Path) {
             root.join("config").join("system.toml"),
         )
         .env("HOME", root.join("home"))
+        // Windows reads these instead of HOME; without them the daemon would
+        // discover the developer's own configuration and data directory.
+        .env("USERPROFILE", root.join("home"))
+        .env("APPDATA", root.join("home").join("AppData").join("Roaming"))
+        .env(
+            "LOCALAPPDATA",
+            root.join("home").join("AppData").join("Local"),
+        )
+        .env("ProgramData", root.join("programdata"))
         .env("XDG_CONFIG_HOME", root.join("home").join(".config"))
         .env(
             "XDG_DATA_HOME",
@@ -208,6 +283,7 @@ pub fn isolate(command: &mut Command, root: &Path) {
         .env("XDG_RUNTIME_DIR", root.join("home").join("runtime"))
         .env_remove("OVVC_DATA_DIR")
         .env_remove("OVVC_SOCKET")
+        .env_remove("OVVC_ENDPOINT")
         .env_remove("OVVC_PROFILE");
 }
 

@@ -13,6 +13,7 @@
 //! cargo test -p ovvc-cli --test e2e -- --test-threads=1
 //! ```
 
+#![cfg(unix)]
 #![allow(clippy::type_complexity)]
 
 use std::ffi::OsStr;

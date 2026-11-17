@@ -5313,6 +5313,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "wgpu",
 ]
 
 [[package]]
@@ -5330,6 +5331,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5383,6 +5385,7 @@ dependencies = [
  "ovvc-control",
  "ovvc-core",
  "ovvc-ipc",
+ "tempfile",
  "tokio",
 ]
 

@@ -197,7 +197,7 @@ impl Backend for SilentBackend {
 impl App {
     pub fn new(
         context: &eframe::CreationContext<'_>,
-        socket: PathBuf,
+        endpoint: ovvc_ipc::Endpoint,
         client_config: Option<ovvc_config::ClientConfig>,
     ) -> Self {
         // The palette is shared with the terminal frontend. The layered
@@ -217,10 +217,10 @@ impl App {
             state.wizard_done = true;
         }
         #[cfg(not(test))]
-        let bridge = Bridge::start(socket, context.egui_ctx.clone());
+        let bridge = Bridge::start(endpoint, context.egui_ctx.clone());
         #[cfg(test)]
         let bridge = {
-            let _ = socket;
+            let _ = endpoint;
             Box::new(SilentBackend) as Box<dyn Backend>
         };
         Self {

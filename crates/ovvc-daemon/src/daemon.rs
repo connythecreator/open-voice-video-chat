@@ -24,7 +24,7 @@ use ovvc_core::{
 use ovvc_crypto::{CryptoError, KeyTopology, MediaKeyring};
 use ovvc_ipc::{
     ChannelTreeDto, ConnectionStateDto, DAEMON_CAPABILITIES, DaemonCapabilities, DaemonEvent,
-    DaemonStatusDto, IpcError, NetworkOptionsDto, NotificationSettings, Op, PeerSnapshot,
+    DaemonStatusDto, Endpoint, IpcError, NetworkOptionsDto, NotificationSettings, Op, PeerSnapshot,
     PolicyView, Reply, VoiceAudioStats,
 };
 use ovvc_media::CallTopology;
@@ -354,7 +354,9 @@ pub struct Daemon {
     /// The layered configuration this process started with.
     pub config: Arc<ovvc_config::Config>,
     pub data_dir: PathBuf,
-    pub socket: PathBuf,
+    /// The transport frontends attach to. Its `Display` form is the status
+    /// line's socket/pipe label.
+    pub endpoint: Endpoint,
     pub started_at: u64,
     pub events: broadcast::Sender<DaemonEvent>,
     /// Audio service events, consumed by the audio pump.
@@ -424,7 +426,7 @@ impl Daemon {
         client: Arc<Client>,
         config: Arc<ovvc_config::Config>,
         data_dir: PathBuf,
-        socket: PathBuf,
+        endpoint: Endpoint,
         shutdown: watch::Sender<bool>,
         audio_test_tone_hz: Option<f32>,
     ) -> Self {
@@ -440,7 +442,7 @@ impl Daemon {
             client,
             config,
             data_dir,
-            socket,
+            endpoint,
             started_at: now_unix(),
             events,
             audio_events,
@@ -3770,7 +3772,7 @@ impl Daemon {
             version: env!("CARGO_PKG_VERSION").to_string(),
             pid: std::process::id(),
             data_dir: self.data_dir.display().to_string(),
-            socket: self.socket.display().to_string(),
+            socket: self.endpoint.socket_label(),
             started_at: self.started_at,
             uptime_secs: now_unix().saturating_sub(self.started_at),
             author_id: self.client.author_id(),
@@ -3780,7 +3782,7 @@ impl Daemon {
     }
 
     /// Connected peers across every guild, for the tray status line.
-    #[cfg(feature = "tray")]
+    #[cfg(all(feature = "tray", unix))]
     pub fn peer_count(&self) -> usize {
         self.client
             .list_guilds()
@@ -4685,7 +4687,7 @@ mod tests {
             client,
             Arc::new(config),
             dir.to_path_buf(),
-            dir.join("daemon.sock"),
+            Endpoint::Unix(dir.join("daemon.sock")),
             shutdown,
             None,
         )

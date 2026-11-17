@@ -33,7 +33,6 @@ tray = ["dep:ksni"]
 anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
-ksni = { workspace = true, optional = true }
 notify-rust = { workspace = true, optional = true }
 ovvc-audio = { path = "../ovvc-audio" }
 ovvc-client = { path = "../ovvc-client" }
@@ -49,6 +48,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true }
+
+# ksni is a Linux/StatusNotifierItem library. Keeping it target-specific means
+# the `tray` feature is inert on Windows instead of pulling DBus into the
+# build; the tray moves into the GUI process there in the next slice.
+[target.'cfg(unix)'.dependencies]
+ksni = { workspace = true, optional = true }
 
 [dev-dependencies]
 egui.workspace = true

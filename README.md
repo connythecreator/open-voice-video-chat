@@ -71,9 +71,11 @@ the policy view is read-only.
   event model leave room for both, but the shipped v0.1 replicates the full
   history and does not shard it.
 * **Relay-only mode, hiding your IP, avatars and channel deletion.**
-* **Windows and WSL parity.** The Windows work lives in a separate fork and is
-  parked until after the star media system. Linux is the supported platform
-  for v0.1.
+* **Windows and WSL parity.** The daemon and every frontend cross-check for
+  `x86_64-pc-windows-msvc` and attach over a per-user named pipe on the
+  `windows-parity` branch. WASAPI audio, WGC capture, a Windows tray,
+  packaging and a two-machine Windows test are still open, so Linux remains
+  the supported platform for v0.1.
 * **Mobile and web frontends.**
 
 ## Prerequisites

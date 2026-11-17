@@ -14,17 +14,22 @@
 //! depends on the extension: without it the tray is simply not displayed,
 //! while IPC shutdown, SIGTERM and Ctrl-C still stop the daemon.
 //!
+//! Windows has no ksni backend. The next slice moves the tray into the GUI
+//! process with `tray-icon`/`Shell_NotifyIcon`; a tray in the headless daemon
+//! would force a window message loop into a process that should have no UI.
+//!
 //! The icon is an embedded 3x3 loading-grid pixmap as well as the
 //! `utilities-terminal` icon name, so a host with no matching theme icon still
 //! shows the ovvc mark.
 
-#[cfg(feature = "tray")]
+#[cfg(all(feature = "tray", unix))]
 mod enabled {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::sync::Arc;
 
     use ksni::TrayMethods;
+    use ovvc_ipc::Endpoint;
     use tokio::sync::{broadcast, watch};
 
     use crate::daemon::Daemon;
@@ -81,7 +86,7 @@ mod enabled {
         peers: usize,
         shutdown: watch::Sender<bool>,
         data_dir: PathBuf,
-        socket: PathBuf,
+        endpoint: Endpoint,
         /// The GUI binary configured at the process boundary, if any.
         gui_binary: Option<PathBuf>,
     }
@@ -97,8 +102,8 @@ mod enabled {
             match Command::new(&binary)
                 .arg("--data-dir")
                 .arg(&self.data_dir)
-                .arg("--socket")
-                .arg(&self.socket)
+                .arg("--endpoint")
+                .arg(self.endpoint.to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -184,7 +189,7 @@ mod enabled {
     /// daemon's lifetime.
     pub fn start(
         data_dir: PathBuf,
-        socket: PathBuf,
+        endpoint: Endpoint,
         shutdown: watch::Sender<bool>,
         daemon: Arc<Daemon>,
         gui_binary: Option<PathBuf>,
@@ -195,7 +200,7 @@ mod enabled {
                 peers: daemon.peer_count(),
                 shutdown,
                 data_dir,
-                socket,
+                endpoint,
                 gui_binary,
             };
             let handle = match tray.spawn().await {
@@ -246,7 +251,7 @@ mod enabled {
                 peers,
                 shutdown,
                 data_dir: PathBuf::from("/tmp/ovvc"),
-                socket: PathBuf::from("/tmp/ovvc/daemon.sock"),
+                endpoint: Endpoint::Unix("/tmp/ovvc/daemon.sock".into()),
                 gui_binary: None,
             }
         }
@@ -358,20 +363,26 @@ mod enabled {
     }
 }
 
-#[cfg(not(feature = "tray"))]
+#[cfg(any(not(feature = "tray"), not(unix)))]
 pub fn start(
     _data_dir: std::path::PathBuf,
-    _socket: std::path::PathBuf,
+    _endpoint: ovvc_ipc::Endpoint,
     _shutdown: tokio::sync::watch::Sender<bool>,
     _daemon: std::sync::Arc<crate::daemon::Daemon>,
     _gui_binary: Option<std::path::PathBuf>,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    #[cfg(not(feature = "tray"))]
     eprintln!(
         "ovvc-daemon: system tray unavailable: this build has no `tray` feature; \
+         continuing without a tray"
+    );
+    #[cfg(all(feature = "tray", not(unix)))]
+    eprintln!(
+        "ovvc-daemon: system tray unavailable: the tray is Unix-only in this build; \
          continuing without a tray"
     );
     None
 }
 
-#[cfg(feature = "tray")]
+#[cfg(all(feature = "tray", unix))]
 pub use enabled::start;
