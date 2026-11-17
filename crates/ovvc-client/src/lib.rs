@@ -7,9 +7,10 @@
 //! * optional peer-to-peer networking per guild, exposed as an event stream a
 //!   frontend can render however it likes.
 //!
-//! Nothing here is tied to a terminal, a window toolkit, or a particular
-//! transport. The event model, the storage contract, and the network protocol
-//! live in `ovvc-core` and `ovvc-net`; this crate composes them.
+//! Nothing here is tied to a terminal or a window toolkit. The network layer
+//! is libp2p today, and [`Multiaddr`] and [`PeerId`] are re-exported rather
+//! than hidden, so callers that configure addresses depend on that choice
+//! until a transport-neutral facade exists.
 //!
 //! # Example
 //!
@@ -126,7 +127,9 @@ pub enum StorageConfig {
 pub struct NetworkOptions {
     /// Addresses to listen on. Empty means the node's default wildcard bind.
     pub listen: Vec<Multiaddr>,
-    /// Peers to dial immediately. These also seed the DHT routing table.
+    /// Peers to dial immediately. An address enters the DHT routing table only
+    /// after a Hello proves the peer serves this guild, so a wrong invite
+    /// cannot turn into a dial loop.
     pub dial: Vec<Multiaddr>,
     /// Relay address used for NAT traversal and hole punching.
     pub relay: Option<Multiaddr>,
@@ -196,9 +199,10 @@ pub enum ClientEvent {
     },
     /// One media frame from a peer in a voice call.
     ///
-    /// The daemon holds the author-to-peer mapping and checks the packet's
-    /// author against the authenticated source, so a frontend can treat the
-    /// packet as one call member's frame. `from` is the source peer id.
+    /// The network layer supplies the authenticated source peer, and this
+    /// facade checks the packet's `author` against the key that peer id pins
+    /// before forwarding it. A daemon-backed frontend gets the same check from
+    /// the daemon's roster. `from` is the source peer id.
     Media {
         guild_id: GuildId,
         channel_id: ChannelId,
@@ -263,7 +267,8 @@ pub enum ClientEvent {
         author: AuthorId,
         reason: String,
     },
-    /// A legacy, unclassified error from an older daemon.
+    /// An unclassified error from the local node, or from a daemon older than
+    /// the classified diagnostic event.
     Error {
         guild_id: Option<GuildId>,
         message: String,
@@ -271,13 +276,48 @@ pub enum ClientEvent {
     /// A classified diagnostic forwarded from the daemon, including the log
     /// path for a bug. A frontend colours and retains each class differently.
     Diagnostic(Diagnostic),
+    /// The daemon connection came up.
+    Connected {
+        daemon_version: String,
+        author_id: AuthorId,
+    },
+    /// The daemon connection ended. A frontend should treat the client as
+    /// offline until it reconnects.
+    Disconnected {
+        reason: String,
+    },
+    /// A fresh control-session snapshot for a guild.
+    ControlState {
+        guild_id: GuildId,
+        snapshot: ovvc_control::ControlSnapshot,
+    },
+    /// A remote message the daemon decided was worth notifying the user
+    /// about. The daemon deduplicates by `event_id`.
+    Notification {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        event_id: EventId,
+        author: AuthorId,
+        body: String,
+        kind: NotificationKind,
+    },
+}
+
+/// Why a [`ClientEvent::Notification`] was raised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotificationKind {
+    /// The message mentions the local author.
+    Mention,
+    /// The message replies to one of the local author's messages.
+    Reply,
 }
 
 /// A snapshot of one guild's network node.
 ///
 /// `connected` is false when the guild has no running node, in which case
-/// every list is empty and `peer_id` is `None`. The address lists are best
-/// first, as the node would dial them.
+/// every list is empty and `peer_id` is `None`. Address lists are best first,
+/// ranked the same way the node ranks a dial candidate.
 #[derive(Debug, Clone, Default)]
 pub struct ConnectionState {
     pub connected: bool,
@@ -306,6 +346,17 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 /// finish. The join is still working, so it gets its own budget instead of
 /// failing at the connection timeout.
 const JOIN_SYNC_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Take a lock even if a previous holder panicked.
+///
+/// A daemon or frontend task that panics while holding one of these maps must
+/// not turn every later event into a panic; the data is still structurally
+/// sound even when the mutex is poisoned.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// A frontend-facing handle to one identity's local history and peer network.
 ///
@@ -429,7 +480,10 @@ impl Client {
     }
 
     fn store<'a>(&'a self) -> MutexGuard<'a, dyn Storage + 'static> {
-        self.runtime.storage.lock().expect("storage mutex poisoned")
+        self.runtime
+            .storage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     // --- local history ---------------------------------------------------
@@ -472,11 +526,7 @@ impl Client {
             self.store()
                 .create_channel_with_event(guild_id, name, &self.runtime.identity)?;
         if let Some(event) = event {
-            let _ = self.runtime.events.send(ClientEvent::Event {
-                guild_id,
-                event: event.clone(),
-            });
-            self.broadcast_event(&event);
+            self.publish(guild_id, event);
         }
         Ok(channel)
     }
@@ -552,6 +602,10 @@ impl Client {
         Ok(())
     }
 
+    /// Echo a locally written event to subscribers, then to peers.
+    ///
+    /// Every local write goes through here so an attached daemon or frontend
+    /// sees its own mutation on the same event stream as remote ones.
     fn publish(&self, guild_id: GuildId, event: SignedEvent) {
         let _ = self.runtime.events.send(ClientEvent::Event {
             guild_id,
@@ -562,13 +616,10 @@ impl Client {
 
     /// The `#general` channel if present, otherwise the first channel.
     pub fn default_channel(&self, guild_id: GuildId) -> Result<ChannelMeta> {
-        let channels = self.list_channels(guild_id)?;
-        channels
-            .iter()
-            .find(|channel| channel.name == "general")
-            .or_else(|| channels.first())
-            .cloned()
-            .ok_or_else(|| CoreError::NotFound(format!("channel in commune {guild_id}")).into())
+        Ok(default_channel_among(
+            &self.list_channels(guild_id)?,
+            guild_id,
+        )?)
     }
 
     pub fn list_members(&self, guild_id: GuildId) -> Result<Vec<MemberInfo>> {
@@ -603,7 +654,7 @@ impl Client {
             self.store()
                 .set_display_name(guild_id, display_name, &self.runtime.identity)?;
         if let Some(event) = event {
-            self.broadcast_event(&event);
+            self.publish(guild_id, event);
         }
         Ok(())
     }
@@ -614,7 +665,7 @@ impl Client {
     pub fn leave_guild(&self, guild_id: GuildId) -> Result<()> {
         let event = self.store().leave_guild(guild_id, &self.runtime.identity)?;
         if let Some(event) = event {
-            self.broadcast_event(&event);
+            self.publish(guild_id, event);
         }
         Ok(())
     }
@@ -638,11 +689,7 @@ impl Client {
         let event =
             self.store()
                 .set_profile(guild_id, &self.runtime.identity, about, pronouns, links)?;
-        let _ = self.runtime.events.send(ClientEvent::Event {
-            guild_id,
-            event: event.clone(),
-        });
-        self.broadcast_event(&event);
+        self.publish(guild_id, event.clone());
         Ok(event)
     }
 
@@ -839,11 +886,7 @@ impl Client {
             )?;
             // Local echo first so an attached daemon's frontends refresh even
             // when no peer is online to receive the broadcast.
-            let _ = self.runtime.events.send(ClientEvent::Event {
-                guild_id: context,
-                event: event.clone(),
-            });
-            self.runtime.broadcast_event(&event);
+            self.publish(context, event);
         }
 
         self.runtime
@@ -1019,48 +1062,47 @@ impl Client {
 
     /// This client's in-process notification preferences.
     ///
-    /// A daemon-backed frontend gets the daemon's copy instead, which is the
-    /// one that persists and filters notifications.
+    /// This copy is a preview for embedding and widget tests, not a source of
+    /// truth: no code in this crate filters notifications with it. A
+    /// daemon-backed frontend reads and writes the daemon's copy instead,
+    /// which is the one that persists and filters.
     pub fn notification_settings(&self) -> NotificationSettings {
-        self.settings
-            .lock()
-            .expect("settings mutex poisoned")
-            .clone()
+        lock_unpoisoned(&self.settings).clone()
     }
 
-    /// Replace every in-process preference at once.
+    /// Replace every in-process preview preference at once.
     ///
     /// Daemon-backed frontends use the per-field setters below against the
     /// daemon's copy, so one window's stale save cannot undo another's change.
     pub fn set_notification_settings(&self, settings: NotificationSettings) {
-        *self.settings.lock().expect("settings mutex poisoned") = settings;
+        *lock_unpoisoned(&self.settings) = settings;
     }
 
+    /// Set the preview desktop-notification flag. Nothing in this crate reads
+    /// it; see [`Self::notification_settings`].
     pub fn set_desktop_notifications(&self, enabled: bool) {
-        self.settings
-            .lock()
-            .expect("settings mutex poisoned")
-            .desktop = enabled;
+        lock_unpoisoned(&self.settings).desktop = enabled;
     }
 
+    /// Set the preview do-not-disturb flag. Nothing in this crate reads it.
     pub fn set_do_not_disturb(&self, enabled: bool) {
-        self.settings.lock().expect("settings mutex poisoned").dnd = enabled;
+        lock_unpoisoned(&self.settings).dnd = enabled;
     }
 
+    /// Set the preview quiet-hours window. Nothing in this crate reads it.
     pub fn set_quiet_hours(&self, quiet_hours: Option<QuietHours>) {
-        self.settings
-            .lock()
-            .expect("settings mutex poisoned")
-            .quiet_hours = quiet_hours;
+        lock_unpoisoned(&self.settings).quiet_hours = quiet_hours;
     }
 
+    /// Set the preview channel mute. Nothing in this crate reads it.
     pub fn set_channel_muted(&self, channel_id: ChannelId, muted: bool) {
-        let mut settings = self.settings.lock().expect("settings mutex poisoned");
+        let mut settings = lock_unpoisoned(&self.settings);
         toggle_id(&mut settings.muted_channels, channel_id, muted);
     }
 
+    /// Set the preview guild mute. Nothing in this crate reads it.
     pub fn set_guild_muted(&self, guild_id: GuildId, muted: bool) {
-        let mut settings = self.settings.lock().expect("settings mutex poisoned");
+        let mut settings = lock_unpoisoned(&self.settings);
         toggle_id(&mut settings.muted_guilds, guild_id, muted);
     }
 
@@ -1144,7 +1186,7 @@ impl Client {
             return Ok(bytes);
         }
         let receiver = {
-            let nodes = self.runtime.nodes.lock().expect("node map mutex poisoned");
+            let nodes = lock_unpoisoned(&self.runtime.nodes);
             let node = nodes
                 .get(&guild_id)
                 .ok_or(ClientError::NotConnected(guild_id))?;
@@ -1175,11 +1217,7 @@ impl Client {
         // Local echo: a frontend that renders from the event stream sees its
         // own message without polling storage after every send. Receivers
         // filter on the author when they only want remote messages.
-        let _ = self.runtime.events.send(ClientEvent::Event {
-            guild_id,
-            event: event.clone(),
-        });
-        self.broadcast_event(&event);
+        self.publish(guild_id, event.clone());
         Ok(event)
     }
 
@@ -1205,11 +1243,7 @@ impl Client {
             mentions,
             &self.runtime.identity,
         )?;
-        let _ = self.runtime.events.send(ClientEvent::Event {
-            guild_id,
-            event: event.clone(),
-        });
-        self.broadcast_event(&event);
+        self.publish(guild_id, event.clone());
         Ok(event)
     }
 
@@ -1255,11 +1289,7 @@ impl Client {
             attachments,
             &self.runtime.identity,
         )?;
-        let _ = self.runtime.events.send(ClientEvent::Event {
-            guild_id,
-            event: event.clone(),
-        });
-        self.broadcast_event(&event);
+        self.publish(guild_id, event.clone());
         Ok(event)
     }
 
@@ -1274,11 +1304,7 @@ impl Client {
         let event = self
             .store()
             .edit_message(guild_id, target, body, &self.runtime.identity)?;
-        let _ = self.runtime.events.send(ClientEvent::Event {
-            guild_id,
-            event: event.clone(),
-        });
-        self.broadcast_event(&event);
+        self.publish(guild_id, event.clone());
         Ok(event)
     }
 
@@ -1288,11 +1314,7 @@ impl Client {
         let event = self
             .store()
             .delete_message(guild_id, target, &self.runtime.identity)?;
-        let _ = self.runtime.events.send(ClientEvent::Event {
-            guild_id,
-            event: event.clone(),
-        });
-        self.broadcast_event(&event);
+        self.publish(guild_id, event.clone());
         Ok(event)
     }
 
@@ -1306,11 +1328,7 @@ impl Client {
         let event = self
             .store()
             .add_reaction(guild_id, target, emoji, &self.runtime.identity)?;
-        let _ = self.runtime.events.send(ClientEvent::Event {
-            guild_id,
-            event: event.clone(),
-        });
-        self.broadcast_event(&event);
+        self.publish(guild_id, event.clone());
         Ok(event)
     }
 
@@ -1324,11 +1342,7 @@ impl Client {
         let event =
             self.store()
                 .remove_reaction(guild_id, target, emoji, &self.runtime.identity)?;
-        let _ = self.runtime.events.send(ClientEvent::Event {
-            guild_id,
-            event: event.clone(),
-        });
-        self.broadcast_event(&event);
+        self.publish(guild_id, event.clone());
         Ok(event)
     }
 
@@ -1342,11 +1356,7 @@ impl Client {
         let event =
             self.store()
                 .mark_read(guild_id, channel_id, event_id, &self.runtime.identity)?;
-        let _ = self.runtime.events.send(ClientEvent::Event {
-            guild_id,
-            event: event.clone(),
-        });
-        self.broadcast_event(&event);
+        self.publish(guild_id, event.clone());
         Ok(event)
     }
 
@@ -1510,11 +1520,7 @@ impl Client {
             .store()
             .append_member_joined(guild_id, &name, &self.runtime.identity)?;
         if let Some(event) = event {
-            let _ = self.runtime.events.send(ClientEvent::Event {
-                guild_id,
-                event: event.clone(),
-            });
-            self.broadcast_event(&event);
+            self.publish(guild_id, event);
         }
         Ok(())
     }
@@ -1550,28 +1556,18 @@ impl Client {
 
     /// Stop the network node for a guild. Local history stays available.
     pub fn disconnect(&self, guild_id: GuildId) {
-        self.runtime
-            .nodes
-            .lock()
-            .expect("node map mutex poisoned")
-            .remove(&guild_id);
+        lock_unpoisoned(&self.runtime.nodes).remove(&guild_id);
     }
 
     pub fn is_connected(&self, guild_id: GuildId) -> bool {
-        self.runtime
-            .nodes
-            .lock()
-            .expect("node map mutex poisoned")
+        lock_unpoisoned(&self.runtime.nodes)
             .get(&guild_id)
             .is_some_and(ovvc_net::node::NodeHandle::is_alive)
     }
 
     /// The local peer id, if the guild is connected.
     pub fn peer_id(&self, guild_id: GuildId) -> Option<PeerId> {
-        self.runtime
-            .nodes
-            .lock()
-            .expect("node map mutex poisoned")
+        lock_unpoisoned(&self.runtime.nodes)
             .get(&guild_id)
             .map(|node| node.peer_id)
     }
@@ -1583,7 +1579,7 @@ impl Client {
     /// It never fails, which keeps a status bar simple when a guild is not
     /// connected at all.
     pub fn connection_state(&self, guild_id: GuildId) -> ConnectionState {
-        let nodes = self.runtime.nodes.lock().expect("node map mutex poisoned");
+        let nodes = lock_unpoisoned(&self.runtime.nodes);
         let Some(node) = nodes.get(&guild_id) else {
             return ConnectionState::default();
         };
@@ -1618,7 +1614,7 @@ impl Client {
 
     /// Ask the DHT for an author's announced addresses and dial them.
     pub fn lookup(&self, guild_id: GuildId, author: AuthorId) -> Result<()> {
-        let nodes = self.runtime.nodes.lock().expect("node map mutex poisoned");
+        let nodes = lock_unpoisoned(&self.runtime.nodes);
         let node = nodes
             .get(&guild_id)
             .ok_or(ClientError::NotConnected(guild_id))?;
@@ -1632,8 +1628,11 @@ impl Client {
     }
 
     /// Send an ephemeral control frame to every connected peer in its guild.
-    pub fn broadcast_control(&self, frame: &ovvc_control::ControlFrame) {
-        self.runtime.broadcast_control(frame);
+    ///
+    /// Returns [`ClientError::NotConnected`] when the guild has no live node,
+    /// matching [`Self::send_media`] instead of dropping the frame silently.
+    pub fn broadcast_control(&self, frame: &ovvc_control::ControlFrame) -> Result<()> {
+        self.runtime.broadcast_control(frame)
     }
 
     /// Send an ephemeral control frame to one guild member.
@@ -1641,19 +1640,26 @@ impl Client {
     /// WebRTC signalling names a target author. Resolving it to the peer's
     /// libp2p identity and sending only there keeps SDP and ICE candidates
     /// (which carry private addresses) away from the rest of the guild.
+    ///
+    /// Returns [`ClientError::NotConnected`] when the guild has no live node,
+    /// or an invalid-input error when the author has no transport identity.
     pub fn send_control_to(
         &self,
         guild_id: GuildId,
         to: AuthorId,
         frame: &ovvc_control::ControlFrame,
-    ) {
-        let Some(peer) = peer_id_for_author(to) else {
-            return;
-        };
-        let nodes = self.runtime.nodes.lock().expect("node map mutex poisoned");
-        if let Some(node) = nodes.get(&guild_id) {
-            node.send_control_to(peer, frame.clone());
-        }
+    ) -> Result<()> {
+        let peer = peer_id_for_author(to).ok_or_else(|| {
+            ClientError::Core(CoreError::InvalidInput(format!(
+                "author {to} has no transport identity"
+            )))
+        })?;
+        let nodes = lock_unpoisoned(&self.runtime.nodes);
+        let node = nodes
+            .get(&guild_id)
+            .ok_or(ClientError::NotConnected(guild_id))?;
+        node.send_control_to(peer, frame.clone());
+        Ok(())
     }
 
     /// Send one media frame for `channel_id` to the call members in `authors`.
@@ -1677,7 +1683,7 @@ impl Client {
     /// Stop every running node. Local history stays available and each guild
     /// may be reconnected later.
     pub fn shutdown(&self) {
-        let mut nodes = self.runtime.nodes.lock().expect("node map mutex poisoned");
+        let mut nodes = lock_unpoisoned(&self.runtime.nodes);
         for (_, node) in nodes.drain() {
             node.shutdown();
         }
@@ -1701,29 +1707,40 @@ const _: fn() = || {
 
 impl Runtime {
     fn store(&self) -> MutexGuard<'_, dyn Storage + 'static> {
-        self.storage.lock().expect("storage mutex poisoned")
+        self.storage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn nodes(&self) -> MutexGuard<'_, HashMap<GuildId, NodeHandle>> {
+        lock_unpoisoned(&self.nodes)
     }
 
     fn broadcast_event(&self, event: &SignedEvent) {
-        if let Some(node) = self
-            .nodes
-            .lock()
-            .expect("node map mutex poisoned")
-            .get(&event.body.guild_id)
-        {
+        if let Some(node) = self.nodes().get(&event.body.guild_id) {
             node.broadcast(event.clone());
         }
     }
 
-    fn broadcast_control(&self, frame: &ovvc_control::ControlFrame) {
-        if let Some(node) = self
-            .nodes
-            .lock()
-            .expect("node map mutex poisoned")
+    /// Echo a locally written event to subscribers, then to peers.
+    ///
+    /// Every local write goes through here so an attached daemon or frontend
+    /// sees its own mutation on the same event stream as remote ones.
+    fn publish(&self, guild_id: GuildId, event: SignedEvent) {
+        let _ = self.events.send(ClientEvent::Event {
+            guild_id,
+            event: event.clone(),
+        });
+        self.broadcast_event(&event);
+    }
+
+    fn broadcast_control(&self, frame: &ovvc_control::ControlFrame) -> Result<()> {
+        let nodes = self.nodes();
+        let node = nodes
             .get(&frame.guild_id)
-        {
-            node.send_control(frame.clone());
-        }
+            .ok_or(ClientError::NotConnected(frame.guild_id))?;
+        node.send_control(frame.clone());
+        Ok(())
     }
 
     /// Forward one media frame to the call members named by `authors`.
@@ -1735,7 +1752,7 @@ impl Runtime {
         authors: &[AuthorId],
     ) -> Result<()> {
         let targets = media_recipients(authors, self.identity.author_id());
-        let nodes = self.nodes.lock().expect("node map mutex poisoned");
+        let nodes = self.nodes();
         let node = nodes
             .get(&guild_id)
             .ok_or(ClientError::NotConnected(guild_id))?;
@@ -1746,7 +1763,7 @@ impl Runtime {
     async fn connect(self: &Arc<Self>, guild_id: GuildId, options: NetworkOptions) -> Result<()> {
         let _guard = self.connect_lock.lock().await;
         {
-            let mut nodes = self.nodes.lock().expect("node map mutex poisoned");
+            let mut nodes = self.nodes();
             if nodes
                 .get(&guild_id)
                 .is_some_and(ovvc_net::node::NodeHandle::is_alive)
@@ -1759,28 +1776,19 @@ impl Runtime {
         }
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let node = ovvc_net::node::start(
-            NodeConfig {
-                identity_seed: self.identity.seed(),
-                guild_id,
-                store: Arc::clone(&self.storage),
-                listen: options.listen,
-                dial: options.dial,
-                relay: options.relay,
-                enable_upnp: options.upnp,
-                enable_natpmp: options.natpmp,
-            },
-            event_tx,
-        )
-        .await
-        .context("starting network node")?;
+        let mut config = NodeConfig::new(&self.identity, guild_id, Arc::clone(&self.storage));
+        config.listen = options.listen;
+        config.dial = options.dial;
+        config.relay = options.relay;
+        config.enable_upnp = options.upnp;
+        config.enable_natpmp = options.natpmp;
+        let node = ovvc_net::node::start(config, event_tx)
+            .await
+            .context("starting network node")?;
 
         let runtime = Arc::clone(self);
         tokio::spawn(forward_events(guild_id, event_rx, runtime));
-        self.nodes
-            .lock()
-            .expect("node map mutex poisoned")
-            .insert(guild_id, node);
+        self.nodes().insert(guild_id, node);
         Ok(())
     }
 
@@ -1815,11 +1823,7 @@ impl Runtime {
         // already connected and completed its empty sync before the guild
         // existed here; otherwise it would have to wait for a reconnect.
         for event in events {
-            let _ = self.events.send(ClientEvent::Event {
-                guild_id: dm_id,
-                event: event.clone(),
-            });
-            self.broadcast_event(&event);
+            self.publish(dm_id, event);
         }
         Ok(())
     }
@@ -1834,7 +1838,7 @@ impl Runtime {
         context: GuildId,
     ) -> Result<()> {
         {
-            let nodes = self.nodes.lock().expect("node map mutex poisoned");
+            let nodes = self.nodes();
             if nodes
                 .get(&dm)
                 .is_some_and(ovvc_net::node::NodeHandle::is_alive)
@@ -1848,7 +1852,7 @@ impl Runtime {
 
         let mut options = NetworkOptions::default();
         if let Some(peer_id) = ovvc_net::peer_id_for_author(peer) {
-            let nodes = self.nodes.lock().expect("node map mutex poisoned");
+            let nodes = self.nodes();
             if let Some(node) = nodes.get(&context) {
                 options.dial = node.known_addrs(peer_id);
             }
@@ -1886,7 +1890,12 @@ impl Runtime {
                     }
                 });
             }
-            EventKind::MemberJoined { .. } if event.body.author != me => {
+            // Any event from the peer can be the one that completes a DM
+            // import: `GuildCreated` and the default channel may arrive after
+            // the peer's `MemberJoined`, and a filtered import may drop that
+            // join entirely. Retry on every remote event; the guild-id check
+            // inside makes this a cheap no-op outside a DM.
+            _ if event.body.author != me => {
                 self.maybe_join_direct_guild(guild_id, event.body.author);
             }
             _ => {}
@@ -1935,11 +1944,7 @@ impl Runtime {
                 }
             }
         };
-        let _ = self.events.send(ClientEvent::Event {
-            guild_id,
-            event: joined.clone(),
-        });
-        self.broadcast_event(&joined);
+        self.publish(guild_id, joined);
     }
 
     /// This identity's display name in a guild that also has `peer`, falling
@@ -2025,12 +2030,26 @@ fn map_event(guild_id: GuildId, event: NodeEvent) -> ClientEvent {
             channel_id,
             packet,
             from,
-        } => ClientEvent::Media {
-            guild_id,
-            channel_id,
-            packet,
-            from: from.to_string(),
-        },
+        } => {
+            // The transport proves who sent the frame. Do not forward a packet
+            // whose claimed author is not the key that peer id pins: a
+            // frontend is entitled to treat `Media` as one member's frame.
+            if peer_id_for_author(packet.author) != Some(from) {
+                return ClientEvent::Error {
+                    guild_id: Some(guild_id),
+                    message: format!(
+                        "dropped media frame claiming {} from {from}",
+                        packet.author.short()
+                    ),
+                };
+            }
+            ClientEvent::Media {
+                guild_id,
+                channel_id,
+                packet,
+                from: from.to_string(),
+            }
+        }
         NodeEvent::LookingUp(author) => ClientEvent::LookingUp { guild_id, author },
         NodeEvent::PeerFound { author, addresses } => ClientEvent::PeerFound {
             guild_id,
@@ -2046,6 +2065,77 @@ fn map_event(guild_id: GuildId, event: NodeEvent) -> ClientEvent {
             guild_id: Some(guild_id),
             message,
         },
+    }
+}
+
+/// Resolve a guild from a list a caller already fetched.
+///
+/// Mirrors the name and hex-prefix rules of [`Storage::find_guild`]. The exact
+/// hex-id lookup stays with the caller, because a remote caller can ask for
+/// one guild without listing them all.
+pub fn find_guild_among(
+    guilds: &[GuildMeta],
+    needle: &str,
+) -> std::result::Result<GuildMeta, CoreError> {
+    let needle = needle.trim();
+    let matches: Vec<GuildMeta> = guilds
+        .iter()
+        .filter(|guild| guild.name == needle || guild.id.to_hex().starts_with(needle))
+        .cloned()
+        .collect();
+    choose_one(matches, "commune", needle)
+}
+
+/// Resolve a channel from a list a caller already fetched.
+///
+/// Mirrors the name and hex-prefix rules of [`Storage::find_channel`].
+pub fn find_channel_among(
+    channels: &[ChannelMeta],
+    needle: &str,
+) -> std::result::Result<ChannelMeta, CoreError> {
+    let needle = needle.trim().trim_start_matches('#');
+    if let Some(channel) = channels.iter().find(|channel| channel.name == needle) {
+        return Ok(channel.clone());
+    }
+    let matches: Vec<ChannelMeta> = channels
+        .iter()
+        .filter(|channel| channel.id.to_hex().starts_with(needle))
+        .cloned()
+        .collect();
+    choose_one(matches, "channel", needle)
+}
+
+/// The `#general` channel if present, otherwise the first channel.
+pub fn default_channel_among(
+    channels: &[ChannelMeta],
+    guild_id: GuildId,
+) -> std::result::Result<ChannelMeta, CoreError> {
+    channels
+        .iter()
+        .find(|channel| channel.name == "general")
+        .or_else(|| channels.first())
+        .cloned()
+        .ok_or_else(|| CoreError::NotFound(format!("channel in commune {guild_id}")))
+}
+
+/// The other author of `guild_id` when the conversation list names it.
+pub fn direct_peer_among(
+    conversations: &[DirectConversation],
+    guild_id: GuildId,
+) -> Option<AuthorId> {
+    conversations
+        .iter()
+        .find(|conversation| conversation.guild.id == guild_id)
+        .map(|conversation| conversation.peer.author)
+}
+
+fn choose_one<T>(matches: Vec<T>, kind: &str, needle: &str) -> std::result::Result<T, CoreError> {
+    match matches.len() {
+        0 => Err(CoreError::NotFound(format!("{kind} '{needle}'"))),
+        1 => Ok(matches.into_iter().next().expect("one match")),
+        _ => Err(CoreError::InvalidInput(format!(
+            "{kind} '{needle}' is ambiguous"
+        ))),
     }
 }
 
@@ -2133,5 +2223,84 @@ mod tests {
             .collect();
         let peers = media_recipients(&authors, local);
         assert_eq!(peers.len(), MAX_MEDIA_TARGETS);
+    }
+
+    /// A local mutation must reach subscribers without a node running, or an
+    /// attached daemon's frontends never see their own rename or leave.
+    #[test]
+    fn local_writes_are_echoed_to_subscribers() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::open_local(dir.path()).unwrap();
+        let guild = client.create_guild("echo").unwrap();
+        let mut events = client.subscribe();
+
+        client
+            .set_display_name(guild.id, "renamed locally")
+            .unwrap();
+        match events.try_recv().expect("the local rename must be echoed") {
+            ClientEvent::Event { guild_id, event } => {
+                assert_eq!(guild_id, guild.id);
+                assert!(
+                    matches!(event.body.kind, EventKind::MemberRenamed { .. }),
+                    "expected MemberRenamed, got {:?}",
+                    event.body.kind
+                );
+            }
+            other => panic!("expected a local Event, got {other:?}"),
+        }
+
+        client.leave_guild(guild.id).unwrap();
+        match events.try_recv().expect("the local leave must be echoed") {
+            ClientEvent::Event { guild_id, event } => {
+                assert_eq!(guild_id, guild.id);
+                assert!(
+                    matches!(event.body.kind, EventKind::MemberLeft),
+                    "expected MemberLeft, got {:?}",
+                    event.body.kind
+                );
+            }
+            other => panic!("expected a local Event, got {other:?}"),
+        }
+    }
+
+    /// The transport proves who sent a media frame. A packet claiming another
+    /// author must not reach a frontend as that author's frame.
+    #[test]
+    fn media_from_the_wrong_peer_is_rejected() {
+        let guild_id = GuildId([4u8; 32]);
+        let channel_id = ChannelId([5u8; 16]);
+        let honest = Identity::from_seed([2u8; 32]);
+        let liar = Identity::from_seed([3u8; 32]);
+        let from = peer_id_for_author(honest.author_id()).expect("valid peer id");
+        let packet = ovvc_media::MediaPacket::new(
+            ovvc_media::MediaKind::Audio,
+            ovvc_media::CallId::for_channel(channel_id),
+            liar.author_id(),
+            0,
+            0,
+            vec![1, 2, 3],
+        )
+        .expect("valid packet");
+
+        match map_event(
+            guild_id,
+            NodeEvent::Media {
+                channel_id,
+                packet,
+                from,
+            },
+        ) {
+            ClientEvent::Error {
+                guild_id: Some(mapped),
+                message,
+            } => {
+                assert_eq!(mapped, guild_id);
+                assert!(
+                    message.contains("dropped media frame"),
+                    "unexpected error: {message}"
+                );
+            }
+            other => panic!("expected the frame to be rejected, got {other:?}"),
+        }
     }
 }

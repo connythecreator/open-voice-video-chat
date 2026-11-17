@@ -4787,6 +4787,7 @@ dependencies = [
  "futures",
  "libp2p",
  "ovvc-core",
+ "ovvc-net",
  "tempfile",
  "tokio",
 ]

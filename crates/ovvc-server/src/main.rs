@@ -1,3 +1,7 @@
+// The generated `NetworkBehaviour` dispatch trips `unreachable_code` on recent
+// compilers; the warning points into the derive expansion, not at this code.
+#![allow(unreachable_code)]
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -47,10 +51,7 @@ async fn run() -> Result<()> {
         None => default_identity_path()?,
     };
     let (identity, created) = Identity::load_or_create(&identity_path)?;
-    let mut seed = identity.seed();
-    let keypair = libp2p::identity::Keypair::ed25519_from_bytes(&mut seed)
-        .context("creating libp2p identity")?;
-    let peer_id = keypair.public().to_peer_id();
+    let (keypair, peer_id) = ovvc_net::transport_identity(identity.seed())?;
 
     let mut swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
@@ -63,7 +64,7 @@ async fn run() -> Result<()> {
             Ok(ServerBehaviour {
                 relay: relay::Behaviour::new(key.public().to_peer_id(), relay::Config::default()),
                 identify: identify::Behaviour::new(identify::Config::new(
-                    "/ovvc/identify/1".to_string(),
+                    ovvc_net::IDENTIFY_PROTOCOL.to_string(),
                     key.public(),
                 )),
                 ping: ping::Behaviour::new(ping::Config::new()),

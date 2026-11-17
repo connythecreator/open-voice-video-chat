@@ -19,15 +19,15 @@ use anyhow::anyhow;
 use ovvc_client::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
     ChannelView, Client, ClientError, ClientEvent, DirectConversation, EventId, EventPage, GuildId,
-    GuildMeta, Invite, MemberInfo, MemberProfile, Multiaddr, NetworkOptions, PeerId, QuietHours,
-    SignedEvent, SyncCursor,
+    GuildMeta, Invite, MemberInfo, MemberProfile, Multiaddr, NetworkOptions, NotificationKind,
+    PeerId, QuietHours, SignedEvent, SyncCursor,
 };
 use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::CoreError;
 use ovvc_ipc::{
     CAP_CAPABILITIES, DaemonCapabilities, DaemonClient, DaemonEvent, DaemonStatusDto, ErrorKind,
-    IPC_PROTOCOL, NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats, default_socket_path,
-    protocol_major, read_daemon_info,
+    IPC_PROTOCOL, NotificationReason, NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats,
+    default_socket_path, protocol_major, read_daemon_info,
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -1170,7 +1170,7 @@ impl RemoteClient {
                 options.online,
                 options.config.as_deref(),
                 options.profile.as_deref(),
-            );
+            )?;
         }
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1225,6 +1225,16 @@ impl RemoteClient {
                 match daemon_events.recv().await {
                     Ok(event) => {
                         if let Some(event) = map_event(event) {
+                            // A disconnected daemon leaves every frontend
+                            // offline. Emit the raw state change and a
+                            // classified error, so a UI that does not render
+                            // `Disconnected` still has something to show.
+                            if let ClientEvent::Disconnected { reason } = &event {
+                                let _ = forward.send(ClientEvent::Error {
+                                    guild_id: None,
+                                    message: format!("daemon disconnected: {reason}"),
+                                });
+                            }
                             let _ = forward.send(event);
                         }
                     }
@@ -1318,12 +1328,7 @@ impl RemoteClient {
         {
             return Ok(guild);
         }
-        let matches: Vec<_> = self
-            .list_guilds()?
-            .into_iter()
-            .filter(|guild| guild.name == needle || guild.id.to_hex().starts_with(needle))
-            .collect();
-        choose_one(matches, "commune", needle)
+        ovvc_client::find_guild_among(&self.list_guilds()?, needle).map_err(ClientError::Core)
     }
 
     pub fn create_guild(&self, name: &str) -> ClientResult<GuildMeta> {
@@ -1343,30 +1348,13 @@ impl RemoteClient {
     }
 
     pub fn find_channel(&self, guild_id: GuildId, needle: &str) -> ClientResult<ChannelMeta> {
-        let needle = needle.trim().trim_start_matches('#');
-        let channels = self.list_channels(guild_id)?;
-        if let Some(channel) = channels.iter().find(|channel| channel.name == needle) {
-            return Ok(channel.clone());
-        }
-        let matches: Vec<_> = channels
-            .into_iter()
-            .filter(|channel| channel.id.to_hex().starts_with(needle))
-            .collect();
-        choose_one(matches, "channel", needle)
+        ovvc_client::find_channel_among(&self.list_channels(guild_id)?, needle)
+            .map_err(ClientError::Core)
     }
 
     pub fn default_channel(&self, guild_id: GuildId) -> ClientResult<ChannelMeta> {
-        let channels = self.list_channels(guild_id)?;
-        channels
-            .iter()
-            .find(|channel| channel.name == "general")
-            .or_else(|| channels.first())
-            .cloned()
-            .ok_or_else(|| {
-                ClientError::Core(CoreError::NotFound(format!(
-                    "channel in commune {guild_id}"
-                )))
-            })
+        ovvc_client::default_channel_among(&self.list_channels(guild_id)?, guild_id)
+            .map_err(ClientError::Core)
     }
 
     pub fn create_channel(&self, guild_id: GuildId, name: &str) -> ClientResult<ChannelMeta> {
@@ -1714,11 +1702,10 @@ impl RemoteClient {
     pub fn direct_peer(&self, guild_id: GuildId) -> ClientResult<Option<AuthorId>> {
         // The daemon owns the announcement bookkeeping, so asking it for the
         // full conversation list is the faithful way to answer this remotely.
-        Ok(self
-            .list_direct_messages()?
-            .into_iter()
-            .find(|conversation| conversation.guild.id == guild_id)
-            .map(|conversation| conversation.peer.author))
+        Ok(ovvc_client::direct_peer_among(
+            &self.list_direct_messages()?,
+            guild_id,
+        ))
     }
 
     pub fn list_direct_messages(&self) -> ClientResult<Vec<DirectConversation>> {
@@ -2089,18 +2076,6 @@ fn options_dto(options: &NetworkOptions) -> ovvc_ipc::NetworkOptionsDto {
     }
 }
 
-fn choose_one<T>(matches: Vec<T>, kind: &str, needle: &str) -> ClientResult<T> {
-    match matches.len() {
-        0 => Err(ClientError::Core(CoreError::NotFound(format!(
-            "{kind} '{needle}'"
-        )))),
-        1 => Ok(matches.into_iter().next().expect("one match")),
-        _ => Err(ClientError::Core(CoreError::InvalidInput(format!(
-            "{kind} '{needle}' is ambiguous"
-        )))),
-    }
-}
-
 /// Resolve the control socket for a data directory.
 ///
 /// A `daemon.json` record wins, because a daemon may have been started with an
@@ -2134,14 +2109,18 @@ fn socket_ready(socket: &Path, timeout: Duration) -> bool {
 /// process starts reads the same configuration the frontend did. The socket
 /// and data directory are always passed explicitly, because the frontend may
 /// have chosen them from that same configuration.
+///
+/// A spawn failure is returned instead of discarded: a missing binary used to
+/// surface only as a ten-second handshake timeout. stderr stays attached so a
+/// daemon that starts and exits with a configuration error explains itself.
 fn spawn_daemon(
     data_dir: &Path,
     socket: &Path,
     online: bool,
     config: Option<&Path>,
     profile: Option<&str>,
-) {
-    let binary = daemon_binary();
+) -> ClientResult<()> {
+    let binary = daemon_binary()?;
     let mut command = std::process::Command::new(&binary);
     command
         .arg("--data-dir")
@@ -2157,26 +2136,50 @@ fn spawn_daemon(
     if let Some(profile) = profile {
         command.arg("--profile").arg(profile);
     }
-    let _ = command
+    let child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    let _ = socket_ready(socket, Duration::from_secs(5));
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .map_err(|error| {
+            ClientError::Network(anyhow!("could not start {}: {error}", binary.display()))
+        })?;
+    if !socket_ready(socket, Duration::from_secs(5)) {
+        return Err(ClientError::Network(anyhow!(
+            "daemon {} (pid {}) did not open {} within 5 s; check its output",
+            binary.display(),
+            child.id(),
+            socket.display()
+        )));
+    }
+    Ok(())
 }
 
-fn daemon_binary() -> PathBuf {
+fn daemon_binary() -> ClientResult<PathBuf> {
     if let Some(path) = std::env::var_os("OVVC_DAEMON") {
-        return PathBuf::from(path);
+        return Ok(PathBuf::from(path));
     }
     if let Some(sibling) = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|parent| parent.join("ovvc-daemon")))
         .filter(|path| path.is_file())
     {
-        return sibling;
+        return Ok(sibling);
     }
-    PathBuf::from("ovvc-daemon")
+    if let Some(found) = find_on_path("ovvc-daemon") {
+        return Ok(found);
+    }
+    Err(ClientError::Network(anyhow!(
+        "could not find ovvc-daemon next to this executable or on PATH; set OVVC_DAEMON to its path"
+    )))
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|directory| directory.join(&file))
+        .find(|candidate| candidate.is_file())
 }
 
 fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
@@ -2275,10 +2278,35 @@ fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
         },
         DaemonEvent::Error { guild_id, message } => ClientEvent::Error { guild_id, message },
         DaemonEvent::Diagnostic(diagnostic) => ClientEvent::Diagnostic(diagnostic),
-        DaemonEvent::Connected { .. }
-        | DaemonEvent::Disconnected { .. }
-        | DaemonEvent::ControlState { .. }
-        | DaemonEvent::Notification { .. } => return None,
+        DaemonEvent::Connected {
+            daemon_version,
+            author_id,
+        } => ClientEvent::Connected {
+            daemon_version,
+            author_id,
+        },
+        DaemonEvent::Disconnected { reason } => ClientEvent::Disconnected { reason },
+        DaemonEvent::ControlState { guild_id, snapshot } => {
+            ClientEvent::ControlState { guild_id, snapshot }
+        }
+        DaemonEvent::Notification {
+            guild_id,
+            channel_id,
+            event_id,
+            author,
+            body,
+            reason,
+        } => ClientEvent::Notification {
+            guild_id,
+            channel_id,
+            event_id,
+            author,
+            body,
+            kind: match reason {
+                NotificationReason::Mention => NotificationKind::Mention,
+                NotificationReason::Reply => NotificationKind::Reply,
+            },
+        },
         // `DaemonEvent` is non-exhaustive: a frontend ignores variants its
         // event surface cannot represent, including ones added by a newer
         // daemon.
@@ -2321,6 +2349,52 @@ mod tests {
                 assert_eq!(message, "peer offline");
             }
             other => panic!("expected a legacy error client event, got {other:?}"),
+        }
+    }
+
+    /// A disconnect must reach the event surface instead of being dropped, or
+    /// a frontend keeps painting a daemon that is no longer there.
+    #[test]
+    fn a_disconnect_is_carried_to_the_frontend() {
+        let reason = "socket closed".to_string();
+        match map_event(DaemonEvent::Disconnected {
+            reason: reason.clone(),
+        }) {
+            Some(ClientEvent::Disconnected { reason: mapped }) => assert_eq!(mapped, reason),
+            other => panic!("expected a disconnect client event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_notification_keeps_its_reason_and_body() {
+        let guild_id = GuildId([7u8; 32]);
+        let channel_id = ChannelId([8u8; 16]);
+        let event_id = EventId([9u8; 32]);
+        let author = AuthorId([10u8; 32]);
+        match map_event(DaemonEvent::Notification {
+            guild_id,
+            channel_id,
+            event_id,
+            author,
+            body: "hello".to_string(),
+            reason: NotificationReason::Reply,
+        }) {
+            Some(ClientEvent::Notification {
+                guild_id: mapped_guild,
+                channel_id: mapped_channel,
+                event_id: mapped_event,
+                author: mapped_author,
+                body,
+                kind,
+            }) => {
+                assert_eq!(mapped_guild, guild_id);
+                assert_eq!(mapped_channel, channel_id);
+                assert_eq!(mapped_event, event_id);
+                assert_eq!(mapped_author, author);
+                assert_eq!(body, "hello");
+                assert_eq!(kind, NotificationKind::Reply);
+            }
+            other => panic!("expected a notification client event, got {other:?}"),
         }
     }
 }
