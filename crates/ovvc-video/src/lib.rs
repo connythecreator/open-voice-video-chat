@@ -1,0 +1,28 @@
+//! Video capture, conversion and encoding for ovvc.
+//!
+//! The crate is deliberately UI-free, transport-free and codec-agnostic at its
+//! core: a [`VideoSource`] produces frames, the [`VideoPipeline`] converts them
+//! to the encoder's format and hands them to a [`VideoEncoder`]. The webcam
+//! backend lives behind the `v4l2` feature, and a codec is plugged in by the
+//! caller.
+//!
+//! [`VideoSource`]: source::VideoSource
+//! [`VideoPipeline`]: pipeline::VideoPipeline
+//! [`VideoEncoder`]: pipeline::VideoEncoder
+
+pub mod error;
+pub mod frame;
+pub mod pipeline;
+pub mod source;
+
+/// The Linux V4L2 webcam source.
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+pub mod v4l2;
+
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+pub use v4l2::V4l2Camera;
+
+pub use error::{MAX_VIDEO_FRAME_BYTES, Result, VideoError};
+pub use frame::{MAX_VIDEO_DIMENSION, PixelFormat, VideoFrame};
+pub use pipeline::{PassthroughEncoder, VideoEncoder, VideoPacket, VideoPipeline};
+pub use source::{SourceInfo, SourceKind, SyntheticSource, VideoSource};
