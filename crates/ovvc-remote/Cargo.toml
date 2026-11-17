@@ -17,3 +17,6 @@ ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
 ovvc-ipc = { path = "../ovvc-ipc" }
 tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile.workspace = true

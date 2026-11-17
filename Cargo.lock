@@ -5373,6 +5373,7 @@ dependencies = [
  "ovvc-control",
  "ovvc-core",
  "ovvc-ipc",
+ "tempfile",
  "tokio",
 ]
 
