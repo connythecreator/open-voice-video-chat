@@ -10,7 +10,7 @@ mod main {
     use eframe::egui;
     use ovvc_config::Config;
     use ovvc_gui::app::App;
-    use ovvc_ipc::{Endpoint, default_data_dir, default_endpoint, endpoint_ready};
+    use ovvc_ipc::{Endpoint, default_data_dir, endpoint_ready};
 
     #[derive(Debug, Parser)]
     #[command(name = "ovvc-gui", version, about = "Desktop client for ovvc")]
@@ -139,21 +139,15 @@ mod main {
     /// default. A build that cannot open the chosen kind fails here instead of
     /// opening a window that can never reach its daemon.
     fn resolve_endpoint(args: &Args, config: &Config, data_dir: &Path) -> Result<Endpoint> {
-        let endpoint = match args.endpoint.as_deref() {
-            Some(raw) => raw
-                .parse::<Endpoint>()
-                .with_context(|| format!("parsing --endpoint {raw:?}"))?,
-            None => match config.socket.clone() {
-                Some(socket) => Endpoint::Unix(socket),
-                None => default_endpoint(data_dir),
-            },
+        let explicit = match args.endpoint.as_deref() {
+            Some(raw) => Some(
+                raw.parse::<Endpoint>()
+                    .with_context(|| format!("parsing --endpoint {raw:?}"))?,
+            ),
+            None => None,
         };
-        if !endpoint.is_supported() {
-            anyhow::bail!(
-                "this build cannot use {endpoint}; pass an endpoint for this platform \
-                 (`unix:/path` or `pipe:\\\\.\\pipe\\name`)"
-            );
-        }
+        let endpoint = ovvc_ipc::resolve_endpoint(data_dir, explicit, config.socket.as_deref());
+        ovvc_ipc::require_supported(&endpoint).map_err(|error| anyhow::anyhow!(error))?;
         Ok(endpoint)
     }
 

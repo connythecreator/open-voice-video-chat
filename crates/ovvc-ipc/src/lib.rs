@@ -28,7 +28,8 @@ pub use codec::{
 pub use paths::default_socket_path;
 pub use paths::{
     DAEMON_INFO_FILE, DAEMON_LOG_FILE, DAEMON_LOG_PREVIOUS, DaemonInfo, daemon_log_path,
-    default_data_dir, default_endpoint, read_daemon_info, remove_daemon_info, write_daemon_info,
+    default_data_dir, default_endpoint, read_daemon_info, remove_daemon_info, require_supported,
+    resolve_endpoint, write_daemon_info,
 };
 pub use transport::{
     Endpoint, Listener, PeerIdentity, Stream, connect, default_pipe_name, endpoint_ready,

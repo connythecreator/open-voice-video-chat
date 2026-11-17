@@ -24,13 +24,13 @@ use ovvc_client::{
 };
 use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::CoreError;
-#[cfg(unix)]
-use ovvc_ipc::default_socket_path;
 use ovvc_ipc::{
     CAP_CAPABILITIES, DaemonCapabilities, DaemonClient, DaemonEvent, DaemonStatusDto, Endpoint,
     ErrorKind, IPC_PROTOCOL, NotificationReason, NotificationSettings, Op, PolicyView, Reply,
-    VoiceAudioStats, default_endpoint, endpoint_ready, protocol_major, read_daemon_info,
+    VoiceAudioStats, endpoint_ready, protocol_major,
 };
+#[cfg(unix)]
+use ovvc_ipc::{default_socket_path, read_daemon_info};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
@@ -1165,11 +1165,16 @@ impl RemoteClient {
     /// needed. Blocks until the handshake completes.
     pub fn attach(data_dir: impl AsRef<Path>, options: ConnectOptions) -> ClientResult<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
-        let endpoint = options
-            .endpoint
-            .clone()
-            .or_else(|| options.socket.clone().map(Endpoint::Unix))
-            .unwrap_or_else(|| resolve_endpoint(&data_dir));
+        let endpoint = ovvc_ipc::resolve_endpoint(
+            &data_dir,
+            options.endpoint.clone(),
+            options.socket.as_deref(),
+        );
+        // Refuse the other platform's transport before spawning a daemon that
+        // cannot bind it. Every frontend attaches through here, so this is the
+        // one guard they all get.
+        ovvc_ipc::require_supported(&endpoint)
+            .map_err(|error| ClientError::Network(anyhow!(error)))?;
 
         if options.spawn_daemon && !endpoint_ready(&endpoint, Duration::from_millis(600)) {
             spawn_daemon(
@@ -2108,22 +2113,6 @@ pub fn resolve_socket_path(data_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| default_socket_path(data_dir))
 }
 
-/// Resolve the endpoint for a data directory.
-///
-/// A `daemon.json` record wins when this platform can open it, because a
-/// daemon may have been started with an explicit `--endpoint` or `--socket`.
-/// A record copied from another platform is ignored, so a data directory that
-/// moves between machines does not point a frontend at a transport this build
-/// cannot open.
-pub fn resolve_endpoint(data_dir: &Path) -> Endpoint {
-    read_daemon_info(data_dir)
-        .ok()
-        .flatten()
-        .map(|info| info.endpoint)
-        .filter(Endpoint::is_supported)
-        .unwrap_or_else(|| default_endpoint(data_dir))
-}
-
 /// Start the sibling daemon binary, then wait for its endpoint.
 ///
 /// The frontend's `--config` and `--profile` are forwarded, so a daemon this
@@ -2356,6 +2345,32 @@ mod tests {
     }
 
     #[test]
+    fn attach_refuses_an_endpoint_this_platform_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = if cfg!(windows) {
+            Endpoint::Unix(PathBuf::from("/tmp/ovvc.sock"))
+        } else {
+            Endpoint::named_pipe("ovvc-foreign")
+        };
+        let error = match RemoteClient::attach(
+            dir.path(),
+            ConnectOptions {
+                spawn_daemon: false,
+                endpoint: Some(foreign),
+                timeout: Duration::from_millis(150),
+                ..ConnectOptions::default()
+            },
+        ) {
+            Ok(_) => panic!("an unsupported endpoint must not attach"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("this build cannot use"), "{text}");
+        assert!(text.contains("unix:/path"), "{text}");
+        assert!(text.contains(r"pipe:\\.\pipe\name"), "{text}");
+    }
+
+    #[test]
     fn a_supported_discovery_endpoint_wins() {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = if cfg!(windows) {
@@ -2364,7 +2379,7 @@ mod tests {
             Endpoint::Unix(dir.path().join("custom.sock"))
         };
         record(dir.path(), endpoint.clone());
-        assert_eq!(resolve_endpoint(dir.path()), endpoint);
+        assert_eq!(ovvc_ipc::resolve_endpoint(dir.path(), None, None), endpoint);
     }
 
     #[test]
@@ -2377,7 +2392,7 @@ mod tests {
         };
         record(dir.path(), foreign);
         assert_eq!(
-            resolve_endpoint(dir.path()),
+            ovvc_ipc::resolve_endpoint(dir.path(), None, None),
             ovvc_ipc::default_endpoint(dir.path()),
             "a record copied from another platform must not be trusted"
         );

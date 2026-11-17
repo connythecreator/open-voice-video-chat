@@ -1144,13 +1144,18 @@ fn resolve_endpoint(
     data_dir: Option<&Path>,
     explicit: Option<Endpoint>,
 ) -> Option<Endpoint> {
-    explicit
-        .or_else(|| {
+    match data_dir {
+        Some(dir) => Some(ovvc_ipc::resolve_endpoint(
+            dir,
+            explicit,
+            config.and_then(|config| config.socket.as_deref()),
+        )),
+        None => explicit.or_else(|| {
             config
                 .and_then(|config| config.socket.clone())
                 .map(Endpoint::Unix)
-        })
-        .or_else(|| data_dir.map(ovvc_remote::resolve_endpoint))
+        }),
+    }
 }
 
 fn init(session: &Session) -> Result<()> {

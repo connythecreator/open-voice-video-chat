@@ -96,6 +96,48 @@ pub fn default_endpoint(data_dir: &Path) -> Endpoint {
     }
 }
 
+/// Resolve the endpoint with the precedence every frontend uses.
+///
+/// An explicit `--endpoint` wins, then a configured socket treated as a Unix
+/// endpoint, then the daemon's discovery record when this platform can open
+/// it, then the platform default. Keeping this in one place stops the frontends
+/// drifting apart: the GUI once dropped the discovery step and the CLI lacked
+/// the support check.
+pub fn resolve_endpoint(
+    data_dir: &Path,
+    explicit: Option<Endpoint>,
+    configured_socket: Option<&Path>,
+) -> Endpoint {
+    explicit
+        .or_else(|| configured_socket.map(|path| Endpoint::Unix(path.to_path_buf())))
+        .or_else(|| {
+            read_daemon_info(data_dir)
+                .ok()
+                .flatten()
+                .map(|info| info.endpoint)
+                .filter(Endpoint::is_supported)
+        })
+        .unwrap_or_else(|| default_endpoint(data_dir))
+}
+
+/// Refuse an endpoint this build cannot open, naming both accepted forms.
+///
+/// A copied data directory, a configured socket, or an explicit value can name
+/// the other platform's transport. Failing with an actionable message beats
+/// spawning a daemon that cannot bind and then reporting a timeout.
+pub fn require_supported(endpoint: &Endpoint) -> std::io::Result<()> {
+    if endpoint.is_supported() {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "this build cannot use {endpoint}; pass an endpoint for this platform \
+             (`unix:/path` or `pipe:\\\\.\\pipe\\name`)"
+        ),
+    ))
+}
+
 #[cfg(unix)]
 fn short_hash(path: &Path) -> String {
     let mut hasher = DefaultHasher::new();
@@ -173,6 +215,88 @@ mod tests {
         assert!(one.as_os_str().len() <= UNIX_SOCKET_PATH_LIMIT);
         assert!(two.as_os_str().len() <= UNIX_SOCKET_PATH_LIMIT);
         assert_ne!(one, two);
+    }
+
+    #[test]
+    fn endpoint_precedence_prefers_explicit_then_socket_then_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let explicit = Endpoint::named_pipe("ovvc-explicit");
+        let configured = PathBuf::from("/tmp/configured.sock");
+        let record = if cfg!(windows) {
+            Endpoint::named_pipe("ovvc-record")
+        } else {
+            Endpoint::Unix(dir.path().join("record.sock"))
+        };
+        write_daemon_info(
+            dir.path(),
+            &DaemonInfo {
+                version: "0.1.0".to_string(),
+                pid: 1,
+                data_dir: dir.path().display().to_string(),
+                endpoint: record.clone(),
+                socket: record.socket_label(),
+                started_at: 0,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_endpoint(dir.path(), Some(explicit.clone()), Some(&configured)),
+            explicit,
+            "an explicit endpoint wins over everything"
+        );
+        assert_eq!(
+            resolve_endpoint(dir.path(), None, Some(&configured)),
+            Endpoint::Unix(configured),
+            "a configured socket beats the discovery record"
+        );
+        assert_eq!(
+            resolve_endpoint(dir.path(), None, None),
+            record,
+            "a supported discovery record is used"
+        );
+    }
+
+    #[test]
+    fn an_unsupported_record_is_ignored_by_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = if cfg!(windows) {
+            Endpoint::Unix(PathBuf::from("/tmp/ovvc.sock"))
+        } else {
+            Endpoint::named_pipe("ovvc-foreign")
+        };
+        write_daemon_info(
+            dir.path(),
+            &DaemonInfo {
+                version: "0.1.0".to_string(),
+                pid: 1,
+                data_dir: dir.path().display().to_string(),
+                endpoint: foreign.clone(),
+                socket: foreign.socket_label(),
+                started_at: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_endpoint(dir.path(), None, None),
+            default_endpoint(dir.path())
+        );
+    }
+
+    #[test]
+    fn an_unsupported_endpoint_is_refused_with_both_forms() {
+        let foreign = if cfg!(windows) {
+            Endpoint::Unix(PathBuf::from("/tmp/x.sock"))
+        } else {
+            Endpoint::named_pipe("ovvc-x")
+        };
+        let error = require_supported(&foreign).expect_err("unsupported endpoint");
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        let text = error.to_string();
+        assert!(text.contains("this build cannot use"), "{text}");
+        assert!(text.contains("unix:/path"), "{text}");
+        assert!(text.contains(r"pipe:\\.\pipe\name"), "{text}");
+        assert!(require_supported(&default_endpoint(Path::new("/tmp/x"))).is_ok());
     }
 
     #[test]

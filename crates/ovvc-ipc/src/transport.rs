@@ -588,8 +588,10 @@ pub mod windows {
         }
 
         // Safety: the API wrote a TOKEN_USER into a buffer of the length it
-        // asked for, and `User.Sid` points inside that same buffer.
-        let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+        // asked for, and `User.Sid` points inside that same buffer. The buffer
+        // is a `Vec<u8>` with no alignment guarantee, so the read is unaligned;
+        // `TOKEN_USER` needs pointer alignment on 64-bit targets.
+        let user = unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_USER) };
         let mut string_ptr: *mut u16 = ptr::null_mut();
         let converted = unsafe { ConvertSidToStringSidW(user.User.Sid, &mut string_ptr) };
         if converted == 0 {
@@ -723,9 +725,14 @@ pub mod windows {
         }
 
         pub async fn accept(&mut self) -> io::Result<(NamedPipeServer, PeerIdentity)> {
-            let server = self.next.take().ok_or_else(|| {
-                io::Error::other("named pipe listener has no pending server instance")
-            })?;
+            // Recover a lost pending instance before waiting. `create_server`
+            // can fail (for example when `max_instances` is exhausted), and
+            // returning an error without refilling `next` used to leave the
+            // listener permanently dead while the accept loop spun.
+            let server = match self.next.take() {
+                Some(server) => server,
+                None => create_server(&self.name, false)?,
+            };
             if let Err(error) = server.connect().await {
                 // Recreate the pending instance so one failed connection does
                 // not leave the daemon unable to accept anything.
@@ -735,8 +742,9 @@ pub mod windows {
             // Create the replacement before the SID check, which takes several
             // synchronous Win32 calls. A client connecting during that window
             // must still find an unconnected instance, otherwise it sees
-            // ERROR_FILE_NOT_FOUND instead of ERROR_PIPE_BUSY.
-            self.next = Some(create_server(&self.name, false)?);
+            // ERROR_FILE_NOT_FOUND instead of ERROR_PIPE_BUSY. If recreation
+            // fails, serve this client anyway; the next accept recreates.
+            self.next = create_server(&self.name, false).ok();
             let identity = match peer_identity(&server) {
                 Ok(identity) => identity,
                 Err(error) => {
@@ -747,6 +755,52 @@ pub mod windows {
                 }
             };
             Ok((server, identity))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::time::Duration;
+
+        use super::*;
+
+        #[test]
+        fn the_current_user_sid_is_well_formed() {
+            let sid = current_user_sid().expect("the current user SID");
+            assert!(sid.starts_with("S-1-"), "{sid}");
+            assert!(pipe_sddl(&sid).is_some(), "{sid}");
+        }
+
+        /// A listener whose pending instance was lost must recreate one
+        /// instead of refusing every later client.
+        #[tokio::test]
+        async fn a_listener_without_a_pending_instance_recreates_one() {
+            let name = format!(r"\\.\pipe\ovvc-listener-test-{}", std::process::id());
+            let mut listener = NamedPipeListener::bind(&name).expect("bind the test pipe");
+            // Simulate `create_server` failing after a connection: the field
+            // is left empty.
+            listener.next = None;
+
+            let accept = tokio::spawn(async move { listener.accept().await });
+
+            let client = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match tokio::net::windows::named_pipe::ClientOptions::new().open(&name) {
+                        Ok(client) => return client,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
+                }
+            })
+            .await
+            .expect("the listener never recreated a server instance");
+
+            let (server, peer) = accept
+                .await
+                .expect("accept task")
+                .expect("accept after recreating the server instance");
+            assert!(peer.allowed(), "{}", peer.detail());
+            drop(server);
+            drop(client);
         }
     }
 }

@@ -165,21 +165,15 @@ fn resolve_data_dir(config: &Config) -> Result<PathBuf> {
 /// default. A build that cannot open the chosen kind fails here instead of
 /// attaching to the wrong transport.
 fn resolve_endpoint(cli: &Cli, config: &Config, data_dir: &Path) -> Result<Endpoint> {
-    let endpoint = match cli.endpoint.as_deref() {
-        Some(raw) => raw
-            .parse::<Endpoint>()
-            .with_context(|| format!("parsing --endpoint {raw:?}"))?,
-        None => match config.socket.clone() {
-            Some(socket) => Endpoint::Unix(socket),
-            None => ovvc_remote::resolve_endpoint(data_dir),
-        },
+    let explicit = match cli.endpoint.as_deref() {
+        Some(raw) => Some(
+            raw.parse::<Endpoint>()
+                .with_context(|| format!("parsing --endpoint {raw:?}"))?,
+        ),
+        None => None,
     };
-    if !endpoint.is_supported() {
-        anyhow::bail!(
-            "this build cannot use {endpoint}; pass an endpoint for this platform \
-             (`unix:/path` or `pipe:\\\\.\\pipe\\name`)"
-        );
-    }
+    let endpoint = ovvc_ipc::resolve_endpoint(data_dir, explicit, config.socket.as_deref());
+    ovvc_ipc::require_supported(&endpoint).map_err(|error| anyhow::anyhow!(error))?;
     Ok(endpoint)
 }
 

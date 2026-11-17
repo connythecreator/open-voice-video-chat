@@ -27,8 +27,8 @@ use ovvc_ipc::{
     CAP_VOICE, CAP_VOICE_AUDIO, CLIENT_CAPABILITIES, DaemonEvent, DaemonInfo, Endpoint, Frame,
     IPC_PROTOCOL, Listener, MAX_HANDSHAKE_BYTES, Op, Stream, Welcome, capabilities_ok,
     default_data_dir, default_endpoint, protocol_major, read_frame, read_frame_limited,
-    remove_daemon_info, remove_endpoint, unknown_capabilities, write_daemon_info, write_frame,
-    write_frame_limited,
+    remove_daemon_info, remove_endpoint, require_supported, unknown_capabilities,
+    write_daemon_info, write_frame, write_frame_limited,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -189,6 +189,9 @@ async fn run() -> Result<()> {
     let notify = args.notify || loaded.config.daemon.notify;
     let tray_enabled = tray_requested(args.tray, loaded.config.daemon.tray);
     let online = args.online || loaded.config.daemon.online;
+
+    // Refuse a transport this build cannot open before trying to bind it.
+    require_supported(&endpoint).context("checking the daemon endpoint")?;
 
     // Bind first: if another daemon already owns this endpoint, it is still
     // holding the redb write lock and opening the store would only produce a
