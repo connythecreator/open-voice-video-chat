@@ -432,7 +432,13 @@ enum GuildCommand {
 #[derive(Debug, Subcommand)]
 enum ChannelCommand {
     /// Create a channel in a commune.
-    Create { guild: String, name: String },
+    Create {
+        guild: String,
+        name: String,
+        /// Create a voice channel instead of a text channel.
+        #[arg(long)]
+        voice: bool,
+    },
     /// List channels in a commune.
     List { guild: String },
 }
@@ -1023,9 +1029,14 @@ fn guild_command(session: &Session, command: GuildCommand) -> Result<()> {
 fn channel_command(session: &Session, command: ChannelCommand) -> Result<()> {
     let client = session.open()?;
     match command {
-        ChannelCommand::Create { guild, name } => {
+        ChannelCommand::Create { guild, name, voice } => {
             let guild = client.find_guild(&guild)?;
-            let channel = client.create_channel(guild.id, &name)?;
+            let kind = if voice {
+                ChannelKind::Voice
+            } else {
+                ChannelKind::Text
+            };
+            let channel = client.create_channel_in(guild.id, &name, kind, None)?;
             outln!("created #{} ({})", safe(&channel.name), channel.id);
             Ok(())
         }
