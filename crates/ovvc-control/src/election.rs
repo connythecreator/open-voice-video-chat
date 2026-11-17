@@ -551,7 +551,7 @@ impl Election {
         let backup = self.backup.clone().filter(|candidate| {
             self.claims
                 .get(&candidate.author)
-                .is_some_and(|claim| self.visible(claim, now_ms))
+                .is_some_and(|claim| claim.is_live(now_ms, self.config.claim_timeout_ms))
         });
         let lease_until_ms = if master.is_some() {
             self.lease_until_ms
