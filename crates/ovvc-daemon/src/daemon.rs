@@ -23,15 +23,16 @@ use ovvc_core::{
 };
 use ovvc_crypto::{CryptoError, KeyTopology, MediaKeyring};
 use ovvc_ipc::{
-    ChannelTreeDto, ConnectionStateDto, DAEMON_CAPABILITIES, DaemonCapabilities, DaemonEvent,
-    DaemonStatusDto, IpcError, NetworkOptionsDto, NotificationSettings, Op, PeerSnapshot,
-    PolicyView, Reply, VoiceAudioStats,
+    AudioDeviceDto, ChannelTreeDto, ConnectionStateDto, DAEMON_CAPABILITIES, DaemonCapabilities,
+    DaemonEvent, DaemonStatusDto, IpcError, NetworkOptionsDto, NotificationSettings, Op,
+    PeerSnapshot, PolicyView, Reply, VoiceAudioStats,
 };
 use ovvc_media::CallTopology;
 use ovvc_media::call::CallId;
 use ovvc_rtc::{RtcEvent, RtcManager, RtcSignal, RtcStats};
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::audio_devices::{self, AudioDevices};
 use crate::capacity::{CapacitySampler, FailureCounter, SampleInput, TransportSample};
 use crate::control_hub::{ControlHub, HubOutcome};
 use crate::daemon_log::DaemonLog;
@@ -364,6 +365,10 @@ pub struct Daemon {
     /// Next audio service generation, so events can be matched to the thread
     /// that produced them.
     audio_generation: AtomicU64,
+    /// The device names the daemon opens, chosen at runtime and persisted
+    /// beside the store. This overrides the configuration file's device
+    /// fields; the file itself is never rewritten.
+    audio_devices: Mutex<AudioDevices>,
     /// WebRTC transports keyed by the call they carry. Empty unless
     /// `media.transport` is `"webrtc"`.
     rtc: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), RtcCall>>,
@@ -435,6 +440,7 @@ impl Daemon {
             ControlHub::with_media_policy(client.identity().clone(), config.policy.media.clone());
         let settings = Arc::new(Mutex::new(settings::load(&data_dir)));
         let saved_network = Mutex::new(network_state::load(&data_dir));
+        let audio_devices = Mutex::new(audio_devices::load(&data_dir));
         let log = DaemonLog::new(&data_dir, env!("CARGO_PKG_VERSION"), std::process::id());
         Self {
             client,
@@ -446,6 +452,7 @@ impl Daemon {
             audio_events,
             audio: tokio::sync::Mutex::new(HashMap::new()),
             audio_generation: AtomicU64::new(0),
+            audio_devices,
             rtc: tokio::sync::Mutex::new(HashMap::new()),
             rtc_generation: AtomicU64::new(0),
             crypto: tokio::sync::Mutex::new(HashMap::new()),
@@ -900,6 +907,21 @@ fn engine_config(config: &ovvc_config::Config) -> Result<EngineConfig, String> {
     })
 }
 
+/// Map one backend device into the picker shape the wire protocol carries.
+fn audio_device_dto(device: ovvc_audio::AudioDevice) -> AudioDeviceDto {
+    let (input, output) = match device.direction {
+        ovvc_audio::DeviceDirection::Input => (true, false),
+        ovvc_audio::DeviceDirection::Output => (false, true),
+        ovvc_audio::DeviceDirection::Both => (true, true),
+    };
+    AudioDeviceDto {
+        name: device.name,
+        description: device.description,
+        input,
+        output,
+    }
+}
+
 impl Daemon {
     /// Start every per-call resource in the one order the daemon uses.
     ///
@@ -995,7 +1017,7 @@ impl Daemon {
             return Ok(());
         }
 
-        let engine = match engine_config(&self.config) {
+        let mut engine = match engine_config(&self.config) {
             Ok(engine) => engine,
             Err(message) => {
                 self.report(
@@ -1007,6 +1029,16 @@ impl Daemon {
                 return Err(message);
             }
         };
+        // A device chosen in a picker outranks the configuration file for this
+        // process. The file is the fallback and is never rewritten here.
+        {
+            let devices = self
+                .audio_devices
+                .lock()
+                .expect("audio devices mutex poisoned");
+            engine.capture_device = devices.capture.clone();
+            engine.playback_device = devices.playback.clone();
+        }
 
         let settings = &self.config.audio;
         let backend = BackendKind::parse(&settings.backend).unwrap_or_default();
@@ -2335,8 +2367,13 @@ impl Daemon {
                     .await;
             }
             AudioEvent::Error(message) => {
+                // An error does not always end the service: a refused device
+                // switch keeps the running engine and emits this event. The
+                // service follows a fatal error with `Stopped`, which is what
+                // retires the call, so a bad picker choice cannot kill a live
+                // call.
                 if self
-                    .remove_audio_if_generation(guild_id, channel_id, generation)
+                    .audio_generation_matches(guild_id, channel_id, generation)
                     .await
                 {
                     self.report(
@@ -3676,6 +3713,42 @@ impl Daemon {
             }
             Op::ShutdownDaemon => Ok(Reply::Unit),
             Op::Capabilities => Ok(Reply::Capabilities(self.capabilities())),
+            Op::ListAudioDevices => Ok(self.audio_devices_reply()),
+            Op::SetAudioDevices {
+                capture_device,
+                playback_device,
+            } => {
+                if let Err(message) = audio_devices::validate(&capture_device, &playback_device) {
+                    self.report(ErrorClass::User, None, "audio devices", message.clone());
+                    return Err(IpcError::invalid(message));
+                }
+                let selected = AudioDevices {
+                    capture: capture_device,
+                    playback: playback_device,
+                };
+                // Persist first: a choice that cannot survive a restart must
+                // not be applied to the running calls.
+                if let Err(error) = audio_devices::save(&self.data_dir, &selected) {
+                    let message = format!("could not save the audio devices: {error}");
+                    self.report(ErrorClass::User, None, "audio devices", message.clone());
+                    return Err(IpcError::invalid(message));
+                }
+                *self
+                    .audio_devices
+                    .lock()
+                    .expect("audio devices mutex poisoned") = selected.clone();
+                // Every live call gets the new devices. A service that has
+                // already exited is ignored; its call is being torn down.
+                let audio = self.audio.lock().await;
+                for call in audio.values() {
+                    let _ = call.handle.send(AudioCommand::SetDevices {
+                        capture_device: selected.capture.clone(),
+                        playback_device: selected.playback.clone(),
+                    });
+                }
+                drop(audio);
+                Ok(self.audio_devices_reply())
+            }
             Op::Policy { guild_id } => {
                 // A stale or invented guild id must be distinguishable from a
                 // guild that is present and using the default policy.
@@ -3771,6 +3844,39 @@ impl Daemon {
             .iter()
             .map(|name| (*name).to_string())
             .collect()
+    }
+
+    /// The device list and the current runtime selection, shared by
+    /// `ListAudioDevices` and the setter's refreshed reply.
+    ///
+    /// A machine where the device backend cannot enumerate still has the
+    /// current names to show, so an enumeration failure is reported as a
+    /// diagnostic and the list is left empty rather than failing the request.
+    fn audio_devices_reply(&self) -> Reply {
+        let (capture_device, playback_device) = {
+            let devices = self
+                .audio_devices
+                .lock()
+                .expect("audio devices mutex poisoned");
+            (devices.capture.clone(), devices.playback.clone())
+        };
+        let devices = match ovvc_audio::list_devices() {
+            Ok(devices) => devices.into_iter().map(audio_device_dto).collect(),
+            Err(error) => {
+                self.report(
+                    ErrorClass::Operational,
+                    None,
+                    "audio devices",
+                    format!("could not list audio devices: {error}"),
+                );
+                Vec::new()
+            }
+        };
+        Reply::AudioDevices {
+            devices,
+            capture_device,
+            playback_device,
+        }
     }
 
     fn status(&self) -> DaemonStatusDto {
@@ -4914,36 +5020,127 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_error_event_removes_the_dead_service_and_clears_its_stats() {
+    async fn an_error_reports_without_retiring_a_service_that_keeps_running() {
         let dir = tempfile::tempdir().expect("temp dir");
         let daemon = test_daemon(dir.path());
         let (guild_id, channel_id, generation) = start(&daemon).await;
+        let mut events = daemon.subscribe();
 
+        // A refused device switch emits Error but the service keeps running.
         daemon
             .handle_audio_event(AudioEventEnvelope {
                 guild_id,
                 channel_id,
                 generation,
-                event: AudioEvent::Error("device unplugged".to_string()),
+                event: AudioEvent::Error("could not switch devices".to_string()),
             })
             .await;
 
+        assert!(
+            daemon
+                .audio
+                .lock()
+                .await
+                .contains_key(&(guild_id, channel_id)),
+            "an error retired a service that is still running"
+        );
+        match events.try_recv().expect("diagnostic event") {
+            DaemonEvent::Diagnostic(diagnostic) => {
+                assert!(diagnostic.message.contains("could not switch devices"))
+            }
+            other => panic!("expected an audio diagnostic, got {other:?}"),
+        }
+
+        // A fatal error is followed by Stopped, and that retires the service.
+        daemon
+            .handle_audio_event(AudioEventEnvelope {
+                guild_id,
+                channel_id,
+                generation,
+                event: AudioEvent::Stopped,
+            })
+            .await;
         assert!(
             !daemon
                 .audio
                 .lock()
                 .await
                 .contains_key(&(guild_id, channel_id)),
-            "an error left a handle to the exited service in the map"
+            "the matching Stopped did not retire the service"
         );
-        assert!(
-            daemon
-                .audio
-                .lock()
-                .await
-                .get(&(guild_id, channel_id))
-                .is_none(),
-            "the old stats must not outlive the service"
+    }
+
+    #[tokio::test]
+    async fn setting_audio_devices_updates_the_reply_and_the_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+
+        let reply = daemon
+            .dispatch(Op::SetAudioDevices {
+                capture_device: "plughw:1,0".to_string(),
+                playback_device: "plughw:0,0".to_string(),
+            })
+            .await
+            .expect("the device choice is accepted");
+        match reply {
+            Reply::AudioDevices {
+                capture_device,
+                playback_device,
+                ..
+            } => {
+                assert_eq!(capture_device, "plughw:1,0");
+                assert_eq!(playback_device, "plughw:0,0");
+            }
+            other => panic!("unexpected audio device reply: {other:?}"),
+        }
+        assert_eq!(
+            audio_devices::load(dir.path()),
+            AudioDevices {
+                capture: "plughw:1,0".to_string(),
+                playback: "plughw:0,0".to_string(),
+            }
+        );
+
+        // Release the store lock before pretending to restart: the daemon
+        // owns the only client handle, so dropping it closes redb.
+        drop(daemon);
+        // A restart reads the same file, so the choice outlives the process.
+        let restarted = test_daemon(dir.path());
+        match restarted
+            .dispatch(Op::ListAudioDevices)
+            .await
+            .expect("list")
+        {
+            Reply::AudioDevices {
+                capture_device,
+                playback_device,
+                ..
+            } => {
+                assert_eq!(capture_device, "plughw:1,0");
+                assert_eq!(playback_device, "plughw:0,0");
+            }
+            other => panic!("unexpected audio device reply: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_audio_device_choice_is_refused_and_not_saved() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let before = audio_devices::load(dir.path());
+
+        let error = daemon
+            .dispatch(Op::SetAudioDevices {
+                capture_device: String::new(),
+                playback_device: "default".to_string(),
+            })
+            .await
+            .expect_err("an empty device name is invalid");
+        assert!(matches!(error.kind, ovvc_ipc::ErrorKind::InvalidInput));
+        assert_eq!(
+            audio_devices::load(dir.path()),
+            before,
+            "a refused choice was written to the file"
         );
     }
 

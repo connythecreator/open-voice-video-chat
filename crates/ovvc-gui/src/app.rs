@@ -9,14 +9,14 @@ use ovvc_control::SessionId;
 #[cfg(test)]
 use ovvc_core::{Attachment, AuthorId};
 use ovvc_core::{ChannelId, EventId, GuildId};
-use ovvc_ipc::{NetworkOptionsDto, Op};
+use ovvc_ipc::{CAP_AUDIO_DEVICES, NetworkOptionsDto, Op};
 
 use crate::bridge::Bridge;
 #[cfg(test)]
 use crate::state::StagedAttachment;
 use crate::state::{
-    Action, AppState, Message, RequestTag, WizardCommune, WizardStep, address_problem,
-    parse_addresses,
+    Action, AppState, Message, RequestTag, ScreenView, SettingsTab, WizardCommune, WizardStep,
+    address_problem, parse_addresses,
 };
 use crate::theme;
 use crate::ui;
@@ -61,6 +61,8 @@ pub struct App {
     typing_sent: bool,
     was_connected: bool,
     requested_settings: bool,
+    /// Whether this connection has asked for the audio device picker list.
+    requested_audio_devices: bool,
     /// Whether this connection has asked for the direct conversation list.
     requested_direct_messages: bool,
     /// Direct conversations whose unread counts have been asked for once.
@@ -238,6 +240,7 @@ impl App {
             typing_sent: false,
             was_connected: false,
             requested_settings: false,
+            requested_audio_devices: false,
             requested_direct_messages: false,
             dm_unread_polled: HashSet::new(),
             connection_polled_at: None,
@@ -274,6 +277,7 @@ impl App {
             typing_sent: false,
             was_connected: false,
             requested_settings: false,
+            requested_audio_devices: false,
             requested_direct_messages: false,
             dm_unread_polled: HashSet::new(),
             connection_polled_at: None,
@@ -420,6 +424,7 @@ impl App {
         self.requested_guilds = false;
         self.requested_status = false;
         self.requested_settings = false;
+        self.requested_audio_devices = false;
         self.requested_direct_messages = false;
         self.dm_unread_polled.clear();
         self.loaded_guild = None;
@@ -470,6 +475,22 @@ impl App {
             self.state.settings_stale = false;
             self.bridge
                 .send(Op::NotificationSettings, RequestTag::NotificationSettings);
+        }
+        // The device list is only needed by the VoiceVideo tab. Asking when
+        // the tab opens keeps a daemon that never shows it undisturbed, and
+        // the capability check keeps an older daemon from seeing the op.
+        if !self.requested_audio_devices
+            && self.state.screen == ScreenView::Settings
+            && self.state.settings_tab == SettingsTab::VoiceVideo
+            && self
+                .state
+                .capabilities
+                .iter()
+                .any(|name| name == CAP_AUDIO_DEVICES)
+        {
+            self.requested_audio_devices = true;
+            self.bridge
+                .send(Op::ListAudioDevices, RequestTag::AudioDevices);
         }
 
         // Direct conversations are ordinary guilds in the store, but they get
@@ -1321,6 +1342,18 @@ impl App {
                 {
                     self.publish_voice_state(guild_id, channel_id);
                 }
+            }
+            Action::SetAudioDevices {
+                capture_device,
+                playback_device,
+            } => {
+                self.bridge.send(
+                    Op::SetAudioDevices {
+                        capture_device,
+                        playback_device,
+                    },
+                    RequestTag::AudioDevices,
+                );
             }
             Action::SetDisplayName {
                 guild_id,

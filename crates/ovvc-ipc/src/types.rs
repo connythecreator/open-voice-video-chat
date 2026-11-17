@@ -35,9 +35,15 @@ use serde::{Deserialize, Serialize};
 /// the snapshot shape, so a 7.x peer would misdecode after a successful
 /// handshake and the major number is bumped.
 ///
+/// Version 8.1 adds the audio device picker ops (`ListAudioDevices` and
+/// `SetAudioDevices`) and the `Reply::AudioDevices` payload as new variants at
+/// the end of [`Op`] and [`Reply`], so no existing variant index moves. The
+/// `audio-devices` capability lets a frontend check for them before asking,
+/// and the major number stays at 8 because the change is additive.
+///
 /// Compatibility is decided on the major number alone, so an 8.x client and an
 /// 8.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "8.0";
+pub const IPC_PROTOCOL: &str = "8.1";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -103,7 +109,12 @@ pub const IPC_PROTOCOL: &str = "8.0";
 ///    and `codec` fields were removed. Removing a variant shifts the later
 ///    postcard variant indices and removing fields changes the snapshot, so
 ///    the major number is bumped.
-pub const IPC_VERSION: u16 = 19;
+/// 20: protocol 8.1. Audio device picker ops (`ListAudioDevices` and
+///    `SetAudioDevices`) and `Reply::AudioDevices` were appended to [`Op`] and
+///    [`Reply`]. The addition is postcard-compatible, so the major number
+///    stays at 8 and the `audio-devices` capability decides whether an old
+///    daemon is asked.
+pub const IPC_VERSION: u16 = 20;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -151,6 +162,13 @@ pub const CAP_THEME: &str = "theme";
 /// means a new client's `Hello` is still accepted by an older daemon, which
 /// rejects unknown client capability names.
 pub const CAP_CAPABILITIES: &str = "capabilities";
+/// The daemon can list capture and playback devices and switch the live call
+/// between them.
+///
+/// A frontend checks this before sending [`Op::ListAudioDevices`] or
+/// [`Op::SetAudioDevices`], so an older daemon is never asked for an op it
+/// cannot decode.
+pub const CAP_AUDIO_DEVICES: &str = "audio-devices";
 
 /// Everything this build's daemon can serve.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -164,6 +182,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_NOTIFICATIONS,
     CAP_POLICY,
     CAP_CAPABILITIES,
+    CAP_AUDIO_DEVICES,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -399,6 +418,24 @@ pub struct DaemonCapabilities {
     /// Video is a descriptor only: no capture, track, screen-share op or live
     /// codec path exists in this build.
     pub video_descriptor_only: bool,
+}
+
+/// One capture or playback device a picker can offer.
+///
+/// The daemon maps the audio crate's device record into this shape so a
+/// frontend does not depend on the backend or its direction enum.
+/// `input` and `output` are both true for a device that can do either, such as
+/// the ALSA `default` hint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceDto {
+    /// The name stored in the runtime selection and passed to the backend.
+    pub name: String,
+    /// A human-readable description for the picker.
+    pub description: String,
+    /// Whether the device can capture.
+    pub input: bool,
+    /// Whether the device can play back.
+    pub output: bool,
 }
 
 /// A guild's sidebar: categories plus every channel with its kind resolved.
@@ -704,6 +741,17 @@ pub enum Op {
     /// What this daemon build compiled and selected: audio backends,
     /// transports, codecs, features and the video descriptor state.
     Capabilities,
+    /// List the audio devices a picker can offer, together with the devices
+    /// currently selected. Appended after [`Op::Capabilities`] so no existing
+    /// variant index moves; gated by [`CAP_AUDIO_DEVICES`].
+    ListAudioDevices,
+    /// Choose the capture and playback devices. The daemon persists the
+    /// choice and switches every live call to it; the reply is the refreshed
+    /// device list, exactly as [`Op::ListAudioDevices`] would return.
+    SetAudioDevices {
+        capture_device: String,
+        playback_device: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -751,6 +799,14 @@ pub enum Reply {
     Policy(PolicyView),
     /// The runtime capability report; see [`Op::Capabilities`].
     Capabilities(DaemonCapabilities),
+    /// The devices a picker can offer and the current capture and playback
+    /// choices. Both audio device ops return this, so a setter reply also
+    /// refreshes the picker state. Appended after [`Reply::Capabilities`].
+    AudioDevices {
+        devices: Vec<AudioDeviceDto>,
+        capture_device: String,
+        playback_device: String,
+    },
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -1097,8 +1153,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "8.0");
-        assert_eq!(IPC_VERSION, 19);
+        assert_eq!(IPC_PROTOCOL, "8.1");
+        assert_eq!(IPC_VERSION, 20);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(8));
         // A 7.x daemon cannot decode the changed control snapshot shape.
         assert_ne!(protocol_major("7.0"), protocol_major(IPC_PROTOCOL));
@@ -1110,7 +1166,52 @@ mod tests {
         assert_ne!(protocol_major("1.0"), protocol_major(IPC_PROTOCOL));
         // An 8.0 client and an 8.y daemon share a major and keep talking.
         assert_eq!(protocol_major("8.0"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(protocol_major("8.1"), protocol_major(IPC_PROTOCOL));
         assert_eq!(protocol_major("8.3"), protocol_major(IPC_PROTOCOL));
+    }
+
+    #[test]
+    fn the_audio_device_ops_and_reply_roundtrip() {
+        let request = Op::ListAudioDevices;
+        assert_eq!(roundtrip(&request), request);
+
+        let set = Op::SetAudioDevices {
+            capture_device: "plughw:1,0".to_string(),
+            playback_device: "default".to_string(),
+        };
+        assert_eq!(roundtrip(&set), set);
+
+        let reply = Reply::AudioDevices {
+            devices: vec![
+                AudioDeviceDto {
+                    name: "default".to_string(),
+                    description: "Default device".to_string(),
+                    input: true,
+                    output: true,
+                },
+                AudioDeviceDto {
+                    name: "plughw:0,0".to_string(),
+                    description: "Built-in audio".to_string(),
+                    input: false,
+                    output: true,
+                },
+            ],
+            capture_device: "default".to_string(),
+            playback_device: "plughw:0,0".to_string(),
+        };
+        assert_eq!(roundtrip(&reply), reply);
+    }
+
+    #[test]
+    fn the_audio_devices_capability_is_advertised_by_the_daemon() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_AUDIO_DEVICES));
+        let welcome = Welcome::for_daemon("0.1.0", AuthorId([1u8; 32]), "00", None, "/d", "/s");
+        assert!(
+            welcome
+                .capabilities
+                .iter()
+                .any(|name| name == CAP_AUDIO_DEVICES)
+        );
     }
 
     #[test]

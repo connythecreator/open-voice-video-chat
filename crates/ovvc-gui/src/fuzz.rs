@@ -33,8 +33,8 @@ use ovvc_core::{
     Invite, MemberInfo, MemberProfile, NotificationSettings, SignedEvent,
 };
 use ovvc_ipc::{
-    ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, Op, PeerSnapshot,
-    Reply,
+    AudioDeviceDto, ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, Op,
+    PeerSnapshot, Reply,
 };
 
 use crate::app::{App, Backend};
@@ -2504,5 +2504,41 @@ fn finishing_setup_creates_a_commune_and_opens_the_invite() {
             .iter()
             .any(|text| text.contains("this code is the whole invitation")),
         "the invite window did not explain the code: {texts:?}"
+    );
+}
+
+#[test]
+fn the_voice_settings_pickers_show_the_current_devices() {
+    let mut state = AppState::new();
+    state.wizard_done = true;
+    state.screen = ScreenView::Settings;
+    state.settings_tab = SettingsTab::VoiceVideo;
+    state.audio_devices = vec![
+        AudioDeviceDto {
+            name: "plughw:1,0".to_string(),
+            description: "USB microphone".to_string(),
+            input: true,
+            output: false,
+        },
+        AudioDeviceDto {
+            name: "plughw:0,0".to_string(),
+            description: "Built-in speakers".to_string(),
+            input: false,
+            output: true,
+        },
+    ];
+    state.capture_device = "plughw:1,0".to_string();
+    state.playback_device = "plughw:0,0".to_string();
+
+    let mut run = FuzzHarness::with_state(71, state);
+    run.step();
+    let texts = run.visible_texts();
+    assert!(
+        texts.iter().any(|text| text.contains("plughw:1,0")),
+        "the capture picker did not show the current device: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("plughw:0,0")),
+        "the playback picker did not show the current device: {texts:?}"
     );
 }
