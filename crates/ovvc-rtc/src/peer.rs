@@ -638,6 +638,27 @@ async fn drain_output(
                         event_tx,
                     );
                 }
+                Event::PeerStats(peer) => {
+                    if let Ok(mut cache) = shared.stats.lock() {
+                        let rtt = peer.rtt.or_else(|| {
+                            peer.selected_candidate_pair
+                                .and_then(|pair| pair.current_round_trip_time)
+                        });
+                        cache.rtt_ms = rtt
+                            .map(|duration| duration.as_millis() as u32)
+                            .unwrap_or(0);
+                    }
+                }
+                Event::MediaIngressStats(stats) => {
+                    if let Ok(mut cache) = shared.stats.lock() {
+                        cache.bytes_received = stats.bytes;
+                    }
+                }
+                Event::MediaEgressStats(stats) => {
+                    if let Ok(mut cache) = shared.stats.lock() {
+                        cache.bytes_sent = stats.bytes;
+                    }
+                }
                 _ => {}
             },
         }

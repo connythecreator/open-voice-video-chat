@@ -635,6 +635,106 @@ async fn send_audio_to_only_targets_the_listed_peers() {
 }
 
 #[tokio::test]
+async fn stats_reports_connected_peers_and_bytes() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([10; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    let packet = MediaPacket::new(
+        MediaKind::Audio,
+        call_id,
+        low,
+        1,
+        1_000,
+        b"stats frame".to_vec(),
+    )
+    .expect("packet");
+    low_manager.send_audio(&packet).await.expect("send");
+    assert!(
+        wait_for_media(&mut high_rx).await.is_some(),
+        "the frame must arrive before stats are checked"
+    );
+
+    // The driver emits a stats snapshot once per second.
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+
+    let high_stats = high_manager.stats().await;
+    let high_peer = high_stats
+        .peers
+        .iter()
+        .find(|peer| peer.author == low)
+        .expect("high peer stats");
+    assert_eq!(high_peer.state, "connected");
+    assert!(high_peer.bytes_received > 0, "{high_peer:?}");
+
+    let low_stats = low_manager.stats().await;
+    let low_peer = low_stats
+        .peers
+        .iter()
+        .find(|peer| peer.author == high)
+        .expect("low peer stats");
+    assert!(low_peer.bytes_sent > 0, "{low_peer:?}");
+}
+
+#[tokio::test]
+async fn relayed_is_false_for_host_candidates() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([10; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    let stats = low_manager.stats().await;
+    assert!(stats.peers.iter().all(|peer| !peer.relayed));
+}
+
+#[tokio::test]
+async fn stats_after_close_is_empty() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([10; 16]));
+    let (tx, _rx) = mpsc::channel(64);
+    let mut manager = manager(low, call_id, test_config(), tx);
+
+    manager.ensure_peer(high).await.expect("peer");
+    manager.close().await;
+
+    assert!(manager.stats().await.peers.is_empty());
+}
+
+#[tokio::test]
 async fn a_candidate_before_the_description_is_buffered_and_applied() {
     let low = author(1);
     let high = author(2);
