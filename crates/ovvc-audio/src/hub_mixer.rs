@@ -86,7 +86,7 @@ use std::collections::BTreeMap;
 use ovvc_core::AuthorId;
 use ovvc_media::MediaError;
 use ovvc_media::jitter::{JitterBuffer, PushOutcome};
-use ovvc_media::packet::MAX_MEDIA_PAYLOAD;
+use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::pipeline::MAX_SOURCES;
 
 use crate::backend::EngineConfig;
@@ -104,7 +104,7 @@ pub enum ReceiveOutcome {
     Late,
     /// The source's jitter buffer is full.
     BufferFull,
-    /// The payload is above [`MAX_MEDIA_PAYLOAD`].
+    /// The payload is above [`MAX_MEDIA_PLAINTEXT_BYTES`].
     TooLarge,
     /// There are already [`MAX_SOURCES`] sources in the call.
     OverCapacity,
@@ -363,7 +363,7 @@ impl HubMixer {
         seq: u16,
         payload: Vec<u8>,
     ) -> Result<ReceiveOutcome> {
-        if payload.len() > MAX_MEDIA_PAYLOAD {
+        if payload.len() > MAX_MEDIA_PLAINTEXT_BYTES {
             self.rejected = self.rejected.saturating_add(1);
             return Ok(ReceiveOutcome::TooLarge);
         }
@@ -992,7 +992,7 @@ mod tests {
         let mut mixer = mixer();
         assert_eq!(
             mixer
-                .receive(LEAF_A, 0, vec![0u8; MAX_MEDIA_PAYLOAD + 1])
+                .receive(LEAF_A, 0, vec![0u8; MAX_MEDIA_PLAINTEXT_BYTES + 1])
                 .expect("oversized is not fatal"),
             ReceiveOutcome::TooLarge
         );

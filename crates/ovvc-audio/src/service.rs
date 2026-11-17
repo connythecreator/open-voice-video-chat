@@ -593,7 +593,7 @@ mod tests {
                 author: REMOTE,
                 seq: 0,
                 timestamp_ms: 0,
-                payload: vec![0u8; ovvc_media::MAX_MEDIA_PAYLOAD + 1],
+                payload: vec![0u8; ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES + 1],
             }))
             .expect("send oversized");
 

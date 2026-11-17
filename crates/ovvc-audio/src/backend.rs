@@ -7,7 +7,7 @@
 
 use ovvc_media::MediaError;
 use ovvc_media::loopback::{AudioSink, AudioSource, NullSink, SyntheticSource};
-use ovvc_media::packet::MAX_MEDIA_PAYLOAD;
+use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::pipeline::{AudioNodeKind, AudioPipeline, PipelineRole};
 
 use crate::error::{AudioError, Result};
@@ -59,10 +59,11 @@ impl EngineConfig {
                 self.sample_rate
             )));
         }
-        if !matches!(self.frame_ms, 10 | 20 | 40) {
+        if !ovvc_media::SUPPORTED_FRAME_MS.contains(&self.frame_ms) {
             return Err(AudioError::Config(format!(
-                "unsupported frame size {} ms, expected 10, 20 or 40",
-                self.frame_ms
+                "unsupported frame size {} ms, expected one of {:?}",
+                self.frame_ms,
+                ovvc_media::SUPPORTED_FRAME_MS
             )));
         }
         if self.channels != 1 {
@@ -79,10 +80,10 @@ impl EngineConfig {
         // A media packet holds at most 1200 bytes, which is 9600 bits. Since
         // bitrate_kbps is bits per millisecond, the frame length must stay
         // below that or Opus will produce packets the transport cannot carry.
-        let max_bitrate_kbps = (MAX_MEDIA_PAYLOAD * 8) / usize::from(self.frame_ms);
+        let max_bitrate_kbps = (MAX_MEDIA_PLAINTEXT_BYTES * 8) / usize::from(self.frame_ms);
         if usize::from(self.bitrate_kbps) > max_bitrate_kbps {
             return Err(AudioError::Config(format!(
-                "{} kbps at {} ms can exceed the {MAX_MEDIA_PAYLOAD}-byte media payload \
+                "{} kbps at {} ms can exceed the {MAX_MEDIA_PLAINTEXT_BYTES}-byte media payload \
                  (at most {max_bitrate_kbps} kbps)",
                 self.bitrate_kbps, self.frame_ms
             )));

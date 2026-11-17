@@ -22,7 +22,8 @@ use ovvc_media::MediaError;
 use ovvc_media::call::CallId;
 use ovvc_media::jitter::{JitterBuffer, JitterStats};
 use ovvc_media::level::SpeakingDetector;
-use ovvc_media::packet::{MAX_MEDIA_PAYLOAD, MediaKind, MediaPacket};
+use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
+use ovvc_media::packet::{MediaKind, MediaPacket};
 use ovvc_media::pipeline::MAX_SOURCES;
 
 use crate::backend::{AudioBackend, BackendStats, EngineConfig, pipeline_gain};
@@ -371,7 +372,7 @@ impl AudioEngine {
     /// Put one received packet into its author's jitter buffer.
     ///
     /// A packet for a different call, a non-audio media kind, or a payload
-    /// above [`MAX_MEDIA_PAYLOAD`] is dropped and counted in
+    /// above [`MAX_MEDIA_PLAINTEXT_BYTES`] is dropped and counted in
     /// [`EngineStats::bad_packets`]. That input comes from the network, so it
     /// must not stop the audio service; only a backend or codec failure does.
     /// The first packet from an author creates that peer's decoder and jitter
@@ -382,7 +383,7 @@ impl AudioEngine {
     pub fn receive(&mut self, packet: &MediaPacket) -> Result<()> {
         if packet.kind != MediaKind::Audio
             || packet.call_id != self.call_id
-            || packet.payload.len() > MAX_MEDIA_PAYLOAD
+            || packet.payload.len() > MAX_MEDIA_PLAINTEXT_BYTES
         {
             self.bad_packets = self.bad_packets.saturating_add(1);
             return Ok(());
@@ -670,7 +671,7 @@ mod tests {
             author: AUTHOR,
             seq: 0,
             timestamp_ms: 0,
-            payload: vec![0u8; MAX_MEDIA_PAYLOAD + 1],
+            payload: vec![0u8; MAX_MEDIA_PLAINTEXT_BYTES + 1],
         };
         engine
             .receive(&oversized)

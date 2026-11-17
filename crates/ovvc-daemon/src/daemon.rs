@@ -1034,7 +1034,7 @@ impl Daemon {
             let mut keyring =
                 MediaKeyring::generate(self.client.author_id(), CallId::for_channel(channel_id));
             if force_rotate {
-                keyring.rotate();
+                keyring.adopt_hub(hub, 2).ok();
             }
             let keyring = Arc::new(RwLock::new(keyring));
             crypto.insert(
@@ -1066,9 +1066,10 @@ impl Daemon {
             let mut keys = entry.keyring.write().ok()?;
             if hub_changed || force_rotate {
                 let next = keys.epoch().max(announced_epoch).saturating_add(1).max(1);
-                keys.rotate_to(next).ok()?;
+                keys.adopt_hub(hub, next).ok()?;
             } else {
-                keys.rotate();
+                let next = keys.epoch().saturating_add(1).max(1);
+                keys.adopt_hub(hub, next).ok()?;
             }
             drop(keys);
             entry.roster = roster;
@@ -1242,7 +1243,7 @@ impl Daemon {
         // Only a key peer for this member's side of the topology may install a
         // cipher. In a star a leaf accepts the hub's key and nothing else, so
         // a leaf-to-leaf key can never be created even if both leaves publish.
-        let key_topology = KeyTopology::for_call_with_hub(&call.topology, call.hub_policy);
+        let key_topology = KeyTopology::for_call_with_hub(call.topology.hub(), call.hub_policy);
         if !key_topology.includes(local_author, frame.from, &members) {
             return;
         }
@@ -1278,7 +1279,7 @@ impl Daemon {
                 epoch,
                 entry.aligned,
                 entry.advances_since_rotation,
-            ) && keys.rotate_to(target).is_ok()
+            ) && keys.adopt_hub(call.hub, target).is_ok()
             {
                 advanced = true;
                 entry.aligned = true;
@@ -1437,14 +1438,10 @@ impl Daemon {
             self.client.author_id(),
             CallId::for_channel(channel_id),
             config,
+            keyring,
             tx,
         ) {
-            Ok(mut manager) => {
-                // Attach the call's shared keyring before any peer connection
-                // exists, so every track reader and sender sees the same keys.
-                manager.set_keyring(keyring);
-                manager
-            }
+            Ok(manager) => manager,
             Err(error) => {
                 self.report(
                     ErrorClass::Operational,
@@ -1676,7 +1673,7 @@ impl Daemon {
                 hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
             };
             match voice_call(&snapshot, channel_id) {
-                Some(call) => KeyTopology::for_call_with_hub(&call.topology, call.hub_policy)
+                Some(call) => KeyTopology::for_call_with_hub(call.topology.hub(), call.hub_policy)
                     .peers_for(local_author, &members),
                 None => roster
                     .iter()
@@ -4494,6 +4491,10 @@ mod tests {
             daemon.client.author_id(),
             CallId::for_channel(channel_id),
             ovvc_rtc::RtcConfig::default(),
+            Arc::new(RwLock::new(MediaKeyring::generate(
+                daemon.client.author_id(),
+                CallId::for_channel(channel_id),
+            ))),
             tx,
         )
         .expect("RTC manager");
@@ -4841,7 +4842,7 @@ mod tests {
         let call_id = CallId::for_channel(channel_id);
         let mut peer_keys = MediaKeyring::generate(peer, call_id);
         peer_keys
-            .rotate_to(epoch)
+            .adopt_hub(None, epoch)
             .expect("peer aligns to the epoch");
         peer_keys
             .install_peer(local, epoch, daemon_public)

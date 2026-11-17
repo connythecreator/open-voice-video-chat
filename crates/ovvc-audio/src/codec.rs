@@ -20,7 +20,7 @@
 use audiopus::coder::{Decoder, Encoder, GenericCtl};
 use audiopus::{Application, Bitrate, Channels, MutSignals, SampleRate};
 use ovvc_media::loopback::FrameCodec;
-use ovvc_media::packet::MAX_MEDIA_PAYLOAD;
+use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::{MediaError, Result as MediaResult};
 
 use crate::error::{AudioError, Result};
@@ -32,7 +32,7 @@ const SAMPLES_PER_MS: usize = 48;
 const MAX_DECODE_SAMPLES: usize = SAMPLES_PER_MS * 120;
 
 /// Opus packets are at most a few hundred bytes at voice bitrates. The buffer
-/// is deliberately larger than [`MAX_MEDIA_PAYLOAD`] so an unexpectedly large
+/// is deliberately larger than [`MAX_MEDIA_PLAINTEXT_BYTES`] so an unexpectedly large
 /// packet is reported as a codec error instead of a truncated encode.
 const MAX_ENCODED_BYTES: usize = 4_000;
 
@@ -126,9 +126,10 @@ fn validate_settings(sample_rate: u32, frame_ms: u16) -> Result<()> {
             "Opus supports 48 kHz only, got {sample_rate} Hz"
         )));
     }
-    if !matches!(frame_ms, 10 | 20 | 40) {
+    if !ovvc_media::SUPPORTED_FRAME_MS.contains(&frame_ms) {
         return Err(AudioError::Config(format!(
-            "unsupported Opus frame size {frame_ms} ms, expected 10, 20 or 40"
+            "unsupported Opus frame size {frame_ms} ms, expected one of {:?}",
+            ovvc_media::SUPPORTED_FRAME_MS
         )));
     }
     Ok(())
@@ -156,11 +157,11 @@ impl OpusEncoder {
         }
         // 1200 bytes is 9600 bits, so the packets fit only while
         // bitrate_kbps (bits per millisecond) times frame_ms is below that.
-        let max_bitrate_kbps = (MAX_MEDIA_PAYLOAD * 8) / usize::from(frame_ms);
+        let max_bitrate_kbps = (MAX_MEDIA_PLAINTEXT_BYTES * 8) / usize::from(frame_ms);
         if usize::from(bitrate_kbps) > max_bitrate_kbps {
             return Err(AudioError::Config(format!(
                 "{bitrate_kbps} kbps at {frame_ms} ms can exceed the \
-                 {MAX_MEDIA_PAYLOAD}-byte media payload (at most {max_bitrate_kbps} kbps)"
+                 {MAX_MEDIA_PLAINTEXT_BYTES}-byte media payload (at most {max_bitrate_kbps} kbps)"
             )));
         }
 
@@ -204,9 +205,9 @@ impl OpusEncoder {
                 "Opus produced an empty packet".to_string(),
             ));
         }
-        if written > MAX_MEDIA_PAYLOAD {
+        if written > MAX_MEDIA_PLAINTEXT_BYTES {
             return Err(AudioError::Codec(format!(
-                "encoded packet is {written} bytes, above the {MAX_MEDIA_PAYLOAD}-byte media limit"
+                "encoded packet is {written} bytes, above the {MAX_MEDIA_PLAINTEXT_BYTES}-byte media limit"
             )));
         }
 
@@ -319,7 +320,7 @@ mod tests {
         let input = sine(20, 1_000.0);
         let payload = codec.encode(&input).expect("encode");
         assert!(!payload.is_empty());
-        assert!(payload.len() <= MAX_MEDIA_PAYLOAD);
+        assert!(payload.len() <= MAX_MEDIA_PLAINTEXT_BYTES);
 
         let output = codec.decode(&payload).expect("decode");
         assert_eq!(output.len(), input.len());

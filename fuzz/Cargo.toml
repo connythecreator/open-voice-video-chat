@@ -14,7 +14,7 @@ ovvc-audio = { path = "../crates/ovvc-audio" }
 ovvc-core = { path = "../crates/ovvc-core" }
 ovvc-gui = { path = "../crates/ovvc-gui", default-features = false, features = ["ui"] }
 ovvc-ipc = { path = "../crates/ovvc-ipc" }
-ovvc-media = { path = "../crates/ovvc-media" }
+ovvc-media = { path = "../crates/ovvc-media", features = ["fuzz"] }
 ovvc-net = { path = "../crates/ovvc-net" }
 ovvc-store = { path = "../crates/ovvc-store" }
 tempfile = "3"
