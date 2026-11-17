@@ -12,6 +12,7 @@ use ovvc_core::{ChannelId, EventId, GuildId};
 use ovvc_ipc::{NetworkOptionsDto, Op};
 
 use crate::bridge::Bridge;
+use crate::startup::{Plugins, Progress, Startup, StartupAction};
 #[cfg(test)]
 use crate::state::StagedAttachment;
 use crate::state::{
@@ -87,6 +88,15 @@ pub struct App {
     /// Whether the local push-to-talk key is held, so a transition can be
     /// sent once instead of every frame.
     ptt_held: bool,
+    /// The startup gate that owns the small load surface before the main
+    /// window is allowed to draw.
+    startup: Startup,
+    /// Whether the viewport has already been resized from the load surface to
+    /// the main window.
+    startup_transitioned: bool,
+    /// The load surface size last requested from the compositor, so a phase or
+    /// details change resizes once rather than every frame.
+    startup_size: [f32; 2],
     screenshot: Option<Screenshot>,
 }
 
@@ -199,6 +209,7 @@ impl App {
         context: &eframe::CreationContext<'_>,
         socket: PathBuf,
         client_config: Option<ovvc_config::ClientConfig>,
+        startup: Startup,
     ) -> Self {
         // The palette is shared with the terminal frontend. The layered
         // `client.theme_file` and `client.theme` win, and otherwise
@@ -223,6 +234,7 @@ impl App {
             let _ = socket;
             Box::new(SilentBackend) as Box<dyn Backend>
         };
+        let startup_transitioned = startup.is_open();
         Self {
             state,
             bridge,
@@ -249,6 +261,9 @@ impl App {
             first_run_connect_sent: false,
             first_run_invite_sent: false,
             ptt_held: false,
+            startup,
+            startup_transitioned,
+            startup_size: [380.0, 244.0],
             screenshot: None,
         }
     }
@@ -285,6 +300,9 @@ impl App {
             first_run_connect_sent: false,
             first_run_invite_sent: false,
             ptt_held: false,
+            startup: Startup::disabled(),
+            startup_transitioned: true,
+            startup_size: [380.0, 244.0],
             screenshot: None,
         }
     }
@@ -305,7 +323,12 @@ impl App {
     }
 
     fn frame(&mut self, root: &mut egui::Ui) {
+        let now = Instant::now();
         for message in self.bridge.poll() {
+            // The gate sees the reply before the view does, so a failed
+            // startup request can stop the surface even when the view would
+            // simply show an empty state.
+            self.startup.observe(&message, now);
             match message {
                 // A dropped event means the view may have missed a message or
                 // a control change, so ask for both again rather than leaving
@@ -324,6 +347,33 @@ impl App {
         }
         self.was_connected = self.state.connected;
 
+        self.startup.tick(
+            Progress {
+                connected: self.state.connected,
+                selected_guild: self.state.selected_guild,
+                channel_count: self.state.channels.len(),
+            },
+            now,
+        );
+
+        if !self.startup.is_open() {
+            self.draw_startup(root, now);
+            // The daemon still has to be asked for the data the gate is
+            // waiting on, so the request pass runs while the load surface is
+            // up and the main UI is not drawn.
+            self.sync_requests();
+            return;
+        }
+
+        if !self.startup_transitioned {
+            self.startup_transitioned = true;
+            let ctx = root.ctx();
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(760.0, 480.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1180.0, 760.0)));
+        }
+
         self.expire_notice();
         self.sync_push_to_talk(root.ctx());
 
@@ -337,6 +387,47 @@ impl App {
         // call site. Order between drawing and requesting no longer matters.
         self.sync_requests();
         self.sync_typing();
+    }
+
+    /// Draw the borderless load surface and apply its actions. The surface
+    /// owns its own viewport size, so opening the details log or changing to
+    /// the failure phase resizes the window without a second window.
+    fn draw_startup(&mut self, root: &mut egui::Ui, now: Instant) {
+        let size = self.startup.desired_size(now);
+        if size != self.startup_size {
+            self.startup_size = size;
+            root.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                egui::vec2(size[0], size[1]),
+            ));
+        }
+        let mut actions = Vec::new();
+        crate::startup_ui::draw(root, &mut self.startup, &self.state, &mut actions, now);
+        for action in actions {
+            self.handle_startup_action(action, root.ctx(), now);
+        }
+    }
+
+    fn handle_startup_action(
+        &mut self,
+        action: StartupAction,
+        ctx: &egui::Context,
+        now: Instant,
+    ) {
+        match action {
+            StartupAction::ToggleDetails => self.startup.toggle_details(),
+            StartupAction::CopyLog => ctx.copy_text(self.startup.log_text()),
+            StartupAction::Retry => {
+                self.startup.retry(self.startup.plugins(), now);
+                self.reset_requests();
+                self.state.members_stale = true;
+                self.state.direct_messages_stale = true;
+            }
+            StartupAction::OpenOffline => {
+                let _ = self.startup.open_offline(now);
+            }
+            StartupAction::Cancel => self.startup.cancel(now),
+            StartupAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
     }
 
     /// Forget what has been requested so the next request pass reloads the

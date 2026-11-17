@@ -10,6 +10,7 @@ mod main {
     use eframe::egui;
     use ovvc_config::Config;
     use ovvc_gui::app::App;
+    use ovvc_gui::startup::{Plugins, Startup};
     use ovvc_ipc::{default_data_dir, default_socket_path, read_daemon_info};
 
     #[derive(Debug, Parser)]
@@ -71,6 +72,9 @@ mod main {
         let loaded = load_effective_config(&args)?;
         let config = loaded.config;
         let client_config = Some(config.client.clone());
+        let plugin_policy = Plugins {
+            allowed: config.plugins.allowed.len(),
+        };
         let data_dir = resolve_data_dir(&config)?;
         let socket = resolve_socket(&config, &data_dir);
 
@@ -89,21 +93,40 @@ mod main {
             );
         }
 
-        let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
+        let screenshot = args.screenshot;
+        // The load surface is a small borderless window. Screenshot mode is a
+        // verification path for the main window, so it skips the gate and
+        // opens at the real size.
+        let loading_window = screenshot.is_none();
+        let viewport = if loading_window {
+            egui::ViewportBuilder::default()
+                .with_title("ovvc")
+                .with_inner_size([380.0, 244.0])
+                .with_min_inner_size([380.0, 244.0])
+                .with_resizable(false)
+                .with_decorations(false)
+        } else {
+            egui::ViewportBuilder::default()
                 .with_title("ovvc")
                 .with_inner_size([1180.0, 760.0])
-                .with_min_inner_size([760.0, 480.0]),
+                .with_min_inner_size([760.0, 480.0])
+        };
+        let options = eframe::NativeOptions {
+            viewport,
             renderer: eframe::Renderer::Wgpu,
             ..Default::default()
         };
         let socket_for_app = socket.clone();
-        let screenshot = args.screenshot;
+        let startup = if screenshot.is_some() {
+            Startup::disabled()
+        } else {
+            Startup::new(plugin_policy, Instant::now())
+        };
         eframe::run_native(
             "ovvc",
             options,
             Box::new(move |context| {
-                let mut app = App::new(context, socket_for_app, client_config);
+                let mut app = App::new(context, socket_for_app, client_config, startup);
                 if let Some(path) = screenshot {
                     app.screenshot_to(path);
                 }
