@@ -649,7 +649,7 @@ impl ControlSession {
         // A member that has been silent for two lease windows is shown
         // offline, but stays in the roster: presence is ephemeral, membership
         // is durable and comes from the signed log.
-        let stale_after = now_ms.saturating_sub(2 * self.election.config().lease_ms);
+        let stale_after = now_ms.saturating_sub(self.election.config().presence_ttl_ms());
         for member in self.roster.values_mut() {
             if member.presence != PresenceStatus::Offline
                 && member.last_seen_ms > 0

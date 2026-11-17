@@ -2171,15 +2171,14 @@ const MAX_PRESENCE_HOLD_SECS: u64 = 3600;
 /// How long a presence frame stays visible without a refresh.
 ///
 /// `ControlSession::expire` marks a member offline after two election lease
-/// windows, and `ElectionConfig::default()` sets `lease_ms` to 3000, so the
-/// expiry is 6000 ms. `ovvc-control` does not export the resulting expiry, so
-/// this literal mirrors the source; a shared constant would remove the copy.
-const PRESENCE_EXPIRY: std::time::Duration = std::time::Duration::from_secs(6);
+/// windows, and control exports that default expiry.
+const PRESENCE_EXPIRY: std::time::Duration =
+    std::time::Duration::from_millis(ovvc_control::DEFAULT_PRESENCE_TTL_MS);
 
 /// Refresh at half the expiry, so one lost refresh does not let the frame
 /// lapse before the next one lands.
 const PRESENCE_REFRESH_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(PRESENCE_EXPIRY.as_secs() / 2);
+    std::time::Duration::from_millis(ovvc_control::DEFAULT_PRESENCE_TTL_MS / 2);
 
 /// Run one `ovvc voice` subcommand against the daemon.
 fn voice_command(session: &Session, guild: &str, command: VoiceCommand) -> Result<()> {

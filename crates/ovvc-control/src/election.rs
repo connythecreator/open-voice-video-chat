@@ -285,6 +285,12 @@ impl Candidate {
     }
 }
 
+/// The default election lease, and the presence expiry it implies.
+pub const DEFAULT_LEASE_MS: u64 = 3000;
+/// A presence stamp stays visible for two lease windows. Frontends that
+/// refresh a held presence use this rather than copying the value.
+pub const DEFAULT_PRESENCE_TTL_MS: u64 = 2 * DEFAULT_LEASE_MS;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElectionConfig {
     /// How long a master's claim is believed without a heartbeat.
@@ -329,10 +335,17 @@ pub struct ElectionConfig {
     pub health_sustain_ms: u64,
 }
 
+impl ElectionConfig {
+    /// How long a presence stamp stays visible, derived from this lease.
+    pub const fn presence_ttl_ms(&self) -> u64 {
+        2 * self.lease_ms
+    }
+}
+
 impl Default for ElectionConfig {
     fn default() -> Self {
         Self {
-            lease_ms: 3000,
+            lease_ms: DEFAULT_LEASE_MS,
             heartbeat_ms: 500,
             preemption_dampen_ms: 5000,
             takeover_grace_ms: 500,
@@ -1111,6 +1124,14 @@ impl Election {
 mod tests {
     use super::*;
     use ovvc_core::GuildId;
+
+    #[test]
+    fn the_presence_ttl_matches_the_default_lease() {
+        assert_eq!(
+            ElectionConfig::default().presence_ttl_ms(),
+            DEFAULT_PRESENCE_TTL_MS
+        );
+    }
 
     fn election() -> Election {
         let guild = GuildId([1; 32]);

@@ -57,7 +57,10 @@ pub mod frame;
 pub mod replay;
 pub mod session;
 
-pub use election::{Candidate, Election, ElectionConfig, ElectionView, Priority};
+pub use election::{
+    Candidate, DEFAULT_LEASE_MS, DEFAULT_PRESENCE_TTL_MS, Election, ElectionConfig, ElectionView,
+    Priority,
+};
 pub use error::{ControlError, Result};
 pub use frame::{
     CONTROL_VERSION, Capabilities, CodecDecision, ControlFrame, ControlKind, MAX_CANDIDATE_BYTES,
