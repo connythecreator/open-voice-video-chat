@@ -47,6 +47,7 @@ use webrtc::rtp_transceiver::RtpSender;
 use crate::candidates::{validate_remote_candidate, validate_remote_sdp};
 use crate::config::RtcConfig;
 use crate::error::{Result, RtcError};
+use crate::peer::MediaCrypto;
 use crate::signal::RtcSignal;
 
 /// Audio is always 48 kHz in the codec the default MediaEngine registers.
@@ -186,15 +187,6 @@ impl PeerShared {
             .map(|state| *state)
             .unwrap_or(RTCPeerConnectionState::Unspecified)
     }
-}
-
-/// The end-to-end media encryption state shared by a manager and every peer
-/// connection it builds.
-#[derive(Clone)]
-struct MediaCrypto {
-    keys: Arc<RwLock<MediaKeyring>>,
-    /// Call-wide count of frames dropped for decryption failure.
-    decrypt_errors: Arc<AtomicU64>,
 }
 
 /// Everything one remote author needs.

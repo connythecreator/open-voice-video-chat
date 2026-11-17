@@ -1,0 +1,660 @@
+//! One str0m peer driver per remote author.
+//!
+//! The driver is the only owner of the `str0m::Rtc` instance and its UDP
+//! socket. The manager talks to it through a command channel and reads the
+//! shared state and counters. Keeping the sans-IO loop in one task is what
+//! makes the single-mutation invariant in str0m easy to hold.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use ovvc_core::{AuthorId, CallId};
+use ovvc_crypto::MediaKeyring;
+use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::media::{Direction, MediaKind};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc::{self, Sender};
+use tokio::sync::oneshot;
+
+use crate::candidates::{local_host_addresses, remote_candidate};
+use crate::config::RtcConfig;
+use crate::error::{Result, RtcError};
+use crate::manager::{RtcEvent, RtcPeerStats};
+use crate::signal::RtcSignal;
+
+/// Bound on candidates buffered before the remote description is applied.
+const MAX_PENDING_CANDIDATES: usize = 32;
+
+/// What the driver reports about one peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerState {
+    New,
+    Checking,
+    Connected,
+    Disconnected,
+    Failed,
+    Closed,
+}
+
+impl PeerState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Checking => "connecting",
+            Self::Connected => "connected",
+            Self::Disconnected => "disconnected",
+            Self::Failed => "failed",
+            Self::Closed => "closed",
+        }
+    }
+
+    fn from_ice(state: IceConnectionState) -> Self {
+        match state {
+            IceConnectionState::New => Self::New,
+            IceConnectionState::Checking => Self::Checking,
+            IceConnectionState::Connected | IceConnectionState::Completed => Self::Connected,
+            IceConnectionState::Disconnected => Self::Disconnected,
+        }
+    }
+}
+
+/// Caller commands for one peer driver.
+pub(crate) enum PeerCommand {
+    CreateOffer,
+    ApplyOffer(SdpOffer),
+    ApplyAnswer(SdpAnswer),
+    AddCandidate(Candidate),
+    WriteMedia {
+        payload: Vec<u8>,
+        frame_ms: u16,
+    },
+    Stats(oneshot::Sender<RtcPeerStats>),
+    Close(oneshot::Sender<()>),
+}
+
+/// The crypto context shared by a manager and its peer drivers.
+#[derive(Clone)]
+pub(crate) struct MediaCrypto {
+    pub(crate) keys: Arc<RwLock<MediaKeyring>>,
+    pub(crate) decrypt_errors: Arc<AtomicU64>,
+}
+
+impl MediaCrypto {
+    pub(crate) fn new(
+        keys: Arc<RwLock<MediaKeyring>>,
+        decrypt_errors: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            keys,
+            decrypt_errors,
+        }
+    }
+}
+
+/// Counters and state shared with the manager.
+pub(crate) struct PeerShared {
+    state: Mutex<PeerState>,
+    failed: AtomicBool,
+    decrypt_errors: Arc<AtomicU64>,
+    last_wire_payload: Mutex<Option<Vec<u8>>>,
+    stats: Mutex<PeerStatsCache>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PeerStatsCache {
+    rtt_ms: u32,
+    packets_lost: i64,
+    bytes_sent: u64,
+    bytes_received: u64,
+}
+
+impl PeerShared {
+    fn new(decrypt_errors: Arc<AtomicU64>) -> Self {
+        Self {
+            state: Mutex::new(PeerState::New),
+            failed: AtomicBool::new(false),
+            decrypt_errors,
+            last_wire_payload: Mutex::new(None),
+            stats: Mutex::new(PeerStatsCache::default()),
+        }
+    }
+
+    pub(crate) fn state(&self) -> PeerState {
+        self.state
+            .lock()
+            .map(|state| *state)
+            .unwrap_or(PeerState::Failed)
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn last_wire_payload(&self) -> Option<Vec<u8>> {
+        self.last_wire_payload
+            .lock()
+            .ok()
+            .and_then(|last| last.clone())
+    }
+
+    fn set_state(&self, state: PeerState) {
+        if let Ok(mut current) = self.state.lock() {
+            *current = state;
+        }
+    }
+
+    fn mark_failed(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+        self.set_state(PeerState::Failed);
+    }
+
+    fn stats(&self, author: AuthorId) -> RtcPeerStats {
+        let cache = self
+            .stats
+            .lock()
+            .map(|stats| stats.clone())
+            .unwrap_or_default();
+        RtcPeerStats {
+            author,
+            state: self.state().as_str().to_string(),
+            rtt_ms: cache.rtt_ms,
+            packets_lost: cache.packets_lost,
+            relayed: false,
+            bytes_sent: cache.bytes_sent,
+            bytes_received: cache.bytes_received,
+            e2ee: false,
+            key_epoch: None,
+            decrypt_errors: self.decrypt_errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The manager's handle for one driver.
+#[derive(Clone)]
+pub(crate) struct PeerHandle {
+    tx: mpsc::Sender<PeerCommand>,
+    shared: Arc<PeerShared>,
+}
+
+impl PeerHandle {
+    pub(crate) fn state(&self) -> PeerState {
+        self.shared.state()
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.shared.failed()
+    }
+
+    pub(crate) fn last_wire_payload(&self) -> Option<Vec<u8>> {
+        self.shared.last_wire_payload()
+    }
+
+    pub(crate) async fn create_offer(&self) -> Result<()> {
+        self.send(PeerCommand::CreateOffer).await
+    }
+
+    pub(crate) async fn apply_offer(&self, offer: SdpOffer) -> Result<()> {
+        self.send(PeerCommand::ApplyOffer(offer)).await
+    }
+
+    pub(crate) async fn apply_answer(&self, answer: SdpAnswer) -> Result<()> {
+        self.send(PeerCommand::ApplyAnswer(answer)).await
+    }
+
+    pub(crate) async fn add_candidate(&self, candidate: Candidate) -> Result<()> {
+        self.send(PeerCommand::AddCandidate(candidate)).await
+    }
+
+    pub(crate) async fn write_media(&self, _payload: Vec<u8>, _frame_ms: u16) -> Result<()> {
+        Err(RtcError::WebRtc(
+            "media writing is not wired into the str0m driver yet".to_string(),
+        ))
+    }
+
+    pub(crate) async fn stats(&self) -> Result<RtcPeerStats> {
+        let (tx, rx) = oneshot::channel();
+        self.send(PeerCommand::Stats(tx)).await?;
+        rx.await
+            .map_err(|_| RtcError::WebRtc("peer driver stopped before answering stats".to_string()))
+    }
+
+    pub(crate) async fn close(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.send(PeerCommand::Close(tx)).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+
+    async fn send(&self, command: PeerCommand) -> Result<()> {
+        self.tx
+            .send(command)
+            .await
+            .map_err(|_| RtcError::WebRtc("peer driver is closed".to_string()))
+    }
+}
+
+/// Build and start one peer driver.
+pub(crate) async fn spawn_peer(
+    local: AuthorId,
+    remote: AuthorId,
+    call_id: CallId,
+    config: &RtcConfig,
+    event_tx: Sender<RtcEvent>,
+    crypto: MediaCrypto,
+) -> Result<PeerHandle> {
+    str0m::crypto::from_feature_flags().install_process_default();
+
+    let mut rtc = Rtc::builder()
+        .set_stats_interval(Some(Duration::from_secs(1)))
+        .build(Instant::now());
+
+    let mut sockets: Vec<(SocketAddr, Arc<UdpSocket>)> = Vec::new();
+    let addresses = local_host_addresses(config)?
+        .into_iter()
+        .filter(IpAddr::is_ipv4);
+    for address in addresses {
+        let Ok(socket) = UdpSocket::bind(SocketAddr::new(address, 0)).await else {
+            continue;
+        };
+        let Ok(local_addr) = socket.local_addr() else {
+            continue;
+        };
+        let candidate = Candidate::host(local_addr, "udp")
+            .map_err(|err| RtcError::WebRtc(format!("local candidate: {err}")))?;
+        if let Some(added) = rtc.add_local_candidate(candidate) {
+            let signal = RtcSignal::Candidate {
+                candidate: added.to_sdp_string(),
+                mid: None,
+            };
+            let _ = event_tx
+                .send(RtcEvent::Signal { to: remote, signal })
+                .await;
+        }
+        sockets.push((local_addr, Arc::new(socket)));
+    }
+
+    if sockets.is_empty() {
+        return Err(RtcError::WebRtc(
+            "no IPv4 interface address could be bound for a local candidate".to_string(),
+        ));
+    }
+
+    let (input_tx, input_rx) = mpsc::channel(64);
+    let mut readers = Vec::new();
+    for (_, socket) in &sockets {
+        let socket = Arc::clone(socket);
+        let input_tx = input_tx.clone();
+        readers.push(tokio::spawn(async move {
+            let mut buf = [0u8; 2000];
+            loop {
+                match socket.recv_from(&mut buf).await {
+                    Ok((n, source)) => {
+                        let Ok(destination) = socket.local_addr() else {
+                            break;
+                        };
+                        let inbound = Inbound {
+                            source,
+                            destination,
+                            contents: buf[..n].to_vec(),
+                        };
+                        if input_tx.send(inbound).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }));
+    }
+    drop(input_tx);
+
+    let shared = Arc::new(PeerShared::new(Arc::clone(&crypto.decrypt_errors)));
+    let (tx, rx) = mpsc::channel(32);
+    tokio::spawn(driver(
+        rtc,
+        sockets,
+        input_rx,
+        readers,
+        rx,
+        Arc::clone(&shared),
+        event_tx,
+        remote,
+        local,
+        call_id,
+        crypto,
+    ));
+
+    Ok(PeerHandle { tx, shared })
+}
+
+struct Inbound {
+    source: SocketAddr,
+    destination: SocketAddr,
+    contents: Vec<u8>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn driver(
+    rtc: Rtc,
+    sockets: Vec<(SocketAddr, Arc<UdpSocket>)>,
+    input_rx: mpsc::Receiver<Inbound>,
+    readers: Vec<tokio::task::JoinHandle<()>>,
+    commands: mpsc::Receiver<PeerCommand>,
+    shared: Arc<PeerShared>,
+    event_tx: Sender<RtcEvent>,
+    remote: AuthorId,
+    local: AuthorId,
+    call_id: CallId,
+    crypto: MediaCrypto,
+) {
+    driver_loop(
+        rtc,
+        sockets,
+        input_rx,
+        commands,
+        shared,
+        event_tx,
+        remote,
+        local,
+        call_id,
+        crypto,
+    )
+    .await;
+    for reader in readers {
+        reader.abort();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn driver_loop(
+    mut rtc: Rtc,
+    sockets: Vec<(SocketAddr, Arc<UdpSocket>)>,
+    mut input_rx: mpsc::Receiver<Inbound>,
+    mut commands: mpsc::Receiver<PeerCommand>,
+    shared: Arc<PeerShared>,
+    event_tx: Sender<RtcEvent>,
+    remote: AuthorId,
+    _local: AuthorId,
+    _call_id: CallId,
+    _crypto: MediaCrypto,
+) {
+    let mut pending_offer: Option<SdpPendingOffer> = None;
+    let mut remote_applied = false;
+    let mut pending_candidates: Vec<Candidate> = Vec::new();
+
+    loop {
+        let timeout = match drain_output(&mut rtc, &sockets, &shared, &event_tx, remote).await {
+            Ok(timeout) => timeout,
+            Err(message) => {
+                fail(&shared, &event_tx, remote, message);
+                return;
+            }
+        };
+
+        let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(timeout));
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else {
+                    shared.set_state(PeerState::Closed);
+                    return;
+                };
+                match command {
+                    PeerCommand::CreateOffer => {
+                        let mut change = rtc.sdp_api();
+                        let _mid = change.add_media(
+                            MediaKind::Audio,
+                            Direction::SendRecv,
+                            None,
+                            None,
+                            None,
+                        );
+                        match change.apply() {
+                            Some((offer, pending)) => {
+                                pending_offer = Some(pending);
+                                let signal = RtcSignal::Offer {
+                                    sdp: offer.to_sdp_string(),
+                                };
+                                let _ = event_tx
+                                    .send(RtcEvent::Signal { to: remote, signal })
+                                    .await;
+                            }
+                            None => {
+                                fail(&shared, &event_tx, remote, "could not create an offer".to_string());
+                                return;
+                            }
+                        }
+                    }
+                    PeerCommand::ApplyOffer(offer) => {
+                        match rtc.sdp_api().accept_offer(offer) {
+                            Ok(answer) => {
+                                remote_applied = true;
+                                for candidate in pending_candidates.drain(..) {
+                                    rtc.add_remote_candidate(candidate);
+                                }
+                                let signal = RtcSignal::Answer {
+                                    sdp: answer.to_sdp_string(),
+                                };
+                                let _ = event_tx
+                                    .send(RtcEvent::Signal { to: remote, signal })
+                                    .await;
+                            }
+                            Err(err) => {
+                                fail(&shared, &event_tx, remote, format!("invalid offer: {err}"));
+                                return;
+                            }
+                        }
+                    }
+                    PeerCommand::ApplyAnswer(answer) => {
+                        let Some(pending) = pending_offer.take() else {
+                            fail(&shared, &event_tx, remote, "answer without a pending offer".to_string());
+                            return;
+                        };
+                        if let Err(err) = rtc.sdp_api().accept_answer(pending, answer) {
+                            fail(&shared, &event_tx, remote, format!("invalid answer: {err}"));
+                            return;
+                        }
+                        remote_applied = true;
+                        for candidate in pending_candidates.drain(..) {
+                            rtc.add_remote_candidate(candidate);
+                        }
+                    }
+                    PeerCommand::AddCandidate(candidate) => {
+                        if remote_applied {
+                            rtc.add_remote_candidate(candidate);
+                        } else if pending_candidates.len() < MAX_PENDING_CANDIDATES {
+                            pending_candidates.push(candidate);
+                        }
+                    }
+                    PeerCommand::WriteMedia { payload, frame_ms } => {
+                        let _ = (payload, frame_ms);
+                        let _ = event_tx.try_send(RtcEvent::Error(format!(
+                            "peer {} media writing is not wired yet",
+                            remote.short()
+                        )));
+                    }
+                    PeerCommand::Stats(reply) => {
+                        let _ = reply.send(shared.stats(remote));
+                    }
+                    PeerCommand::Close(reply) => {
+                        rtc.disconnect();
+                        shared.set_state(PeerState::Closed);
+                        let _ = reply.send(());
+                        return;
+                    }
+                }
+            }
+            inbound = input_rx.recv() => {
+                let Some(Inbound { source, destination, contents }) = inbound else {
+                    shared.set_state(PeerState::Closed);
+                    return;
+                };
+                let contents = match contents.as_slice().try_into() {
+                    Ok(contents) => contents,
+                    Err(_) => {
+                        fail(&shared, &event_tx, remote, "UDP packet larger than str0m accepts".to_string());
+                        return;
+                    }
+                };
+                let input = Input::Receive(
+                    Instant::now(),
+                    Receive {
+                        proto: Protocol::Udp,
+                        source,
+                        destination,
+                        contents,
+                    },
+                );
+                if let Err(err) = rtc.handle_input(input) {
+                    fail(&shared, &event_tx, remote, format!("network input: {err}"));
+                    return;
+                }
+            }
+            _ = sleep => {
+                if let Err(err) = rtc.handle_input(Input::Timeout(Instant::now())) {
+                    fail(&shared, &event_tx, remote, format!("timeout input: {err}"));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn drain_output(
+    rtc: &mut Rtc,
+    sockets: &[(SocketAddr, Arc<UdpSocket>)],
+    shared: &PeerShared,
+    event_tx: &Sender<RtcEvent>,
+    remote: AuthorId,
+) -> std::result::Result<Instant, String> {
+    loop {
+        match rtc.poll_output().map_err(|err| err.to_string())? {
+            Output::Timeout(timeout) => return Ok(timeout),
+            Output::Transmit(transmit) => {
+                let socket = sockets
+                    .iter()
+                    .find(|(local, _)| *local == transmit.source)
+                    .map(|(_, socket)| socket)
+                    .ok_or_else(|| format!("no local socket for source {}", transmit.source))?;
+                socket
+                    .send_to(&transmit.contents, transmit.destination)
+                    .await
+                    .map_err(|err| format!("peer socket send: {err}"))?;
+            }
+            Output::Event(event) => match event {
+                Event::Connected => shared.set_state(PeerState::Connected),
+                Event::IceConnectionStateChange(ice_state) => {
+                    let state = PeerState::from_ice(ice_state);
+                    shared.set_state(state);
+                    if state == PeerState::Disconnected {
+                        let _ = event_tx.try_send(RtcEvent::Error(format!(
+                            "peer {} disconnected",
+                            remote.short()
+                        )));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+fn fail(shared: &PeerShared, event_tx: &Sender<RtcEvent>, remote: AuthorId, message: String) {
+    shared.mark_failed();
+    let _ = event_tx.try_send(RtcEvent::Error(format!("peer {}: {message}", remote.short())));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ovvc_core::ChannelId;
+    use tokio::sync::mpsc;
+
+    fn test_config() -> RtcConfig {
+        RtcConfig {
+            allow_loopback_candidates: true,
+            ..RtcConfig::default()
+        }
+    }
+
+    async fn wait_for_signal(
+        rx: &mut mpsc::Receiver<RtcEvent>,
+        want_offer: bool,
+        route_to: &PeerHandle,
+    ) -> RtcSignal {
+        for _ in 0..200 {
+            match tokio::time::timeout(Duration::from_millis(25), rx.recv()).await {
+                Ok(Some(RtcEvent::Signal { signal, .. })) => match &signal {
+                    RtcSignal::Candidate { candidate, .. } => {
+                        let candidate = remote_candidate(candidate).expect("candidate parses");
+                        route_to
+                            .add_candidate(candidate)
+                            .await
+                            .expect("add candidate");
+                    }
+                    RtcSignal::Offer { .. } if want_offer => return signal,
+                    RtcSignal::Answer { .. } if !want_offer => return signal,
+                    _ => continue,
+                },
+                Ok(Some(RtcEvent::Error(message))) => panic!("peer error: {message}"),
+                Ok(Some(_)) | Ok(None) => continue,
+                Err(_) => continue,
+            }
+        }
+        panic!("timed out waiting for a signalling message");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_peer_handles_connect_and_report_connected() {
+        let low = AuthorId([1; 32]);
+        let high = AuthorId([2; 32]);
+        let call_id = CallId::for_channel(ChannelId([7; 16]));
+        let keyring = Arc::new(RwLock::new(MediaKeyring::generate(low, call_id)));
+
+        let (a_tx, mut a_rx) = mpsc::channel(64);
+        let (b_tx, mut b_rx) = mpsc::channel(64);
+        let a_crypto = MediaCrypto::new(Arc::clone(&keyring), Arc::new(AtomicU64::new(0)));
+        let b_crypto = MediaCrypto::new(Arc::clone(&keyring), Arc::new(AtomicU64::new(0)));
+
+        let a = spawn_peer(low, high, call_id, &test_config(), a_tx, a_crypto)
+            .await
+            .expect("peer a");
+        let b = spawn_peer(high, low, call_id, &test_config(), b_tx, b_crypto)
+            .await
+            .expect("peer b");
+
+        a.create_offer().await.expect("create offer");
+        let offer = match wait_for_signal(&mut a_rx, true, &b).await {
+            RtcSignal::Offer { sdp } => sdp,
+            _ => unreachable!(),
+        };
+        b.apply_offer(SdpOffer::from_sdp_string(&offer).expect("parse offer"))
+            .await
+            .expect("apply offer");
+
+        let answer = match wait_for_signal(&mut b_rx, false, &a).await {
+            RtcSignal::Answer { sdp } => sdp,
+            _ => unreachable!(),
+        };
+        a.apply_answer(SdpAnswer::from_sdp_string(&answer).expect("parse answer"))
+            .await
+            .expect("apply answer");
+
+        for _ in 0..1000 {
+            if a.state() == PeerState::Connected && b.state() == PeerState::Connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(
+            (a.state(), b.state()),
+            (PeerState::Connected, PeerState::Connected)
+        );
+        assert!(!a.failed());
+        assert!(!b.failed());
+    }
+}
