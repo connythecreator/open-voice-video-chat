@@ -37,6 +37,11 @@
 //! version field is checked, so an incompatible shape can fail at decode or at
 //! the version check, and an old frame is not promised to reach the check.
 //!
+//! Protocol version 7 extends the election `Priority` with memory use and
+//! recent failures. `Priority` is embedded in the control snapshot and frame,
+//! so `ovvc-ipc` bumps its own major in step and refuses a 6.x frontend at the
+//! handshake rather than letting it misdecode a control frame.
+//!
 //! The crate deliberately contains no networking. The daemon decides how a
 //! frame reaches a peer, and [`session::ControlSession`] decides what it means.
 

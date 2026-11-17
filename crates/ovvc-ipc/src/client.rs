@@ -542,7 +542,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (mut reader, mut writer) = stream.into_split();
-            // Read the client's Hello, then answer as a newer daemon.
+            // Read the client's Hello, then answer as a 6.x daemon.
             let _ = read_frame(&mut reader).await.unwrap();
             write_frame(&mut writer, &Frame::Welcome(welcome("6.0")))
                 .await

@@ -22,9 +22,16 @@ use serde::{Deserialize, Serialize};
 /// fail to decode a diagnostic event, so the major number is bumped rather
 /// than relying on capability negotiation for an event class.
 ///
-/// Compatibility is decided on the major number alone, so a 6.x client and a
-/// 6.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "6.0";
+/// Version 7.0 fences the control v7 election `Priority` fields
+/// (`mem_used_pct` and `recent_failures`). A `Priority` travels inside
+/// `ElectionView`, `ControlSnapshot` and `ControlFrame`, so a 6.x frontend
+/// would accept the handshake and then misdecode a control frame. The fields
+/// are not postcard-compatible, so the major number is bumped rather than
+/// relying on the frame version check, which runs after decode.
+///
+/// Compatibility is decided on the major number alone, so a 7.x client and a
+/// 7.y daemon keep talking when only additive frames changed.
+pub const IPC_PROTOCOL: &str = "7.0";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -82,7 +89,11 @@ pub const IPC_PROTOCOL: &str = "6.0";
 ///    the leaf-to-hub key rule can key. The two variants have different
 ///    postcard shapes, so the major number is bumped to refuse an old daemon
 ///    at the handshake rather than misdecode a voice snapshot.
-pub const IPC_VERSION: u16 = 17;
+/// 18: protocol 7.0. Control v7 added `Priority.mem_used_pct` and
+///    `Priority.recent_failures`, and `Priority` is embedded in
+///    `ElectionView`, `ControlSnapshot` and `ControlFrame`. The shape change
+///    is not postcard-compatible, so the major number is bumped.
+pub const IPC_VERSION: u16 = 18;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -1075,18 +1086,20 @@ mod tests {
     }
 
     #[test]
-    fn the_flat_star_shape_change_is_fenced_by_a_major_bump() {
-        assert_eq!(IPC_PROTOCOL, "6.0");
-        assert_eq!(IPC_VERSION, 17);
-        assert_eq!(protocol_major(IPC_PROTOCOL), Some(6));
-        // A 5.x daemon cannot decode the new voice snapshot.
+    fn the_current_wire_shape_is_fenced_from_every_older_major() {
+        assert_eq!(IPC_PROTOCOL, "7.0");
+        assert_eq!(IPC_VERSION, 18);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(7));
+        // A 6.x daemon cannot decode control v7's Priority fields.
+        assert_ne!(protocol_major("6.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("5.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("4.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("3.1"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("2.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("1.0"), protocol_major(IPC_PROTOCOL));
-        // A 6.0 client and a 6.y daemon share a major and keep talking.
-        assert_eq!(protocol_major("6.0"), protocol_major(IPC_PROTOCOL));
+        // A 7.0 client and a 7.y daemon share a major and keep talking.
+        assert_eq!(protocol_major("7.0"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(protocol_major("7.3"), protocol_major(IPC_PROTOCOL));
     }
 
     #[test]
