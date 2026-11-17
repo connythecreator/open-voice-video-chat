@@ -1,11 +1,12 @@
 //! WebRTC audio transport for ovvc calls.
 //!
-//! The interim media path carries an Opus payload in an
+//! The media path carries an Opus payload in an
 //! [`ovvc_media::MediaPacket`](ovvc_media::packet::MediaPacket). This crate
 //! keeps that payload and the same [`MediaPacket`](ovvc_media::packet::MediaPacket)
-//! boundary, but replaces the direct peer-to-peer transport with webrtc-rs
-//! 0.21.1: each remote author gets a `PeerConnection`, the payload is written
-//! as a 20 ms RTP sample, and the remote track is read back into a
+//! boundary, but replaces the direct peer-to-peer transport with str0m 0.25
+//! and its pure-Rust `rust-crypto` backend: each remote author gets a sans-IO
+//! driver task with one UDP socket per local IPv4 address, the payload is
+//! written as a 20 ms RTP sample, and the remote media is read back into a
 //! `MediaPacket` event for the daemon to route to the audio service.
 //!
 //! Signalling is deliberately transport-free. [`RtcManager`] emits
@@ -35,22 +36,17 @@
 //! reported as [`RtcEvent::Error`] and removed. Every other peer keeps running;
 //! one bad connection never stops the call.
 //!
-//! # Limitations of webrtc-rs 0.21.1
+//! # Transport notes
 //!
-//! * `webrtc` does not re-export `MediaStreamTrack`, `RTCRtpCodec`,
-//!   `RTCRtpCodingParameters`, `RTCRtpEncodingParameters`, `RtpCodecKind` or
-//!   `rtc::media::Sample`, so `rtc` is a direct dependency as it is in the
-//!   crate's own examples. `Sample::data` is `bytes::Bytes`, so `bytes` is one
-//!   too.
-//! * `RTCSessionDescription::parsed` is crate-private; descriptions are built
-//!   with the `offer`/`answer` constructors.
-//! * `get_stats` is a full report snapshot per call. It exposes the selected
-//!   candidate pair's RTT and the inbound loss counter, which is what
-//!   [`RtcPeerStats`] reports. There is no cheaper per-peer accessor.
-//! * `on_track` fires on the first RTP packet, not at negotiation completion, so
-//!   callers should tolerate a short silence before the first remote frame.
-//! * The manager binds an IPv4 wildcard and an IPv4 loopback UDP socket per
-//!   peer. IPv6 candidates are not gathered.
+//! * The driver gathers host candidates for each IPv4 interface address.
+//!   STUN and TURN are not implemented in this phase, and
+//!   `RtcConfig::validate` rejects a non-empty `ice_servers` or `force_relay`
+//!   instead of silently falling back to host candidates.
+//! * Each peer owns one UDP socket per local address, so `Output::Transmit`
+//!   can send from the source address the ICE agent selected. IPv6 candidates
+//!   are not gathered in this phase.
+//! * The driver records a fingerprint of the last wire payload rather than
+//!   copying every frame for diagnostics.
 
 mod candidates;
 pub mod config;
