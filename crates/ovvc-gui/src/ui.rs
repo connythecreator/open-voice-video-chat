@@ -14,6 +14,7 @@ use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, ChannelView, DirectConversation, ErrorClass, GuildId,
     GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
 };
+use ovvc_egui_widgets::widgets::{field_frame, primary_button, row_divider, separator};
 use ovvc_frontend::{Presence, VOICE_CAPACITY, format_date, reaction_label};
 use ovvc_ipc::{PolicyView, SearchHit, VoiceAudioStats};
 
@@ -519,10 +520,6 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                 }
             });
         });
-}
-
-fn separator(ui: &mut egui::Ui, t: &theme::Palette) {
-    ui.label(RichText::new("|").size(11.0).color(t.border));
 }
 
 // --- channel sidebar -------------------------------------------------------
@@ -2052,6 +2049,11 @@ fn message_control_band(
             ui.ctx().copy_text(message.event_id.to_string());
             ui.close();
         }
+        if !message.deleted && ui.button("[ copy text ]").clicked() {
+            // Copy the message as it was written, before Markdown rendering.
+            ui.ctx().copy_text(message.body.clone());
+            ui.close();
+        }
     });
 }
 
@@ -2399,17 +2401,6 @@ fn draw_composer(
                     .color(t.faint),
             );
         });
-}
-
-fn field_frame(t: &theme::Palette) -> egui::Frame {
-    egui::Frame::new()
-        .fill(t.input)
-        .stroke(Stroke::new(1.0, t.border))
-        .inner_margin(egui::Margin::symmetric(6, 3))
-}
-
-fn primary_button(ui: &mut egui::Ui, label: &str, t: &theme::Palette) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(label).size(12.0).color(t.select_fg)).fill(t.select_bg))
 }
 
 fn submit_composer(state: &mut AppState, actions: &mut Vec<Action>) {
@@ -3243,13 +3234,6 @@ fn settings_label(
         response
     })
     .inner
-}
-
-fn row_divider(ui: &mut egui::Ui, t: &theme::Palette) {
-    ui.add_space(4.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
 }
 
 fn settings_value(ui: &mut egui::Ui, value: &str, t: &theme::Palette) {

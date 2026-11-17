@@ -9,6 +9,7 @@
 //! * the `desktop` feature (on by default) adds the eframe shell.
 
 pub mod markdown;
+pub mod startup;
 pub mod state;
 
 #[cfg(feature = "desktop")]
@@ -20,6 +21,8 @@ pub mod bridge;
 mod fuzz;
 #[cfg(feature = "ui")]
 pub mod loading;
+#[cfg(feature = "ui")]
+pub mod startup_ui;
 #[cfg(feature = "ui")]
 pub mod theme;
 #[cfg(feature = "ui")]

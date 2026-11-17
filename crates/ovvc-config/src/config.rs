@@ -285,6 +285,10 @@ impl ClientConfig {
     }
 }
 
+fn default_device() -> String {
+    "default".to_string()
+}
+
 /// Audio engine selection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -292,6 +296,14 @@ pub struct AudioConfig {
     pub engine: String,
     /// Device backend: `"auto"`, `"pipewire"`, `"alsa"` or `"null"`.
     pub backend: String,
+    /// ALSA capture device. `"default"` follows the desktop server's default
+    /// source, and an explicit name pins one device.
+    #[serde(default = "default_device")]
+    pub capture_device: String,
+    /// ALSA playback device. `"default"` follows the desktop server's default
+    /// sink, and an explicit name pins one device.
+    #[serde(default = "default_device")]
+    pub playback_device: String,
     pub pipeline: Option<PathBuf>,
     pub sample_rate: u32,
     pub frame_ms: u16,
@@ -305,6 +317,8 @@ impl Default for AudioConfig {
         Self {
             engine: "opus".to_string(),
             backend: "auto".to_string(),
+            capture_device: default_device(),
+            playback_device: default_device(),
             pipeline: None,
             sample_rate: 48_000,
             frame_ms: 20,
@@ -328,6 +342,22 @@ impl AudioConfig {
                 "audio.backend: {:?} is not one of {AUDIO_BACKENDS:?}",
                 self.backend
             )));
+        }
+        for (label, device) in [
+            ("capture_device", &self.capture_device),
+            ("playback_device", &self.playback_device),
+        ] {
+            if device.is_empty() || device.len() > 256 {
+                return Err(ConfigError::Invalid(format!(
+                    "audio.{label}: must be 1 to 256 bytes, got {}",
+                    device.len()
+                )));
+            }
+            if device.contains('\0') {
+                return Err(ConfigError::Invalid(format!(
+                    "audio.{label}: contains a NUL byte"
+                )));
+            }
         }
         if !AUDIO_PROFILES.contains(&self.profile.as_str()) {
             return Err(ConfigError::Invalid(format!(

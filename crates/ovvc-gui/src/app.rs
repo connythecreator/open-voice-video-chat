@@ -12,6 +12,7 @@ use ovvc_core::{ChannelId, EventId, GuildId};
 use ovvc_ipc::{NetworkOptionsDto, Op};
 
 use crate::bridge::Bridge;
+use crate::startup::{Progress, Startup, StartupAction};
 #[cfg(test)]
 use crate::state::StagedAttachment;
 use crate::state::{
@@ -87,7 +88,24 @@ pub struct App {
     /// Whether the local push-to-talk key is held, so a transition can be
     /// sent once instead of every frame.
     ptt_held: bool,
+    /// The startup gate that owns the small load surface before the main
+    /// window is allowed to draw.
+    startup: Startup,
+    /// Whether the viewport has already been resized from the load surface to
+    /// the main window.
+    startup_transitioned: bool,
+    /// Whether this process really opened the small load window. Test and
+    /// screenshot builds start already open and must not wait for a resize.
+    startup_window: bool,
+    /// The load surface size last requested from the compositor, so a phase or
+    /// details change resizes once rather than every frame.
+    startup_size: [f32; 2],
+    /// A phase resize is being repeated until the compositor holds it, then
+    /// stops so a normal user resize is not fought.
+    startup_resize_pending: bool,
+    startup_resize_started: Option<Instant>,
     screenshot: Option<Screenshot>,
+    startup_screenshot: Option<Screenshot>,
 }
 
 /// A one-shot request for a real framebuffer capture.
@@ -199,6 +217,7 @@ impl App {
         context: &eframe::CreationContext<'_>,
         endpoint: ovvc_ipc::Endpoint,
         client_config: Option<ovvc_config::ClientConfig>,
+        startup: Startup,
     ) -> Self {
         // The palette is shared with the terminal frontend. The layered
         // `client.theme_file` and `client.theme` win, and otherwise
@@ -223,6 +242,8 @@ impl App {
             let _ = endpoint;
             Box::new(SilentBackend) as Box<dyn Backend>
         };
+        let startup_transitioned = startup.can_open(Instant::now());
+        let startup_window = !startup.is_open();
         Self {
             state,
             bridge,
@@ -249,7 +270,14 @@ impl App {
             first_run_connect_sent: false,
             first_run_invite_sent: false,
             ptt_held: false,
+            startup,
+            startup_transitioned,
+            startup_window,
+            startup_size: [380.0, 244.0],
+            startup_resize_pending: false,
+            startup_resize_started: None,
             screenshot: None,
+            startup_screenshot: None,
         }
     }
 
@@ -285,7 +313,14 @@ impl App {
             first_run_connect_sent: false,
             first_run_invite_sent: false,
             ptt_held: false,
+            startup: Startup::disabled(),
+            startup_transitioned: true,
+            startup_window: false,
+            startup_size: [380.0, 244.0],
+            startup_resize_pending: false,
+            startup_resize_started: None,
             screenshot: None,
+            startup_screenshot: None,
         }
     }
 
@@ -304,8 +339,24 @@ impl App {
         });
     }
 
+    /// Save one frame of the startup load surface to `path`, then close.
+    /// This keeps the gate, so a run with no listening daemon shows the
+    /// loading or failure surface instead of the main window.
+    pub fn startup_screenshot_to(&mut self, path: PathBuf) {
+        self.startup_screenshot = Some(Screenshot {
+            path,
+            requested: false,
+            started: Instant::now(),
+        });
+    }
+
     fn frame(&mut self, root: &mut egui::Ui) {
+        let now = Instant::now();
         for message in self.bridge.poll() {
+            // The gate sees the reply before the view does, so a failed
+            // startup request can stop the surface even when the view would
+            // simply show an empty state.
+            self.startup.observe(&message, now);
             match message {
                 // A dropped event means the view may have missed a message or
                 // a control change, so ask for both again rather than leaving
@@ -324,6 +375,61 @@ impl App {
         }
         self.was_connected = self.state.connected;
 
+        self.startup.tick(
+            Progress {
+                connected: self.state.connected,
+                selected_guild: self.state.selected_guild,
+                channel_count: self.state.channels.len(),
+            },
+            now,
+        );
+        if let Some(path) = self
+            .state
+            .status
+            .as_ref()
+            .map(|status| status.log_path.clone())
+        {
+            self.startup.attach_log_path(&path);
+        }
+
+        // Keep the surface up while a verification capture is pending, so the
+        // capture cannot race the one-second hold and pick up the main window.
+        let screenshot_pending = self.startup_screenshot.is_some();
+        if !self.startup.can_open(now) || screenshot_pending {
+            self.draw_startup(root, now);
+            // The daemon still has to be asked for the data the gate is
+            // waiting on, so the request pass runs while the load surface is
+            // up and the main UI is not drawn.
+            self.sync_requests();
+            self.capture_startup_screenshot(root, now);
+            return;
+        }
+
+        if !self.startup_transitioned {
+            self.startup_transitioned = true;
+            let ctx = root.ctx();
+            // Grow first, then raise the minimum. The compositor applies the
+            // commands after this frame, so keep the loader up until the new
+            // size actually arrives rather than drawing the main UI cramped.
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1180.0, 760.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                760.0, 480.0,
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+        }
+        let resized = root.ctx().input(|input| {
+            input
+                .raw
+                .screen_rect
+                .is_some_and(|rect| rect.width() >= 760.0)
+        });
+        if self.startup_window && !resized {
+            self.draw_startup(root, now);
+            self.sync_requests();
+            root.ctx().request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+
         self.expire_notice();
         self.sync_push_to_talk(root.ctx());
 
@@ -337,6 +443,75 @@ impl App {
         // call site. Order between drawing and requesting no longer matters.
         self.sync_requests();
         self.sync_typing();
+    }
+
+    /// Draw the borderless load surface and apply its actions. The surface
+    /// owns its own viewport size, so opening the details log or changing to
+    /// the failure phase resizes the window without a second window.
+    fn draw_startup(&mut self, root: &mut egui::Ui, now: Instant) {
+        // After the transition has started, the loader is only drawn to cover
+        // the compositor's resize; it must not ask for its own size again.
+        let size = self.startup.desired_size(now);
+        if !self.startup_transitioned && size != self.startup_size {
+            self.startup_size = size;
+            self.startup_resize_pending = true;
+            self.startup_resize_started = Some(now);
+            root.ctx().request_repaint();
+        }
+        if !self.startup_transitioned && self.startup_resize_pending {
+            let current = root
+                .ctx()
+                .input(|input| input.raw.screen_rect)
+                .map(|rect| [rect.width(), rect.height()]);
+            let matched = current.is_some_and(|current| {
+                (current[0] - size[0]).abs() <= 0.5 && (current[1] - size[1]).abs() <= 0.5
+            });
+            let expired = self
+                .startup_resize_started
+                .is_some_and(|at| now.saturating_duration_since(at) > Duration::from_secs(1));
+            if matched || expired {
+                self.startup_resize_pending = false;
+            } else {
+                let ctx = root.ctx();
+                // Repeat until the compositor holds the phase size. Keep the
+                // window resizable and move the minimum with the size, or a
+                // Wayland compositor may configure it back to the launch size.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+                    10_000.0, 10_000.0,
+                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                    size[0], size[1],
+                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    size[0], size[1],
+                )));
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
+        let mut actions = Vec::new();
+        crate::startup_ui::draw(root, &mut self.startup, &self.state, &mut actions, now);
+        for action in actions {
+            self.handle_startup_action(action, root.ctx(), now);
+        }
+    }
+
+    fn handle_startup_action(&mut self, action: StartupAction, ctx: &egui::Context, now: Instant) {
+        match action {
+            StartupAction::ToggleDetails => self.startup.toggle_details(),
+            StartupAction::CopyLog => ctx.copy_text(self.startup.log_text()),
+            StartupAction::Retry => {
+                self.startup.retry(self.startup.plugins(), now);
+                self.reset_requests();
+                self.state.members_stale = true;
+                self.state.direct_messages_stale = true;
+            }
+            StartupAction::OpenOffline => {
+                let _ = self.startup.open_offline(now);
+            }
+            StartupAction::Cancel => self.startup.cancel(now),
+            StartupAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
     }
 
     /// Forget what has been requested so the next request pass reloads the
@@ -371,6 +546,54 @@ impl App {
             );
         }
         self.ptt_held = wanted;
+    }
+
+    /// Save the load surface once it has painted a settled frame. The short
+    /// delay lets the spinner and the first log rows appear, so the capture is
+    /// the real surface rather than an empty first pass.
+    fn capture_startup_screenshot(&mut self, ui: &mut egui::Ui, now: Instant) {
+        let Some(pending) = self.startup_screenshot.as_mut() else {
+            return;
+        };
+        // The surface changes size with the phase. A capture requested in the
+        // same frame as a resize would save the previous size, so wait until
+        // the compositor has applied the size the phase asks for.
+        if pending.started.elapsed() > Duration::from_secs(10) {
+            eprintln!("ovvc-gui: startup screenshot timed out");
+            self.startup_screenshot = None;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if pending.requested {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        if pending.started.elapsed() < Duration::from_secs(1) {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+            return;
+        }
+        let wanted = self.startup.desired_size(now);
+        let sized = ui.ctx().input(|input| {
+            input.raw.screen_rect.is_some_and(|rect| {
+                (rect.width() - wanted[0]).abs() < 0.5 && (rect.height() - wanted[1]).abs() < 0.5
+            })
+        });
+        if !sized {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+            return;
+        }
+        pending.requested = true;
+        let path = pending.path.clone();
+        let ctx = ui.ctx().clone();
+        let repaint = ctx.clone();
+        ctx.clone().request_screenshot(move |image| {
+            match save_png(&image, &path) {
+                Ok(()) => eprintln!("ovvc-gui: screenshot written to {}", path.display()),
+                Err(error) => eprintln!("ovvc-gui: could not write {}: {error}", path.display()),
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        });
+        repaint.request_repaint();
     }
 
     fn capture_screenshot(&mut self, ui: &mut egui::Ui) {

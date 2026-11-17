@@ -62,10 +62,23 @@ struct Args {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     opus: bool,
 
-    /// With the PipeWire backend, play the captured frames back afterwards.
-    /// The null backend already loops its own output into the measuring sink.
+    /// With the PipeWire or ALSA backend, play the captured frames back
+    /// afterwards. The null backend already loops its own output into the
+    /// measuring sink.
     #[arg(long, default_value_t = false)]
     play: bool,
+
+    /// List the ALSA capture and playback devices and exit.
+    #[arg(long, default_value_t = false)]
+    list_devices: bool,
+
+    /// ALSA capture device. `default` follows the system default source.
+    #[arg(long, default_value = "default")]
+    capture_device: String,
+
+    /// ALSA playback device. `default` follows the system default sink.
+    #[arg(long, default_value = "default")]
+    playback_device: String,
 }
 
 fn main() {
@@ -89,6 +102,16 @@ fn run(args: Args) -> Result<bool> {
         return Err(AudioError::Config(
             "--tone-hz must be zero or greater".to_string(),
         ));
+    }
+
+    if args.list_devices {
+        for device in ovvc_audio::list_devices()? {
+            println!(
+                "{:?}\t{}\t{}",
+                device.direction, device.name, device.description
+            );
+        }
+        return Ok(true);
     }
 
     match args.backend.as_str() {
@@ -229,6 +252,8 @@ fn run_alsa(args: &Args) -> Result<bool> {
         channels: 1,
         bitrate_kbps: 16,
         jitter_depth: 3,
+        capture_device: args.capture_device.clone(),
+        playback_device: args.playback_device.clone(),
         ..EngineConfig::default()
     };
     config.validate()?;

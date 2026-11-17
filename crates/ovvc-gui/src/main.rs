@@ -3,13 +3,14 @@
 #[cfg(feature = "desktop")]
 mod main {
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result};
     use clap::Parser;
     use eframe::egui;
     use ovvc_config::Config;
     use ovvc_gui::app::App;
+    use ovvc_gui::startup::{Plugins, Startup};
     use ovvc_ipc::{Endpoint, default_data_dir, endpoint_ready};
 
     #[derive(Debug, Parser)]
@@ -52,6 +53,12 @@ mod main {
         /// pixels from external screen capture.
         #[arg(long)]
         screenshot: Option<PathBuf>,
+
+        /// Write one frame of the startup load surface to this PNG, then
+        /// exit. Pair with `--no-spawn-daemon` and a socket that is not
+        /// listening to keep the gate on screen long enough to capture it.
+        #[arg(long, value_name = "FILE", conflicts_with = "screenshot")]
+        screenshot_startup: Option<PathBuf>,
     }
 
     /// Load every configuration layer with this process's explicit overrides.
@@ -76,6 +83,9 @@ mod main {
         let loaded = load_effective_config(&args)?;
         let config = loaded.config;
         let client_config = Some(config.client.clone());
+        let plugin_policy = Plugins {
+            allowed: config.plugins.allowed.len(),
+        };
         let data_dir = resolve_data_dir(&config)?;
         let endpoint = resolve_endpoint(&args, &config, &data_dir)?;
 
@@ -101,23 +111,46 @@ mod main {
             );
         }
 
-        let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
+        let screenshot = args.screenshot;
+        let startup_screenshot = args.screenshot_startup;
+        // The load surface is a small borderless window. A main-window
+        // screenshot is a verification path that skips the gate and opens at
+        // the real size; a load-surface screenshot keeps the gate.
+        let loading_window = screenshot.is_none() || startup_screenshot.is_some();
+        let viewport = if loading_window {
+            egui::ViewportBuilder::default()
+                .with_title("ovvc")
+                .with_inner_size([380.0, 244.0])
+                .with_min_inner_size([380.0, 244.0])
+                .with_resizable(true)
+                .with_decorations(false)
+        } else {
+            egui::ViewportBuilder::default()
                 .with_title("ovvc")
                 .with_inner_size([1180.0, 760.0])
-                .with_min_inner_size([760.0, 480.0]),
+                .with_min_inner_size([760.0, 480.0])
+        };
+        let options = eframe::NativeOptions {
+            viewport,
             renderer: eframe::Renderer::Wgpu,
             ..Default::default()
         };
         let endpoint_for_app = endpoint.clone();
-        let screenshot = args.screenshot;
+        let startup = if screenshot.is_some() {
+            Startup::disabled()
+        } else {
+            Startup::new(plugin_policy, Instant::now())
+        };
         eframe::run_native(
             "ovvc",
             options,
             Box::new(move |context| {
-                let mut app = App::new(context, endpoint_for_app, client_config);
+                let mut app = App::new(context, endpoint_for_app, client_config, startup);
                 if let Some(path) = screenshot {
                     app.screenshot_to(path);
+                }
+                if let Some(path) = startup_screenshot {
+                    app.startup_screenshot_to(path);
                 }
                 Ok(Box::new(app))
             }),
