@@ -81,8 +81,8 @@ the policy view is read-only.
 * **Rust 1.95 or newer.** That is the real workspace floor because the locked
   egui 0.37 and eframe 0.37 stack requires it. Install with
   [rustup](https://rustup.rs/).
-* **A C compiler** for `ring` (WebRTC and libp2p). CMake is not used. pkg-config
-  is required by the GUI build and the live audio backend.
+* **A C compiler** for `ring` on the WebRTC media path. CMake is not used.
+  pkg-config is required by the GUI build and the live audio backend.
 * **Linux GUI development libraries** for the desktop client. On Debian or
   Ubuntu:
 
