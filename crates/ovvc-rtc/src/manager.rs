@@ -505,13 +505,25 @@ impl RtcManager {
     pub fn ingest_rtp_payload(
         &self,
         from: AuthorId,
-        _seq: u16,
-        _timestamp_ms: u64,
-        _payload: &[u8],
+        seq: u16,
+        timestamp_ms: u64,
+        payload: &[u8],
     ) -> Result<()> {
-        if !self.peers.contains_key(&from) {
-            return Err(RtcError::UnknownPeer(from));
-        }
+        let handle = self
+            .peers
+            .get(&from)
+            .ok_or(RtcError::UnknownPeer(from))?;
+        let crypto = self.crypto();
+        let _ = crate::media::deliver_media(
+            &crypto,
+            handle.shared(),
+            self.call_id,
+            from,
+            seq,
+            timestamp_ms,
+            payload,
+            &self.event_tx,
+        );
         Ok(())
     }
 
@@ -519,9 +531,7 @@ impl RtcManager {
     pub fn last_wire_fingerprint(&self, remote: AuthorId) -> Option<WireFingerprint> {
         self.peers
             .get(&remote)
-            .and_then(PeerHandle::last_wire_payload)
-            .as_deref()
-            .map(WireFingerprint::of)
+            .and_then(PeerHandle::last_wire_fingerprint)
     }
 
     /// Close and forget the peer for `remote`. Safe to call when absent.

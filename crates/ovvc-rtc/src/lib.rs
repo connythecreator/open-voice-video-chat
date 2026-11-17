@@ -56,6 +56,7 @@ mod candidates;
 pub mod config;
 pub mod error;
 pub mod manager;
+mod media;
 mod peer;
 pub mod signal;
 

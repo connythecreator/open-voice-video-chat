@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 use crate::candidates::local_host_addresses;
 use crate::config::RtcConfig;
 use crate::error::{Result, RtcError};
-use crate::manager::{RtcEvent, RtcPeerStats};
+use crate::manager::{RtcEvent, RtcPeerStats, WireFingerprint};
 use crate::signal::RtcSignal;
 
 /// Bound on candidates buffered before the remote description is applied.
@@ -99,8 +99,9 @@ impl MediaCrypto {
 pub(crate) struct PeerShared {
     state: Mutex<PeerState>,
     failed: AtomicBool,
-    decrypt_errors: Arc<AtomicU64>,
-    last_wire_payload: Mutex<Option<Vec<u8>>>,
+    decrypt_errors: AtomicU64,
+    call_decrypt_errors: Arc<AtomicU64>,
+    last_wire: Mutex<Option<WireFingerprint>>,
     stats: Mutex<PeerStatsCache>,
 }
 
@@ -117,8 +118,9 @@ impl PeerShared {
         Self {
             state: Mutex::new(PeerState::New),
             failed: AtomicBool::new(false),
-            decrypt_errors,
-            last_wire_payload: Mutex::new(None),
+            decrypt_errors: AtomicU64::new(0),
+            call_decrypt_errors: decrypt_errors,
+            last_wire: Mutex::new(None),
             stats: Mutex::new(PeerStatsCache::default()),
         }
     }
@@ -134,11 +136,19 @@ impl PeerShared {
         self.failed.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn last_wire_payload(&self) -> Option<Vec<u8>> {
-        self.last_wire_payload
-            .lock()
-            .ok()
-            .and_then(|last| last.clone())
+    pub(crate) fn record_wire_payload(&self, payload: &[u8]) {
+        if let Ok(mut last) = self.last_wire.lock() {
+            *last = Some(WireFingerprint::of(payload));
+        }
+    }
+
+    pub(crate) fn count_decrypt_error(&self) {
+        self.decrypt_errors.fetch_add(1, Ordering::Relaxed);
+        self.call_decrypt_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn last_wire_fingerprint(&self) -> Option<WireFingerprint> {
+        self.last_wire.lock().ok().and_then(|last| *last)
     }
 
     fn set_state(&self, state: PeerState) {
@@ -189,8 +199,12 @@ impl PeerHandle {
         self.shared.failed()
     }
 
-    pub(crate) fn last_wire_payload(&self) -> Option<Vec<u8>> {
-        self.shared.last_wire_payload()
+    pub(crate) fn last_wire_fingerprint(&self) -> Option<WireFingerprint> {
+        self.shared.last_wire_fingerprint()
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<PeerShared> {
+        &self.shared
     }
 
     pub(crate) async fn create_offer(&self) -> Result<()> {
@@ -379,15 +393,25 @@ async fn driver_loop(
     event_tx: Sender<RtcEvent>,
     remote: AuthorId,
     _local: AuthorId,
-    _call_id: CallId,
-    _crypto: MediaCrypto,
+    call_id: CallId,
+    crypto: MediaCrypto,
 ) {
     let mut pending_offer: Option<SdpPendingOffer> = None;
     let mut remote_applied = false;
     let mut pending_candidates: Vec<Candidate> = Vec::new();
 
     loop {
-        let timeout = match drain_output(&mut rtc, &sockets, &shared, &event_tx, remote).await {
+        let timeout = match drain_output(
+            &mut rtc,
+            &sockets,
+            &shared,
+            &event_tx,
+            remote,
+            &crypto,
+            call_id,
+        )
+        .await
+        {
             Ok(timeout) => timeout,
             Err(message) => {
                 fail(&shared, &event_tx, remote, message);
@@ -529,6 +553,8 @@ async fn drain_output(
     shared: &PeerShared,
     event_tx: &Sender<RtcEvent>,
     remote: AuthorId,
+    crypto: &MediaCrypto,
+    call_id: CallId,
 ) -> std::result::Result<Instant, String> {
     loop {
         match rtc.poll_output().map_err(|err| err.to_string())? {
@@ -555,6 +581,21 @@ async fn drain_output(
                             remote.short()
                         )));
                     }
+                }
+                Event::MediaData(data) => {
+                    let seq = **data.seq_range.start() as u16;
+                    let timestamp_ms =
+                        data.time.numer() * 1_000 / u64::from(data.time.denom());
+                    let _ = crate::media::deliver_media(
+                        crypto,
+                        shared,
+                        call_id,
+                        remote,
+                        seq,
+                        timestamp_ms,
+                        data.data.as_ref(),
+                        event_tx,
+                    );
                 }
                 _ => {}
             },

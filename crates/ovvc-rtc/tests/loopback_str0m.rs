@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ovvc_core::{AuthorId, CallId, ChannelId};
 use ovvc_crypto::MediaKeyring;
-use ovvc_rtc::{RtcConfig, RtcEvent, RtcManager, RtcSignal};
+use ovvc_rtc::{RtcConfig, RtcEvent, RtcManager, RtcSignal, WireFingerprint};
 use tokio::sync::mpsc;
 
 fn author(byte: u8) -> AuthorId {
@@ -30,6 +30,24 @@ fn manager(
 ) -> RtcManager {
     let keys = Arc::new(RwLock::new(MediaKeyring::generate(author, call_id)));
     RtcManager::new(author, call_id, config, keys, tx).expect("manager")
+}
+
+fn install_matching_keys(
+    a_keys: &Arc<RwLock<MediaKeyring>>,
+    b_keys: &Arc<RwLock<MediaKeyring>>,
+    a_id: AuthorId,
+    b_id: AuthorId,
+) {
+    let mut a = a_keys.write().expect("a keyring");
+    let mut b = b_keys.write().expect("b keyring");
+    let a_public = a.public_key();
+    let a_epoch = a.epoch();
+    let b_public = b.public_key();
+    let b_epoch = b.epoch();
+    a.install_peer(b_id, b_epoch, b_public)
+        .expect("install b in a");
+    b.install_peer(a_id, a_epoch, a_public)
+        .expect("install a in b");
 }
 
 async fn route_signals(
@@ -204,6 +222,128 @@ async fn close_is_idempotent() {
     low_manager.close().await;
 
     assert!(low_manager.stats().await.peers.is_empty());
+}
+
+#[tokio::test]
+async fn ingest_rtp_payload_delivers_a_valid_frame() {
+    let a_id = author(1);
+    let b_id = author(2);
+    let call_id = CallId::for_channel(ChannelId([8; 16]));
+    let a_keys = Arc::new(RwLock::new(MediaKeyring::generate(a_id, call_id)));
+    let b_keys = Arc::new(RwLock::new(MediaKeyring::generate(b_id, call_id)));
+    install_matching_keys(&a_keys, &b_keys, a_id, b_id);
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut manager =
+        RtcManager::new(b_id, call_id, test_config(), Arc::clone(&b_keys), tx).expect("manager");
+    manager.ensure_peer(a_id).await.expect("peer");
+
+    let ciphertext = a_keys
+        .read()
+        .expect("a keyring")
+        .encrypt_for(b_id, b"authentic")
+        .expect("encrypt");
+    manager
+        .ingest_rtp_payload(a_id, 100, 1_000, &ciphertext)
+        .expect("ingest");
+
+    let mut media = None;
+    while let Ok(event) = rx.try_recv() {
+        if let RtcEvent::Media { from, packet } = event {
+            assert_eq!(from, a_id);
+            media = Some(packet);
+            break;
+        }
+    }
+    assert_eq!(media.expect("media event").payload, b"authentic");
+}
+
+#[tokio::test]
+async fn ingest_rtp_payload_drops_tampered_and_replayed_frames() {
+    let a_id = author(1);
+    let b_id = author(2);
+    let call_id = CallId::for_channel(ChannelId([8; 16]));
+    let a_keys = Arc::new(RwLock::new(MediaKeyring::generate(a_id, call_id)));
+    let b_keys = Arc::new(RwLock::new(MediaKeyring::generate(b_id, call_id)));
+    install_matching_keys(&a_keys, &b_keys, a_id, b_id);
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut manager =
+        RtcManager::new(b_id, call_id, test_config(), Arc::clone(&b_keys), tx).expect("manager");
+    manager.ensure_peer(a_id).await.expect("peer");
+
+    let (first, tamper_source) = {
+        let keys = a_keys.read().expect("a keyring");
+        (
+            keys.encrypt_for(b_id, b"authentic").expect("encrypt"),
+            keys.encrypt_for(b_id, b"tamper me").expect("encrypt"),
+        )
+    };
+
+    manager
+        .ingest_rtp_payload(a_id, 100, 1_000, &first)
+        .expect("ingest");
+    manager
+        .ingest_rtp_payload(a_id, 100, 1_000, &first)
+        .expect("replay");
+    let mut tampered = tamper_source;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    manager
+        .ingest_rtp_payload(a_id, 101, 1_020, &tampered)
+        .expect("tamper");
+
+    let mut media = 0;
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event, RtcEvent::Media { .. }) {
+            media += 1;
+        }
+    }
+    assert_eq!(media, 1, "only the authentic frame may be emitted");
+
+    let stats = manager.stats().await;
+    assert_eq!(stats.decrypt_errors, 2);
+    let peer = stats
+        .peers
+        .iter()
+        .find(|peer| peer.author == a_id)
+        .expect("peer stats");
+    assert_eq!(peer.decrypt_errors, 2);
+    assert!(peer.e2ee);
+    assert_eq!(peer.key_epoch, Some(1));
+}
+
+#[tokio::test]
+async fn last_wire_fingerprint_returns_the_ciphertext() {
+    let a_id = author(1);
+    let b_id = author(2);
+    let call_id = CallId::for_channel(ChannelId([8; 16]));
+    let a_keys = Arc::new(RwLock::new(MediaKeyring::generate(a_id, call_id)));
+    let b_keys = Arc::new(RwLock::new(MediaKeyring::generate(b_id, call_id)));
+    install_matching_keys(&a_keys, &b_keys, a_id, b_id);
+
+    let (tx, _rx) = mpsc::channel(64);
+    let mut manager =
+        RtcManager::new(b_id, call_id, test_config(), Arc::clone(&b_keys), tx).expect("manager");
+    manager.ensure_peer(a_id).await.expect("peer");
+
+    let ciphertext = a_keys
+        .read()
+        .expect("a keyring")
+        .encrypt_for(b_id, b"authentic")
+        .expect("encrypt");
+    manager
+        .ingest_rtp_payload(a_id, 100, 1_000, &ciphertext)
+        .expect("ingest");
+
+    assert_eq!(
+        manager.last_wire_fingerprint(a_id),
+        Some(WireFingerprint::of(&ciphertext))
+    );
+    assert_ne!(
+        manager.last_wire_fingerprint(a_id),
+        Some(WireFingerprint::of(b"authentic"))
+    );
 }
 
 #[tokio::test]
