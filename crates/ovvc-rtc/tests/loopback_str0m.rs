@@ -48,6 +48,57 @@ async fn route_signals(
     }
 }
 
+async fn connect_managers(
+    low: &mut RtcManager,
+    high: &mut RtcManager,
+    low_id: AuthorId,
+    high_id: AuthorId,
+    low_rx: &mut mpsc::Receiver<RtcEvent>,
+    high_rx: &mut mpsc::Receiver<RtcEvent>,
+) {
+    for _ in 0..500 {
+        route_signals(high, low_id, low_rx).await;
+        route_signals(low, high_id, high_rx).await;
+
+        let low_connected = low
+            .stats()
+            .await
+            .peers
+            .iter()
+            .any(|peer| peer.author == high_id && peer.state == "connected");
+        let high_connected = high
+            .stats()
+            .await
+            .peers
+            .iter()
+            .any(|peer| peer.author == low_id && peer.state == "connected");
+        if low_connected && high_connected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    panic!(
+        "managers did not connect: low={:?} high={:?}",
+        low.stats().await,
+        high.stats().await
+    );
+}
+
+async fn wait_for_offer(rx: &mut mpsc::Receiver<RtcEvent>) -> Option<String> {
+    for _ in 0..40 {
+        match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+            Ok(Some(RtcEvent::Signal {
+                signal: RtcSignal::Offer { sdp },
+                ..
+            })) => return Some(sdp),
+            Ok(Some(RtcEvent::Error(message))) => panic!("manager error: {message}"),
+            Ok(Some(_)) | Ok(None) | Err(_) => continue,
+        }
+    }
+    None
+}
+
 #[tokio::test]
 async fn two_managers_connect_over_loopback() {
     let low = author(1);
@@ -60,34 +111,99 @@ async fn two_managers_connect_over_loopback() {
 
     low_manager.ensure_peer(high).await.expect("low ensure");
     high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+}
 
-    for _ in 0..500 {
-        route_signals(&mut high_manager, low, &mut low_rx).await;
-        route_signals(&mut low_manager, high, &mut high_rx).await;
+#[tokio::test]
+async fn a_lost_offer_is_reoffered_by_the_reconcile_tick() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([7; 16]));
+    let mut config = test_config();
+    config.negotiation_timeout_ms = 100;
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, config, tx);
 
-        let low_connected = low_manager
-            .stats()
-            .await
-            .peers
-            .iter()
-            .any(|peer| peer.state == "connected");
-        let high_connected = high_manager
-            .stats()
-            .await
-            .peers
-            .iter()
-            .any(|peer| peer.state == "connected");
-        if low_connected && high_connected {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    low_manager.ensure_peer(high).await.expect("first ensure");
+    assert!(wait_for_offer(&mut rx).await.is_some(), "first offer");
 
-    panic!(
-        "managers did not connect: low={:?} high={:?}",
-        low_manager.stats().await,
-        high_manager.stats().await
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    low_manager.ensure_peer(high).await.expect("second ensure");
+    assert!(
+        wait_for_offer(&mut rx).await.is_some(),
+        "the reconcile tick must re-offer a lost offer"
     );
+}
+
+#[tokio::test]
+async fn a_failed_peer_does_not_break_a_connected_one() {
+    let low = author(1);
+    let high = author(2);
+    let bad = author(3);
+    let call_id = CallId::for_channel(ChannelId([7; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    low_manager.ensure_peer(bad).await.expect("bad peer");
+    // This answer cannot be accepted and must not disturb the good peer.
+    let rejected = low_manager
+        .on_signal(
+            bad,
+            RtcSignal::Answer {
+                sdp: "v=0\r\n".to_string(),
+            },
+        )
+        .await;
+    assert!(rejected.is_err(), "the invalid answer must be rejected");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A reconcile tick reaps a failed handle without touching the others.
+    let _ = low_manager.ensure_peer(bad).await;
+
+    let stats = low_manager.stats().await;
+    assert!(
+        stats
+            .peers
+            .iter()
+            .any(|peer| peer.author == high && peer.state == "connected"),
+        "the connected peer must survive the failed one: {stats:?}"
+    );
+}
+
+#[tokio::test]
+async fn close_is_idempotent() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([7; 16]));
+    let (tx, _rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), tx);
+
+    low_manager.ensure_peer(high).await.expect("peer");
+    low_manager.close().await;
+    low_manager.close().await;
+
+    assert!(low_manager.stats().await.peers.is_empty());
 }
 
 #[tokio::test]
