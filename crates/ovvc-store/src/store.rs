@@ -3081,21 +3081,6 @@ impl Storage for Store {
         core_result(self.guild_lamport_inner(guild_id))
     }
 
-    fn add_member(
-        &mut self,
-        guild_id: GuildId,
-        author: AuthorId,
-        display_name: &str,
-    ) -> CoreResult<()> {
-        // Membership is event-backed. The trait still declares this method,
-        // but a roster row may only come from a signed `MemberJoined`, so the
-        // store refuses to create one out of band.
-        let _ = (guild_id, author, display_name);
-        Err(CoreError::InvalidInput(
-            "membership is event-backed; append a MemberJoined event".to_string(),
-        ))
-    }
-
     fn list_guilds(&self) -> CoreResult<Vec<GuildMeta>> {
         core_result(self.list_guilds_inner())
     }

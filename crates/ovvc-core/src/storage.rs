@@ -541,8 +541,9 @@ pub trait Storage: Send {
     fn guild_lamport(&self, guild_id: GuildId) -> Result<u64>;
 
     // --- members ---------------------------------------------------------
-    fn add_member(&mut self, guild_id: GuildId, author: AuthorId, display_name: &str)
-    -> Result<()>;
+    /// Roster members come only from signed `MemberJoined` events, so there
+    /// is no out-of-band add. A backend that indexes events exposes their
+    /// membership; a peer cannot make someone a member by posting.
     fn list_members(&self, guild_id: GuildId) -> Result<Vec<MemberInfo>>;
 
     /// Record `identity`'s display name in a guild.

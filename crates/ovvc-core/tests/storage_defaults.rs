@@ -66,6 +66,19 @@ fn message(seed: u8, lamport: u64, body: &str) -> SignedEvent {
         .unwrap()
 }
 
+impl Stub {
+    /// Seed the fixture's roster. The real trait has no out-of-band add,
+    /// because membership comes from signed `MemberJoined` events.
+    fn add_member(&mut self, guild_id: GuildId, author: AuthorId, display_name: &str) {
+        self.members.push(MemberInfo {
+            guild_id,
+            author,
+            display_name: display_name.to_string(),
+            joined_at: 0,
+        });
+    }
+}
+
 impl Storage for Stub {
     fn create_guild(
         &mut self,
@@ -243,21 +256,6 @@ impl Storage for Stub {
             .map(|e| e.body.lamport)
             .max()
             .unwrap_or(0))
-    }
-
-    fn add_member(
-        &mut self,
-        guild_id: GuildId,
-        author: AuthorId,
-        display_name: &str,
-    ) -> ovvc_core::Result<()> {
-        self.members.push(MemberInfo {
-            guild_id,
-            author,
-            display_name: display_name.to_string(),
-            joined_at: 0,
-        });
-        Ok(())
     }
 
     fn list_members(&self, _guild_id: GuildId) -> ovvc_core::Result<Vec<MemberInfo>> {
@@ -577,7 +575,7 @@ fn sync_cursor_orders_by_lamport_then_event_id() {
 fn stub_default_profiles_and_membership_round_trip() {
     let mut stub = Stub::default();
     let identity = Identity::from_seed([7u8; 32]);
-    stub.add_member(GUILD, identity.author_id(), "me").unwrap();
+    stub.add_member(GUILD, identity.author_id(), "me");
     let members = stub.list_members(GUILD).unwrap();
     assert_eq!(members.len(), 1);
     assert_eq!(members[0].display_name, "me");
