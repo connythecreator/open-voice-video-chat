@@ -97,6 +97,18 @@ pub enum RequestTag {
     /// Unread counts for one direct conversation, so its sidebar row can be
     /// badged without selecting the guild.
     DmUnread(GuildId),
+    /// The direct-message window's own conversation list.
+    DmConversations,
+    /// Open or reopen a direct conversation for the DM window.
+    DmOpen {
+        peer: AuthorId,
+    },
+    /// One page of a direct conversation's history for the DM window.
+    DmHistory {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+    },
     SetPresence,
     NotificationSettings,
     SetNotificationSettings,
@@ -295,6 +307,18 @@ pub enum Action {
     /// Open (or reopen) the direct conversation with a member of `context`.
     OpenDirectMessage {
         context: GuildId,
+        peer: AuthorId,
+    },
+    /// Open the separate direct-message window.
+    OpenDmWindow,
+    /// Close the separate direct-message window.
+    CloseDmWindow,
+    /// Show one direct conversation in the DM window.
+    SelectDm {
+        guild_id: GuildId,
+    },
+    /// Open or reopen a direct conversation from the DM window.
+    OpenDmConversation {
         peer: AuthorId,
     },
     CreateInvite {
@@ -810,6 +834,52 @@ impl VoiceUi {
     }
 }
 
+/// The direct-message window's own selection and transcript.
+///
+/// The commune window keeps its own `selected_guild`, `selected_channel` and
+/// message window. A DM reply must never land in the commune transcript, so
+/// this state carries the conversation list, the open peer and the messages
+/// separately.
+#[derive(Debug, Default)]
+pub struct DmWindowState {
+    pub open: bool,
+    /// Raise and focus the viewport on the next frame after opening it.
+    pub focus: bool,
+    pub conversations: Vec<DirectConversation>,
+    pub selected: Option<GuildId>,
+    pub channel: Option<ChannelId>,
+    pub messages: Vec<MessageView>,
+    pub loaded_channel: Option<ChannelId>,
+    pub unread: HashMap<GuildId, usize>,
+    pub stale: bool,
+    /// A history request is in flight for the selected conversation.
+    pub history_loading: bool,
+}
+
+impl DmWindowState {
+    /// Open the window and ask for a fresh conversation list.
+    pub fn open_window(&mut self) {
+        self.open = true;
+        self.focus = true;
+        self.stale = true;
+    }
+
+    /// Close the window without discarding the conversation list.
+    pub fn close_window(&mut self) {
+        self.open = false;
+        self.focus = false;
+    }
+
+    /// Select a conversation and clear the previous transcript.
+    pub fn select(&mut self, guild_id: GuildId) {
+        self.selected = Some(guild_id);
+        self.channel = None;
+        self.messages.clear();
+        self.loaded_channel = None;
+        self.history_loading = false;
+    }
+}
+
 #[derive(Default)]
 pub struct AppState {
     pub connected: bool,
@@ -958,6 +1028,8 @@ pub struct AppState {
     /// them as ordinary guilds, so they are merged into `guilds` for lookup but
     /// shown in their own sidebar section and kept out of the commune tabs.
     pub direct_messages: Vec<DirectConversation>,
+    /// The direct-message window's own selection and transcript.
+    pub dm: DmWindowState,
     /// Unread counts for direct conversations that are not selected, so their
     /// sidebar rows can be badged without loading each guild.
     pub dm_unread: HashMap<GuildId, usize>,
@@ -1601,7 +1673,18 @@ impl AppState {
                 }
             }
             (RequestTag::ChannelTree(guild_id), Reply::ChannelTree(tree)) => {
-                self.apply_channel_tree(guild_id, tree.categories, tree.channels);
+                if self.dm.selected == Some(guild_id) {
+                    self.dm.channel = tree
+                        .channels
+                        .iter()
+                        .find(|channel| channel.kind == ChannelKind::Text)
+                        .map(|channel| channel.id);
+                    self.dm.loaded_channel = None;
+                    self.dm.history_loading = false;
+                }
+                if self.selected_guild == Some(guild_id) {
+                    self.apply_channel_tree(guild_id, tree.categories, tree.channels);
+                }
             }
             (RequestTag::CreateCategory(guild_id), Reply::Category(category)) => {
                 if self.selected_guild == Some(guild_id)
@@ -1877,13 +1960,79 @@ impl AppState {
                     .retain(|guild_id, _| listed.contains(guild_id));
                 self.direct_messages = guilds;
             }
-            (RequestTag::DmUnread(guild_id), Reply::Unread(counts))
-                if self.selected_guild != Some(guild_id) =>
-            {
+            (RequestTag::DmConversations, Reply::DirectMessages(conversations)) => {
+                for conversation in &conversations {
+                    if !self
+                        .guilds
+                        .iter()
+                        .any(|guild| guild.id == conversation.guild.id)
+                    {
+                        self.guilds.push(conversation.guild.clone());
+                    }
+                }
+                self.dm.conversations = conversations;
+                self.dm.stale = false;
+                if self.dm.selected.is_some_and(|guild_id| {
+                    !self
+                        .dm
+                        .conversations
+                        .iter()
+                        .any(|conversation| conversation.guild.id == guild_id)
+                }) {
+                    self.dm.selected = None;
+                    self.dm.channel = None;
+                    self.dm.messages.clear();
+                    self.dm.loaded_channel = None;
+                    self.dm.history_loading = false;
+                }
+            }
+            (RequestTag::DmOpen { peer }, Reply::GuildCreated(guild)) => {
+                if !self.guilds.iter().any(|existing| existing.id == guild.id) {
+                    self.guilds.push(guild.clone());
+                }
+                let member = self
+                    .members
+                    .iter()
+                    .find(|member| member.author == peer)
+                    .cloned()
+                    .unwrap_or(MemberInfo {
+                        guild_id: guild.id,
+                        author: peer,
+                        display_name: self.display_name(peer),
+                        joined_at: 0,
+                    });
+                self.dm
+                    .conversations
+                    .retain(|conversation| conversation.guild.id != guild.id);
+                self.dm.conversations.push(DirectConversation {
+                    guild: guild.clone(),
+                    peer: member,
+                });
+                self.dm.select(guild.id);
+            }
+            (
+                RequestTag::DmHistory {
+                    guild_id,
+                    channel_id,
+                    ..
+                },
+                Reply::HistoryPage(page),
+            ) => {
+                if self.dm.selected == Some(guild_id) && self.dm.channel == Some(channel_id) {
+                    self.dm.messages = fold_messages(&page.events);
+                    self.dm.loaded_channel = Some(channel_id);
+                    self.dm.history_loading = false;
+                }
+            }
+            (RequestTag::DmUnread(guild_id), Reply::Unread(counts)) => {
                 // The selected guild's ordinary unread reply is authoritative;
                 // this one only badges a row in another conversation, so a
                 // stale answer cannot clear the open channel's marker.
-                self.dm_unread.insert(guild_id, counts.values().sum());
+                let total = counts.values().sum();
+                self.dm.unread.insert(guild_id, total);
+                if self.selected_guild != Some(guild_id) {
+                    self.dm_unread.insert(guild_id, total);
+                }
             }
             (
                 RequestTag::VoiceJoin {
@@ -4562,5 +4711,130 @@ mod tests {
         state.voice.error = Some("could not start WebRTC media".to_string());
         state.voice.clear_call();
         assert!(state.voice.error.is_none());
+    }
+
+    #[test]
+    fn dm_window_opens_selects_and_clears_the_previous_transcript() {
+        let mut state = AppState::new();
+        state.dm.open_window();
+        assert!(state.dm.open);
+        assert!(state.dm.focus);
+        assert!(state.dm.stale);
+
+        state.dm.select(GuildId([2; 32]));
+        state.dm.messages = fold_messages(&[message_event(
+            GuildId([2; 32]),
+            ChannelId([3; 16]),
+            "old",
+            1,
+        )]);
+        assert!(!state.dm.messages.is_empty());
+
+        state.dm.select(GuildId([4; 32]));
+        assert_eq!(state.dm.selected, Some(GuildId([4; 32])));
+        assert!(state.dm.messages.is_empty());
+        assert!(state.dm.channel.is_none());
+
+        state.dm.close_window();
+        assert!(!state.dm.open);
+        assert!(!state.dm.focus);
+    }
+
+    #[test]
+    fn a_dm_history_reply_stays_in_the_dm_window() {
+        let dm_guild = GuildId([2; 32]);
+        let dm_channel = ChannelId([3; 16]);
+        let mut state = AppState::new();
+        state.dm.open_window();
+        state.dm.select(dm_guild);
+        state.dm.channel = Some(dm_channel);
+        state.messages = fold_messages(&[message_event(
+            GuildId([1; 32]),
+            ChannelId([2; 16]),
+            "commune",
+            1,
+        )]);
+
+        state.apply_reply(
+            RequestTag::DmHistory {
+                guild_id: dm_guild,
+                channel_id: dm_channel,
+                cursor: None,
+            },
+            Ok(Reply::HistoryPage(ovvc_core::EventPage {
+                events: vec![message_event(dm_guild, dm_channel, "dm", 1)],
+                more: false,
+            })),
+        );
+
+        assert_eq!(state.dm.messages.len(), 1);
+        assert_eq!(state.dm.messages[0].body, "dm");
+        assert_eq!(state.dm.loaded_channel, Some(dm_channel));
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].body, "commune");
+    }
+
+    #[test]
+    fn a_dm_open_reply_selects_the_dm_window_without_switching_the_commune() {
+        let commune = GuildId([1; 32]);
+        let peer = identity().author_id();
+        let mut state = AppState::new();
+        state.selected_guild = Some(commune);
+        state.dm.open_window();
+        state.members = vec![MemberInfo {
+            guild_id: commune,
+            author: peer,
+            display_name: "Ada".to_string(),
+            joined_at: 1,
+        }];
+        let dm_guild = GuildMeta {
+            id: GuildId([2; 32]),
+            name: "ada, conleth".to_string(),
+            founder: peer,
+            created_at: 1,
+        };
+
+        state.apply_reply(
+            RequestTag::DmOpen { peer },
+            Ok(Reply::GuildCreated(dm_guild.clone())),
+        );
+
+        assert_eq!(state.dm.selected, Some(dm_guild.id));
+        assert_eq!(state.dm.conversations.len(), 1);
+        assert_eq!(state.dm.conversations[0].peer.display_name, "Ada");
+        assert_eq!(state.selected_guild, Some(commune));
+        assert!(state.messages.is_empty());
+    }
+
+    #[test]
+    fn a_dm_conversation_list_fills_the_window_without_touching_the_commune_list() {
+        let peer = identity().author_id();
+        let dm_guild = GuildMeta {
+            id: GuildId([2; 32]),
+            name: "ada, conleth".to_string(),
+            founder: peer,
+            created_at: 1,
+        };
+        let conversation = DirectConversation {
+            guild: dm_guild.clone(),
+            peer: MemberInfo {
+                guild_id: dm_guild.id,
+                author: peer,
+                display_name: "Ada".to_string(),
+                joined_at: 1,
+            },
+        };
+        let mut state = AppState::new();
+        state.dm.open_window();
+
+        state.apply_reply(
+            RequestTag::DmConversations,
+            Ok(Reply::DirectMessages(vec![conversation])),
+        );
+
+        assert_eq!(state.dm.conversations.len(), 1);
+        assert!(!state.dm.stale);
+        assert!(state.direct_messages.is_empty());
+        assert!(state.guilds.iter().any(|guild| guild.id == dm_guild.id));
     }
 }

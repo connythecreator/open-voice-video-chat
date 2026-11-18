@@ -746,6 +746,30 @@ impl App {
             }
         }
 
+        // The DM window has its own transcript. Once its channel tree names a
+        // channel, load that channel without touching the commune window.
+        if self.state.dm.open
+            && let (Some(guild_id), Some(channel_id)) =
+                (self.state.dm.selected, self.state.dm.channel)
+            && self.state.dm.loaded_channel != Some(channel_id)
+            && !self.state.dm.history_loading
+        {
+            self.state.dm.history_loading = true;
+            self.bridge.send(
+                Op::HistoryBefore {
+                    guild_id,
+                    channel_id,
+                    cursor: None,
+                    limit: HISTORY_PAGE,
+                },
+                RequestTag::DmHistory {
+                    guild_id,
+                    channel_id,
+                    cursor: None,
+                },
+            );
+        }
+
         // The profile panel refetches only when it was opened or a profile
         // event landed, so a refused GetMember does not become a request loop.
         if self.state.dialog == crate::state::Dialog::Profile
@@ -1656,6 +1680,32 @@ impl App {
                     Op::OpenDirectMessage { context, peer },
                     RequestTag::OpenDirectMessage { peer },
                 );
+            }
+            Action::OpenDmWindow => {
+                self.state.dm.open_window();
+                self.bridge
+                    .send(Op::ListDirectMessages, RequestTag::DmConversations);
+            }
+            Action::CloseDmWindow => self.state.dm.close_window(),
+            Action::SelectDm { guild_id } => {
+                self.state.dm.select(guild_id);
+                self.bridge.send(
+                    Op::ChannelTree { guild_id },
+                    RequestTag::ChannelTree(guild_id),
+                );
+            }
+            Action::OpenDmConversation { peer } => {
+                let context = self.state.dm.selected.or(self.state.selected_guild);
+                match context {
+                    Some(context) => self.bridge.send(
+                        Op::OpenDirectMessage { context, peer },
+                        RequestTag::DmOpen { peer },
+                    ),
+                    None => {
+                        self.state.error =
+                            Some("open a commune before starting a direct message".to_string());
+                    }
+                }
             }
             Action::CreateInvite { guild_id } => {
                 let addresses = self.state.invite_addresses();
