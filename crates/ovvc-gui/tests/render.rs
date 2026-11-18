@@ -856,10 +856,19 @@ fn network_settings_expose_the_listen_port_public_address_and_relay() {
         texts.iter().any(|text| text.contains("UPnP")),
         "the router limitation should be explained: {texts:?}"
     );
-    for hidden in ["relay only", "hide my IP", "mDNS", "sandbox"] {
+    #[cfg(not(feature = "unbacked-ui"))]
+    {
+        for hidden in ["relay only", "hide my IP", "sandbox"] {
+            assert!(
+                !texts.iter().any(|text| text.contains(hidden)),
+                "v0.1 must not surface the unimplemented {hidden} control: {texts:?}"
+            );
+        }
+        // The design's network subtitle names mDNS. It is copy, not a control;
+        // the unimplemented control would be its own label.
         assert!(
-            !texts.iter().any(|text| text.contains(hidden)),
-            "v0.1 must not surface the unimplemented {hidden} control: {texts:?}"
+            !texts.iter().any(|text| text.trim() == "mDNS"),
+            "v0.1 must not surface the unimplemented mDNS control: {texts:?}"
         );
     }
 }
@@ -2113,6 +2122,115 @@ fn search_state() -> AppState {
         }])),
     );
     state
+}
+
+#[test]
+fn the_settings_tabs_match_the_design() {
+    let user = parity_visible_texts(settings_state(SettingsTab::User, DetailLevel::Simple));
+    for expected in [
+        "[U] user",
+        "[V] v2",
+        "[N] network",
+        "[P] preferences",
+        "identity and profile; the level rail decides which rows are visible",
+    ] {
+        assert!(
+            user.iter().any(|text| text.contains(expected)),
+            "the user tab is missing {expected:?}: {user:?}"
+        );
+    }
+
+    let voice = parity_visible_texts(settings_state(SettingsTab::VoiceVideo, DetailLevel::Simple));
+    for expected in [
+        "voice and video; every value starts as a deliberate choice or an explicit off",
+        "input device",
+        "output device",
+        "push-to-talk",
+    ] {
+        assert!(
+            voice.iter().any(|text| text.contains(expected)),
+            "the v2 tab is missing {expected:?}: {voice:?}"
+        );
+    }
+
+    let network = parity_visible_texts(settings_state(SettingsTab::Network, DetailLevel::Simple));
+    for expected in [
+        "listen and dial addresses, peers, mDNS and the online state",
+        "state",
+        "peers",
+    ] {
+        assert!(
+            network.iter().any(|text| text.contains(expected)),
+            "the network tab is missing {expected:?}: {network:?}"
+        );
+    }
+
+    let preferences = parity_visible_texts(settings_state(
+        SettingsTab::Preferences,
+        DetailLevel::Simple,
+    ));
+    for expected in ["preferences", "theme", "notifications"] {
+        assert!(
+            preferences.iter().any(|text| text.contains(expected)),
+            "the preferences tab is missing {expected:?}: {preferences:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "unbacked-ui"))]
+#[test]
+fn the_plugins_tab_and_unbacked_rows_are_absent_by_default() {
+    for tab in SettingsTab::ALL {
+        for level in [DetailLevel::Advanced, DetailLevel::Expert] {
+            let texts = parity_visible_texts(settings_state(tab, level));
+            for banned in [
+                "[X] plugins",
+                "noise suppression",
+                "video quality",
+                "relay only",
+                "hide my IP",
+                "density",
+                "copy level",
+                "plugin permissions",
+            ] {
+                assert!(
+                    !texts.iter().any(|text| text.contains(banned)),
+                    "a default build shows {banned:?} under {tab:?} at {level:?}: {texts:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "unbacked-ui")]
+#[test]
+fn the_plugins_tab_is_present_with_the_feature() {
+    let state = settings_state(SettingsTab::Plugins, DetailLevel::Simple);
+    let texts = parity_visible_texts(state);
+    for expected in [
+        "[X] plugins",
+        "installed",
+        "available",
+        "permissions",
+        "sandbox",
+    ] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the plugins tab is missing {expected:?}: {texts:?}"
+        );
+    }
+
+    let state = settings_state(SettingsTab::Plugins, DetailLevel::Simple);
+    let mut harness = parity_harness(state);
+    harness.run();
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/design-preview/current");
+    std::fs::create_dir_all(&dir).expect("create the parity screenshot directory");
+    harness
+        .render()
+        .expect("render the plugins tab")
+        .save(dir.join("settings-plugins.png"))
+        .expect("write the plugins screenshot");
 }
 
 #[test]

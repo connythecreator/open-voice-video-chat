@@ -106,6 +106,12 @@ Owners:
 
 ## Settings, 13
 
+Task 6 first pass landed: the tab bar is now `[U] user`, `[V] v2`,
+`[N] network`, `[P] preferences` and `[X] plugins` in a design-review build,
+the four headers match the design, and the unbacked control rows are
+feature-only. Still open: the daemon and data expert rows, the exact row order
+and spacing on each tab, and the settings focus walk.
+
 - Tabs: `[U] user`, `[V] v2`, `[N] network`, `[P] preferences`, `[X] plugins`.
   The current tab label is `[V] voice`, and plugins is absent.
 - User: avatar with `[ change ]` (gated), display name, pronouns (advanced),

@@ -432,9 +432,13 @@ pub enum SettingsTab {
     VoiceVideo,
     Network,
     Preferences,
+    /// The design's plugin screens. There is no plugin host yet.
+    #[cfg(feature = "unbacked-ui")]
+    Plugins,
 }
 
 impl SettingsTab {
+    /// The backed tabs. The gated plugin tab is added by [`Self::tabs`].
     pub const ALL: [SettingsTab; 4] = [
         SettingsTab::User,
         SettingsTab::VoiceVideo,
@@ -442,12 +446,23 @@ impl SettingsTab {
         SettingsTab::Preferences,
     ];
 
+    /// Every tab this build shows.
+    pub fn tabs() -> Vec<SettingsTab> {
+        #[allow(unused_mut)]
+        let mut tabs = Self::ALL.to_vec();
+        #[cfg(feature = "unbacked-ui")]
+        tabs.push(SettingsTab::Plugins);
+        tabs
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             SettingsTab::User => "user",
-            SettingsTab::VoiceVideo => "voice",
+            SettingsTab::VoiceVideo => "v2",
             SettingsTab::Network => "network",
             SettingsTab::Preferences => "preferences",
+            #[cfg(feature = "unbacked-ui")]
+            SettingsTab::Plugins => "plugins",
         }
     }
 
@@ -457,6 +472,8 @@ impl SettingsTab {
             SettingsTab::VoiceVideo => "[V]",
             SettingsTab::Network => "[N]",
             SettingsTab::Preferences => "[P]",
+            #[cfg(feature = "unbacked-ui")]
+            SettingsTab::Plugins => "[X]",
         }
     }
 }

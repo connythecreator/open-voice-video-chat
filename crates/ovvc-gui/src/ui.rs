@@ -3689,9 +3689,15 @@ fn settings_list(
         );
         let description = match state.settings_tab {
             SettingsTab::User => "identity and profile; the level rail decides which rows are visible",
-            SettingsTab::VoiceVideo => "voice devices, push-to-talk and the media path",
-            SettingsTab::Network => "listen and dial addresses, relay and diagnostics",
+            SettingsTab::VoiceVideo => {
+                "voice and video; every value starts as a deliberate choice or an explicit off"
+            }
+            SettingsTab::Network => "listen and dial addresses, peers, mDNS and the online state",
             SettingsTab::Preferences => "notifications and appearance; theme is written to theme.toml",
+            #[cfg(feature = "unbacked-ui")]
+            SettingsTab::Plugins => {
+                "installed plugins, permissions, enable and disable, directory and sandbox state"
+            }
         };
         ui.label(RichText::new(description).size(10.0).color(t.muted));
         ui.add_space(4.0);
@@ -3827,6 +3833,17 @@ fn settings_list(
                         t,
                     );
                     row_divider(ui, t);
+
+                    settings_label(ui, "relay policy", Some("expert"), t);
+                    settings_value(ui, "direct only", t);
+                    row_divider(ui, t);
+
+                    #[cfg(feature = "unbacked-ui")]
+                    {
+                        settings_label(ui, "plugin permissions", Some("expert"), t);
+                        settings_value(ui, "none installed", t);
+                        row_divider(ui, t);
+                    }
                 }
 
                 if visible(DetailItem::Diagnostics, state.detail_level) {
@@ -3902,6 +3919,21 @@ fn settings_list(
                     ui.label(RichText::new("key: F8").size(10.0).color(t.faint));
                 });
                 row_divider(ui, t);
+
+                #[cfg(feature = "unbacked-ui")]
+                {
+                    settings_label(ui, "camera", Some("advanced"), t);
+                    settings_value(ui, "[ no camera ]  [ choose ]", t);
+                    row_divider(ui, t);
+
+                    settings_label(ui, "noise suppression", Some("advanced"), t);
+                    settings_value(ui, "[ off ]", t);
+                    row_divider(ui, t);
+
+                    settings_label(ui, "video quality", Some("advanced"), t);
+                    settings_value(ui, "balanced", t);
+                    row_divider(ui, t);
+                }
 
                 if visible(DetailItem::MediaKeys, state.detail_level) {
                     settings_label(ui, "e2ee epoch", Some(detail_tag(DetailItem::MediaKeys)), t);
@@ -4089,6 +4121,21 @@ fn settings_list(
                     );
                     row_divider(ui, t);
 
+                    #[cfg(feature = "unbacked-ui")]
+                    {
+                        settings_label(ui, "mDNS", Some("advanced"), t);
+                        settings_value(ui, "[ off ]", t);
+                        row_divider(ui, t);
+
+                        settings_label(ui, "relay only", Some("expert"), t);
+                        settings_value(ui, "[ not implemented ]", t);
+                        row_divider(ui, t);
+
+                        settings_label(ui, "hide my IP", Some("expert"), t);
+                        settings_value(ui, "[ not implemented ]", t);
+                        row_divider(ui, t);
+                    }
+
                     settings_label(
                         ui,
                         "peers",
@@ -4245,6 +4292,17 @@ fn settings_list(
                     row_divider(ui, t);
                 }
 
+                #[cfg(feature = "unbacked-ui")]
+                {
+                    settings_label(ui, "density", Some("expert"), t);
+                    settings_value(ui, "comfortable", t);
+                    row_divider(ui, t);
+
+                    settings_label(ui, "copy level", Some("expert"), t);
+                    settings_value(ui, "clean", t);
+                    row_divider(ui, t);
+                }
+
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
@@ -4264,6 +4322,29 @@ fn settings_list(
                     .color(t.faint),
                 );
             }
+            #[cfg(feature = "unbacked-ui")]
+            SettingsTab::Plugins => {
+                settings_label(ui, "installed", Some("simple"), t);
+                settings_value(ui, "(none)", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "available", Some("simple"), t);
+                settings_value(ui, "[ browse plugin directory ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "permissions", Some("advanced"), t);
+                settings_value(ui, "no plugin is enabled by default", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "plugin directory", Some("expert"), t);
+                settings_value(ui, "~/.local/share/ovvc/plugins", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "sandbox", Some("expert"), t);
+                settings_value(ui, "[ not implemented ]", t);
+                row_divider(ui, t);
+
+            }
         }
     });
 }
@@ -4278,6 +4359,7 @@ fn draw_settings_page(
         state.screen = ScreenView::Chat;
         return;
     }
+    let tabs = SettingsTab::tabs();
     // Arrow keys change tabs only when no text field has focus, so editing a
     // name with the caret does not jump to another tab.
     let focus = ui.ctx().memory(|memory| memory.focused());
@@ -4289,16 +4371,16 @@ fn draw_settings_page(
             )
         });
         if left || right {
-            let current = SettingsTab::ALL
+            let current = tabs
                 .iter()
                 .position(|tab| *tab == state.settings_tab)
                 .unwrap_or(0);
             let next = if left {
                 current.saturating_sub(1)
             } else {
-                (current + 1).min(SettingsTab::ALL.len() - 1)
+                (current + 1).min(tabs.len() - 1)
             };
-            state.settings_tab = SettingsTab::ALL[next];
+            state.settings_tab = tabs[next];
         }
     }
 
@@ -4319,11 +4401,11 @@ fn draw_settings_page(
             ui.horizontal_centered(|ui| {
                 let compact = ui.available_width() < 640.0;
                 let tab_width = if compact {
-                    ((ui.available_width() - 16.0) / SettingsTab::ALL.len() as f32).max(38.0)
+                    ((ui.available_width() - 16.0) / tabs.len() as f32).max(38.0)
                 } else {
                     104.0
                 };
-                for tab in SettingsTab::ALL {
+                for tab in tabs.iter().copied() {
                     let selected = state.settings_tab == tab;
                     let text = if compact {
                         tab.icon().to_string()
