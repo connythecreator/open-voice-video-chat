@@ -1993,6 +1993,58 @@ fn voice_state(joined: bool, level: DetailLevel) -> AppState {
     state
 }
 
+fn fourth() -> Identity {
+    Identity::from_seed([13u8; 32])
+}
+
+fn voice_grid_state(share: bool) -> AppState {
+    let mut state = voice_state(true, DetailLevel::Simple);
+    let voice_id = ChannelId([5; 16]);
+    let local = me().author_id();
+    let ada = other().author_id();
+    let grace = third().author_id();
+    let noah = fourth().author_id();
+    let member_state = |speaking, video, screen_share| VoiceMemberState {
+        speaking,
+        video,
+        screen_share,
+        ..VoiceMemberState::default()
+    };
+    if let Some(snapshot) = state.voice.snapshots.get_mut(&voice_id) {
+        snapshot.members = vec![
+            VoiceMember {
+                author: local,
+                joined_at_ms: 10,
+                last_seen_ms: 20,
+                state: member_state(true, true, false),
+                profiles: ProfileSet::STANDARD,
+            },
+            VoiceMember {
+                author: ada,
+                joined_at_ms: 11,
+                last_seen_ms: 21,
+                state: member_state(false, true, share),
+                profiles: ProfileSet::STANDARD,
+            },
+            VoiceMember {
+                author: grace,
+                joined_at_ms: 12,
+                last_seen_ms: 22,
+                state: member_state(false, false, false),
+                profiles: ProfileSet::STANDARD,
+            },
+            VoiceMember {
+                author: noah,
+                joined_at_ms: 13,
+                last_seen_ms: 23,
+                state: member_state(false, true, false),
+                profiles: ProfileSet::STANDARD,
+            },
+        ];
+    }
+    state
+}
+
 fn network_map_state() -> AppState {
     let mut state = populated_state();
     state.screen = ScreenView::NetworkMap;
@@ -2344,6 +2396,81 @@ fn the_dm_window_has_its_composer_and_status_bar() {
             "the DM window is missing {expected:?}: {texts:?}"
         );
     }
+}
+
+#[test]
+fn the_camera_grid_and_share_stage_match_the_sketch() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/design-preview/current");
+    std::fs::create_dir_all(&dir).expect("create the parity screenshot directory");
+
+    let mut harness = parity_harness(voice_grid_state(false));
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in ["participants", "[camera on]", "[camera off]"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the camera grid is missing {expected:?}: {texts:?}"
+        );
+    }
+    harness
+        .render()
+        .expect("render the camera grid")
+        .save(dir.join("voice-camera-grid.png"))
+        .expect("write the camera grid screenshot");
+
+    let mut harness = parity_harness(voice_grid_state(true));
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in ["participants", "[sharing]"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the share stage is missing {expected:?}: {texts:?}"
+        );
+    }
+    harness
+        .render()
+        .expect("render the share stage")
+        .save(dir.join("voice-share-stage.png"))
+        .expect("write the share stage screenshot");
+}
+
+#[cfg(not(feature = "unbacked-ui"))]
+#[test]
+fn the_source_picker_is_absent_by_default() {
+    let texts = parity_visible_texts(voice_grid_state(false));
+    assert!(
+        !texts.iter().any(|text| text.contains("source picker")),
+        "a default build shows the unbacked source picker: {texts:?}"
+    );
+}
+
+#[cfg(feature = "unbacked-ui")]
+#[test]
+fn the_source_picker_shows_with_the_feature() {
+    let mut state = voice_grid_state(true);
+    state.voice.source_picker_open = true;
+    let mut harness = parity_harness(state);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("source picker")),
+        "the design-review build did not show the source picker: {texts:?}"
+    );
+    for deleted in ["share source title", "[display]"] {
+        assert!(
+            !texts.iter().any(|text| text.contains(deleted)),
+            "deleted design text was restored as {deleted:?}: {texts:?}"
+        );
+    }
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/design-preview/current");
+    std::fs::create_dir_all(&dir).expect("create the parity screenshot directory");
+    harness
+        .render()
+        .expect("render the source picker")
+        .save(dir.join("video-source-picker.png"))
+        .expect("write the source picker screenshot");
 }
 
 #[test]

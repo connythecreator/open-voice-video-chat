@@ -96,6 +96,11 @@ open: the compact find field and the guild tab and sidebar rows.
 
 ## Voice, 12 and 18
 
+Task 9 first pass landed: the camera grid with initials fallback, the share
+stage, the participant strip and the gated source picker. Still open: the
+design's control labels (`[mic]`, `[deafen]`, `[ptt]`, `[grid]`, `[stage]`,
+`[fullscreen]`), exact tile spacing and source enumeration.
+
 - Joined: the control row carries mute, deafen, PTT, camera, share, grid,
   stage, fullscreen and leave. The current row has mute, deafen, PTT, camera
   and screen, and no grid, stage or fullscreen.

@@ -736,6 +736,9 @@ pub struct VoiceUi {
     pub muted: bool,
     pub deafened: bool,
     pub push_to_talk: bool,
+    /// The design-review source picker is open. Gated behind `unbacked-ui` in
+    /// the UI because the daemon cannot enumerate displays or windows.
+    pub source_picker_open: bool,
 }
 
 impl VoiceUi {
@@ -751,6 +754,7 @@ impl VoiceUi {
         self.audio = None;
         self.videos.clear();
         self.error = None;
+        self.source_picker_open = false;
     }
 
     /// Forget the local call and every cached snapshot, for a guild switch.

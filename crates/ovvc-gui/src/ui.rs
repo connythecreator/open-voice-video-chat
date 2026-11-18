@@ -9,7 +9,7 @@
 
 use egui::text::LayoutJob;
 use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
-use ovvc_control::{PresenceStatus, VoiceMemberState, now_ms};
+use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, ChannelView, ErrorClass, GuildId, GuildMeta,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
@@ -1352,8 +1352,31 @@ fn draw_voice_panel(
         );
     });
 
+    #[cfg(feature = "unbacked-ui")]
+    if joined_here && voice_flag_button(ui, "share", state.voice.source_picker_open, t).clicked() {
+        state.voice.source_picker_open = !state.voice.source_picker_open;
+    }
+
     if joined_here {
-        draw_video_previews(ui, state, t);
+        draw_call_stage(ui, state, snapshot.as_ref(), t);
+        #[cfg(feature = "unbacked-ui")]
+        if state.voice.source_picker_open {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 120.0), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::ZERO, t.panel);
+            ui.painter().rect_stroke(
+                rect,
+                egui::CornerRadius::ZERO,
+                Stroke::new(1.0, t.border),
+                egui::StrokeKind::Inside,
+            );
+            // The design deleted the picker's visible text, so the panel has no
+            // replacement copy; the accessible name is the only label.
+            ui.ctx().accesskit_node_builder(response.id, |builder| {
+                builder.set_label("source picker");
+            });
+        }
     }
 
     if !joined_here {
@@ -1559,65 +1582,154 @@ fn voice_flag_button(
 }
 
 /// Draw the latest decoded camera and screen frames for the local call.
-fn draw_video_previews(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
-    if state.voice.videos.is_empty() {
+fn preview_texture(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    author: ovvc_core::AuthorId,
+    source: ovvc_ipc::VideoSourceKind,
+) -> Option<egui::TextureHandle> {
+    let preview = state.voice.videos.get_mut(&(author, source))?;
+    if (preview.texture.is_none() || preview.texture_version != preview.version)
+        && let Some(latest) = &preview.latest
+        && preview.width > 0
+        && preview.height > 0
+        && !latest.is_empty()
+    {
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [preview.width as usize, preview.height as usize],
+            latest,
+        );
+        if let Some(texture) = &mut preview.texture {
+            texture.set(image, egui::TextureOptions::LINEAR);
+        } else {
+            preview.texture = Some(ui.ctx().load_texture(
+                format!("ovvc-video-{}-{:?}", author.short(), source),
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        preview.texture_version = preview.version;
+    }
+    preview.texture.clone()
+}
+
+fn draw_call_stage(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    snapshot: Option<&VoiceSnapshot>,
+    t: &theme::Palette,
+) {
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    if snapshot.members.is_empty() {
         return;
     }
-    ui.add_space(6.0);
-    let keys: Vec<(ovvc_core::AuthorId, ovvc_ipc::VideoSourceKind)> =
-        state.voice.videos.keys().copied().collect();
-    for key in keys {
-        let Some(preview) = state.voice.videos.get_mut(&key) else {
-            continue;
-        };
-        if (preview.texture.is_none() || preview.texture_version != preview.version)
-            && let Some(latest) = &preview.latest
-            && preview.width > 0
-            && preview.height > 0
-            && !latest.is_empty()
-        {
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [preview.width as usize, preview.height as usize],
-                latest,
-            );
-            if let Some(texture) = &mut preview.texture {
-                texture.set(image, egui::TextureOptions::LINEAR);
-            } else {
-                preview.texture = Some(ui.ctx().load_texture(
-                    format!("ovvc-video-{}-{:?}", key.0.short(), key.1),
-                    image,
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
-            preview.texture_version = preview.version;
-        }
-        let texture = preview.texture.clone();
-        let error = preview.error.clone();
-        let aspect = if preview.width > 0 {
-            preview.height as f32 / preview.width as f32
-        } else {
-            9.0 / 16.0
-        };
+
+    if let Some(sharer) = snapshot
+        .members
+        .iter()
+        .find(|member| member.state.screen_share)
+    {
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if let Some(texture) = texture {
-                let width = 320.0;
-                ui.add(
-                    egui::Image::new(&texture)
-                        .fit_to_exact_size(egui::vec2(width, (width * aspect).max(1.0))),
-                );
-            }
-            ui.vertical(|ui| {
+            ui.label(
+                RichText::new(format!("[sharing] {}", state.display_name(sharer.author)))
+                    .size(11.0)
+                    .color(t.cyan),
+            );
+        });
+        let texture = preview_texture(ui, state, sharer.author, ovvc_ipc::VideoSourceKind::Screen);
+        egui::Frame::new()
+            .fill(t.input)
+            .stroke(Stroke::new(1.0, t.border))
+            .inner_margin(egui::Margin::symmetric(4, 4))
+            .show(ui, |ui| {
+                ui.set_min_size(egui::vec2(ui.available_width(), 170.0));
+                if let Some(texture) = texture {
+                    ui.add(
+                        egui::Image::new(&texture)
+                            .fit_to_exact_size(egui::vec2(ui.available_width(), 170.0)),
+                    );
+                }
+            });
+    }
+
+    ui.add_space(6.0);
+    for chunk in snapshot.members.chunks(2) {
+        ui.horizontal(|ui| {
+            let width = ((ui.available_width() - 8.0) / 2.0).max(80.0);
+            for member in chunk {
+                let name = state.display_name(member.author);
+                let texture = if member.state.video {
+                    preview_texture(ui, state, member.author, ovvc_ipc::VideoSourceKind::Camera)
+                } else {
+                    None
+                };
+                egui::Frame::new()
+                    .fill(t.input)
+                    .stroke(Stroke::new(1.0, t.border))
+                    .inner_margin(egui::Margin::symmetric(4, 4))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(width - 8.0, 90.0));
+                        if let Some(texture) = texture {
+                            ui.add(
+                                egui::Image::new(&texture)
+                                    .fit_to_exact_size(egui::vec2(width - 12.0, 90.0)),
+                            );
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                let initial = name.chars().next().unwrap_or('?');
+                                ui.label(
+                                    RichText::new(initial.to_string())
+                                        .size(24.0)
+                                        .strong()
+                                        .color(t.accent),
+                                );
+                            });
+                        }
+                    });
+                let mut marks = String::new();
+                if member.state.speaking {
+                    marks.push_str("[spk] ");
+                }
+                if state.identity == Some(member.author) {
+                    marks.push_str("[you] ");
+                }
+                marks.push_str(if member.state.video {
+                    "[camera on]"
+                } else {
+                    "[camera off]"
+                });
                 ui.label(
-                    RichText::new(format!("{} {:?}", key.0.short(), key.1))
+                    RichText::new(format!("{name} {marks}"))
                         .size(10.0)
                         .color(t.muted),
                 );
-                if let Some(error) = error {
-                    ui.label(RichText::new(error).size(10.0).color(t.red));
-                }
-            });
+            }
         });
     }
+
+    let strip = snapshot
+        .members
+        .iter()
+        .map(|member| {
+            let mark = if member.state.speaking {
+                "[spk]"
+            } else if member.state.muted {
+                "[mute]"
+            } else {
+                ""
+            };
+            format!("{mark} {}", state.display_name(member.author))
+        })
+        .collect::<Vec<_>>()
+        .join("  ");
+    ui.label(
+        RichText::new(format!("participants  {strip}"))
+            .size(10.0)
+            .color(t.muted),
+    );
 }
 
 fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
@@ -4824,6 +4936,7 @@ fn setup_step_content(
             } else {
                 state.wizard_name.trim().to_string()
             };
+            #[allow(unused_mut)]
             let mut rows = vec![
                 ("identity", name),
                 ("avatar", "initials".to_string()),
