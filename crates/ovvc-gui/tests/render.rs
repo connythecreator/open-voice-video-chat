@@ -2399,6 +2399,72 @@ fn the_dm_window_has_its_composer_and_status_bar() {
 }
 
 #[test]
+fn the_utility_screens_match_the_design() {
+    let invite = parity_visible_texts(invite_state());
+    for expected in [
+        "this code is the whole invitation",
+        "[c] copy",
+        "[+] create another",
+    ] {
+        assert!(
+            invite.iter().any(|text| text.contains(expected)),
+            "the invite dialog is missing {expected:?}: {invite:?}"
+        );
+    }
+
+    let search = parity_visible_texts(search_state());
+    assert!(
+        search
+            .iter()
+            .any(|text| text.contains("the daemon build is green")),
+        "the search results lost the hit body: {search:?}"
+    );
+
+    let diagnostics = parity_visible_texts(diagnostics_state());
+    for expected in ["diagnostics", "error classes", "current alert"] {
+        assert!(
+            diagnostics.iter().any(|text| text.contains(expected)),
+            "the diagnostics screen is missing {expected:?}: {diagnostics:?}"
+        );
+    }
+
+    let empty = parity_visible_texts(connected_state());
+    for expected in [
+        "welcome to ovvc",
+        "[+] start a commune",
+        "[>] join a friend",
+    ] {
+        assert!(
+            empty.iter().any(|text| text.contains(expected)),
+            "the empty state is missing {expected:?}: {empty:?}"
+        );
+    }
+
+    let theme = parity_visible_texts(settings_state(
+        SettingsTab::Preferences,
+        DetailLevel::Simple,
+    ));
+    for preset in ["[ Phosphor ]", "[ Amber ]", "[ Ice ]", "[ Paper ]"] {
+        assert!(
+            theme.iter().any(|text| text.contains(preset)),
+            "the theme picker is missing {preset:?}: {theme:?}"
+        );
+    }
+}
+
+#[test]
+fn the_invite_code_field_has_an_accessible_name() {
+    let mut harness = harness_with(invite_state(), [1180.0, 760.0]);
+    // The strict harness panics if an input widget has no accessible name.
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("invite code")),
+        "the invite code field has no accessible name: {texts:?}"
+    );
+}
+
+#[test]
 fn the_network_map_matches_the_design() {
     let mut state = network_map_state();
     state.detail_level = DetailLevel::Expert;

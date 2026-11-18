@@ -2889,12 +2889,15 @@ fn draw_dialogs(
                             .color(t.faint),
                         );
                     } else {
-                        ui.add(
+                        let response = ui.add(
                             egui::TextEdit::multiline(&mut state.invite_code)
                                 .frame(field_frame(t))
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
                         );
+                        ui.ctx().accesskit_node_builder(response.id, |builder| {
+                            builder.set_label("invite code");
+                        });
                         ui.horizontal(|ui| {
                             if icon_text_button(ui, "c", "copy", "Copy the invite code", t).clicked() {
                                 ui.ctx().copy_text(state.invite_code.clone());

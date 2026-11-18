@@ -177,6 +177,11 @@ latency labels and the relayed-link state.
 
 ## Utility, 16
 
+Task 11 first pass landed: the invite copy, search hit, diagnostics classes,
+empty state and four theme presets are asserted, and the invite code field has
+an accessible name. Still open: the attachment view's visual parity and the
+design's exact dialog geometry.
+
 - Invite: the ready state, copy/create-another and the join path. The invite
   code multiline field has no accessible name; add one with a test.
 - Search: the results list and hit states.
