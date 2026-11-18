@@ -10,8 +10,10 @@
 //! captures and publishes one packet, mixes and plays whatever the peer
 //! jitter buffers have ready, and reports speaking changes. Once a second it
 //! publishes [`AudioStats`]. A [`AudioCommand::Stop`] closes the device, sends
-//! [`AudioEvent::Stopped`] and exits; an error sends [`AudioEvent::Error`] and
-//! exits after closing the device.
+//! [`AudioEvent::Stopped`] and exits; a fatal error sends [`AudioEvent::Error`]
+//! and exits after closing the device. A refused [`AudioCommand::SetDevices`]
+//! also sends [`AudioEvent::Error`], but keeps the previous device and the
+//! service running.
 
 use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
@@ -128,6 +130,13 @@ pub enum AudioCommand {
     ///
     /// This is local device state and is never published as a roster flag.
     PushToTalkHeld(bool),
+    /// Reopen the capture and playback streams on different devices without
+    /// ending the service. The new engine is built before the old one is shut
+    /// down, and a failed open leaves the current devices running.
+    SetDevices {
+        capture_device: String,
+        playback_device: String,
+    },
     /// Write one already-mixed PCM frame to the playback device.
     ///
     /// A star hub owns its local mix in [`HubMixer`](crate::HubMixer) and
@@ -197,6 +206,10 @@ enum ServiceCommand {
         push_to_talk: bool,
     },
     PushToTalkHeld(bool),
+    SetDevices {
+        capture_device: String,
+        playback_device: String,
+    },
     Playback(Vec<i16>),
     Stop,
 }
@@ -247,6 +260,13 @@ impl AudioHandle {
                 push_to_talk,
             },
             AudioCommand::PushToTalkHeld(held) => ServiceCommand::PushToTalkHeld(held),
+            AudioCommand::SetDevices {
+                capture_device,
+                playback_device,
+            } => ServiceCommand::SetDevices {
+                capture_device,
+                playback_device,
+            },
             AudioCommand::Playback(samples) => ServiceCommand::Playback(samples),
             AudioCommand::Stop => ServiceCommand::Stop,
         };
@@ -290,6 +310,12 @@ pub fn spawn(config: AudioCallConfig) -> Result<(AudioHandle, std::thread::JoinH
                     generation,
                     event: AudioEvent::Error("the audio service panicked".to_string()),
                 });
+                let _ = events.send(AudioEventEnvelope {
+                    guild_id,
+                    channel_id,
+                    generation,
+                    event: AudioEvent::Stopped,
+                });
             }
         })
         .map_err(AudioError::Io)?;
@@ -307,11 +333,20 @@ fn run_service(
     let events = config.events.clone();
 
     if let Err(err) = service_loop(config, commands, media) {
+        // An error retires the service, so announce the stop as well. A
+        // non-fatal error, such as a refused device switch, is sent from
+        // inside the loop and does not reach this branch.
         let _ = events.send(AudioEventEnvelope {
             guild_id,
             channel_id,
             generation,
             event: AudioEvent::Error(err.to_string()),
+        });
+        let _ = events.send(AudioEventEnvelope {
+            guild_id,
+            channel_id,
+            generation,
+            event: AudioEvent::Stopped,
         });
     }
 }
@@ -351,11 +386,11 @@ fn open_engine(config: &AudioCallConfig) -> Result<(AudioEngine, &'static str)> 
 }
 
 fn service_loop(
-    config: AudioCallConfig,
+    mut config: AudioCallConfig,
     mut commands: mpsc::UnboundedReceiver<ServiceCommand>,
     mut media: mpsc::Receiver<MediaPacket>,
 ) -> Result<()> {
-    let (mut engine, backend_name) = open_engine(&config)?;
+    let (mut engine, mut backend_name) = open_engine(&config)?;
     // Apply the join-time gates before the first capture or playback step, so
     // a member who joins muted, deafened or on push-to-talk never sends or
     // plays a frame while the daemon's initial SetState is in flight.
@@ -387,11 +422,12 @@ fn service_loop(
 
     let result = drive(
         &mut engine,
+        &mut config,
         &mut commands,
         &mut media,
         &events,
         &envelope,
-        backend_name,
+        &mut backend_name,
         tick,
         &mut last_speaking,
         &mut last_stats,
@@ -408,30 +444,70 @@ fn service_loop(
 #[allow(clippy::too_many_arguments)]
 fn drive(
     engine: &mut AudioEngine,
+    config: &mut AudioCallConfig,
     commands: &mut mpsc::UnboundedReceiver<ServiceCommand>,
     media: &mut mpsc::Receiver<MediaPacket>,
     events: &broadcast::Sender<AudioEventEnvelope>,
     envelope: &impl Fn(AudioEvent) -> AudioEventEnvelope,
-    backend_name: &'static str,
+    backend_name: &mut &'static str,
     tick: Duration,
     last_speaking: &mut bool,
     last_stats: &mut Instant,
     energy: &mut Energy,
 ) -> Result<()> {
+    // Keep the gates in the service as well as the engine, so a device switch
+    // can apply them to the replacement engine before it handles a frame.
+    let mut muted = config.muted;
+    let mut deafened = config.deafened;
+    let mut push_to_talk = config.push_to_talk;
+    let mut push_to_talk_held = false;
+
     loop {
         let mut stop = false;
         loop {
             match commands.try_recv() {
                 Ok(ServiceCommand::SetState {
-                    muted,
-                    deafened,
-                    push_to_talk,
+                    muted: next_muted,
+                    deafened: next_deafened,
+                    push_to_talk: next_push_to_talk,
                 }) => {
+                    muted = next_muted;
+                    deafened = next_deafened;
+                    push_to_talk = next_push_to_talk;
                     engine.set_muted(muted)?;
                     engine.set_deafened(deafened)?;
                     engine.set_push_to_talk(push_to_talk);
                 }
-                Ok(ServiceCommand::PushToTalkHeld(held)) => engine.set_push_to_talk_held(held),
+                Ok(ServiceCommand::PushToTalkHeld(held)) => {
+                    push_to_talk_held = held;
+                    engine.set_push_to_talk_held(held);
+                }
+                Ok(ServiceCommand::SetDevices {
+                    capture_device,
+                    playback_device,
+                }) => {
+                    if let Err(error) = switch_devices(
+                        engine,
+                        config,
+                        backend_name,
+                        capture_device,
+                        playback_device,
+                        muted,
+                        deafened,
+                        push_to_talk,
+                        push_to_talk_held,
+                    ) {
+                        // A bad picker choice must not kill a live call. The
+                        // old engine is still running; tell the frontend why
+                        // the choice did not apply.
+                        let _ = events.send(envelope(AudioEvent::Error(error)));
+                    } else {
+                        *last_speaking = engine.speaking();
+                        *last_stats = Instant::now()
+                            .checked_sub(STATS_INTERVAL)
+                            .unwrap_or_else(Instant::now);
+                    }
+                }
                 Ok(ServiceCommand::Playback(samples)) => {
                     // An empty mix is a valid tick with nothing ready; it must
                     // not be written as a zero-length device frame.
@@ -493,6 +569,67 @@ fn drive(
 
         std::thread::sleep(tick);
     }
+}
+
+/// Reopen both streams on new devices without ending the call.
+///
+/// The replacement engine is built and its call gates are applied before the
+/// old device is closed, so a device that cannot open leaves the current
+/// engine running. The configuration only keeps the new names once the switch
+/// has succeeded, which matches the service's stats and a later switch.
+#[allow(clippy::too_many_arguments)]
+fn switch_devices(
+    engine: &mut AudioEngine,
+    config: &mut AudioCallConfig,
+    backend_name: &mut &'static str,
+    capture_device: String,
+    playback_device: String,
+    muted: bool,
+    deafened: bool,
+    push_to_talk: bool,
+    push_to_talk_held: bool,
+) -> std::result::Result<(), String> {
+    let previous = (
+        config.engine.capture_device.clone(),
+        config.engine.playback_device.clone(),
+    );
+    config.engine.capture_device = capture_device.clone();
+    config.engine.playback_device = playback_device.clone();
+    let opened = config
+        .engine
+        .validate()
+        .map_err(|error| error.to_string())
+        .and_then(|()| open_engine(config).map_err(|error| error.to_string()));
+    let (mut next, next_backend) = match opened {
+        Ok(pair) => pair,
+        Err(error) => {
+            config.engine.capture_device = previous.0;
+            config.engine.playback_device = previous.1;
+            return Err(format!(
+                "could not switch to capture device {capture_device:?} and playback device \
+                 {playback_device:?}: {error}"
+            ));
+        }
+    };
+    // A gate failure on the replacement must also leave the old engine alone.
+    if let Err(error) = next
+        .set_muted(muted)
+        .and_then(|()| next.set_deafened(deafened))
+    {
+        config.engine.capture_device = previous.0;
+        config.engine.playback_device = previous.1;
+        return Err(format!(
+            "the audio engine for capture device {capture_device:?} and playback device \
+             {playback_device:?} could not apply the call gates: {error}"
+        ));
+    }
+    next.set_push_to_talk(push_to_talk);
+    next.set_push_to_talk_held(push_to_talk_held);
+    // The new device is open, so the old one can be closed and replaced.
+    let _ = engine.shutdown();
+    *engine = next;
+    *backend_name = next_backend;
+    Ok(())
 }
 
 fn collect_stats(
@@ -689,6 +826,57 @@ mod tests {
         }
         assert!(!saw_error, "bad media was treated as a fatal service error");
         assert!(saw_stats, "the service stopped instead of publishing stats");
+    }
+
+    #[test]
+    fn switching_devices_does_not_stop_the_service() {
+        let (events, mut subscriber) = broadcast::channel(64);
+        let (handle, join) = spawn(config(events)).expect("spawn service");
+
+        // The null backend ignores the names, so this exercises the switch
+        // path without hardware. A real backend would reopen its streams.
+        handle
+            .send(AudioCommand::SetDevices {
+                capture_device: "plughw:1,0".to_string(),
+                playback_device: "plughw:0,0".to_string(),
+            })
+            .expect("set devices");
+
+        // Give the service time to handle the command and keep ticking.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_stats_after_switch = false;
+        while Instant::now() < deadline && !saw_stats_after_switch {
+            match subscriber.try_recv() {
+                Ok(AudioEventEnvelope { event, .. }) => match event {
+                    AudioEvent::Stats(_) => saw_stats_after_switch = true,
+                    AudioEvent::Stopped => panic!("a device switch stopped the service"),
+                    AudioEvent::Error(message) => panic!("a device switch failed: {message}"),
+                    _ => {}
+                },
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("event channel closed: {error}"),
+            }
+        }
+        assert!(
+            saw_stats_after_switch,
+            "the service stopped publishing stats"
+        );
+
+        handle.send(AudioCommand::Stop).expect("stop after switch");
+        join.join().expect("service thread");
+
+        let mut stopped = false;
+        while let Ok(AudioEventEnvelope { event, .. }) = subscriber.try_recv() {
+            if event == AudioEvent::Stopped {
+                stopped = true;
+            }
+        }
+        assert!(
+            stopped,
+            "Stop after a device switch must still stop the service"
+        );
     }
 
     #[test]

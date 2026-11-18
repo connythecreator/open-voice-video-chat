@@ -15,8 +15,8 @@ use ovvc_client::{
 };
 use ovvc_control::{ControlKind, PresenceStatus};
 use ovvc_frontend::{Presence, parse_minute};
-use ovvc_ipc::PolicyView;
-use ovvc_remote::Frontend;
+use ovvc_ipc::{AudioDeviceDto, PolicyView};
+use ovvc_remote::{AudioDeviceState, Frontend};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::broadcast;
 
@@ -302,6 +302,13 @@ pub struct App {
     pub typing: HashMap<ChannelId, HashMap<AuthorId, u64>>,
     /// Local voice-call state and the snapshots the sidebar renders.
     pub(crate) voice: voice::VoiceUi,
+    /// The audio devices the daemon can open, for `/devices` and the settings
+    /// tab. Empty until the daemon has answered.
+    pub audio_devices: Vec<AudioDeviceDto>,
+    /// The capture and playback devices currently selected. An empty name is
+    /// treated as `default`.
+    pub capture_device: String,
+    pub playback_device: String,
     /// The bracket spinner position. It only advances while something is
     /// actually loading, so an idle terminal is not redrawn every frame.
     pub(crate) spinner: Spinner,
@@ -347,6 +354,9 @@ impl App {
     pub fn new(client: Arc<dyn Frontend>, data_dir: PathBuf, options: AppOptions) -> Result<Self> {
         let existing_name = profile::load(&data_dir);
         let daemon_version = client.daemon_status().ok().map(|status| status.version);
+        // A daemon that predates the picker does not advertise the
+        // capability, so this simply leaves the `default` names in place.
+        let audio = client.audio_devices().ok();
         let screen = if existing_name.is_some() {
             Screen::Chat
         } else {
@@ -409,6 +419,18 @@ impl App {
             search_hits: Vec::new(),
             typing: HashMap::new(),
             voice: voice::VoiceUi::default(),
+            audio_devices: audio
+                .as_ref()
+                .map(|state| state.devices.clone())
+                .unwrap_or_default(),
+            capture_device: audio
+                .as_ref()
+                .map(|state| state.capture_device.clone())
+                .unwrap_or_else(|| "default".to_string()),
+            playback_device: audio
+                .as_ref()
+                .map(|state| state.playback_device.clone())
+                .unwrap_or_else(|| "default".to_string()),
             spinner: Spinner::default(),
             connecting: false,
             syncing: false,
@@ -1791,6 +1813,10 @@ impl App {
                         "/unmute [channel|guild]".to_string(),
                         "/voice <sub>        voice calls: join, leave, mute, deafen, ptt, status"
                             .to_string(),
+                        "/devices            audio devices, with the current capture and playback"
+                            .to_string(),
+                        "/device input <name>   choose the capture device".to_string(),
+                        "/device output <name>  choose the playback device".to_string(),
                         "/settings [tab]     full-page settings: user, voice, network, preferences"
                             .to_string(),
                         "/setup              the stepped first-run setup flow".to_string(),
@@ -2154,6 +2180,8 @@ impl App {
                 }
             }
             "voice" => self.voice_command(rest),
+            "devices" => self.devices_command(),
+            "device" => self.device_command(rest),
             "mute" | "unmute" => {
                 let Some(guild) = self.current_guild().map(|guild| guild.id) else {
                     self.status = "no commune selected".to_string();
@@ -2713,6 +2741,49 @@ impl App {
             title: "direct messages".to_string(),
             body,
         });
+    }
+
+    /// `/devices`: read the list from the daemon and show it in the overlay.
+    fn devices_command(&mut self) {
+        match self.client.audio_devices() {
+            Ok(state) => {
+                self.audio_devices = state.devices.clone();
+                self.capture_device = state.capture_device.clone();
+                self.playback_device = state.playback_device.clone();
+                self.overlay = Some(Overlay {
+                    title: "audio devices".to_string(),
+                    body: audio_device_lines(&state),
+                });
+            }
+            Err(error) => self.error = Some(format!("could not list audio devices: {error}")),
+        }
+    }
+
+    /// `/device input <name>` or `/device output <name>`.
+    fn device_command(&mut self, rest: &str) {
+        let choice = match parse_device_command(rest) {
+            Ok(choice) => choice,
+            Err(message) => {
+                self.status = message;
+                return;
+            }
+        };
+        let (capture, playback) = match choice {
+            DeviceChoice::Input(name) => (name, self.playback_device.clone()),
+            DeviceChoice::Output(name) => (self.capture_device.clone(), name),
+        };
+        match self.client.set_audio_devices(&capture, &playback) {
+            Ok(state) => {
+                self.audio_devices = state.devices;
+                self.capture_device = state.capture_device.clone();
+                self.playback_device = state.playback_device.clone();
+                self.status = format!(
+                    "audio devices: capture={} playback={}",
+                    self.capture_device, self.playback_device
+                );
+            }
+            Err(error) => self.error = Some(format!("could not set audio devices: {error}")),
+        }
     }
 
     fn refresh_notifications(&mut self) {
@@ -3437,6 +3508,67 @@ fn toggle_id<T: PartialEq + Copy>(list: &mut Vec<T>, id: T, mute: bool) {
 
 fn is_dialable(address: &str) -> bool {
     !address.starts_with("/ip4/0.0.0.0/") && !address.starts_with("/ip6/::/")
+}
+
+/// Which side of the call a `/device` command changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeviceChoice {
+    Input(String),
+    Output(String),
+}
+
+/// Parse `/device input <name>` or `/device output <name>`.
+///
+/// The name is everything after the direction, so an ALSA name with a space
+/// would survive, and an empty name is refused before anything is sent.
+fn parse_device_command(rest: &str) -> std::result::Result<DeviceChoice, String> {
+    let Some((direction, name)) = rest.split_once(char::is_whitespace) else {
+        return Err("usage: /device input <name> or /device output <name>".to_string());
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("usage: /device input <name> or /device output <name>".to_string());
+    }
+    match direction {
+        "input" => Ok(DeviceChoice::Input(name.to_string())),
+        "output" => Ok(DeviceChoice::Output(name.to_string())),
+        other => Err(format!(
+            "unknown device direction {other:?}; use /device input or /device output"
+        )),
+    }
+}
+
+/// The `/devices` overlay body, with the current selection marked.
+fn audio_device_lines(state: &AudioDeviceState) -> Vec<String> {
+    let mut lines = vec!["capture:".to_string()];
+    for device in state.devices.iter().filter(|device| device.input) {
+        let marker = if device.name == state.capture_device {
+            "*"
+        } else {
+            " "
+        };
+        lines.push(format!(
+            "  {marker} {}  {}",
+            device.name, device.description
+        ));
+    }
+    lines.push("playback:".to_string());
+    for device in state.devices.iter().filter(|device| device.output) {
+        let marker = if device.name == state.playback_device {
+            "*"
+        } else {
+            " "
+        };
+        lines.push(format!(
+            "  {marker} {}  {}",
+            device.name, device.description
+        ));
+    }
+    lines.push(format!(
+        "current: capture={} playback={}",
+        state.capture_device, state.playback_device
+    ));
+    lines
 }
 
 pub fn parse_invite(code: &str) -> Result<Invite> {
@@ -4184,6 +4316,28 @@ mod tests {
             )),
             "a message meant for the DM leaked into the public channel"
         );
+    }
+
+    #[test]
+    fn device_commands_parse_directions_and_names() {
+        assert_eq!(
+            parse_device_command("input plughw:1,0"),
+            Ok(DeviceChoice::Input("plughw:1,0".to_string()))
+        );
+        assert_eq!(
+            parse_device_command("output default"),
+            Ok(DeviceChoice::Output("default".to_string()))
+        );
+        // The name is the rest of the line, so an unusual name with a space
+        // still arrives whole.
+        assert_eq!(
+            parse_device_command("input usb microphone"),
+            Ok(DeviceChoice::Input("usb microphone".to_string()))
+        );
+        assert!(parse_device_command("").is_err());
+        assert!(parse_device_command("input").is_err());
+        assert!(parse_device_command("input   ").is_err());
+        assert!(parse_device_command("sideways default").is_err());
     }
 
     /// Once the DM guild syncs, the paused `/dm` must become the selected

@@ -19,7 +19,7 @@ use ovvc_egui_widgets::widgets::{
     separator, tooltip,
 };
 use ovvc_frontend::{Presence, VOICE_CAPACITY, format_date, reaction_label};
-use ovvc_ipc::{PolicyView, SearchHit, VoiceAudioStats};
+use ovvc_ipc::{AudioDeviceDto, PolicyView, SearchHit, VoiceAudioStats};
 
 use crate::markdown;
 use crate::state::{
@@ -2944,6 +2944,63 @@ fn category_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) 
     });
 }
 
+/// The name a picker shows before the daemon has answered.
+///
+/// The daemon's own default is `default`, so an empty unset name must not make
+/// the picker look like it has no device at all.
+fn current_audio_device(name: &str) -> &str {
+    if name.is_empty() { "default" } else { name }
+}
+
+/// One capture or playback picker, returning the device the person clicked.
+///
+/// `default` is always offered because it follows the desktop sound server and
+/// is valid even when enumeration returns nothing.
+fn audio_device_picker(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    accessible_name: &str,
+    current: &str,
+    devices: &[AudioDeviceDto],
+    input: bool,
+) -> Option<String> {
+    let mut chosen = None;
+    let selected_text = if current == "default" {
+        "default (system)"
+    } else {
+        current
+    };
+    let response = egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(RichText::new(selected_text).size(11.0))
+        .width(240.0)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(current == "default", "default (system)")
+                .clicked()
+            {
+                chosen = Some("default".to_string());
+            }
+            for device in devices
+                .iter()
+                .filter(|device| if input { device.input } else { device.output })
+            {
+                let selected = current == device.name;
+                let text = if device.description.is_empty() {
+                    device.name.clone()
+                } else {
+                    format!("{}  {}", device.name, device.description)
+                };
+                if ui.selectable_label(selected, text).clicked() {
+                    chosen = Some(device.name.clone());
+                }
+            }
+        });
+    // The row label above the picker is a separate text node, so name the
+    // combo box itself for screen readers and the accessibility check.
+    response.response.accessible_name(accessible_name);
+    chosen
+}
+
 /// The built-in palettes as bracket buttons, used by the settings tab and the
 /// getting-started window so both offer the same list.
 ///
@@ -3859,11 +3916,45 @@ fn settings_list(
             }
             SettingsTab::VoiceVideo => {
                 settings_label(ui, "input device", Some("simple"), t);
-                settings_value(ui, "default microphone", t);
+                ui.horizontal(|ui| {
+                    let current = current_audio_device(&state.capture_device);
+                    if let Some(chosen) = audio_device_picker(
+                        ui,
+                        "capture-device-picker",
+                        "input device",
+                        current,
+                        &state.audio_devices,
+                        true,
+                    ) && chosen != current
+                    {
+                        actions.push(Action::SetAudioDevices {
+                            capture_device: chosen,
+                            playback_device: current_audio_device(&state.playback_device)
+                                .to_string(),
+                        });
+                    }
+                });
                 row_divider(ui, t);
 
                 settings_label(ui, "output device", Some("simple"), t);
-                settings_value(ui, "default speakers", t);
+                ui.horizontal(|ui| {
+                    let current = current_audio_device(&state.playback_device);
+                    if let Some(chosen) = audio_device_picker(
+                        ui,
+                        "playback-device-picker",
+                        "output device",
+                        current,
+                        &state.audio_devices,
+                        false,
+                    ) && chosen != current
+                    {
+                        actions.push(Action::SetAudioDevices {
+                            capture_device: current_audio_device(&state.capture_device)
+                                .to_string(),
+                            playback_device: chosen,
+                        });
+                    }
+                });
                 row_divider(ui, t);
 
                 settings_label(ui, "push-to-talk", Some("simple"), t);
@@ -3908,7 +3999,7 @@ fn settings_list(
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "the daemon opens the default microphone and speakers; there is no per-window device selection.",
+                        "these choices are stored by the daemon and apply to the next call; a live call switches without dropping it.",
                     )
                     .size(9.0)
                     .color(t.faint),

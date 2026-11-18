@@ -25,9 +25,9 @@ use ovvc_client::{
 use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::CoreError;
 use ovvc_ipc::{
-    CAP_CAPABILITIES, DaemonCapabilities, DaemonClient, DaemonEvent, DaemonStatusDto, Endpoint,
-    ErrorKind, IPC_PROTOCOL, NotificationReason, NotificationSettings, Op, PolicyView, Reply,
-    VoiceAudioStats, endpoint_ready, protocol_major,
+    AudioDeviceDto, CAP_AUDIO_DEVICES, CAP_CAPABILITIES, DaemonCapabilities, DaemonClient,
+    DaemonEvent, DaemonStatusDto, Endpoint, ErrorKind, IPC_PROTOCOL, NotificationReason,
+    NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats, endpoint_ready, protocol_major,
 };
 #[cfg(unix)]
 use ovvc_ipc::{default_socket_path, read_daemon_info};
@@ -36,6 +36,17 @@ use tokio::task::JoinHandle;
 
 pub type ClientResult<T> = std::result::Result<T, ClientError>;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The device list and the capture and playback names currently selected.
+///
+/// Both audio device requests return this, so the terminal can show the
+/// refreshed state after a set without a second round trip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceState {
+    pub devices: Vec<AudioDeviceDto>,
+    pub capture_device: String,
+    pub playback_device: String,
+}
 
 /// The slice of the client surface the terminal frontend uses.
 ///
@@ -282,6 +293,14 @@ pub trait Frontend: Send + Sync + 'static {
         options: NetworkOptions,
     ) -> BoxFuture<'a, ClientResult<GuildMeta>>;
     fn disconnect(&self, guild_id: GuildId);
+    /// List the audio devices a picker can offer and the current selection.
+    fn audio_devices(&self) -> ClientResult<AudioDeviceState>;
+    /// Choose the capture and playback devices, returning the refreshed list.
+    fn set_audio_devices(
+        &self,
+        capture_device: &str,
+        playback_device: &str,
+    ) -> ClientResult<AudioDeviceState>;
 }
 
 impl Frontend for RemoteClient {
@@ -668,6 +687,18 @@ impl Frontend for RemoteClient {
 
     fn disconnect(&self, guild_id: GuildId) {
         RemoteClient::disconnect(self, guild_id);
+    }
+
+    fn audio_devices(&self) -> ClientResult<AudioDeviceState> {
+        RemoteClient::audio_devices(self)
+    }
+
+    fn set_audio_devices(
+        &self,
+        capture_device: &str,
+        playback_device: &str,
+    ) -> ClientResult<AudioDeviceState> {
+        RemoteClient::set_audio_devices(self, capture_device, playback_device)
     }
 }
 
@@ -1144,6 +1175,29 @@ impl Frontend for Client {
     fn disconnect(&self, guild_id: GuildId) {
         Client::disconnect(self, guild_id);
     }
+
+    /// An in-process client has no daemon audio service, so there is no
+    /// device backend to enumerate. The system default is the honest answer,
+    /// and the terminal widget tests only need a well-formed reply.
+    fn audio_devices(&self) -> ClientResult<AudioDeviceState> {
+        Ok(AudioDeviceState {
+            devices: Vec::new(),
+            capture_device: "default".to_string(),
+            playback_device: "default".to_string(),
+        })
+    }
+
+    fn set_audio_devices(
+        &self,
+        capture_device: &str,
+        playback_device: &str,
+    ) -> ClientResult<AudioDeviceState> {
+        Ok(AudioDeviceState {
+            devices: Vec::new(),
+            capture_device: capture_device.to_string(),
+            playback_device: playback_device.to_string(),
+        })
+    }
 }
 
 /// How [`RemoteClient::connect`] reaches the daemon.
@@ -1337,6 +1391,67 @@ impl RemoteClient {
         }
         match self.call(Op::Capabilities)? {
             Reply::Capabilities(capabilities) => Ok(Some(capabilities)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Whether the daemon advertised `capability` in its `Welcome`.
+    fn supports(&self, capability: &str) -> bool {
+        self.client
+            .state()
+            .capabilities
+            .iter()
+            .any(|name| name == capability)
+    }
+
+    /// The audio devices and the current capture and playback choice.
+    ///
+    /// The handshake decides this, so a daemon that predates the picker is
+    /// never sent an op it cannot decode.
+    pub fn audio_devices(&self) -> ClientResult<AudioDeviceState> {
+        if !self.supports(CAP_AUDIO_DEVICES) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the audio-devices capability"
+            )));
+        }
+        match self.call(Op::ListAudioDevices)? {
+            Reply::AudioDevices {
+                devices,
+                capture_device,
+                playback_device,
+            } => Ok(AudioDeviceState {
+                devices,
+                capture_device,
+                playback_device,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Choose the capture and playback devices and return the refreshed state.
+    pub fn set_audio_devices(
+        &self,
+        capture_device: &str,
+        playback_device: &str,
+    ) -> ClientResult<AudioDeviceState> {
+        if !self.supports(CAP_AUDIO_DEVICES) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the audio-devices capability"
+            )));
+        }
+        match self.call(Op::SetAudioDevices {
+            capture_device: capture_device.to_string(),
+            playback_device: playback_device.to_string(),
+        })? {
+            Reply::AudioDevices {
+                devices,
+                capture_device,
+                playback_device,
+            } => Ok(AudioDeviceState {
+                devices,
+                capture_device,
+                playback_device,
+            }),
             other => Err(unexpected(other)),
         }
     }

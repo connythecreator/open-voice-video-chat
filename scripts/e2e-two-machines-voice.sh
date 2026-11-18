@@ -37,6 +37,8 @@ PORT="${PORT:-41000}"
 HOLD_SECS="${HOLD_SECS:-20}"
 GUILD="${GUILD:-voice-e2e}"
 CHANNEL="${CHANNEL:-standup}"
+B_INPUT="${B_INPUT:-default}"
+B_OUTPUT="${B_OUTPUT:-}"
 
 STAGE=0
 [[ "${1:-}" == "--stage" ]] && STAGE=1
@@ -204,6 +206,14 @@ stop_b
 echo "== starting B online (alsa, real speakers) =="
 start_b --online
 
+if [[ -n "$B_OUTPUT" ]]; then
+    echo "== choosing B devices through the picker =="
+    ssh_b "$B_BIN --data-dir $B_DIR --socket $B_SOCK --config $B_DIR/config.toml \
+        audio set --input '$B_INPUT' --output '$B_OUTPUT'" 2>&1 | sed 's/^/  /'
+    ssh_b "$B_BIN --data-dir $B_DIR --socket $B_SOCK --config $B_DIR/config.toml \
+        audio devices" 2>&1 | grep '^\*' | sed 's/^/  current /'
+fi
+
 echo "== both join the voice channel =="
 "$BIN" --data-dir "$A_DIR" --socket "$A_SOCK" --config "$A_CONFIG" \
     voice "$GUILD" join "$CHANNEL" >/dev/null
@@ -222,6 +232,20 @@ while (( SECONDS < deadline )); do
     sleep 1
 done
 printf '%s\n' "$STATUS"
+
+if [[ "${LIVE_SWITCH:-0}" == 1 && -n "$B_OUTPUT" ]]; then
+    echo "== live switch on B: $B_OUTPUT -> default -> $B_OUTPUT =="
+    ssh_b "$B_BIN --data-dir $B_DIR --socket $B_SOCK --config $B_DIR/config.toml \
+        audio set --input '$B_INPUT' --output default" >/dev/null 2>&1
+    sleep 3
+    ssh_b "$B_BIN --data-dir $B_DIR --socket $B_SOCK --config $B_DIR/config.toml \
+        voice '$GUILD' status '$CHANNEL'" 2>&1 | grep '^audio:' | sed 's/^/  after default: /'
+    ssh_b "$B_BIN --data-dir $B_DIR --socket $B_SOCK --config $B_DIR/config.toml \
+        audio set --input '$B_INPUT' --output '$B_OUTPUT'" >/dev/null 2>&1
+    sleep 3
+    ssh_b "$B_BIN --data-dir $B_DIR --socket $B_SOCK --config $B_DIR/config.toml \
+        voice '$GUILD' status '$CHANNEL'" 2>&1 | grep '^audio:' | sed 's/^/  after picked: /'
+fi
 
 echo
 echo "== the 440 Hz tone should now be audible on B's speakers for ${HOLD_SECS}s =="

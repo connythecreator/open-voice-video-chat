@@ -17,7 +17,7 @@ use ovvc_core::{
     TimelineEntry, parse_mentions, timeline,
 };
 use ovvc_ipc::{
-    ConnectionState, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError,
+    AudioDeviceDto, ConnectionState, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError,
     NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit, VideoSourceKind,
     VoiceAudioStats,
 };
@@ -102,6 +102,8 @@ pub enum RequestTag {
     SetNotificationSettings,
     /// The selected guild's policy read model.
     Policy(GuildId),
+    /// The audio device list and the current capture and playback choice.
+    AudioDevices,
     Shutdown,
     Other,
 }
@@ -272,6 +274,11 @@ pub enum Action {
     SetDisplayName {
         guild_id: GuildId,
         display_name: String,
+    },
+    /// Choose the daemon's capture and playback devices.
+    SetAudioDevices {
+        capture_device: String,
+        playback_device: String,
     },
     /// Show one member's profile.
     OpenProfile {
@@ -876,6 +883,14 @@ pub struct AppState {
     pub control: Option<ControlSnapshot>,
     /// The selected guild's voice calls and this window's local call state.
     pub voice: VoiceUi,
+    /// The audio devices the daemon can open, for the settings pickers.
+    pub audio_devices: Vec<AudioDeviceDto>,
+    /// The capture and playback devices currently selected. Empty until the
+    /// daemon answers, and the UI treats an empty name as `default`.
+    pub capture_device: String,
+    pub playback_device: String,
+    /// The capability names the daemon advertised in its `Welcome`.
+    pub capabilities: Vec<String>,
     pub session_id: Option<SessionId>,
     pub connection: Option<ConnectionStateDto>,
     /// The selected guild's policy read model, once the daemon has answered.
@@ -1448,6 +1463,7 @@ impl AppState {
                 } else if state.connected {
                     self.daemon_error = None;
                 }
+                self.capabilities = state.capabilities;
             }
             Message::BridgeError(error) => self.error = Some(error),
             // The application answers a resync by clearing its request flags,
@@ -1608,6 +1624,18 @@ impl AppState {
                 if self.selected_guild == Some(guild_id) {
                     self.policy = Some(view);
                 }
+            }
+            (
+                RequestTag::AudioDevices,
+                Reply::AudioDevices {
+                    devices,
+                    capture_device,
+                    playback_device,
+                },
+            ) => {
+                self.audio_devices = devices;
+                self.capture_device = capture_device;
+                self.playback_device = playback_device;
             }
             (RequestTag::Members(guild_id), Reply::Members(members)) => {
                 if self.selected_guild == Some(guild_id) {

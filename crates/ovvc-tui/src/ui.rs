@@ -1707,8 +1707,18 @@ fn settings_body(app: &App, t: &Palette) -> Vec<Line<'static>> {
             }
         }
         SettingsTab::VoiceVideo => {
-            add(&mut lines, "input device    default microphone".to_string());
-            add(&mut lines, "output device   default speakers".to_string());
+            let capture = if app.capture_device.is_empty() {
+                "default"
+            } else {
+                &app.capture_device
+            };
+            let playback = if app.playback_device.is_empty() {
+                "default"
+            } else {
+                &app.playback_device
+            };
+            add(&mut lines, format!("input device    {capture}"));
+            add(&mut lines, format!("output device   {playback}"));
             add(&mut lines, "push-to-talk    off   key: F8".to_string());
             if app.detail_level == DetailLevel::Expert
                 && let Some(audio) = &app.voice.audio
