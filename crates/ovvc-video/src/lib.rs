@@ -22,6 +22,13 @@ pub mod rav1e_encoder;
 #[cfg(feature = "av1")]
 pub use rav1e_encoder::{Rav1eEncoder, Rav1eSettings};
 
+/// The out-of-line FFmpeg encoder and the automatic FFmpeg-or-rav1e choice.
+#[cfg(feature = "ffmpeg")]
+pub mod ffmpeg_encoder;
+
+#[cfg(feature = "ffmpeg")]
+pub use ffmpeg_encoder::{AutoEncoder, FfmpegEncoder, FfmpegSettings, ffmpeg_supports_encoder};
+
 /// The Linux V4L2 webcam source.
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
 pub mod v4l2;
@@ -31,5 +38,7 @@ pub use v4l2::V4l2Camera;
 
 pub use error::{MAX_VIDEO_FRAME_BYTES, Result, VideoError};
 pub use frame::{MAX_VIDEO_DIMENSION, PixelFormat, VideoFrame};
-pub use pipeline::{PassthroughEncoder, VideoEncoder, VideoPacket, VideoPipeline};
+pub use pipeline::{
+    EncodedUnit, EncoderStats, PassthroughEncoder, VideoEncoder, VideoPacket, VideoPipeline,
+};
 pub use source::{SourceInfo, SourceKind, SyntheticSource, VideoSource};

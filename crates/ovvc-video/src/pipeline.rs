@@ -7,18 +7,61 @@ use crate::VideoError;
 use crate::frame::{PixelFormat, VideoFrame};
 use crate::source::{SourceKind, VideoSource};
 
-/// An encoder the pipeline drives. Implementations may be native, pure Rust or
-/// a test passthrough; the pipeline only needs I420 in and access units out.
+/// One encoded access unit with the capture time it belongs to.
 ///
-/// One input frame can produce several access units, which is why the result
-/// is a list rather than one buffer.
-pub trait VideoEncoder {
-    fn codec(&self) -> &'static str;
-    fn encode(&mut self, frame: &VideoFrame, keyframe: bool) -> Result<Vec<Vec<u8>>>;
+/// An out-of-line encoder returns units several frames behind the capture, so
+/// the unit, not the current frame, is the authority for timing and for whether
+/// the unit is a keyframe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedUnit {
+    pub timestamp_us: u64,
+    /// Whether the encoder says this unit is a keyframe. The FFmpeg and rav1e
+    /// backends read this from the encoded frame, not from the capture-side
+    /// request, so it is safe to use as a random-access point.
+    pub keyframe: bool,
+    pub payload: Vec<u8>,
+}
 
-    /// Release the packets the encoder still holds. A live encoder may return
+/// How an encoder is running, for a UI or a probe to report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncoderStats {
+    pub submitted: u64,
+    pub encoded: u64,
+    pub dropped: u64,
+    pub last_latency_ms: u64,
+    pub max_latency_ms: u64,
+}
+
+/// An encoder the pipeline drives. Implementations may be a subprocess, a pure
+/// Rust codec or a test passthrough; the pipeline only needs I420 in and access
+/// units out.
+///
+/// One input frame can produce several access units, and an out-of-line encoder
+/// may produce none for the current frame, which is why the result is a list.
+pub trait VideoEncoder {
+    /// The wire codec, such as `av1` or `raw`.
+    fn codec(&self) -> &'static str;
+
+    /// The implementation behind the wire codec, such as `ffmpeg` or `rav1e`.
+    fn backend(&self) -> &'static str {
+        self.codec()
+    }
+
+    /// Counters for an out-of-line encoder; synchronous encoders leave them at
+    /// zero.
+    fn stats(&self) -> EncoderStats {
+        EncoderStats::default()
+    }
+
+    /// Encode one frame. `keyframe` is a request: an encoder that only keys on
+    /// its own schedule, such as a rawvideo FFmpeg worker, treats it as a hint.
+    /// The units that come back carry the keyframe flag the encoder actually
+    /// produced, so callers should trust the unit rather than the request.
+    fn encode(&mut self, frame: &VideoFrame, keyframe: bool) -> Result<Vec<EncodedUnit>>;
+
+    /// Release the units the encoder still holds. A live encoder may return
     /// nothing; a file-style encoder uses this when the source ends.
-    fn flush(&mut self) -> Result<Vec<Vec<u8>>> {
+    fn flush(&mut self) -> Result<Vec<EncodedUnit>> {
         Ok(Vec::new())
     }
 }
@@ -31,11 +74,15 @@ impl VideoEncoder for PassthroughEncoder {
         "raw"
     }
 
-    fn encode(&mut self, frame: &VideoFrame, _keyframe: bool) -> Result<Vec<Vec<u8>>> {
+    fn encode(&mut self, frame: &VideoFrame, keyframe: bool) -> Result<Vec<EncodedUnit>> {
         if frame.format != PixelFormat::I420 {
             return Err(VideoError::UnsupportedFormat("passthrough needs I420"));
         }
-        Ok(vec![frame.data.clone()])
+        Ok(vec![EncodedUnit {
+            timestamp_us: frame.timestamp_us,
+            keyframe,
+            payload: frame.data.clone(),
+        }])
     }
 }
 
@@ -44,11 +91,19 @@ impl<E: VideoEncoder + ?Sized> VideoEncoder for Box<E> {
         (**self).codec()
     }
 
-    fn encode(&mut self, frame: &VideoFrame, keyframe: bool) -> Result<Vec<Vec<u8>>> {
+    fn backend(&self) -> &'static str {
+        (**self).backend()
+    }
+
+    fn stats(&self) -> EncoderStats {
+        (**self).stats()
+    }
+
+    fn encode(&mut self, frame: &VideoFrame, keyframe: bool) -> Result<Vec<EncodedUnit>> {
         (**self).encode(frame, keyframe)
     }
 
-    fn flush(&mut self) -> Result<Vec<Vec<u8>>> {
+    fn flush(&mut self) -> Result<Vec<EncodedUnit>> {
         (**self).flush()
     }
 }
@@ -112,51 +167,51 @@ impl<S: VideoSource, E: VideoEncoder> VideoPipeline<S, E> {
             if self.finished {
                 return Ok(None);
             }
-            let Some(frame) = self.source.next_frame()? else {
-                self.finished = true;
-                let payloads = self.encoder.flush()?;
-                if let Some(last) = self.last_frame.as_ref() {
-                    for payload in payloads {
-                        self.pending.push_back(VideoPacket {
-                            kind: self.source.info().kind,
-                            codec: self.encoder.codec(),
-                            timestamp_us: last.timestamp_us,
-                            width: last.width,
-                            height: last.height,
-                            keyframe: false,
-                            payload,
-                        });
-                    }
+            if let Some(frame) = self.source.next_frame()? {
+                let i420 = frame.to_i420()?;
+                let keyframe = self.frames.is_multiple_of(self.keyframe_interval);
+                let units = self.encoder.encode(&i420, keyframe)?;
+                let dimensions = (i420.width, i420.height);
+                self.last_frame = Some(i420);
+                self.frames = self.frames.saturating_add(1);
+                for unit in units {
+                    self.pending.push_back(VideoPacket {
+                        kind: self.source.info().kind,
+                        codec: self.encoder.codec(),
+                        timestamp_us: unit.timestamp_us,
+                        width: dimensions.0,
+                        height: dimensions.1,
+                        keyframe: unit.keyframe,
+                        payload: unit.payload,
+                    });
                 }
                 continue;
-            };
-            let i420 = frame.to_i420()?;
-            let keyframe = self.frames.is_multiple_of(self.keyframe_interval);
-            let payloads = self.encoder.encode(&i420, keyframe)?;
-            let meta = VideoPacket {
-                kind: self.source.info().kind,
-                codec: self.encoder.codec(),
-                timestamp_us: i420.timestamp_us,
-                width: i420.width,
-                height: i420.height,
-                keyframe,
-                payload: Vec::new(),
-            };
-            for payload in payloads {
+            }
+            self.finished = true;
+            let units = self.encoder.flush()?;
+            let dimensions = self
+                .last_frame
+                .as_ref()
+                .map(|frame| (frame.width, frame.height))
+                .unwrap_or((0, 0));
+            for unit in units {
                 self.pending.push_back(VideoPacket {
-                    payload,
-                    ..meta.clone()
+                    kind: self.source.info().kind,
+                    codec: self.encoder.codec(),
+                    timestamp_us: unit.timestamp_us,
+                    width: dimensions.0,
+                    height: dimensions.1,
+                    keyframe: unit.keyframe,
+                    payload: unit.payload,
                 });
             }
-            self.last_frame = Some(i420);
-            self.frames = self.frames.saturating_add(1);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PassthroughEncoder, VideoEncoder, VideoPacket, VideoPipeline};
+    use super::{EncodedUnit, PassthroughEncoder, VideoEncoder, VideoPacket, VideoPipeline};
     use crate::Result;
     use crate::VideoError;
     use crate::frame::{PixelFormat, VideoFrame};
@@ -171,9 +226,13 @@ mod tests {
             "recording"
         }
 
-        fn encode(&mut self, frame: &VideoFrame, _keyframe: bool) -> Result<Vec<Vec<u8>>> {
+        fn encode(&mut self, frame: &VideoFrame, keyframe: bool) -> Result<Vec<EncodedUnit>> {
             self.seen.push((frame.format, frame.timestamp_us));
-            Ok(vec![frame.data.clone()])
+            Ok(vec![EncodedUnit {
+                timestamp_us: frame.timestamp_us,
+                keyframe,
+                payload: frame.data.clone(),
+            }])
         }
     }
 
@@ -184,8 +243,35 @@ mod tests {
             "two"
         }
 
-        fn encode(&mut self, _frame: &VideoFrame, _keyframe: bool) -> Result<Vec<Vec<u8>>> {
-            Ok(vec![vec![1, 2], vec![3, 4]])
+        fn encode(&mut self, frame: &VideoFrame, keyframe: bool) -> Result<Vec<EncodedUnit>> {
+            Ok(vec![
+                EncodedUnit {
+                    timestamp_us: frame.timestamp_us,
+                    keyframe,
+                    payload: vec![1, 2],
+                },
+                EncodedUnit {
+                    timestamp_us: frame.timestamp_us,
+                    keyframe,
+                    payload: vec![3, 4],
+                },
+            ])
+        }
+    }
+
+    struct DelayedEncoder;
+
+    impl VideoEncoder for DelayedEncoder {
+        fn codec(&self) -> &'static str {
+            "delayed"
+        }
+
+        fn encode(&mut self, frame: &VideoFrame, keyframe: bool) -> Result<Vec<EncodedUnit>> {
+            Ok(vec![EncodedUnit {
+                timestamp_us: frame.timestamp_us.saturating_sub(1000),
+                keyframe,
+                payload: vec![1],
+            }])
         }
     }
 
@@ -276,6 +362,14 @@ mod tests {
         assert_eq!(first.timestamp_us, second.timestamp_us);
         assert_eq!(first.payload, vec![1, 2]);
         assert_eq!(second.payload, vec![3, 4]);
+    }
+
+    #[test]
+    fn a_delayed_encoder_keeps_its_own_timestamp() {
+        let source = SyntheticSource::camera(2, 2).with_frames(2);
+        let mut pipeline = VideoPipeline::new(source, DelayedEncoder);
+        let first = pipeline.next_packet().expect("packet").expect("packet");
+        assert!(first.timestamp_us < 1_000);
     }
 
     #[test]

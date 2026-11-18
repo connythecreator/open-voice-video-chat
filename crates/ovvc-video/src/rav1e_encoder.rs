@@ -4,13 +4,16 @@
 //! no nasm, cc or CMake. The encoder runs in low-latency mode, which disables
 //! frame reordering, and emits a keyframe at most every
 //! [`Rav1eSettings::keyframe_interval`] frames.
+//!
+//! rav1e encodes on the calling thread. It is the fallback when FFmpeg is not
+//! installed; see [`crate::ffmpeg_encoder`] for the out-of-line primary.
 
 use rav1e::prelude::*;
 
 use crate::Result;
 use crate::VideoError;
 use crate::frame::{PixelFormat, VideoFrame};
-use crate::pipeline::VideoEncoder;
+use crate::pipeline::{EncodedUnit, VideoEncoder};
 
 /// Encoder tuning exposed to the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +46,7 @@ pub struct Rav1eEncoder {
     context: Option<Context<u8>>,
     width: u32,
     height: u32,
+    last_timestamp_us: u64,
 }
 
 impl Rav1eEncoder {
@@ -52,6 +56,7 @@ impl Rav1eEncoder {
             context: None,
             width: 0,
             height: 0,
+            last_timestamp_us: 0,
         }
     }
 
@@ -84,6 +89,17 @@ impl Rav1eEncoder {
         }
         Ok(self.context.as_mut().expect("context was just created"))
     }
+
+    fn units(&self, packets: Vec<(Vec<u8>, bool)>) -> Vec<EncodedUnit> {
+        packets
+            .into_iter()
+            .map(|(payload, keyframe)| EncodedUnit {
+                timestamp_us: self.last_timestamp_us,
+                keyframe,
+                payload,
+            })
+            .collect()
+    }
 }
 
 impl VideoEncoder for Rav1eEncoder {
@@ -91,10 +107,15 @@ impl VideoEncoder for Rav1eEncoder {
         "av1"
     }
 
-    fn encode(&mut self, frame: &VideoFrame, _keyframe: bool) -> Result<Vec<Vec<u8>>> {
+    fn backend(&self) -> &'static str {
+        "rav1e"
+    }
+
+    fn encode(&mut self, frame: &VideoFrame, _keyframe: bool) -> Result<Vec<EncodedUnit>> {
         if frame.format != PixelFormat::I420 {
             return Err(VideoError::UnsupportedFormat("rav1e needs I420"));
         }
+        self.last_timestamp_us = frame.timestamp_us;
         let width = frame.width as usize;
         let height = frame.height as usize;
         let context = self.context(frame.width, frame.height)?;
@@ -107,23 +128,31 @@ impl VideoEncoder for Rav1eEncoder {
         context
             .send_frame(rav1e_frame)
             .map_err(|status| VideoError::Encoder(status.to_string()))?;
-        Ok(drain(context))
+        let packets = drain(context);
+        Ok(self.units(packets))
     }
 
-    fn flush(&mut self) -> Result<Vec<Vec<u8>>> {
+    /// Low-latency rav1e emits one packet per frame, so a flushed packet is
+    /// labelled with the last submitted timestamp. Each packet carries its own
+    /// frame type, so the keyframe flag stays accurate.
+    fn flush(&mut self) -> Result<Vec<EncodedUnit>> {
         let Some(context) = self.context.as_mut() else {
             return Ok(Vec::new());
         };
         context.flush();
-        Ok(drain(context))
+        let packets = drain(context);
+        Ok(self.units(packets))
     }
 }
 
-fn drain(context: &mut Context<u8>) -> Vec<Vec<u8>> {
+fn drain(context: &mut Context<u8>) -> Vec<(Vec<u8>, bool)> {
     let mut packets = Vec::new();
     loop {
         match context.receive_packet() {
-            Ok(packet) => packets.push(packet.data),
+            Ok(packet) => {
+                let keyframe = packet.frame_type == FrameType::KEY;
+                packets.push((packet.data, keyframe));
+            }
             Err(EncoderStatus::NeedMoreData)
             | Err(EncoderStatus::EnoughData)
             | Err(EncoderStatus::LimitReached) => break,

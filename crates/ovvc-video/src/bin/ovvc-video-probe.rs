@@ -1,20 +1,21 @@
 //! Capture a real webcam or a synthetic source through the video pipeline.
 //!
 //! With `--camera 0` on a Linux build made with `--features v4l2`, the probe
-//! opens the camera, converts each frame to I420, encodes it with the pure-Rust
-//! AV1 encoder and reports the packet count, checksum, timing and optionally a
-//! PPM preview. Without a camera it runs the synthetic source on every
-//! platform.
+//! opens the camera, converts each frame to I420, encodes it and reports the
+//! packet count, checksum, timing and optionally a PPM preview and an IVF file.
+//! The default encoder is `auto`: FFmpeg (out of line, `libsvtav1`) when the
+//! binary is available, otherwise the pure-Rust rav1e encoder. Without a camera
+//! it runs the synthetic source on every platform.
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use ovvc_video::source::SyntheticSource;
 use ovvc_video::{PassthroughEncoder, VideoEncoder, VideoFrame, VideoPipeline, VideoSource};
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(
     name = "ovvc-video-probe",
     about = "Capture a webcam or synthetic source through the video pipeline"
@@ -38,17 +39,46 @@ struct Args {
     #[arg(long, default_value_t = 480)]
     height: u32,
 
-    /// Encoder: `av1` (pure Rust) or `raw` (I420 passthrough).
-    #[arg(long, default_value = "av1")]
+    /// Encoder: `auto` (FFmpeg, then rav1e), `ffmpeg`, `av1` (pure Rust rav1e)
+    /// or `raw` (I420 passthrough).
+    #[arg(long, default_value = "auto")]
     encoder: String,
 
-    /// AV1 target bitrate in kilobits per second.
+    /// AV1 target bitrate in kilobits per second, for the rav1e encoder.
     #[arg(long, default_value_t = 800)]
     bitrate: u32,
 
     /// rav1e speed preset, 0 slowest to 10 fastest.
     #[arg(long, default_value_t = 10)]
     speed: u8,
+
+    /// FFmpeg executable to run.
+    #[arg(long, default_value = "ffmpeg")]
+    ffmpeg: String,
+
+    /// FFmpeg AV1 encoder name.
+    #[arg(long, default_value = "libsvtav1")]
+    ffmpeg_codec: String,
+
+    /// FFmpeg encoder preset.
+    #[arg(long, default_value = "10")]
+    ffmpeg_preset: String,
+
+    /// Constant quality for the libavcodec encoders.
+    #[arg(long, default_value_t = 35)]
+    crf: u32,
+
+    /// Frames that may wait for the FFmpeg worker before new frames are dropped.
+    #[arg(long, default_value_t = 2)]
+    queue_depth: usize,
+
+    /// Maximum frames between keyframes.
+    #[arg(long, default_value_t = 60)]
+    keyframe_interval: u64,
+
+    /// Extra FFmpeg arguments for a hardware encoder, repeated per argument.
+    #[arg(long = "ffmpeg-extra")]
+    ffmpeg_extra: Vec<String>,
 
     /// Write the latest frame to this PPM file.
     #[arg(long)]
@@ -79,12 +109,20 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let source = open_source(&args)?;
     let info = *source.info();
-    let encoder = build_encoder(&args)?;
+    let (encoder, detail) = build_encoder(&args, &info)?;
+    if let Some(detail) = &detail {
+        println!("encoder_detail={detail}");
+    }
     let codec = encoder.codec();
-    let mut pipeline = VideoPipeline::new(source, encoder);
+    let backend = encoder.backend();
+    let mut pipeline =
+        VideoPipeline::new(source, encoder).with_keyframe_interval(args.keyframe_interval);
+    let synthetic = args.camera.is_none() && args.device.is_none();
+    let pace = Duration::from_secs_f64(1.0 / info.frame_rate().max(1.0));
     let started = Instant::now();
     let mut checksum = 0xcbf29ce484222325u64;
     let mut captured = 0u64;
+    let mut keyframes = 0u64;
     let mut encoded: Vec<Vec<u8>> = Vec::new();
     while captured < args.frames {
         let Some(packet) = pipeline.next_packet()? else {
@@ -94,12 +132,19 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             checksum ^= u64::from(*byte);
             checksum = checksum.wrapping_mul(0x100000001b3);
         }
+        if packet.keyframe {
+            keyframes += 1;
+        }
         if args.ivf.is_some() {
             encoded.push(packet.payload.clone());
         }
         captured += 1;
+        if synthetic {
+            std::thread::sleep(pace);
+        }
     }
     let elapsed_ms = started.elapsed().as_millis();
+    let stats = pipeline.encoder().stats();
     if let Some(path) = &args.ivf {
         let fourcc = if codec == "av1" { "AV01" } else { "I420" };
         write_ivf(
@@ -117,38 +162,106 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     println!(
         "source={:?} width={} height={} format={:?} packets={captured} codec={codec} \
-         checksum={checksum:016x} elapsed_ms={elapsed_ms}",
-        info.kind, info.width, info.height, info.format,
+         backend={backend} keyframes={keyframes} checksum={checksum:016x} elapsed_ms={elapsed_ms} \
+         submitted={} encoded={} dropped={} latency_ms={}/{}",
+        info.kind,
+        info.width,
+        info.height,
+        info.format,
+        stats.submitted,
+        stats.encoded,
+        stats.dropped,
+        stats.last_latency_ms,
+        stats.max_latency_ms,
     );
     Ok(())
 }
 
-fn build_encoder(args: &Args) -> Result<Box<dyn VideoEncoder>, Box<dyn std::error::Error>> {
+/// The chosen encoder and, for `auto`, a note on why it was chosen.
+type BuiltEncoder = (Box<dyn VideoEncoder>, Option<String>);
+
+fn build_encoder(
+    args: &Args,
+    info: &ovvc_video::SourceInfo,
+) -> Result<BuiltEncoder, Box<dyn std::error::Error>> {
     match args.encoder.as_str() {
-        "raw" => Ok(Box::new(PassthroughEncoder)),
-        "av1" => {
+        "raw" => Ok((Box::new(PassthroughEncoder), None)),
+        "av1" | "rav1e" => {
             #[cfg(feature = "av1")]
             {
                 let bitrate_bps = args.bitrate.saturating_mul(1000).min(i32::MAX as u32) as i32;
-                Ok(Box::new(ovvc_video::Rav1eEncoder::new(
-                    ovvc_video::Rav1eSettings {
-                        bitrate_bps,
-                        speed: args.speed,
-                        ..ovvc_video::Rav1eSettings::default()
-                    },
-                )))
+                let encoder = ovvc_video::Rav1eEncoder::new(ovvc_video::Rav1eSettings {
+                    bitrate_bps,
+                    speed: args.speed,
+                    keyframe_interval: args.keyframe_interval,
+                    frame_rate_num: info.frame_rate_num,
+                    frame_rate_den: info.frame_rate_den,
+                });
+                Ok((Box::new(encoder), None))
             }
             #[cfg(not(feature = "av1"))]
             {
+                let _ = info;
                 Err(
-                    "this build has no AV1 encoder; rebuild with the av1 feature or use \
-                     --encoder raw"
+                    "this build has no pure-Rust AV1 encoder; rebuild with the av1 feature or \
+                     use --encoder raw"
                         .to_string()
                         .into(),
                 )
             }
         }
-        other => Err(format!("unsupported encoder {other:?}; expected av1 or raw").into()),
+        "ffmpeg" => {
+            #[cfg(feature = "ffmpeg")]
+            {
+                let settings = ffmpeg_settings(args);
+                let encoder = ovvc_video::FfmpegEncoder::new(info, settings)?;
+                Ok((Box::new(encoder), None))
+            }
+            #[cfg(not(feature = "ffmpeg"))]
+            {
+                let _ = info;
+                Err(
+                    "this build has no FFmpeg encoder; rebuild with the ffmpeg feature"
+                        .to_string()
+                        .into(),
+                )
+            }
+        }
+        "auto" => {
+            #[cfg(feature = "ffmpeg")]
+            {
+                let selected = ovvc_video::AutoEncoder::select(info, &ffmpeg_settings(args))?;
+                let detail = selected.detail().to_string();
+                Ok((Box::new(selected), Some(detail)))
+            }
+            #[cfg(not(feature = "ffmpeg"))]
+            {
+                let (encoder, _) = build_encoder(
+                    &Args {
+                        encoder: "av1".to_string(),
+                        ..args.clone()
+                    },
+                    info,
+                )?;
+                Ok((encoder, Some("without the ffmpeg feature".to_string())))
+            }
+        }
+        other => {
+            Err(format!("unsupported encoder {other:?}; expected auto, ffmpeg, av1 or raw").into())
+        }
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+fn ffmpeg_settings(args: &Args) -> ovvc_video::FfmpegSettings {
+    ovvc_video::FfmpegSettings {
+        binary: args.ffmpeg.clone(),
+        codec: args.ffmpeg_codec.clone(),
+        preset: args.ffmpeg_preset.clone(),
+        crf: args.crf,
+        keyframe_interval: args.keyframe_interval,
+        queue_depth: args.queue_depth,
+        extra_args: args.ffmpeg_extra.clone(),
     }
 }
 
@@ -227,8 +340,10 @@ fn write_ivf(
     file.write_all(fourcc.as_bytes())?;
     file.write_all(&(width as u16).to_le_bytes())?;
     file.write_all(&(height as u16).to_le_bytes())?;
-    file.write_all(&rate_den.to_le_bytes())?;
+    // IVF's rate is the timebase denominator and its scale is the numerator,
+    // so 30 fps is rate 30, scale 1.
     file.write_all(&rate_num.to_le_bytes())?;
+    file.write_all(&rate_den.to_le_bytes())?;
     file.write_all(&(packets.len() as u32).to_le_bytes())?;
     file.write_all(&0u32.to_le_bytes())?;
     for (index, packet) in packets.iter().enumerate() {
