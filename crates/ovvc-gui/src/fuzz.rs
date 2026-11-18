@@ -2005,15 +2005,8 @@ fn opens_a_dm_from_a_profile_selects_it_and_sends_a_message() {
     });
     assert_eq!(run.state().dialog, Dialog::None);
 
-    // Go back to the commune, then select the conversation from the sidebar.
-    run.click_label_or_fail("[1] The Guild");
-    run.wait_for("the commune channel", |state| {
-        state.selected_guild == Some(GUILD_A) && state.selected_channel.is_some()
-    });
-    run.click_label_or_fail("direct message with Ada");
-    assert_eq!(run.state().selected_guild, Some(DM_GUILD));
     run.wait_for("the DM channel", |state| {
-        state.selected_channel == Some(DM_CHANNEL)
+        state.selected_guild == Some(DM_GUILD) && state.selected_channel == Some(DM_CHANNEL)
     });
 
     let composer = run
@@ -2077,43 +2070,6 @@ fn the_window_close_button_drops_a_late_profile_reply() {
     }
     assert_eq!(run.state().dialog, Dialog::None);
     assert!(run.state().profile.is_none());
-}
-
-#[test]
-fn reselecting_the_open_conversation_asks_for_one_page_at_a_time() {
-    let mut run = FuzzHarness::new(50);
-    run.fake.borrow_mut().error_chance = 0;
-    run.fake.borrow_mut().dm_delay = 0;
-    run.click_label_or_fail("direct message with Ada");
-    run.wait_for("the direct conversation's channel", |state| {
-        state.selected_guild == Some(DM_GUILD) && state.selected_channel == Some(DM_CHANNEL)
-    });
-
-    // Selecting the commune that is already on screen, then the channel that
-    // is already open, used to reset the history bookkeeping after the frame's
-    // sync and send the same page twice in one frame. The clicks are injected
-    // into consecutive frames with no settle frame between them, which is the
-    // order the random loop produced.
-    let dm_row = run
-        .targets()
-        .into_iter()
-        .find(|target| target.label == "direct message with Ada")
-        .expect("the DM row");
-    run.click_target(&dm_row);
-    run.step();
-
-    let dm_channel = run
-        .targets()
-        .into_iter()
-        .find(|target| target.label == "# dm (text)")
-        .expect("the open DM channel");
-    run.click_target(&dm_channel);
-    run.step();
-    // The next frame's poll checks what the previous frame asked for.
-    run.step();
-
-    assert_eq!(run.state().selected_guild, Some(DM_GUILD));
-    assert_eq!(run.state().selected_channel, Some(DM_CHANNEL));
 }
 
 #[test]
@@ -2218,7 +2174,7 @@ fn your_own_profile_is_marked_you_and_shows_the_published_fields() {
 }
 
 #[test]
-fn the_sidebar_lists_direct_messages_under_their_own_header_and_selects_one() {
+fn the_commune_has_a_dms_entry_and_no_sidebar_dm_rows() {
     let mut run = FuzzHarness::new(63);
     run.fake.borrow_mut().error_chance = 0;
     run.fake.borrow_mut().dm_delay = 0;
@@ -2227,57 +2183,36 @@ fn the_sidebar_lists_direct_messages_under_their_own_header_and_selects_one() {
     });
 
     let texts = run.visible_texts();
-    let header = run
-        .node_with_label("direct messages")
-        .unwrap_or_else(|| panic!("the direct messages section header; text: {texts:?}"));
-    let row = run
-        .node_with_label("direct message with Ada")
-        .expect("the Ada DM row");
+    let entry = run
+        .node_with_label("[dms]")
+        .unwrap_or_else(|| panic!("the [dms] entry; text: {texts:?}"));
+    assert!(
+        entry.rect.right() <= 1180.0,
+        "the [dms] entry was not in the top bar: {:?}",
+        entry.rect
+    );
+    assert!(
+        !texts.iter().any(|text| text == "direct messages"),
+        "the commune sidebar still has a direct messages section: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text == "direct message with Ada"),
+        "the commune sidebar still has a DM row: {texts:?}"
+    );
     let channel = run
         .node_with_label("# general (text)")
         .expect("the general channel row");
-    let tab = run
-        .targets()
-        .into_iter()
-        .find(|target| target.label.starts_with("[1] The Guild"))
-        .expect("the first commune tab");
-
     assert!(
-        header.rect.right() <= 220.0,
-        "the direct messages header was not in the sidebar: {:?}",
-        header.rect
-    );
-    assert!(
-        tab.rect.bottom() <= header.rect.top(),
-        "the DM list was drawn among the commune tabs: tab {:?}, header {:?}",
-        tab.rect,
-        header.rect
-    );
-    assert!(
-        header.rect.top() <= row.rect.top(),
-        "the DM row was drawn above its own header: header {:?}, row {:?}",
-        header.rect,
-        row.rect
-    );
-    assert!(
-        row.rect.bottom() <= channel.rect.top(),
-        "the DM row was mixed into the channel rows: row {:?}, channel {:?}",
-        row.rect,
+        channel.rect.right() <= 220.0,
+        "the channel list was not in the sidebar: {:?}",
         channel.rect
     );
 
-    run.click_label_or_fail("direct message with Ada");
-    assert_eq!(run.state().selected_guild, Some(DM_GUILD));
-    let ada = run.fake.borrow().world.ada.author_id();
-    assert_eq!(
-        run.state()
-            .selected_dm()
-            .map(|conversation| conversation.peer.author),
-        Some(ada)
+    run.click_label_or_fail("[dms]");
+    assert!(
+        run.state().dm.open,
+        "the [dms] entry did not open the window"
     );
-    run.wait_for("the DM channel", |state| {
-        state.selected_channel == Some(DM_CHANNEL)
-    });
 }
 
 #[test]
@@ -2288,7 +2223,9 @@ fn the_member_list_in_a_direct_message_opens_the_peers_profile() {
     run.fake.borrow_mut().dm_delay = 0;
     let ada = run.fake.borrow().world.ada.author_id();
 
-    run.click_label_or_fail("direct message with Ada");
+    run.open_profile("Ada");
+    run.wait_for("the fetched profile", |state| state.profile.is_some());
+    run.click_label_or_fail("[ message ]");
     run.wait_for("the DM roster", |state| {
         state.selected_guild == Some(DM_GUILD)
             && state.members.iter().any(|member| member.author == ada)
@@ -2371,7 +2308,9 @@ fn the_window_says_commune_and_never_says_guild() {
     run.step();
     assert!(run.state().profile_author.is_none());
 
-    run.click_label_or_fail("direct message with Ada");
+    run.open_profile("Ada");
+    run.wait_for("Ada's profile", |state| state.profile.is_some());
+    run.click_label_or_fail("[ message ]");
     run.wait_for("the DM view", |state| {
         state.selected_guild == Some(DM_GUILD)
     });

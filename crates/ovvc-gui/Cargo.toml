@@ -25,6 +25,9 @@ default = ["desktop"]
 ui = ["dep:egui", "dep:ovvc-egui-widgets"]
 # The eframe application shell on top of `ui`.
 desktop = ["ui", "dep:eframe", "dep:image", "dep:wgpu"]
+# Design-review controls and screens whose daemon backing does not exist yet.
+# Off by default, so a release build contains neither the control nor its copy.
+unbacked-ui = ["ui"]
 
 [dependencies]
 anyhow.workspace = true

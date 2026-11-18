@@ -354,6 +354,37 @@ impl App {
         });
     }
 
+    /// Draw the separate direct-message window, if it is open.
+    fn draw_dm_window(&mut self, ui: &mut egui::Ui) {
+        if !self.state.dm.open || !self.startup_transitioned {
+            return;
+        }
+        let viewport_id = egui::ViewportId::from_hash_of("ovvc-dm");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("ovvc // dms")
+            .with_inner_size([900.0, 600.0])
+            .with_min_inner_size([320.0, 240.0]);
+        let mut actions = Vec::new();
+        {
+            let state = &mut self.state;
+            ui.ctx()
+                .show_viewport_immediate(viewport_id, builder, |ui, _class| {
+                    crate::dm_window::draw(ui, state, &mut actions);
+                    if ui.ctx().input(|input| input.viewport().close_requested()) {
+                        actions.push(Action::CloseDmWindow);
+                    }
+                });
+        }
+        if self.state.dm.focus {
+            self.state.dm.focus = false;
+            ui.ctx()
+                .send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
+        }
+        for action in actions {
+            self.handle_action(action);
+        }
+    }
+
     fn frame(&mut self, root: &mut egui::Ui) {
         let now = Instant::now();
         for message in self.bridge.poll() {
@@ -744,6 +775,30 @@ impl App {
                     RequestTag::DmUnread(guild_id),
                 );
             }
+        }
+
+        // The DM window has its own transcript. Once its channel tree names a
+        // channel, load that channel without touching the commune window.
+        if self.state.dm.open
+            && let (Some(guild_id), Some(channel_id)) =
+                (self.state.dm.selected, self.state.dm.channel)
+            && self.state.dm.loaded_channel != Some(channel_id)
+            && !self.state.dm.history_loading
+        {
+            self.state.dm.history_loading = true;
+            self.bridge.send(
+                Op::HistoryBefore {
+                    guild_id,
+                    channel_id,
+                    cursor: None,
+                    limit: HISTORY_PAGE,
+                },
+                RequestTag::DmHistory {
+                    guild_id,
+                    channel_id,
+                    cursor: None,
+                },
+            );
         }
 
         // The profile panel refetches only when it was opened or a profile
@@ -1657,6 +1712,49 @@ impl App {
                     RequestTag::OpenDirectMessage { peer },
                 );
             }
+            Action::OpenDmWindow => {
+                self.state.dm.open_window();
+                self.bridge
+                    .send(Op::ListDirectMessages, RequestTag::DmConversations);
+            }
+            Action::CloseDmWindow => self.state.dm.close_window(),
+            Action::SelectDm { guild_id } => {
+                self.state.dm.select(guild_id);
+                self.bridge.send(
+                    Op::ChannelTree { guild_id },
+                    RequestTag::ChannelTree(guild_id),
+                );
+            }
+            Action::OpenDmConversation { peer } => {
+                let context = self.state.dm.selected.or(self.state.selected_guild);
+                match context {
+                    Some(context) => self.bridge.send(
+                        Op::OpenDirectMessage { context, peer },
+                        RequestTag::DmOpen { peer },
+                    ),
+                    None => {
+                        self.state.error =
+                            Some("open a commune before starting a direct message".to_string());
+                    }
+                }
+            }
+            Action::SendDmMessage {
+                guild_id,
+                channel_id,
+                body,
+            } => {
+                let body = body.trim().to_string();
+                if !body.is_empty() {
+                    self.bridge.send(
+                        Op::PostMessage {
+                            guild_id,
+                            channel_id,
+                            body,
+                        },
+                        RequestTag::DmSend,
+                    );
+                }
+            }
             Action::CreateInvite { guild_id } => {
                 let addresses = self.state.invite_addresses();
                 if addresses.is_empty() {
@@ -1730,6 +1828,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
+        self.draw_dm_window(ui);
         self.capture_screenshot(ui);
         if self.state.connected {
             // Events wake the UI immediately; this keeps relative timestamps

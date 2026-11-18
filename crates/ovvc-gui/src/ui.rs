@@ -9,10 +9,10 @@
 
 use egui::text::LayoutJob;
 use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
-use ovvc_control::{PresenceStatus, VoiceMemberState, now_ms};
+use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelKind, ChannelView, DirectConversation, ErrorClass, GuildId,
-    GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    AuthorId, ChannelId, ChannelKind, ChannelView, ErrorClass, GuildId, GuildMeta,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
 };
 use ovvc_egui_widgets::widgets::{
     Tone, bordered_button, field_frame, icon_button, icon_text_button, primary_button, row_divider,
@@ -270,24 +270,36 @@ fn draw_top_bar(
 
                 // `[members]` and `[config]` have moved into the member rail:
                 // `[M]` in its header and `[T]` in the current-user card.
-                let search_width = (ui.available_width() - 28.0).clamp(90.0, 520.0);
-                ui.label(RichText::new("find:").size(12.0).color(t.muted));
-                let response = ui.add_sized(
-                    [search_width, 22.0],
-                    egui::TextEdit::singleline(&mut state.search_query)
-                        .frame(field_frame(t))
-                        .hint_text("..."),
-                );
-                if response.lost_focus()
-                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                    && let Some(guild_id) = state.selected_guild
-                    && !state.search_query.trim().is_empty()
-                {
-                    actions.push(Action::Search {
-                        guild_id,
-                        query: state.search_query.trim().to_string(),
-                    });
-                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("[dms]").size(11.0).color(t.muted))
+                                .frame(false),
+                        )
+                        .on_hover_text("Open direct messages")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenDmWindow);
+                    }
+                    let search_width = (ui.available_width() - 10.0).clamp(60.0, 160.0);
+                    let response = ui.add_sized(
+                        [search_width, 22.0],
+                        egui::TextEdit::singleline(&mut state.search_query)
+                            .frame(field_frame(t))
+                            .hint_text("..."),
+                    );
+                    if response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        && let Some(guild_id) = state.selected_guild
+                        && !state.search_query.trim().is_empty()
+                    {
+                        actions.push(Action::Search {
+                            guild_id,
+                            query: state.search_query.trim().to_string(),
+                        });
+                    }
+                    ui.label(RichText::new("find:").size(12.0).color(t.muted));
+                });
             });
         });
 }
@@ -485,7 +497,7 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                     separator(ui, t);
                     ui.label(RichText::new("! daemon").size(11.0).color(t.red));
                 }
-                if facts.online && visible(DetailItem::Connection, state.detail_level) {
+                if facts.online {
                     separator(ui, t);
                     ui.label(RichText::new(facts.peer_label()).size(11.0).color(t.muted));
                 }
@@ -515,6 +527,15 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                 } else {
                     ui.label(RichText::new("channel:-").size(11.0).color(t.faint));
                 }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(identity) = state.identity {
+                        ui.label(
+                            RichText::new(format!("@{}", state.display_name(identity)))
+                                .size(11.0)
+                                .color(t.muted),
+                        );
+                    }
+                });
             });
         });
 }
@@ -553,20 +574,10 @@ fn draw_channel_sidebar(
 
             let channels = state.channels.clone();
             let categories = state.categories.clone();
-            let conversations = state.direct_messages.clone();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .max_height((ui.available_height() - 96.0).max(80.0))
                 .show(ui, |ui| {
-                    if !conversations.is_empty() {
-                        section_header(ui, "direct messages", t);
-                        for conversation in &conversations {
-                            if dm_row(ui, state, conversation, t).clicked() {
-                                actions.push(Action::SelectGuild(conversation.guild.id));
-                            }
-                        }
-                        ui.add_space(4.0);
-                    }
                     if channels.is_empty() {
                         ui.label(RichText::new("-- no channels --").size(12.0).color(t.faint));
                     }
@@ -683,63 +694,6 @@ fn channel_row(
         channel.name,
         channel.kind.label()
     ))
-}
-
-/// One direct conversation in the sidebar, marked as a DM and separate from
-/// the channel rows and commune tabs.
-fn dm_row(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    conversation: &DirectConversation,
-    t: &theme::Palette,
-) -> egui::Response {
-    let guild_id = conversation.guild.id;
-    let selected = state.selected_guild == Some(guild_id);
-    let unread = state.dm_unread_for(guild_id);
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::click());
-    let fill = if selected {
-        t.select_bg
-    } else if response.hovered() {
-        t.hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::ZERO, fill);
-    let color = if selected {
-        t.select_fg
-    } else if unread > 0 {
-        t.bright
-    } else {
-        t.muted
-    };
-    let painter = ui.painter().with_clip_rect(rect);
-    let name = state.dm_name(conversation);
-    // Presence is only known for the guild being shown, so an unselected DM
-    // gets a neutral dash instead of claiming the peer is offline.
-    let marker = state
-        .presence
-        .get(&conversation.peer.author)
-        .map(|status| Presence::from(*status).glyph())
-        .unwrap_or("-");
-    painter.text(
-        rect.left_center() + egui::vec2(6.0, 0.0),
-        Align2::LEFT_CENTER,
-        format!("{marker} dm @{name}"),
-        FontId::monospace(13.0),
-        color,
-    );
-    if unread > 0 {
-        painter.text(
-            rect.right_center() - egui::vec2(6.0, 0.0),
-            Align2::RIGHT_CENTER,
-            format!("[{unread}]"),
-            FontId::monospace(11.0),
-            if selected { t.select_fg } else { t.yellow },
-        );
-    }
-    response.on_hover_text(format!("direct message with {name}"))
 }
 
 fn presence_menu(
@@ -1067,13 +1021,7 @@ fn draw_central(
                         draw_voice_panel(ui, state, channel_id, &channel_name, actions, t);
                         return;
                     }
-                    ChannelKind::Forum => {
-                        ui.label(
-                            RichText::new("-- forum channel: no thread UI yet --")
-                                .size(11.0)
-                                .color(t.yellow),
-                        );
-                    }
+                    ChannelKind::Forum => {}
                     _ => {}
                 }
             }
@@ -1404,8 +1352,31 @@ fn draw_voice_panel(
         );
     });
 
+    #[cfg(feature = "unbacked-ui")]
+    if joined_here && voice_flag_button(ui, "share", state.voice.source_picker_open, t).clicked() {
+        state.voice.source_picker_open = !state.voice.source_picker_open;
+    }
+
     if joined_here {
-        draw_video_previews(ui, state, t);
+        draw_call_stage(ui, state, snapshot.as_ref(), t);
+        #[cfg(feature = "unbacked-ui")]
+        if state.voice.source_picker_open {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 120.0), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::ZERO, t.panel);
+            ui.painter().rect_stroke(
+                rect,
+                egui::CornerRadius::ZERO,
+                Stroke::new(1.0, t.border),
+                egui::StrokeKind::Inside,
+            );
+            // The design deleted the picker's visible text, so the panel has no
+            // replacement copy; the accessible name is the only label.
+            ui.ctx().accesskit_node_builder(response.id, |builder| {
+                builder.set_label("source picker");
+            });
+        }
     }
 
     if !joined_here {
@@ -1611,65 +1582,154 @@ fn voice_flag_button(
 }
 
 /// Draw the latest decoded camera and screen frames for the local call.
-fn draw_video_previews(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
-    if state.voice.videos.is_empty() {
+fn preview_texture(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    author: ovvc_core::AuthorId,
+    source: ovvc_ipc::VideoSourceKind,
+) -> Option<egui::TextureHandle> {
+    let preview = state.voice.videos.get_mut(&(author, source))?;
+    if (preview.texture.is_none() || preview.texture_version != preview.version)
+        && let Some(latest) = &preview.latest
+        && preview.width > 0
+        && preview.height > 0
+        && !latest.is_empty()
+    {
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [preview.width as usize, preview.height as usize],
+            latest,
+        );
+        if let Some(texture) = &mut preview.texture {
+            texture.set(image, egui::TextureOptions::LINEAR);
+        } else {
+            preview.texture = Some(ui.ctx().load_texture(
+                format!("ovvc-video-{}-{:?}", author.short(), source),
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        preview.texture_version = preview.version;
+    }
+    preview.texture.clone()
+}
+
+fn draw_call_stage(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    snapshot: Option<&VoiceSnapshot>,
+    t: &theme::Palette,
+) {
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    if snapshot.members.is_empty() {
         return;
     }
-    ui.add_space(6.0);
-    let keys: Vec<(ovvc_core::AuthorId, ovvc_ipc::VideoSourceKind)> =
-        state.voice.videos.keys().copied().collect();
-    for key in keys {
-        let Some(preview) = state.voice.videos.get_mut(&key) else {
-            continue;
-        };
-        if (preview.texture.is_none() || preview.texture_version != preview.version)
-            && let Some(latest) = &preview.latest
-            && preview.width > 0
-            && preview.height > 0
-            && !latest.is_empty()
-        {
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [preview.width as usize, preview.height as usize],
-                latest,
-            );
-            if let Some(texture) = &mut preview.texture {
-                texture.set(image, egui::TextureOptions::LINEAR);
-            } else {
-                preview.texture = Some(ui.ctx().load_texture(
-                    format!("ovvc-video-{}-{:?}", key.0.short(), key.1),
-                    image,
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
-            preview.texture_version = preview.version;
-        }
-        let texture = preview.texture.clone();
-        let error = preview.error.clone();
-        let aspect = if preview.width > 0 {
-            preview.height as f32 / preview.width as f32
-        } else {
-            9.0 / 16.0
-        };
+
+    if let Some(sharer) = snapshot
+        .members
+        .iter()
+        .find(|member| member.state.screen_share)
+    {
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if let Some(texture) = texture {
-                let width = 320.0;
-                ui.add(
-                    egui::Image::new(&texture)
-                        .fit_to_exact_size(egui::vec2(width, (width * aspect).max(1.0))),
-                );
-            }
-            ui.vertical(|ui| {
+            ui.label(
+                RichText::new(format!("[sharing] {}", state.display_name(sharer.author)))
+                    .size(11.0)
+                    .color(t.cyan),
+            );
+        });
+        let texture = preview_texture(ui, state, sharer.author, ovvc_ipc::VideoSourceKind::Screen);
+        egui::Frame::new()
+            .fill(t.input)
+            .stroke(Stroke::new(1.0, t.border))
+            .inner_margin(egui::Margin::symmetric(4, 4))
+            .show(ui, |ui| {
+                ui.set_min_size(egui::vec2(ui.available_width(), 170.0));
+                if let Some(texture) = texture {
+                    ui.add(
+                        egui::Image::new(&texture)
+                            .fit_to_exact_size(egui::vec2(ui.available_width(), 170.0)),
+                    );
+                }
+            });
+    }
+
+    ui.add_space(6.0);
+    for chunk in snapshot.members.chunks(2) {
+        ui.horizontal(|ui| {
+            let width = ((ui.available_width() - 8.0) / 2.0).max(80.0);
+            for member in chunk {
+                let name = state.display_name(member.author);
+                let texture = if member.state.video {
+                    preview_texture(ui, state, member.author, ovvc_ipc::VideoSourceKind::Camera)
+                } else {
+                    None
+                };
+                egui::Frame::new()
+                    .fill(t.input)
+                    .stroke(Stroke::new(1.0, t.border))
+                    .inner_margin(egui::Margin::symmetric(4, 4))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(width - 8.0, 90.0));
+                        if let Some(texture) = texture {
+                            ui.add(
+                                egui::Image::new(&texture)
+                                    .fit_to_exact_size(egui::vec2(width - 12.0, 90.0)),
+                            );
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                let initial = name.chars().next().unwrap_or('?');
+                                ui.label(
+                                    RichText::new(initial.to_string())
+                                        .size(24.0)
+                                        .strong()
+                                        .color(t.accent),
+                                );
+                            });
+                        }
+                    });
+                let mut marks = String::new();
+                if member.state.speaking {
+                    marks.push_str("[spk] ");
+                }
+                if state.identity == Some(member.author) {
+                    marks.push_str("[you] ");
+                }
+                marks.push_str(if member.state.video {
+                    "[camera on]"
+                } else {
+                    "[camera off]"
+                });
                 ui.label(
-                    RichText::new(format!("{} {:?}", key.0.short(), key.1))
+                    RichText::new(format!("{name} {marks}"))
                         .size(10.0)
                         .color(t.muted),
                 );
-                if let Some(error) = error {
-                    ui.label(RichText::new(error).size(10.0).color(t.red));
-                }
-            });
+            }
         });
     }
+
+    let strip = snapshot
+        .members
+        .iter()
+        .map(|member| {
+            let mark = if member.state.speaking {
+                "[spk]"
+            } else if member.state.muted {
+                "[mute]"
+            } else {
+                ""
+            };
+            format!("{mark} {}", state.display_name(member.author))
+        })
+        .collect::<Vec<_>>()
+        .join("  ");
+    ui.label(
+        RichText::new(format!("participants  {strip}"))
+            .size(10.0)
+            .color(t.muted),
+    );
 }
 
 fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
@@ -1855,7 +1915,7 @@ fn search_hit_row(
     ui.separator();
 }
 
-fn message_row(
+pub(crate) fn message_row(
     ui: &mut egui::Ui,
     state: &AppState,
     guild_id: GuildId,
@@ -2637,15 +2697,6 @@ fn draw_dialogs(
                             });
                         }
                     }
-                    if state.channel_kind == ChannelKind::Forum {
-                        ui.label(
-                            RichText::new(
-                                "forum channels exist in the tree but have no thread UI yet",
-                            )
-                            .size(10.0)
-                            .color(t.faint),
-                        );
-                    }
                 }
                 Dialog::CreateCategory => {
                     ui.label(RichText::new("category name").size(12.0).color(t.muted));
@@ -2838,12 +2889,15 @@ fn draw_dialogs(
                             .color(t.faint),
                         );
                     } else {
-                        ui.add(
+                        let response = ui.add(
                             egui::TextEdit::multiline(&mut state.invite_code)
                                 .frame(field_frame(t))
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
                         );
+                        ui.ctx().accesskit_node_builder(response.id, |builder| {
+                            builder.set_label("invite code");
+                        });
                         ui.horizontal(|ui| {
                             if icon_text_button(ui, "c", "copy", "Copy the invite code", t).clicked() {
                                 ui.ctx().copy_text(state.invite_code.clone());
@@ -2888,12 +2942,15 @@ fn kind_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new("kind").size(11.0).color(t.muted));
-        for kind in [
+        #[allow(unused_mut)]
+        let mut kinds = vec![
             ChannelKind::Text,
             ChannelKind::Announcement,
             ChannelKind::Voice,
-            ChannelKind::Forum,
-        ] {
+        ];
+        #[cfg(feature = "unbacked-ui")]
+        kinds.push(ChannelKind::Forum);
+        for kind in kinds {
             let mut button = egui::Button::new(
                 RichText::new(format!("[{} {}]", kind.glyph(), kind.label()))
                     .size(11.0)
@@ -3756,9 +3813,15 @@ fn settings_list(
         );
         let description = match state.settings_tab {
             SettingsTab::User => "identity and profile; the level rail decides which rows are visible",
-            SettingsTab::VoiceVideo => "voice devices, push-to-talk and the media path",
-            SettingsTab::Network => "listen and dial addresses, relay and diagnostics",
+            SettingsTab::VoiceVideo => {
+                "voice and video; every value starts as a deliberate choice or an explicit off"
+            }
+            SettingsTab::Network => "listen and dial addresses, peers, mDNS and the online state",
             SettingsTab::Preferences => "notifications and appearance; theme is written to theme.toml",
+            #[cfg(feature = "unbacked-ui")]
+            SettingsTab::Plugins => {
+                "installed plugins, permissions, enable and disable, directory and sandbox state"
+            }
         };
         ui.label(RichText::new(description).size(10.0).color(t.muted));
         ui.add_space(4.0);
@@ -3894,6 +3957,17 @@ fn settings_list(
                         t,
                     );
                     row_divider(ui, t);
+
+                    settings_label(ui, "relay policy", Some("expert"), t);
+                    settings_value(ui, "direct only", t);
+                    row_divider(ui, t);
+
+                    #[cfg(feature = "unbacked-ui")]
+                    {
+                        settings_label(ui, "plugin permissions", Some("expert"), t);
+                        settings_value(ui, "none installed", t);
+                        row_divider(ui, t);
+                    }
                 }
 
                 if visible(DetailItem::Diagnostics, state.detail_level) {
@@ -3969,6 +4043,21 @@ fn settings_list(
                     ui.label(RichText::new("key: F8").size(10.0).color(t.faint));
                 });
                 row_divider(ui, t);
+
+                #[cfg(feature = "unbacked-ui")]
+                {
+                    settings_label(ui, "camera", Some("advanced"), t);
+                    settings_value(ui, "[ no camera ]  [ choose ]", t);
+                    row_divider(ui, t);
+
+                    settings_label(ui, "noise suppression", Some("advanced"), t);
+                    settings_value(ui, "[ off ]", t);
+                    row_divider(ui, t);
+
+                    settings_label(ui, "video quality", Some("advanced"), t);
+                    settings_value(ui, "balanced", t);
+                    row_divider(ui, t);
+                }
 
                 if visible(DetailItem::MediaKeys, state.detail_level) {
                     settings_label(ui, "e2ee epoch", Some(detail_tag(DetailItem::MediaKeys)), t);
@@ -4156,6 +4245,21 @@ fn settings_list(
                     );
                     row_divider(ui, t);
 
+                    #[cfg(feature = "unbacked-ui")]
+                    {
+                        settings_label(ui, "mDNS", Some("advanced"), t);
+                        settings_value(ui, "[ off ]", t);
+                        row_divider(ui, t);
+
+                        settings_label(ui, "relay only", Some("expert"), t);
+                        settings_value(ui, "[ not implemented ]", t);
+                        row_divider(ui, t);
+
+                        settings_label(ui, "hide my IP", Some("expert"), t);
+                        settings_value(ui, "[ not implemented ]", t);
+                        row_divider(ui, t);
+                    }
+
                     settings_label(
                         ui,
                         "peers",
@@ -4312,6 +4416,17 @@ fn settings_list(
                     row_divider(ui, t);
                 }
 
+                #[cfg(feature = "unbacked-ui")]
+                {
+                    settings_label(ui, "density", Some("expert"), t);
+                    settings_value(ui, "comfortable", t);
+                    row_divider(ui, t);
+
+                    settings_label(ui, "copy level", Some("expert"), t);
+                    settings_value(ui, "clean", t);
+                    row_divider(ui, t);
+                }
+
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
@@ -4331,6 +4446,29 @@ fn settings_list(
                     .color(t.faint),
                 );
             }
+            #[cfg(feature = "unbacked-ui")]
+            SettingsTab::Plugins => {
+                settings_label(ui, "installed", Some("simple"), t);
+                settings_value(ui, "(none)", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "available", Some("simple"), t);
+                settings_value(ui, "[ browse plugin directory ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "permissions", Some("advanced"), t);
+                settings_value(ui, "no plugin is enabled by default", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "plugin directory", Some("expert"), t);
+                settings_value(ui, "~/.local/share/ovvc/plugins", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "sandbox", Some("expert"), t);
+                settings_value(ui, "[ not implemented ]", t);
+                row_divider(ui, t);
+
+            }
         }
     });
 }
@@ -4345,6 +4483,7 @@ fn draw_settings_page(
         state.screen = ScreenView::Chat;
         return;
     }
+    let tabs = SettingsTab::tabs();
     // Arrow keys change tabs only when no text field has focus, so editing a
     // name with the caret does not jump to another tab.
     let focus = ui.ctx().memory(|memory| memory.focused());
@@ -4356,16 +4495,16 @@ fn draw_settings_page(
             )
         });
         if left || right {
-            let current = SettingsTab::ALL
+            let current = tabs
                 .iter()
                 .position(|tab| *tab == state.settings_tab)
                 .unwrap_or(0);
             let next = if left {
                 current.saturating_sub(1)
             } else {
-                (current + 1).min(SettingsTab::ALL.len() - 1)
+                (current + 1).min(tabs.len() - 1)
             };
-            state.settings_tab = SettingsTab::ALL[next];
+            state.settings_tab = tabs[next];
         }
     }
 
@@ -4386,11 +4525,11 @@ fn draw_settings_page(
             ui.horizontal_centered(|ui| {
                 let compact = ui.available_width() < 640.0;
                 let tab_width = if compact {
-                    ((ui.available_width() - 16.0) / SettingsTab::ALL.len() as f32).max(38.0)
+                    ((ui.available_width() - 16.0) / tabs.len() as f32).max(38.0)
                 } else {
                     104.0
                 };
-                for tab in SettingsTab::ALL {
+                for tab in tabs.iter().copied() {
                     let selected = state.settings_tab == tab;
                     let text = if compact {
                         tab.icon().to_string()
@@ -4467,7 +4606,7 @@ fn setup_step_content(
         RichText::new(format!(
             "step {} / {}  {}",
             step.index(),
-            WizardStep::ALL.len(),
+            WizardStep::steps().len(),
             step.label()
         ))
         .size(14.0)
@@ -4598,12 +4737,14 @@ fn setup_step_content(
                 ui.add_space(42.0);
                 ui.label(RichText::new("initials are used").size(11.0).color(t.muted));
             });
-            ui.label(
-                RichText::new("avatars are initials in v0.1; the TUI always uses initials.")
-                    .size(9.0)
-                    .color(t.faint),
-            );
             row_divider(ui, t);
+
+            #[cfg(feature = "unbacked-ui")]
+            {
+                settings_label(ui, "avatar choice", Some("optional"), t);
+                settings_value(ui, "[ choose an avatar ]  or  [ use initials ]", t);
+                row_divider(ui, t);
+            }
 
             settings_label(ui, "bio and links", Some("after setup"), t);
             settings_value(ui, "set them from your profile editor", t);
@@ -4671,6 +4812,21 @@ fn setup_step_content(
             settings_label(ui, "push-to-talk", Some("off by default"), t);
             settings_value(ui, "off, key: F8, change it in the call panel", t);
             row_divider(ui, t);
+
+            #[cfg(feature = "unbacked-ui")]
+            {
+                settings_label(ui, "camera", Some("advanced"), t);
+                settings_value(ui, "[ no camera ]  [ choose ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "noise suppression", Some("advanced"), t);
+                settings_value(ui, "[ off ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "video quality", Some("advanced"), t);
+                settings_value(ui, "balanced", t);
+                row_divider(ui, t);
+            }
             ui.label(
                 RichText::new("the daemon opens the default audio device; the call panel owns the live voice controls.")
                     .size(9.0)
@@ -4735,8 +4891,41 @@ fn setup_step_content(
             );
             row_divider(ui, t);
 
+            #[cfg(feature = "unbacked-ui")]
+            {
+                settings_label(ui, "mDNS", Some("advanced"), t);
+                settings_value(ui, "[ off ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "relay only", Some("expert"), t);
+                settings_value(ui, "[ not implemented ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "hide my IP", Some("expert"), t);
+                settings_value(ui, "[ not implemented ]", t);
+                row_divider(ui, t);
+            }
+
             settings_label(ui, "invite policy", None, t);
             settings_value(ui, "bearer code, anyone holding it can join", t);
+            row_divider(ui, t);
+        }
+        #[cfg(feature = "unbacked-ui")]
+        WizardStep::Plugins => {
+            settings_label(ui, "installed", Some("simple"), t);
+            settings_value(ui, "(none)", t);
+            row_divider(ui, t);
+
+            settings_label(ui, "available", Some("simple"), t);
+            settings_value(ui, "[ browse the plugin directory ]", t);
+            row_divider(ui, t);
+
+            settings_label(ui, "permissions", Some("advanced"), t);
+            settings_value(ui, "no plugin is enabled by default", t);
+            row_divider(ui, t);
+
+            settings_label(ui, "sandbox", Some("expert"), t);
+            settings_value(ui, "[ not implemented ]", t);
             row_divider(ui, t);
         }
         WizardStep::Review => {
@@ -4750,26 +4939,9 @@ fn setup_step_content(
             } else {
                 state.wizard_name.trim().to_string()
             };
-            let commune = match state.wizard_commune {
-                WizardCommune::Create => {
-                    let name = state.wizard_commune_name.trim();
-                    if name.is_empty() {
-                        "(no commune name)".to_string()
-                    } else {
-                        format!("create {name}")
-                    }
-                }
-                WizardCommune::Join => {
-                    if state.wizard_join_code.trim().is_empty() {
-                        "(no invite pasted)".to_string()
-                    } else {
-                        "join a friend's commune".to_string()
-                    }
-                }
-            };
-            for (label, value) in [
+            #[allow(unused_mut)]
+            let mut rows = vec![
                 ("identity", name),
-                ("commune", commune),
                 ("avatar", "initials".to_string()),
                 ("theme", theme_name),
                 (
@@ -4788,7 +4960,10 @@ fn setup_step_content(
                         }
                     ),
                 ),
-            ] {
+            ];
+            #[cfg(feature = "unbacked-ui")]
+            rows.push(("plugins", "none".to_string()));
+            for (label, value) in rows {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("{label:<10}"))
@@ -4807,11 +4982,9 @@ fn setup_step_content(
                 .color(t.faint),
             );
             ui.label(
-                RichText::new(
-                    "finish is enabled when the identity and commune steps are complete.",
-                )
-                .size(9.0)
-                .color(t.faint),
+                RichText::new("finish is enabled when the identity and theme steps are complete.")
+                    .size(9.0)
+                    .color(t.faint),
             );
         }
     }
@@ -4844,7 +5017,7 @@ fn draw_setup_page(
             ui.horizontal_centered(|ui| {
                 ui.label(RichText::new("setup").size(14.0).strong().color(t.bright));
                 ui.label(
-                    RichText::new(format!("{} / {}", step.index(), WizardStep::ALL.len()))
+                    RichText::new(format!("{} / {}", step.index(), WizardStep::steps().len()))
                         .size(11.0)
                         .color(t.muted),
                 );
@@ -4886,7 +5059,7 @@ fn draw_setup_page(
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if step == WizardStep::Review {
                         let can_finish = state.wizard_step_valid(WizardStep::Identity)
-                            && state.wizard_step_valid(WizardStep::Commune);
+                            && state.wizard_step_valid(WizardStep::Theme);
                         let finish = ui.add_enabled(can_finish, egui::Button::new("[>] finish"));
                         if tooltip(finish, "Finish setup and open the app", t).clicked() {
                             if let Some(index) = state.wizard_theme_index
@@ -4926,7 +5099,7 @@ fn draw_setup_page(
                     .color(t.faint),
             );
             ui.add_space(6.0);
-            for candidate in WizardStep::ALL {
+            for candidate in WizardStep::steps() {
                 let marker = if candidate == step {
                     "[>]"
                 } else if candidate.index() < step.index() {
@@ -5119,7 +5292,7 @@ fn draw_network_map_page(
                 map_node(
                     &painter,
                     rect,
-                    &format!("ring · {}", guild.name),
+                    &guild.name,
                     &subtitle,
                     if selected { t.accent } else { t.text },
                     t.panel,
@@ -5190,6 +5363,7 @@ fn draw_network_map_page(
                 ("ring: swarm", t.muted),
                 ("dot: peer", t.muted),
                 ("solid: direct", t.green),
+                ("dashed: relayed", t.yellow),
                 ("you: this device", t.accent),
             ];
             let mut y = canvas.bottom() - 12.0 - legend.len() as f32 * 13.0;
@@ -5240,7 +5414,8 @@ fn draw_network_map_page(
                 actions.push(Action::Refresh);
             }
             panel_ui.add_space(6.0);
-            section_header(&mut panel_ui, "swarms", t);
+            let swarms_heading = format!("swarms {}", swarm_nodes.len());
+            section_header(&mut panel_ui, &swarms_heading, t);
             for (title, subtitle, _) in &swarm_nodes {
                 panel_ui.label(RichText::new(title).size(11.0).color(t.text));
                 panel_ui.label(RichText::new(subtitle).size(9.0).color(t.faint));
@@ -5266,6 +5441,15 @@ fn draw_network_map_page(
                             .color(t.faint),
                     );
                 }
+            }
+            panel_ui.add_space(6.0);
+            for text in [
+                "solid: direct link",
+                "dashed: relayed link",
+                "ring: swarm boundary",
+                "dot: peer device",
+            ] {
+                panel_ui.label(RichText::new(text).size(9.0).color(t.muted));
             }
             panel_ui.add_space(6.0);
             panel_ui.label(

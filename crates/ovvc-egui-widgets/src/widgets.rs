@@ -192,6 +192,12 @@ pub fn bordered_button(ui: &mut Ui, label: &str, t: &Palette, tone: Tone) -> Res
         .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(galley.size().x + 20.0, 28.0), Sense::click());
+    // A painted control still needs an accessible name, otherwise the button is
+    // invisible to assistive technology and to the accessibility assertions.
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_role(egui::accesskit::Role::Button);
+        builder.set_label(label.to_string());
+    });
     if ui.is_rect_visible(rect) {
         let (border, foreground) = tone.colors(t);
         let (fill, border, foreground) = if response.is_pointer_button_down_on() {
@@ -326,6 +332,12 @@ pub fn stage_row(
 ) -> Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
+    // The row is painted, so give assistive technology the stage and its
+    // status instead of leaving it as an unlabelled rectangle.
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_label(format!("{marker} {label}"));
+        builder.set_description(status.to_string());
+    });
     if ui.is_rect_visible(rect) {
         let (label_color, status_color) = tone.colors(t);
         let painter = ui.painter();
@@ -394,6 +406,22 @@ pub fn window_strip(ui: &mut Ui, brand: &str, right: &str, t: &Palette) -> Respo
 mod tests {
     use super::*;
     use crate::theme::install_with;
+
+    #[test]
+    fn icon_buttons_have_a_24_px_target() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let palette = crate::theme::palette(&ctx);
+        let mut rect = None;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            rect = Some(icon_button(ui, "+", "add", &palette).rect);
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            rect.expect("the icon button rect").size(),
+            egui::vec2(24.0, 24.0)
+        );
+    }
 
     fn context() -> egui::Context {
         let ctx = egui::Context::default();
