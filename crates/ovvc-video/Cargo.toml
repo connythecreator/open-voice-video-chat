@@ -20,6 +20,11 @@ rav1e = { version = "0.8", default-features = false, features = ["threading"], o
 
 [target.'cfg(target_os = "linux")'.dependencies]
 v4l = { version = "0.14", optional = true }
+libc.workspace = true
+# The Wayland screen source goes through the desktop portal. Both crates are
+# pure Rust and need no pkg-config or C headers.
+ashpd = { version = "0.14", features = ["screencast"] }
+tokio.workspace = true
 
 [features]
 default = ["av1", "ffmpeg"]

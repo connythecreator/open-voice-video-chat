@@ -1,11 +1,13 @@
-//! Capture a real webcam or a synthetic source through the video pipeline.
+//! Capture a webcam, the screen or a synthetic source through the video
+//! pipeline.
 //!
 //! With `--camera 0` on a Linux build made with `--features v4l2`, the probe
 //! opens the camera, converts each frame to I420, encodes it and reports the
 //! packet count, checksum, timing and optionally a PPM preview and an IVF file.
-//! The default encoder is `auto`: FFmpeg (out of line, `libsvtav1`) when the
-//! binary is available, otherwise the pure-Rust rav1e encoder. Without a camera
-//! it runs the synthetic source on every platform.
+//! With `--screen` it uses the Wayland portal on a Wayland session and the
+//! FFmpeg grabber on X11 or Windows. The default encoder is `auto`: FFmpeg (out
+//! of line, `libsvtav1`) when the binary is available, otherwise the pure-Rust
+//! rav1e encoder. Without a camera or a screen it runs the synthetic source.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -13,7 +15,10 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use ovvc_video::source::SyntheticSource;
-use ovvc_video::{PassthroughEncoder, VideoEncoder, VideoFrame, VideoPipeline, VideoSource};
+use ovvc_video::{
+    FfmpegScreenSource, PassthroughEncoder, ScreenSettings, VideoEncoder, VideoFrame,
+    VideoPipeline, VideoSource, open_screen,
+};
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -28,6 +33,26 @@ struct Args {
     /// Camera device path, for example /dev/video0.
     #[arg(long)]
     device: Option<PathBuf>,
+
+    /// Capture the screen instead of the camera or a synthetic source.
+    #[arg(long)]
+    screen: bool,
+
+    /// Screen capture width after scaling.
+    #[arg(long, default_value_t = 1920)]
+    screen_width: u32,
+
+    /// Screen capture height after scaling.
+    #[arg(long, default_value_t = 1080)]
+    screen_height: u32,
+
+    /// Screen capture frame rate.
+    #[arg(long, default_value_t = 15)]
+    screen_fps: u32,
+
+    /// Force the FFmpeg X11 or Windows grabber instead of the Wayland portal.
+    #[arg(long)]
+    screen_ffmpeg: bool,
 
     /// Encoded packets to collect.
     #[arg(long, default_value_t = 30)]
@@ -107,7 +132,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if args.list {
         return list_formats(&args);
     }
-    let source = open_source(&args)?;
+    let source = open_capture_source(&args)?;
     let info = *source.info();
     let (encoder, detail) = build_encoder(&args, &info)?;
     if let Some(detail) = &detail {
@@ -117,7 +142,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let backend = encoder.backend();
     let mut pipeline =
         VideoPipeline::new(source, encoder).with_keyframe_interval(args.keyframe_interval);
-    let synthetic = args.camera.is_none() && args.device.is_none();
+    let synthetic = !args.screen && args.camera.is_none() && args.device.is_none();
     let pace = Duration::from_secs_f64(1.0 / info.frame_rate().max(1.0));
     let started = Instant::now();
     let mut checksum = 0xcbf29ce484222325u64;
@@ -299,6 +324,24 @@ fn list_formats(_args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             .to_string()
             .into(),
     )
+}
+
+fn open_capture_source(args: &Args) -> Result<Box<dyn VideoSource>, Box<dyn std::error::Error>> {
+    if args.screen {
+        let settings = ScreenSettings {
+            width: args.screen_width,
+            height: args.screen_height,
+            frame_rate_num: args.screen_fps,
+            frame_rate_den: 1,
+            cursor: true,
+            multiple: false,
+        };
+        if args.screen_ffmpeg {
+            return Ok(Box::new(FfmpegScreenSource::open(&settings)?));
+        }
+        return Ok(open_screen(&settings)?);
+    }
+    open_source(args)
 }
 
 fn open_source(args: &Args) -> Result<Box<dyn VideoSource>, Box<dyn std::error::Error>> {

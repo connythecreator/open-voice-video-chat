@@ -36,6 +36,18 @@ pub mod v4l2;
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
 pub use v4l2::V4l2Camera;
 
+/// Screen capture sources, with an FFmpeg worker for X11 and Windows.
+pub mod screen;
+
+/// Wayland screen capture through the xdg-desktop-portal ScreenCast session.
+#[cfg(target_os = "linux")]
+pub mod portal_screen;
+
+pub use screen::{FfmpegScreenSource, ScreenSettings, ScreenStopper, is_wayland, open_screen};
+
+#[cfg(target_os = "linux")]
+pub use portal_screen::PortalScreenSource;
+
 pub use error::{MAX_VIDEO_FRAME_BYTES, Result, VideoError};
 pub use frame::{MAX_VIDEO_DIMENSION, PixelFormat, VideoFrame};
 pub use pipeline::{
