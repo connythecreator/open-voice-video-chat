@@ -354,6 +354,37 @@ impl App {
         });
     }
 
+    /// Draw the separate direct-message window, if it is open.
+    fn draw_dm_window(&mut self, ui: &mut egui::Ui) {
+        if !self.state.dm.open || !self.startup_transitioned {
+            return;
+        }
+        let viewport_id = egui::ViewportId::from_hash_of("ovvc-dm");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("ovvc // dms")
+            .with_inner_size([900.0, 600.0])
+            .with_min_inner_size([320.0, 240.0]);
+        let mut actions = Vec::new();
+        {
+            let state = &mut self.state;
+            ui.ctx()
+                .show_viewport_immediate(viewport_id, builder, |ui, _class| {
+                    crate::dm_window::draw(ui, state, &mut actions);
+                    if ui.ctx().input(|input| input.viewport().close_requested()) {
+                        actions.push(Action::CloseDmWindow);
+                    }
+                });
+        }
+        if self.state.dm.focus {
+            self.state.dm.focus = false;
+            ui.ctx()
+                .send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
+        }
+        for action in actions {
+            self.handle_action(action);
+        }
+    }
+
     fn frame(&mut self, root: &mut egui::Ui) {
         let now = Instant::now();
         for message in self.bridge.poll() {
@@ -1780,6 +1811,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
+        self.draw_dm_window(ui);
         self.capture_screenshot(ui);
         if self.state.connected {
             // Events wake the UI immediately; this keeps relative timestamps

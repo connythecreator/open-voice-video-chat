@@ -2018,7 +2018,10 @@ impl AppState {
                 },
                 Reply::HistoryPage(page),
             ) => {
-                if self.dm.selected == Some(guild_id) && self.dm.channel == Some(channel_id) {
+                if self.dm.open
+                    && self.dm.selected == Some(guild_id)
+                    && self.dm.channel == Some(channel_id)
+                {
                     self.dm.messages = fold_messages(&page.events);
                     self.dm.loaded_channel = Some(channel_id);
                     self.dm.history_loading = false;
@@ -4836,5 +4839,39 @@ mod tests {
         assert!(!state.dm.stale);
         assert!(state.direct_messages.is_empty());
         assert!(state.guilds.iter().any(|guild| guild.id == dm_guild.id));
+    }
+
+    #[test]
+    fn closing_the_dm_window_with_a_reply_in_flight_is_safe() {
+        let dm_guild = GuildId([2; 32]);
+        let dm_channel = ChannelId([3; 16]);
+        let mut state = AppState::new();
+        state.dm.open_window();
+        state.dm.select(dm_guild);
+        state.dm.channel = Some(dm_channel);
+        state.messages = fold_messages(&[message_event(
+            GuildId([1; 32]),
+            ChannelId([2; 16]),
+            "commune",
+            1,
+        )]);
+
+        state.dm.close_window();
+        state.apply_reply(
+            RequestTag::DmHistory {
+                guild_id: dm_guild,
+                channel_id: dm_channel,
+                cursor: None,
+            },
+            Ok(Reply::HistoryPage(ovvc_core::EventPage {
+                events: vec![message_event(dm_guild, dm_channel, "dm", 1)],
+                more: false,
+            })),
+        );
+
+        assert!(!state.dm.open);
+        assert!(state.dm.messages.is_empty());
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].body, "commune");
     }
 }

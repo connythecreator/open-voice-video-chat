@@ -2095,3 +2095,60 @@ fn search_state() -> AppState {
     );
     state
 }
+
+fn dm_window_state() -> AppState {
+    let mut state = dm_state();
+    let grace_guild = GuildMeta {
+        id: GuildId([8; 32]),
+        name: "grace, conleth".to_string(),
+        founder: third().author_id(),
+        created_at: 1_700_000_100,
+    };
+    state.dm.open_window();
+    state.dm.conversations = state.direct_messages.clone();
+    state.dm.conversations.push(DirectConversation {
+        guild: grace_guild.clone(),
+        peer: MemberInfo {
+            guild_id: grace_guild.id,
+            author: third().author_id(),
+            display_name: "Grace".to_string(),
+            joined_at: 1_700_000_000,
+        },
+    });
+    state.dm.select(GuildId([6; 32]));
+    state.dm.channel = Some(ChannelId([7; 16]));
+    state.dm.messages = state.messages.clone();
+    state
+}
+
+fn dm_harness(state: AppState, size: [f32; 2]) -> egui_kittest::Harness<'static, AppState> {
+    egui_kittest::Harness::builder()
+        .with_size(egui::vec2(size[0], size[1]))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, state| {
+                let mut actions = Vec::new();
+                ovvc_gui::dm_window::draw(ui, state, &mut actions);
+            },
+            state,
+        )
+}
+
+#[test]
+fn the_dm_window_renders_its_list_transcript_and_profile() {
+    let mut harness = dm_harness(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in ["Ada", "Grace", "the invite is in your inbox.", "profile"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the DM window is missing {expected:?}: {texts:?}"
+        );
+    }
+
+    // The same content must lay out in a narrow window without panicking.
+    let mut narrow = dm_harness(dm_window_state(), [320.0, 240.0]);
+    narrow.run();
+}

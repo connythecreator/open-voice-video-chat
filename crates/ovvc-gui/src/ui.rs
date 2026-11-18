@@ -1849,7 +1849,7 @@ fn search_hit_row(
     ui.separator();
 }
 
-fn message_row(
+pub(crate) fn message_row(
     ui: &mut egui::Ui,
     state: &AppState,
     guild_id: GuildId,
@@ -2873,6 +2873,7 @@ fn kind_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new("kind").size(11.0).color(t.muted));
+        #[allow(unused_mut)]
         let mut kinds = vec![
             ChannelKind::Text,
             ChannelKind::Announcement,
