@@ -2399,6 +2399,30 @@ fn the_dm_window_has_its_composer_and_status_bar() {
 }
 
 #[test]
+fn the_network_map_matches_the_design() {
+    let mut state = network_map_state();
+    state.detail_level = DetailLevel::Expert;
+    let texts = parity_visible_texts(state);
+    for expected in [
+        "network map: swarms and peers",
+        "connection",
+        "net:online",
+        "e2ee epoch",
+        "swarms",
+        "this device",
+        "solid: direct link",
+        "dashed: relayed link",
+        "ring: swarm boundary",
+        "dot: peer device",
+    ] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the network map is missing {expected:?}: {texts:?}"
+        );
+    }
+}
+
+#[test]
 fn the_camera_grid_and_share_stage_match_the_sketch() {
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/design-preview/current");

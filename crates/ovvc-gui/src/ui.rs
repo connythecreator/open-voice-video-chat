@@ -5289,7 +5289,7 @@ fn draw_network_map_page(
                 map_node(
                     &painter,
                     rect,
-                    &format!("ring · {}", guild.name),
+                    &guild.name,
                     &subtitle,
                     if selected { t.accent } else { t.text },
                     t.panel,
@@ -5360,6 +5360,7 @@ fn draw_network_map_page(
                 ("ring: swarm", t.muted),
                 ("dot: peer", t.muted),
                 ("solid: direct", t.green),
+                ("dashed: relayed", t.yellow),
                 ("you: this device", t.accent),
             ];
             let mut y = canvas.bottom() - 12.0 - legend.len() as f32 * 13.0;
@@ -5410,7 +5411,8 @@ fn draw_network_map_page(
                 actions.push(Action::Refresh);
             }
             panel_ui.add_space(6.0);
-            section_header(&mut panel_ui, "swarms", t);
+            let swarms_heading = format!("swarms {}", swarm_nodes.len());
+            section_header(&mut panel_ui, &swarms_heading, t);
             for (title, subtitle, _) in &swarm_nodes {
                 panel_ui.label(RichText::new(title).size(11.0).color(t.text));
                 panel_ui.label(RichText::new(subtitle).size(9.0).color(t.faint));
@@ -5436,6 +5438,15 @@ fn draw_network_map_page(
                             .color(t.faint),
                     );
                 }
+            }
+            panel_ui.add_space(6.0);
+            for text in [
+                "solid: direct link",
+                "dashed: relayed link",
+                "ring: swarm boundary",
+                "dot: peer device",
+            ] {
+                panel_ui.label(RichText::new(text).size(9.0).color(t.muted));
             }
             panel_ui.add_space(6.0);
             panel_ui.label(

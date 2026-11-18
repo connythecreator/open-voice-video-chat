@@ -167,6 +167,11 @@ spacing.
 
 ## Network map, 15
 
+Task 10 first pass landed: the header, the `swarms N` panel, this device, and
+the design's four legend labels are visible and accessible; the canvas also
+draws the direct and relayed legend. Still open: exact node geometry, link
+latency labels and the relayed-link state.
+
 - Compare headings, peer and swarm labels, empty and expert states. Keep the
   real peer data and add no control that cannot act.
 
