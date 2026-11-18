@@ -216,3 +216,30 @@ Task 12 pinned the 24 px target and the 3 s tooltip in the widget tests.
 The live document's empty source-picker text nodes are deliberate. Keep
 `share source title`, the close glyph and the display choice empty. Do not
 restore them from the copy inventory or a previous design export.
+
+## Release status, 2026-11-19
+
+The default build and the `unbacked-ui` design-review build both compile and
+pass the render suites (`55/55` and `53/53`). The workspace check, clippy with
+`-D warnings` and the Windows cross-check are green. The real GUI was launched
+against an isolated daemon and its main window was captured in
+`target/design-preview/real-main.png`.
+
+Deferred, not blocking the release gate:
+
+- The DM window's search and call controls (no backed DM search or one-to-one
+  call path in this pass).
+- Video source enumeration, so the source picker stays a gated blank panel.
+- The attachment view's visual parity, and the exact per-frame geometry and
+  typography on the screens whose copy now matches.
+- The real DM viewport was not captured on this compositing session; its
+  content is render-tested and its code compiles.
+- The startup stage status copy for states the current fixtures do not reach.
+
+No default-build screen shows a gated control or a placeholder string.
+
+The final self-review fixed a late direct-message reply crossing into another
+open conversation and moved the top-bar find field to the design's compact
+right-hand position. The avatar style is still the existing identicon; the
+design frames show letter initials, so that cross-cutting choice is left for
+the user to direct.

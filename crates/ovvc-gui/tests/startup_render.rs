@@ -120,7 +120,7 @@ fn visible_texts(harness: &egui_kittest::Harness<'_, Loader>) -> Vec<String> {
 }
 
 fn loader_harness(
-    mut startup: Startup,
+    startup: Startup,
     now: Instant,
     size: [f32; 2],
 ) -> egui_kittest::Harness<'static, Loader> {

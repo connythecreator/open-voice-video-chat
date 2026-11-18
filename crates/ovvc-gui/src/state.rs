@@ -2575,6 +2575,15 @@ impl AppState {
 
     /// Fold one DM event into the DM window's own transcript.
     fn push_dm_event(&mut self, event: SignedEvent) {
+        // A reply or a live event can arrive after the reader switched
+        // conversations or closed the window. It belongs to the event's own
+        // guild and channel, never to whatever is open now.
+        if !self.dm.open
+            || self.dm.selected != Some(event.body.guild_id)
+            || event.body.channel_id != self.dm.channel
+        {
+            return;
+        }
         let Ok(id) = event.id() else {
             return;
         };
@@ -4953,6 +4962,31 @@ mod tests {
         assert!(state.dm.messages.is_empty());
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].body, "commune");
+    }
+
+    #[test]
+    fn a_dm_reply_for_another_conversation_does_not_enter_the_open_one() {
+        let open_guild = GuildId([2; 32]);
+        let open_channel = ChannelId([3; 16]);
+        let mut state = AppState::new();
+        state.dm.open_window();
+        state.dm.select(open_guild);
+        state.dm.channel = Some(open_channel);
+
+        state.apply_reply(
+            RequestTag::DmSend,
+            Ok(Reply::Event(message_event(
+                GuildId([4; 32]),
+                ChannelId([5; 16]),
+                "not this conversation",
+                1,
+            ))),
+        );
+
+        assert!(
+            state.dm.messages.is_empty(),
+            "a late DM reply for another conversation entered the open one"
+        );
     }
 
     #[test]

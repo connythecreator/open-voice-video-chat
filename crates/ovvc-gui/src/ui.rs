@@ -270,24 +270,6 @@ fn draw_top_bar(
 
                 // `[members]` and `[config]` have moved into the member rail:
                 // `[M]` in its header and `[T]` in the current-user card.
-                let search_width = (ui.available_width() - 70.0).clamp(90.0, 520.0);
-                ui.label(RichText::new("find:").size(12.0).color(t.muted));
-                let response = ui.add_sized(
-                    [search_width, 22.0],
-                    egui::TextEdit::singleline(&mut state.search_query)
-                        .frame(field_frame(t))
-                        .hint_text("..."),
-                );
-                if response.lost_focus()
-                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                    && let Some(guild_id) = state.selected_guild
-                    && !state.search_query.trim().is_empty()
-                {
-                    actions.push(Action::Search {
-                        guild_id,
-                        query: state.search_query.trim().to_string(),
-                    });
-                }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
@@ -299,6 +281,24 @@ fn draw_top_bar(
                     {
                         actions.push(Action::OpenDmWindow);
                     }
+                    let search_width = (ui.available_width() - 10.0).clamp(60.0, 160.0);
+                    let response = ui.add_sized(
+                        [search_width, 22.0],
+                        egui::TextEdit::singleline(&mut state.search_query)
+                            .frame(field_frame(t))
+                            .hint_text("..."),
+                    );
+                    if response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        && let Some(guild_id) = state.selected_guild
+                        && !state.search_query.trim().is_empty()
+                    {
+                        actions.push(Action::Search {
+                            guild_id,
+                            query: state.search_query.trim().to_string(),
+                        });
+                    }
+                    ui.label(RichText::new("find:").size(12.0).color(t.muted));
                 });
             });
         });
