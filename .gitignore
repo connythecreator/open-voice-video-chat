@@ -57,3 +57,6 @@ __pycache__/
 *.pen
 /screenshots/
 /*-screenshot.png
+
+# Superpowers execution workspace (ledger and review scratch).
+/.superpowers/
