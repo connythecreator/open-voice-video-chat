@@ -1712,3 +1712,316 @@ mod raster {
         }
     }
 }
+
+/// Design-review screenshots of every state the parity checklist covers.
+#[test]
+fn parity_screenshots_are_written() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/design-preview/current");
+    std::fs::create_dir_all(&dir).expect("create the parity screenshot directory");
+    for (name, state) in parity_states() {
+        let path = dir.join(format!("{name}.png"));
+        write_parity_screenshot(&path, state);
+        let len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        assert!(len > 0, "{name} produced an empty screenshot");
+    }
+}
+
+fn write_parity_screenshot(path: &std::path::Path, state: AppState) {
+    // The screenshot harness is for raster comparison, not accessibility
+    // assertions. The invite code field currently has no accessible name; the
+    // utility-screen task fixes that with its own test.
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1180.0, 760.0))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, state| {
+                let mut actions = Vec::new();
+                ovvc_gui::ui::draw(ui, state, &mut actions);
+            },
+            state,
+        );
+    harness.run();
+    let image = harness.render().expect("render a parity screenshot");
+    image.save(path).expect("write a parity screenshot");
+    let texts = visible_texts(&harness);
+    std::fs::write(path.with_extension("txt"), texts.join("\n"))
+        .expect("write the parity text dump");
+}
+
+fn parity_states() -> Vec<(&'static str, AppState)> {
+    vec![
+        ("main-chat", populated_state()),
+        ("main-chat-expert", expert_state()),
+        (
+            "settings-user",
+            settings_state(SettingsTab::User, DetailLevel::Simple),
+        ),
+        (
+            "settings-voice-video",
+            settings_state(SettingsTab::VoiceVideo, DetailLevel::Simple),
+        ),
+        (
+            "settings-network",
+            settings_state(SettingsTab::Network, DetailLevel::Simple),
+        ),
+        (
+            "settings-preferences",
+            settings_state(SettingsTab::Preferences, DetailLevel::Simple),
+        ),
+        ("setup-identity", wizard_state(WizardStep::Identity)),
+        ("setup-profile", wizard_state(WizardStep::Profile)),
+        ("setup-theme", wizard_state(WizardStep::Theme)),
+        ("setup-voice-video", wizard_state(WizardStep::VoiceVideo)),
+        ("setup-network", wizard_state(WizardStep::Network)),
+        ("setup-review", wizard_state(WizardStep::Review)),
+        ("voice-joined", voice_state(true, DetailLevel::Simple)),
+        ("voice-not-joined", voice_state(false, DetailLevel::Simple)),
+        ("voice-expert", voice_state(true, DetailLevel::Expert)),
+        ("network-map", network_map_state()),
+        ("diagnostics", diagnostics_state()),
+        ("empty", connected_state()),
+        (
+            "theme-picker",
+            settings_state(SettingsTab::Preferences, DetailLevel::Simple),
+        ),
+        ("dm-list", dm_state()),
+        ("invite", invite_state()),
+        ("search", search_state()),
+    ]
+}
+
+fn expert_state() -> AppState {
+    let mut state = populated_state();
+    state.detail_level = DetailLevel::Expert;
+    state
+}
+
+fn settings_state(tab: SettingsTab, level: DetailLevel) -> AppState {
+    let mut state = populated_state();
+    state.screen = ScreenView::Settings;
+    state.settings_tab = tab;
+    state.detail_level = level;
+    state
+}
+
+fn wizard_state(step: WizardStep) -> AppState {
+    let mut state = populated_state();
+    state.wizard_step = Some(step);
+    state.wizard_name = "Conleth".to_string();
+    state.wizard_theme_index = Some(0);
+    state
+}
+
+fn voice_state(joined: bool, level: DetailLevel) -> AppState {
+    let mut state = populated_state();
+    state.detail_level = level;
+    let voice_id = ChannelId([5; 16]);
+    let mut voice_channel = state.channels[0].clone();
+    voice_channel.id = voice_id;
+    voice_channel.name = "standup".to_string();
+    voice_channel.kind = ChannelKind::Voice;
+    state.channels.push(voice_channel);
+    state.selected_channel = Some(voice_id);
+    if !joined {
+        return state;
+    }
+
+    state.voice.guild = state.selected_guild;
+    state.voice.channel = Some(voice_id);
+    state.voice.audio = Some(VoiceAudioStats {
+        backend: "pipewire".to_string(),
+        captured: 480,
+        packets: 24,
+        played: 480,
+        concealed: 0,
+        lost: 0,
+        decode_errors: 0,
+        peers: 2,
+        xruns: 0,
+        latency_ms: 20,
+        peak: 300,
+        rms: 0.125,
+        transport: "webrtc".to_string(),
+        rtt_ms: 35,
+        packets_lost: 12,
+        relayed: true,
+        e2ee: true,
+        epoch: 1,
+        e2ee_errors: 0,
+    });
+    let local = me().author_id();
+    let peer = other().author_id();
+    state.voice.snapshots.insert(
+        voice_id,
+        VoiceSnapshot {
+            channel_id: voice_id,
+            call_id: CallId::for_channel(voice_id),
+            members: vec![
+                VoiceMember {
+                    author: local,
+                    joined_at_ms: 10,
+                    last_seen_ms: 20,
+                    state: VoiceMemberState {
+                        speaking: true,
+                        ..VoiceMemberState::default()
+                    },
+                    profiles: ProfileSet::STANDARD,
+                },
+                VoiceMember {
+                    author: peer,
+                    joined_at_ms: 11,
+                    last_seen_ms: 21,
+                    state: VoiceMemberState {
+                        deafened: true,
+                        ..VoiceMemberState::default()
+                    },
+                    profiles: ProfileSet::STANDARD,
+                },
+            ],
+            topology: CallTopology::Star {
+                hub: local,
+                leaves: vec![peer],
+            },
+            hub: Some(local),
+            scope: ovvc_core::CallScope::Star,
+            hub_policy: ovvc_core::HubPolicy::elected(),
+            key_epoch: 1,
+            codec: None,
+            started_at_ms: 10,
+            updated_at_ms: 20,
+            master: Some(local),
+            backup: Some(peer),
+            term: 1,
+        },
+    );
+    state
+}
+
+fn network_map_state() -> AppState {
+    let mut state = populated_state();
+    state.screen = ScreenView::NetworkMap;
+    state
+}
+
+fn diagnostics_state() -> AppState {
+    let mut state = populated_state();
+    state.screen = ScreenView::Diagnostics;
+    state.error = Some("attachment fetch failed".to_string());
+    state.error_log = Some("/tmp/ovvc/daemon.log".to_string());
+    state
+}
+
+fn dm_state() -> AppState {
+    let dm = GuildMeta {
+        id: GuildId([6; 32]),
+        name: "ada, conleth".to_string(),
+        founder: me().author_id(),
+        created_at: 1_700_000_100,
+    };
+    let dm_channel = ChannelId([7; 16]);
+    let peer = MemberInfo {
+        guild_id: dm.id,
+        author: other().author_id(),
+        display_name: "Ada".to_string(),
+        joined_at: 1_700_000_000,
+    };
+    let mut state = populated_state();
+    state.apply_reply(
+        RequestTag::DirectMessages,
+        Ok(Reply::DirectMessages(vec![DirectConversation {
+            guild: dm.clone(),
+            peer: peer.clone(),
+        }])),
+    );
+    state.dm_unread.insert(dm.id, 2);
+    state.select_guild(dm.id);
+    state.apply_reply(
+        RequestTag::ChannelTree(dm.id),
+        Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+            categories: Vec::new(),
+            channels: vec![ovvc_core::ChannelView {
+                id: dm_channel,
+                guild_id: dm.id,
+                name: "direct".to_string(),
+                created_by: me().author_id(),
+                created_at: 1_700_000_100,
+                kind: ChannelKind::Text,
+                parent: None,
+            }],
+        })),
+    );
+    state.apply_reply(
+        RequestTag::Members(dm.id),
+        Ok(Reply::Members(vec![
+            member(&me(), "Conleth"),
+            MemberInfo {
+                guild_id: dm.id,
+                ..peer
+            },
+        ])),
+    );
+    state.apply_event(DaemonEvent::Presence {
+        guild_id: dm.id,
+        author: other().author_id(),
+        status: PresenceStatus::Online,
+    });
+    let message = other()
+        .sign_body(EventBody {
+            version: 2,
+            guild_id: dm.id,
+            channel_id: Some(dm_channel),
+            author: other().author_id(),
+            seq: 20,
+            lamport: 20,
+            timestamp: 1_700_000_300,
+            prev: None,
+            kind: EventKind::Message {
+                body: "the invite is in your inbox.".to_string(),
+            },
+        })
+        .expect("sign a direct message");
+    state.apply_reply(
+        RequestTag::HistoryBefore {
+            guild_id: dm.id,
+            channel_id: dm_channel,
+            cursor: None,
+        },
+        Ok(Reply::HistoryPage(ovvc_core::EventPage {
+            events: vec![message],
+            more: false,
+        })),
+    );
+    state
+}
+
+fn invite_state() -> AppState {
+    let mut state = populated_state();
+    state.dialog = Dialog::Invite;
+    state.invite_code = "ovvc1-invite-code-that-is-long-enough-to-wrap".to_string();
+    state
+}
+
+fn search_state() -> AppState {
+    let mut state = populated_state();
+    state.search_query = "daemon".to_string();
+    let hit = event(
+        &other(),
+        9,
+        EventKind::Message {
+            body: "the daemon build is green".to_string(),
+        },
+    );
+    state.apply_reply(
+        RequestTag::Search(GUILD),
+        Ok(Reply::Search(vec![SearchHit {
+            guild_id: GUILD,
+            channel_id: GENERAL,
+            event: hit,
+            body: "the daemon build is green".to_string(),
+        }])),
+    );
+    state
+}
