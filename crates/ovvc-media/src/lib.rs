@@ -23,6 +23,7 @@ pub mod level;
 pub mod loopback;
 pub mod packet;
 pub mod pipeline;
+pub mod video;
 
 pub use call::{
     CallId, CallTopology, MESH_LIMIT, VOICE_MEMBER_TIMEOUT_MS, VoiceAction, VoiceAudioStats,
@@ -46,4 +47,9 @@ pub use packet::{MAX_MEDIA_PAYLOAD, MEDIA_VERSION, MediaKind, MediaPacket};
 pub use pipeline::{
     AudioNode, AudioNodeKind, AudioPipeline, MAX_ID_LEN, MAX_INPUTS, MAX_NODES, MAX_SOURCES,
     PipelineError, PipelineRole,
+};
+pub use video::{
+    DEFAULT_MAX_PARTIAL_FRAMES, DEFAULT_PARTIAL_TIMEOUT, MAX_VIDEO_FRAGMENT_BYTES,
+    MAX_VIDEO_FRAME_BYTES, VIDEO_FRAGMENT_HEADER_LEN, VIDEO_FRAGMENT_VERSION, VideoReassembler,
+    VideoUnit, fragment_video,
 };

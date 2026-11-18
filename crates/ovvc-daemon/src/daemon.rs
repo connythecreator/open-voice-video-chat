@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use ovvc_audio::{
     AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
@@ -25,11 +26,12 @@ use ovvc_crypto::{CryptoError, KeyTopology, MediaKeyring};
 use ovvc_ipc::{
     ChannelTreeDto, ConnectionStateDto, DAEMON_CAPABILITIES, DaemonCapabilities, DaemonEvent,
     DaemonStatusDto, Endpoint, IpcError, NetworkOptionsDto, NotificationSettings, Op, PeerSnapshot,
-    PolicyView, Reply, VoiceAudioStats,
+    PolicyView, Reply, VideoSourceKind, VoiceAudioStats,
 };
-use ovvc_media::CallTopology;
 use ovvc_media::call::CallId;
+use ovvc_media::{CallTopology, MediaKind, MediaPacket, VideoReassembler};
 use ovvc_rtc::{RtcEvent, RtcManager, RtcSignal, RtcStats};
+use ovvc_video::{FfmpegSettings, ScreenSettings};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::capacity::{CapacitySampler, FailureCounter, SampleInput, TransportSample};
@@ -38,6 +40,7 @@ use crate::daemon_log::DaemonLog;
 use crate::network_state::{self, SavedNetwork};
 use crate::notifications::{NotificationFilter, notification_reason};
 use crate::settings;
+use crate::video::{VideoEventEnvelope, VideoServiceConfig, VideoServiceEvent};
 
 /// How many events a slow frontend may fall behind before it sees a lag
 /// notification. Events are best-effort by design: a frontend that needs an
@@ -50,6 +53,13 @@ const EVENT_CAPACITY: usize = 512;
 /// manager when this fills. A capacity well above the audio jitter buffer
 /// keeps a normal burst intact without letting a flooding peer grow memory.
 const RTC_EVENT_CAPACITY: usize = 256;
+
+/// How many encoded video units may wait for the daemon's video pump.
+///
+/// The capture thread blocks when this fills, which backpressures the encoder
+/// instead of letting a slow network path grow memory. The screen source still
+/// drops frames in its own two-frame capture queue.
+const VIDEO_EVENT_CAPACITY: usize = 64;
 
 /// How far ahead of an aligned local keyring a received `VoiceKey` epoch may
 /// be.
@@ -173,6 +183,24 @@ struct AudioCall {
     /// one.
     generation: u64,
     last_stats: Option<VoiceAudioStats>,
+}
+
+/// One running video capture service and the source it is running.
+struct VideoCall {
+    handle: crate::video::VideoHandle,
+    /// The capture thread, joined on stop.
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Matches the audio rule: a late event from a replaced service must not
+    /// retire the service that replaced it.
+    generation: u64,
+    source: ovvc_ipc::VideoSourceKind,
+}
+
+/// The fragment ids and sequence number for one call's outgoing video.
+#[derive(Debug, Default)]
+struct VideoCounters {
+    frame_id: u32,
+    seq: u16,
 }
 
 /// One running WebRTC transport and the last peer snapshot sampled from it.
@@ -371,6 +399,17 @@ pub struct Daemon {
     rtc: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), RtcCall>>,
     /// Next WebRTC generation, matching the audio service rule above.
     rtc_generation: AtomicU64,
+    /// Video capture services keyed by the call they serve.
+    video: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), VideoCall>>,
+    /// Next video service generation, matching the audio rule.
+    video_generation: AtomicU64,
+    /// Video service events, drained by the video pump.
+    video_events: mpsc::Sender<VideoEventEnvelope>,
+    video_event_rx: tokio::sync::Mutex<Option<mpsc::Receiver<VideoEventEnvelope>>>,
+    /// Incoming fragment reassembly per call.
+    video_reassembly: Mutex<HashMap<(GuildId, ChannelId), VideoReassembler>>,
+    /// Outgoing fragment ids and sequence numbers per call.
+    video_counters: Mutex<HashMap<(GuildId, ChannelId), VideoCounters>>,
     /// Media keyrings keyed by the call they belong to. Voice media is always
     /// encrypted, so a call without an entry has no usable media path.
     crypto: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), CallCrypto>>,
@@ -433,6 +472,7 @@ impl Daemon {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (audio_events, _) = broadcast::channel(EVENT_CAPACITY);
         let (rtc_events, rtc_event_rx) = mpsc::channel(RTC_EVENT_CAPACITY);
+        let (video_events, video_event_rx) = mpsc::channel(VIDEO_EVENT_CAPACITY);
         let control =
             ControlHub::with_media_policy(client.identity().clone(), config.policy.media.clone());
         let settings = Arc::new(Mutex::new(settings::load(&data_dir)));
@@ -450,6 +490,12 @@ impl Daemon {
             audio_generation: AtomicU64::new(0),
             rtc: tokio::sync::Mutex::new(HashMap::new()),
             rtc_generation: AtomicU64::new(0),
+            video: tokio::sync::Mutex::new(HashMap::new()),
+            video_generation: AtomicU64::new(0),
+            video_events,
+            video_event_rx: tokio::sync::Mutex::new(Some(video_event_rx)),
+            video_reassembly: Mutex::new(HashMap::new()),
+            video_counters: Mutex::new(HashMap::new()),
             crypto: tokio::sync::Mutex::new(HashMap::new()),
             hub_mix: Mutex::new(HashMap::new()),
             hub_duty: Mutex::new(HubDuty::default()),
@@ -936,6 +982,7 @@ impl Daemon {
 
     /// Close every transport and drop the keys for one call.
     async fn stop_call(&self, guild_id: GuildId, channel_id: ChannelId) {
+        self.stop_video(guild_id, channel_id).await;
         self.stop_audio(guild_id, channel_id).await;
         self.stop_rtc(guild_id, channel_id).await;
         self.drop_call_crypto(guild_id, channel_id).await;
@@ -943,6 +990,7 @@ impl Daemon {
 
     /// Close every call in a guild, for leaving and disconnect.
     async fn stop_guild_calls(&self, guild_id: GuildId) {
+        self.stop_video_guild(guild_id).await;
         self.stop_audio_guild(guild_id).await;
         self.stop_rtc_guild(guild_id).await;
         self.drop_guild_crypto(guild_id).await;
@@ -950,6 +998,7 @@ impl Daemon {
 
     /// Close every call, for daemon shutdown.
     pub async fn stop_all_calls(&self) {
+        self.stop_all_video().await;
         self.stop_all_audio().await;
         self.stop_all_rtc().await;
         self.clear_all_crypto().await;
@@ -1133,6 +1182,403 @@ impl Daemon {
                 ),
             ),
         }
+    }
+
+    /// Start camera or screen capture for a call, replacing any existing
+    /// service on the same call.
+    pub async fn start_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+    ) -> Result<(), String> {
+        let local = self.client.author_id();
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return Err("not in a voice call".to_string());
+        };
+        if !call.members.iter().any(|member| member.author == local) {
+            return Err("not in a voice call".to_string());
+        }
+        if source == VideoSourceKind::Camera && !cfg!(all(target_os = "linux", feature = "v4l2")) {
+            return Err(
+                "this daemon build has no camera backend; rebuild with --features v4l2".to_string(),
+            );
+        }
+        self.stop_video(guild_id, channel_id).await;
+        let generation = self.video_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let screen = ScreenSettings::default();
+        let keyframe_interval = match source {
+            VideoSourceKind::Screen => u64::from(screen.frame_rate_num.max(1)) * 2,
+            VideoSourceKind::Camera => 60,
+        };
+        let config = VideoServiceConfig {
+            guild_id,
+            channel_id,
+            source,
+            camera_index: 0,
+            screen,
+            keyframe_interval,
+            encoder: FfmpegSettings {
+                keyframe_interval,
+                ..FfmpegSettings::default()
+            },
+            generation,
+        };
+        let (handle, thread) = crate::video::spawn(config, self.video_events.clone())?;
+        self.video.lock().await.insert(
+            (guild_id, channel_id),
+            VideoCall {
+                handle,
+                thread: Some(thread),
+                generation,
+                source,
+            },
+        );
+        self.publish_video_flag(guild_id, channel_id, source, true)
+            .await;
+        Ok(())
+    }
+
+    /// Stop the video capture for a call, if one is running.
+    pub async fn stop_video(&self, guild_id: GuildId, channel_id: ChannelId) {
+        let call = self.video.lock().await.remove(&(guild_id, channel_id));
+        let Some(call) = call else {
+            return;
+        };
+        call.handle.stop();
+        let source = call.source;
+        if let Some(thread) = call.thread {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || thread.join()),
+            )
+            .await;
+        }
+        if let Ok(mut frames) = self.video_reassembly.lock() {
+            frames.remove(&(guild_id, channel_id));
+        }
+        if let Ok(mut counters) = self.video_counters.lock() {
+            counters.remove(&(guild_id, channel_id));
+        }
+        self.publish_video_flag(guild_id, channel_id, source, false)
+            .await;
+    }
+
+    /// Stop every video capture in a guild.
+    pub async fn stop_video_guild(&self, guild_id: GuildId) {
+        let keys: Vec<(GuildId, ChannelId)> = self
+            .video
+            .lock()
+            .await
+            .keys()
+            .filter(|(guild, _)| *guild == guild_id)
+            .copied()
+            .collect();
+        for (guild_id, channel_id) in keys {
+            self.stop_video(guild_id, channel_id).await;
+        }
+    }
+
+    /// Stop every video capture, for daemon shutdown.
+    pub async fn stop_all_video(&self) {
+        let keys: Vec<(GuildId, ChannelId)> = self.video.lock().await.keys().copied().collect();
+        for (guild_id, channel_id) in keys {
+            self.stop_video(guild_id, channel_id).await;
+        }
+    }
+
+    /// Hand the video event receiver to the pump. Called once at startup.
+    pub async fn take_video_events(&self) -> Option<mpsc::Receiver<VideoEventEnvelope>> {
+        self.video_event_rx.lock().await.take()
+    }
+
+    /// Apply one service event. A late event from a replaced service is
+    /// ignored by generation, the same rule the audio and RTC pumps use.
+    pub async fn handle_video_event(&self, envelope: VideoEventEnvelope) {
+        let key = (envelope.guild_id, envelope.channel_id);
+        let (generation, source) = {
+            let video = self.video.lock().await;
+            let Some(call) = video.get(&key) else {
+                return;
+            };
+            (call.generation, call.source)
+        };
+        if generation != envelope.generation {
+            return;
+        }
+        match envelope.event {
+            VideoServiceEvent::Started {
+                width,
+                height,
+                frame_rate_num,
+                frame_rate_den,
+                backend,
+            } => {
+                self.log_only(
+                    ErrorClass::Operational,
+                    Some(envelope.guild_id),
+                    "video capture",
+                    format!(
+                        "{source:?} started at {width}x{height} {frame_rate_num}/{frame_rate_den} using {backend}"
+                    ),
+                );
+            }
+            VideoServiceEvent::Unit {
+                timestamp_ms,
+                width,
+                height,
+                keyframe,
+                payload,
+            } => {
+                self.broadcast_local_video(
+                    envelope.guild_id,
+                    envelope.channel_id,
+                    source,
+                    timestamp_ms,
+                    width,
+                    height,
+                    keyframe,
+                    payload,
+                )
+                .await;
+            }
+            VideoServiceEvent::Error(error) => {
+                self.report(
+                    ErrorClass::Operational,
+                    Some(envelope.guild_id),
+                    "video capture",
+                    format!("{source:?} stopped: {error}"),
+                );
+                // The thread is already on its way out; remove the entry so a
+                // later start is clean and the roster flag is cleared.
+                let _ = self.video.lock().await.remove(&key);
+                self.publish_video_flag(envelope.guild_id, envelope.channel_id, source, false)
+                    .await;
+            }
+            VideoServiceEvent::Stopped => {
+                let mut video = self.video.lock().await;
+                if video
+                    .get(&key)
+                    .is_some_and(|call| call.generation == envelope.generation)
+                {
+                    video.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Fragment one local access unit, show it locally and send it to the
+    /// call's media neighbours.
+    #[allow(clippy::too_many_arguments)]
+    async fn broadcast_local_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: Vec<u8>,
+    ) {
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return;
+        };
+        let local = self.client.author_id();
+        let kind = match source {
+            VideoSourceKind::Camera => MediaKind::Video,
+            VideoSourceKind::Screen => MediaKind::Screen,
+        };
+        let (Ok(width16), Ok(height16)) = (u16::try_from(width), u16::try_from(height)) else {
+            self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "video capture",
+                format!("frame dimensions {width}x{height} do not fit the wire header"),
+            );
+            return;
+        };
+        let (frame_id, mut seq) = {
+            let mut counters = match self.video_counters.lock() {
+                Ok(counters) => counters,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let counter = counters.entry((guild_id, channel_id)).or_default();
+            let frame_id = counter.frame_id;
+            counter.frame_id = counter.frame_id.wrapping_add(1);
+            (frame_id, counter.seq)
+        };
+        let fragments = match ovvc_media::fragment_video(
+            kind,
+            CallId::for_channel(channel_id),
+            local,
+            frame_id,
+            timestamp_ms,
+            width16,
+            height16,
+            keyframe,
+            &payload,
+            &mut seq,
+        ) {
+            Ok(fragments) => fragments,
+            Err(error) => {
+                self.report(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "video capture",
+                    format!("could not fragment a frame: {error}"),
+                );
+                return;
+            }
+        };
+        if let Ok(mut counters) = self.video_counters.lock()
+            && let Some(counter) = counters.get_mut(&(guild_id, channel_id))
+        {
+            counter.seq = seq;
+        }
+        self.emit_video_frame(
+            guild_id,
+            channel_id,
+            local,
+            source,
+            timestamp_ms,
+            width,
+            height,
+            keyframe,
+            payload,
+        );
+        for fragment in fragments {
+            self.route_video_fragment(
+                guild_id,
+                channel_id,
+                fragment,
+                MediaDirection::Outgoing,
+                &call,
+            )
+            .await;
+        }
+    }
+
+    /// Reassemble incoming fragments for local display and forward fragments
+    /// when this daemon is the star hub.
+    async fn route_video_fragment(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: MediaPacket,
+        direction: MediaDirection,
+        call: &VoiceSnapshot,
+    ) {
+        let local = self.client.author_id();
+        let author = packet.author;
+        if matches!(
+            direction,
+            MediaDirection::IncomingLibp2p | MediaDirection::IncomingRtc
+        ) && let Some(unit) = self.push_video_fragment(guild_id, channel_id, &packet)
+        {
+            let source = if unit.kind == MediaKind::Screen {
+                VideoSourceKind::Screen
+            } else {
+                VideoSourceKind::Camera
+            };
+            self.emit_video_frame(
+                guild_id,
+                channel_id,
+                unit.author,
+                source,
+                unit.timestamp_ms,
+                unit.width,
+                unit.height,
+                unit.keyframe,
+                unit.payload,
+            );
+        }
+        match direction {
+            MediaDirection::Outgoing => {
+                self.forward_media(guild_id, channel_id, packet, call, None)
+                    .await;
+            }
+            MediaDirection::IncomingLibp2p | MediaDirection::IncomingRtc
+                if local_is_hub(call, local) =>
+            {
+                self.forward_media(guild_id, channel_id, packet, call, Some(author))
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
+    fn push_video_fragment(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: &MediaPacket,
+    ) -> Option<ovvc_media::VideoUnit> {
+        let mut frames = match self.video_reassembly.lock() {
+            Ok(frames) => frames,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let reassembler = frames.entry((guild_id, channel_id)).or_default();
+        reassembler.push(packet, Instant::now()).unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_video_frame(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        author: AuthorId,
+        source: VideoSourceKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: Vec<u8>,
+    ) {
+        self.emit(DaemonEvent::VideoFrame {
+            guild_id,
+            channel_id,
+            author,
+            source,
+            timestamp_ms,
+            width,
+            height,
+            keyframe,
+            payload,
+        });
+    }
+
+    /// Publish the local member's video/screen flag after a capture starts or
+    /// stops, so the roster and every frontend agree with the service.
+    async fn publish_video_flag(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+        enabled: bool,
+    ) {
+        let local = self.client.author_id();
+        let members = self.members(guild_id);
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            let snapshot = hub.voice_snapshot(guild_id, channel_id, &members, now_ms());
+            let Some(call) = voice_call(&snapshot, channel_id) else {
+                return;
+            };
+            let Some(member) = call.members.iter().find(|member| member.author == local) else {
+                return;
+            };
+            let mut state = member.state;
+            match source {
+                VideoSourceKind::Camera => state.video = enabled,
+                VideoSourceKind::Screen => state.screen_share = enabled,
+            }
+            match hub.set_voice_state(guild_id, channel_id, &members, state, now_ms()) {
+                Ok(outcome) => outcome,
+                Err(_) => return,
+            }
+        };
+        self.broadcast_outcome(outcome);
     }
 
     /// Stop every call running in a guild, for disconnect and leaving.
@@ -2060,6 +2506,11 @@ impl Daemon {
         direction: MediaDirection,
         call: &VoiceSnapshot,
     ) {
+        if packet.kind != MediaKind::Audio {
+            self.route_video_fragment(guild_id, channel_id, packet, direction, call)
+                .await;
+            return;
+        }
         let local = self.client.author_id();
         if local_is_hub(call, local) {
             self.reconcile_hub_mixer(guild_id, call, local);
@@ -2071,7 +2522,8 @@ impl Daemon {
                 self.send_rtc_audio(guild_id, channel_id, packet).await;
             }
             MediaDirection::Outgoing => {
-                self.forward_media(guild_id, channel_id, packet, call).await;
+                self.forward_media(guild_id, channel_id, packet, call, None)
+                    .await;
             }
             MediaDirection::IncomingLibp2p | MediaDirection::IncomingRtc => {
                 self.send_audio_media(guild_id, channel_id, packet).await;
@@ -2355,12 +2807,17 @@ impl Daemon {
         channel_id: ChannelId,
         packet: ovvc_media::MediaPacket,
         call: &VoiceSnapshot,
+        exclude: Option<AuthorId>,
     ) {
         let local_author = self.client.author_id();
         // A leaf sends its uplink only to the hub; the hub sends its own
         // voice to every leaf; a mesh sends to every other member. It is the
-        // same topology rule the media peer set uses.
-        let authors = media_peers(call, local_author);
+        // same topology rule the media peer set uses. The hub excludes the
+        // author when it forwards that author's video.
+        let authors: Vec<AuthorId> = media_peers(call, local_author)
+            .into_iter()
+            .filter(|author| Some(*author) != exclude)
+            .collect();
         if authors.is_empty() {
             return;
         }
@@ -2598,9 +3055,11 @@ impl Daemon {
         packet: ovvc_media::MediaPacket,
         from: &str,
     ) {
-        // With WebRTC selected the libp2p media path is closed: an incoming
-        // frame could only be a stale sender and must not enter the call.
-        if self.rtc_enabled() {
+        // With WebRTC selected the libp2p audio path is closed: an incoming
+        // audio frame could only be a stale sender. Video uses the libp2p path
+        // even when audio uses WebRTC, because the RTC transport is audio-only
+        // in this phase.
+        if self.rtc_enabled() && packet.kind == MediaKind::Audio {
             return;
         }
         let members = self.client.list_members(guild_id).unwrap_or_default();
@@ -3660,6 +4119,29 @@ impl Daemon {
                     .and_then(|call| call.last_stats.clone());
                 Ok(Reply::VoiceAudio(stats))
             }
+            Op::StartVideo {
+                guild_id,
+                channel_id,
+                source,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                self.start_video(guild_id, channel_id, source)
+                    .await
+                    .map_err(IpcError::unsupported)?;
+                Ok(Reply::Unit)
+            }
+            Op::StopVideo {
+                guild_id,
+                channel_id,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                self.stop_video(guild_id, channel_id).await;
+                Ok(Reply::Unit)
+            }
             Op::ShutdownDaemon => Ok(Reply::Unit),
             Op::Capabilities => Ok(Reply::Capabilities(self.capabilities())),
             Op::Policy { guild_id } => {
@@ -3718,9 +4200,8 @@ impl Daemon {
     /// it silently falls back to the null backend when the device or server
     /// cannot open. The per-call stats name the backend that actually started,
     /// and [`resolved_backend`](ovvc_audio::resolved_backend) only names
-    /// `null` when the build has no live backend to try. Video is always
-    /// descriptor-only in this tree and is reported as such rather than as a
-    /// working engine.
+    /// `null` when the build has no live backend to try. Video reports the
+    /// capture path as available and names the camera feature separately.
     pub fn capabilities(&self) -> DaemonCapabilities {
         let requested = BackendKind::parse(&self.config.audio.backend).unwrap_or_default();
         let mut features = Vec::new();
@@ -3733,6 +4214,10 @@ impl Daemon {
         if ovvc_audio::pipewire_compiled() {
             features.push("live-audio".to_string());
         }
+        features.push("video".to_string());
+        if cfg!(feature = "v4l2") {
+            features.push("camera".to_string());
+        }
         features.push("e2ee".to_string());
         DaemonCapabilities {
             audio_backends_compiled: ovvc_audio::compiled_backends()
@@ -3744,7 +4229,7 @@ impl Daemon {
             media_transports_compiled: vec!["webrtc".to_string(), "libp2p".to_string()],
             media_transport_selected: self.config.media.transport.clone(),
             features,
-            video_descriptor_only: true,
+            video_descriptor_only: false,
         }
     }
 

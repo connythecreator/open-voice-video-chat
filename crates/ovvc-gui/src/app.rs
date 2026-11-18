@@ -1314,6 +1314,37 @@ impl App {
                 self.state.voice.push_to_talk = push_to_talk;
                 self.publish_voice_state(guild_id, channel_id);
             }
+            Action::ToggleVideo {
+                guild_id,
+                channel_id,
+                source,
+                on,
+            } => {
+                let tag = RequestTag::Video {
+                    guild_id,
+                    channel_id,
+                    source,
+                    on,
+                };
+                if on {
+                    self.bridge.send(
+                        Op::StartVideo {
+                            guild_id,
+                            channel_id,
+                            source,
+                        },
+                        tag,
+                    );
+                } else {
+                    self.bridge.send(
+                        Op::StopVideo {
+                            guild_id,
+                            channel_id,
+                        },
+                        tag,
+                    );
+                }
+            }
             Action::SetPushToTalk(push_to_talk) => {
                 self.state.voice.push_to_talk = push_to_talk;
                 if let (Some(guild_id), Some(channel_id)) =

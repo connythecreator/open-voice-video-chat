@@ -14,6 +14,7 @@ mod network_state;
 mod notifications;
 mod settings;
 mod tray;
+mod video;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,8 +25,8 @@ use clap::Parser;
 use ovvc_client::Client;
 use ovvc_config::{ConfigPaths, LoadedConfig, Overrides, load};
 use ovvc_ipc::{
-    CAP_VOICE, CAP_VOICE_AUDIO, CLIENT_CAPABILITIES, DaemonEvent, DaemonInfo, Endpoint, Frame,
-    IPC_PROTOCOL, Listener, MAX_HANDSHAKE_BYTES, Op, Stream, Welcome, capabilities_ok,
+    CAP_VIDEO, CAP_VOICE, CAP_VOICE_AUDIO, CLIENT_CAPABILITIES, DaemonEvent, DaemonInfo, Endpoint,
+    Frame, IPC_PROTOCOL, Listener, MAX_HANDSHAKE_BYTES, Op, Stream, Welcome, capabilities_ok,
     default_data_dir, default_endpoint, protocol_major, read_frame, read_frame_limited,
     remove_daemon_info, remove_endpoint, require_supported, unknown_capabilities,
     write_daemon_info, write_frame, write_frame_limited,
@@ -250,6 +251,7 @@ async fn run() -> Result<()> {
     let pump = tokio::spawn(pump_client_events(Arc::clone(&daemon)));
     let audio = tokio::spawn(audio_pump(Arc::clone(&daemon)));
     let rtc = tokio::spawn(rtc_pump(Arc::clone(&daemon)));
+    let video = tokio::spawn(video_pump(Arc::clone(&daemon)));
     let media = tokio::spawn(media_tick(Arc::clone(&daemon), shutdown_rx.clone()));
     let ticker = tokio::spawn(expiry_tick(
         Arc::clone(&daemon),
@@ -298,6 +300,7 @@ async fn run() -> Result<()> {
     pump.abort();
     audio.abort();
     rtc.abort();
+    video.abort();
     resume.abort();
     // Close every audio device and peer connection before the process exits.
     // `stop_all_calls` joins each audio service thread with a bounded wait, so
@@ -416,6 +419,16 @@ async fn rtc_pump(daemon: Arc<Daemon>) {
             },
             _ = stats.tick() => daemon.sample_rtc_stats().await,
         }
+    }
+}
+
+/// Turn video capture events into daemon actions.
+async fn video_pump(daemon: Arc<Daemon>) {
+    let Some(mut events) = daemon.take_video_events().await else {
+        return;
+    };
+    while let Some(envelope) = events.recv().await {
+        daemon.handle_video_event(envelope).await;
     }
 }
 
@@ -700,13 +713,14 @@ where
 
 /// Whether a peer that advertised `capabilities` should see `event`.
 ///
-/// Only the two voice event classes are gated for now. The older event kinds
-/// predate the capability registry, so they keep flowing to every frontend
-/// rather than making an older client silently lose messages.
+/// The voice and video event classes are gated; the older event kinds predate
+/// the capability registry, so they keep flowing to every frontend rather than
+/// making an older client silently lose messages.
 fn event_allowed(event: &DaemonEvent, capabilities: &[String]) -> bool {
     match event {
         DaemonEvent::Voice { .. } => capabilities_ok(capabilities, &[CAP_VOICE]),
         DaemonEvent::VoiceAudio { .. } => capabilities_ok(capabilities, &[CAP_VOICE_AUDIO]),
+        DaemonEvent::VideoFrame { .. } => capabilities_ok(capabilities, &[CAP_VIDEO]),
         _ => true,
     }
 }

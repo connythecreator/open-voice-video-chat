@@ -18,8 +18,10 @@ use ovvc_core::{
 };
 use ovvc_ipc::{
     ConnectionState, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError,
-    NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit, VoiceAudioStats,
+    NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit, VideoSourceKind,
+    VoiceAudioStats,
 };
+use ovvc_video::{DecoderPixelFormat, DecoderSettings, EncodedUnit, VideoDecoder};
 
 /// Which request a reply belongs to. The daemon allows several requests in
 /// flight, so the tag is how a reply finds the piece of state it updates.
@@ -82,6 +84,13 @@ pub enum RequestTag {
     SetVoiceState {
         guild_id: GuildId,
         channel_id: ChannelId,
+    },
+    /// Start or stop the local camera or screen capture.
+    Video {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+        on: bool,
     },
     /// Every direct conversation in the local store.
     DirectMessages,
@@ -252,6 +261,13 @@ pub enum Action {
         muted: bool,
         deafened: bool,
         push_to_talk: bool,
+    },
+    /// Start or stop the local camera or screen capture in a call.
+    ToggleVideo {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+        on: bool,
     },
     SetDisplayName {
         guild_id: GuildId,
@@ -502,6 +518,44 @@ impl WizardCommune {
     }
 }
 
+/// One decoded camera or screen stream for the call this window is in.
+#[derive(Default)]
+pub struct VideoPreview {
+    decoder: Option<VideoDecoder>,
+    pub width: u32,
+    pub height: u32,
+    /// The latest decoded RGBA frame, uploaded by the UI on the next draw.
+    pub latest: Option<Vec<u8>>,
+    /// Bumped for every decoded frame so the UI knows to re-upload.
+    pub version: u64,
+    /// The egui texture holding the latest frame, when a window is drawing.
+    #[cfg(feature = "ui")]
+    pub texture: Option<egui::TextureHandle>,
+    #[cfg(feature = "ui")]
+    pub texture_version: u64,
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for VideoPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoPreview")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("version", &self.version)
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VideoPreview {
+    fn apply_decoded(&mut self, frame: ovvc_video::VideoFrame) {
+        self.width = frame.width;
+        self.height = frame.height;
+        self.latest = Some(frame.data);
+        self.version = self.version.wrapping_add(1);
+    }
+}
+
 /// The window's voice state: the call it is in, the snapshot per channel, the
 /// audio counters for the local member, and the three flags it publishes.
 ///
@@ -519,6 +573,9 @@ pub struct VoiceUi {
     pub snapshots: HashMap<ChannelId, VoiceSnapshot>,
     /// The daemon's counters for the local member's audio device.
     pub audio: Option<VoiceAudioStats>,
+    /// The decoded camera and screen streams for the local call, keyed by
+    /// author and source.
+    pub videos: HashMap<(AuthorId, VideoSourceKind), VideoPreview>,
     /// The last WebRTC failure the daemon reported for the local call. It is
     /// kept here so the VOICE panel can show the media path's own error even
     /// when the window has moved on to another channel.
@@ -539,6 +596,7 @@ impl VoiceUi {
         self.guild = None;
         self.channel = None;
         self.audio = None;
+        self.videos.clear();
         self.error = None;
     }
 
@@ -582,6 +640,77 @@ impl VoiceUi {
             deafened: self.deafened,
             push_to_talk: self.push_to_talk,
             ..previous
+        }
+    }
+
+    /// Feed one complete encoded frame to its decoder.
+    ///
+    /// A decoder starts only on a keyframe, so joining a stream in the middle
+    /// of a GOP waits for the next one. A resolution change retires the old
+    /// decoder and waits for the next keyframe.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_video_frame(
+        &mut self,
+        author: AuthorId,
+        source: VideoSourceKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: Vec<u8>,
+    ) {
+        let preview = self.videos.entry((author, source)).or_default();
+        if preview.decoder.is_none() {
+            if !keyframe {
+                return;
+            }
+            match VideoDecoder::new(DecoderSettings {
+                width,
+                height,
+                frame_rate_num: 30,
+                frame_rate_den: 1,
+                pixel_format: DecoderPixelFormat::Rgba,
+                queue_depth: 4,
+            }) {
+                Ok(decoder) => {
+                    preview.decoder = Some(decoder);
+                    preview.width = width;
+                    preview.height = height;
+                    preview.error = None;
+                }
+                Err(error) => {
+                    preview.error = Some(error.to_string());
+                    return;
+                }
+            }
+        } else if preview.width != width || preview.height != height {
+            preview.decoder = None;
+            preview.width = width;
+            preview.height = height;
+            preview.latest = None;
+            #[cfg(feature = "ui")]
+            {
+                preview.texture = None;
+            }
+            return;
+        }
+        let unit = EncodedUnit {
+            timestamp_us: timestamp_ms.saturating_mul(1000),
+            keyframe,
+            payload,
+        };
+        let decoded = preview.decoder.as_mut().map(|decoder| decoder.push(unit));
+        match decoded {
+            Some(Ok(frames)) => {
+                for frame in frames {
+                    preview.apply_decoded(frame);
+                }
+            }
+            Some(Err(error)) => {
+                preview.error = Some(error.to_string());
+                preview.decoder = None;
+            }
+            None => {}
         }
     }
 }
@@ -1302,6 +1431,12 @@ impl AppState {
                 }
                 if matches!(&tag, RequestTag::OpenDirectMessage { .. }) {
                     self.dm_opening = None;
+                }
+                // A refused capture (no camera backend, a cancelled portal, a
+                // missing ffmpeg) belongs on the voice panel, not only in the
+                // window's general error line.
+                if matches!(&tag, RequestTag::Video { .. }) {
+                    self.voice.error = Some(error.message.clone());
                 }
                 // A failed post keeps its files staged; the pending list only
                 // exists to clear them after a post the daemon accepted.
@@ -2031,6 +2166,29 @@ impl AppState {
                 // member, so they only apply to the call this window joined.
                 if self.selected_guild == Some(guild_id) && self.voice.channel == Some(channel_id) {
                     self.voice.audio = Some(stats);
+                }
+            }
+            DaemonEvent::VideoFrame {
+                guild_id,
+                channel_id,
+                author,
+                source,
+                timestamp_ms,
+                width,
+                height,
+                keyframe,
+                payload,
+            } => {
+                if self.selected_guild == Some(guild_id) && self.voice.channel == Some(channel_id) {
+                    self.voice.apply_video_frame(
+                        author,
+                        source,
+                        timestamp_ms,
+                        width,
+                        height,
+                        keyframe,
+                        payload,
+                    );
                 }
             }
             DaemonEvent::Synced { .. }

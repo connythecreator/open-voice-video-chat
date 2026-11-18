@@ -28,6 +28,10 @@ pipewire = ["ovvc-audio/pipewire"]
 notify = ["dep:notify-rust"]
 # StatusNotifierItem system tray icon (KDE/freedesktop).
 tray = ["dep:ksni"]
+# The V4L2 camera source. It builds the v4l crate, whose bindings need libclang
+# and the kernel headers, so it stays off by default like the video crate's own
+# feature. Screen capture works without it.
+v4l2 = ["ovvc-video/v4l2"]
 
 [dependencies]
 anyhow.workspace = true
@@ -43,6 +47,7 @@ ovvc-crypto = { path = "../ovvc-crypto" }
 ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-media = { path = "../ovvc-media" }
 ovvc-rtc = { path = "../ovvc-rtc" }
+ovvc-video = { path = "../ovvc-video" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

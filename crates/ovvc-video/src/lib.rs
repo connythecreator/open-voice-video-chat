@@ -29,6 +29,13 @@ pub mod ffmpeg_encoder;
 #[cfg(feature = "ffmpeg")]
 pub use ffmpeg_encoder::{AutoEncoder, FfmpegEncoder, FfmpegSettings, ffmpeg_supports_encoder};
 
+/// The out-of-line AV1 decoder used by a frontend preview.
+#[cfg(feature = "ffmpeg")]
+pub mod decoder;
+
+#[cfg(feature = "ffmpeg")]
+pub use decoder::{DecoderPixelFormat, DecoderSettings, VideoDecoder};
+
 /// The Linux V4L2 webcam source.
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
 pub mod v4l2;
@@ -43,7 +50,10 @@ pub mod screen;
 #[cfg(target_os = "linux")]
 pub mod portal_screen;
 
-pub use screen::{FfmpegScreenSource, ScreenSettings, ScreenStopper, is_wayland, open_screen};
+pub use screen::{
+    FfmpegScreenSource, ScreenSettings, ScreenStopper, is_wayland, open_screen,
+    open_screen_with_stopper,
+};
 
 #[cfg(target_os = "linux")]
 pub use portal_screen::PortalScreenSource;

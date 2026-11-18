@@ -39,6 +39,7 @@ ovvc-core = { path = "../ovvc-core" }
 ovvc-frontend = { path = "../ovvc-frontend" }
 ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-theme = { path = "../ovvc-theme" }
+ovvc-video = { path = "../ovvc-video" }
 time.workspace = true
 tokio = { workspace = true }
 

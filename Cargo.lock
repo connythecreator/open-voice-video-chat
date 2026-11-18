@@ -5510,6 +5510,7 @@ dependencies = [
  "ovvc-media",
  "ovvc-remote",
  "ovvc-rtc",
+ "ovvc-video",
  "serde",
  "serde_json",
  "tempfile",
@@ -5549,6 +5550,7 @@ dependencies = [
  "ovvc-ipc",
  "ovvc-media",
  "ovvc-theme",
+ "ovvc-video",
  "tempfile",
  "time",
  "tokio",
@@ -5624,6 +5626,7 @@ dependencies = [
  "ovvc-control",
  "ovvc-core",
  "ovvc-ipc",
+ "ovvc-media",
  "tempfile",
  "tokio",
 ]

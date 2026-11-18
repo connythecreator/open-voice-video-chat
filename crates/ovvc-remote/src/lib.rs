@@ -134,6 +134,15 @@ pub trait Frontend: Send + Sync + 'static {
         guild_id: GuildId,
         channel_id: ChannelId,
     ) -> ClientResult<Option<VoiceAudioStats>>;
+    /// Start camera or screen capture through the daemon's video service.
+    fn start_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: ovvc_ipc::VideoSourceKind,
+    ) -> ClientResult<()>;
+    /// Stop the daemon's video capture for a call.
+    fn stop_video(&self, guild_id: GuildId, channel_id: ChannelId) -> ClientResult<()>;
     /// The guild policy read model: what the guild published, this client's
     /// floor, the effective axes and which axes the floor raised.
     ///
@@ -413,6 +422,19 @@ impl Frontend for RemoteClient {
         channel_id: ChannelId,
     ) -> ClientResult<Option<VoiceAudioStats>> {
         RemoteClient::voice_audio(self, guild_id, channel_id)
+    }
+
+    fn start_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: ovvc_ipc::VideoSourceKind,
+    ) -> ClientResult<()> {
+        RemoteClient::start_video(self, guild_id, channel_id, source)
+    }
+
+    fn stop_video(&self, guild_id: GuildId, channel_id: ChannelId) -> ClientResult<()> {
+        RemoteClient::stop_video(self, guild_id, channel_id)
     }
 
     fn policy(&self, guild_id: GuildId) -> ClientResult<PolicyView> {
@@ -841,6 +863,25 @@ impl Frontend for Client {
         let _ = (guild_id, channel_id);
         Err(ClientError::Network(anyhow!(
             "call audio needs the daemon's audio service; attach through ovvc-remote"
+        )))
+    }
+
+    fn start_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: ovvc_ipc::VideoSourceKind,
+    ) -> ClientResult<()> {
+        let _ = (guild_id, channel_id, source);
+        Err(ClientError::Network(anyhow!(
+            "video capture needs the daemon's video service; attach through ovvc-remote"
+        )))
+    }
+
+    fn stop_video(&self, guild_id: GuildId, channel_id: ChannelId) -> ClientResult<()> {
+        let _ = (guild_id, channel_id);
+        Err(ClientError::Network(anyhow!(
+            "video capture needs the daemon's video service; attach through ovvc-remote"
         )))
     }
 
@@ -1614,6 +1655,28 @@ impl RemoteClient {
         }
     }
 
+    /// Start camera or screen capture for the local member's call.
+    pub fn start_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: ovvc_ipc::VideoSourceKind,
+    ) -> ClientResult<()> {
+        self.expect_unit(Op::StartVideo {
+            guild_id,
+            channel_id,
+            source,
+        })
+    }
+
+    /// Stop the local member's video capture for a call.
+    pub fn stop_video(&self, guild_id: GuildId, channel_id: ChannelId) -> ClientResult<()> {
+        self.expect_unit(Op::StopVideo {
+            guild_id,
+            channel_id,
+        })
+    }
+
     /// The guild policy read model from the daemon.
     pub fn policy(&self, guild_id: GuildId) -> ClientResult<PolicyView> {
         match self.call(Op::Policy { guild_id })? {
@@ -2287,6 +2350,30 @@ fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
             guild_id,
             channel_id,
             stats,
+        },
+        DaemonEvent::VideoFrame {
+            guild_id,
+            channel_id,
+            author,
+            source,
+            timestamp_ms,
+            width,
+            height,
+            keyframe,
+            payload,
+        } => ClientEvent::VideoFrame {
+            guild_id,
+            channel_id,
+            author,
+            kind: match source {
+                ovvc_ipc::VideoSourceKind::Camera => ovvc_media::MediaKind::Video,
+                ovvc_ipc::VideoSourceKind::Screen => ovvc_media::MediaKind::Screen,
+            },
+            timestamp_ms,
+            width,
+            height,
+            keyframe,
+            payload,
         },
         DaemonEvent::Error { guild_id, message } => ClientEvent::Error { guild_id, message },
         DaemonEvent::Diagnostic(diagnostic) => ClientEvent::Diagnostic(diagnostic),

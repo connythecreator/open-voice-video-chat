@@ -361,21 +361,31 @@ impl VideoSource for FfmpegScreenSource {
     }
 }
 
-/// Open the best screen source for this session.
+/// Open the best screen source for this session, with a handle that can stop
+/// it from another thread.
 ///
 /// Wayland requires the portal. X11 uses FFmpeg's x11grab and Windows uses
 /// FFmpeg's gdigrab, so both need the `ffmpeg` binary at runtime.
-pub fn open_screen(settings: &ScreenSettings) -> Result<Box<dyn VideoSource>> {
+pub fn open_screen_with_stopper(
+    settings: &ScreenSettings,
+) -> Result<(Box<dyn VideoSource>, ScreenStopper)> {
     settings.validate()?;
     #[cfg(target_os = "linux")]
     {
         if is_wayland() {
-            return Ok(Box::new(crate::portal_screen::PortalScreenSource::open(
-                settings,
-            )?));
+            let source = crate::portal_screen::PortalScreenSource::open(settings)?;
+            let stopper = source.stopper();
+            return Ok((Box::new(source), stopper));
         }
     }
-    Ok(Box::new(FfmpegScreenSource::open(settings)?))
+    let source = FfmpegScreenSource::open(settings)?;
+    let stopper = source.stopper();
+    Ok((Box::new(source), stopper))
+}
+
+/// Open the best screen source for this session.
+pub fn open_screen(settings: &ScreenSettings) -> Result<Box<dyn VideoSource>> {
+    Ok(open_screen_with_stopper(settings)?.0)
 }
 
 /// Whether this session is a Wayland desktop.
