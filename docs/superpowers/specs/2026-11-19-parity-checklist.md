@@ -21,7 +21,7 @@ Owners:
 | --- | --- | --- | --- |
 | 10 Main chat default | `main-chat.png` (top) | `current/main-chat.png` | Task 8 |
 | 10 Main chat expert | `main-chat.png` (bottom) | `current/main-chat-expert.png` | Task 8 |
-| 11 DM Ada | `dm-ada.png` | `current/dm-list.png` (transitional) | Tasks 3-5 |
+| 11 DM Ada | `dm-ada.png` | `current/dm-window.png` | Tasks 3-5, 8 |
 | 11 DM Ada expert | `dm-ada-expert.png` | none | Tasks 3-5 |
 | 11 Commune and DM board | `dm-board.png` | n/a | Tasks 3-5 |
 | 12 Voice joined | `voice-joined.png` | `current/voice-joined.png` | Task 9 |
@@ -85,6 +85,10 @@ Owners:
 - The header is `ovvc // dms`, the transcript header names the peer and
   presence, and the profile panel shows presence and media.
 - The board's separate-window recommendation is the chosen behaviour.
+- The design's DM composer, search, call and status bar are not in the window
+  shell yet. Task 8 adds them with the DM send routing. Until then, opening a
+  DM from a profile still selects it in the commune so the existing composer
+  keeps DMs sendable.
 
 ## Voice, 12 and 18
 

@@ -1245,7 +1245,7 @@ fn profile_dialogs_render_for_another_member_and_self_editing() {
 }
 
 #[test]
-fn the_direct_message_list_and_header_render() {
+fn the_direct_message_state_and_window_render() {
     let ctx = context();
     let dm = GuildMeta {
         id: GuildId([6; 32]),
@@ -1270,7 +1270,7 @@ fn the_direct_message_list_and_header_render() {
     );
     state.dm_unread.insert(dm.id, 2);
 
-    // The DM row renders next to the commune channels without being selected.
+    // A listed conversation is state even while the window is closed.
     for size in SIZES {
         render(&ctx, &mut state, size);
     }
@@ -1320,6 +1320,15 @@ fn the_direct_message_list_and_header_render() {
         Some(dm.id)
     );
     assert!(!state.members.is_empty());
+
+    // The DM itself now renders in its own window, not in the commune.
+    let mut harness = dm_harness(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("Ada")),
+        "the DM window did not list the conversation: {texts:?}"
+    );
 }
 
 #[test]
@@ -1725,6 +1734,17 @@ fn parity_screenshots_are_written() {
         let len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         assert!(len > 0, "{name} produced an empty screenshot");
     }
+
+    // The DM window is a second viewport, so it has its own draw entry and is
+    // not reached through `ui::draw`.
+    let mut dm = dm_harness(dm_window_state(), [1180.0, 760.0]);
+    dm.run();
+    let image = dm.render().expect("render the DM window");
+    image
+        .save(dir.join("dm-window.png"))
+        .expect("write the DM window screenshot");
+    std::fs::write(dir.join("dm-window.txt"), visible_texts(&dm).join("\n"))
+        .expect("write the DM window text dump");
 }
 
 fn write_parity_screenshot(path: &std::path::Path, state: AppState) {
@@ -1857,7 +1877,6 @@ fn parity_states() -> Vec<(&'static str, AppState)> {
             "theme-picker",
             settings_state(SettingsTab::Preferences, DetailLevel::Simple),
         ),
-        ("dm-list", dm_state()),
         ("invite", invite_state()),
         ("search", search_state()),
     ]
@@ -2094,6 +2113,44 @@ fn search_state() -> AppState {
         }])),
     );
     state
+}
+
+#[test]
+fn the_commune_has_a_dms_entry_and_no_dm_rows() {
+    let peer = other().author_id();
+    let dm_guild = GuildMeta {
+        id: GuildId([6; 32]),
+        name: "ada, conleth".to_string(),
+        founder: peer,
+        created_at: 1_700_000_100,
+    };
+    let mut state = populated_state();
+    state.apply_reply(
+        RequestTag::DirectMessages,
+        Ok(Reply::DirectMessages(vec![DirectConversation {
+            guild: dm_guild,
+            peer: MemberInfo {
+                guild_id: GuildId([6; 32]),
+                author: peer,
+                display_name: "Ada".to_string(),
+                joined_at: 1_700_000_000,
+            },
+        }])),
+    );
+
+    let texts = parity_visible_texts(state);
+    assert!(
+        texts.iter().any(|text| text.contains("[dms]")),
+        "the commune top bar has no [dms] entry: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("direct messages")),
+        "the commune sidebar still has a direct messages section: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("dm @")),
+        "the commune sidebar still has a DM row: {texts:?}"
+    );
 }
 
 fn dm_window_state() -> AppState {

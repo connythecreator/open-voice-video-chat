@@ -11,8 +11,8 @@ use egui::text::LayoutJob;
 use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
 use ovvc_control::{PresenceStatus, VoiceMemberState, now_ms};
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelKind, ChannelView, DirectConversation, ErrorClass, GuildId,
-    GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    AuthorId, ChannelId, ChannelKind, ChannelView, ErrorClass, GuildId, GuildMeta,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
 };
 use ovvc_egui_widgets::widgets::{
     Tone, bordered_button, field_frame, icon_button, icon_text_button, primary_button, row_divider,
@@ -270,7 +270,7 @@ fn draw_top_bar(
 
                 // `[members]` and `[config]` have moved into the member rail:
                 // `[M]` in its header and `[T]` in the current-user card.
-                let search_width = (ui.available_width() - 28.0).clamp(90.0, 520.0);
+                let search_width = (ui.available_width() - 70.0).clamp(90.0, 520.0);
                 ui.label(RichText::new("find:").size(12.0).color(t.muted));
                 let response = ui.add_sized(
                     [search_width, 22.0],
@@ -288,6 +288,18 @@ fn draw_top_bar(
                         query: state.search_query.trim().to_string(),
                     });
                 }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("[dms]").size(11.0).color(t.muted))
+                                .frame(false),
+                        )
+                        .on_hover_text("Open direct messages")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenDmWindow);
+                    }
+                });
             });
         });
 }
@@ -553,20 +565,10 @@ fn draw_channel_sidebar(
 
             let channels = state.channels.clone();
             let categories = state.categories.clone();
-            let conversations = state.direct_messages.clone();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .max_height((ui.available_height() - 96.0).max(80.0))
                 .show(ui, |ui| {
-                    if !conversations.is_empty() {
-                        section_header(ui, "direct messages", t);
-                        for conversation in &conversations {
-                            if dm_row(ui, state, conversation, t).clicked() {
-                                actions.push(Action::SelectGuild(conversation.guild.id));
-                            }
-                        }
-                        ui.add_space(4.0);
-                    }
                     if channels.is_empty() {
                         ui.label(RichText::new("-- no channels --").size(12.0).color(t.faint));
                     }
@@ -683,63 +685,6 @@ fn channel_row(
         channel.name,
         channel.kind.label()
     ))
-}
-
-/// One direct conversation in the sidebar, marked as a DM and separate from
-/// the channel rows and commune tabs.
-fn dm_row(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    conversation: &DirectConversation,
-    t: &theme::Palette,
-) -> egui::Response {
-    let guild_id = conversation.guild.id;
-    let selected = state.selected_guild == Some(guild_id);
-    let unread = state.dm_unread_for(guild_id);
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::click());
-    let fill = if selected {
-        t.select_bg
-    } else if response.hovered() {
-        t.hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::ZERO, fill);
-    let color = if selected {
-        t.select_fg
-    } else if unread > 0 {
-        t.bright
-    } else {
-        t.muted
-    };
-    let painter = ui.painter().with_clip_rect(rect);
-    let name = state.dm_name(conversation);
-    // Presence is only known for the guild being shown, so an unselected DM
-    // gets a neutral dash instead of claiming the peer is offline.
-    let marker = state
-        .presence
-        .get(&conversation.peer.author)
-        .map(|status| Presence::from(*status).glyph())
-        .unwrap_or("-");
-    painter.text(
-        rect.left_center() + egui::vec2(6.0, 0.0),
-        Align2::LEFT_CENTER,
-        format!("{marker} dm @{name}"),
-        FontId::monospace(13.0),
-        color,
-    );
-    if unread > 0 {
-        painter.text(
-            rect.right_center() - egui::vec2(6.0, 0.0),
-            Align2::RIGHT_CENTER,
-            format!("[{unread}]"),
-            FontId::monospace(11.0),
-            if selected { t.select_fg } else { t.yellow },
-        );
-    }
-    response.on_hover_text(format!("direct message with {name}"))
 }
 
 fn presence_menu(
