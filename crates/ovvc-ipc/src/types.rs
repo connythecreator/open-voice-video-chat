@@ -46,7 +46,7 @@ use crate::transport::Endpoint;
 ///
 /// Compatibility is decided on the major number alone, so a 9.x client and a
 /// 9.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "9.0";
+pub const IPC_PROTOCOL: &str = "9.1";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -115,7 +115,11 @@ pub const IPC_PROTOCOL: &str = "9.0";
 /// 20: protocol 9.0. `Welcome.socket: String` became `Welcome.endpoint:
 ///    Endpoint`, the transport abstraction shared by Unix sockets and Windows
 ///    named pipes. This is also a postcard-incompatible shape change.
-pub const IPC_VERSION: u16 = 20;
+/// 21: protocol 9.1. `Op::StartVideo`/`StopVideo`, `DaemonEvent::VideoFrame`
+///    and `VideoSourceKind` add camera and screen capture to a call, behind
+///    the new `video` capability. The variants are appended, so an old client
+///    that does not advertise the capability never receives the event.
+pub const IPC_VERSION: u16 = 21;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -139,6 +143,9 @@ pub const CLIENT_NAME: &str = "ovvc-client";
 pub const CAP_VOICE: &str = "voice";
 /// Local audio engine counters for an active call.
 pub const CAP_VOICE_AUDIO: &str = "voice-audio";
+/// Camera and screen capture in a call, and the encoded frame events that
+/// carry them to a frontend.
+pub const CAP_VIDEO: &str = "video";
 /// Control sessions and snapshots.
 pub const CAP_CONTROL: &str = "control";
 /// Presence status.
@@ -168,6 +175,7 @@ pub const CAP_CAPABILITIES: &str = "capabilities";
 pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_VOICE,
     CAP_VOICE_AUDIO,
+    CAP_VIDEO,
     CAP_CONTROL,
     CAP_PRESENCE,
     CAP_TYPING,
@@ -187,6 +195,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
 pub const CLIENT_CAPABILITIES: &[&str] = &[
     CAP_VOICE,
     CAP_VOICE_AUDIO,
+    CAP_VIDEO,
     CAP_CONTROL,
     CAP_PRESENCE,
     CAP_TYPING,
@@ -429,6 +438,13 @@ pub use ovvc_core::{Diagnostic, ErrorClass, NotificationSettings, QuietHours};
 /// The definition lives in `ovvc-media` so the client event surface can name
 /// it without the frontend SDK depending on the local daemon protocol.
 pub use ovvc_control::VoiceAudioStats;
+
+/// Which capture the local video service should run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VideoSourceKind {
+    Camera,
+    Screen,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Op {
@@ -718,6 +734,21 @@ pub enum Op {
     /// What this daemon build compiled and selected: audio backends,
     /// transports, codecs, features and the video descriptor state.
     Capabilities,
+    /// Start camera or screen capture for the local member's call.
+    ///
+    /// Appended after every older variant so a 9.0 client's postcard
+    /// discriminant for `Policy`, `ShutdownDaemon` and `Capabilities` does not
+    /// move.
+    StartVideo {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+    },
+    /// Stop the local member's video capture for a call.
+    StopVideo {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -888,6 +919,22 @@ pub enum DaemonEvent {
     /// bug, a security rejection and a user error, so a frontend can colour and
     /// retain each one appropriately.
     Diagnostic(Diagnostic),
+    /// One complete encoded camera or screen access unit for a call.
+    ///
+    /// The payload is an AV1 access unit. A frontend feeds it to a decoder and
+    /// starts a decoder only on a `keyframe` unit. The event is only sent to
+    /// clients that advertise [`CAP_VIDEO`].
+    VideoFrame {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        author: AuthorId,
+        source: VideoSourceKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1111,8 +1158,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "9.0");
-        assert_eq!(IPC_VERSION, 20);
+        assert_eq!(IPC_PROTOCOL, "9.1");
+        assert_eq!(IPC_VERSION, 21);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(9));
         // An 8.x daemon has a string `socket` where this build expects a typed
         // endpoint, so both the control snapshot and the welcome are unsafe to

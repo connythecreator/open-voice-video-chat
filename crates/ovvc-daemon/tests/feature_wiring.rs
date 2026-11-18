@@ -132,8 +132,12 @@ async fn a_default_build_reports_null_and_a_pipewire_build_reports_auto() {
     );
     assert_eq!(report.media_transport_selected, "webrtc");
     assert!(
-        report.video_descriptor_only,
-        "video has no live path and must say so: {report:?}"
+        !report.video_descriptor_only,
+        "this build now has a live video service and must say so: {report:?}"
+    );
+    assert!(
+        report.features.iter().any(|feature| feature == "video"),
+        "the video feature must be reported: {report:?}"
     );
     assert!(
         report.features.iter().any(|feature| feature == "e2ee"),

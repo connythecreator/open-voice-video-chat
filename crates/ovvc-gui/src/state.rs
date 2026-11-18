@@ -18,8 +18,10 @@ use ovvc_core::{
 };
 use ovvc_ipc::{
     ConnectionState, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError,
-    NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit, VoiceAudioStats,
+    NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit, VideoSourceKind,
+    VoiceAudioStats,
 };
+use ovvc_video::{DecoderPixelFormat, DecoderSettings, EncodedUnit, VideoDecoder};
 
 /// Which request a reply belongs to. The daemon allows several requests in
 /// flight, so the tag is how a reply finds the piece of state it updates.
@@ -82,6 +84,13 @@ pub enum RequestTag {
     SetVoiceState {
         guild_id: GuildId,
         channel_id: ChannelId,
+    },
+    /// Start or stop the local camera or screen capture.
+    Video {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+        on: bool,
     },
     /// Every direct conversation in the local store.
     DirectMessages,
@@ -252,6 +261,13 @@ pub enum Action {
         muted: bool,
         deafened: bool,
         push_to_talk: bool,
+    },
+    /// Start or stop the local camera or screen capture in a call.
+    ToggleVideo {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+        on: bool,
     },
     SetDisplayName {
         guild_id: GuildId,
@@ -502,6 +518,128 @@ impl WizardCommune {
     }
 }
 
+/// One decoded camera or screen stream for the call this window is in.
+#[derive(Default)]
+pub struct VideoPreview {
+    /// Encoded units for the decoder thread. Dropping it stops that thread.
+    units: Option<std::sync::mpsc::SyncSender<EncodedUnit>>,
+    /// Decoded frames and errors from the decoder thread.
+    decoded: Option<std::sync::mpsc::Receiver<DecodeMessage>>,
+    pub width: u32,
+    pub height: u32,
+    /// The latest decoded RGBA frame, uploaded by the UI on the next draw.
+    pub latest: Option<Vec<u8>>,
+    /// Bumped for every decoded frame so the UI knows to re-upload.
+    pub version: u64,
+    /// The egui texture holding the latest frame, when a window is drawing.
+    #[cfg(feature = "ui")]
+    pub texture: Option<egui::TextureHandle>,
+    #[cfg(feature = "ui")]
+    pub texture_version: u64,
+    pub error: Option<String>,
+}
+
+struct DecodedFrame {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
+enum DecodeMessage {
+    Frame(DecodedFrame),
+    Error(String),
+}
+
+impl std::fmt::Debug for VideoPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoPreview")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("version", &self.version)
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VideoPreview {
+    /// Start the decoder on its own thread so the UI never blocks on FFmpeg.
+    fn start_worker(&mut self, width: u32, height: u32) {
+        let (unit_tx, unit_rx) = std::sync::mpsc::sync_channel::<EncodedUnit>(8);
+        let (message_tx, message_rx) = std::sync::mpsc::sync_channel::<DecodeMessage>(2);
+        let settings = DecoderSettings {
+            width,
+            height,
+            frame_rate_num: 30,
+            frame_rate_den: 1,
+            pixel_format: DecoderPixelFormat::Rgba,
+            queue_depth: 4,
+        };
+        let spawned = std::thread::Builder::new()
+            .name("ovvc-gui-video-decode".to_string())
+            .spawn(move || {
+                let mut decoder = match VideoDecoder::new(settings) {
+                    Ok(decoder) => decoder,
+                    Err(error) => {
+                        let _ = message_tx.try_send(DecodeMessage::Error(error.to_string()));
+                        return;
+                    }
+                };
+                for unit in unit_rx {
+                    match decoder.push(unit) {
+                        Ok(frames) => {
+                            let Some(frame) = frames.into_iter().last() else {
+                                continue;
+                            };
+                            let message = DecodeMessage::Frame(DecodedFrame {
+                                width: frame.width,
+                                height: frame.height,
+                                data: frame.data,
+                            });
+                            match message_tx.try_send(message) {
+                                Ok(()) => {}
+                                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                            }
+                        }
+                        Err(error) => {
+                            let _ = message_tx.try_send(DecodeMessage::Error(error.to_string()));
+                            return;
+                        }
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.units = Some(unit_tx);
+                self.decoded = Some(message_rx);
+                self.width = width;
+                self.height = height;
+                self.error = None;
+            }
+            Err(error) => {
+                self.error = Some(format!("could not start the video decoder thread: {error}"));
+            }
+        }
+    }
+
+    fn stop_worker(&mut self) {
+        self.units = None;
+        self.decoded = None;
+        self.latest = None;
+        #[cfg(feature = "ui")]
+        {
+            self.texture = None;
+        }
+    }
+
+    fn apply_decoded(&mut self, frame: DecodedFrame) {
+        self.width = frame.width;
+        self.height = frame.height;
+        self.latest = Some(frame.data);
+        self.version = self.version.wrapping_add(1);
+    }
+}
+
 /// The window's voice state: the call it is in, the snapshot per channel, the
 /// audio counters for the local member, and the three flags it publishes.
 ///
@@ -519,6 +657,9 @@ pub struct VoiceUi {
     pub snapshots: HashMap<ChannelId, VoiceSnapshot>,
     /// The daemon's counters for the local member's audio device.
     pub audio: Option<VoiceAudioStats>,
+    /// The decoded camera and screen streams for the local call, keyed by
+    /// author and source.
+    pub videos: HashMap<(AuthorId, VideoSourceKind), VideoPreview>,
     /// The last WebRTC failure the daemon reported for the local call. It is
     /// kept here so the VOICE panel can show the media path's own error even
     /// when the window has moved on to another channel.
@@ -539,6 +680,7 @@ impl VoiceUi {
         self.guild = None;
         self.channel = None;
         self.audio = None;
+        self.videos.clear();
         self.error = None;
     }
 
@@ -582,6 +724,81 @@ impl VoiceUi {
             deafened: self.deafened,
             push_to_talk: self.push_to_talk,
             ..previous
+        }
+    }
+
+    /// Drop previews for members who left or stopped sharing.
+    pub fn prune_videos(&mut self, snapshot: &VoiceSnapshot) {
+        self.videos.retain(|(author, source), _| {
+            snapshot.members.iter().any(|member| {
+                member.author == *author
+                    && match source {
+                        VideoSourceKind::Camera => member.state.video,
+                        VideoSourceKind::Screen => member.state.screen_share,
+                    }
+            })
+        });
+    }
+
+    /// Feed one complete encoded frame to its decoder.
+    ///
+    /// A decoder starts only on a keyframe, so joining a stream in the middle
+    /// of a GOP waits for the next one. A resolution change retires the old
+    /// decoder and waits for the next keyframe.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_video_frame(
+        &mut self,
+        author: AuthorId,
+        source: VideoSourceKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: Vec<u8>,
+    ) {
+        let preview = self.videos.entry((author, source)).or_default();
+        if preview.units.is_none() {
+            if !keyframe {
+                return;
+            }
+            preview.start_worker(width, height);
+        } else if preview.width != width || preview.height != height {
+            // A new resolution needs a new decoder; wait for its next keyframe.
+            preview.stop_worker();
+            return;
+        }
+        if let Some(units) = &preview.units {
+            let unit = EncodedUnit {
+                timestamp_us: timestamp_ms.saturating_mul(1000),
+                keyframe,
+                payload,
+            };
+            match units.try_send(unit) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    // The decoder is behind. A display-only stream can drop a
+                    // unit and let the next keyframe repair the picture.
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    preview.error = Some("the video decoder stopped".to_string());
+                    preview.units = None;
+                }
+            }
+        }
+        let mut messages = Vec::new();
+        if let Some(decoded) = &preview.decoded {
+            while let Ok(message) = decoded.try_recv() {
+                messages.push(message);
+            }
+        }
+        for message in messages {
+            match message {
+                DecodeMessage::Frame(frame) => preview.apply_decoded(frame),
+                DecodeMessage::Error(error) => {
+                    preview.error = Some(error);
+                    preview.stop_worker();
+                }
+            }
         }
     }
 }
@@ -1303,6 +1520,12 @@ impl AppState {
                 if matches!(&tag, RequestTag::OpenDirectMessage { .. }) {
                     self.dm_opening = None;
                 }
+                // A refused capture (no camera backend, a cancelled portal, a
+                // missing ffmpeg) belongs on the voice panel, not only in the
+                // window's general error line.
+                if matches!(&tag, RequestTag::Video { .. }) {
+                    self.voice.error = Some(error.message.clone());
+                }
                 // A failed post keeps its files staged; the pending list only
                 // exists to clear them after a post the daemon accepted.
                 if let RequestTag::SendRichMessage(send_id) = tag {
@@ -1713,6 +1936,9 @@ impl AppState {
                     }
                 }
             }
+            (RequestTag::Video { on: true, .. }, Reply::Unit) => {
+                self.voice.error = None;
+            }
             _ => {}
         }
     }
@@ -2005,6 +2231,7 @@ impl AppState {
                                     .iter()
                                     .any(|member| member.author == author)
                             });
+                            self.voice.prune_videos(&snapshot);
                             self.voice.snapshots.insert(channel_id, snapshot);
                             // The daemon timed this member out or another
                             // frontend left the call for us. Either way this
@@ -2031,6 +2258,29 @@ impl AppState {
                 // member, so they only apply to the call this window joined.
                 if self.selected_guild == Some(guild_id) && self.voice.channel == Some(channel_id) {
                     self.voice.audio = Some(stats);
+                }
+            }
+            DaemonEvent::VideoFrame {
+                guild_id,
+                channel_id,
+                author,
+                source,
+                timestamp_ms,
+                width,
+                height,
+                keyframe,
+                payload,
+            } => {
+                if self.selected_guild == Some(guild_id) && self.voice.channel == Some(channel_id) {
+                    self.voice.apply_video_frame(
+                        author,
+                        source,
+                        timestamp_ms,
+                        width,
+                        height,
+                        keyframe,
+                        payload,
+                    );
                 }
             }
             DaemonEvent::Synced { .. }
@@ -2594,6 +2844,8 @@ fn is_voice_media_error(message: &str) -> bool {
         || message.contains("decrypt")
         || message.starts_with("peer ")
         || message.starts_with("candidate from ")
+        || message.starts_with("Camera stopped:")
+        || message.starts_with("Screen stopped:")
         || (message.starts_with("dropped ") && message.contains("RTP packets"))
 }
 

@@ -40,6 +40,7 @@ ovvc-egui-widgets = { path = "../ovvc-egui-widgets", optional = true }
 ovvc-frontend = { path = "../ovvc-frontend" }
 ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-theme = { path = "../ovvc-theme" }
+ovvc-video = { path = "../ovvc-video" }
 time.workspace = true
 tokio = { workspace = true }
 

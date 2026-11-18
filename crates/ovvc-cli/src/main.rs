@@ -405,6 +405,22 @@ enum VoiceCommand {
         #[arg(value_name = "on|off", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new())]
         on: bool,
     },
+    /// Start or stop camera capture in a call.
+    Camera {
+        /// Voice channel name, full channel id, or a unique prefix.
+        channel: String,
+        /// on/true starts the camera, off/false stops it.
+        #[arg(value_name = "on|off", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new())]
+        on: bool,
+    },
+    /// Start or stop screen sharing in a call.
+    Screen {
+        /// Voice channel name, full channel id, or a unique prefix.
+        channel: String,
+        /// on/true starts the screen share, off/false stops it.
+        #[arg(value_name = "on|off", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new())]
+        on: bool,
+    },
     /// Show members, topology, coordinators and audio counters.
     Status {
         /// Voice channel name, full channel id, or a unique prefix.
@@ -2291,6 +2307,24 @@ fn voice_command(session: &Session, guild: &str, command: VoiceCommand) -> Resul
             })?;
             outln!("push-to-talk {} in ~ #{}", on_word(on), safe(&channel.name));
             print_voice_snapshot(&client, guild.id, &snapshot)?;
+        }
+        VoiceCommand::Camera { channel, on } => {
+            let channel = voice_channel(&client, guild.id, &channel)?;
+            if on {
+                client.start_video(guild.id, channel.id, ovvc_ipc::VideoSourceKind::Camera)?;
+            } else {
+                client.stop_video(guild.id, channel.id)?;
+            }
+            outln!("camera {} in ~ #{}", on_word(on), safe(&channel.name));
+        }
+        VoiceCommand::Screen { channel, on } => {
+            let channel = voice_channel(&client, guild.id, &channel)?;
+            if on {
+                client.start_video(guild.id, channel.id, ovvc_ipc::VideoSourceKind::Screen)?;
+            } else {
+                client.stop_video(guild.id, channel.id)?;
+            }
+            outln!("screen share {} in ~ #{}", on_word(on), safe(&channel.name));
         }
         VoiceCommand::Status { channel } => {
             let channel = voice_channel(&client, guild.id, &channel)?;

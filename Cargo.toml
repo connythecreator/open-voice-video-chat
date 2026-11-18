@@ -14,6 +14,7 @@ members = [
     "crates/ovvc-rtc",
     "crates/ovvc-ipc",
     "crates/ovvc-nat",
+    "crates/ovvc-video",
     "crates/ovvc-remote",
     "crates/ovvc-theme",
     "crates/ovvc-daemon",

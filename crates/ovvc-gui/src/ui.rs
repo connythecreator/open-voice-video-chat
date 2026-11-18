@@ -1371,12 +1371,42 @@ fn draw_voice_panel(
         if voice_flag_button(ui, "ptt", push_to_talk, t).clicked() {
             set_flag(actions, muted, deafened, !push_to_talk);
         }
+        let local_video = state
+            .identity
+            .map(|author| state.voice.local_state(author).video)
+            .unwrap_or(false);
+        let local_screen = state
+            .identity
+            .map(|author| state.voice.local_state(author).screen_share)
+            .unwrap_or(false);
+        if joined_here && let Some(guild_id) = guild_id {
+            if voice_flag_button(ui, "camera", local_video, t).clicked() {
+                actions.push(Action::ToggleVideo {
+                    guild_id,
+                    channel_id,
+                    source: ovvc_ipc::VideoSourceKind::Camera,
+                    on: !local_video,
+                });
+            }
+            if voice_flag_button(ui, "screen", local_screen, t).clicked() {
+                actions.push(Action::ToggleVideo {
+                    guild_id,
+                    channel_id,
+                    source: ovvc_ipc::VideoSourceKind::Screen,
+                    on: !local_screen,
+                });
+            }
+        }
         ui.label(
             RichText::new(format!("#{channel_name}"))
                 .size(11.0)
                 .color(t.faint),
         );
     });
+
+    if joined_here {
+        draw_video_previews(ui, state, t);
+    }
 
     if !joined_here {
         ui.label(
@@ -1578,6 +1608,68 @@ fn voice_flag_button(
         .frame(false),
     );
     tooltip(response, help, t)
+}
+
+/// Draw the latest decoded camera and screen frames for the local call.
+fn draw_video_previews(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
+    if state.voice.videos.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    let keys: Vec<(ovvc_core::AuthorId, ovvc_ipc::VideoSourceKind)> =
+        state.voice.videos.keys().copied().collect();
+    for key in keys {
+        let Some(preview) = state.voice.videos.get_mut(&key) else {
+            continue;
+        };
+        if (preview.texture.is_none() || preview.texture_version != preview.version)
+            && let Some(latest) = &preview.latest
+            && preview.width > 0
+            && preview.height > 0
+            && !latest.is_empty()
+        {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [preview.width as usize, preview.height as usize],
+                latest,
+            );
+            if let Some(texture) = &mut preview.texture {
+                texture.set(image, egui::TextureOptions::LINEAR);
+            } else {
+                preview.texture = Some(ui.ctx().load_texture(
+                    format!("ovvc-video-{}-{:?}", key.0.short(), key.1),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            preview.texture_version = preview.version;
+        }
+        let texture = preview.texture.clone();
+        let error = preview.error.clone();
+        let aspect = if preview.width > 0 {
+            preview.height as f32 / preview.width as f32
+        } else {
+            9.0 / 16.0
+        };
+        ui.horizontal(|ui| {
+            if let Some(texture) = texture {
+                let width = 320.0;
+                ui.add(
+                    egui::Image::new(&texture)
+                        .fit_to_exact_size(egui::vec2(width, (width * aspect).max(1.0))),
+                );
+            }
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(format!("{} {:?}", key.0.short(), key.1))
+                        .size(10.0)
+                        .color(t.muted),
+                );
+                if let Some(error) = error {
+                    ui.label(RichText::new(error).size(10.0).color(t.red));
+                }
+            });
+        });
+    }
 }
 
 fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {

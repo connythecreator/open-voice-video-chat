@@ -253,6 +253,22 @@ pub enum ClientEvent {
         channel_id: ChannelId,
         stats: ovvc_media::VoiceAudioStats,
     },
+    /// One complete encoded camera or screen frame for a call.
+    ///
+    /// The daemon reassembles the fragments before emitting this, so a frontend
+    /// only deals with whole access units. `kind` is `Video` for a camera and
+    /// `Screen` for a screen share.
+    VideoFrame {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        author: AuthorId,
+        kind: ovvc_media::MediaKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: Vec<u8>,
+    },
     LookingUp {
         guild_id: GuildId,
         author: AuthorId,
