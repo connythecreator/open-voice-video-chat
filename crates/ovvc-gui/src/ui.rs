@@ -4482,7 +4482,7 @@ fn setup_step_content(
         RichText::new(format!(
             "step {} / {}  {}",
             step.index(),
-            WizardStep::ALL.len(),
+            WizardStep::steps().len(),
             step.label()
         ))
         .size(14.0)
@@ -4615,6 +4615,13 @@ fn setup_step_content(
             });
             row_divider(ui, t);
 
+            #[cfg(feature = "unbacked-ui")]
+            {
+                settings_label(ui, "avatar choice", Some("optional"), t);
+                settings_value(ui, "[ choose an avatar ]  or  [ use initials ]", t);
+                row_divider(ui, t);
+            }
+
             settings_label(ui, "bio and links", Some("after setup"), t);
             settings_value(ui, "set them from your profile editor", t);
             ui.label(
@@ -4681,6 +4688,21 @@ fn setup_step_content(
             settings_label(ui, "push-to-talk", Some("off by default"), t);
             settings_value(ui, "off, key: F8, change it in the call panel", t);
             row_divider(ui, t);
+
+            #[cfg(feature = "unbacked-ui")]
+            {
+                settings_label(ui, "camera", Some("advanced"), t);
+                settings_value(ui, "[ no camera ]  [ choose ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "noise suppression", Some("advanced"), t);
+                settings_value(ui, "[ off ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "video quality", Some("advanced"), t);
+                settings_value(ui, "balanced", t);
+                row_divider(ui, t);
+            }
             ui.label(
                 RichText::new("the daemon opens the default audio device; the call panel owns the live voice controls.")
                     .size(9.0)
@@ -4745,8 +4767,41 @@ fn setup_step_content(
             );
             row_divider(ui, t);
 
+            #[cfg(feature = "unbacked-ui")]
+            {
+                settings_label(ui, "mDNS", Some("advanced"), t);
+                settings_value(ui, "[ off ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "relay only", Some("expert"), t);
+                settings_value(ui, "[ not implemented ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "hide my IP", Some("expert"), t);
+                settings_value(ui, "[ not implemented ]", t);
+                row_divider(ui, t);
+            }
+
             settings_label(ui, "invite policy", None, t);
             settings_value(ui, "bearer code, anyone holding it can join", t);
+            row_divider(ui, t);
+        }
+        #[cfg(feature = "unbacked-ui")]
+        WizardStep::Plugins => {
+            settings_label(ui, "installed", Some("simple"), t);
+            settings_value(ui, "(none)", t);
+            row_divider(ui, t);
+
+            settings_label(ui, "available", Some("simple"), t);
+            settings_value(ui, "[ browse the plugin directory ]", t);
+            row_divider(ui, t);
+
+            settings_label(ui, "permissions", Some("advanced"), t);
+            settings_value(ui, "no plugin is enabled by default", t);
+            row_divider(ui, t);
+
+            settings_label(ui, "sandbox", Some("expert"), t);
+            settings_value(ui, "[ not implemented ]", t);
             row_divider(ui, t);
         }
         WizardStep::Review => {
@@ -4760,26 +4815,8 @@ fn setup_step_content(
             } else {
                 state.wizard_name.trim().to_string()
             };
-            let commune = match state.wizard_commune {
-                WizardCommune::Create => {
-                    let name = state.wizard_commune_name.trim();
-                    if name.is_empty() {
-                        "(no commune name)".to_string()
-                    } else {
-                        format!("create {name}")
-                    }
-                }
-                WizardCommune::Join => {
-                    if state.wizard_join_code.trim().is_empty() {
-                        "(no invite pasted)".to_string()
-                    } else {
-                        "join a friend's commune".to_string()
-                    }
-                }
-            };
-            for (label, value) in [
+            let mut rows = vec![
                 ("identity", name),
-                ("commune", commune),
                 ("avatar", "initials".to_string()),
                 ("theme", theme_name),
                 (
@@ -4798,7 +4835,10 @@ fn setup_step_content(
                         }
                     ),
                 ),
-            ] {
+            ];
+            #[cfg(feature = "unbacked-ui")]
+            rows.push(("plugins", "none".to_string()));
+            for (label, value) in rows {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("{label:<10}"))
@@ -4817,11 +4857,9 @@ fn setup_step_content(
                 .color(t.faint),
             );
             ui.label(
-                RichText::new(
-                    "finish is enabled when the identity and commune steps are complete.",
-                )
-                .size(9.0)
-                .color(t.faint),
+                RichText::new("finish is enabled when the identity and theme steps are complete.")
+                    .size(9.0)
+                    .color(t.faint),
             );
         }
     }
@@ -4854,7 +4892,7 @@ fn draw_setup_page(
             ui.horizontal_centered(|ui| {
                 ui.label(RichText::new("setup").size(14.0).strong().color(t.bright));
                 ui.label(
-                    RichText::new(format!("{} / {}", step.index(), WizardStep::ALL.len()))
+                    RichText::new(format!("{} / {}", step.index(), WizardStep::steps().len()))
                         .size(11.0)
                         .color(t.muted),
                 );
@@ -4896,7 +4934,7 @@ fn draw_setup_page(
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if step == WizardStep::Review {
                         let can_finish = state.wizard_step_valid(WizardStep::Identity)
-                            && state.wizard_step_valid(WizardStep::Commune);
+                            && state.wizard_step_valid(WizardStep::Theme);
                         let finish = ui.add_enabled(can_finish, egui::Button::new("[>] finish"));
                         if tooltip(finish, "Finish setup and open the app", t).clicked() {
                             if let Some(index) = state.wizard_theme_index
@@ -4936,7 +4974,7 @@ fn draw_setup_page(
                     .color(t.faint),
             );
             ui.add_space(6.0);
-            for candidate in WizardStep::ALL {
+            for candidate in WizardStep::steps() {
                 let marker = if candidate == step {
                     "[>]"
                 } else if candidate.index() < step.index() {

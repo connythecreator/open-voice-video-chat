@@ -25,8 +25,7 @@ use ovvc_core::{
     GuildId, GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
 };
 use ovvc_gui::state::{
-    Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardCommune,
-    WizardStep,
+    Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardStep,
 };
 use ovvc_ipc::{ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit, VoiceAudioStats};
 use ovvc_media::{CallId, ProfileSet, VoiceMember};
@@ -745,41 +744,26 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
 }
 
 #[test]
-fn setup_creates_or_joins_a_commune_without_the_cli() {
+fn setup_requires_an_identity_and_a_theme_and_leaves_the_commune_to_the_empty_state() {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     let mut state = populated_state();
-    state.wizard_step = Some(WizardStep::Commune);
-    state.wizard_name = "Conleth".to_string();
-    state.wizard_commune = WizardCommune::Create;
-    state.wizard_commune_name.clear();
+    state.wizard_step = Some(WizardStep::Identity);
+    state.wizard_name.clear();
+    state.wizard_theme_index = None;
     let mut harness = harness_with(state, [1180.0, 760.0]);
     harness.run();
-
-    // The commune step is required: neither an empty name nor an empty invite
-    // may move the flow forward.
     assert!(
         harness
             .query_by_label("[>] next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
-        "next must wait for a commune name"
-    );
-    harness.state_mut().wizard_commune_name = "late night devs".to_string();
-    harness.run();
-    assert!(
-        !harness
-            .query_by_label("[>] next")
-            .expect("next")
-            .accesskit_node()
-            .is_disabled(),
-        "a commune name should enable next"
+        "next must wait for a display name"
     );
 
-    // The join path asks for a pasted invite instead.
-    harness.state_mut().wizard_commune = WizardCommune::Join;
-    harness.state_mut().wizard_join_code.clear();
+    harness.state_mut().wizard_name = "Conleth".to_string();
+    harness.state_mut().wizard_step = Some(WizardStep::Theme);
     harness.run();
     assert!(
         harness
@@ -787,9 +771,10 @@ fn setup_creates_or_joins_a_commune_without_the_cli() {
             .expect("next")
             .accesskit_node()
             .is_disabled(),
-        "the join path must wait for an invite"
+        "next must wait for a theme choice"
     );
-    harness.state_mut().wizard_join_code = "ovvc://invite".to_string();
+
+    harness.state_mut().wizard_theme_index = Some(0);
     harness.run();
     assert!(
         !harness
@@ -797,23 +782,10 @@ fn setup_creates_or_joins_a_commune_without_the_cli() {
             .expect("next")
             .accesskit_node()
             .is_disabled(),
-        "a pasted invite should enable next"
+        "a chosen theme should enable next"
     );
 
-    // Finish is only live when the identity and commune steps are complete.
     harness.state_mut().wizard_step = Some(WizardStep::Review);
-    harness.state_mut().wizard_commune_name.clear();
-    harness.state_mut().wizard_commune = WizardCommune::Create;
-    harness.run();
-    assert!(
-        harness
-            .query_by_label("[>] finish")
-            .expect("finish")
-            .accesskit_node()
-            .is_disabled(),
-        "finish must not run while the commune step is incomplete"
-    );
-    harness.state_mut().wizard_commune_name = "late night devs".to_string();
     harness.run();
     assert!(
         !harness
@@ -821,8 +793,30 @@ fn setup_creates_or_joins_a_commune_without_the_cli() {
             .expect("finish")
             .accesskit_node()
             .is_disabled(),
-        "a complete identity and commune should enable finish"
+        "a complete identity and theme should enable finish"
     );
+    let texts = visible_texts(&harness);
+    assert!(
+        !texts.iter().any(|text| text.trim() == "commune"),
+        "the review still lists a commune step that is not in the design: {texts:?}"
+    );
+    assert!(
+        !WizardStep::steps()
+            .iter()
+            .any(|step| step.label() == "commune"),
+        "the visible setup flow still has a commune step"
+    );
+
+    // The empty state owns the first commune now.
+    let mut harness = harness_with(connected_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in ["start a commune", "join a friend"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the empty state is missing {expected:?}: {texts:?}"
+        );
+    }
 }
 
 #[test]
@@ -1818,6 +1812,7 @@ fn the_forum_channel_kind_is_present_with_the_feature() {
     );
 }
 
+#[cfg(not(feature = "unbacked-ui"))]
 #[test]
 fn a_default_build_has_no_placeholder_copy() {
     let banned = [
@@ -2122,6 +2117,79 @@ fn search_state() -> AppState {
         }])),
     );
     state
+}
+
+#[cfg(not(feature = "unbacked-ui"))]
+#[test]
+fn every_setup_step_matches_the_design() {
+    let labels: Vec<&str> = WizardStep::steps()
+        .iter()
+        .map(|step| step.label())
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "identity",
+            "avatar and bio",
+            "theme",
+            "voice and video",
+            "network and privacy",
+            "review"
+        ],
+        "the setup step order does not match the design"
+    );
+    for step in WizardStep::steps() {
+        let texts = parity_visible_texts(wizard_state(step));
+        let header = format!("step {} / {}", step.index(), WizardStep::steps().len());
+        assert!(
+            texts.iter().any(|text| text.contains(&header)),
+            "the {step:?} step is missing its {header:?} header: {texts:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "unbacked-ui"))]
+#[test]
+fn setup_hides_the_plugin_step_by_default() {
+    let texts = parity_visible_texts(wizard_state(WizardStep::Identity));
+    assert!(
+        !texts.iter().any(|text| text.contains("plugins")),
+        "a default build shows the plugins setup step: {texts:?}"
+    );
+}
+
+#[cfg(feature = "unbacked-ui")]
+#[test]
+fn setup_shows_the_plugin_step_with_the_feature() {
+    let labels: Vec<&str> = WizardStep::steps()
+        .iter()
+        .map(|step| step.label())
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "identity",
+            "avatar and bio",
+            "theme",
+            "voice and video",
+            "network and privacy",
+            "plugins",
+            "review"
+        ],
+        "the design-review build is missing the plugins step"
+    );
+
+    let state = wizard_state(WizardStep::Plugins);
+    let mut harness = parity_harness(state);
+    harness.run();
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/design-preview/current");
+    std::fs::create_dir_all(&dir).expect("create the parity screenshot directory");
+    harness
+        .render()
+        .expect("render the plugins setup step")
+        .save(dir.join("setup-plugins.png"))
+        .expect("write the plugins setup screenshot");
 }
 
 #[test]

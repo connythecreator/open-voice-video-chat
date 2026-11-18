@@ -133,6 +133,13 @@ and spacing on each tab, and the settings focus walk.
 
 ## Setup, 14
 
+Task 7 first pass landed: the visible order is identity, avatar and bio, theme,
+voice and video, network and privacy, review, with plugins between network and
+review only in a design-review build. The commune step is gone from the flow
+and the empty state creates or joins the first commune. Still open: the exact
+theme preview copy, the presence row, the review row values and the step
+spacing.
+
 - Step order: identity, avatar and bio, theme, voice and video, network and
   privacy, plugins, review. The current flow inserts a commune step and has no
   plugins step.

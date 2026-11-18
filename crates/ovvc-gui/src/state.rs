@@ -483,18 +483,24 @@ impl SettingsTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WizardStep {
     Identity,
+    /// The first commune is created from the empty state now. The variant and
+    /// its content are kept for the old setup tests and a direct entry.
     Commune,
     Profile,
     Theme,
     VoiceVideo,
     Network,
     Review,
+    /// The design's plugins step. There is no plugin host yet.
+    #[cfg(feature = "unbacked-ui")]
+    Plugins,
 }
 
 impl WizardStep {
-    pub const ALL: [WizardStep; 7] = [
+    /// The backed steps in design order. Commune is not part of the visible
+    /// flow; the empty state creates or joins the first commune.
+    pub const ALL: [WizardStep; 6] = [
         WizardStep::Identity,
-        WizardStep::Commune,
         WizardStep::Profile,
         WizardStep::Theme,
         WizardStep::VoiceVideo,
@@ -502,44 +508,51 @@ impl WizardStep {
         WizardStep::Review,
     ];
 
+    /// Every step this build shows, with the gated plugin step before review.
+    pub fn steps() -> Vec<WizardStep> {
+        #[allow(unused_mut)]
+        let mut steps = Self::ALL.to_vec();
+        #[cfg(feature = "unbacked-ui")]
+        {
+            steps.pop();
+            steps.push(WizardStep::Plugins);
+            steps.push(WizardStep::Review);
+        }
+        steps
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             WizardStep::Identity => "identity",
             WizardStep::Commune => "commune",
             WizardStep::Profile => "avatar and bio",
             WizardStep::Theme => "theme",
-            WizardStep::VoiceVideo => "voice",
-            WizardStep::Network => "network",
+            WizardStep::VoiceVideo => "voice and video",
+            WizardStep::Network => "network and privacy",
             WizardStep::Review => "review",
+            #[cfg(feature = "unbacked-ui")]
+            WizardStep::Plugins => "plugins",
         }
     }
 
-    pub const fn index(self) -> usize {
-        match self {
-            WizardStep::Identity => 1,
-            WizardStep::Commune => 2,
-            WizardStep::Profile => 3,
-            WizardStep::Theme => 4,
-            WizardStep::VoiceVideo => 5,
-            WizardStep::Network => 6,
-            WizardStep::Review => 7,
-        }
+    /// One-based position in this build's step list.
+    pub fn index(self) -> usize {
+        Self::steps()
+            .iter()
+            .position(|step| *step == self)
+            .map(|index| index + 1)
+            .unwrap_or(1)
     }
 
-    pub const fn from_index(index: usize) -> Self {
-        match index {
-            1 => WizardStep::Identity,
-            2 => WizardStep::Commune,
-            3 => WizardStep::Profile,
-            4 => WizardStep::Theme,
-            5 => WizardStep::VoiceVideo,
-            6 => WizardStep::Network,
-            _ => WizardStep::Review,
-        }
+    pub fn from_index(index: usize) -> Self {
+        Self::steps()
+            .get(index.saturating_sub(1))
+            .copied()
+            .unwrap_or(WizardStep::Review)
     }
 
     pub fn next(self) -> Self {
-        Self::from_index((self.index() + 1).min(7))
+        Self::from_index((self.index() + 1).min(Self::steps().len()))
     }
 
     pub fn previous(self) -> Self {
@@ -1224,6 +1237,7 @@ impl AppState {
                 WizardCommune::Create => !self.wizard_commune_name.trim().is_empty(),
                 WizardCommune::Join => !self.wizard_join_code.trim().is_empty(),
             },
+            WizardStep::Theme => self.wizard_theme_index.is_some(),
             _ => true,
         }
     }
