@@ -223,12 +223,12 @@ fn draw_failure_header(
         ui.label(RichText::new(class).size(10.0).strong().color(t.yellow));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(16.0);
-            let label = if startup.details_open() {
-                "hide details"
+            let (icon, label, help) = if startup.details_open() {
+                ("^", "hide details", "Hide the startup log")
             } else {
-                "details"
+                ("i", "details", "Show the startup log")
             };
-            if widgets::bracket_button(ui, label, t).clicked() {
+            if widgets::icon_text_button(ui, icon, label, help, t).clicked() {
                 actions.push(StartupAction::ToggleDetails);
             }
         });
@@ -317,7 +317,11 @@ fn draw_footer(
                         && matches!(failure.class, ovvc_core::diagnostic::ErrorClass::Policy)
                 });
                 if !policy_block {
-                    let retry = widgets::bordered_button(ui, "[ retry ]", t, Tone::Primary);
+                    let retry = widgets::tooltip(
+                        widgets::bordered_button(ui, "[r] retry", t, Tone::Primary),
+                        "Try the failed stage again",
+                        t,
+                    );
                     if retry.clicked() {
                         actions.push(StartupAction::Retry);
                     }
@@ -333,55 +337,95 @@ fn draw_footer(
                     )
                 });
                 if offline_ok {
-                    let offline = widgets::bordered_button(ui, "[ open offline ]", t, Tone::Normal);
+                    let offline = widgets::tooltip(
+                        widgets::bordered_button(ui, "[>] open offline", t, Tone::Normal),
+                        "Open without the commune. Direct messages stay unsynced.",
+                        t,
+                    );
                     if offline.clicked() {
                         actions.push(StartupAction::OpenOffline);
                     }
                     ui.add_space(8.0);
                 }
-                let quit = widgets::bordered_button(ui, "[ quit ]", t, Tone::Quiet);
+                let quit = widgets::tooltip(
+                    widgets::bordered_button(ui, "[x] quit", t, Tone::Quiet),
+                    "Quit before the main window opens",
+                    t,
+                );
                 if quit.clicked() {
                     actions.push(StartupAction::Quit);
                 }
             }
             Phase::Slow => {
-                let details = if startup.details_open() {
-                    "hide details"
+                let (icon, label, help) = if startup.details_open() {
+                    ("^", "hide details", "Hide the startup log")
                 } else {
-                    "details"
+                    ("i", "details", "Show the startup log")
                 };
-                if widgets::bracket_button(ui, details, t).clicked() {
+                if widgets::icon_text_button(ui, icon, label, help, t).clicked() {
                     actions.push(StartupAction::ToggleDetails);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(16.0);
-                    if widgets::bracket_button(ui, "cancel", t).clicked() {
+                    if widgets::icon_text_button(
+                        ui,
+                        "x",
+                        "cancel",
+                        "Stop waiting and choose retry or open offline",
+                        t,
+                    )
+                    .clicked()
+                    {
                         actions.push(StartupAction::Cancel);
                     }
                     ui.add_space(12.0);
-                    if widgets::bracket_button(ui, "open offline", t).clicked() {
+                    if widgets::icon_text_button(
+                        ui,
+                        ">",
+                        "open offline",
+                        "Open without the commune. Direct messages stay unsynced.",
+                        t,
+                    )
+                    .clicked()
+                    {
                         actions.push(StartupAction::OpenOffline);
                     }
                 });
             }
             Phase::Loading => {
-                let details = if startup.details_open() {
-                    "hide details"
+                let (icon, label, help) = if startup.details_open() {
+                    ("^", "hide details", "Hide the startup log")
                 } else {
-                    "details"
+                    ("i", "details", "Show the startup log")
                 };
-                if widgets::bracket_button(ui, details, t).clicked() {
+                if widgets::icon_text_button(ui, icon, label, help, t).clicked() {
                     actions.push(StartupAction::ToggleDetails);
                 }
                 if startup.details_open() {
                     ui.add_space(12.0);
-                    if widgets::bracket_button(ui, "copy log", t).clicked() {
+                    if widgets::icon_text_button(
+                        ui,
+                        "c",
+                        "copy log",
+                        "Copy the startup log to the clipboard",
+                        t,
+                    )
+                    .clicked()
+                    {
                         actions.push(StartupAction::CopyLog);
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(16.0);
-                    if widgets::bracket_button(ui, "quit", t).clicked() {
+                    if widgets::icon_text_button(
+                        ui,
+                        "x",
+                        "quit",
+                        "Quit before the main window opens",
+                        t,
+                    )
+                    .clicked()
+                    {
                         actions.push(StartupAction::Quit);
                     }
                 });

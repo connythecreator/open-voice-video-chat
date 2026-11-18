@@ -1869,7 +1869,7 @@ fn profile_edit_rejects_an_invalid_link_and_saves_a_valid_one() {
     run.open_profile("Conleth (you)");
     run.wait_for("the fetched profile", |state| state.profile.is_some());
 
-    run.click_label_or_fail("[ edit profile ]");
+    run.click_label_or_fail("[e] edit profile");
     assert!(run.state().profile_editing);
 
     // The links field is the second multiline input in the profile window.
@@ -1960,7 +1960,7 @@ fn switching_commune_closes_the_profile_and_its_draft() {
     run.fake.borrow_mut().profile_delay = 0;
     run.open_profile("Conleth (you)");
     run.wait_for("the fetched profile", |state| state.profile.is_some());
-    run.click_label_or_fail("[ edit profile ]");
+    run.click_label_or_fail("[e] edit profile");
     run.type_text("a draft that will be thrown away");
     run.step();
     assert!(run.state().profile_editing);
@@ -2212,7 +2212,7 @@ fn your_own_profile_is_marked_you_and_shows_the_published_fields() {
         );
     }
     assert!(
-        texts.iter().any(|text| text == "[ edit profile ]"),
+        texts.iter().any(|text| text == "[e] edit profile"),
         "your profile did not offer the edit action: {texts:?}"
     );
 }
@@ -2479,7 +2479,7 @@ fn finishing_setup_creates_a_commune_and_opens_the_invite() {
         state.online_hint = None;
     }
     run.step();
-    run.click_label_or_fail("[ finish ]");
+    run.click_label_or_fail("[>] finish");
 
     // Finish closes setup, creates the commune, brings it online on the fixed
     // listen address and opens the invite without another click.
@@ -2505,4 +2505,18 @@ fn finishing_setup_creates_a_commune_and_opens_the_invite() {
             .any(|text| text.contains("this code is the whole invitation")),
         "the invite window did not explain the code: {texts:?}"
     );
+}
+
+/// Render the main chat with the icon buttons for design review.
+#[test]
+fn render_main_chat_with_icon_buttons() {
+    let mut run = FuzzHarness::new(90);
+    run.step();
+    let image = run.harness.render().expect("render the main chat");
+    let dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/design-preview");
+    std::fs::create_dir_all(&dir).expect("create the preview directory");
+    let path = dir.join("main-chat-icons.png");
+    image.save(&path).expect("write the main chat preview");
+    eprintln!("main chat preview: {}", path.display());
 }

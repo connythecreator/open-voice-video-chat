@@ -712,7 +712,7 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
 
     assert!(
         harness
-            .query_by_label("[ next ]")
+            .query_by_label("[>] next")
             .expect("the next action should be present")
             .accesskit_node()
             .is_disabled(),
@@ -723,7 +723,7 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
     harness.run();
     assert!(
         !harness
-            .query_by_label("[ next ]")
+            .query_by_label("[>] next")
             .expect("the next action should be present")
             .accesskit_node()
             .is_disabled(),
@@ -760,7 +760,7 @@ fn setup_creates_or_joins_a_commune_without_the_cli() {
     // may move the flow forward.
     assert!(
         harness
-            .query_by_label("[ next ]")
+            .query_by_label("[>] next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
@@ -770,7 +770,7 @@ fn setup_creates_or_joins_a_commune_without_the_cli() {
     harness.run();
     assert!(
         !harness
-            .query_by_label("[ next ]")
+            .query_by_label("[>] next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
@@ -783,7 +783,7 @@ fn setup_creates_or_joins_a_commune_without_the_cli() {
     harness.run();
     assert!(
         harness
-            .query_by_label("[ next ]")
+            .query_by_label("[>] next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
@@ -793,7 +793,7 @@ fn setup_creates_or_joins_a_commune_without_the_cli() {
     harness.run();
     assert!(
         !harness
-            .query_by_label("[ next ]")
+            .query_by_label("[>] next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
@@ -807,7 +807,7 @@ fn setup_creates_or_joins_a_commune_without_the_cli() {
     harness.run();
     assert!(
         harness
-            .query_by_label("[ finish ]")
+            .query_by_label("[>] finish")
             .expect("finish")
             .accesskit_node()
             .is_disabled(),
@@ -817,7 +817,7 @@ fn setup_creates_or_joins_a_commune_without_the_cli() {
     harness.run();
     assert!(
         !harness
-            .query_by_label("[ finish ]")
+            .query_by_label("[>] finish")
             .expect("finish")
             .accesskit_node()
             .is_disabled(),
@@ -895,7 +895,7 @@ fn the_invite_dialog_names_the_address_and_the_join_path() {
     );
     assert!(
         harness
-            .query_by_label("[ join a friend instead ]")
+            .query_by_label("[>] join a friend instead")
             .is_some(),
         "invite should offer the join path"
     );
@@ -1400,13 +1400,13 @@ fn the_reply_band_is_reserved_and_does_not_oscillate_on_hover() {
     // The band exists at rest, before the pointer enters the row. That is what
     // keeps a hover from reflowing the transcript.
     let first = harness
-        .query_all_by_label("[ reply ]")
+        .query_all_by_label("[<] reply")
         .next()
         .expect("the reply band should be in the layout at rest")
         .rect();
     assert!(
         !harness
-            .query_all_by_label("[ reply ]")
+            .query_all_by_label("[<] reply")
             .next()
             .expect("reply control")
             .accesskit_node()
@@ -1428,7 +1428,7 @@ fn the_reply_band_is_reserved_and_does_not_oscillate_on_hover() {
     for frame in 0..12 {
         harness.step();
         let reply = harness
-            .query_all_by_label("[ reply ]")
+            .query_all_by_label("[<] reply")
             .next()
             .unwrap_or_else(|| panic!("the reply control vanished on frame {frame}"));
         assert_eq!(

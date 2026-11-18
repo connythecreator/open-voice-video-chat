@@ -3,7 +3,9 @@
 //! Everything here paints from [`Palette`] tokens and keeps square corners so
 //! a control looks the same in every frontend, whatever the theme file says.
 
-use egui::{Color32, FontFamily, FontId, Response, RichText, Sense, Stroke, Ui};
+use egui::{
+    Align2, Color32, FontFamily, FontId, Response, RichText, Sense, Stroke, StrokeKind, Ui, vec2,
+};
 
 use crate::theme::Palette;
 
@@ -49,9 +51,12 @@ pub fn bracket_button(ui: &mut Ui, label: &str, t: &Palette) -> Response {
     let font = FontId::monospace(10.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(text, font, Color32::PLACEHOLDER);
+        .layout_no_wrap(text.clone(), font, Color32::PLACEHOLDER);
     let padding = egui::vec2(5.0, 2.0);
     let (rect, response) = ui.allocate_exact_size(galley.size() + 2.0 * padding, Sense::click());
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_label(text);
+    });
     if ui.is_rect_visible(rect) {
         let (fill, color) = if response.is_pointer_button_down_on() {
             (t.select_bg, t.select_fg)
@@ -65,6 +70,95 @@ pub fn bracket_button(ui: &mut Ui, label: &str, t: &Palette) -> Response {
         painter.galley(rect.min + padding, galley, color);
     }
     response
+}
+
+/// A terminal icon button: a 24 by 24 bordered cell with an ASCII glyph.
+///
+/// The glyph is a short token (`+`, `x`, `>`, `M`, `c`) rather than a drawn
+/// pictogram, so it keeps the Hack terminal look. The tooltip is the
+/// accessible name.
+pub fn icon_button(ui: &mut Ui, icon: &str, tooltip_text: &str, t: &Palette) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_label(format!("[{icon}]"));
+        node.set_description(tooltip_text);
+    });
+    if ui.is_rect_visible(rect) {
+        let (fill, border, foreground) = if response.is_pointer_button_down_on() {
+            (t.select_bg, t.select_bg, t.select_fg)
+        } else if response.hovered() {
+            (t.hover, t.accent, t.bright)
+        } else {
+            (t.input, t.border, t.bright)
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::ZERO,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            format!("[{icon}]"),
+            FontId::monospace(10.0),
+            foreground,
+        );
+    }
+    tooltip(response, tooltip_text, t)
+}
+
+/// A bracketed action with a leading ASCII icon, for example `[c] copy`.
+///
+/// This is the labelled companion to [`icon_button`], so a control can keep a
+/// word where there is room while still reading as an icon button.
+pub fn icon_text_button(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    tooltip_text: &str,
+    t: &Palette,
+) -> Response {
+    let text = format!("[{icon}] {label}");
+    let font = FontId::monospace(10.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.clone(), font, Color32::PLACEHOLDER);
+    let padding = vec2(5.0, 2.0);
+    let (rect, response) = ui.allocate_exact_size(galley.size() + 2.0 * padding, Sense::click());
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_label(text.clone());
+        node.set_description(tooltip_text);
+    });
+    if ui.is_rect_visible(rect) {
+        let (fill, foreground) = if response.is_pointer_button_down_on() {
+            (t.select_bg, t.select_fg)
+        } else if response.hovered() {
+            (t.hover, t.bright)
+        } else {
+            (Color32::TRANSPARENT, t.bright)
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        painter.galley(rect.min + padding, galley, foreground);
+    }
+    tooltip(response, tooltip_text, t)
+}
+
+/// Attach a 10px terminal tooltip to a response after the theme's delay.
+pub fn tooltip(response: Response, text: &str, t: &Palette) -> Response {
+    let text = text.to_string();
+    response.on_hover_ui(move |ui| {
+        egui::Frame::new()
+            .fill(t.panel)
+            .stroke(Stroke::new(1.0, t.border))
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.label(RichText::new(&text).size(10.0).color(t.text));
+            });
+    })
 }
 
 /// The emphasis of a [`bordered_button`].
@@ -329,6 +423,10 @@ mod tests {
         draw(|ui| rule(ui, &t));
         draw(|ui| {
             let _ = bracket_button(ui, "send", &t);
+        });
+        draw(|ui| {
+            let _ = icon_button(ui, "+", "Create a commune", &t);
+            let _ = icon_text_button(ui, "c", "copy", "Copy the invite code", &t);
         });
         for tone in [
             Tone::Normal,

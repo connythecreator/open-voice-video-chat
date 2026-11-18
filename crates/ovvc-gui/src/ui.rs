@@ -14,7 +14,10 @@ use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, ChannelView, DirectConversation, ErrorClass, GuildId,
     GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
 };
-use ovvc_egui_widgets::widgets::{field_frame, primary_button, row_divider, separator};
+use ovvc_egui_widgets::widgets::{
+    Tone, bordered_button, field_frame, icon_button, icon_text_button, primary_button, row_divider,
+    separator, tooltip,
+};
 use ovvc_frontend::{Presence, VOICE_CAPACITY, format_date, reaction_label};
 use ovvc_ipc::{PolicyView, SearchHit, VoiceAudioStats};
 
@@ -345,7 +348,7 @@ fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
                 ui.label(RichText::new(kind).size(11.0).strong().color(colour));
                 ui.label(RichText::new(text).size(11.0).color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("[ dismiss ]").clicked() {
+                    if icon_text_button(ui, "x", "dismiss", "Dismiss this notice", t).clicked() {
                         if state.error.is_some() {
                             state.error = None;
                         } else {
@@ -395,24 +398,18 @@ fn draw_guild_tabs(
                         actions.push(Action::SelectGuild(guild.id));
                     }
                 }
-                if ui.button("[+]").on_hover_text("Create a commune").clicked() {
+                if icon_button(ui, "+", "Create a commune", t).clicked() {
                     state.dialog_input.clear();
                     state.dialog = Dialog::CreateGuild;
                 }
-                if ui
-                    .button("[join]")
-                    .on_hover_text("Join a commune with an invite")
-                    .clicked()
-                {
+                if icon_text_button(ui, ">", "join", "Join a commune with an invite", t).clicked() {
                     state.dialog_input.clear();
                     state.dialog = Dialog::Join;
                 }
                 // Invite is no longer offered under the commune name, but the
                 // action remains reachable from the guild tab.
                 if state.selected_guild.is_some()
-                    && ui
-                        .button("[invite]")
-                        .on_hover_text("Create an invite for this commune")
+                    && icon_text_button(ui, "i", "invite", "Create an invite for this commune", t)
                         .clicked()
                 {
                     state.invite_code.clear();
@@ -608,13 +605,16 @@ fn draw_channel_sidebar(
                         // hides a control that works.
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if ui.button("[+ channel]").clicked() {
+                            if icon_text_button(ui, "+", "channel", "Create a channel", t).clicked()
+                            {
                                 state.dialog_input.clear();
                                 state.channel_kind = ChannelKind::Text;
                                 state.channel_parent = None;
                                 state.dialog = Dialog::CreateChannel;
                             }
-                            if ui.button("[+ category]").clicked() {
+                            if icon_text_button(ui, "+", "category", "Create a category", t)
+                                .clicked()
+                            {
                                 state.dialog_input.clear();
                                 state.dialog = Dialog::CreateCategory;
                             }
@@ -672,7 +672,7 @@ fn channel_row(
         );
     }
     response.context_menu(|ui| {
-        if ui.button("[channel settings]").clicked() {
+        if icon_text_button(ui, "=", "settings", "Rename, move or mute this channel", t).clicked() {
             state.begin_channel_settings(channel.id);
             ui.close();
         }
@@ -984,6 +984,7 @@ fn current_user_card(
     if theme_ui
         .add(egui::Button::new(RichText::new("[T]").size(10.0).color(t.accent)).frame(false))
         .on_hover_text("open theme settings")
+        .on_hover_text("open theme settings")
         .clicked()
     {
         state.settings_tab = SettingsTab::Preferences;
@@ -1127,16 +1128,13 @@ fn draw_central(
                         });
                     } else if state.history_more {
                         ui.vertical_centered(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("[ load older ]")
-                                            .size(t.small)
-                                            .color(t.muted),
-                                    )
-                                    .frame(false),
+                            let older = ui.add(
+                                egui::Button::new(
+                                    RichText::new("[<] load older").size(t.small).color(t.muted),
                                 )
-                                .clicked()
+                                .frame(false),
+                            );
+                            if tooltip(older, "Load older messages", t).clicked()
                                 && let (Some(guild_id), Some(channel_id)) =
                                     (state.selected_guild, state.selected_channel)
                             {
@@ -1256,7 +1254,7 @@ fn onboarding(
                 ui.add(egui::Label::new(RichText::new(error).color(t.red).size(11.0)).wrap());
             }
             ui.add_space(10.0);
-            if ui.button("[ retry ]").clicked() {
+            if icon_text_button(ui, "r", "retry", "Ask the daemon again", t).clicked() {
                 actions.push(Action::Refresh);
             }
         } else if state.guilds.is_empty() {
@@ -1271,11 +1269,11 @@ fn onboarding(
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("[ start a commune ]").clicked() {
+                if icon_text_button(ui, "+", "start a commune", "Create your own commune", t).clicked() {
                     state.dialog_input.clear();
                     state.dialog = Dialog::CreateGuild;
                 }
-                if ui.button("[ join a friend ]").clicked() {
+                if icon_text_button(ui, ">", "join a friend", "Join with an invite code", t).clicked() {
                     state.join_code.clear();
                     state.dialog = Dialog::Join;
                 }
@@ -1295,7 +1293,7 @@ fn onboarding(
                 .color(t.muted),
             );
             ui.add_space(10.0);
-            if ui.button("[ retry ]").clicked() {
+            if icon_text_button(ui, "r", "retry", "Ask the daemon again", t).clicked() {
                 actions.push(Action::Refresh);
             }
         } else {
@@ -1328,7 +1326,12 @@ fn draw_voice_panel(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if joined_here {
-            if primary_button(ui, "[ leave call ]", t).clicked()
+            if tooltip(
+                bordered_button(ui, "[x] leave call", t, Tone::Primary),
+                "Leave the voice call",
+                t,
+            )
+            .clicked()
                 && let Some(guild_id) = guild_id
             {
                 actions.push(Action::VoiceLeave {
@@ -1559,15 +1562,22 @@ fn voice_flag_button(
     on: bool,
     t: &theme::Palette,
 ) -> egui::Response {
-    let text = format!("[ {label}: {} ]", if on { "on" } else { "off" });
-    ui.add(
+    let (icon, help) = match label {
+        "mute" => ("m", "Mute your microphone"),
+        "deafen" => ("d", "Stop hearing the call"),
+        "ptt" => ("p", "Push to talk with F8"),
+        _ => ("?", "Toggle this call flag"),
+    };
+    let text = format!("[{icon}] {label}: {}", if on { "on" } else { "off" });
+    let response = ui.add(
         egui::Button::new(RichText::new(text).size(11.0).color(if on {
             t.bright
         } else {
             t.muted
         }))
         .frame(false),
-    )
+    );
+    tooltip(response, help, t)
 }
 
 fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
@@ -1687,7 +1697,7 @@ fn draw_channel_header(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palet
             }
             if let Some(channel_id) = state.selected_channel
                 && ui
-                    .button(RichText::new("[channel]").size(11.0).color(t.muted))
+                    .button(RichText::new("[=] channel").size(11.0).color(t.muted))
                     .on_hover_text("rename, move or mute this channel")
                     .clicked()
             {
@@ -1901,7 +1911,7 @@ fn message_row(
         .response;
 
     response.context_menu(|ui| {
-        if ui.button("[reply]").clicked() {
+        if ui.button("[<] reply").clicked() {
             actions.push(Action::Reply {
                 event_id: message.event_id,
             });
@@ -1927,14 +1937,14 @@ fn message_row(
                     ui.close();
                 }
             }
-            if is_self && ui.button("[edit]").clicked() {
+            if is_self && ui.button("[e] edit").clicked() {
                 actions.push(Action::BeginEdit {
                     event_id: message.event_id,
                     body: message.body.clone(),
                 });
                 ui.close();
             }
-            if is_self && ui.button("[delete]").clicked() {
+            if is_self && ui.button("[x] delete").clicked() {
                 actions.push(Action::DeleteMessage {
                     guild_id,
                     target: message.event_id,
@@ -1983,12 +1993,7 @@ fn message_control_band(
     band.spacing_mut().item_spacing.x = 8.0;
 
     if !message.deleted
-        && band
-            .add(
-                egui::Button::new(RichText::new("[ reply ]").size(10.0).color(t.muted))
-                    .frame(false),
-            )
-            .clicked()
+        && icon_text_button(&mut band, "<", "reply", "Reply to this message", t).clicked()
     {
         actions.push(Action::Reply {
             event_id: message.event_id,
@@ -1997,47 +2002,49 @@ fn message_control_band(
 
     if !message.deleted {
         let react =
-            egui::Button::new(RichText::new("[ react ]").size(10.0).color(t.muted)).frame(false);
-        let _ = egui::containers::menu::MenuButton::from_button(react).ui(&mut band, |ui| {
-            for (emoji, label) in [
-                ("\u{1f44d}", "+1"),
-                ("\u{1f602}", ":joy:"),
-                ("\u{1f389}", ":tada:"),
-            ] {
-                let mine = state
-                    .identity
-                    .map(|author| message.reacted_by(emoji, author))
-                    .unwrap_or(false);
-                if ui.button(label).clicked() {
-                    actions.push(Action::ToggleReaction {
-                        guild_id,
-                        target: message.event_id,
-                        emoji: emoji.to_string(),
-                        mine,
-                    });
-                    ui.close();
+            egui::Button::new(RichText::new("[+] react").size(10.0).color(t.muted)).frame(false);
+        let (response, _) =
+            egui::containers::menu::MenuButton::from_button(react).ui(&mut band, |ui| {
+                for (emoji, label) in [
+                    ("\u{1f44d}", "+1"),
+                    ("\u{1f602}", ":joy:"),
+                    ("\u{1f389}", ":tada:"),
+                ] {
+                    let mine = state
+                        .identity
+                        .map(|author| message.reacted_by(emoji, author))
+                        .unwrap_or(false);
+                    if ui.button(label).clicked() {
+                        actions.push(Action::ToggleReaction {
+                            guild_id,
+                            target: message.event_id,
+                            emoji: emoji.to_string(),
+                            mine,
+                        });
+                        ui.close();
+                    }
                 }
-            }
-        });
+            });
+        tooltip(response, "Add a reaction", t);
     }
 
-    let more = egui::Button::new(RichText::new("[ more ]").size(10.0).color(t.muted)).frame(false);
-    let _ = egui::containers::menu::MenuButton::from_button(more).ui(&mut band, |ui| {
-        if !message.deleted && ui.button("[ reply ]").clicked() {
+    let more = egui::Button::new(RichText::new("[=] more").size(10.0).color(t.muted)).frame(false);
+    let (response, _) = egui::containers::menu::MenuButton::from_button(more).ui(&mut band, |ui| {
+        if !message.deleted && ui.button("[<] reply").clicked() {
             actions.push(Action::Reply {
                 event_id: message.event_id,
             });
             ui.close();
         }
         if state.is_self(message.author) && !message.deleted {
-            if ui.button("[ edit ]").clicked() {
+            if ui.button("[e] edit").clicked() {
                 actions.push(Action::BeginEdit {
                     event_id: message.event_id,
                     body: message.body.clone(),
                 });
                 ui.close();
             }
-            if ui.button("[ delete ]").clicked() {
+            if ui.button("[x] delete").clicked() {
                 actions.push(Action::DeleteMessage {
                     guild_id,
                     target: message.event_id,
@@ -2045,16 +2052,17 @@ fn message_control_band(
                 ui.close();
             }
         }
-        if ui.button("[ copy id ]").clicked() {
+        if ui.button("[c] copy id").clicked() {
             ui.ctx().copy_text(message.event_id.to_string());
             ui.close();
         }
-        if !message.deleted && ui.button("[ copy text ]").clicked() {
+        if !message.deleted && ui.button("[c] copy text").clicked() {
             // Copy the message as it was written, before Markdown rendering.
             ui.ctx().copy_text(message.body.clone());
             ui.close();
         }
     });
+    tooltip(response, "More actions for this message", t);
 }
 
 /// A small deterministic identicon. The pattern is mirrored left to right so
@@ -2248,7 +2256,7 @@ fn draw_composer(
                         .size(11.0)
                         .color(t.muted),
                     );
-                    if ui.button("[x]").clicked() {
+                    if icon_button(ui, "x", "Cancel the reply", t).clicked() {
                         state.reply_to = None;
                     }
                 });
@@ -2260,7 +2268,7 @@ fn draw_composer(
                             .size(11.0)
                             .color(t.yellow),
                     );
-                    if ui.button("[x]").clicked() {
+                    if icon_button(ui, "x", "Cancel the edit", t).clicked() {
                         state.editing = None;
                         state.composer.clear();
                     }
@@ -2298,15 +2306,7 @@ fn draw_composer(
                                 .size(11.0)
                                 .color(t.cyan),
                         );
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("[x]").size(11.0).color(t.muted),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
+                        if icon_button(ui, "x", "Remove this file", t).clicked() {
                             actions.push(Action::ClearStagedAttachment { index });
                         }
                     }
@@ -2314,18 +2314,14 @@ fn draw_composer(
             }
 
             ui.horizontal(|ui| {
-                let open = state.attach_open;
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("[ attach ]")
-                                .size(11.0)
-                                .color(if open { t.bright } else { t.muted }),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_text("read a file and send it with the next message")
-                    .clicked()
+                if icon_text_button(
+                    ui,
+                    "a",
+                    "attach",
+                    "Read a file and send it with the next message",
+                    t,
+                )
+                .clicked()
                 {
                     state.attach_open = !state.attach_open;
                 }
@@ -2337,14 +2333,8 @@ fn draw_composer(
                             .frame(field_frame(t))
                             .hint_text("/path/to/file"),
                     );
-                    let add = ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("[ add ]").size(11.0).color(t.bright),
-                            )
-                            .frame(false),
-                        )
-                        .clicked();
+                    let add =
+                        icon_text_button(ui, "+", "add", "Attach this path", t).clicked();
                     let entered = response.lost_focus()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     let path = state.attach_path.trim().to_string();
@@ -2390,7 +2380,12 @@ fn draw_composer(
                 let send = ui.input(|input| {
                     has_focus && input.key_pressed(egui::Key::Enter) && !input.modifiers.shift
                 });
-                let clicked = primary_button(ui, "[ send ]", t).clicked();
+                let clicked = tooltip(
+                    bordered_button(ui, "[>] send", t, Tone::Primary),
+                    "Send the message",
+                    t,
+                )
+                .clicked();
                 if send || clicked {
                     submit_composer(state, actions);
                 }
@@ -2647,7 +2642,7 @@ fn draw_dialogs(
                             }
                             state.dialog = Dialog::None;
                         }
-                        if ui.button("[ close ]").clicked() {
+                        if icon_text_button(ui, "x", "close", "Close this window", t).clicked() {
                             state.dialog = Dialog::None;
                         }
                     });
@@ -2732,7 +2727,7 @@ fn draw_dialogs(
                         let create = ui.add_enabled(
                             can_invite,
                             egui::Button::new(
-                                RichText::new("[ create invite ]").size(12.0).color(
+                                RichText::new("[i] create invite").size(12.0).color(
                                     if can_invite { t.select_fg } else { t.faint },
                                 ),
                             )
@@ -2758,10 +2753,10 @@ fn draw_dialogs(
                                 .desired_width(f32::INFINITY),
                         );
                         ui.horizontal(|ui| {
-                            if ui.button("[ copy ]").clicked() {
+                            if icon_text_button(ui, "c", "copy", "Copy the invite code", t).clicked() {
                                 ui.ctx().copy_text(state.invite_code.clone());
                             }
-                            if ui.button("[ create another ]").clicked()
+                            if icon_text_button(ui, "+", "create another", "Create a fresh invite", t).clicked()
                                 && can_invite
                                 && let Some(guild_id) = state.selected_guild
                             {
@@ -2777,7 +2772,7 @@ fn draw_dialogs(
                         );
                     }
                     ui.add_space(4.0);
-                    if ui.button("[ join a friend instead ]").clicked() {
+                    if icon_text_button(ui, ">", "join a friend instead", "Close this and paste an invite", t).clicked() {
                         state.join_code.clear();
                         state.dialog = Dialog::Join;
                     }
@@ -3001,7 +2996,7 @@ fn profile_panel(
                     .size(12.0)
                     .color(t.yellow),
             );
-            if ui.button("[ retry ]").clicked() {
+            if icon_text_button(ui, "r", "retry", "Try again", t).clicked() {
                 state.profile_stale = true;
             }
         });
@@ -3055,7 +3050,7 @@ fn profile_panel(
             let save = if saving {
                 ui.add_enabled(
                     false,
-                    egui::Button::new(RichText::new("[ saving... ]").size(12.0).color(t.muted)),
+                    egui::Button::new(RichText::new("[~] saving...").size(12.0).color(t.muted)),
                 )
             } else {
                 primary_button(ui, "[ save ]", t)
@@ -3068,7 +3063,7 @@ fn profile_panel(
                     Err(problem) => state.error = Some(problem),
                 }
             }
-            if ui.button("[ cancel ]").clicked() {
+            if icon_text_button(ui, "x", "cancel", "Cancel and close", t).clicked() {
                 state.cancel_profile_edit();
             }
         });
@@ -3124,7 +3119,7 @@ fn profile_panel(
                 .add_enabled(
                     can_edit,
                     egui::Button::new(
-                        RichText::new("[ edit profile ]")
+                        RichText::new("[e] edit profile")
                             .size(12.0)
                             .color(if can_edit { t.bright } else { t.faint }),
                     ),
@@ -3161,7 +3156,7 @@ fn profile_panel(
                 }
             }
         }
-        if ui.button("[ close ]").clicked() {
+        if icon_text_button(ui, "x", "close", "Close this window", t).clicked() {
             state.close_profile();
         }
     });
@@ -3457,7 +3452,12 @@ fn presence_buttons(
             if selected {
                 button = button.fill(t.select_bg);
             }
-            if ui.add(button).clicked()
+            let response = tooltip(
+                ui.add(button),
+                &format!("Set presence to {}", Presence::from(status).name()),
+                t,
+            );
+            if response.clicked()
                 && let Some(guild_id) = state.selected_guild
             {
                 actions.push(Action::SetPresence { guild_id, status });
@@ -3749,7 +3749,7 @@ fn settings_list(
 
                 if visible(DetailItem::Diagnostics, state.detail_level) {
                     settings_label(ui, "diagnostics", Some(detail_tag(DetailItem::Diagnostics)), t);
-                    if ui.button("[ open diagnostics ]").clicked() {
+                    if icon_text_button(ui, "!", "diagnostics", "Open the diagnostics screen", t).clicked() {
                         state.diagnostics_confirm_shutdown = false;
                         state.screen = ScreenView::Diagnostics;
                     }
@@ -3834,20 +3834,20 @@ fn settings_list(
                     );
                     if let Some(guild_id) = selected {
                         if facts.online {
-                            if ui.button("[ go offline ]").clicked() {
+                            if icon_text_button(ui, "~", "go offline", "Take this commune offline", t).clicked() {
                                 actions.push(Action::Disconnect { guild_id });
                             }
-                        } else if ui.button("[ go online ]").clicked() {
+                        } else if icon_text_button(ui, "*", "go online", "Bring this commune online", t).clicked() {
                             actions.push(Action::Connect { guild_id });
                         }
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("[ open network map ]").clicked() {
+                    if icon_text_button(ui, "N", "network map", "Show the peer map", t).clicked() {
                         state.screen = ScreenView::NetworkMap;
                     }
                     if visible(DetailItem::Diagnostics, state.detail_level)
-                        && ui.button("[ open diagnostics ]").clicked()
+                        && icon_text_button(ui, "!", "diagnostics", "Open the diagnostics screen", t).clicked()
                     {
                         state.diagnostics_confirm_shutdown = false;
                         state.screen = ScreenView::Diagnostics;
@@ -3868,7 +3868,7 @@ fn settings_list(
                     if ui
                         .add_enabled(
                             ready,
-                            egui::Button::new(RichText::new("[ open invite ]").size(11.0).color(
+                            egui::Button::new(RichText::new("[i] open invite").size(11.0).color(
                                 if ready { t.accent } else { t.faint },
                             )),
                         )
@@ -4096,7 +4096,7 @@ fn settings_list(
                 row_divider(ui, t);
 
                 settings_label(ui, "setup", Some("simple"), t);
-                if ui.button("[ open setup again ]").clicked() {
+                if icon_text_button(ui, "S", "setup", "Run the setup wizard again", t).clicked() {
                     state.wizard_step = Some(WizardStep::Identity);
                     state.screen = ScreenView::Chat;
                 }
@@ -4223,7 +4223,12 @@ fn draw_settings_page(
                     if selected {
                         button = button.fill(t.select_bg);
                     }
-                    if ui.add_sized([tab_width, 28.0], button).clicked() {
+                    let response = tooltip(
+                        ui.add_sized([tab_width, 28.0], button),
+                        &format!("Open the {} settings tab", tab.label()),
+                        t,
+                    );
+                    if response.clicked() {
                         state.settings_tab = tab;
                     }
                     ui.add_space(4.0);
@@ -4691,20 +4696,16 @@ fn draw_setup_page(
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let back_enabled = step.index() > 1;
-                if ui
-                    .add_enabled(back_enabled, egui::Button::new("[ back ]"))
-                    .clicked()
-                {
+                let back = ui.add_enabled(back_enabled, egui::Button::new("[<] back"));
+                if tooltip(back, "Go to the previous step", t).clicked() {
                     state.wizard_step = Some(step.previous());
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if step == WizardStep::Review {
                         let can_finish = state.wizard_step_valid(WizardStep::Identity)
                             && state.wizard_step_valid(WizardStep::Commune);
-                        if ui
-                            .add_enabled(can_finish, egui::Button::new("[ finish ]"))
-                            .clicked()
-                        {
+                        let finish = ui.add_enabled(can_finish, egui::Button::new("[>] finish"));
+                        if tooltip(finish, "Finish setup and open the app", t).clicked() {
                             if let Some(index) = state.wizard_theme_index
                                 && let Some(preset) = theme::Preset::all().get(index).copied()
                             {
@@ -4718,10 +4719,8 @@ fn draw_setup_page(
                         }
                     } else {
                         let can_next = state.wizard_step_valid(step);
-                        if ui
-                            .add_enabled(can_next, egui::Button::new("[ next ]"))
-                            .clicked()
-                        {
+                        let next = ui.add_enabled(can_next, egui::Button::new("[>] next"));
+                        if tooltip(next, "Go to the next step", t).clicked() {
                             state.wizard_step = Some(step.next());
                         }
                     }
@@ -5054,7 +5053,7 @@ fn draw_network_map_page(
                     .size(11.0)
                     .color(t.muted),
             );
-            if panel_ui.button("[ refresh ]").clicked() {
+            if icon_text_button(ui, "r", "refresh", "Refresh this screen", t).clicked() {
                 actions.push(Action::Refresh);
             }
             panel_ui.add_space(6.0);
@@ -5310,23 +5309,23 @@ fn draw_diagnostics_page(
                     section_header(ui, "actions", t);
                     ui.horizontal_wrapped(|ui| {
                         if let Some(log) = &state.error_log
-                            && ui.button("[ copy log path ]").clicked()
+                            && icon_text_button(ui, "c", "copy log path", "Copy the daemon log path", t).clicked()
                         {
                             ui.ctx().copy_text(log.clone());
                             state.notice = Some("log path copied".to_string());
                         }
-                        if ui.button("[ refresh ]").clicked() {
+                        if icon_text_button(ui, "r", "refresh", "Refresh this screen", t).clicked() {
                             actions.push(Action::Refresh);
                         }
                         if state.diagnostics_confirm_shutdown {
-                            if ui.button("[ confirm shutdown ]").clicked() {
+                            if icon_text_button(ui, "!", "confirm shutdown", "Confirm stopping the daemon", t).clicked() {
                                 state.diagnostics_confirm_shutdown = false;
                                 actions.push(Action::ShutdownDaemon);
                             }
-                            if ui.button("[ cancel ]").clicked() {
+                            if icon_text_button(ui, "x", "cancel", "Cancel and close", t).clicked() {
                                 state.diagnostics_confirm_shutdown = false;
                             }
-                        } else if ui.button("[ shutdown daemon ]").clicked() {
+                        } else if icon_text_button(ui, "!", "shutdown daemon", "Stop the daemon after confirming", t).clicked() {
                             state.diagnostics_confirm_shutdown = true;
                         }
                     });

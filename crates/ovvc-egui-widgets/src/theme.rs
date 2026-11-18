@@ -182,6 +182,9 @@ impl Palette {
         }
 
         style.visuals = visuals;
+        // The design asks for a deliberate three-second hover before a
+        // tooltip appears, so a moving pointer does not flash help text.
+        style.interaction.tooltip_delay = 3.0;
         style.spacing.item_spacing = egui::vec2(6.0, 3.0);
         style.spacing.button_padding = egui::vec2(5.0, 2.0);
         style.spacing.interact_size = egui::vec2(20.0, 18.0);
@@ -327,6 +330,16 @@ mod tests {
         let palette = Palette::default();
         let seed = [7u8; 32];
         assert_eq!(palette.author_color(&seed), palette.author_color(&seed));
+    }
+
+    #[test]
+    fn the_theme_waits_three_seconds_before_a_tooltip() {
+        let ctx = egui::Context::default();
+        install_with(&ctx, Palette::default());
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).interaction.tooltip_delay,
+            3.0
+        );
     }
 
     #[test]
