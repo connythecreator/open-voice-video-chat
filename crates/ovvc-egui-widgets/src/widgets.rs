@@ -332,6 +332,12 @@ pub fn stage_row(
 ) -> Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
+    // The row is painted, so give assistive technology the stage and its
+    // status instead of leaving it as an unlabelled rectangle.
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_label(format!("{marker} {label}"));
+        builder.set_description(status.to_string());
+    });
     if ui.is_rect_visible(rect) {
         let (label_color, status_color) = tone.colors(t);
         let painter = ui.painter();
@@ -400,6 +406,22 @@ pub fn window_strip(ui: &mut Ui, brand: &str, right: &str, t: &Palette) -> Respo
 mod tests {
     use super::*;
     use crate::theme::install_with;
+
+    #[test]
+    fn icon_buttons_have_a_24_px_target() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let palette = crate::theme::palette(&ctx);
+        let mut rect = None;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            rect = Some(icon_button(ui, "+", "add", &palette).rect);
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            rect.expect("the icon button rect").size(),
+            egui::vec2(24.0, 24.0)
+        );
+    }
 
     fn context() -> egui::Context {
         let ctx = egui::Context::default();

@@ -93,3 +93,100 @@ fn a_policy_failure_renders_before_any_commune_stage() {
     render(&mut startup, &AppState::new(), [420.0, 310.0], now);
     assert_eq!(startup.done_count(), 1);
 }
+
+struct Loader {
+    startup: Startup,
+    state: AppState,
+}
+
+fn visible_texts(harness: &egui_kittest::Harness<'_, Loader>) -> Vec<String> {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut texts = Vec::new();
+    for node in harness.query_all_by(|_node| true) {
+        let access = node.accesskit_node();
+        if let Some(label) = access.label()
+            && !label.is_empty()
+        {
+            texts.push(label);
+        }
+        if let Some(value) = access.value()
+            && !value.is_empty()
+        {
+            texts.push(value);
+        }
+    }
+    texts
+}
+
+fn loader_harness(
+    mut startup: Startup,
+    now: Instant,
+    size: [f32; 2],
+) -> egui_kittest::Harness<'static, Loader> {
+    egui_kittest::Harness::builder()
+        .with_size(vec2(size[0], size[1]))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .with_accessibility_check(false)
+        .build_ui_state(
+            move |ui, loader| {
+                let mut actions = Vec::new();
+                startup_ui::draw(ui, &mut loader.startup, &loader.state, &mut actions, now);
+            },
+            Loader {
+                startup,
+                state: AppState::new(),
+            },
+        )
+}
+
+#[test]
+fn the_startup_loader_matches_the_design() {
+    let now = Instant::now();
+    let mut harness = loader_harness(
+        Startup::new(Plugins { allowed: 0 }, now),
+        now,
+        [380.0, 244.0],
+    );
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in [
+        "starting up",
+        "settings",
+        "plugins",
+        "commune",
+        "dms",
+        "details",
+        "quit",
+    ] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the compact loader is missing {expected:?}: {texts:?}"
+        );
+    }
+
+    let mut failed = Startup::new(Plugins { allowed: 0 }, now);
+    failed.tick(Progress::default(), now + TIMEOUT);
+    let mut harness = loader_harness(failed, now, [420.0, 310.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in ["retry", "open offline", "quit"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the failure loader is missing {expected:?}: {texts:?}"
+        );
+    }
+
+    let mut detailed = Startup::new(Plugins { allowed: 0 }, now);
+    detailed.set_details(true);
+    let mut harness = loader_harness(detailed, now, [560.0, 448.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in ["copy log", "hide details"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the detailed loader is missing {expected:?}: {texts:?}"
+        );
+    }
+}

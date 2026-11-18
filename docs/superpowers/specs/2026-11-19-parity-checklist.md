@@ -195,10 +195,17 @@ design's exact dialog geometry.
 
 ## Startup loader, 19
 
+Task 12 first pass landed: the stage names, details and failure actions are
+asserted, and the painted stage rows now have accessible names. The 3 s tooltip
+and 24 px icon target are pinned in `ovvc-egui-widgets`. Still open: the exact
+status copy for every stage and the loader typography.
+
 - Compact, details, failure and slow-sync states. Compare stage names,
   statuses, actions and the log panel. No placeholder strings.
 
 ## Icon buttons, 20
+
+Task 12 pinned the 24 px target and the 3 s tooltip in the widget tests.
 
 - 24 px targets, the bracket glyphs, the 3 s tooltip and the reverse-video
   primary button. The current icon button work is the baseline; compare each

@@ -251,6 +251,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_tooltip_delay_matches_the_design() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).interaction.tooltip_delay,
+            3.0
+        );
+    }
+
+    #[test]
     fn an_empty_file_keeps_the_built_in_palette() {
         assert_eq!(Palette::parse("").unwrap(), Palette::default());
         assert_eq!(
