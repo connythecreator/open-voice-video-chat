@@ -1728,10 +1728,20 @@ fn parity_screenshots_are_written() {
 }
 
 fn write_parity_screenshot(path: &std::path::Path, state: AppState) {
-    // The screenshot harness is for raster comparison, not accessibility
-    // assertions. The invite code field currently has no accessible name; the
-    // utility-screen task fixes that with its own test.
-    let mut harness = egui_kittest::Harness::builder()
+    let mut harness = parity_harness(state);
+    harness.run();
+    let image = harness.render().expect("render a parity screenshot");
+    image.save(path).expect("write a parity screenshot");
+    let texts = visible_texts(&harness);
+    std::fs::write(path.with_extension("txt"), texts.join("\n"))
+        .expect("write the parity text dump");
+}
+
+/// The screenshot harness is for raster comparison, not accessibility
+/// assertions. The invite code field currently has no accessible name; the
+/// utility-screen task fixes that with its own test.
+fn parity_harness(state: AppState) -> egui_kittest::Harness<'static, AppState> {
+    egui_kittest::Harness::builder()
         .with_size(egui::vec2(1180.0, 760.0))
         .with_context_setup(ovvc_gui::theme::install)
         .with_max_steps(8)
@@ -1742,13 +1752,73 @@ fn write_parity_screenshot(path: &std::path::Path, state: AppState) {
                 ovvc_gui::ui::draw(ui, state, &mut actions);
             },
             state,
-        );
+        )
+}
+
+fn parity_visible_texts(state: AppState) -> Vec<String> {
+    let mut harness = parity_harness(state);
     harness.run();
-    let image = harness.render().expect("render a parity screenshot");
-    image.save(path).expect("write a parity screenshot");
-    let texts = visible_texts(&harness);
-    std::fs::write(path.with_extension("txt"), texts.join("\n"))
-        .expect("write the parity text dump");
+    visible_texts(&harness)
+}
+
+#[cfg(not(feature = "unbacked-ui"))]
+#[test]
+fn the_forum_channel_kind_is_absent_by_default() {
+    let mut state = populated_state();
+    state.dialog = Dialog::CreateChannel;
+    let texts = parity_visible_texts(state);
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.to_lowercase().contains("forum")),
+        "a default build must not offer a forum channel without a thread view: {texts:?}"
+    );
+}
+
+#[cfg(feature = "unbacked-ui")]
+#[test]
+fn the_forum_channel_kind_is_present_with_the_feature() {
+    let mut state = populated_state();
+    state.dialog = Dialog::CreateChannel;
+    let texts = parity_visible_texts(state);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.to_lowercase().contains("forum")),
+        "the design-review build should show the forum channel kind: {texts:?}"
+    );
+}
+
+#[test]
+fn a_default_build_has_no_placeholder_copy() {
+    let banned = [
+        "not implemented",
+        "coming soon",
+        "tbd",
+        "no thread ui yet",
+        "initials in v0.1",
+    ];
+    let mut states = parity_states();
+    let mut forum = populated_state();
+    forum.channels[1].kind = ChannelKind::Forum;
+    forum.selected_channel = Some(OFFTOPIC);
+    states.push(("forum", forum));
+    let mut create_forum = populated_state();
+    create_forum.dialog = Dialog::CreateChannel;
+    create_forum.channel_kind = ChannelKind::Forum;
+    states.push(("create-forum", create_forum));
+
+    for (name, state) in states {
+        let texts = parity_visible_texts(state);
+        for phrase in banned {
+            assert!(
+                !texts
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(phrase)),
+                "{name} contains {phrase:?}: {texts:?}"
+            );
+        }
+    }
 }
 
 fn parity_states() -> Vec<(&'static str, AppState)> {

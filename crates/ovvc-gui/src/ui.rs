@@ -1067,13 +1067,7 @@ fn draw_central(
                         draw_voice_panel(ui, state, channel_id, &channel_name, actions, t);
                         return;
                     }
-                    ChannelKind::Forum => {
-                        ui.label(
-                            RichText::new("-- forum channel: no thread UI yet --")
-                                .size(11.0)
-                                .color(t.yellow),
-                        );
-                    }
+                    ChannelKind::Forum => {}
                     _ => {}
                 }
             }
@@ -2637,15 +2631,6 @@ fn draw_dialogs(
                             });
                         }
                     }
-                    if state.channel_kind == ChannelKind::Forum {
-                        ui.label(
-                            RichText::new(
-                                "forum channels exist in the tree but have no thread UI yet",
-                            )
-                            .size(10.0)
-                            .color(t.faint),
-                        );
-                    }
                 }
                 Dialog::CreateCategory => {
                     ui.label(RichText::new("category name").size(12.0).color(t.muted));
@@ -2888,12 +2873,14 @@ fn kind_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new("kind").size(11.0).color(t.muted));
-        for kind in [
+        let mut kinds = vec![
             ChannelKind::Text,
             ChannelKind::Announcement,
             ChannelKind::Voice,
-            ChannelKind::Forum,
-        ] {
+        ];
+        #[cfg(feature = "unbacked-ui")]
+        kinds.push(ChannelKind::Forum);
+        for kind in kinds {
             let mut button = egui::Button::new(
                 RichText::new(format!("[{} {}]", kind.glyph(), kind.label()))
                     .size(11.0)
@@ -4598,11 +4585,6 @@ fn setup_step_content(
                 ui.add_space(42.0);
                 ui.label(RichText::new("initials are used").size(11.0).color(t.muted));
             });
-            ui.label(
-                RichText::new("avatars are initials in v0.1; the TUI always uses initials.")
-                    .size(9.0)
-                    .color(t.faint),
-            );
             row_divider(ui, t);
 
             settings_label(ui, "bio and links", Some("after setup"), t);
