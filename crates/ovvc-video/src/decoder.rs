@@ -74,7 +74,11 @@ impl Default for DecoderSettings {
 
 impl DecoderSettings {
     fn validate(&self) -> Result<()> {
-        if self.width == 0 || self.height == 0 {
+        if self.width == 0
+            || self.height == 0
+            || self.width > crate::MAX_VIDEO_DIMENSION
+            || self.height > crate::MAX_VIDEO_DIMENSION
+        {
             return Err(VideoError::InvalidDimensions {
                 width: self.width,
                 height: self.height,
@@ -84,6 +88,14 @@ impl DecoderSettings {
             return Err(VideoError::Encoder(
                 "decoder frame rate must be non-zero".to_string(),
             ));
+        }
+        let frame_len = self
+            .pixel_format
+            .pixel_format()
+            .frame_len(self.width, self.height)
+            .ok_or(VideoError::FrameTooLarge)?;
+        if frame_len > crate::MAX_VIDEO_FRAME_BYTES {
+            return Err(VideoError::FrameTooLarge);
         }
         Ok(())
     }
@@ -196,6 +208,14 @@ impl VideoDecoder {
         let writer_thread = thread::spawn(move || {
             let mut pts = 0u64;
             for unit in unit_rx {
+                // Record the timestamp before the write, so a fast decoder
+                // cannot pop the queue before this frame's entry exists.
+                if let Ok(mut queue) = writer_timestamps.lock() {
+                    queue.push_back(unit.timestamp_us);
+                    while queue.len() > 64 {
+                        queue.pop_front();
+                    }
+                }
                 if stdin
                     .write_all(&(unit.payload.len() as u32).to_le_bytes())
                     .is_err()
@@ -204,12 +224,6 @@ impl VideoDecoder {
                     || stdin.flush().is_err()
                 {
                     break;
-                }
-                if let Ok(mut queue) = writer_timestamps.lock() {
-                    queue.push_back(unit.timestamp_us);
-                    while queue.len() > 64 {
-                        queue.pop_front();
-                    }
                 }
                 pts = pts.wrapping_add(1);
             }
@@ -330,13 +344,13 @@ impl VideoDecoder {
     pub fn flush(&mut self) -> Result<Vec<VideoFrame>> {
         self.units.take();
         if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
+            join_bounded(writer);
         }
         if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+            join_bounded(reader);
         }
         if let Some(stderr) = self.stderr.take() {
-            let _ = stderr.join();
+            join_bounded(stderr);
         }
         if let Some(waiter) = self.waiter.take() {
             join_bounded(waiter);

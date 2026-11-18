@@ -725,7 +725,20 @@ pub enum Op {
         guild_id: GuildId,
         channel_id: ChannelId,
     },
+    /// Read the guild's durable policy together with the local client floor
+    /// and the effective policy they resolve to.
+    Policy {
+        guild_id: GuildId,
+    },
+    ShutdownDaemon,
+    /// What this daemon build compiled and selected: audio backends,
+    /// transports, codecs, features and the video descriptor state.
+    Capabilities,
     /// Start camera or screen capture for the local member's call.
+    ///
+    /// Appended after every older variant so a 9.0 client's postcard
+    /// discriminant for `Policy`, `ShutdownDaemon` and `Capabilities` does not
+    /// move.
     StartVideo {
         guild_id: GuildId,
         channel_id: ChannelId,
@@ -736,15 +749,6 @@ pub enum Op {
         guild_id: GuildId,
         channel_id: ChannelId,
     },
-    /// Read the guild's durable policy together with the local client floor
-    /// and the effective policy they resolve to.
-    Policy {
-        guild_id: GuildId,
-    },
-    ShutdownDaemon,
-    /// What this daemon build compiled and selected: audio backends,
-    /// transports, codecs, features and the video descriptor state.
-    Capabilities,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

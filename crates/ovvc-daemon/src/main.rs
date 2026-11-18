@@ -627,24 +627,37 @@ async fn serve_connection(stream: Stream, daemon: Arc<Daemon>) -> anyhow::Result
     });
 
     let mut events = daemon.subscribe();
+    let mut video_frames = daemon.subscribe_video();
     let event_tx = outbound_tx.clone();
     let forward_task = tokio::spawn(async move {
         loop {
-            match events.recv().await {
-                Ok(event) => {
-                    // A peer that did not advertise a capability cannot use
-                    // those events, and old frontends should not receive a
-                    // frame shape they never negotiated. Everything else is
-                    // still best-effort fanout.
-                    if !event_allowed(&event, &client_capabilities) {
-                        continue;
+            tokio::select! {
+                result = events.recv() => match result {
+                    Ok(event) => {
+                        // A peer that did not advertise a capability cannot use
+                        // those events, and old frontends should not receive a
+                        // frame shape they never negotiated. Everything else is
+                        // still best-effort fanout.
+                        if event_allowed(&event, &client_capabilities)
+                            && event_tx.send(Frame::Event(event)).await.is_err()
+                        {
+                            return;
+                        }
                     }
-                    if event_tx.send(Frame::Event(event)).await.is_err() {
-                        return;
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+                result = video_frames.recv() => match result {
+                    Ok(event) => {
+                        if event_allowed(&event, &client_capabilities)
+                            && event_tx.send(Frame::Event(event)).await.is_err()
+                        {
+                            return;
+                        }
                     }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
             }
         }
     });

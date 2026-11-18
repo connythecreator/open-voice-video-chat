@@ -6,7 +6,7 @@
 //! [`MediaPacket`] with its own sequence number, AEAD counter and replay-window
 //! entry. The receiver reassembles by author, stream and frame id.
 //!
-//! The fragment header is thirteen bytes at the front of the (encrypted)
+//! The fragment header is forty-five bytes at the front of the (encrypted)
 //! payload:
 //!
 //! ```text
@@ -16,7 +16,10 @@
 //! bytes 7-8   fragment count, little endian
 //! bytes 9-10  width, little endian
 //! bytes 11-12 height, little endian
-//! bytes 13..  fragment data
+//! bytes 13-44 the author that produced the frame, so a hub can re-author a
+//!             forwarded fragment for transport authentication and still show
+//!             the original sharer
+//! bytes 45..  fragment data
 //! ```
 //!
 //! Reassembly is deliberately lossy: a missing fragment drops the frame, and
@@ -35,8 +38,8 @@ use crate::packet::{MediaKind, MediaPacket};
 /// The fragment format version carried in the payload.
 pub const VIDEO_FRAGMENT_VERSION: u8 = 1;
 
-/// Version/flags byte, frame id, index, count and dimensions.
-pub const VIDEO_FRAGMENT_HEADER_LEN: usize = 13;
+/// Version/flags byte, frame id, index, count, dimensions and origin author.
+pub const VIDEO_FRAGMENT_HEADER_LEN: usize = 13 + 32;
 
 /// The largest data chunk that fits in one sealed media packet.
 pub const MAX_VIDEO_FRAGMENT_BYTES: usize = MAX_MEDIA_PLAINTEXT_BYTES - VIDEO_FRAGMENT_HEADER_LEN;
@@ -44,6 +47,11 @@ pub const MAX_VIDEO_FRAGMENT_BYTES: usize = MAX_MEDIA_PLAINTEXT_BYTES - VIDEO_FR
 /// The largest access unit this layer accepts. Larger units are rejected
 /// rather than buffered, so a hostile or broken sender cannot exhaust memory.
 pub const MAX_VIDEO_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// The largest width or height this layer accepts from the wire. It matches
+/// the video pipeline's dimension cap, so a fragment cannot make a frontend
+/// allocate an enormous frame buffer.
+pub const MAX_VIDEO_DIMENSION: u16 = 8192;
 
 /// How many incomplete frames one reassembler holds by default.
 pub const DEFAULT_MAX_PARTIAL_FRAMES: usize = 16;
@@ -73,6 +81,7 @@ pub fn fragment_video(
     kind: MediaKind,
     call_id: CallId,
     author: AuthorId,
+    origin: AuthorId,
     frame_id: u32,
     timestamp_ms: u64,
     width: u16,
@@ -89,9 +98,9 @@ pub fn fragment_video(
     if payload.is_empty() {
         return Err(MediaError::Malformed("empty video frame".to_string()));
     }
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > MAX_VIDEO_DIMENSION || height > MAX_VIDEO_DIMENSION {
         return Err(MediaError::Malformed(
-            "video frame has no dimensions".to_string(),
+            "video frame has no usable dimensions".to_string(),
         ));
     }
     if payload.len() > MAX_VIDEO_FRAME_BYTES {
@@ -105,7 +114,9 @@ pub fn fragment_video(
         let index = u16::try_from(index)
             .map_err(|_| MediaError::Malformed("too many video fragments".to_string()))?;
         let mut fragment = Vec::with_capacity(VIDEO_FRAGMENT_HEADER_LEN + chunk.len());
-        fragment.extend_from_slice(&header(keyframe, frame_id, index, count, width, height));
+        fragment.extend_from_slice(&header(
+            keyframe, frame_id, index, count, width, height, origin,
+        ));
         fragment.extend_from_slice(chunk);
         packets.push(MediaPacket::new(
             kind,
@@ -170,14 +181,18 @@ impl VideoReassembler {
         let count = u16::from_le_bytes([payload[7], payload[8]]);
         let width = u16::from_le_bytes([payload[9], payload[10]]);
         let height = u16::from_le_bytes([payload[11], payload[12]]);
+        let mut origin = [0u8; 32];
+        origin.copy_from_slice(&payload[13..45]);
+        let origin = AuthorId(origin);
         if count == 0 || index >= count {
             return Err(MediaError::Malformed(
                 "video fragment range is invalid".to_string(),
             ));
         }
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || width > MAX_VIDEO_DIMENSION || height > MAX_VIDEO_DIMENSION
+        {
             return Err(MediaError::Malformed(
-                "video frame has no dimensions".to_string(),
+                "video frame has no usable dimensions".to_string(),
             ));
         }
         if usize::from(count) > MAX_VIDEO_FRAME_BYTES / MAX_VIDEO_FRAGMENT_BYTES + 1 {
@@ -187,12 +202,13 @@ impl VideoReassembler {
         }
 
         let key = FrameKey {
-            author: packet.author,
+            author: origin,
             kind: kind_tag(packet.kind),
             frame_id,
         };
         self.evict(now);
         let partial = self.frames.entry(key).or_insert_with(|| PartialFrame {
+            origin,
             timestamp_ms: packet.timestamp_ms,
             width,
             height,
@@ -200,7 +216,7 @@ impl VideoReassembler {
             count,
             parts: vec![None; usize::from(count)],
             received: 0,
-            first_seen: now,
+            last_seen: now,
         });
         if partial.count != count
             || partial.timestamp_ms != packet.timestamp_ms
@@ -218,6 +234,7 @@ impl VideoReassembler {
         }
         partial.parts[usize::from(index)] = Some(payload[VIDEO_FRAGMENT_HEADER_LEN..].to_vec());
         partial.received = partial.received.saturating_add(1);
+        partial.last_seen = now;
         if partial.received < partial.count {
             return Ok(None);
         }
@@ -236,7 +253,7 @@ impl VideoReassembler {
         Ok(Some(VideoUnit {
             kind: packet.kind,
             call_id: packet.call_id,
-            author: packet.author,
+            author: partial.origin,
             timestamp_ms: partial.timestamp_ms,
             width: u32::from(partial.width),
             height: u32::from(partial.height),
@@ -253,12 +270,12 @@ impl VideoReassembler {
     fn evict(&mut self, now: Instant) {
         let timeout = self.timeout;
         self.frames
-            .retain(|_, frame| now.saturating_duration_since(frame.first_seen) < timeout);
+            .retain(|_, frame| now.saturating_duration_since(frame.last_seen) < timeout);
         while self.frames.len() >= self.max_frames {
             let oldest = self
                 .frames
                 .iter()
-                .min_by_key(|(_, frame)| frame.first_seen)
+                .min_by_key(|(_, frame)| frame.last_seen)
                 .map(|(key, _)| *key);
             match oldest {
                 Some(key) => {
@@ -278,6 +295,7 @@ struct FrameKey {
 }
 
 struct PartialFrame {
+    origin: AuthorId,
     timestamp_ms: u64,
     width: u16,
     height: u16,
@@ -285,7 +303,9 @@ struct PartialFrame {
     count: u16,
     parts: Vec<Option<Vec<u8>>>,
     received: u16,
-    first_seen: Instant,
+    /// Refreshed by every accepted fragment, so a large frame is not evicted
+    /// merely because its first fragment arrived long ago.
+    last_seen: Instant,
 }
 
 fn is_video(kind: MediaKind) -> bool {
@@ -307,6 +327,7 @@ fn header(
     count: u16,
     width: u16,
     height: u16,
+    origin: AuthorId,
 ) -> [u8; VIDEO_FRAGMENT_HEADER_LEN] {
     let mut header = [0u8; VIDEO_FRAGMENT_HEADER_LEN];
     header[0] = (VIDEO_FRAGMENT_VERSION << 4) | u8::from(keyframe);
@@ -315,6 +336,7 @@ fn header(
     header[7..9].copy_from_slice(&count.to_le_bytes());
     header[9..11].copy_from_slice(&width.to_le_bytes());
     header[11..13].copy_from_slice(&height.to_le_bytes());
+    header[13..45].copy_from_slice(origin.as_bytes());
     header
 }
 
@@ -341,6 +363,7 @@ mod tests {
         fragment_video(
             MediaKind::Video,
             call(),
+            author(author_byte),
             author(author_byte),
             42,
             1_700_000_000_000,
@@ -374,6 +397,37 @@ mod tests {
         assert_eq!(unit.kind, MediaKind::Video);
         assert_eq!(unit.author, author(1));
         assert_eq!(reassembler.pending(), 0);
+    }
+
+    #[test]
+    fn a_forwarded_frame_keeps_its_origin() {
+        let payload = vec![7u8; MAX_VIDEO_FRAGMENT_BYTES + 1];
+        let mut seq = 1;
+        let packets = fragment_video(
+            MediaKind::Video,
+            call(),
+            author(9),
+            author(1),
+            5,
+            0,
+            640,
+            480,
+            true,
+            &payload,
+            &mut seq,
+        )
+        .expect("fragments");
+        let mut reassembler = VideoReassembler::default();
+        let now = Instant::now();
+        let mut unit = None;
+        for packet in &packets {
+            unit = reassembler.push(packet, now).expect("push").or(unit);
+        }
+        assert_eq!(
+            unit.expect("unit").author,
+            author(1),
+            "a hub re-authored the packet and lost the original sharer"
+        );
     }
 
     #[test]
@@ -431,6 +485,7 @@ mod tests {
             MediaKind::Video,
             call(),
             author(1),
+            author(1),
             1,
             0,
             640,
@@ -449,6 +504,7 @@ mod tests {
         let error = fragment_video(
             MediaKind::Audio,
             call(),
+            author(1),
             author(1),
             1,
             0,

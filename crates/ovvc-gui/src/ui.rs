@@ -1625,11 +1625,15 @@ fn draw_video_previews(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palet
                 [preview.width as usize, preview.height as usize],
                 latest,
             );
-            preview.texture = Some(ui.ctx().load_texture(
-                format!("ovvc-video-{}-{:?}", key.0.short(), key.1),
-                image,
-                egui::TextureOptions::LINEAR,
-            ));
+            if let Some(texture) = &mut preview.texture {
+                texture.set(image, egui::TextureOptions::LINEAR);
+            } else {
+                preview.texture = Some(ui.ctx().load_texture(
+                    format!("ovvc-video-{}-{:?}", key.0.short(), key.1),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
             preview.texture_version = preview.version;
         }
         let texture = preview.texture.clone();

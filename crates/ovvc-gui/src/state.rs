@@ -521,7 +521,10 @@ impl WizardCommune {
 /// One decoded camera or screen stream for the call this window is in.
 #[derive(Default)]
 pub struct VideoPreview {
-    decoder: Option<VideoDecoder>,
+    /// Encoded units for the decoder thread. Dropping it stops that thread.
+    units: Option<std::sync::mpsc::SyncSender<EncodedUnit>>,
+    /// Decoded frames and errors from the decoder thread.
+    decoded: Option<std::sync::mpsc::Receiver<DecodeMessage>>,
     pub width: u32,
     pub height: u32,
     /// The latest decoded RGBA frame, uploaded by the UI on the next draw.
@@ -536,6 +539,17 @@ pub struct VideoPreview {
     pub error: Option<String>,
 }
 
+struct DecodedFrame {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
+enum DecodeMessage {
+    Frame(DecodedFrame),
+    Error(String),
+}
+
 impl std::fmt::Debug for VideoPreview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VideoPreview")
@@ -548,7 +562,77 @@ impl std::fmt::Debug for VideoPreview {
 }
 
 impl VideoPreview {
-    fn apply_decoded(&mut self, frame: ovvc_video::VideoFrame) {
+    /// Start the decoder on its own thread so the UI never blocks on FFmpeg.
+    fn start_worker(&mut self, width: u32, height: u32) {
+        let (unit_tx, unit_rx) = std::sync::mpsc::sync_channel::<EncodedUnit>(8);
+        let (message_tx, message_rx) = std::sync::mpsc::sync_channel::<DecodeMessage>(2);
+        let settings = DecoderSettings {
+            width,
+            height,
+            frame_rate_num: 30,
+            frame_rate_den: 1,
+            pixel_format: DecoderPixelFormat::Rgba,
+            queue_depth: 4,
+        };
+        let spawned = std::thread::Builder::new()
+            .name("ovvc-gui-video-decode".to_string())
+            .spawn(move || {
+                let mut decoder = match VideoDecoder::new(settings) {
+                    Ok(decoder) => decoder,
+                    Err(error) => {
+                        let _ = message_tx.try_send(DecodeMessage::Error(error.to_string()));
+                        return;
+                    }
+                };
+                for unit in unit_rx {
+                    match decoder.push(unit) {
+                        Ok(frames) => {
+                            let Some(frame) = frames.into_iter().last() else {
+                                continue;
+                            };
+                            let message = DecodeMessage::Frame(DecodedFrame {
+                                width: frame.width,
+                                height: frame.height,
+                                data: frame.data,
+                            });
+                            match message_tx.try_send(message) {
+                                Ok(()) => {}
+                                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                            }
+                        }
+                        Err(error) => {
+                            let _ = message_tx.try_send(DecodeMessage::Error(error.to_string()));
+                            return;
+                        }
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.units = Some(unit_tx);
+                self.decoded = Some(message_rx);
+                self.width = width;
+                self.height = height;
+                self.error = None;
+            }
+            Err(error) => {
+                self.error = Some(format!("could not start the video decoder thread: {error}"));
+            }
+        }
+    }
+
+    fn stop_worker(&mut self) {
+        self.units = None;
+        self.decoded = None;
+        self.latest = None;
+        #[cfg(feature = "ui")]
+        {
+            self.texture = None;
+        }
+    }
+
+    fn apply_decoded(&mut self, frame: DecodedFrame) {
         self.width = frame.width;
         self.height = frame.height;
         self.latest = Some(frame.data);
@@ -643,6 +727,19 @@ impl VoiceUi {
         }
     }
 
+    /// Drop previews for members who left or stopped sharing.
+    pub fn prune_videos(&mut self, snapshot: &VoiceSnapshot) {
+        self.videos.retain(|(author, source), _| {
+            snapshot.members.iter().any(|member| {
+                member.author == *author
+                    && match source {
+                        VideoSourceKind::Camera => member.state.video,
+                        VideoSourceKind::Screen => member.state.screen_share,
+                    }
+            })
+        });
+    }
+
     /// Feed one complete encoded frame to its decoder.
     ///
     /// A decoder starts only on a keyframe, so joining a stream in the middle
@@ -660,57 +757,48 @@ impl VoiceUi {
         payload: Vec<u8>,
     ) {
         let preview = self.videos.entry((author, source)).or_default();
-        if preview.decoder.is_none() {
+        if preview.units.is_none() {
             if !keyframe {
                 return;
             }
-            match VideoDecoder::new(DecoderSettings {
-                width,
-                height,
-                frame_rate_num: 30,
-                frame_rate_den: 1,
-                pixel_format: DecoderPixelFormat::Rgba,
-                queue_depth: 4,
-            }) {
-                Ok(decoder) => {
-                    preview.decoder = Some(decoder);
-                    preview.width = width;
-                    preview.height = height;
-                    preview.error = None;
-                }
-                Err(error) => {
-                    preview.error = Some(error.to_string());
-                    return;
-                }
-            }
+            preview.start_worker(width, height);
         } else if preview.width != width || preview.height != height {
-            preview.decoder = None;
-            preview.width = width;
-            preview.height = height;
-            preview.latest = None;
-            #[cfg(feature = "ui")]
-            {
-                preview.texture = None;
-            }
+            // A new resolution needs a new decoder; wait for its next keyframe.
+            preview.stop_worker();
             return;
         }
-        let unit = EncodedUnit {
-            timestamp_us: timestamp_ms.saturating_mul(1000),
-            keyframe,
-            payload,
-        };
-        let decoded = preview.decoder.as_mut().map(|decoder| decoder.push(unit));
-        match decoded {
-            Some(Ok(frames)) => {
-                for frame in frames {
-                    preview.apply_decoded(frame);
+        if let Some(units) = &preview.units {
+            let unit = EncodedUnit {
+                timestamp_us: timestamp_ms.saturating_mul(1000),
+                keyframe,
+                payload,
+            };
+            match units.try_send(unit) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    // The decoder is behind. A display-only stream can drop a
+                    // unit and let the next keyframe repair the picture.
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    preview.error = Some("the video decoder stopped".to_string());
+                    preview.units = None;
                 }
             }
-            Some(Err(error)) => {
-                preview.error = Some(error.to_string());
-                preview.decoder = None;
+        }
+        let mut messages = Vec::new();
+        if let Some(decoded) = &preview.decoded {
+            while let Ok(message) = decoded.try_recv() {
+                messages.push(message);
             }
-            None => {}
+        }
+        for message in messages {
+            match message {
+                DecodeMessage::Frame(frame) => preview.apply_decoded(frame),
+                DecodeMessage::Error(error) => {
+                    preview.error = Some(error);
+                    preview.stop_worker();
+                }
+            }
         }
     }
 }
@@ -1848,6 +1936,9 @@ impl AppState {
                     }
                 }
             }
+            (RequestTag::Video { on: true, .. }, Reply::Unit) => {
+                self.voice.error = None;
+            }
             _ => {}
         }
     }
@@ -2140,6 +2231,7 @@ impl AppState {
                                     .iter()
                                     .any(|member| member.author == author)
                             });
+                            self.voice.prune_videos(&snapshot);
                             self.voice.snapshots.insert(channel_id, snapshot);
                             // The daemon timed this member out or another
                             // frontend left the call for us. Either way this
@@ -2752,6 +2844,8 @@ fn is_voice_media_error(message: &str) -> bool {
         || message.contains("decrypt")
         || message.starts_with("peer ")
         || message.starts_with("candidate from ")
+        || message.starts_with("Camera stopped:")
+        || message.starts_with("Screen stopped:")
         || (message.starts_with("dropped ") && message.contains("RTP packets"))
 }
 

@@ -13,6 +13,11 @@ use ovvc_ipc::{DaemonClient, Endpoint, Op, Reply};
 
 use crate::state::{Message, RequestTag, StagedAttachment};
 
+/// How many messages may wait for the UI. A stalled window applies
+/// backpressure to the daemon rather than growing a video-sized inbox without
+/// bound.
+const INBOX_CAPACITY: usize = 512;
+
 enum Command {
     Call {
         op: Op,
@@ -38,7 +43,7 @@ enum Command {
 
 pub struct Bridge {
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
-    inbox: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    inbox: tokio::sync::mpsc::Receiver<Message>,
 }
 
 impl Bridge {
@@ -60,7 +65,7 @@ impl Bridge {
     ) -> Self {
         let endpoint = endpoint.into();
         let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (message_tx, inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (message_tx, inbox) = tokio::sync::mpsc::channel(INBOX_CAPACITY);
         let spawned = std::thread::Builder::new()
             .name("ovvc-gui-bridge".to_string())
             .spawn(move || {
@@ -70,7 +75,7 @@ impl Bridge {
                 {
                     Ok(runtime) => runtime,
                     Err(error) => {
-                        let _ = message_tx.send(Message::BridgeError(format!(
+                        let _ = message_tx.try_send(Message::BridgeError(format!(
                             "could not start the daemon client runtime: {error}"
                         )));
                         ctx.request_repaint();
@@ -144,7 +149,7 @@ async fn supervisor(
     endpoint: Endpoint,
     cache_dir: PathBuf,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
-    messages: tokio::sync::mpsc::UnboundedSender<Message>,
+    messages: tokio::sync::mpsc::Sender<Message>,
     ctx: egui::Context,
 ) {
     let client = Arc::new(DaemonClient::new(endpoint));
@@ -166,11 +171,13 @@ async fn supervisor(
                     match command {
                         Command::Call { op, tag } => {
                             let result = client.call(op).await;
-                            let _ = messages.send(Message::Reply { tag, result });
+                            let _ = messages.send(Message::Reply { tag, result }).await;
                         }
                         Command::StageAttachment { path } => {
                             let result = stage_attachment(path.clone()).await;
-                            let _ = messages.send(Message::AttachmentStaged { path, result });
+                            let _ = messages
+                                .send(Message::AttachmentStaged { path, result })
+                                .await;
                         }
                         Command::SendRich {
                             send_id,
@@ -191,10 +198,12 @@ async fn supervisor(
                                 attachments,
                             )
                             .await;
-                            let _ = messages.send(Message::Reply {
-                                tag: RequestTag::SendRichMessage(send_id),
-                                result,
-                            });
+                            let _ = messages
+                                .send(Message::Reply {
+                                    tag: RequestTag::SendRichMessage(send_id),
+                                    result,
+                                })
+                                .await;
                         }
                         Command::SaveAttachment {
                             guild_id,
@@ -203,7 +212,9 @@ async fn supervisor(
                             let name = attachment.name.clone();
                             let result =
                                 save_attachment(&client, &cache_dir, guild_id, attachment).await;
-                            let _ = messages.send(Message::AttachmentSaved { name, result });
+                            let _ = messages
+                                .send(Message::AttachmentSaved { name, result })
+                                .await;
                         }
                     }
                     ctx.request_repaint();
@@ -212,21 +223,21 @@ async fn supervisor(
             event = events.recv() => {
                 match event {
                     Ok(event) => {
-                        let _ = messages.send(Message::Event(event));
+                        let _ = messages.send(Message::Event(event)).await;
                         ctx.request_repaint();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         // Events were dropped, so the view cannot trust its
                         // incremental state. Ask the application to request the
                         // guild's history and control snapshot again.
-                        let _ = messages.send(Message::Resync);
+                        let _ = messages.send(Message::Resync).await;
                         ctx.request_repaint();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
             _ = ticker.tick() => {
-                let _ = messages.send(Message::DaemonState(client.state()));
+                let _ = messages.send(Message::DaemonState(client.state())).await;
                 ctx.request_repaint();
             }
         }
