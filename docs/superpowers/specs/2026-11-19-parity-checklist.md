@@ -60,6 +60,10 @@ Owners:
 
 ## Main chat, 10
 
+Task 8 first pass landed: `[dms]`, the status peer count and local author, the
+`[>] send` label with an accessible name, and the local presence mark. Still
+open: the compact find field and the guild tab and sidebar rows.
+
 - Top bar: add `[dms]` at the right and make `find:` compact beside it. The
   current bar has a wide find field and no `[dms]`.
 - Sidebar: the commune has no DM section. Add the design's categories,
@@ -85,10 +89,10 @@ Owners:
 - The header is `ovvc // dms`, the transcript header names the peer and
   presence, and the profile panel shows presence and media.
 - The board's separate-window recommendation is the chosen behaviour.
-- The design's DM composer, search, call and status bar are not in the window
-  shell yet. Task 8 adds them with the DM send routing. Until then, opening a
-  DM from a profile still selects it in the commune so the existing composer
-  keeps DMs sendable.
+- Task 8 added the DM composer, send routing and status bar. The design's
+  search and call controls are still open: search needs a DM-specific query and
+  call needs a verified one-to-one voice path on a DM channel. Opening a DM
+  from a profile still selects it in the commune as a transitional path.
 
 ## Voice, 12 and 18
 

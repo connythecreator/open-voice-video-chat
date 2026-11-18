@@ -2302,6 +2302,51 @@ fn the_plugins_tab_is_present_with_the_feature() {
 }
 
 #[test]
+fn the_main_chat_matches_the_design() {
+    let texts = parity_visible_texts(populated_state());
+    for expected in ["[dms]", "find:", "1 peer", "@Conleth", "[>] send"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the main chat is missing {expected:?}: {texts:?}"
+        );
+    }
+    assert!(
+        texts.iter().filter(|text| *text == "*").count() >= 2,
+        "the online members do not carry the design's presence mark: {texts:?}"
+    );
+
+    let expert = parity_visible_texts(expert_state());
+    for expected in ["connection", "trust signed", "transport"] {
+        assert!(
+            expert.iter().any(|text| text.contains(expected)),
+            "the expert main chat is missing {expected:?}: {expert:?}"
+        );
+    }
+}
+
+#[test]
+fn the_main_chat_renders_at_every_size() {
+    let ctx = context();
+    let mut state = populated_state();
+    for size in SIZES {
+        render(&ctx, &mut state, size);
+    }
+}
+
+#[test]
+fn the_dm_window_has_its_composer_and_status_bar() {
+    let mut harness = dm_harness(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in ["[>] send", "net:online", "dms", "@Conleth"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the DM window is missing {expected:?}: {texts:?}"
+        );
+    }
+}
+
+#[test]
 fn the_commune_has_a_dms_entry_and_no_dm_rows() {
     let peer = other().author_id();
     let dm_guild = GuildMeta {

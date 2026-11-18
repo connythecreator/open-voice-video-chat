@@ -497,7 +497,7 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                     separator(ui, t);
                     ui.label(RichText::new("! daemon").size(11.0).color(t.red));
                 }
-                if facts.online && visible(DetailItem::Connection, state.detail_level) {
+                if facts.online {
                     separator(ui, t);
                     ui.label(RichText::new(facts.peer_label()).size(11.0).color(t.muted));
                 }
@@ -527,6 +527,15 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                 } else {
                     ui.label(RichText::new("channel:-").size(11.0).color(t.faint));
                 }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(identity) = state.identity {
+                        ui.label(
+                            RichText::new(format!("@{}", state.display_name(identity)))
+                                .size(11.0)
+                                .color(t.muted),
+                        );
+                    }
+                });
             });
         });
 }

@@ -192,6 +192,12 @@ pub fn bordered_button(ui: &mut Ui, label: &str, t: &Palette, tone: Tone) -> Res
         .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(galley.size().x + 20.0, 28.0), Sense::click());
+    // A painted control still needs an accessible name, otherwise the button is
+    // invisible to assistive technology and to the accessibility assertions.
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_role(egui::accesskit::Role::Button);
+        builder.set_label(label.to_string());
+    });
     if ui.is_rect_visible(rect) {
         let (border, foreground) = tone.colors(t);
         let (fill, border, foreground) = if response.is_pointer_button_down_on() {

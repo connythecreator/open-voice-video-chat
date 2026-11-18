@@ -46,6 +46,113 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         });
     });
 
+    egui::Panel::bottom("dm-status")
+        .exact_size(20.0)
+        .frame(
+            egui::Frame::new()
+                .fill(t.panel)
+                .stroke(egui::Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(8, 1)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.label(
+                    egui::RichText::new(if state.connected {
+                        "net:online"
+                    } else {
+                        "net:offline"
+                    })
+                    .size(10.0)
+                    .color(if state.connected { t.green } else { t.red }),
+                );
+                ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
+                let peers = state.online_peers();
+                ui.label(
+                    egui::RichText::new(if peers == 1 {
+                        "1 peer".to_string()
+                    } else {
+                        format!("{peers} peers")
+                    })
+                    .size(10.0)
+                    .color(t.muted),
+                );
+                ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
+                ui.label(egui::RichText::new("dms").size(10.0).color(t.muted));
+                if let Some(conversation) = &selected {
+                    ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
+                    ui.label(
+                        egui::RichText::new(&conversation.peer.display_name)
+                            .size(10.0)
+                            .color(t.muted),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(identity) = state.identity {
+                        ui.label(
+                            egui::RichText::new(format!("@{}", state.display_name(identity)))
+                                .size(10.0)
+                                .color(t.muted),
+                        );
+                    }
+                });
+            });
+        });
+
+    egui::Panel::bottom("dm-composer")
+        .exact_size(66.0)
+        .frame(
+            egui::Frame::new()
+                .fill(t.panel)
+                .stroke(egui::Stroke::new(1.0, t.border))
+                .inner_margin(egui::Margin::symmetric(8, 4)),
+        )
+        .show(ui, |ui| {
+            let mut send = false;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(">").size(12.0).color(t.accent));
+                let response = ui.add_sized(
+                    [(ui.available_width() - 96.0).max(120.0), 26.0],
+                    egui::TextEdit::singleline(&mut state.dm.composer)
+                        .hint_text("message")
+                        .desired_width(f32::INFINITY),
+                );
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    send = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("[>] send")
+                                .size(12.0)
+                                .color(t.select_fg),
+                        )
+                        .fill(t.accent),
+                    )
+                    .clicked()
+                {
+                    send = true;
+                }
+            });
+            ui.label(
+                egui::RichText::new("enter: send  shift+enter: newline")
+                    .size(9.0)
+                    .color(t.faint),
+            );
+            if send
+                && let (Some(guild_id), Some(channel_id)) = (state.dm.selected, state.dm.channel)
+            {
+                let body = state.dm.composer.trim().to_string();
+                if !body.is_empty() {
+                    actions.push(Action::SendDmMessage {
+                        guild_id,
+                        channel_id,
+                        body,
+                    });
+                    state.dm.composer.clear();
+                }
+            }
+        });
+
     egui::Panel::left("dm-conversations")
         .exact_size(220.0)
         .resizable(false)

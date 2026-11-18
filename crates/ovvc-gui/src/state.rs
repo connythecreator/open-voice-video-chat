@@ -109,6 +109,8 @@ pub enum RequestTag {
         channel_id: ChannelId,
         cursor: Option<SyncCursor>,
     },
+    /// A message posted from the DM window.
+    DmSend,
     SetPresence,
     NotificationSettings,
     SetNotificationSettings,
@@ -320,6 +322,12 @@ pub enum Action {
     /// Open or reopen a direct conversation from the DM window.
     OpenDmConversation {
         peer: AuthorId,
+    },
+    /// Send a message from the DM window's composer.
+    SendDmMessage {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        body: String,
     },
     CreateInvite {
         guild_id: GuildId,
@@ -884,6 +892,11 @@ pub struct DmWindowState {
     pub stale: bool,
     /// A history request is in flight for the selected conversation.
     pub history_loading: bool,
+    /// The message being composed in the DM window.
+    pub composer: String,
+    /// The selected conversation's event window, so edits and reactions fold
+    /// the same way they do in a channel.
+    pub events: Vec<SignedEvent>,
 }
 
 impl DmWindowState {
@@ -905,6 +918,8 @@ impl DmWindowState {
         self.selected = Some(guild_id);
         self.channel = None;
         self.messages.clear();
+        self.events.clear();
+        self.composer.clear();
         self.loaded_channel = None;
         self.history_loading = false;
     }
@@ -1510,6 +1525,9 @@ impl AppState {
     }
 
     pub fn presence_for(&self, author: AuthorId) -> PresenceStatus {
+        if self.identity == Some(author) {
+            return self.own_presence;
+        }
         if let Some(status) = self.presence.get(&author) {
             return *status;
         }
@@ -1791,6 +1809,7 @@ impl AppState {
                     }
                 }
             }
+            (RequestTag::DmSend, Reply::Event(event)) => self.push_dm_event(event),
             (RequestTag::SendRichMessage(send_id), Reply::Event(_)) => {
                 // The daemon accepted that message, so the files it carried can
                 // leave the composer. Only this send's entries go, and only if
@@ -2053,7 +2072,8 @@ impl AppState {
                     && self.dm.selected == Some(guild_id)
                     && self.dm.channel == Some(channel_id)
                 {
-                    self.dm.messages = fold_messages(&page.events);
+                    self.dm.events = page.events;
+                    self.dm.messages = fold_messages(&self.dm.events);
                     self.dm.loaded_channel = Some(channel_id);
                     self.dm.history_loading = false;
                 }
@@ -2322,7 +2342,12 @@ impl AppState {
                 guild_id,
                 event,
                 local,
-            } => self.apply_signed_event(guild_id, event, local),
+            } => {
+                if self.dm.open && self.dm.selected == Some(guild_id) {
+                    self.push_dm_event(event.clone());
+                }
+                self.apply_signed_event(guild_id, event, local);
+            }
             DaemonEvent::Presence {
                 guild_id,
                 author,
@@ -2542,6 +2567,26 @@ impl AppState {
             // variant this build does not understand.
             _ => {}
         }
+    }
+
+    /// Fold one DM event into the DM window's own transcript.
+    fn push_dm_event(&mut self, event: SignedEvent) {
+        let Ok(id) = event.id() else {
+            return;
+        };
+        if self
+            .dm
+            .events
+            .iter()
+            .any(|existing| existing.id().ok() == Some(id))
+        {
+            return;
+        }
+        if self.dm.events.len() >= 2_000 {
+            self.dm.events.remove(0);
+        }
+        self.dm.events.push(event);
+        self.dm.messages = fold_messages(&self.dm.events);
     }
 
     fn apply_signed_event(&mut self, guild_id: GuildId, event: SignedEvent, local: bool) {
@@ -4902,6 +4947,37 @@ mod tests {
 
         assert!(!state.dm.open);
         assert!(state.dm.messages.is_empty());
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].body, "commune");
+    }
+
+    #[test]
+    fn a_dm_send_reply_lands_in_the_dm_transcript() {
+        let dm_guild = GuildId([2; 32]);
+        let dm_channel = ChannelId([3; 16]);
+        let mut state = AppState::new();
+        state.dm.open_window();
+        state.dm.select(dm_guild);
+        state.dm.channel = Some(dm_channel);
+        state.messages = fold_messages(&[message_event(
+            GuildId([1; 32]),
+            ChannelId([2; 16]),
+            "commune",
+            1,
+        )]);
+
+        state.apply_reply(
+            RequestTag::DmSend,
+            Ok(Reply::Event(message_event(
+                dm_guild,
+                dm_channel,
+                "hello from the dm window",
+                1,
+            ))),
+        );
+
+        assert_eq!(state.dm.messages.len(), 1);
+        assert_eq!(state.dm.messages[0].body, "hello from the dm window");
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].body, "commune");
     }

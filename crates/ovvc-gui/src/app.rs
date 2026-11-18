@@ -1738,6 +1738,23 @@ impl App {
                     }
                 }
             }
+            Action::SendDmMessage {
+                guild_id,
+                channel_id,
+                body,
+            } => {
+                let body = body.trim().to_string();
+                if !body.is_empty() {
+                    self.bridge.send(
+                        Op::PostMessage {
+                            guild_id,
+                            channel_id,
+                            body,
+                        },
+                        RequestTag::DmSend,
+                    );
+                }
+            }
             Action::CreateInvite { guild_id } => {
                 let addresses = self.state.invite_addresses();
                 if addresses.is_empty() {
