@@ -669,7 +669,7 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
             client.set_display_name(guild.id, &name)?;
             outln!("display name set to {}", safe(&name));
             if touched {
-                client.set_profile(guild.id, &about, &pronouns, &links)?;
+                client.set_profile(guild.id, &about, &pronouns, &links, None)?;
                 outln!(
                     "profile updated: about {} byte(s), pronouns {}, {} link(s)",
                     about.len(),
@@ -3536,6 +3536,7 @@ mod tests {
             about: "first\nsecond".to_string(),
             pronouns: "she/her".to_string(),
             links: vec!["https://example.com".to_string()],
+            avatar: None,
             joined_at: 0,
             updated_at: 10,
             message_count: 3,

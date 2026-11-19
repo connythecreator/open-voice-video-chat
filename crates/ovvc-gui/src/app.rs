@@ -1701,6 +1701,7 @@ impl App {
                         about,
                         pronouns,
                         links,
+                        avatar: None,
                     },
                     RequestTag::SetProfile,
                 );

@@ -4118,6 +4118,7 @@ mod tests {
             about: "about text".to_string(),
             pronouns: "they/them".to_string(),
             links: vec!["https://example.com".to_string()],
+            avatar: None,
             joined_at: 1_700_000_000,
             updated_at: 1_700_000_100,
             message_count: 12,

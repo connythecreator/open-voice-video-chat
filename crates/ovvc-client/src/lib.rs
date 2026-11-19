@@ -701,10 +701,16 @@ impl Client {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
     ) -> Result<SignedEvent> {
-        let event =
-            self.store()
-                .set_profile(guild_id, &self.runtime.identity, about, pronouns, links)?;
+        let event = self.store().set_profile(
+            guild_id,
+            &self.runtime.identity,
+            about,
+            pronouns,
+            links,
+            avatar,
+        )?;
         self.publish(guild_id, event.clone());
         Ok(event)
     }

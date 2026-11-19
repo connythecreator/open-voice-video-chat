@@ -5,7 +5,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::attachment::Attachment;
+use crate::attachment::{Attachment, AttachmentId};
 use crate::error::{CoreError, Result};
 
 pub const EVENT_VERSION: u8 = 2;
@@ -311,6 +311,17 @@ pub enum EventKind {
         about: String,
         pronouns: String,
         links: Vec<String>,
+    },
+    /// The same profile update with an image avatar.
+    ///
+    /// The avatar is a content hash in the guild's blob store. The old tag is
+    /// still written when there is no avatar, so a peer that predates this tag
+    /// keeps reading bio, pronouns and links and ignores the avatar.
+    MemberProfileUpdatedV2 {
+        about: String,
+        pronouns: String,
+        links: Vec<String>,
+        avatar: AttachmentId,
     },
     /// Announces that its author opened a direct-message guild with `peer`.
     ///
@@ -785,6 +796,12 @@ event_kind_table! {
         links: Vec<String>
     } = 17,
     DirectMessageOpened { peer: AuthorId, dm: GuildId } = 18,
+    MemberProfileUpdatedV2 {
+        about: String,
+        pronouns: String,
+        links: Vec<String>,
+        avatar: AttachmentId
+    } = 19,
 }
 
 impl EventBody {
@@ -895,6 +912,8 @@ pub struct MemberProfile {
     pub about: String,
     pub pronouns: String,
     pub links: Vec<String>,
+    /// The image blob for the newest V2 profile, or `None` for the identicon.
+    pub avatar: Option<AttachmentId>,
     pub joined_at: u64,
     /// When the winning profile event was written, or `0` if the member has
     /// never published one.
@@ -1065,6 +1084,15 @@ mod tests {
                 EventKind::DirectMessageOpened {
                     peer,
                     dm: GuildId([14u8; 32]),
+                },
+            ),
+            (
+                "MemberProfileUpdatedV2",
+                EventKind::MemberProfileUpdatedV2 {
+                    about: "builds".to_string(),
+                    pronouns: "they".to_string(),
+                    links: vec!["https://example.com".to_string()],
+                    avatar: AttachmentId([9u8; 32]),
                 },
             ),
         ]

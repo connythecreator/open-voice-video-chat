@@ -595,6 +595,7 @@ fn profiles_are_published_and_resolved_through_the_facade() {
             "peer-to-peer chat",
             "she/her",
             &["https://example.com".to_string()],
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -619,7 +620,11 @@ fn profiles_are_published_and_resolved_through_the_facade() {
         "only a member has a profile row"
     );
     let too_long = "x".repeat(ovvc_client::MAX_PROFILE_ABOUT_BYTES + 1);
-    assert!(client.set_profile(guild.id, &too_long, "", &[]).is_err());
+    assert!(
+        client
+            .set_profile(guild.id, &too_long, "", &[], None)
+            .is_err()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -630,7 +635,7 @@ async fn profile_updates_are_echoed_on_the_event_stream() {
     let mut events = client.subscribe();
 
     let update = client
-        .set_profile(guild.id, "echoed", "they/them", &[])
+        .set_profile(guild.id, "echoed", "they/them", &[], None)
         .unwrap();
     let echoed = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
         .await

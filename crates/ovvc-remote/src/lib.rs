@@ -188,6 +188,7 @@ pub trait Frontend: Send + Sync + 'static {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
     ) -> ClientResult<SignedEvent>;
     /// One member's profile plus the counts derived from the guild log.
     fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> ClientResult<MemberProfile>;
@@ -522,8 +523,9 @@ impl Frontend for RemoteClient {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
     ) -> ClientResult<SignedEvent> {
-        RemoteClient::set_profile(self, guild_id, about, pronouns, links)
+        RemoteClient::set_profile(self, guild_id, about, pronouns, links, avatar)
     }
 
     fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> ClientResult<MemberProfile> {
@@ -990,8 +992,9 @@ impl Frontend for Client {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
     ) -> ClientResult<SignedEvent> {
-        Client::set_profile(self, guild_id, about, pronouns, links)
+        Client::set_profile(self, guild_id, about, pronouns, links, avatar)
     }
 
     fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> ClientResult<MemberProfile> {
@@ -1876,12 +1879,14 @@ impl RemoteClient {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
     ) -> ClientResult<SignedEvent> {
         match self.call(Op::SetProfile {
             guild_id,
             about: about.to_string(),
             pronouns: pronouns.to_string(),
             links: links.to_vec(),
+            avatar,
         })? {
             Reply::Event(event) => Ok(event),
             other => Err(unexpected(other)),

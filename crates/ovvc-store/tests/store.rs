@@ -5,7 +5,7 @@ use std::io::Write;
 use ovvc_core::error::CoreError;
 use ovvc_core::model::now_unix;
 use ovvc_core::{
-    ChannelId, ChannelKind, EventBody, EventId, EventKind, GuildId, Identity,
+    AttachmentId, ChannelId, ChannelKind, EventBody, EventId, EventKind, GuildId, Identity,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS, SignedEvent, Storage, SyncCursor, direct_guild_id,
 };
 use ovvc_store::{RECORD_CHECKSUM_FLAG, SEGMENT_MAGIC, Store};
@@ -2745,6 +2745,7 @@ fn profile_is_event_backed_and_derived_activity_is_folded() {
             "building a peer-to-peer chat",
             "she/her",
             &links,
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -2772,7 +2773,7 @@ fn profile_is_event_backed_and_derived_activity_is_folded() {
 
     // A later write replaces the fields, not the display name.
     let second = store
-        .set_profile(created.guild.id, &alice, "second about", "", &[])
+        .set_profile(created.guild.id, &alice, "second about", "", &[], None)
         .unwrap();
     let resolved = store
         .member_profile(created.guild.id, alice.author_id())
@@ -2799,6 +2800,42 @@ fn profile_is_event_backed_and_derived_activity_is_folded() {
     ));
 }
 
+#[test]
+fn a_profile_avatar_is_resolved_from_the_v2_tag() {
+    let alice = identity(72);
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let created = store.create_guild("avatars", &alice).unwrap();
+    let avatar = AttachmentId([9u8; 32]);
+
+    let event = store
+        .set_profile(created.guild.id, &alice, "avatar", "", &[], Some(avatar))
+        .unwrap();
+    assert_eq!(
+        event.body.kind,
+        EventKind::MemberProfileUpdatedV2 {
+            about: "avatar".to_string(),
+            pronouns: String::new(),
+            links: Vec::new(),
+            avatar,
+        }
+    );
+    let profile = store
+        .member_profile(created.guild.id, alice.author_id())
+        .unwrap();
+    assert_eq!(profile.avatar, Some(avatar));
+
+    // A newer profile without an avatar clears it and keeps the old tag.
+    store
+        .set_profile(created.guild.id, &alice, "no avatar", "", &[], None)
+        .unwrap();
+    let profile = store
+        .member_profile(created.guild.id, alice.author_id())
+        .unwrap();
+    assert_eq!(profile.avatar, None);
+    assert_eq!(profile.about, "no avatar");
+}
+
 /// The fields have hard limits, and links are restricted to http(s), so a
 /// profile cannot be used as an unbounded side channel.
 #[test]
@@ -2814,18 +2851,18 @@ fn profile_fields_are_validated_before_appending() {
 
     let too_long = "x".repeat(MAX_PROFILE_ABOUT_BYTES + 1);
     assert!(matches!(
-        store.set_profile(guild, &alice, &too_long, "", &[]),
+        store.set_profile(guild, &alice, &too_long, "", &[], None),
         Err(CoreError::InvalidInput(_))
     ));
     assert!(matches!(
-        store.set_profile(guild, &alice, "", "line\nbreak", &[]),
+        store.set_profile(guild, &alice, "", "line\nbreak", &[], None),
         Err(CoreError::InvalidInput(_))
     ));
     let too_many: Vec<String> = (0..=MAX_PROFILE_LINKS)
         .map(|_| "https://a".to_string())
         .collect();
     assert!(matches!(
-        store.set_profile(guild, &alice, "", "", &too_many),
+        store.set_profile(guild, &alice, "", "", &too_many, None),
         Err(CoreError::InvalidInput(_))
     ));
     for bad in [
@@ -2836,7 +2873,7 @@ fn profile_fields_are_validated_before_appending() {
     ] {
         assert!(
             store
-                .set_profile(guild, &alice, "", "", &[bad.to_string()])
+                .set_profile(guild, &alice, "", "", &[bad.to_string()], None)
                 .is_err(),
             "{bad:?} must not be accepted as a profile link"
         );

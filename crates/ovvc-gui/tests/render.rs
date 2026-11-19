@@ -125,6 +125,7 @@ fn profile(identity: &Identity, name: &str) -> MemberProfile {
             "https://example.com/~ada".to_string(),
             "https://example.com/notes".to_string(),
         ],
+        avatar: None,
         joined_at: 1_700_000_000,
         updated_at: 1_700_000_100,
         message_count: 42,

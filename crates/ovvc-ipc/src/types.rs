@@ -52,7 +52,7 @@ use crate::transport::Endpoint;
 ///
 /// Compatibility is decided on the major number alone, so a 9.x client and a
 /// 9.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "9.2";
+pub const IPC_PROTOCOL: &str = "9.3";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -129,7 +129,11 @@ pub const IPC_PROTOCOL: &str = "9.2";
 ///    `SetAudioDevices`) and `Reply::AudioDevices` were appended to [`Op`] and
 ///    [`Reply`], behind the `audio-devices` capability. The addition is
 ///    postcard-compatible, so the major number stays at 9.
-pub const IPC_VERSION: u16 = 22;
+/// 23: protocol 9.3. `Op::SetProfile` gained an optional avatar attachment id
+///    and the profile event can carry the image hash. This is a postcard
+///    shape change, so the major number stays at 9 because the field is
+///    appended and a 9.2 frontend never sends it.
+pub const IPC_VERSION: u16 = 23;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -562,6 +566,7 @@ pub enum Op {
         about: String,
         pronouns: String,
         links: Vec<String>,
+        avatar: Option<AttachmentId>,
     },
     /// One member's profile plus counts derived from the guild log.
     GetMember {
@@ -1213,8 +1218,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "9.2");
-        assert_eq!(IPC_VERSION, 22);
+        assert_eq!(IPC_PROTOCOL, "9.3");
+        assert_eq!(IPC_VERSION, 23);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(9));
         // An 8.x daemon has a string `socket` where this build expects a typed
         // endpoint, so both the control snapshot and the welcome are unsafe to
@@ -1573,6 +1578,7 @@ mod tests {
                 about: "hi".to_string(),
                 pronouns: "they".to_string(),
                 links: vec!["https://example.com".to_string()],
+                avatar: None,
             },
         ];
         for op in ops {
