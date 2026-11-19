@@ -1244,6 +1244,7 @@ fn profile_dialogs_render_for_another_member_and_self_editing() {
             about: "a draft about".to_string(),
             pronouns: "they/them".to_string(),
             links: vec!["https://example.com/new".to_string()],
+            avatar: None,
         }
     );
 }
@@ -2397,6 +2398,61 @@ fn the_dm_window_has_its_composer_and_status_bar() {
             "the DM window is missing {expected:?}: {texts:?}"
         );
     }
+}
+
+#[test]
+fn the_setup_and_settings_avatar_rows_do_not_overflow() {
+    use egui_kittest::kittest::Queryable;
+
+    let avatar = format!("avatar {}", me().author_id().short());
+    for (state, next_label) in [
+        (
+            settings_state(SettingsTab::User, DetailLevel::Simple),
+            "display name",
+        ),
+        (wizard_state(WizardStep::Profile), "bio and links"),
+    ] {
+        let mut harness = harness_with(state, [1180.0, 760.0]);
+        harness.run();
+        let avatar_rect = harness
+            .query_by_label(&avatar)
+            .expect("the avatar tile")
+            .rect();
+        let next_rect = harness
+            .query_by_label(next_label)
+            .expect("the row after the avatar")
+            .rect();
+        assert!(
+            avatar_rect.bottom() <= next_rect.top(),
+            "the avatar overlapped {next_label}: avatar {:?}, next {:?}",
+            avatar_rect,
+            next_rect
+        );
+    }
+}
+
+#[test]
+fn the_avatar_picker_emits_an_action() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, actions) = harness_collecting(
+        settings_state(SettingsTab::User, DetailLevel::Simple),
+        [1180.0, 760.0],
+    );
+    harness.run();
+    harness
+        .query_by_label("[+] pick image")
+        .expect("the avatar picker")
+        .click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::PickAvatar)),
+        "the avatar picker did not emit PickAvatar: {:?}",
+        actions.borrow()
+    );
 }
 
 #[test]

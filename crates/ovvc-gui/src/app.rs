@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use ovvc_control::SessionId;
 #[cfg(test)]
-use ovvc_core::{Attachment, AuthorId};
+use ovvc_core::Attachment;
+use ovvc_core::{AttachmentId, AuthorId};
 use ovvc_core::{ChannelId, EventId, GuildId};
-use ovvc_ipc::{CAP_AUDIO_DEVICES, NetworkOptionsDto, Op};
+use ovvc_ipc::{CAP_AUDIO_DEVICES, NetworkOptionsDto, Op, Reply};
 
 use crate::bridge::Bridge;
 use crate::startup::{Progress, Startup, StartupAction};
@@ -66,6 +67,12 @@ pub struct App {
     requested_audio_devices: bool,
     /// Whether this connection has asked for the direct conversation list.
     requested_direct_messages: bool,
+    /// Members whose avatar profile has been asked for on this guild.
+    avatar_profiles_requested: HashSet<AuthorId>,
+    /// Avatar blobs whose fetch is in flight.
+    avatar_requested: HashSet<AttachmentId>,
+    /// A PutBlob for an avatar is waiting for its hash.
+    avatar_uploading: bool,
     /// Direct conversations whose unread counts have been asked for once.
     dm_unread_polled: HashSet<GuildId>,
     /// Last time a `ConnectionState` request was sent while the snapshot and
@@ -263,6 +270,9 @@ impl App {
             requested_settings: false,
             requested_audio_devices: false,
             requested_direct_messages: false,
+            avatar_profiles_requested: HashSet::new(),
+            avatar_requested: HashSet::new(),
+            avatar_uploading: false,
             dm_unread_polled: HashSet::new(),
             connection_polled_at: None,
             connect_started_at: None,
@@ -307,6 +317,9 @@ impl App {
             requested_settings: false,
             requested_audio_devices: false,
             requested_direct_messages: false,
+            avatar_profiles_requested: HashSet::new(),
+            avatar_requested: HashSet::new(),
+            avatar_uploading: false,
             dm_unread_polled: HashSet::new(),
             connection_polled_at: None,
             connect_started_at: None,
@@ -397,6 +410,41 @@ impl App {
                 // a control change, so ask for both again rather than leaving
                 // the window stale until the next reconnect.
                 Message::Resync => self.resync(),
+                Message::Reply {
+                    tag:
+                        RequestTag::AvatarUpload {
+                            guild_id,
+                            about,
+                            pronouns,
+                            links,
+                            ..
+                        },
+                    result,
+                } => {
+                    self.avatar_uploading = false;
+                    match result {
+                        Ok(Reply::BlobId(hash)) => {
+                            self.state.pending_avatar = None;
+                            self.bridge.send(
+                                Op::SetProfile {
+                                    guild_id,
+                                    about,
+                                    pronouns,
+                                    links,
+                                    avatar: Some(hash),
+                                },
+                                RequestTag::SetProfile,
+                            );
+                        }
+                        Ok(_) => {
+                            self.state.error = Some(
+                                "the daemon returned an unexpected reply to the avatar upload"
+                                    .to_string(),
+                            );
+                        }
+                        Err(error) => self.state.error = Some(error.message),
+                    }
+                }
                 other => self.state.apply_message(other),
             }
         }
@@ -680,6 +728,9 @@ impl App {
         self.requested_settings = false;
         self.requested_audio_devices = false;
         self.requested_direct_messages = false;
+        self.avatar_profiles_requested.clear();
+        self.avatar_requested.clear();
+        self.avatar_uploading = false;
         self.dm_unread_polled.clear();
         self.loaded_guild = None;
         self.requested_history = None;
@@ -837,6 +888,61 @@ impl App {
             self.state.members_stale = false;
             self.bridge
                 .send(Op::ListMembers { guild_id }, RequestTag::Members(guild_id));
+        }
+        // Avatars live on the profile, so ask once per member, then fetch each
+        // image blob once and let the draw pass decode it.
+        let members = self.state.members.clone();
+        for member in members {
+            if self.avatar_profiles_requested.insert(member.author) {
+                self.bridge.send(
+                    Op::GetMember {
+                        guild_id,
+                        author: member.author,
+                    },
+                    RequestTag::AvatarProfile {
+                        guild_id,
+                        author: member.author,
+                    },
+                );
+            }
+        }
+        for (guild_id, hash) in std::mem::take(&mut self.state.avatar_fetch_queue) {
+            if self.avatar_requested.insert(hash)
+                && !self.state.avatar_bytes.contains_key(&hash)
+                && !self.state.avatar_invalid.contains(&hash)
+            {
+                self.bridge.send(
+                    Op::FetchBlob { guild_id, hash },
+                    RequestTag::AvatarBlob { hash },
+                );
+            }
+        }
+        if let Some((hash, bytes)) = self.state.pending_avatar.clone()
+            && let Some(guild_id) = self.state.selected_guild
+            && self.state.self_profile.is_some()
+            && !self.avatar_uploading
+        {
+            self.avatar_uploading = true;
+            let profile = self.state.self_profile.clone();
+            self.bridge.send(
+                Op::PutBlob { bytes },
+                RequestTag::AvatarUpload {
+                    guild_id,
+                    hash,
+                    about: profile
+                        .as_ref()
+                        .map(|p| p.about.clone())
+                        .unwrap_or_default(),
+                    pronouns: profile
+                        .as_ref()
+                        .map(|p| p.pronouns.clone())
+                        .unwrap_or_default(),
+                    links: profile
+                        .as_ref()
+                        .map(|p| p.links.clone())
+                        .unwrap_or_default(),
+                },
+            );
         }
         // Setup created the first commune. Bring it online on the configured
         // listen address and open the invite once the daemon reports a dialable
@@ -1693,6 +1799,7 @@ impl App {
                 about,
                 pronouns,
                 links,
+                avatar,
             } => {
                 self.state.profile_saving = true;
                 self.bridge.send(
@@ -1701,10 +1808,106 @@ impl App {
                         about,
                         pronouns,
                         links,
+                        avatar,
+                    },
+                    RequestTag::SetProfile,
+                );
+            }
+            Action::PickAvatar => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("images", &["png", "jpg", "jpeg", "webp"])
+                    .pick_file()
+                {
+                    self.handle_action(Action::SetAvatar { path });
+                }
+            }
+            Action::SetAvatar { path } => {
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.state.error = Some(format!("could not read the avatar: {error}"));
+                        return;
+                    }
+                };
+                if bytes.len() > 2 * 1024 * 1024 {
+                    self.state.error = Some("the avatar image must be at most 2 MiB".to_string());
+                    return;
+                }
+                let image = match image::load_from_memory(&bytes) {
+                    Ok(image) => image,
+                    Err(_) => {
+                        self.state.error =
+                            Some("the avatar must be a PNG, JPEG or WebP image".to_string());
+                        return;
+                    }
+                };
+                if image.width() > 2048 || image.height() > 2048 {
+                    self.state.error = Some("the avatar must be at most 2048 pixels".to_string());
+                    return;
+                }
+                let hash = ovvc_core::hash_bytes(&bytes);
+                self.state.avatar_bytes.insert(hash, bytes.clone());
+                if let Some(identity) = self.state.identity {
+                    self.state.avatar_hashes.insert(identity, hash);
+                }
+                let profile = self.state.self_profile.clone();
+                let about = profile
+                    .as_ref()
+                    .map(|p| p.about.clone())
+                    .unwrap_or_default();
+                let pronouns = profile
+                    .as_ref()
+                    .map(|p| p.pronouns.clone())
+                    .unwrap_or_default();
+                let links = profile
+                    .as_ref()
+                    .map(|p| p.links.clone())
+                    .unwrap_or_default();
+                if let Some(guild_id) = self.state.selected_guild
+                    && self.state.self_profile.is_some()
+                {
+                    self.avatar_uploading = true;
+                    self.bridge.send(
+                        Op::PutBlob { bytes },
+                        RequestTag::AvatarUpload {
+                            guild_id,
+                            hash,
+                            about,
+                            pronouns,
+                            links,
+                        },
+                    );
+                } else {
+                    // The profile read that preserves the other fields has not
+                    // answered yet. Keep the image and publish it from the
+                    // request pass once the profile is known.
+                    self.state.pending_avatar = Some((hash, bytes));
+                }
+            }
+            Action::ClearAvatar { guild_id } => {
+                let profile = self.state.self_profile.clone();
+                self.bridge.send(
+                    Op::SetProfile {
+                        guild_id,
+                        about: profile
+                            .as_ref()
+                            .map(|p| p.about.clone())
+                            .unwrap_or_default(),
+                        pronouns: profile
+                            .as_ref()
+                            .map(|p| p.pronouns.clone())
+                            .unwrap_or_default(),
+                        links: profile
+                            .as_ref()
+                            .map(|p| p.links.clone())
+                            .unwrap_or_default(),
                         avatar: None,
                     },
                     RequestTag::SetProfile,
                 );
+                if let Some(identity) = self.state.identity {
+                    self.state.avatar_hashes.remove(&identity);
+                }
             }
             Action::OpenDirectMessage { context, peer } => {
                 self.state.dm_opening = Some(peer);
