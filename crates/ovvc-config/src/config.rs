@@ -308,8 +308,6 @@ pub struct AudioConfig {
     pub sample_rate: u32,
     pub frame_ms: u16,
     pub profile: String,
-    pub ptt_only: bool,
-    pub plugins: Vec<String>,
 }
 
 impl Default for AudioConfig {
@@ -323,8 +321,6 @@ impl Default for AudioConfig {
             sample_rate: 48_000,
             frame_ms: 20,
             profile: "voice-standard".to_string(),
-            ptt_only: false,
-            plugins: Vec::new(),
         }
     }
 }
@@ -382,17 +378,6 @@ impl AudioConfig {
         // directory, which differs when a desktop launcher starts it. A
         // pipeline must be absolute so it means the same file everywhere.
         validate_absolute("audio.pipeline", &self.pipeline)?;
-        if self.ptt_only {
-            return Err(ConfigError::Invalid(
-                "audio.ptt_only is not implemented yet; use /voice ptt with the hold key"
-                    .to_string(),
-            ));
-        }
-        if !self.plugins.is_empty() {
-            return Err(ConfigError::Invalid(
-                "audio.plugins is not implemented yet; the engine loads no plugins".to_string(),
-            ));
-        }
         Ok(())
     }
 }
@@ -835,13 +820,6 @@ mod tests {
             "only the opus engine is implemented"
         );
         config.audio.engine = "opus".to_string();
-
-        config.audio.plugins = vec!["denoise".to_string()];
-        assert!(config.validate().is_err(), "plugins are not loaded");
-        config.audio.plugins.clear();
-
-        config.audio.ptt_only = true;
-        assert!(config.validate().is_err(), "ptt_only is not applied");
     }
 
     #[test]
