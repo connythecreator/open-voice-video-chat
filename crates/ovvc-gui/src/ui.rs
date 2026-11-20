@@ -182,6 +182,7 @@ fn detail_prose(level: DetailLevel) -> String {
 
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
     state.ensure_avatars(ui.ctx());
+    state.ensure_attachment_previews(ui.ctx());
     let t = theme::palette(ui.ctx());
     // Setup and the full-page utility views own the window: the chat chrome is
     // not drawn underneath them, so no screen has two headers or two homes for
@@ -2013,6 +2014,43 @@ pub(crate) fn message_row(
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
                                 for attachment in &message.attachments {
+                                    let is_image = attachment.mime.starts_with("image/")
+                                        || ["png", "jpg", "jpeg", "webp"].iter().any(|ext| {
+                                            attachment
+                                                .name
+                                                .to_ascii_lowercase()
+                                                .ends_with(&format!(".{ext}"))
+                                        });
+                                    if is_image {
+                                        if let Some(texture) =
+                                            state.attachment_previews.get(&attachment.hash)
+                                        {
+                                            let response = ui.add(
+                                                egui::Image::new(texture)
+                                                    .fit_to_exact_size(egui::vec2(220.0, 140.0))
+                                                    .sense(Sense::click()),
+                                            );
+                                            if response.on_hover_text("open this image").clicked() {
+                                                actions.push(Action::OpenAttachment {
+                                                    guild_id,
+                                                    attachment: attachment.clone(),
+                                                });
+                                            }
+                                            continue;
+                                        }
+                                        if !state
+                                            .attachment_preview_fetching
+                                            .contains(&attachment.hash)
+                                            && !state
+                                                .attachment_preview_invalid
+                                                .contains(&attachment.hash)
+                                        {
+                                            actions.push(Action::LoadAttachmentPreview {
+                                                guild_id,
+                                                hash: attachment.hash,
+                                            });
+                                        }
+                                    }
                                     let label = format!(
                                         "[file: {}  {}]",
                                         attachment.name,
@@ -2504,31 +2542,12 @@ fn draw_composer(
                     ui,
                     "a",
                     "attach",
-                    "Read a file and send it with the next message",
+                    "Choose a file to send with the next message",
                     t,
                 )
                 .clicked()
                 {
-                    state.attach_open = !state.attach_open;
-                }
-                if state.attach_open {
-                    let width = (ui.available_width() - 64.0).max(120.0);
-                    let response = ui.add_sized(
-                        [width, 20.0],
-                        egui::TextEdit::singleline(&mut state.attach_path)
-                            .frame(field_frame(t))
-                            .hint_text("/path/to/file"),
-                    );
-                    let add =
-                        icon_text_button(ui, "+", "add", "Attach this path", t).clicked();
-                    let entered = response.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    let path = state.attach_path.trim().to_string();
-                    if (add || entered) && !path.is_empty() {
-                        actions.push(Action::StageAttachment {
-                            path: std::path::PathBuf::from(path),
-                        });
-                    }
+                    actions.push(Action::PickAttachment);
                 }
             });
 

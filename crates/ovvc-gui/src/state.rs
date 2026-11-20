@@ -120,6 +120,10 @@ pub enum RequestTag {
     AvatarBlob {
         hash: AttachmentId,
     },
+    /// One image attachment preview blob.
+    AttachmentPreview {
+        hash: AttachmentId,
+    },
     /// A blob upload for an avatar; the reply carries its hash so the app can
     /// publish the profile event.
     AvatarUpload {
@@ -327,6 +331,13 @@ pub enum Action {
     },
     /// Open the native file picker for the avatar image.
     PickAvatar,
+    /// Open the native file picker for an attachment.
+    PickAttachment,
+    /// Fetch the bytes for an image attachment preview.
+    LoadAttachmentPreview {
+        guild_id: GuildId,
+        hash: AttachmentId,
+    },
     /// Read and validate an avatar image from a path.
     SetAvatar {
         path: PathBuf,
@@ -1022,9 +1033,6 @@ pub struct AppState {
     pub(crate) pending_attachments: HashMap<u64, Vec<StagedAttachment>>,
     /// Next id for a send that carries files.
     pub next_send_id: u64,
-    /// Whether the path field below the composer is open.
-    pub attach_open: bool,
-    pub attach_path: String,
 
     pub typing: HashMap<(ChannelId, AuthorId), u64>,
     pub presence: HashMap<AuthorId, PresenceStatus>,
@@ -1115,6 +1123,12 @@ pub struct AppState {
     /// Decoded avatar images for the draw pass.
     #[cfg(feature = "ui")]
     pub avatar_textures: HashMap<AttachmentId, egui::TextureHandle>,
+    /// Image attachment bytes and their decoded previews.
+    pub attachment_preview_bytes: HashMap<AttachmentId, Vec<u8>>,
+    pub attachment_preview_fetching: HashSet<AttachmentId>,
+    pub attachment_preview_invalid: HashSet<AttachmentId>,
+    #[cfg(feature = "ui")]
+    pub attachment_previews: HashMap<AttachmentId, egui::TextureHandle>,
     /// A direct-message open is in flight for this peer.
     pub dm_opening: Option<AuthorId>,
 
@@ -1580,6 +1594,37 @@ impl AppState {
         }
     }
 
+    /// Decode every image attachment preview that has no texture yet.
+    #[cfg(feature = "ui")]
+    pub fn ensure_attachment_previews(&mut self, ctx: &egui::Context) {
+        let pending: Vec<(AttachmentId, Vec<u8>)> = self
+            .attachment_preview_bytes
+            .iter()
+            .map(|(hash, bytes)| (*hash, bytes.clone()))
+            .collect();
+        for (hash, bytes) in pending {
+            if self.attachment_previews.contains_key(&hash)
+                || self.attachment_preview_invalid.contains(&hash)
+            {
+                continue;
+            }
+            match decode_image(&bytes, 8 * 1024 * 1024, 2048) {
+                Some((width, height, rgba)) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                    let texture = ctx.load_texture(
+                        format!("ovvc-preview-{hash:?}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.attachment_previews.insert(hash, texture);
+                }
+                None => {
+                    self.attachment_preview_invalid.insert(hash);
+                }
+            }
+        }
+    }
+
     // --- direct messages ---------------------------------------------------
 
     /// Whether `guild_id` is one of the direct conversations already listed.
@@ -1685,8 +1730,6 @@ impl AppState {
             Message::AttachmentStaged { path, result } => match result {
                 Ok(staged) => {
                     self.staged_attachments.push(staged);
-                    self.attach_path.clear();
-                    self.attach_open = false;
                     self.notice = Some(format!(
                         "attached {} ({})",
                         self.staged_attachments
@@ -1762,6 +1805,10 @@ impl AppState {
                 }
                 if let RequestTag::AvatarBlob { hash } = tag {
                     self.avatar_invalid.insert(hash);
+                }
+                if let RequestTag::AttachmentPreview { hash } = tag {
+                    self.attachment_preview_fetching.remove(&hash);
+                    self.attachment_preview_invalid.insert(hash);
                 }
                 self.error = Some(error.message);
                 return;
@@ -2063,6 +2110,14 @@ impl AppState {
             (RequestTag::AvatarBlob { hash }, Reply::Blob(None)) => {
                 self.avatar_invalid.insert(hash);
                 self.notice = Some("the avatar image is not available".to_string());
+            }
+            (RequestTag::AttachmentPreview { hash }, Reply::Blob(Some(bytes))) => {
+                self.attachment_preview_fetching.remove(&hash);
+                self.attachment_preview_bytes.insert(hash, bytes);
+            }
+            (RequestTag::AttachmentPreview { hash }, Reply::Blob(None)) => {
+                self.attachment_preview_fetching.remove(&hash);
+                self.attachment_preview_invalid.insert(hash);
             }
             (RequestTag::SetProfile, Reply::Event(event)) => {
                 if let EventKind::MemberProfileUpdatedV2 { avatar, .. } = &event.body.kind
@@ -2939,8 +2994,6 @@ impl AppState {
         self.search_hits.clear();
         self.staged_attachments.clear();
         self.pending_attachments.clear();
-        self.attach_open = false;
-        self.attach_path.clear();
         if let Some(channel) = channel {
             self.unread.insert(channel, 0);
         }
@@ -3064,12 +3117,16 @@ impl AppState {
 
 /// Decode an avatar image with a hard bound on the bytes and the pixels.
 #[cfg(feature = "ui")]
-fn decode_avatar(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
-    if bytes.len() > 2 * 1024 * 1024 {
+fn decode_image(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_pixels: u32,
+) -> Option<(usize, usize, Vec<u8>)> {
+    if bytes.len() > max_bytes {
         return None;
     }
     let image = image::load_from_memory(bytes).ok()?;
-    if image.width() > 2048 || image.height() > 2048 {
+    if image.width() > max_pixels || image.height() > max_pixels {
         return None;
     }
     let rgba = image.to_rgba8();
@@ -3078,6 +3135,11 @@ fn decode_avatar(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
         rgba.height() as usize,
         rgba.into_raw(),
     ))
+}
+
+#[cfg(feature = "ui")]
+fn decode_avatar(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    decode_image(bytes, 2 * 1024 * 1024, 2048)
 }
 
 /// Turn raw channel events into renderable messages.
@@ -5168,6 +5230,22 @@ mod tests {
                 .is_some_and(|notice| notice.contains("avatar")),
             "a bad avatar did not produce a notice: {:?}",
             state.notice
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn an_image_attachment_preview_decodes_into_a_texture() {
+        let hash = AttachmentId([9u8; 32]);
+        let mut state = AppState::new();
+        state.apply_reply(
+            RequestTag::AttachmentPreview { hash },
+            Ok(Reply::Blob(Some(ONE_PIXEL_PNG.to_vec()))),
+        );
+        state.ensure_attachment_previews(&egui::Context::default());
+        assert!(
+            state.attachment_previews.contains_key(&hash),
+            "the image attachment preview did not decode"
         );
     }
 

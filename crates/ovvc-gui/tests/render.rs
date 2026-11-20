@@ -21,8 +21,8 @@ use std::rc::Rc;
 use egui::{Context, RawInput, Rect, pos2, vec2};
 use ovvc_control::{CallTopology, PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
-    ChannelId, ChannelKind, ChannelMeta, DirectConversation, EventBody, EventId, EventKind,
-    GuildId, GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
+    Attachment, AttachmentId, ChannelId, ChannelKind, ChannelMeta, DirectConversation, EventBody,
+    EventId, EventKind, GuildId, GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
 };
 use ovvc_gui::state::{
     Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardStep,
@@ -2429,6 +2429,64 @@ fn the_setup_and_settings_avatar_rows_do_not_overflow() {
             next_rect
         );
     }
+}
+
+#[test]
+fn the_attach_control_emits_the_picker_action() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, actions) = harness_collecting(populated_state(), [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("[a] attach")
+        .expect("the attach control")
+        .click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::PickAttachment)),
+        "the attach control did not emit PickAttachment: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
+fn an_image_attachment_asks_for_its_preview() {
+    let hash = AttachmentId([9u8; 32]);
+    let attachment = Attachment {
+        hash,
+        size: 4,
+        mime: "image/png".to_string(),
+        name: "pic.png".to_string(),
+    };
+    let mut state = populated_state();
+    state.apply_event(DaemonEvent::Event {
+        guild_id: GUILD,
+        event: event_in(
+            &other(),
+            9,
+            GENERAL,
+            EventKind::MessageV3 {
+                body: "a picture".to_string(),
+                reply_to: None,
+                mentions: Vec::new(),
+                attachments: vec![attachment],
+            },
+        ),
+        local: false,
+    });
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::LoadAttachmentPreview { hash: requested, .. } if *requested == hash
+        )),
+        "an image attachment did not ask for its preview: {:?}",
+        actions.borrow()
+    );
 }
 
 #[test]

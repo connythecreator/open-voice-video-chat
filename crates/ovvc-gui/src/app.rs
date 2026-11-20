@@ -1813,6 +1813,19 @@ impl App {
                     RequestTag::SetProfile,
                 );
             }
+            Action::LoadAttachmentPreview { guild_id, hash } => {
+                if self.state.attachment_preview_fetching.insert(hash) {
+                    self.bridge.send(
+                        Op::FetchBlob { guild_id, hash },
+                        RequestTag::AttachmentPreview { hash },
+                    );
+                }
+            }
+            Action::PickAttachment => {
+                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                    self.handle_action(Action::StageAttachment { path });
+                }
+            }
             Action::PickAvatar => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("images", &["png", "jpg", "jpeg", "webp"])
