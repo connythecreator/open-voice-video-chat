@@ -235,6 +235,10 @@ enum Command {
         /// links.
         #[arg(long = "link", value_name = "URL")]
         link: Vec<String>,
+        /// A PNG, JPEG or WebP avatar file. The CLI reads the path directly and
+        /// never opens a desktop file dialog.
+        #[arg(long, value_name = "FILE")]
+        avatar: Option<PathBuf>,
     },
     /// Open or reuse a direct conversation with a commune member.
     Dm { guild: String, member: String },
@@ -630,10 +634,12 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
             about,
             pronouns,
             link,
+            avatar,
         } => {
             let client = session.open()?;
             let guild = client.find_guild(&guild)?;
-            let touched = about.is_some() || pronouns.is_some() || !link.is_empty();
+            let touched =
+                about.is_some() || pronouns.is_some() || !link.is_empty() || avatar.is_some();
             // A member that has just joined may not be on the local roster
             // yet. Naming them is the event that adds the row, so the existing
             // positional-only form must not require a profile first. With
@@ -656,6 +662,7 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
                     .map(|profile| profile.pronouns.clone())
                     .unwrap_or_default()
             });
+            let current_avatar = current.as_ref().and_then(|profile| profile.avatar);
             let links = if link.is_empty() {
                 current.map(|profile| profile.links).unwrap_or_default()
             } else {
@@ -669,16 +676,30 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
             client.set_display_name(guild.id, &name)?;
             outln!("display name set to {}", safe(&name));
             if touched {
-                client.set_profile(guild.id, &about, &pronouns, &links, None)?;
+                let avatar_hash = match avatar {
+                    Some(path) => {
+                        let bytes = read_avatar_file(&path)?;
+                        let hash = client.put_blob(&bytes)?;
+                        outln!("avatar uploaded: {}", path.display());
+                        Some(hash)
+                    }
+                    None => current_avatar,
+                };
+                client.set_profile(guild.id, &about, &pronouns, &links, avatar_hash)?;
                 outln!(
-                    "profile updated: about {} byte(s), pronouns {}, {} link(s)",
+                    "profile updated: about {} byte(s), pronouns {}, {} link(s), avatar {}",
                     about.len(),
                     if pronouns.is_empty() {
                         "none".to_string()
                     } else {
                         safe(&pronouns)
                     },
-                    links.len()
+                    links.len(),
+                    if avatar_hash.is_some() {
+                        "set"
+                    } else {
+                        "identicon"
+                    }
                 );
             }
             Ok(())
@@ -2111,6 +2132,14 @@ fn profile_lines(profile: &MemberProfile, me: AuthorId) -> Vec<String> {
                 safe(&profile.pronouns)
             }
         ),
+        format!(
+            "avatar:     {}",
+            if profile.avatar.is_some() {
+                "image"
+            } else {
+                "identicon"
+            }
+        ),
         "about:".to_string(),
     ];
     if profile.about.trim().is_empty() {
@@ -3373,12 +3402,56 @@ fn format_time(timestamp: u64) -> String {
         .unwrap_or_else(|| timestamp.to_string())
 }
 
+/// Read an avatar file for the CLI.
+///
+/// The CLI takes a path, as opposed to a desktop file dialog. It checks the
+/// size and the magic bytes so a wrong path cannot publish a text file as an
+/// avatar; the GUI still validates and decodes the image when it shows it.
+fn read_avatar_file(path: &Path) -> Result<Vec<u8>> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading avatar {}", path.display()))?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        anyhow::bail!("the avatar must be at most 2 MiB");
+    }
+    let png = bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+    let webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    if !png && !jpeg && !webp {
+        anyhow::bail!("the avatar must be a PNG, JPEG or WebP image");
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
     use ovvc_core::Identity;
 
     use super::*;
+
+    const ONE_PIXEL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn an_avatar_path_is_checked_by_magic_and_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png = dir.path().join("avatar.png");
+        std::fs::write(&png, ONE_PIXEL_PNG).expect("write png");
+        assert!(read_avatar_file(&png).is_ok());
+
+        let text = dir.path().join("avatar.txt");
+        std::fs::write(&text, b"not an image").expect("write text");
+        assert!(read_avatar_file(&text).is_err());
+
+        let big = dir.path().join("big.png");
+        std::fs::write(&big, vec![0u8; 2 * 1024 * 1024 + 1]).expect("write big");
+        assert!(read_avatar_file(&big).is_err());
+    }
 
     #[test]
     fn safe_escapes_terminal_commands_and_line_breaks() {
@@ -3462,12 +3535,14 @@ mod tests {
                 about,
                 pronouns,
                 link,
+                avatar,
             } => {
                 assert_eq!(guild, "terminal");
                 assert_eq!(name, "ada");
                 assert_eq!(about.as_deref(), Some("hello"));
                 assert_eq!(pronouns.as_deref(), Some("they/them"));
                 assert_eq!(link, ["https://a.example", "https://b.example"]);
+                assert!(avatar.is_none());
             }
             other => panic!("not a profile command: {other:?}"),
         }
