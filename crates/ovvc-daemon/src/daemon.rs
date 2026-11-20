@@ -5049,41 +5049,59 @@ impl Daemon {
         }
     }
 
-    pub async fn expire_control(&self) {
+    /// Renew every lease this daemon owes, and broadcast the frames.
+    ///
+    /// This runs on its own timer at the election's heartbeat interval, not
+    /// on the one-second control tick. The lease is only a few heartbeats
+    /// long, and a busy second on the tick (capacity sampling, expiry,
+    /// audio reconcile) used to consume most of that margin; a single delayed
+    /// tick could then let a healthy master's lease lapse and rotate the
+    /// coordinator for no reason. At the advertised interval the margin is
+    /// the full lease, so ordinary load cannot churn the election.
+    pub async fn heartbeat_control(&self) {
         let now = now_ms();
-        // Sample before the heartbeat so the frame this tick signs carries the
-        // current real capacity rather than last tick's value or the constant
-        // placeholder.
+        // Sample before the heartbeat so the frame carries the current real
+        // capacity rather than the last sample or the constant placeholder.
         let priority = self.sample_capacity().await;
-        {
-            let mut hub = self.control.lock().await;
-            hub.set_local_priority(priority);
-            // Renew the local heartbeats first: the lease and the member
-            // last-seen stamps must be current before the expiry pass
-            // considers dropping anything. A call with no user input then
-            // stays up indefinitely.
-            match hub.heartbeat(now) {
-                Ok(outgoing) => {
-                    for frame in outgoing {
-                        if let Err(error) = self.client.broadcast_control(&frame) {
-                            self.log_only(
-                                ErrorClass::Operational,
-                                Some(frame.guild_id),
-                                "control heartbeat",
-                                format!("could not send control heartbeat: {error}"),
-                            );
-                        }
+        let mut hub = self.control.lock().await;
+        hub.set_local_priority(priority);
+        // Renew the local heartbeats first: the lease and the member
+        // last-seen stamps must be current before the expiry pass considers
+        // dropping anything. A call with no user input then stays up
+        // indefinitely.
+        match hub.heartbeat(now) {
+            Ok(outgoing) => {
+                for frame in outgoing {
+                    if let Err(error) = self.client.broadcast_control(&frame) {
+                        self.log_only(
+                            ErrorClass::Operational,
+                            Some(frame.guild_id),
+                            "control heartbeat",
+                            format!("could not send control heartbeat: {error}"),
+                        );
                     }
                 }
-                Err(error) => {
-                    self.report(
-                        ErrorClass::Operational,
-                        None,
-                        "control heartbeat",
-                        format!("could not sign control heartbeat: {error}"),
-                    );
-                }
             }
+            Err(error) => {
+                self.report(
+                    ErrorClass::Operational,
+                    None,
+                    "control heartbeat",
+                    format!("could not sign control heartbeat: {error}"),
+                );
+            }
+        }
+    }
+
+    /// The cadence the election expects heartbeats at.
+    pub async fn heartbeat_interval(&self) -> std::time::Duration {
+        self.control.lock().await.heartbeat_interval()
+    }
+
+    pub async fn expire_control(&self) {
+        let now = now_ms();
+        {
+            let mut hub = self.control.lock().await;
             for event in hub.expire(now) {
                 self.emit(event);
             }

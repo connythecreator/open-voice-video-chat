@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -70,7 +70,19 @@ const HELLO_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Safety net: periodically re-walk a peer's history even when nothing failed.
 /// Incoming deliveries are already live; this closes any gap left by a lost
 /// delivery or a page that raced a concurrent write.
-const SYNC_RESYNC_INTERVAL: Duration = Duration::from_secs(300);
+///
+/// The walk starts at the cursor reached by the last completed sync, so an
+/// idle guild costs one small response per peer per interval. It is also the
+/// receiver's recovery path for a broadcast the sender could not deliver, so
+/// it has to be short enough that a lost message does not look like a bug.
+/// Half a minute is one request per peer on an idle guild, and a storm does
+/// not make it run more often because a walk already in flight is left alone.
+const SYNC_RESYNC_INTERVAL: Duration = Duration::from_secs(30);
+/// The DHT only learns about peers that joined after the first bootstrap, so
+/// it is refreshed periodically. This stays on its own longer timer because a
+/// bootstrap is a routing query, not a history recovery, and it should not
+/// follow the sync interval down.
+const KAD_BOOTSTRAP_INTERVAL: Duration = Duration::from_secs(300);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 /// A guild peer that drops is redialled automatically, with exponential
 /// backoff. Without this a chat left open overnight stays silent after one
@@ -106,6 +118,14 @@ const DISCOVERY_DIAL_COOLDOWN: Duration = Duration::from_secs(2);
 /// resync is the final backstop.
 const DELIVERY_RETRY_BASE: Duration = Duration::from_secs(2);
 const DELIVERY_MAX_ATTEMPTS: u32 = 6;
+/// After the fast retries, a delivery keeps going at this slower pace. The
+/// limit is high enough that a peer stuck behind a long stall still recovers,
+/// and the queue cap bounds the memory a permanently half-dead peer can use.
+const DELIVERY_SLOW_DELAY: Duration = Duration::from_secs(30);
+const DELIVERY_SLOW_ATTEMPTS: u32 = 64;
+/// A message body can be 16 KiB, so this cap is about 8 MiB of retained events.
+/// Anything evicted is still recovered by the periodic sync.
+const DELIVERY_QUEUE_CAP: usize = 512;
 /// A connected peer that never completes Hello (it does not speak the
 /// protocol, or keeps failing the exchange) is dropped after this many tries
 /// instead of being asked every two seconds forever.
@@ -702,6 +722,7 @@ async fn run(
     let mut maintenance_interval = tokio::time::interval(MAINTENANCE_INTERVAL);
     maintenance_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_resync = Instant::now();
+    let mut last_bootstrap = Instant::now();
 
     loop {
         status.observe(&swarm, &state);
@@ -758,9 +779,12 @@ async fn run(
                 if now.duration_since(last_resync) >= SYNC_RESYNC_INTERVAL {
                     last_resync = now;
                     resync_all(&mut swarm, &mut state, guild_id);
+                }
+                if now.duration_since(last_bootstrap) >= KAD_BOOTSTRAP_INTERVAL {
+                    last_bootstrap = now;
                     // The DHT only learns about peers that joined after the
-                    // first bootstrap, so refresh it with the periodic resync
-                    // rather than on every connection.
+                    // first bootstrap, so refresh it periodically rather than
+                    // on every connection.
                     let _ = swarm.behaviour_mut().kad.bootstrap();
                 }
                 // A Hello that proved a guild peer asks for one announcement,
@@ -1317,7 +1341,7 @@ struct NodeState {
     /// In-flight `Deliver` requests, kept with the event so a rejection or a
     /// lost request can be retried instead of silently dropped.
     deliveries: HashMap<OutboundRequestId, (PeerId, SignedEvent, u32)>,
-    delivery_retries: Vec<PendingDelivery>,
+    delivery_retries: VecDeque<PendingDelivery>,
     /// In-flight blob chunk requests. One entry per chunk, carrying the bytes
     /// assembled so far and the channel the caller is waiting on.
     fetch_blobs: HashMap<OutboundRequestId, PendingBlob>,
@@ -1516,12 +1540,31 @@ fn backoff_delay(base: Duration, attempts: u32) -> Duration {
         .min(RECONNECT_MAX)
 }
 
+/// Queue a failed delivery for another attempt.
+///
+/// The first few retries are close together so a transient failure is
+/// invisible. After that the event stays in a slow retry lane rather than
+/// being dropped: a peer that is connected but not answering must keep getting
+/// the event until either it acknowledges, it disconnects (and the reconnect
+/// sync recovers the gap), or the bounded queue evicts it. The periodic sync
+/// is the final backstop, but it must not be the *first* recovery for a lost
+/// broadcast.
 fn schedule_delivery_retry(state: &mut NodeState, peer: PeerId, event: SignedEvent, attempts: u32) {
-    if attempts >= DELIVERY_MAX_ATTEMPTS {
+    if attempts >= DELIVERY_SLOW_ATTEMPTS {
         return;
     }
-    let delay = backoff_delay(DELIVERY_RETRY_BASE, attempts);
-    state.delivery_retries.push(PendingDelivery {
+    let delay = if attempts < DELIVERY_MAX_ATTEMPTS {
+        backoff_delay(DELIVERY_RETRY_BASE, attempts)
+    } else {
+        DELIVERY_SLOW_DELAY
+    };
+    // A peer that never answers must not grow this queue without bound. The
+    // oldest entry is the least likely to still matter, and the periodic sync
+    // still recovers it, so evicting it is safe.
+    if state.delivery_retries.len() >= DELIVERY_QUEUE_CAP {
+        state.delivery_retries.pop_front();
+    }
+    state.delivery_retries.push_back(PendingDelivery {
         at: Instant::now() + delay,
         peer,
         event,
@@ -1923,10 +1966,15 @@ fn run_maintenance(
         }
     }
 
-    let (due_deliveries, later_deliveries): (Vec<_>, Vec<_>) =
-        std::mem::take(&mut state.delivery_retries)
-            .into_iter()
-            .partition(|retry| retry.at <= now);
+    let mut due_deliveries = Vec::new();
+    let mut later_deliveries = VecDeque::new();
+    for retry in std::mem::take(&mut state.delivery_retries) {
+        if retry.at <= now {
+            due_deliveries.push(retry);
+        } else {
+            later_deliveries.push_back(retry);
+        }
+    }
     state.delivery_retries = later_deliveries;
     for retry in due_deliveries {
         if state.peer_guilds.get(&retry.peer) == Some(&guild_id) && swarm.is_connected(&retry.peer)
@@ -1935,7 +1983,7 @@ fn run_maintenance(
         } else if state.wanted.contains(&retry.peer) {
             // The peer is temporarily away. Hold the retry until it is back
             // rather than dropping a message it has never seen.
-            state.delivery_retries.push(PendingDelivery {
+            state.delivery_retries.push_back(PendingDelivery {
                 at: now + RECONNECT_MIN,
                 ..retry
             });
@@ -2208,8 +2256,9 @@ fn handle_request_response(
                     state.hello_retry.remove(&peer);
                 }
             } else if let Some((peer, event, attempts)) = state.deliveries.remove(&request_id) {
-                // A delivery that never got an answer is retried; the periodic
-                // resync is the backstop if every attempt fails.
+                // A delivery that never got an answer is retried. The
+                // receiver's periodic sync also recovers it, but the retry
+                // lane gets it there without waiting for that sweep.
                 schedule_delivery_retry(state, peer, event, attempts);
             }
         }
@@ -4176,13 +4225,10 @@ mod address_tests {
     }
 
     #[test]
-    fn delivery_retries_back_off_and_stop_at_the_cap() {
+    fn delivery_retries_back_off_then_move_to_the_slow_lane() {
         let mut state = NodeState::default();
         let peer = PeerId::random();
         let event = signed_message();
-
-        schedule_delivery_retry(&mut state, peer, event.clone(), DELIVERY_MAX_ATTEMPTS);
-        assert!(state.delivery_retries.is_empty(), "the cap is final");
 
         schedule_delivery_retry(&mut state, peer, event.clone(), 0);
         schedule_delivery_retry(&mut state, peer, event.clone(), 2);
@@ -4190,6 +4236,23 @@ mod address_tests {
         assert_eq!(state.delivery_retries[0].attempts, 1);
         assert_eq!(state.delivery_retries[1].attempts, 3);
         assert!(state.delivery_retries[0].at <= state.delivery_retries[1].at);
+
+        // Past the fast cap the event is still retried, just slowly, so a
+        // lost broadcast is not abandoned to the periodic sweep.
+        schedule_delivery_retry(&mut state, peer, event.clone(), DELIVERY_MAX_ATTEMPTS);
+        let slow = state.delivery_retries.back().expect("a slow retry");
+        assert_eq!(slow.attempts, DELIVERY_MAX_ATTEMPTS + 1);
+        assert!(slow.at >= Instant::now() + DELIVERY_SLOW_DELAY - Duration::from_secs(1));
+
+        // The lane ends at a fixed attempt count.
+        schedule_delivery_retry(&mut state, peer, event.clone(), DELIVERY_SLOW_ATTEMPTS);
+        assert_eq!(state.delivery_retries.len(), 3, "the slow lane is finite");
+
+        // A peer that never answers cannot grow the queue without bound.
+        for _ in 0..DELIVERY_QUEUE_CAP {
+            schedule_delivery_retry(&mut state, peer, event.clone(), 0);
+        }
+        assert_eq!(state.delivery_retries.len(), DELIVERY_QUEUE_CAP);
     }
 
     #[test]

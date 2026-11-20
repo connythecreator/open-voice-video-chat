@@ -2497,3 +2497,127 @@ fn the_voice_settings_pickers_show_the_current_devices() {
         "the playback picker did not show the current device: {texts:?}"
     );
 }
+
+#[test]
+fn hostile_backend_messages_do_not_corrupt_the_window() {
+    let mut run = FuzzHarness::new(73);
+    run.fake.borrow_mut().error_chance = 0;
+    run.fake.borrow_mut().profile_delay = 0;
+    for _ in 0..25 {
+        run.step();
+    }
+    let channel = run
+        .state()
+        .selected_channel
+        .expect("the initial load selected a channel");
+
+    let ada = run.fake.borrow().world.ada.author_id();
+    let me = run.fake.borrow().world.me.clone();
+    let foreign_guild = GuildId([201; 32]);
+    let foreign_channel = ChannelId([202; 16]);
+    let foreign = run.fake.borrow_mut().signed(
+        &me,
+        foreign_guild,
+        Some(foreign_channel),
+        EventKind::Message {
+            body: "from a commune this window never loaded".to_string(),
+        },
+    );
+
+    // An event for a guild the window does not know.
+    run.fake
+        .borrow_mut()
+        .queue(Message::Event(DaemonEvent::Event {
+            guild_id: foreign_guild,
+            event: foreign.clone(),
+            local: false,
+        }));
+    // The same event relabelled into the loaded guild but for a channel that
+    // is not in its tree.
+    run.fake
+        .borrow_mut()
+        .queue(Message::Event(DaemonEvent::Event {
+            guild_id: GUILD_A,
+            event: foreign,
+            local: false,
+        }));
+    // Typing and presence for authors and channels that are not in the roster.
+    run.fake
+        .borrow_mut()
+        .queue(Message::Event(DaemonEvent::Typing {
+            guild_id: GUILD_A,
+            channel_id: foreign_channel,
+            author: AuthorId([203; 32]),
+            until_ms: ovvc_control::now_ms() + 5_000,
+        }));
+    run.fake
+        .borrow_mut()
+        .queue(Message::Event(DaemonEvent::Presence {
+            guild_id: foreign_guild,
+            author: ada,
+            status: PresenceStatus::Offline,
+        }));
+    // A reply whose shape does not match its tag.
+    run.fake.borrow_mut().queue(Message::Reply {
+        tag: RequestTag::Guilds,
+        result: Ok(Reply::Unit),
+    });
+    // An empty body and an oversized one on the open channel.
+    let empty = run.fake.borrow_mut().signed(
+        &me,
+        GUILD_A,
+        Some(channel),
+        EventKind::Message {
+            body: String::new(),
+        },
+    );
+    run.fake
+        .borrow_mut()
+        .queue(Message::Event(DaemonEvent::Event {
+            guild_id: GUILD_A,
+            event: empty,
+            local: false,
+        }));
+    let huge = run.fake.borrow_mut().signed(
+        &me,
+        GUILD_A,
+        Some(channel),
+        EventKind::Message {
+            body: "x".repeat(32 * 1024),
+        },
+    );
+    // Delivered twice, as a resync racing a live broadcast would.
+    for _ in 0..2 {
+        run.fake
+            .borrow_mut()
+            .queue(Message::Event(DaemonEvent::Event {
+                guild_id: GUILD_A,
+                event: huge.clone(),
+                local: false,
+            }));
+    }
+    // A bridge hiccup from the fake transport.
+    run.fake
+        .borrow_mut()
+        .queue(Message::BridgeError("a hostile hiccup".to_string()));
+
+    for _ in 0..10 {
+        run.step();
+    }
+
+    // The window is still on a guild and channel it can show, and the
+    // duplicate did not double the transcript entry.
+    assert_eq!(run.state().selected_guild, Some(GUILD_A));
+    assert_eq!(run.state().selected_channel, Some(channel));
+    assert!(
+        !run.state().guilds.is_empty(),
+        "a mismatched reply cleared the guild list"
+    );
+    let huge_count = run
+        .state()
+        .messages
+        .iter()
+        .filter(|message| message.body.len() == 32 * 1024)
+        .count();
+    assert_eq!(huge_count, 1, "the duplicate event was inserted twice");
+}
