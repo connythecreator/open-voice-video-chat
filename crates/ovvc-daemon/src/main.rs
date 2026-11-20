@@ -254,6 +254,7 @@ async fn run() -> Result<()> {
     let rtc = tokio::spawn(rtc_pump(Arc::clone(&daemon)));
     let video = tokio::spawn(video_pump(Arc::clone(&daemon)));
     let media = tokio::spawn(media_tick(Arc::clone(&daemon), shutdown_rx.clone()));
+    let heartbeat = tokio::spawn(heartbeat_tick(Arc::clone(&daemon), shutdown_rx.clone()));
     let ticker = tokio::spawn(expiry_tick(
         Arc::clone(&daemon),
         repair_interval(args.network_repair_secs),
@@ -297,6 +298,7 @@ async fn run() -> Result<()> {
 
     accept.abort();
     ticker.abort();
+    heartbeat.abort();
     media.abort();
     pump.abort();
     audio.abort();
@@ -439,6 +441,28 @@ async fn video_pump(daemon: Arc<Daemon>) {
 /// a minute, while a test that holds a port shortens it explicitly.
 fn repair_interval(seconds: u64) -> Duration {
     Duration::from_secs(seconds.max(1))
+}
+
+/// Renew the media-plane leases and the election coordinator's heartbeat.
+///
+/// This is deliberately separate from the one-second expiry tick: the lease
+/// is short, and a tick that spends its time sampling capacity, expiring
+/// sessions and reconciling audio must not delay the very heartbeat that
+/// keeps a call alive.
+async fn heartbeat_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
+    let interval = daemon.heartbeat_interval().await;
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => daemon.heartbeat_control().await,
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Pump the star hub's per-listener mixer at the Opus frame period.

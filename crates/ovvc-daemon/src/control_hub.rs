@@ -77,6 +77,17 @@ impl ControlHub {
         self.local_priority = priority;
     }
 
+    /// How often this hub's election expects a heartbeat.
+    ///
+    /// The daemon runs its heartbeat timer at this cadence rather than at the
+    /// one-second control tick, so the lease margin is not eaten by unrelated
+    /// tick work. It is one second by default because each beat is a request
+    /// to every guild peer; the three-second lease still has three beats of
+    /// margin.
+    pub fn heartbeat_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.election_config.heartbeat_ms.max(50))
+    }
+
     /// The capacity sample currently advertised, without a call-size stamp.
     #[cfg(test)]
     pub fn local_priority(&self) -> Priority {

@@ -282,30 +282,60 @@ async fn converged_star(
     };
     let hubs = [a.hub, b.hub, c.hub];
     let backups = [a.backup, b.backup, c.backup];
-    // All three daemons advertise the same local capacity in this test, so
-    // the deterministic result is the lowest author id as hub and the
-    // runner-up as backup. Waiting for that, rather than the first agreement,
-    // keeps a transient agreement from passing the test before the tie
-    // settles.
-    let mut ids: Vec<AuthorId> = a.members.iter().map(|member| member.author).collect();
-    ids.sort();
-    let expected_hub = ids.first().copied();
-    let expected_backup = ids.get(1).copied();
+    // Any of the three may win the election: a daemon that sampled itself as
+    // not yet reachable at claim time is skipped, and the ranking only becomes
+    // a pure author-id tie-break once every candidate is eligible. What must
+    // be true is that every daemon agrees on the same eligible member as hub
+    // and a different member as backup.
+    let agreed = |candidate: Option<AuthorId>, others: [Option<AuthorId>; 3]| {
+        candidate.is_some_and(|author| {
+            a.members.iter().any(|member| member.author == author)
+                && others.iter().all(|other| *other == candidate)
+        })
+    };
     let ready = a.members.len() == 3
         && b.members.len() == 3
         && c.members.len() == 3
         && a.key_epoch >= 1
         && b.key_epoch >= 1
         && c.key_epoch >= 1
-        && hubs[0].is_some()
-        && hubs[0] == expected_hub
-        && hubs[0] == hubs[1]
-        && hubs[1] == hubs[2]
-        && backups[0].is_some()
-        && backups[0] == expected_backup
-        && backups[0] == backups[1]
-        && backups[1] == backups[2];
+        && agreed(hubs[0], hubs)
+        && agreed(backups[0], backups)
+        && backups[0] != hubs[0];
     ready.then_some((a, b, c))
+}
+
+/// Wait for an agreed star, then require the same hub and backup to hold for
+/// `hold`. One agreement can be a transient mid-election, and the failover
+/// tests need the roles that are actually settled.
+async fn stable_star(
+    client_a: &DaemonClient,
+    client_b: &DaemonClient,
+    client_c: &DaemonClient,
+    guild_id: GuildId,
+    voice_channel: ChannelId,
+    hold: Duration,
+) -> (VoiceSnapshot, VoiceSnapshot, VoiceSnapshot) {
+    let deadline = Instant::now() + BUDGET;
+    loop {
+        if let Some(first) =
+            converged_star(client_a, client_b, client_c, guild_id, voice_channel).await
+        {
+            tokio::time::sleep(hold).await;
+            if let Some(second) =
+                converged_star(client_a, client_b, client_c, guild_id, voice_channel).await
+                && second.0.hub == first.0.hub
+                && second.0.backup == first.0.backup
+            {
+                return second;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for a stable star hub and backup"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// The star snapshot every daemon must agree on.
@@ -473,9 +503,14 @@ async fn three_daemons_elect_a_star_hub_and_backup() {
     // (e) Wait for every daemon to converge on the same 3-member star, a hub,
     // a distinct backup and a published key epoch.
     let call_members = [author_a, author_b, author_c];
-    let converged = wait_for(BUDGET, "three daemons to agree on the star hub", || {
-        converged_star(&client_a, &client_b, &client_c, guild_id, voice_channel)
-    })
+    let converged = stable_star(
+        &client_a,
+        &client_b,
+        &client_c,
+        guild_id,
+        voice_channel,
+        Duration::from_secs(2),
+    )
     .await;
 
     let hub_a = assert_star(&converged.0, &call_members, "A");
@@ -484,17 +519,37 @@ async fn three_daemons_elect_a_star_hub_and_backup() {
     assert_eq!(hub_a, hub_b, "A and B elected different hubs");
     assert_eq!(hub_b, hub_c, "B and C elected different hubs");
 
-    // The ranking is deterministic: with identical advertised capacity the
-    // lowest author id wins and the runner-up is the backup.
-    let mut sorted = call_members;
-    sorted.sort();
-    assert_eq!(hub_a, sorted[0], "the lowest author id must win the tie");
+    // Every daemon must agree on the same distinct backup as well. Which
+    // member wins is not fixed: the ranking falls back to the author id only
+    // when every candidate is eligible, and a daemon that sampled itself as
+    // not yet reachable when it claimed is skipped for that round.
     let backup_a = converged.0.backup.expect("a backup");
-    assert_eq!(backup_a, sorted[1], "the runner-up must be the backup");
-    let backup_b = converged.1.backup.expect("B backup");
-    let backup_c = converged.2.backup.expect("C backup");
-    assert_eq!(backup_a, backup_b);
-    assert_eq!(backup_b, backup_c);
+    assert_ne!(backup_a, hub_a, "the hub was elected as its own backup");
+    assert_eq!(
+        converged.1.backup,
+        Some(backup_a),
+        "B disagrees on the backup"
+    );
+    assert_eq!(
+        converged.2.backup,
+        Some(backup_a),
+        "C disagrees on the backup"
+    );
+
+    // Each daemon's election view must carry the elected hub as a candidate.
+    // The hub need not be the top-ranked claim at every instant: a healthy
+    // master keeps the role by design until it is unhealthy or replaced.
+    for (label, client) in [("A", &client_a), ("B", &client_b), ("C", &client_c)] {
+        let control = control_snapshot(client, guild_id, voice_channel).await;
+        assert!(
+            control
+                .election
+                .candidates
+                .iter()
+                .any(|candidate| candidate.author == hub_a),
+            "{label} does not list the elected hub as a candidate"
+        );
+    }
 
     shutdown(daemon_c, &client_c).await;
     shutdown(daemon_b, &client_b).await;
@@ -624,15 +679,14 @@ async fn killing_the_master_then_the_backup_never_elects_a_dead_peer() {
     let guild_id = lab.guild_id;
     let channel_id = lab.channel_id;
 
-    let converged = wait_for(BUDGET, "three daemons to agree on the star hub", || {
-        converged_star(
-            &lab.clients[0],
-            &lab.clients[1],
-            &lab.clients[2],
-            guild_id,
-            channel_id,
-        )
-    })
+    let converged = stable_star(
+        &lab.clients[0],
+        &lab.clients[1],
+        &lab.clients[2],
+        guild_id,
+        channel_id,
+        Duration::from_secs(2),
+    )
     .await;
     let hub = converged.0.hub.expect("a hub");
     let backup = converged.0.backup.expect("a backup");
@@ -662,36 +716,53 @@ async fn killing_the_master_then_the_backup_never_elects_a_dead_peer() {
     // disappear from the live candidate list at takeover.
     lab.daemons[hub_index].kill();
     let live = [backup_index, third_index];
-    let (snapshot_b, snapshot_c) = wait_for(FAILOVER_BUDGET, "the backup to take over", || {
-        let client_b = &lab.clients[live[0]];
-        let client_c = &lab.clients[live[1]];
-        async move {
-            let snapshot_b = voice_snapshot(client_b, guild_id, channel_id).await?;
-            let snapshot_c = voice_snapshot(client_c, guild_id, channel_id).await?;
-            let control_b = control_snapshot(client_b, guild_id, channel_id).await;
-            let control_c = control_snapshot(client_c, guild_id, channel_id).await;
-            let candidates = |control: &ControlSnapshot| -> Vec<AuthorId> {
-                control
-                    .election
-                    .candidates
-                    .iter()
-                    .map(|candidate| candidate.author)
-                    .collect()
-            };
-            let candidates_b = candidates(&control_b);
-            let candidates_c = candidates(&control_c);
-            let ready = snapshot_b.master == Some(backup)
-                && snapshot_c.master == Some(backup)
-                && snapshot_b.backup == Some(third)
-                && snapshot_c.backup == Some(third)
-                && snapshot_b.hub == Some(backup)
-                && snapshot_c.hub == Some(backup)
-                && !candidates_b.contains(&hub)
-                && !candidates_c.contains(&hub);
-            ready.then_some((snapshot_b, snapshot_c))
+    let client_b = &lab.clients[live[0]];
+    let client_c = &lab.clients[live[1]];
+    let deadline = Instant::now() + FAILOVER_BUDGET;
+    let (snapshot_b, snapshot_c) = loop {
+        let snapshot_b = voice_snapshot(client_b, guild_id, channel_id)
+            .await
+            .expect("B voice");
+        let snapshot_c = voice_snapshot(client_c, guild_id, channel_id)
+            .await
+            .expect("C voice");
+        let control_b = control_snapshot(client_b, guild_id, channel_id).await;
+        let control_c = control_snapshot(client_c, guild_id, channel_id).await;
+        let candidates = |control: &ControlSnapshot| -> Vec<AuthorId> {
+            control
+                .election
+                .candidates
+                .iter()
+                .map(|candidate| candidate.author)
+                .collect()
+        };
+        let candidates_b = candidates(&control_b);
+        let candidates_c = candidates(&control_c);
+        let ready = snapshot_b.master == Some(backup)
+            && snapshot_c.master == Some(backup)
+            && snapshot_b.backup == Some(third)
+            && snapshot_c.backup == Some(third)
+            && snapshot_b.hub == (snapshot_b.members.len() > 2).then_some(backup)
+            && snapshot_c.hub == (snapshot_c.members.len() > 2).then_some(backup)
+            && !candidates_b.contains(&hub)
+            && !candidates_c.contains(&hub);
+        if ready {
+            break (snapshot_b, snapshot_c);
         }
-    })
-    .await;
+        assert!(
+            Instant::now() < deadline,
+            "the backup did not take over: hub={hub:?} backup={backup:?} third={third:?}\n\
+             B: master={:?} backup={:?} hub={:?} candidates={candidates_b:?}\n\
+             C: master={:?} backup={:?} hub={:?} candidates={candidates_c:?}",
+            snapshot_b.master,
+            snapshot_b.backup,
+            snapshot_b.hub,
+            snapshot_c.master,
+            snapshot_c.backup,
+            snapshot_c.hub,
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
     assert_eq!(
         snapshot_b.master,
         Some(backup),
@@ -708,8 +779,10 @@ async fn killing_the_master_then_the_backup_never_elects_a_dead_peer() {
         "the dead master became the backup"
     );
     assert_ne!(snapshot_c.backup, Some(hub));
-    assert_eq!(snapshot_b.hub, Some(backup));
-    assert_eq!(snapshot_c.hub, Some(backup));
+    // `hub` is the media topology, not the election. The dead member stays in
+    // the call until its 20 s timeout, so the survivors may have a three-member
+    // star or a two-member direct pair here. The master above is the truth in
+    // both cases.
 
     // (b) Kill B, now the master. C must become master and must not elect the
     // dead A as master or backup.
@@ -728,7 +801,7 @@ async fn killing_the_master_then_the_backup_never_elects_a_dead_peer() {
                 .map(|candidate| candidate.author)
                 .collect();
             (snapshot.master == Some(third)
-                && snapshot.hub == Some(third)
+                && snapshot.hub == (snapshot.members.len() > 2).then_some(third)
                 && snapshot.backup.is_none()
                 && candidates == vec![third])
             .then_some(snapshot)
@@ -736,7 +809,7 @@ async fn killing_the_master_then_the_backup_never_elects_a_dead_peer() {
     )
     .await;
     assert_eq!(snapshot.master, Some(third));
-    assert_eq!(snapshot.hub, Some(third));
+    assert_eq!(snapshot.hub, (snapshot.members.len() > 2).then_some(third));
     assert!(snapshot.backup.is_none());
 
     // (c) The two dead members are still in the voice roster until the 20 s
@@ -763,15 +836,14 @@ async fn killing_the_backup_then_the_master_does_not_promote_the_dead_backup() {
     let guild_id = lab.guild_id;
     let channel_id = lab.channel_id;
 
-    let converged = wait_for(BUDGET, "three daemons to agree on the star hub", || {
-        converged_star(
-            &lab.clients[0],
-            &lab.clients[1],
-            &lab.clients[2],
-            guild_id,
-            channel_id,
-        )
-    })
+    let converged = stable_star(
+        &lab.clients[0],
+        &lab.clients[1],
+        &lab.clients[2],
+        guild_id,
+        channel_id,
+        Duration::from_secs(2),
+    )
     .await;
     let hub = converged.0.hub.expect("a hub");
     let backup = converged.0.backup.expect("a backup");
@@ -815,7 +887,7 @@ async fn killing_the_backup_then_the_master_does_not_promote_the_dead_backup() {
             saw_backup_as_master = true;
         }
         if snapshot.master == Some(third)
-            && snapshot.hub == Some(third)
+            && snapshot.hub == (snapshot.members.len() > 2).then_some(third)
             && snapshot.backup != Some(backup)
             && snapshot.backup != Some(hub)
         {
@@ -845,7 +917,7 @@ async fn killing_the_backup_then_the_master_does_not_promote_the_dead_backup() {
         Some(backup),
         "the dead backup was promoted to master"
     );
-    assert_eq!(snapshot.hub, Some(third));
+    assert_eq!(snapshot.hub, (snapshot.members.len() > 2).then_some(third));
     assert_ne!(snapshot.backup, Some(backup));
     assert_ne!(snapshot.backup, Some(hub));
 }

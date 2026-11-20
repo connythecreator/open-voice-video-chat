@@ -279,9 +279,17 @@ pub struct Candidate {
 impl Candidate {
     /// Strictly better than `other`, with a deterministic author-id tie-break.
     /// A lower author id wins so every peer computes the same result.
+    ///
+    /// This uses [`Priority`]'s `Ord`, which buckets noisy fields such as RTT,
+    /// not its derived `Eq`, which compares them raw. Raw values almost never
+    /// match, so an `==` test here would skip the tie-break and leave every
+    /// peer to pick an arbitrary candidate out of hash order.
     fn better_than(&self, other: &Candidate) -> bool {
-        self.priority > other.priority
-            || (self.priority == other.priority && self.author < other.author)
+        match self.priority.cmp(&other.priority) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => self.author < other.author,
+        }
     }
 }
 
@@ -346,7 +354,7 @@ impl Default for ElectionConfig {
     fn default() -> Self {
         Self {
             lease_ms: DEFAULT_LEASE_MS,
-            heartbeat_ms: 500,
+            heartbeat_ms: 1000,
             preemption_dampen_ms: 5000,
             takeover_grace_ms: 500,
             claim_timeout_ms: 20_000,
@@ -762,7 +770,11 @@ impl Election {
                 .lease_until_ms
                 .saturating_add(self.config.takeover_grace_ms)
         {
-            return ElectionChange::Unchanged;
+            // The backup is a pure function of the live claims. Recompute it
+            // even when nothing expired: a heartbeat from the current backup
+            // returns early, so without this a stale backup can outlive a
+            // better candidate and two peers can settle on different backups.
+            return self.recompute(now_ms, false);
         }
 
         // The master is silent. Record the expiry instant as the positive
@@ -1195,6 +1207,67 @@ mod tests {
         election.claim(bob, priority(1), 0);
         election.claim(alice, priority(1), 0);
         assert_eq!(election.master().unwrap().author, alice);
+    }
+
+    #[test]
+    fn bucket_equal_priorities_still_tie_break_on_the_author() {
+        let low = AuthorId([1; 32]);
+        let high = AuthorId([2; 32]);
+        // Same rank bucket, different raw samples: the derived `Eq` sees a
+        // difference, the bucketed `Ord` does not. The lower author must still
+        // win, or two peers can pick different coordinators.
+        let mut low_priority = priority(1);
+        low_priority.rtt_ms = 20;
+        low_priority.worst_rtt_ms = 20;
+        low_priority.uptime_secs = 900;
+        let mut high_priority = priority(1);
+        high_priority.rtt_ms = 10;
+        high_priority.worst_rtt_ms = 10;
+        high_priority.uptime_secs = 1;
+        assert_eq!(low_priority.cmp(&high_priority), Ordering::Equal);
+        assert_ne!(low_priority, high_priority);
+
+        let low = Candidate {
+            author: low,
+            priority: low_priority,
+        };
+        let high = Candidate {
+            author: high,
+            priority: high_priority,
+        };
+        assert!(low.better_than(&high));
+        assert!(!high.better_than(&low));
+    }
+
+    #[test]
+    fn a_tick_repairs_a_stale_backup_without_an_expiry() {
+        let mut election = election();
+        let master = AuthorId([1; 32]);
+        let low = AuthorId([2; 32]);
+        let high = AuthorId([3; 32]);
+        election.claim(master, priority(1), 1_000);
+        election.claim(low, priority(1), 1_000);
+        election.claim(high, priority(1), 1_000);
+        assert_eq!(election.master().unwrap().author, master);
+        assert_eq!(election.backup().unwrap().author, low);
+
+        // A heartbeat from the master returns early, so this is the state a
+        // missed heartbeat from the lower author leaves behind: the stored
+        // backup is still the higher author while both claims are live.
+        election.backup = Some(Candidate {
+            author: high,
+            priority: priority(1),
+        });
+        election.heartbeat(master, Role::Master, priority(1), 1_500);
+        assert_eq!(election.backup().unwrap().author, high);
+
+        let change = election.tick(1_500);
+        assert_eq!(
+            election.backup().unwrap().author,
+            low,
+            "the tick did not recompute the backup"
+        );
+        assert!(matches!(change, ElectionChange::BackupChanged { .. }));
     }
 
     #[test]
