@@ -181,6 +181,8 @@ fn detail_prose(level: DetailLevel) -> String {
 }
 
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
+    state.ensure_avatars(ui.ctx());
+    state.ensure_attachment_previews(ui.ctx());
     let t = theme::palette(ui.ctx());
     // Setup and the full-page utility views own the window: the chat chrome is
     // not drawn underneath them, so no screen has two headers or two homes for
@@ -890,7 +892,14 @@ fn current_user_card(
         egui::vec2(40.0, 40.0),
     );
     let mut avatar_ui = ui.new_child(egui::UiBuilder::new().max_rect(avatar_rect));
-    avatar_tile(&mut avatar_ui, author, t.accent, status, t);
+    avatar_tile(
+        &mut avatar_ui,
+        author,
+        t.accent,
+        status,
+        state.avatar_image(author),
+        t,
+    );
 
     let text_rect = egui::Rect::from_min_max(
         egui::pos2(rect.left() + 54.0, rect.top() + 5.0),
@@ -1940,7 +1949,14 @@ pub(crate) fn message_row(
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
                 ui.add_space(2.0);
-                avatar_tile(ui, message.author, color, presence, t);
+                avatar_tile(
+                    ui,
+                    message.author,
+                    color,
+                    presence,
+                    state.avatar_image(message.author),
+                    t,
+                );
                 let width = ui.available_width();
                 ui.allocate_ui_with_layout(
                     egui::vec2(width, 0.0),
@@ -1998,6 +2014,43 @@ pub(crate) fn message_row(
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
                                 for attachment in &message.attachments {
+                                    let is_image = attachment.mime.starts_with("image/")
+                                        || ["png", "jpg", "jpeg", "webp"].iter().any(|ext| {
+                                            attachment
+                                                .name
+                                                .to_ascii_lowercase()
+                                                .ends_with(&format!(".{ext}"))
+                                        });
+                                    if is_image {
+                                        if let Some(texture) =
+                                            state.attachment_previews.get(&attachment.hash)
+                                        {
+                                            let response = ui.add(
+                                                egui::Image::new(texture)
+                                                    .fit_to_exact_size(egui::vec2(220.0, 140.0))
+                                                    .sense(Sense::click()),
+                                            );
+                                            if response.on_hover_text("open this image").clicked() {
+                                                actions.push(Action::OpenAttachment {
+                                                    guild_id,
+                                                    attachment: attachment.clone(),
+                                                });
+                                            }
+                                            continue;
+                                        }
+                                        if !state
+                                            .attachment_preview_fetching
+                                            .contains(&attachment.hash)
+                                            && !state
+                                                .attachment_preview_invalid
+                                                .contains(&attachment.hash)
+                                        {
+                                            actions.push(Action::LoadAttachmentPreview {
+                                                guild_id,
+                                                hash: attachment.hash,
+                                            });
+                                        }
+                                    }
                                     let label = format!(
                                         "[file: {}  {}]",
                                         attachment.name,
@@ -2220,15 +2273,25 @@ fn message_control_band(
 /// A small deterministic identicon. The pattern is mirrored left to right so
 /// it reads as a tag rather than noise, and the author colour keeps the same
 /// person recognisable across channels.
-fn avatar_tile(
+pub(crate) fn avatar_tile(
     ui: &mut egui::Ui,
     author: AuthorId,
     color: Color32,
     presence: PresenceStatus,
+    image: Option<&egui::TextureHandle>,
     t: &theme::Palette,
 ) -> egui::Response {
     let size = t.avatar;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_label(format!("avatar {}", author.short()));
+        builder.set_bounds(egui::accesskit::Rect {
+            x0: rect.min.x as f64,
+            y0: rect.min.y as f64,
+            x1: rect.max.x as f64,
+            y1: rect.max.y as f64,
+        });
+    });
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -2241,23 +2304,32 @@ fn avatar_tile(
         egui::StrokeKind::Inside,
     );
 
-    let bits = identicon(author.as_bytes());
-    let pad = (size * 0.12).round().max(2.0);
-    let cell = (size - pad * 2.0) / 5.0;
-    for row in 0..5 {
-        for column in 0..3 {
-            if !bits[row * 3 + column] {
-                continue;
-            }
-            for x in [column, 4 - column] {
-                let cell_rect = egui::Rect::from_min_size(
-                    egui::pos2(
-                        rect.left() + pad + x as f32 * cell,
-                        rect.top() + pad + row as f32 * cell,
-                    ),
-                    egui::vec2((cell - 1.0).max(1.0), (cell - 1.0).max(1.0)),
-                );
-                painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, color);
+    if let Some(image) = image {
+        let source = image.size_vec2();
+        let side = source.x.min(source.y).max(1.0);
+        let u = ((source.x - side) / 2.0) / source.x.max(1.0);
+        let v = ((source.y - side) / 2.0) / source.y.max(1.0);
+        let uv = egui::Rect::from_min_max(egui::pos2(u, v), egui::pos2(1.0 - u, 1.0 - v));
+        painter.image(image.id(), rect.shrink(1.0), uv, egui::Color32::WHITE);
+    } else {
+        let bits = identicon(author.as_bytes());
+        let pad = (size * 0.12).round().max(2.0);
+        let cell = (size - pad * 2.0) / 5.0;
+        for row in 0..5 {
+            for column in 0..3 {
+                if !bits[row * 3 + column] {
+                    continue;
+                }
+                for x in [column, 4 - column] {
+                    let cell_rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            rect.left() + pad + x as f32 * cell,
+                            rect.top() + pad + row as f32 * cell,
+                        ),
+                        egui::vec2((cell - 1.0).max(1.0), (cell - 1.0).max(1.0)),
+                    );
+                    painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, color);
+                }
             }
         }
     }
@@ -2470,31 +2542,12 @@ fn draw_composer(
                     ui,
                     "a",
                     "attach",
-                    "Read a file and send it with the next message",
+                    "Choose a file to send with the next message",
                     t,
                 )
                 .clicked()
                 {
-                    state.attach_open = !state.attach_open;
-                }
-                if state.attach_open {
-                    let width = (ui.available_width() - 64.0).max(120.0);
-                    let response = ui.add_sized(
-                        [width, 20.0],
-                        egui::TextEdit::singleline(&mut state.attach_path)
-                            .frame(field_frame(t))
-                            .hint_text("/path/to/file"),
-                    );
-                    let add =
-                        icon_text_button(ui, "+", "add", "Attach this path", t).clicked();
-                    let entered = response.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    let path = state.attach_path.trim().to_string();
-                    if (add || entered) && !path.is_empty() {
-                        actions.push(Action::StageAttachment {
-                            path: std::path::PathBuf::from(path),
-                        });
-                    }
+                    actions.push(Action::PickAttachment);
                 }
             });
 
@@ -3831,23 +3884,42 @@ fn settings_list(
                 settings_label(ui, "avatar", Some(detail_tag(DetailItem::Avatar)), t);
                 ui.horizontal(|ui| {
                     let author = state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
-                    let mut preview = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(egui::Rect::from_min_size(
-                                ui.cursor().min,
-                                egui::vec2(24.0, 24.0),
-                            ))
-                            .layout(egui::Layout::left_to_right(Align::Center)),
-                    );
                     avatar_tile(
-                        &mut preview,
+                        ui,
                         author,
                         t.accent,
                         state.own_presence,
+                        state.avatar_image(author),
                         t,
                     );
-                    ui.add_space(26.0);
-                    ui.label(RichText::new("initials are used").size(10.0).color(t.muted));
+                    ui.add_space(6.0);
+                    if icon_text_button(ui, "+", "pick image", "Choose an avatar image", t)
+                        .clicked()
+                    {
+                        actions.push(Action::PickAvatar);
+                    }
+                    if state.avatar_image(author).is_some()
+                        && let Some(guild_id) = state.selected_guild
+                        && icon_text_button(
+                            ui,
+                            "x",
+                            "use identicon",
+                            "Clear the avatar image",
+                            t,
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::ClearAvatar { guild_id });
+                    }
+                    ui.label(
+                        RichText::new(if state.avatar_image(author).is_some() {
+                            "image avatar"
+                        } else {
+                            "identicon by default"
+                        })
+                        .size(10.0)
+                        .color(t.muted),
+                    );
                 });
                 row_divider(ui, t);
 
@@ -4596,7 +4668,7 @@ fn draw_settings_page(
 fn setup_step_content(
     ui: &mut egui::Ui,
     state: &mut AppState,
-    _actions: &mut Vec<Action>,
+    actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
     let Some(step) = state.wizard_step else {
@@ -4725,26 +4797,35 @@ fn setup_step_content(
             settings_label(ui, "avatar", Some("optional"), t);
             ui.horizontal(|ui| {
                 let author = state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
-                let mut preview = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(egui::Rect::from_min_size(
-                            ui.cursor().min,
-                            egui::vec2(40.0, 40.0),
-                        ))
-                        .layout(egui::Layout::left_to_right(Align::Center)),
+                avatar_tile(
+                    ui,
+                    author,
+                    t.accent,
+                    PresenceStatus::Offline,
+                    state.avatar_image(author),
+                    t,
                 );
-                avatar_tile(&mut preview, author, t.accent, PresenceStatus::Offline, t);
-                ui.add_space(42.0);
-                ui.label(RichText::new("initials are used").size(11.0).color(t.muted));
+                ui.add_space(6.0);
+                if icon_text_button(ui, "+", "pick image", "Choose an avatar image", t).clicked() {
+                    actions.push(Action::PickAvatar);
+                }
+                if state.avatar_image(author).is_some()
+                    && icon_text_button(ui, "x", "use identicon", "Clear the avatar", t).clicked()
+                {
+                    state.avatar_hashes.remove(&author);
+                    state.pending_avatar = None;
+                }
+                ui.label(
+                    RichText::new(if state.avatar_image(author).is_some() {
+                        "image avatar"
+                    } else {
+                        "identicon by default"
+                    })
+                    .size(11.0)
+                    .color(t.muted),
+                );
             });
             row_divider(ui, t);
-
-            #[cfg(feature = "unbacked-ui")]
-            {
-                settings_label(ui, "avatar choice", Some("optional"), t);
-                settings_value(ui, "[ choose an avatar ]  or  [ use initials ]", t);
-                row_divider(ui, t);
-            }
 
             settings_label(ui, "bio and links", Some("after setup"), t);
             settings_value(ui, "set them from your profile editor", t);

@@ -186,6 +186,7 @@ fn every_frontend_operation_roundtrips_over_the_socket() {
             "building ovvc",
             "she/her",
             &["https://example.com".to_string()],
+            None,
         )
         .unwrap();
     assert!(profile_event.verify().is_ok());

@@ -3765,9 +3765,10 @@ impl Daemon {
                 about,
                 pronouns,
                 links,
+                avatar,
             } => Ok(Reply::Event(
                 self.client
-                    .set_profile(guild_id, &about, &pronouns, &links)
+                    .set_profile(guild_id, &about, &pronouns, &links, avatar)
                     .map_err(to_ipc)?,
             )),
             Op::GetMember { guild_id, author } => Ok(Reply::Member(

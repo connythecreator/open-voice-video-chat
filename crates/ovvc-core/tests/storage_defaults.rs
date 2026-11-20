@@ -357,7 +357,7 @@ fn unsupported_defaults_report_a_useful_error() {
         "event-backed membership",
     );
     assert_invalid(
-        stub.set_profile(guild, &identity, "about", "they", &[])
+        stub.set_profile(guild, &identity, "about", "they", &[], None)
             .map(|_| ()),
         "profiles",
     );

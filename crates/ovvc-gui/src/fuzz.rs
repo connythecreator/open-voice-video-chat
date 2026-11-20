@@ -278,6 +278,7 @@ impl World {
             about,
             pronouns,
             links,
+            avatar: None,
             joined_at: 1_700_000_000,
             updated_at: 1_700_000_100,
             message_count: count,
@@ -720,6 +721,7 @@ impl Fake {
                 about,
                 pronouns,
                 links,
+                avatar: _,
             } => {
                 self.set_profile_calls += 1;
                 self.last_profile_links = links.clone();

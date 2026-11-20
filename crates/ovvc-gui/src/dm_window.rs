@@ -13,6 +13,7 @@ use crate::theme;
 
 /// Draw the whole direct-message window into the viewport's root UI.
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
+    state.ensure_avatars(ui.ctx());
     let t = theme::palette(ui.ctx());
     let selected = state
         .dm
@@ -197,6 +198,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         .show(ui, |ui| {
             ui.label(egui::RichText::new("profile").size(11.0).color(t.muted));
             if let Some(conversation) = &selected {
+                crate::ui::avatar_tile(
+                    ui,
+                    conversation.peer.author,
+                    t.cyan,
+                    state.presence_for(conversation.peer.author),
+                    state.avatar_image(conversation.peer.author),
+                    &t,
+                );
                 ui.label(
                     egui::RichText::new(&conversation.peer.display_name)
                         .size(13.0)

@@ -1038,6 +1038,7 @@ async fn profile_ops_and_the_direct_message_list_roundtrip() {
                 about: "built during the profile e2e".to_string(),
                 pronouns: "they/them".to_string(),
                 links: vec!["https://example.com".to_string()],
+                avatar: None,
             })
             .await,
         |reply| match reply {

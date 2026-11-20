@@ -22,9 +22,9 @@ path = "src/main.rs"
 default = ["desktop"]
 # egui rendering, the theme and the async bridge. No windowing system needed,
 # so the headless render tests and the render fuzzer can build this alone.
-ui = ["dep:egui", "dep:ovvc-egui-widgets"]
+ui = ["dep:egui", "dep:ovvc-egui-widgets", "dep:image"]
 # The eframe application shell on top of `ui`.
-desktop = ["ui", "dep:eframe", "dep:image", "dep:wgpu"]
+desktop = ["ui", "dep:eframe", "dep:wgpu", "dep:rfd"]
 # Design-review controls and screens whose daemon backing does not exist yet.
 # Off by default, so a release build contains neither the control nor its copy.
 unbacked-ui = ["ui"]
@@ -35,7 +35,7 @@ clap.workspace = true
 directories.workspace = true
 eframe = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
 ovvc-control = { path = "../ovvc-control" }
 ovvc-config = { path = "../ovvc-config" }
 ovvc-core = { path = "../ovvc-core" }
@@ -51,6 +51,10 @@ tokio = { workspace = true }
 # needs DX12 explicitly or wgpu panics at startup with no implemented backend.
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { workspace = true, optional = true, features = ["x11", "wayland"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"], optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = { version = "0.18", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 eframe = { workspace = true, optional = true }

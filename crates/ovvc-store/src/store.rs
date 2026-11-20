@@ -1285,6 +1285,17 @@ impl Store {
                 }
                 validate_profile(about, pronouns, links)?;
             }
+            EventKind::MemberProfileUpdatedV2 {
+                about,
+                pronouns,
+                links,
+                avatar: _,
+            } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                validate_profile(about, pronouns, links)?;
+            }
             EventKind::DirectMessageOpened { peer, dm } => {
                 if guild.is_none() {
                     return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
@@ -1520,6 +1531,7 @@ impl Store {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
         identity: &Identity,
     ) -> Result<SignedEvent> {
         if self.get_guild_inner(guild_id)?.is_none() {
@@ -1532,16 +1544,20 @@ impl Store {
             );
         }
         validate_profile(about, pronouns, links)?;
-        self.append_new_event(
-            guild_id,
-            None,
-            EventKind::MemberProfileUpdated {
+        let kind = match avatar {
+            Some(avatar) => EventKind::MemberProfileUpdatedV2 {
+                about: about.to_string(),
+                pronouns: pronouns.to_string(),
+                links: links.to_vec(),
+                avatar,
+            },
+            None => EventKind::MemberProfileUpdated {
                 about: about.to_string(),
                 pronouns: pronouns.to_string(),
                 links: links.to_vec(),
             },
-            identity,
-        )
+        };
+        self.append_new_event(guild_id, None, kind, identity)
     }
 
     /// Resolve the latest profile and derive activity by folding the guild log.
@@ -1564,7 +1580,10 @@ impl Store {
                 continue;
             }
             last_activity = last_activity.max(event.body.timestamp);
-            if matches!(event.body.kind, EventKind::MemberProfileUpdated { .. }) {
+            if matches!(
+                event.body.kind,
+                EventKind::MemberProfileUpdated { .. } | EventKind::MemberProfileUpdatedV2 { .. }
+            ) {
                 let event_id = event.id()?;
                 let candidate = (event.body.lamport, event_id);
                 let better = latest
@@ -1576,7 +1595,7 @@ impl Store {
             }
         }
 
-        let (about, pronouns, links, updated_at) = match latest {
+        let (about, pronouns, links, avatar, updated_at) = match latest {
             Some((_, _, event)) => match &event.body.kind {
                 EventKind::MemberProfileUpdated {
                     about,
@@ -1586,11 +1605,24 @@ impl Store {
                     about.clone(),
                     pronouns.clone(),
                     links.clone(),
+                    None,
                     event.body.timestamp,
                 ),
-                _ => (String::new(), String::new(), Vec::new(), 0),
+                EventKind::MemberProfileUpdatedV2 {
+                    about,
+                    pronouns,
+                    links,
+                    avatar,
+                } => (
+                    about.clone(),
+                    pronouns.clone(),
+                    links.clone(),
+                    Some(*avatar),
+                    event.body.timestamp,
+                ),
+                _ => (String::new(), String::new(), Vec::new(), None, 0),
             },
-            None => (String::new(), String::new(), Vec::new(), 0),
+            None => (String::new(), String::new(), Vec::new(), None, 0),
         };
 
         let message_count = timeline(&events)?
@@ -1610,6 +1642,7 @@ impl Store {
             about,
             pronouns,
             links,
+            avatar,
             joined_at: member.joined_at,
             updated_at,
             message_count,
@@ -2743,6 +2776,7 @@ fn insert_event_indexes(
         | EventKind::ReactionAdded { .. }
         | EventKind::ReactionRemoved { .. }
         | EventKind::MemberProfileUpdated { .. }
+        | EventKind::MemberProfileUpdatedV2 { .. }
         | EventKind::DirectMessageOpened { .. }
         | EventKind::Unknown { .. } => {}
         EventKind::ReadUpTo { event_id } => {
@@ -3134,8 +3168,9 @@ impl Storage for Store {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
     ) -> CoreResult<SignedEvent> {
-        core_result(self.set_profile_inner(guild_id, about, pronouns, links, identity))
+        core_result(self.set_profile_inner(guild_id, about, pronouns, links, avatar, identity))
     }
 
     fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> CoreResult<MemberProfile> {

@@ -10,8 +10,8 @@ use std::path::PathBuf;
 
 use ovvc_control::{ControlSnapshot, PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
-    Attachment, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, Diagnostic,
-    DirectConversation, ErrorClass, EventId, EventKind, GuildId, GuildMeta,
+    Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView,
+    Diagnostic, DirectConversation, ErrorClass, EventId, EventKind, GuildId, GuildMeta,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
     MemberInfo, MemberProfile, NotificationSettings, QuietHours, SignedEvent, SyncCursor,
     TimelineEntry, parse_mentions, timeline,
@@ -111,6 +111,28 @@ pub enum RequestTag {
     },
     /// A message posted from the DM window.
     DmSend,
+    /// One member's profile, fetched only to learn their avatar hash.
+    AvatarProfile {
+        guild_id: GuildId,
+        author: AuthorId,
+    },
+    /// One avatar image blob, after a profile named its hash.
+    AvatarBlob {
+        hash: AttachmentId,
+    },
+    /// One image attachment preview blob.
+    AttachmentPreview {
+        hash: AttachmentId,
+    },
+    /// A blob upload for an avatar; the reply carries its hash so the app can
+    /// publish the profile event.
+    AvatarUpload {
+        guild_id: GuildId,
+        hash: AttachmentId,
+        about: String,
+        pronouns: String,
+        links: Vec<String>,
+    },
     SetPresence,
     NotificationSettings,
     SetNotificationSettings,
@@ -305,6 +327,24 @@ pub enum Action {
         about: String,
         pronouns: String,
         links: Vec<String>,
+        avatar: Option<AttachmentId>,
+    },
+    /// Open the native file picker for the avatar image.
+    PickAvatar,
+    /// Open the native file picker for an attachment.
+    PickAttachment,
+    /// Fetch the bytes for an image attachment preview.
+    LoadAttachmentPreview {
+        guild_id: GuildId,
+        hash: AttachmentId,
+    },
+    /// Read and validate an avatar image from a path.
+    SetAvatar {
+        path: PathBuf,
+    },
+    /// Drop the avatar and go back to the identicon.
+    ClearAvatar {
+        guild_id: GuildId,
     },
     /// Open (or reopen) the direct conversation with a member of `context`.
     OpenDirectMessage {
@@ -993,9 +1033,6 @@ pub struct AppState {
     pub(crate) pending_attachments: HashMap<u64, Vec<StagedAttachment>>,
     /// Next id for a send that carries files.
     pub next_send_id: u64,
-    /// Whether the path field below the composer is open.
-    pub attach_open: bool,
-    pub attach_path: String,
 
     pub typing: HashMap<(ChannelId, AuthorId), u64>,
     pub presence: HashMap<AuthorId, PresenceStatus>,
@@ -1070,6 +1107,28 @@ pub struct AppState {
     pub profile_about: String,
     pub profile_pronouns: String,
     pub profile_links: String,
+    /// The avatar hash the newest profile names for each author.
+    pub avatar_hashes: HashMap<AuthorId, AttachmentId>,
+    /// Decoded or still encoded avatar bytes, keyed by blob hash.
+    pub avatar_bytes: HashMap<AttachmentId, Vec<u8>>,
+    /// Blobs still to fetch, with the guild they belong to.
+    pub avatar_fetch_queue: Vec<(GuildId, AttachmentId)>,
+    /// Hashes whose bytes are not a usable image.
+    pub avatar_invalid: HashSet<AttachmentId>,
+    /// The setup avatar chosen before there is a commune to publish it to.
+    pub pending_avatar: Option<(AttachmentId, Vec<u8>)>,
+    /// The local member's profile, kept for an avatar upload that must not
+    /// overwrite the other profile fields.
+    pub self_profile: Option<MemberProfile>,
+    /// Decoded avatar images for the draw pass.
+    #[cfg(feature = "ui")]
+    pub avatar_textures: HashMap<AttachmentId, egui::TextureHandle>,
+    /// Image attachment bytes and their decoded previews.
+    pub attachment_preview_bytes: HashMap<AttachmentId, Vec<u8>>,
+    pub attachment_preview_fetching: HashSet<AttachmentId>,
+    pub attachment_preview_invalid: HashSet<AttachmentId>,
+    #[cfg(feature = "ui")]
+    pub attachment_previews: HashMap<AttachmentId, egui::TextureHandle>,
     /// A direct-message open is in flight for this peer.
     pub dm_opening: Option<AuthorId>,
 
@@ -1489,7 +1548,81 @@ impl AppState {
             about,
             pronouns,
             links,
+            avatar: self
+                .identity
+                .and_then(|author| self.avatar_hashes.get(&author).copied()),
         })
+    }
+
+    /// The decoded avatar for `author`, when one is cached.
+    #[cfg(feature = "ui")]
+    pub fn avatar_image(&self, author: AuthorId) -> Option<&egui::TextureHandle> {
+        let hash = self.avatar_hashes.get(&author)?;
+        self.avatar_textures.get(hash)
+    }
+
+    /// Decode every avatar blob that has no texture yet.
+    ///
+    /// The decode is bounded and runs once per hash. A bad image is marked
+    /// invalid so a hostile or broken blob cannot be retried every frame.
+    #[cfg(feature = "ui")]
+    pub fn ensure_avatars(&mut self, ctx: &egui::Context) {
+        let pending: Vec<(AttachmentId, Vec<u8>)> = self
+            .avatar_bytes
+            .iter()
+            .map(|(hash, bytes)| (*hash, bytes.clone()))
+            .collect();
+        for (hash, bytes) in pending {
+            if self.avatar_textures.contains_key(&hash) || self.avatar_invalid.contains(&hash) {
+                continue;
+            }
+            match decode_avatar(&bytes) {
+                Some((width, height, rgba)) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                    let texture = ctx.load_texture(
+                        format!("ovvc-avatar-{hash:?}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.avatar_textures.insert(hash, texture);
+                }
+                None => {
+                    self.avatar_invalid.insert(hash);
+                    self.notice = Some("the avatar image could not be decoded".to_string());
+                }
+            }
+        }
+    }
+
+    /// Decode every image attachment preview that has no texture yet.
+    #[cfg(feature = "ui")]
+    pub fn ensure_attachment_previews(&mut self, ctx: &egui::Context) {
+        let pending: Vec<(AttachmentId, Vec<u8>)> = self
+            .attachment_preview_bytes
+            .iter()
+            .map(|(hash, bytes)| (*hash, bytes.clone()))
+            .collect();
+        for (hash, bytes) in pending {
+            if self.attachment_previews.contains_key(&hash)
+                || self.attachment_preview_invalid.contains(&hash)
+            {
+                continue;
+            }
+            match decode_image(&bytes, 8 * 1024 * 1024, 2048) {
+                Some((width, height, rgba)) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                    let texture = ctx.load_texture(
+                        format!("ovvc-preview-{hash:?}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.attachment_previews.insert(hash, texture);
+                }
+                None => {
+                    self.attachment_preview_invalid.insert(hash);
+                }
+            }
+        }
     }
 
     // --- direct messages ---------------------------------------------------
@@ -1597,8 +1730,6 @@ impl AppState {
             Message::AttachmentStaged { path, result } => match result {
                 Ok(staged) => {
                     self.staged_attachments.push(staged);
-                    self.attach_path.clear();
-                    self.attach_open = false;
                     self.notice = Some(format!(
                         "attached {} ({})",
                         self.staged_attachments
@@ -1671,6 +1802,13 @@ impl AppState {
                 // exists to clear them after a post the daemon accepted.
                 if let RequestTag::SendRichMessage(send_id) = tag {
                     self.pending_attachments.remove(&send_id);
+                }
+                if let RequestTag::AvatarBlob { hash } = tag {
+                    self.avatar_invalid.insert(hash);
+                }
+                if let RequestTag::AttachmentPreview { hash } = tag {
+                    self.attachment_preview_fetching.remove(&hash);
+                    self.attachment_preview_invalid.insert(hash);
                 }
                 self.error = Some(error.message);
                 return;
@@ -1955,7 +2093,38 @@ impl AppState {
                     self.profile_stale = false;
                 }
             }
-            (RequestTag::SetProfile, Reply::Event(_)) => {
+            (RequestTag::AvatarProfile { guild_id, author }, Reply::Member(profile)) => {
+                if let Some(hash) = profile.avatar {
+                    self.avatar_hashes.insert(author, hash);
+                    self.avatar_fetch_queue.push((guild_id, hash));
+                } else {
+                    self.avatar_hashes.remove(&author);
+                }
+                if self.identity == Some(author) {
+                    self.self_profile = Some(profile);
+                }
+            }
+            (RequestTag::AvatarBlob { hash }, Reply::Blob(Some(bytes))) => {
+                self.avatar_bytes.insert(hash, bytes);
+            }
+            (RequestTag::AvatarBlob { hash }, Reply::Blob(None)) => {
+                self.avatar_invalid.insert(hash);
+                self.notice = Some("the avatar image is not available".to_string());
+            }
+            (RequestTag::AttachmentPreview { hash }, Reply::Blob(Some(bytes))) => {
+                self.attachment_preview_fetching.remove(&hash);
+                self.attachment_preview_bytes.insert(hash, bytes);
+            }
+            (RequestTag::AttachmentPreview { hash }, Reply::Blob(None)) => {
+                self.attachment_preview_fetching.remove(&hash);
+                self.attachment_preview_invalid.insert(hash);
+            }
+            (RequestTag::SetProfile, Reply::Event(event)) => {
+                if let EventKind::MemberProfileUpdatedV2 { avatar, .. } = &event.body.kind
+                    && self.identity == Some(event.body.author)
+                {
+                    self.avatar_hashes.insert(event.body.author, *avatar);
+                }
                 self.profile_saving = false;
                 self.profile_editing = false;
                 // The daemon also emits the profile event, but asking now keeps
@@ -2825,8 +2994,6 @@ impl AppState {
         self.search_hits.clear();
         self.staged_attachments.clear();
         self.pending_attachments.clear();
-        self.attach_open = false;
-        self.attach_path.clear();
         if let Some(channel) = channel {
             self.unread.insert(channel, 0);
         }
@@ -2946,6 +3113,33 @@ impl AppState {
     pub fn mentions_in(&self, body: &str) -> Vec<AuthorId> {
         parse_mentions(body, &self.members)
     }
+}
+
+/// Decode an avatar image with a hard bound on the bytes and the pixels.
+#[cfg(feature = "ui")]
+fn decode_image(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_pixels: u32,
+) -> Option<(usize, usize, Vec<u8>)> {
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    let image = image::load_from_memory(bytes).ok()?;
+    if image.width() > max_pixels || image.height() > max_pixels {
+        return None;
+    }
+    let rgba = image.to_rgba8();
+    Some((
+        rgba.width() as usize,
+        rgba.height() as usize,
+        rgba.into_raw(),
+    ))
+}
+
+#[cfg(feature = "ui")]
+fn decode_avatar(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    decode_image(bytes, 2 * 1024 * 1024, 2048)
 }
 
 /// Turn raw channel events into renderable messages.
@@ -4118,6 +4312,7 @@ mod tests {
             about: "about text".to_string(),
             pronouns: "they/them".to_string(),
             links: vec!["https://example.com".to_string()],
+            avatar: None,
             joined_at: 1_700_000_000,
             updated_at: 1_700_000_100,
             message_count: 12,
@@ -4254,6 +4449,7 @@ mod tests {
                     "https://a.example".to_string(),
                     "http://b.example".to_string()
                 ],
+                avatar: None,
             }
         );
 
@@ -4962,6 +5158,95 @@ mod tests {
         assert!(state.dm.messages.is_empty());
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].body, "commune");
+    }
+
+    #[cfg(feature = "ui")]
+    const ONE_PIXEL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_profile_avatar_hash_is_cached_and_decodes_into_a_texture() {
+        let author = identity().author_id();
+        let guild = crate::state::tests::guild();
+        let hash = AttachmentId([9u8; 32]);
+        let mut profile = profile_for(author, "Ada");
+        profile.avatar = Some(hash);
+        let mut state = AppState::new();
+
+        state.apply_reply(
+            RequestTag::AvatarProfile {
+                guild_id: guild.id,
+                author,
+            },
+            Ok(Reply::Member(profile)),
+        );
+        assert_eq!(state.avatar_hashes.get(&author), Some(&hash));
+        state.apply_reply(
+            RequestTag::AvatarBlob { hash },
+            Ok(Reply::Blob(Some(ONE_PIXEL_PNG.to_vec()))),
+        );
+        state.ensure_avatars(&egui::Context::default());
+
+        assert!(
+            state.avatar_image(author).is_some(),
+            "the avatar blob did not decode into a texture"
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn an_invalid_avatar_falls_back_to_the_identicon() {
+        let author = identity().author_id();
+        let guild = crate::state::tests::guild();
+        let hash = AttachmentId([9u8; 32]);
+        let mut profile = profile_for(author, "Ada");
+        profile.avatar = Some(hash);
+        let mut state = AppState::new();
+        state.apply_reply(
+            RequestTag::AvatarProfile {
+                guild_id: guild.id,
+                author,
+            },
+            Ok(Reply::Member(profile)),
+        );
+        state.apply_reply(
+            RequestTag::AvatarBlob { hash },
+            Ok(Reply::Blob(Some(vec![1, 2, 3]))),
+        );
+        state.ensure_avatars(&egui::Context::default());
+
+        assert!(state.avatar_image(author).is_none());
+        assert!(state.avatar_invalid.contains(&hash));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("avatar")),
+            "a bad avatar did not produce a notice: {:?}",
+            state.notice
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn an_image_attachment_preview_decodes_into_a_texture() {
+        let hash = AttachmentId([9u8; 32]);
+        let mut state = AppState::new();
+        state.apply_reply(
+            RequestTag::AttachmentPreview { hash },
+            Ok(Reply::Blob(Some(ONE_PIXEL_PNG.to_vec()))),
+        );
+        state.ensure_attachment_previews(&egui::Context::default());
+        assert!(
+            state.attachment_previews.contains_key(&hash),
+            "the image attachment preview did not decode"
+        );
     }
 
     #[test]

@@ -598,8 +598,9 @@ pub trait Storage: Send {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
     ) -> Result<SignedEvent> {
-        let _ = (guild_id, identity, about, pronouns, links);
+        let _ = (guild_id, identity, about, pronouns, links, avatar);
         Err(CoreError::InvalidInput(
             "this storage backend does not support profiles".to_string(),
         ))

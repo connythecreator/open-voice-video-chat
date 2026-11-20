@@ -2613,7 +2613,10 @@ impl App {
             }
             _ => return,
         };
-        match self.client.set_profile(guild, &about, &pronouns, &links) {
+        match self
+            .client
+            .set_profile(guild, &about, &pronouns, &links, None)
+        {
             Ok(_) => {
                 self.error = None;
                 self.status = match field {
@@ -3082,7 +3085,8 @@ impl App {
                         self.members_dirty = true;
                         self.unread_dirty = true;
                     }
-                    EventKind::MemberProfileUpdated { .. } => {
+                    EventKind::MemberProfileUpdated { .. }
+                    | EventKind::MemberProfileUpdatedV2 { .. } => {
                         if self.profile_author == Some(event.body.author) {
                             self.refresh_profile_overlay();
                         }
@@ -4038,6 +4042,7 @@ mod tests {
                 "about me",
                 "they/them",
                 &["https://example.com".into()],
+                None,
             )
             .expect("own profile");
         let bob = add_member(&client, guild, "bob", 7).author_id();
@@ -4084,7 +4089,7 @@ mod tests {
         assert!(overlay_text(&app).contains("(not set)"));
 
         let event = client
-            .set_profile(guild, "written elsewhere", "", &[])
+            .set_profile(guild, "written elsewhere", "", &[], None)
             .expect("profile");
         app.on_client_event(ClientEvent::Event {
             guild_id: guild,

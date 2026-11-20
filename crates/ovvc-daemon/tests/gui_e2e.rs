@@ -1477,6 +1477,7 @@ fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
             about: "frontend tested".to_string(),
             pronouns: "they/them".to_string(),
             links: vec!["https://example.com".to_string()],
+            avatar: None,
         },
         RequestTag::SetProfile,
     );
