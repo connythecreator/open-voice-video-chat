@@ -7,16 +7,16 @@
 //! prompt, and a status bar along the bottom. All colours come from the
 //! [`theme::Palette`] installed for the context.
 
+use crate::widgets::{
+    Tone, bordered_button, field_frame, icon_button, icon_text_button, primary_button, row_divider,
+    separator, tooltip,
+};
 use egui::text::LayoutJob;
 use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
 use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, ChannelView, ErrorClass, GuildId, GuildMeta,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
-};
-use ovvc_egui_widgets::widgets::{
-    Tone, bordered_button, field_frame, icon_button, icon_text_button, primary_button, row_divider,
-    separator, tooltip,
 };
 use ovvc_frontend::{Presence, VOICE_CAPACITY, format_date, reaction_label};
 use ovvc_ipc::{AudioDeviceDto, PolicyView, SearchHit, VoiceAudioStats};

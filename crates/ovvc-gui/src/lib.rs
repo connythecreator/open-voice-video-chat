@@ -29,5 +29,7 @@ pub mod startup_ui;
 pub mod theme;
 #[cfg(feature = "ui")]
 pub mod ui;
+#[cfg(feature = "ui")]
+pub mod widgets;
 
 pub use state::{Action, AppState, Dialog, Message, RequestTag};

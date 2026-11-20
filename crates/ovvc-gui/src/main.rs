@@ -5,13 +5,12 @@ mod main {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    use anyhow::{Context, Result};
+    use anyhow::Result;
     use clap::Parser;
     use eframe::egui;
-    use ovvc_config::Config;
     use ovvc_gui::app::App;
     use ovvc_gui::startup::{Plugins, Startup};
-    use ovvc_ipc::{Endpoint, default_data_dir, endpoint_ready};
+    use ovvc_ipc::{Endpoint, endpoint_ready};
 
     #[derive(Debug, Parser)]
     #[command(name = "ovvc-gui", version, about = "Desktop client for ovvc")]
@@ -66,28 +65,25 @@ mod main {
     /// This runs before the window is created, because the same configuration
     /// chooses the store and socket the window attaches to. A broken config is
     /// reported instead of silently pointing the GUI at the platform default.
-    fn load_effective_config(args: &Args) -> Result<ovvc_config::LoadedConfig> {
-        let paths = ovvc_config::ConfigPaths::discover().context("locating configuration")?;
-        let overrides = ovvc_config::Overrides {
-            config: args.config.clone(),
-            profile: args.profile.clone(),
-            data_dir: args.data_dir.clone(),
-            socket: args.socket.clone(),
-            theme: None,
-        };
-        ovvc_config::load(&paths, overrides).context("loading configuration")
-    }
-
     pub fn run() -> Result<()> {
         let args = Args::parse();
-        let loaded = load_effective_config(&args)?;
+        let loaded = ovvc_frontend::setup::load_config(
+            args.config.clone(),
+            args.profile.clone(),
+            args.data_dir.clone(),
+            args.socket.clone(),
+        )?;
         let config = loaded.config;
         let client_config = Some(config.client.clone());
         let plugin_policy = Plugins {
             allowed: config.plugins.allowed.len(),
         };
-        let data_dir = resolve_data_dir(&config)?;
-        let endpoint = resolve_endpoint(&args, &config, &data_dir)?;
+        let data_dir = ovvc_frontend::setup::data_dir(config.data_dir.as_deref())?;
+        let endpoint = ovvc_frontend::setup::endpoint(
+            args.endpoint.as_deref(),
+            config.socket.as_deref(),
+            &data_dir,
+        )?;
 
         if args.print_paths {
             println!("data_dir={}", data_dir.display());
@@ -156,32 +152,6 @@ mod main {
             }),
         )
         .map_err(|error| anyhow::anyhow!("eframe: {error}"))
-    }
-
-    /// The resolved data directory: explicit override or config value, then the
-    /// platform default.
-    fn resolve_data_dir(config: &Config) -> Result<PathBuf> {
-        if let Some(path) = &config.data_dir {
-            return Ok(path.clone());
-        }
-        default_data_dir().context("could not determine a per-user data directory")
-    }
-
-    /// The resolved control endpoint: the explicit flag, then the config value
-    /// as a Unix socket, then the daemon's discovery record, then the per-user
-    /// default. A build that cannot open the chosen kind fails here instead of
-    /// opening a window that can never reach its daemon.
-    fn resolve_endpoint(args: &Args, config: &Config, data_dir: &Path) -> Result<Endpoint> {
-        let explicit = match args.endpoint.as_deref() {
-            Some(raw) => Some(
-                raw.parse::<Endpoint>()
-                    .with_context(|| format!("parsing --endpoint {raw:?}"))?,
-            ),
-            None => None,
-        };
-        let endpoint = ovvc_ipc::resolve_endpoint(data_dir, explicit, config.socket.as_deref());
-        ovvc_ipc::require_supported(&endpoint).map_err(|error| anyhow::anyhow!(error))?;
-        Ok(endpoint)
     }
 
     /// Start the sibling daemon binary. The GUI stays usable if this fails; it

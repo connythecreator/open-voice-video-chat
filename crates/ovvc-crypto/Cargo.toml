@@ -15,7 +15,6 @@ ovvc-core = { path = "../ovvc-core" }
 blake3.workspace = true
 chacha20poly1305.workspace = true
 rand.workspace = true
-serde.workspace = true
 thiserror.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true

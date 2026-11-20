@@ -10,6 +10,7 @@ pub mod detail;
 pub mod format;
 pub mod policy;
 pub mod presence;
+pub mod setup;
 pub mod voice;
 
 pub use detail::DetailLevel;

@@ -5504,7 +5504,6 @@ dependencies = [
  "ovvc-media",
  "postcard",
  "serde",
- "tempfile",
  "thiserror 2.0.21",
  "time",
 ]
@@ -5533,7 +5532,6 @@ dependencies = [
  "chacha20poly1305 0.10.1",
  "ovvc-core",
  "rand 0.8.8",
- "serde",
  "thiserror 2.0.21",
  "x25519-dalek 2.0.1",
  "zeroize",
@@ -5564,26 +5562,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "time",
  "tokio",
-]
-
-[[package]]
-name = "ovvc-egui-widgets"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "egui",
- "ovvc-control",
- "ovvc-theme",
- "tempfile",
 ]
 
 [[package]]
 name = "ovvc-frontend"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "ovvc-config",
  "ovvc-control",
  "ovvc-core",
@@ -5607,7 +5594,6 @@ dependencies = [
  "ovvc-config",
  "ovvc-control",
  "ovvc-core",
- "ovvc-egui-widgets",
  "ovvc-frontend",
  "ovvc-ipc",
  "ovvc-media",
@@ -5642,11 +5628,9 @@ dependencies = [
 name = "ovvc-media"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "ovvc-core",
  "postcard",
  "serde",
- "tempfile",
  "thiserror 2.0.21",
  "time",
 ]
@@ -5708,7 +5692,6 @@ dependencies = [
  "serde",
  "serde_json",
  "str0m",
- "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",

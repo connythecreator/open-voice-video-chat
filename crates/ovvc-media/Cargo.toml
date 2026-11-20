@@ -20,8 +20,6 @@ ovvc-core = { path = "../ovvc-core" }
 serde.workspace = true
 thiserror.workspace = true
 time.workspace = true
-blake3.workspace = true
 
 [dev-dependencies]
 postcard.workspace = true
-tempfile.workspace = true

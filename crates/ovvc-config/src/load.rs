@@ -1514,7 +1514,7 @@ mod tests {
              profile = \"default\"\n\
              \n\
              [daemon]\nnotify = false\ntray = false\nonline = false\n\
-             [audio]\nengine = \"opus\"\nbackend = \"auto\"\nsample_rate = 48000\nframe_ms = 20\nprofile = \"voice-standard\"\nptt_only = false\nplugins = []\n\
+             [audio]\nengine = \"opus\"\nbackend = \"auto\"\nsample_rate = 48000\nframe_ms = 20\nprofile = \"voice-standard\"\n\
              [policy.media]\nversion = 1\ne2ee = true\ntransport = \"direct\"\ntopology = \"mesh\"\ncodecs = [\"opus\", \"vp9\"]\nmax_bitrate_kbps = 128\nallow_video_over_tor = false\n",
         );
         let loaded = load_default(&paths);

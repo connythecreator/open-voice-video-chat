@@ -12,14 +12,14 @@ mod spinner;
 mod theme;
 mod ui;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use ovvc_client::Multiaddr;
-use ovvc_config::{Config, LoadedConfig};
+use ovvc_config::Config;
 use ovvc_ipc::Endpoint;
 use ovvc_remote::{ConnectOptions, Frontend, RemoteClient};
 use ratatui::crossterm::event::{self, Event};
@@ -95,9 +95,18 @@ fn main() -> Result<()> {
     // A file, `OVVC_DATA_DIR`/`OVVC_SOCKET`, `--data-dir`/`--socket` and the
     // active profile are all resolved by the loader, so the TUI, GUI and CLI
     // agree on one data directory and one control socket.
-    let loaded = load_effective_config(&cli)?;
-    let data_dir = resolve_data_dir(&loaded.config)?;
-    let endpoint = resolve_endpoint(&cli, &loaded.config, &data_dir)?;
+    let loaded = ovvc_frontend::setup::load_config(
+        cli.config.clone(),
+        cli.profile.clone(),
+        cli.data_dir_override(),
+        cli.socket.clone(),
+    )?;
+    let data_dir = ovvc_frontend::setup::data_dir(loaded.config.data_dir.as_deref())?;
+    let endpoint = ovvc_frontend::setup::endpoint(
+        cli.endpoint.as_deref(),
+        loaded.config.socket.as_deref(),
+        &data_dir,
+    )?;
 
     if cli.print_paths {
         println!("data_dir={}", data_dir.display());
@@ -123,19 +132,6 @@ fn main() -> Result<()> {
     runtime.block_on(run(cli, loaded.config, data_dir, endpoint))
 }
 
-/// Load every configuration layer with this process's explicit overrides.
-fn load_effective_config(cli: &Cli) -> Result<LoadedConfig> {
-    let paths = ovvc_config::ConfigPaths::discover().context("locating configuration")?;
-    let overrides = ovvc_config::Overrides {
-        config: cli.config.clone(),
-        profile: cli.profile.clone(),
-        data_dir: cli.data_dir_override(),
-        socket: cli.socket.clone(),
-        theme: None,
-    };
-    ovvc_config::load(&paths, overrides).context("loading configuration")
-}
-
 impl Cli {
     /// The data directory this process was explicitly given.
     ///
@@ -149,32 +145,6 @@ impl Cli {
                 .map(PathBuf::from)
         })
     }
-}
-
-/// The resolved data directory: explicit override or config value, then the
-/// platform default.
-fn resolve_data_dir(config: &Config) -> Result<PathBuf> {
-    if let Some(path) = &config.data_dir {
-        return Ok(path.clone());
-    }
-    ovvc_ipc::default_data_dir().context("could not determine the platform data directory")
-}
-
-/// The resolved control endpoint: the explicit flag, then the config value as
-/// a Unix socket, then the daemon's discovery record, then the per-user
-/// default. A build that cannot open the chosen kind fails here instead of
-/// attaching to the wrong transport.
-fn resolve_endpoint(cli: &Cli, config: &Config, data_dir: &Path) -> Result<Endpoint> {
-    let explicit = match cli.endpoint.as_deref() {
-        Some(raw) => Some(
-            raw.parse::<Endpoint>()
-                .with_context(|| format!("parsing --endpoint {raw:?}"))?,
-        ),
-        None => None,
-    };
-    let endpoint = ovvc_ipc::resolve_endpoint(data_dir, explicit, config.socket.as_deref());
-    ovvc_ipc::require_supported(&endpoint).map_err(|error| anyhow::anyhow!(error))?;
-    Ok(endpoint)
 }
 
 async fn run(cli: Cli, config: Config, data_dir: PathBuf, endpoint: Endpoint) -> Result<()> {

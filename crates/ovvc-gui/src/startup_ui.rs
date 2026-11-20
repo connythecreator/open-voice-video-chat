@@ -3,13 +3,13 @@
 //!
 //! The drawing code lives here rather than in `ui` because the loader is a
 //! different window shape with a different lifecycle. Every shape and colour
-//! comes from the shared palette and the `ovvc-egui-widgets` primitives.
+//! comes from the shared palette and the `crate::widgets` primitives.
 
 use std::time::Instant;
 
+use crate::loading;
+use crate::widgets::{self, StageTone, Tone};
 use egui::{Align, Layout, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
-use ovvc_egui_widgets::loading;
-use ovvc_egui_widgets::widgets::{self, StageTone, Tone};
 
 use crate::startup::{Failure, Phase, Stage, StageState, Startup, StartupAction};
 use crate::state::AppState;

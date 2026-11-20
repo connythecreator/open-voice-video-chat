@@ -19,5 +19,3 @@ serde.workspace = true
 thiserror.workspace = true
 time.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true
