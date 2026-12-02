@@ -1005,8 +1005,8 @@ pub enum DaemonEvent {
     Diagnostic(Diagnostic),
     /// One complete encoded camera or screen access unit for a call.
     ///
-    /// The payload is an AV1 access unit. A frontend feeds it to a decoder and
-    /// starts a decoder only on a `keyframe` unit. The event is only sent to
+    /// The payload is a VP9 (the default) or AV1 access unit. A frontend
+    /// feeds it to a decoder and starts a decoder only on a `keyframe` unit. The event is only sent to
     /// clients that advertise [`CAP_VIDEO`].
     VideoFrame {
         guild_id: GuildId,

@@ -8,10 +8,11 @@
 //! queue is full the newest frame is dropped, which bounds the latency added to
 //! the call instead of letting it grow without limit.
 //!
-//! The process is fed raw I420 and asked for AV1 in IVF framing. `libsvtav1`
-//! is the default codec because it is realtime capable and royalty free; a
-//! build with a hardware encoder can select it by name, and a machine without
-//! FFmpeg falls back to the pure-Rust rav1e encoder.
+//! The process is fed raw I420 and asked for VP9 in IVF framing by default;
+//! `libvpx-vp9` is realtime capable and is the codec the str0m RTP path can
+//! carry. AV1 (`libsvtav1`, `av1_nvenc` and friends) is still selectable by
+//! name, and a machine without FFmpeg falls back to the pure-Rust rav1e AV1
+//! encoder.
 //!
 //! Because the worker encodes behind the capture, an output unit can arrive
 //! while the pipeline is holding a much later frame. Each unit therefore takes
@@ -51,10 +52,11 @@ use crate::{Result, VideoError};
 pub struct FfmpegSettings {
     /// The ffmpeg executable. A path is allowed, so a bundled binary works.
     pub binary: String,
-    /// The AV1 encoder name, for example `libsvtav1`, `av1_nvenc` or
-    /// `av1_vaapi`.
+    /// The video encoder name, for example `libvpx-vp9`, `libsvtav1`,
+    /// `av1_nvenc` or `av1_vaapi`.
     pub codec: String,
-    /// Encoder preset, passed as `-preset` for the libavcodec encoders.
+    /// Encoder speed: `-cpu-used` for libvpx, `-preset` for the AV1 libavcodec
+    /// encoders.
     pub preset: String,
     /// Constant quality, passed as `-crf` for the libavcodec encoders.
     pub crf: u32,
@@ -70,8 +72,10 @@ impl Default for FfmpegSettings {
     fn default() -> Self {
         Self {
             binary: "ffmpeg".to_string(),
-            codec: "libsvtav1".to_string(),
-            preset: "10".to_string(),
+            // VP9 is the wire codec the str0m RTP path can carry. AV1 is still
+            // selectable by name, and rav1e remains the pure-Rust fallback.
+            codec: "libvpx-vp9".to_string(),
+            preset: "8".to_string(),
             crf: 35,
             keyframe_interval: 60,
             queue_depth: 2,
@@ -135,7 +139,22 @@ impl FfmpegEncoder {
             "-c:v".to_string(),
             settings.codec.clone(),
         ];
-        if settings.codec.starts_with("lib") {
+        if settings.codec == "libvpx-vp9" {
+            // Real-time VP9: no lookahead, one pass, constant quality. The
+            // preset field carries libvpx's cpu-used speed level.
+            args.push("-deadline".to_string());
+            args.push("realtime".to_string());
+            args.push("-cpu-used".to_string());
+            args.push(settings.preset.clone());
+            args.push("-row-mt".to_string());
+            args.push("1".to_string());
+            args.push("-lag-in-frames".to_string());
+            args.push("0".to_string());
+            args.push("-b:v".to_string());
+            args.push("0".to_string());
+            args.push("-crf".to_string());
+            args.push(settings.crf.to_string());
+        } else if settings.codec.starts_with("lib") {
             args.push("-preset".to_string());
             args.push(settings.preset.clone());
             args.push("-crf".to_string());
@@ -364,7 +383,11 @@ impl FfmpegEncoder {
 
 impl VideoEncoder for FfmpegEncoder {
     fn codec(&self) -> &'static str {
-        "av1"
+        if self.settings.codec.contains("vp9") {
+            "vp9"
+        } else {
+            "av1"
+        }
     }
 
     fn backend(&self) -> &'static str {
@@ -475,6 +498,9 @@ fn read_ivf<R: Read>(
     // is its numerator, so a 30 fps stream is rate 30, scale 1.
     let rate = u32::from_le_bytes([header[16], header[17], header[18], header[19]]).max(1);
     let scale = u32::from_le_bytes([header[20], header[21], header[22], header[23]]);
+    // The IVF fourcc names the bitstream inside each frame: VP90 or VP80 for
+    // VP9/VP8, AV01 for AV1. The keyframe bit lives in a different place.
+    let fourcc = [header[8], header[9], header[10], header[11]];
     loop {
         let mut size = [0u8; 4];
         let mut filled = 0;
@@ -504,7 +530,11 @@ fn read_ivf<R: Read>(
         let mut payload = vec![0u8; length];
         reader.read_exact(&mut payload)?;
 
-        let keyframe = av1_keyframe(&payload);
+        let keyframe = if &fourcc == b"VP90" || &fourcc == b"VP80" {
+            vp9_keyframe(&payload)
+        } else {
+            av1_keyframe(&payload)
+        };
         let timed = times.lock().ok().and_then(|mut queue| queue.pop_front());
         let (timestamp_us, enqueued) = match timed {
             Some(frame) => (frame.timestamp_us, frame.enqueued),
@@ -532,6 +562,22 @@ fn read_ivf<R: Read>(
             return Ok(());
         }
     }
+}
+
+/// Whether an IVF frame is a VP9 key frame.
+///
+/// The first byte of the uncompressed header holds, most significant bit
+/// first: a two-bit frame marker (`0b10`), the profile bits, `show_existing`,
+/// the frame type (0 for a key frame) and `show_frame`. VP8 uses the same
+/// leading bit for its key-frame flag, so this covers the VP80 fourcc too.
+fn vp9_keyframe(frame: &[u8]) -> bool {
+    let Some(first) = frame.first() else {
+        return false;
+    };
+    let marker_ok = first >> 6 == 0b10;
+    let show_existing = first & 0x08 != 0;
+    let interframe = first & 0x04 != 0;
+    marker_ok && !show_existing && !interframe
 }
 
 /// Whether an IVF frame starts with an AV1 key frame.
@@ -711,16 +757,17 @@ mod tests {
 
     use super::{
         FfmpegEncoder, FfmpegSettings, TimedFrame, av1_keyframe, ffmpeg_supports_encoder, read_ivf,
+        vp9_keyframe,
     };
     use crate::pipeline::{EncoderStats, VideoEncoder, VideoPipeline};
     use crate::source::{SyntheticSource, VideoSource};
 
-    fn ivf_bytes(frames: &[(u64, &[u8])]) -> Vec<u8> {
+    fn ivf_bytes_with(fourcc: &[u8; 4], frames: &[(u64, &[u8])]) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"DKIF");
         bytes.extend_from_slice(&0u16.to_le_bytes());
         bytes.extend_from_slice(&32u16.to_le_bytes());
-        bytes.extend_from_slice(b"AV01");
+        bytes.extend_from_slice(fourcc);
         bytes.extend_from_slice(&16u16.to_le_bytes());
         bytes.extend_from_slice(&16u16.to_le_bytes());
         bytes.extend_from_slice(&30u32.to_le_bytes());
@@ -733,6 +780,10 @@ mod tests {
             bytes.extend_from_slice(payload);
         }
         bytes
+    }
+
+    fn ivf_bytes(frames: &[(u64, &[u8])]) -> Vec<u8> {
+        ivf_bytes_with(b"AV01", frames)
     }
 
     #[test]
@@ -775,6 +826,45 @@ mod tests {
         assert!(av1_keyframe(&[0x0A, 0x00, 0x32, 0x02, 0x00, 0x00]));
         assert!(!av1_keyframe(&[0x32, 0x10, 0x00]));
         assert!(!av1_keyframe(&[]));
+    }
+
+    #[test]
+    fn a_vp9_ivf_frame_is_parsed_as_a_keyframe() {
+        let key_frame = [0x82u8, 0x00, 0x00, 0x00];
+        let inter_frame = [0x86u8, 0x00, 0x00, 0x00];
+        let bytes = ivf_bytes_with(b"VP90", &[(0, &key_frame), (1, &inter_frame)]);
+        let times = Mutex::new(VecDeque::from(vec![
+            TimedFrame {
+                timestamp_us: 10,
+                enqueued: Instant::now(),
+            },
+            TimedFrame {
+                timestamp_us: 20,
+                enqueued: Instant::now(),
+            },
+        ]));
+        let stats = Mutex::new(EncoderStats::default());
+        let saw = AtomicBool::new(false);
+        let (tx, rx) = channel();
+        read_ivf(&mut &bytes[..], &tx, &times, &stats, &saw).expect("parse");
+        drop(tx);
+        let units: Vec<_> = rx.iter().collect();
+        assert_eq!(units.len(), 2);
+        assert!(units[0].keyframe);
+        assert!(!units[1].keyframe);
+    }
+
+    #[test]
+    fn vp9_keyframe_bits_are_read_from_the_uncompressed_header() {
+        // 0x82: marker 0b10, profile 0, not show_existing, key frame, show.
+        assert!(vp9_keyframe(&[0x82]));
+        // 0x86 sets the inter-frame bit.
+        assert!(!vp9_keyframe(&[0x86]));
+        // 0x8A sets show_existing.
+        assert!(!vp9_keyframe(&[0x8A]));
+        // A wrong frame marker is not a VP9 header at all.
+        assert!(!vp9_keyframe(&[0x46]));
+        assert!(!vp9_keyframe(&[]));
     }
 
     #[test]
@@ -846,7 +936,7 @@ mod tests {
         let mut packets = 0;
         let mut bytes = 0;
         while let Some(packet) = pipeline.next_packet().expect("encode") {
-            assert_eq!(packet.codec, "av1");
+            assert_eq!(packet.codec, "vp9");
             assert!(!packet.payload.is_empty());
             packets += 1;
             bytes += packet.payload.len();
@@ -869,9 +959,10 @@ mod tests {
     }
 
     #[test]
-    fn the_default_codec_is_a_pure_av1_encoder() {
+    fn the_default_codec_is_realtime_vp9() {
         let settings = FfmpegSettings::default();
-        assert_eq!(settings.codec, "libsvtav1");
+        assert_eq!(settings.codec, "libvpx-vp9");
+        assert_eq!(settings.preset, "8");
         assert_eq!(settings.queue_depth, 2);
         assert_eq!(settings.crf, 35);
     }

@@ -3,7 +3,7 @@
 //! This is the hardware counterpart to the standalone video probe: one real
 //! daemon process, a null audio backend, a camera source opened by the daemon,
 //! the encoded frame delivered on the IPC event stream, and a decoder proving
-//! the payload is a valid AV1 access unit. It needs `/dev/video0` and a daemon
+//! the payload is a valid VP9 access unit. It needs `/dev/video0` and a daemon
 //! built with `--features v4l2`; otherwise it skips.
 //!
 //! Run with:

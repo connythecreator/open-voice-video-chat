@@ -29,7 +29,7 @@ pub mod ffmpeg_encoder;
 #[cfg(feature = "ffmpeg")]
 pub use ffmpeg_encoder::{AutoEncoder, FfmpegEncoder, FfmpegSettings, ffmpeg_supports_encoder};
 
-/// The out-of-line AV1 decoder used by a frontend preview.
+/// The out-of-line VP9/AV1 decoder used by a frontend preview.
 #[cfg(feature = "ffmpeg")]
 pub mod decoder;
 

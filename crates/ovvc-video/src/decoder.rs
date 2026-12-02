@@ -1,10 +1,10 @@
-//! An out-of-line AV1 decoder built on FFmpeg.
+//! An out-of-line video decoder built on FFmpeg.
 //!
-//! The encoder and the network deliver complete AV1 access units. A decoder
-//! runs in its own process: the caller pushes units, FFmpeg writes IVF frames
-//! to its stdin, and raw pixels come back on stdout. Decoding therefore never
-//! blocks the capture thread or the daemon, and the frontend can drop decoded
-//! frames when it is painting slower than the stream.
+//! The encoder and the network deliver complete VP9 or AV1 access units. A
+//! decoder runs in its own process: the caller pushes units, FFmpeg writes IVF
+//! frames to its stdin, and raw pixels come back on stdout. Decoding therefore
+//! never blocks the capture thread or the daemon, and the frontend can drop
+//! decoded frames when it is painting slower than the stream.
 //!
 //! The output is RGBA for an egui texture or I420 for a file writer. As with
 //! the encoder, the caller owns the dimensions and frame rate, so a stream
@@ -101,7 +101,7 @@ impl DecoderSettings {
     }
 }
 
-/// An out-of-line AV1 decoder.
+/// An out-of-line VP9/AV1 decoder.
 pub struct VideoDecoder {
     units: Option<SyncSender<EncodedUnit>>,
     frames: Receiver<Result<VideoFrame>>,
@@ -177,37 +177,41 @@ impl VideoDecoder {
             }
         });
 
-        // Write the IVF header before the first frame. FFmpeg's demuxer needs
-        // the fourcc and dimensions before it can decode anything.
+        // The IVF header is written with the first unit, because the fourcc
+        // has to match the bitstream: VP90 for VP9, AV01 for AV1. FFmpeg's
+        // demuxer needs it before it can decode anything.
         let rate = settings.frame_rate_num;
         let scale = settings.frame_rate_den;
-        let mut header = Vec::with_capacity(32);
-        header.extend_from_slice(b"DKIF");
-        header.extend_from_slice(&0u16.to_le_bytes());
-        header.extend_from_slice(&32u16.to_le_bytes());
-        header.extend_from_slice(b"AV01");
-        header.extend_from_slice(&(settings.width.min(u16::MAX as u32) as u16).to_le_bytes());
-        header.extend_from_slice(&(settings.height.min(u16::MAX as u32) as u16).to_le_bytes());
-        header.extend_from_slice(&rate.to_le_bytes());
-        header.extend_from_slice(&scale.to_le_bytes());
-        header.extend_from_slice(&0u32.to_le_bytes());
-        header.extend_from_slice(&0u32.to_le_bytes());
-        if stdin.write_all(&header).is_err() {
-            let _ = child.lock().map(|mut guard| {
-                if let Some(child) = guard.as_mut() {
-                    let _ = child.kill();
-                }
-            });
-            return Err(VideoError::Encoder(
-                "the decoder closed its input at startup".to_string(),
-            ));
-        }
-        let _ = stdin.flush();
+        let width = settings.width.min(u16::MAX as u32) as u16;
+        let height = settings.height.min(u16::MAX as u32) as u16;
 
         let writer_timestamps = timestamps.clone();
         let writer_thread = thread::spawn(move || {
             let mut pts = 0u64;
+            let mut header_written = false;
             for unit in unit_rx {
+                if !header_written {
+                    let fourcc: &[u8; 4] = if unit_is_vp9(&unit.payload) {
+                        b"VP90"
+                    } else {
+                        b"AV01"
+                    };
+                    let mut header = Vec::with_capacity(32);
+                    header.extend_from_slice(b"DKIF");
+                    header.extend_from_slice(&0u16.to_le_bytes());
+                    header.extend_from_slice(&32u16.to_le_bytes());
+                    header.extend_from_slice(fourcc);
+                    header.extend_from_slice(&width.to_le_bytes());
+                    header.extend_from_slice(&height.to_le_bytes());
+                    header.extend_from_slice(&rate.to_le_bytes());
+                    header.extend_from_slice(&scale.to_le_bytes());
+                    header.extend_from_slice(&0u32.to_le_bytes());
+                    header.extend_from_slice(&0u32.to_le_bytes());
+                    if stdin.write_all(&header).is_err() || stdin.flush().is_err() {
+                        break;
+                    }
+                    header_written = true;
+                }
                 // Record the timestamp before the write, so a fast decoder
                 // cannot pop the queue before this frame's entry exists.
                 if let Ok(mut queue) = writer_timestamps.lock() {
@@ -412,12 +416,28 @@ fn join_bounded(handle: JoinHandle<()>) {
     }
 }
 
+/// Whether an encoded unit is a VP9 frame rather than AV1.
+///
+/// VP9's uncompressed header starts with the two-bit frame marker `0b10`. An
+/// AV1 OBU header always has its forbidden bit clear, so its top two bits can
+/// never be `0b10`.
+fn unit_is_vp9(payload: &[u8]) -> bool {
+    payload.first().is_some_and(|byte| byte >> 6 == 0b10)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DecoderPixelFormat, DecoderSettings, VideoDecoder};
+    use super::{DecoderPixelFormat, DecoderSettings, VideoDecoder, unit_is_vp9};
     use crate::ffmpeg_encoder::{FfmpegEncoder, FfmpegSettings, ffmpeg_supports_encoder};
     use crate::pipeline::{EncodedUnit, VideoPipeline};
     use crate::source::{SyntheticSource, VideoSource};
+
+    #[test]
+    fn the_fourcc_is_chosen_from_the_bitstream() {
+        assert!(unit_is_vp9(&[0x82]));
+        assert!(!unit_is_vp9(&[0x32, 0x02]));
+        assert!(!unit_is_vp9(&[]));
+    }
 
     #[test]
     fn the_decoder_returns_rgba_frames() {

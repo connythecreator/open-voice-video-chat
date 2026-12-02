@@ -39,7 +39,7 @@ pub struct EncoderStats {
 /// One input frame can produce several access units, and an out-of-line encoder
 /// may produce none for the current frame, which is why the result is a list.
 pub trait VideoEncoder {
-    /// The wire codec, such as `av1` or `raw`.
+    /// The wire codec, such as `vp9` or `raw`.
     fn codec(&self) -> &'static str;
 
     /// The implementation behind the wire codec, such as `ffmpeg` or `rav1e`.
