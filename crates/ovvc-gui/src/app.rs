@@ -367,9 +367,28 @@ impl App {
         });
     }
 
-    /// Draw the separate direct-message window, if it is open.
+    /// Choose one file from the desktop's native picker.
+    ///
+    /// Unit tests build this crate with `cfg(test)`, and the fuzz harness runs
+    /// in-process: a real dialog would block the whole suite on a window no
+    /// one can answer. Tests exercise the action, not the OS picker.
+    #[cfg(not(test))]
+    fn pick_file(&self, images_only: bool) -> Option<PathBuf> {
+        let mut dialog = rfd::FileDialog::new();
+        if images_only {
+            dialog = dialog.add_filter("images", &["png", "jpg", "jpeg", "webp"]);
+        }
+        dialog.pick_file()
+    }
+
+    #[cfg(test)]
+    fn pick_file(&self, _images_only: bool) -> Option<PathBuf> {
+        None
+    }
+
+    /// Draw the separate direct-message window, if it is detached.
     fn draw_dm_window(&mut self, ui: &mut egui::Ui) {
-        if !self.state.dm.open || !self.startup_transitioned {
+        if !self.state.dm.open || !self.state.dm.detached || !self.startup_transitioned {
             return;
         }
         let viewport_id = egui::ViewportId::from_hash_of("ovvc-dm");
@@ -384,7 +403,7 @@ impl App {
                 .show_viewport_immediate(viewport_id, builder, |ui, _class| {
                     crate::dm_window::draw(ui, state, &mut actions);
                     if ui.ctx().input(|input| input.viewport().close_requested()) {
-                        actions.push(Action::CloseDmWindow);
+                        actions.push(Action::ReattachDmWindow);
                     }
                 });
         }
@@ -826,6 +845,19 @@ impl App {
                     RequestTag::DmUnread(guild_id),
                 );
             }
+        }
+
+        // A profile message or a reopened conversation selects the page but
+        // cannot send a request from the reply path, so the frame does it.
+        if self.state.dm.open
+            && self.state.dm.channel_requested
+            && let Some(guild_id) = self.state.dm.selected
+        {
+            self.state.dm.channel_requested = false;
+            self.bridge.send(
+                Op::ChannelTree { guild_id },
+                RequestTag::ChannelTree(guild_id),
+            );
         }
 
         // The DM window has its own transcript. Once its channel tree names a
@@ -1822,15 +1854,12 @@ impl App {
                 }
             }
             Action::PickAttachment => {
-                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                if let Some(path) = self.pick_file(false) {
                     self.handle_action(Action::StageAttachment { path });
                 }
             }
             Action::PickAvatar => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("images", &["png", "jpg", "jpeg", "webp"])
-                    .pick_file()
-                {
+                if let Some(path) = self.pick_file(true) {
                     self.handle_action(Action::SetAvatar { path });
                 }
             }
@@ -1934,6 +1963,8 @@ impl App {
                 self.bridge
                     .send(Op::ListDirectMessages, RequestTag::DmConversations);
             }
+            Action::DetachDmWindow => self.state.dm.detach(),
+            Action::ReattachDmWindow => self.state.dm.reattach(),
             Action::CloseDmWindow => self.state.dm.close_window(),
             Action::SelectDm { guild_id } => {
                 self.state.dm.select(guild_id);
@@ -1941,6 +1972,38 @@ impl App {
                     Op::ChannelTree { guild_id },
                     RequestTag::ChannelTree(guild_id),
                 );
+            }
+            Action::ToggleDmSearch => self.state.dm.search_open = !self.state.dm.search_open,
+            Action::SearchDm { guild_id, query } => {
+                self.state.dm.searching = true;
+                self.state.dm.searched_query = Some(query.clone());
+                self.bridge.send(
+                    Op::Search {
+                        guild_id,
+                        query,
+                        limit: 50,
+                    },
+                    RequestTag::DmSearch { guild_id },
+                );
+            }
+            Action::OpenDmSearchHit { event_id } => {
+                let Some(channel_id) = self
+                    .state
+                    .dm
+                    .search_hits
+                    .iter()
+                    .find(|hit| hit.event.id().ok() == Some(event_id))
+                    .map(|hit| hit.channel_id)
+                else {
+                    return;
+                };
+                self.state.dm.search_open = false;
+                self.state.dm.jump_to = Some(event_id);
+                if self.state.dm.channel != Some(channel_id) {
+                    self.state.dm.channel = Some(channel_id);
+                    self.state.dm.loaded_channel = None;
+                    self.state.dm.history_loading = false;
+                }
             }
             Action::OpenDmConversation { peer } => {
                 let context = self.state.dm.selected.or(self.state.selected_guild);

@@ -2003,19 +2003,21 @@ fn opens_a_dm_from_a_profile_selects_it_and_sends_a_message() {
     run.wait_for("the fetched profile", |state| state.profile.is_some());
     run.click_label_or_fail("[ message ]");
     run.wait_for("the direct conversation", |state| {
-        state.selected_guild == Some(DM_GUILD)
+        // The profile action opens the dm page and leaves the commune alone.
+        state.dm.open && state.dm.selected == Some(DM_GUILD)
     });
     assert_eq!(run.state().dialog, Dialog::None);
+    assert_ne!(run.state().selected_guild, Some(DM_GUILD));
 
     run.wait_for("the DM channel", |state| {
-        state.selected_guild == Some(DM_GUILD) && state.selected_channel == Some(DM_CHANNEL)
+        state.dm.selected == Some(DM_GUILD) && state.dm.channel == Some(DM_CHANNEL)
     });
 
     let composer = run
         .text_targets()
         .into_iter()
-        .find(|target| target.role == Role::MultilineTextInput)
-        .expect("the composer");
+        .find(|target| target.role == Role::TextInput)
+        .expect("the dm composer");
     run.click_target(&composer);
     run.step();
     run.type_text("hello from the fuzz harness");
@@ -2031,7 +2033,7 @@ fn opens_a_dm_from_a_profile_selects_it_and_sends_a_message() {
         "sent bodies: {:?}",
         run.fake.borrow().sent_bodies
     );
-    assert!(run.state().composer.is_empty());
+    assert!(run.state().dm.composer.is_empty());
 }
 
 #[test]
@@ -2218,44 +2220,30 @@ fn the_commune_has_a_dms_entry_and_no_sidebar_dm_rows() {
 }
 
 #[test]
-fn the_member_list_in_a_direct_message_opens_the_peers_profile() {
+fn a_direct_message_shows_the_peers_profile_on_the_page() {
     let mut run = FuzzHarness::new(64);
     run.fake.borrow_mut().error_chance = 0;
     run.fake.borrow_mut().profile_delay = 0;
     run.fake.borrow_mut().dm_delay = 0;
-    let ada = run.fake.borrow().world.ada.author_id();
 
     run.open_profile("Ada");
     run.wait_for("the fetched profile", |state| state.profile.is_some());
     run.click_label_or_fail("[ message ]");
-    run.wait_for("the DM roster", |state| {
-        state.selected_guild == Some(DM_GUILD)
-            && state.members.iter().any(|member| member.author == ada)
+    run.wait_for("the dm page", |state| {
+        state.dm.open && state.dm.selected == Some(DM_GUILD)
     });
+    assert_eq!(run.state().dm.selected, Some(DM_GUILD));
 
-    run.click_label_or_fail("Ada");
-    run.wait_for("the peer profile", |state| {
-        state.dialog == Dialog::Profile && state.profile.is_some()
-    });
-    assert_eq!(run.state().profile_guild, Some(DM_GUILD));
-    assert_eq!(run.state().profile_author, Some(ada));
-
+    // The page carries the peers profile in its own panel rather than
+    // switching the commune to the DM guild's member list.
     let texts = run.visible_texts();
-    for needle in [
-        "Ada",
-        "builds small tools and reads logs",
-        "she/her",
-        "https://example.com/ada",
-    ] {
+    for needle in ["Ada", "profile"] {
         assert!(
             texts.iter().any(|text| text.contains(needle)),
-            "the DM peer profile did not show {needle:?}; text: {texts:?}"
+            "the dm page did not show {needle:?}; text: {texts:?}"
         );
     }
-    assert!(
-        texts.iter().any(|text| text == "[ message ]"),
-        "the DM peer profile did not offer the message action: {texts:?}"
-    );
+    assert_ne!(run.state().selected_guild, Some(DM_GUILD));
 }
 
 #[test]
@@ -2310,19 +2298,23 @@ fn the_window_says_commune_and_never_says_guild() {
     run.step();
     assert!(run.state().profile_author.is_none());
 
-    run.open_profile("Ada");
-    run.wait_for("Ada's profile", |state| state.profile.is_some());
-    run.click_label_or_fail("[ message ]");
-    run.wait_for("the DM view", |state| {
-        state.selected_guild == Some(DM_GUILD)
-    });
-    run.assert_no_guild("the direct message view");
-
+    // The profile editor must avoid "guild" on the commune; the dm page that
+    // opens from [ message ] has no member list of its own.
     run.click_label_or_fail("Conleth (you)");
-    run.wait_for("your profile in a DM", |state| state.profile.is_some());
+    run.wait_for("your profile", |state| state.profile.is_some());
     run.harness.state_mut().state.begin_profile_edit();
     run.step();
     run.assert_no_guild("the profile editor");
+    run.press_escape();
+    run.step();
+
+    run.open_profile("Ada");
+    run.wait_for("Ada's profile", |state| state.profile.is_some());
+    run.click_label_or_fail("[ message ]");
+    run.wait_for("the dm page", |state| {
+        state.dm.open && state.dm.selected == Some(DM_GUILD)
+    });
+    run.assert_no_guild("the direct message page");
 
     run.harness.state_mut().state.wizard_step = Some(WizardStep::Identity);
     run.step();

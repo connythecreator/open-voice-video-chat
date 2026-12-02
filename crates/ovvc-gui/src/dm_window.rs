@@ -1,9 +1,10 @@
-//! The separate direct-message window.
+//! The direct-message page and its optional window.
 //!
-//! The commune window keeps only a `[dms]` entry point. This window owns the
-//! conversation list, the selected transcript and the peer profile, and it
-//! reads its own [`DmWindowState`], so a DM reply cannot land in the commune
-//! transcript.
+//! The page is the primary surface: `ui::draw` hands the whole main window to
+//! this module when the page is open. `[o] window` moves the same drawing into
+//! a second viewport, and closing that viewport returns it to the page. Both
+//! hosts read the one [`DmWindowState`], so they cannot drift and a DM reply
+//! cannot land in the commune transcript.
 
 use egui::Align;
 use ovvc_control::PresenceStatus;
@@ -39,10 +40,38 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 .add(egui::Button::new(
                     egui::RichText::new("[x]").size(11.0).color(t.muted),
                 ))
-                .on_hover_text("Close the direct message window")
+                .on_hover_text(if state.dm.detached {
+                    "Return this page to the main window"
+                } else {
+                    "Close direct messages"
+                })
                 .clicked()
             {
-                actions.push(Action::CloseDmWindow);
+                actions.push(if state.dm.detached {
+                    Action::ReattachDmWindow
+                } else {
+                    Action::CloseDmWindow
+                });
+            }
+            if !state.dm.detached
+                && ui
+                    .add(egui::Button::new(
+                        egui::RichText::new("[o] window").size(11.0).color(t.muted),
+                    ))
+                    .on_hover_text("Open direct messages in their own window")
+                    .clicked()
+            {
+                actions.push(Action::DetachDmWindow);
+            }
+            if selected.is_some()
+                && ui
+                    .add(egui::Button::new(
+                        egui::RichText::new("[search]").size(11.0).color(t.muted),
+                    ))
+                    .on_hover_text("Search this conversation")
+                    .clicked()
+            {
+                actions.push(Action::ToggleDmSearch);
             }
         });
     });
@@ -79,6 +108,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 );
                 ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
                 ui.label(egui::RichText::new("dms").size(10.0).color(t.muted));
+                if let Some(error) = &state.error {
+                    ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
+                    ui.label(egui::RichText::new(error).size(10.0).color(t.red));
+                }
                 if let Some(conversation) = &selected {
                     ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
                     ui.label(
@@ -253,15 +286,114 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     .color(t.muted),
             );
         });
+        if state.dm.search_open {
+            let mut run = false;
+            ui.horizontal(|ui| {
+                let response = ui.add_sized(
+                    [(ui.available_width() - 86.0).max(120.0), 22.0],
+                    egui::TextEdit::singleline(&mut state.dm.search_query)
+                        .hint_text("search this conversation"),
+                );
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    run = true;
+                }
+                if ui
+                    .add(egui::Button::new(
+                        egui::RichText::new("[>] find").size(11.0).color(t.bright),
+                    ))
+                    .clicked()
+                {
+                    run = true;
+                }
+            });
+            if run {
+                let query = state.dm.search_query.trim().to_string();
+                if !query.is_empty() {
+                    actions.push(Action::SearchDm { guild_id, query });
+                }
+            }
+        }
+
+        let query = state.dm.search_query.trim().to_string();
+        let showing_hits = state.dm.search_open
+            && !query.is_empty()
+            && state.dm.searched_query.as_deref() == Some(query.as_str());
+        if showing_hits {
+            draw_dm_hits(ui, state, actions, &t);
+            return;
+        }
+
+        let jump = state.dm.jump_to;
+        let mut jump_rect = None;
         egui::ScrollArea::vertical()
+            .id_salt("dm-transcript")
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for message in &state.dm.messages {
-                    crate::ui::message_row(ui, state, guild_id, message, actions, &t);
+                    let response = ui.scope(|ui| {
+                        crate::ui::message_row(ui, state, guild_id, message, actions, &t);
+                    });
+                    if jump == Some(message.event_id) {
+                        jump_rect = Some(response.response.rect);
+                    }
+                }
+                if let Some(rect) = jump_rect {
+                    // A search hit lands on its message instead of leaving the
+                    // reader at the bottom of the conversation.
+                    ui.scroll_to_rect(rect, Some(Align::Center));
                 }
             });
+        if jump_rect.is_some() {
+            state.dm.jump_to = None;
+        }
     });
+}
+
+fn draw_dm_hits(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(format!("{} results", state.dm.search_hits.len()))
+            .size(11.0)
+            .color(t.muted),
+    );
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if state.dm.searching {
+                ui.label(
+                    egui::RichText::new("-- searching --")
+                        .size(11.0)
+                        .color(t.faint),
+                );
+                return;
+            }
+            for hit in &state.dm.search_hits {
+                let name = state.display_name(hit.event.body.author);
+                let preview = crate::markdown::plain(&hit.body).replace('\n', " ");
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(format!("<{name}>\n  {preview}"))
+                                .size(12.0)
+                                .color(t.text),
+                        )
+                        .frame(false)
+                        .wrap(),
+                    )
+                    .clicked()
+                    && let Ok(event_id) = hit.event.id()
+                {
+                    actions.push(Action::OpenDmSearchHit { event_id });
+                }
+                ui.separator();
+            }
+        });
 }
 
 fn presence_line(status: PresenceStatus) -> &'static str {

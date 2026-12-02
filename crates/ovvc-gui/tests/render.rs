@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use egui::{Context, RawInput, Rect, pos2, vec2};
+use egui_kittest::kittest::Queryable;
 use ovvc_control::{CallTopology, PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
     Attachment, AttachmentId, ChannelId, ChannelKind, ChannelMeta, DirectConversation, EventBody,
@@ -2754,6 +2755,79 @@ fn dm_harness(state: AppState, size: [f32; 2]) -> egui_kittest::Harness<'static,
             },
             state,
         )
+}
+
+#[test]
+fn the_dm_page_replaces_the_commune_in_the_main_window() {
+    let mut harness = harness_with(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("conversations")),
+        "the dm page did not replace the commune: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("[dms]")),
+        "the commune chrome is still drawn behind the dm page: {texts:?}"
+    );
+}
+
+#[test]
+fn the_dm_page_renders_at_every_size() {
+    let ctx = context();
+    for size in SIZES {
+        let mut state = dm_window_state();
+        render(&ctx, &mut state, size);
+    }
+}
+
+#[test]
+fn the_dm_page_renders_its_own_search_hits() {
+    let mut state = dm_window_state();
+    let dm_guild = state.dm.selected.expect("a selected conversation");
+    state.dm.search_open = true;
+    state.dm.searched_query = Some("inbox".to_string());
+    state.dm.search_hits = vec![SearchHit {
+        guild_id: dm_guild,
+        channel_id: ChannelId([7; 16]),
+        event: event_in(
+            &other(),
+            9,
+            ChannelId([7; 16]),
+            EventKind::Message {
+                body: "the invite is in your inbox.".to_string(),
+            },
+        ),
+        body: "the invite is in your inbox.".to_string(),
+    }];
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("the invite is in your inbox.")),
+        "the dm page did not render its own search hits: {texts:?}"
+    );
+}
+
+#[test]
+fn detaching_the_page_requests_the_window() {
+    let (mut harness, actions) = harness_collecting(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("[o] window")
+        .expect("the dm page has no detach control")
+        .click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::DetachDmWindow)),
+        "the detach control did not emit a detach action: {:?}",
+        actions.borrow()
+    );
 }
 
 #[test]

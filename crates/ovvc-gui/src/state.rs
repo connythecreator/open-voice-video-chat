@@ -111,6 +111,10 @@ pub enum RequestTag {
     },
     /// A message posted from the DM window.
     DmSend,
+    /// The DM page's own search, scoped to its conversation.
+    DmSearch {
+        guild_id: GuildId,
+    },
     /// One member's profile, fetched only to learn their avatar hash.
     AvatarProfile {
         guild_id: GuildId,
@@ -351,13 +355,28 @@ pub enum Action {
         context: GuildId,
         peer: AuthorId,
     },
-    /// Open the separate direct-message window.
+    /// Open the direct-message page in the main window.
     OpenDmWindow,
-    /// Close the separate direct-message window.
+    /// Move the open direct-message page into its own viewport.
+    DetachDmWindow,
+    /// Return the detached direct-message window to the main page.
+    ReattachDmWindow,
+    /// Close the direct-message page or window.
     CloseDmWindow,
-    /// Show one direct conversation in the DM window.
+    /// Show one direct conversation in the DM page.
     SelectDm {
         guild_id: GuildId,
+    },
+    /// Show or hide the DM page's find field.
+    ToggleDmSearch,
+    /// Search the selected direct conversation.
+    SearchDm {
+        guild_id: GuildId,
+        query: String,
+    },
+    /// Jump to one direct-conversation search hit in the DM transcript.
+    OpenDmSearchHit {
+        event_id: EventId,
     },
     /// Open or reopen a direct conversation from the DM window.
     OpenDmConversation {
@@ -925,8 +944,12 @@ impl VoiceUi {
 #[derive(Debug, Default)]
 pub struct DmWindowState {
     pub open: bool,
+    /// Draw the same page in a second viewport instead of the main window.
+    pub detached: bool,
     /// Raise and focus the viewport on the next frame after opening it.
     pub focus: bool,
+    /// Ask the app for the selected conversation's channel tree.
+    pub channel_requested: bool,
     pub conversations: Vec<DirectConversation>,
     pub selected: Option<GuildId>,
     pub channel: Option<ChannelId>,
@@ -938,22 +961,45 @@ pub struct DmWindowState {
     pub history_loading: bool,
     /// The message being composed in the DM window.
     pub composer: String,
+    /// The page's own find, kept apart from the commune's search.
+    pub search_open: bool,
+    pub search_query: String,
+    pub searching: bool,
+    pub searched_query: Option<String>,
+    pub search_hits: Vec<SearchHit>,
+    /// A hit the page asked to open, scrolled to once the transcript draws.
+    pub jump_to: Option<EventId>,
     /// The selected conversation's event window, so edits and reactions fold
     /// the same way they do in a channel.
     pub events: Vec<SignedEvent>,
 }
 
 impl DmWindowState {
-    /// Open the window and ask for a fresh conversation list.
+    /// Open the direct-message page in the main window.
     pub fn open_window(&mut self) {
         self.open = true;
-        self.focus = true;
+        self.detached = false;
+        self.focus = false;
         self.stale = true;
     }
 
-    /// Close the window without discarding the conversation list.
+    /// Move the open page into its own viewport.
+    pub fn detach(&mut self) {
+        self.open = true;
+        self.detached = true;
+        self.focus = true;
+    }
+
+    /// Return the detached window to the page in the main window.
+    pub fn reattach(&mut self) {
+        self.detached = false;
+        self.focus = false;
+    }
+
+    /// Close the page or window without discarding the conversation list.
     pub fn close_window(&mut self) {
         self.open = false;
+        self.detached = false;
         self.focus = false;
     }
 
@@ -966,6 +1012,12 @@ impl DmWindowState {
         self.composer.clear();
         self.loaded_channel = None;
         self.history_loading = false;
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_hits.clear();
+        self.searching = false;
+        self.searched_query = None;
+        self.jump_to = None;
     }
 }
 
@@ -1792,6 +1844,9 @@ impl AppState {
                 if matches!(&tag, RequestTag::OpenDirectMessage { .. }) {
                     self.dm_opening = None;
                 }
+                if matches!(&tag, RequestTag::DmSearch { .. }) {
+                    self.dm.searching = false;
+                }
                 // A refused capture (no camera backend, a cancelled portal, a
                 // missing ffmpeg) belongs on the voice panel, not only in the
                 // window's general error line.
@@ -1965,6 +2020,12 @@ impl AppState {
             (RequestTag::Search(_), Reply::Search(hits)) => {
                 self.searching = false;
                 self.search_hits = hits;
+            }
+            (RequestTag::DmSearch { guild_id }, Reply::Search(hits)) => {
+                if self.dm.selected == Some(guild_id) {
+                    self.dm.searching = false;
+                    self.dm.search_hits = hits;
+                }
             }
             (
                 RequestTag::JoinControl {
@@ -2159,7 +2220,30 @@ impl AppState {
                 if opened_here {
                     let name = self.display_name(peer);
                     self.close_profile();
-                    self.select_guild(guild.id);
+                    let peer_member = self
+                        .members
+                        .iter()
+                        .find(|member| member.author == peer)
+                        .cloned()
+                        .unwrap_or(MemberInfo {
+                            guild_id: guild.id,
+                            author: peer,
+                            display_name: name.clone(),
+                            joined_at: 0,
+                        });
+                    self.dm
+                        .conversations
+                        .retain(|conversation| conversation.guild.id != guild.id);
+                    self.dm.conversations.push(DirectConversation {
+                        guild: guild.clone(),
+                        peer: peer_member,
+                    });
+                    // The profile's message action opens the dm page, not a
+                    // separate window, and leaves the commune selection alone.
+                    self.dm.open_window();
+                    self.dm.stale = false;
+                    self.dm.select(guild.id);
+                    self.dm.channel_requested = true;
                     self.notice = Some(format!("dm with {name}"));
                 }
             }
@@ -2232,6 +2316,7 @@ impl AppState {
                     peer: member,
                 });
                 self.dm.select(guild.id);
+                self.dm.channel_requested = true;
             }
             (
                 RequestTag::DmHistory {
@@ -4559,7 +4644,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_direct_message_selects_the_returned_guild() {
+    fn opening_a_direct_message_opens_the_page_without_switching_the_commune() {
         let mut state = AppState::new();
         let me = identity();
         let other = other_identity();
@@ -4574,7 +4659,9 @@ mod tests {
             },
             Ok(Reply::GuildCreated(dm.clone())),
         );
-        assert_eq!(state.selected_guild, Some(dm.id));
+        assert_eq!(state.selected_guild, Some(guild().id));
+        assert!(state.dm.open, "the profile message opens the dm page");
+        assert_eq!(state.dm.selected, Some(dm.id));
         assert_eq!(state.dialog, Dialog::None);
         assert_eq!(state.dm_opening, None);
         assert!(state.is_direct_guild(dm.id));
@@ -5006,7 +5093,8 @@ mod tests {
         let mut state = AppState::new();
         state.dm.open_window();
         assert!(state.dm.open);
-        assert!(state.dm.focus);
+        // The entry opens the page, so there is no viewport to focus yet.
+        assert!(!state.dm.focus);
         assert!(state.dm.stale);
 
         state.dm.select(GuildId([2; 32]));
@@ -5026,6 +5114,121 @@ mod tests {
         state.dm.close_window();
         assert!(!state.dm.open);
         assert!(!state.dm.focus);
+    }
+
+    #[test]
+    fn the_dms_entry_opens_the_page_not_the_window() {
+        let mut state = AppState::new();
+        state.dm.open_window();
+        assert!(state.dm.open);
+        assert!(
+            !state.dm.detached,
+            "the dm page is the primary surface, not the window"
+        );
+    }
+
+    #[test]
+    fn detach_and_close_returns_to_the_page() {
+        let mut state = AppState::new();
+        state.dm.open_window();
+        state.dm.detach();
+        assert!(state.dm.open && state.dm.detached);
+
+        state.dm.reattach();
+        assert!(state.dm.open && !state.dm.detached);
+
+        state.dm.detach();
+        state.dm.close_window();
+        assert!(!state.dm.open);
+        assert!(!state.dm.detached);
+    }
+
+    #[test]
+    fn a_profile_message_opens_the_dm_page_without_switching_the_commune() {
+        let commune = GuildId([1; 32]);
+        let peer = identity().author_id();
+        let mut state = AppState::new();
+        state.selected_guild = Some(commune);
+        state.members = vec![MemberInfo {
+            guild_id: commune,
+            author: peer,
+            display_name: "Ada".to_string(),
+            joined_at: 1,
+        }];
+        state.dm_opening = Some(peer);
+        let dm_guild = GuildMeta {
+            id: GuildId([2; 32]),
+            name: "ada, conleth".to_string(),
+            founder: peer,
+            created_at: 1,
+        };
+
+        state.apply_reply(
+            RequestTag::OpenDirectMessage { peer },
+            Ok(Reply::GuildCreated(dm_guild.clone())),
+        );
+
+        assert!(state.dm.open, "the profile message must open the dm page");
+        assert!(!state.dm.detached);
+        assert_eq!(state.dm.selected, Some(dm_guild.id));
+        assert_eq!(state.selected_guild, Some(commune));
+        assert!(state.messages.is_empty());
+    }
+
+    #[test]
+    fn a_dm_search_reply_fills_only_the_dm_hits() {
+        let dm_guild = GuildId([2; 32]);
+        let dm_channel = ChannelId([3; 16]);
+        let mut state = AppState::new();
+        state.dm.open_window();
+        state.dm.select(dm_guild);
+        state.dm.searching = true;
+        state.dm.searched_query = Some("needle".to_string());
+        let event = message_event(dm_guild, dm_channel, "needle in the dm", 1);
+        let hit = SearchHit {
+            guild_id: dm_guild,
+            channel_id: dm_channel,
+            event,
+            body: "needle in the dm".to_string(),
+        };
+
+        state.apply_reply(
+            RequestTag::DmSearch { guild_id: dm_guild },
+            Ok(Reply::Search(vec![hit])),
+        );
+
+        assert_eq!(state.dm.search_hits.len(), 1);
+        assert!(!state.dm.searching);
+        assert!(
+            state.search_hits.is_empty(),
+            "a dm search must not fill the commune results"
+        );
+    }
+
+    #[test]
+    fn the_dm_search_does_not_touch_the_commune_search() {
+        let commune = GuildId([1; 32]);
+        let dm_guild = GuildId([2; 32]);
+        let mut state = AppState::new();
+        state.selected_guild = Some(commune);
+        state.dm.open_window();
+        state.dm.select(dm_guild);
+        state.search_hits = vec![SearchHit {
+            guild_id: commune,
+            channel_id: ChannelId([2; 16]),
+            event: message_event(commune, ChannelId([2; 16]), "commune needle", 1),
+            body: "commune needle".to_string(),
+        }];
+        state.searched_query = Some("commune".to_string());
+
+        state.apply_reply(
+            RequestTag::DmSearch { guild_id: dm_guild },
+            Ok(Reply::Search(Vec::new())),
+        );
+
+        assert_eq!(state.search_hits.len(), 1);
+        assert_eq!(state.searched_query.as_deref(), Some("commune"));
+        assert!(state.dm.search_hits.is_empty());
     }
 
     #[test]
