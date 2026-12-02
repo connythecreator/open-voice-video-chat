@@ -46,6 +46,7 @@ ovvc-core = { path = "../ovvc-core" }
 ovvc-crypto = { path = "../ovvc-crypto" }
 ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-media = { path = "../ovvc-media" }
+ovvc-nat = { path = "../ovvc-nat" }
 ovvc-net = { path = "../ovvc-net" }
 ovvc-rtc = { path = "../ovvc-rtc" }
 ovvc-video = { path = "../ovvc-video" }

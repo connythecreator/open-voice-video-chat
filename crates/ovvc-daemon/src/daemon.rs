@@ -2339,7 +2339,13 @@ impl Daemon {
             .local_addr()
             .map(|address| address.port())
             .unwrap_or(0);
-        let endpoint = format!("{}:{port}", primary_ipv4());
+        // With STUN configured, publish the public mapping the router gave
+        // this socket. Without it, a host address is the only candidate, which
+        // works on a LAN and not across a NAT.
+        let endpoint = match self.observe_media_endpoint(&socket).await {
+            Some(external) => external.to_string(),
+            None => format!("{}:{port}", primary_ipv4()),
+        };
         let ssrc = stream_ssrc(self.client.author_id());
         {
             let mut udp = self.udp.lock().await;
@@ -2360,6 +2366,37 @@ impl Daemon {
         }
         self.send_nat_candidate(guild_id, channel_id, peer, endpoint, ssrc)
             .await;
+    }
+
+    /// The public endpoint of one media socket, observed through the
+    /// configured STUN servers. `None` when none are configured or none answer.
+    async fn observe_media_endpoint(
+        &self,
+        socket: &tokio::net::UdpSocket,
+    ) -> Option<std::net::SocketAddr> {
+        let servers = &self.config.daemon.network.stun_servers;
+        if servers.is_empty() {
+            return None;
+        }
+        let mut observers = Vec::new();
+        for server in servers {
+            if let Ok(addresses) = tokio::net::lookup_host(server.as_str()).await
+                && let Some(address) = addresses.into_iter().find(|address| address.is_ipv4())
+            {
+                observers.push(address);
+            }
+        }
+        if observers.len() < 2 {
+            return None;
+        }
+        let observations = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ovvc_nat::observe(socket, &observers, std::time::Duration::from_secs(1)),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        Some(observations.first()?.external)
     }
 
     async fn send_nat_candidate(
