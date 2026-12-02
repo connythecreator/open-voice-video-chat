@@ -547,7 +547,10 @@ impl ControlHub {
                     key.0,
                     key.1,
                     state.session.election.term(),
-                    ControlKind::VoiceHeartbeat { channel_id },
+                    ControlKind::VoiceHeartbeat {
+                        channel_id,
+                        profile: ovvc_media::VoiceProfile::Standard,
+                    },
                     state.nonce.next(),
                 )?;
                 // Applying it locally refreshes this daemon's own member

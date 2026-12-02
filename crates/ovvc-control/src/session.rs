@@ -469,7 +469,7 @@ impl ControlSession {
                     Err(error) => return Err(error.into()),
                 }
             }
-            ControlKind::VoiceHeartbeat { channel_id } => {
+            ControlKind::VoiceHeartbeat { channel_id, .. } => {
                 match self.voice.touch(*channel_id, frame.from, now_ms) {
                     Ok(()) | Err(MediaError::NotInCall) => {}
                     Err(error) => return Err(error.into()),
@@ -511,6 +511,9 @@ impl ControlSession {
             // the one whose local roster is missing the rest of the call, so
             // refusing it would preserve the divergence it exists to repair.
             ControlKind::VoiceSyncRequest { .. } => {}
+            // A quality report changes no session state. The daemon feeds it
+            // to the media plane after the control plane has verified it.
+            ControlKind::VoiceQuality { .. } => {}
         }
         // The election may have moved after a claim, heartbeat or membership
         // change. Move each call onto the new hub and tell frontends when the

@@ -7141,7 +7141,10 @@ mod tests {
             guild_id,
             SessionId::for_voice_channel(guild_id, channel_id),
             0,
-            ControlKind::VoiceHeartbeat { channel_id },
+            ControlKind::VoiceHeartbeat {
+                channel_id,
+                profile: ovvc_media::VoiceProfile::Standard,
+            },
             1,
         )
         .expect("sign a stranger frame");
@@ -7188,7 +7191,10 @@ mod tests {
             guild_id,
             SessionId::for_voice_channel(guild_id, channel_id),
             0,
-            ControlKind::VoiceHeartbeat { channel_id },
+            ControlKind::VoiceHeartbeat {
+                channel_id,
+                profile: ovvc_media::VoiceProfile::Standard,
+            },
             1,
         )
         .expect("sign a late-joiner frame");
@@ -7299,7 +7305,10 @@ mod tests {
             guild_id,
             session_id,
             0,
-            ControlKind::VoiceHeartbeat { channel_id },
+            ControlKind::VoiceHeartbeat {
+                channel_id,
+                profile: ovvc_media::VoiceProfile::Standard,
+            },
             1,
         )
         .expect("sign a member frame");
@@ -7330,7 +7339,10 @@ mod tests {
             guild_id,
             session_id,
             0,
-            ControlKind::VoiceHeartbeat { channel_id },
+            ControlKind::VoiceHeartbeat {
+                channel_id,
+                profile: ovvc_media::VoiceProfile::Standard,
+            },
             2,
         )
         .expect("sign a stranger frame");
