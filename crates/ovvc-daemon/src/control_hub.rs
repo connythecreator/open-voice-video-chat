@@ -15,6 +15,7 @@ use ovvc_control::{
 };
 use ovvc_core::{AuthorId, ChannelId, GuildId, Identity, MediaPolicy};
 use ovvc_ipc::DaemonEvent;
+use ovvc_media::PeerQuality;
 
 pub struct HubOutcome {
     pub events: Vec<DaemonEvent>,
@@ -604,6 +605,26 @@ impl ControlHub {
         )
     }
 
+    /// Sign a receiver quality report for one call without applying it.
+    ///
+    /// A quality report changes no session state, so there is nothing to
+    /// apply locally. The daemon broadcasts the frame to the other members.
+    pub fn voice_quality(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        reports: Vec<PeerQuality>,
+    ) -> Result<Option<ControlFrame>, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let kind = ControlKind::VoiceQuality {
+            channel_id,
+            window_ms: 2_000,
+            reports,
+        };
+        self.sign(guild_id, session_id, members, kind).map(Some)
+    }
+
     fn apply_local(
         &mut self,
         frame: ControlFrame,
@@ -934,5 +955,29 @@ mod tests {
                 "the election term churned at step {step}"
             );
         }
+    }
+
+    #[test]
+    fn a_quality_frame_is_signed_for_the_call_session() {
+        let local = Identity::generate();
+        let guild = GuildId([8; 32]);
+        let channel = ChannelId([4; 16]);
+        let members = vec![local.author_id()];
+        let mut hub = ControlHub::with_media_policy(local.clone(), media_policy(CallScope::Star));
+        let reports = vec![PeerQuality {
+            sender: local.author_id(),
+            loss_permille: 40,
+            received: 48,
+            expected: 50,
+        }];
+        let frame = hub
+            .voice_quality(guild, channel, &members, reports)
+            .expect("sign")
+            .expect("frame");
+        assert_eq!(
+            frame.session_id,
+            SessionId::for_voice_channel(guild, channel)
+        );
+        assert!(matches!(frame.kind, ControlKind::VoiceQuality { .. }));
     }
 }

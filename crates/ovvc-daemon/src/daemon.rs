@@ -33,7 +33,7 @@ use ovvc_ipc::{
 };
 use ovvc_media::call::CallId;
 use ovvc_media::rtp::{FrameMeta, FrameSource};
-use ovvc_media::{CallTopology, MediaKind, MediaPacket, VideoReassembler};
+use ovvc_media::{CallTopology, MediaKind, MediaPacket, PeerQuality, VideoReassembler};
 use ovvc_rtc::nat_punch::punch_nonce;
 use ovvc_rtc::udp_media::{
     DEFAULT_AUDIO_MTU, DEFAULT_VIDEO_MTU, OutgoingFrame, Punch, UdpMediaConfig, UdpMediaEvent,
@@ -194,6 +194,15 @@ fn push_unique(list: &mut Vec<String>, value: String) {
     }
 }
 
+/// Keep only the quality samples about the local sender.
+fn local_quality_reports(local: AuthorId, reports: &[PeerQuality]) -> Vec<PeerQuality> {
+    reports
+        .iter()
+        .filter(|report| report.sender == local)
+        .copied()
+        .collect()
+}
+
 /// One running audio service and the last counters it reported.
 struct AudioCall {
     handle: AudioHandle,
@@ -205,6 +214,10 @@ struct AudioCall {
     /// one.
     generation: u64,
     last_stats: Option<VoiceAudioStats>,
+    /// The newest receive-quality samples from this call's audio service.
+    quality: Vec<PeerQuality>,
+    /// When the daemon last broadcast a quality frame for this call.
+    last_quality_sent_ms: u64,
 }
 
 /// One running video capture service and the source it is running.
@@ -1218,6 +1231,8 @@ impl Daemon {
                 thread: Some(thread),
                 generation,
                 last_stats: None,
+                quality: Vec::new(),
+                last_quality_sent_ms: 0,
             },
         );
         // Release the map before waiting on the service's first report, which
@@ -3920,6 +3935,7 @@ impl Daemon {
             self.rtc_metrics(guild_id, channel_id).await;
         let (e2ee, epoch, e2ee_errors) =
             self.e2ee_metrics(guild_id, channel_id, call.as_ref()).await;
+        let quality = stats.quality.clone();
         let stats = VoiceAudioStats {
             backend: stats.backend,
             captured: stats.captured,
@@ -3952,6 +3968,7 @@ impl Daemon {
                 return;
             }
             call.last_stats = Some(stats.clone());
+            call.quality = quality;
         }
         self.emit(DaemonEvent::VoiceAudio {
             guild_id,
@@ -5893,6 +5910,15 @@ impl Daemon {
                 if matches!(&frame.kind, ControlKind::VoiceKey { .. }) {
                     self.handle_remote_voice_key(guild_id, &frame).await;
                 }
+                if let ControlKind::VoiceQuality {
+                    channel_id,
+                    reports,
+                    ..
+                } = &frame.kind
+                {
+                    self.handle_voice_quality(guild_id, *channel_id, frame.from, reports, now_ms())
+                        .await;
+                }
                 if frame.kind.rtc_target().is_some() {
                     self.handle_rtc_control(guild_id, &frame).await;
                 }
@@ -6046,6 +6072,116 @@ impl Daemon {
     /// The cadence the election expects heartbeats at.
     pub async fn heartbeat_interval(&self) -> std::time::Duration {
         self.control.lock().await.heartbeat_interval()
+    }
+
+    /// Broadcast each live call's newest quality sample every two seconds.
+    pub async fn voice_quality_control(&self) {
+        let now = now_ms();
+        let keys: Vec<(GuildId, ChannelId)> = self.audio.lock().await.keys().copied().collect();
+        for key in keys {
+            let reports = {
+                let mut audio = self.audio.lock().await;
+                let Some(call) = audio.get_mut(&key) else {
+                    continue;
+                };
+                if call.quality.is_empty() || now.saturating_sub(call.last_quality_sent_ms) < 2_000
+                {
+                    continue;
+                }
+                call.last_quality_sent_ms = now;
+                call.quality.clone()
+            };
+            // A star hub's own engine hears no leaf packets, because the
+            // mixer decodes them. Use the mixer's window in that case.
+            let reports = if reports.is_empty() {
+                self.hub_mixers()
+                    .get(&key)
+                    .map(|state| state.mixer.quality_reports())
+                    .unwrap_or_default()
+            } else {
+                reports
+            };
+            if reports.is_empty() {
+                continue;
+            }
+            let members = self.members(key.0);
+            let frame = {
+                let mut hub = self.control.lock().await;
+                match hub.voice_quality(key.0, key.1, &members, reports) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        self.report(
+                            ErrorClass::Operational,
+                            Some(key.0),
+                            "voice quality",
+                            format!("could not sign a quality report: {error}"),
+                        );
+                        continue;
+                    }
+                }
+            };
+            if let Some(frame) = frame
+                && let Err(error) = self.client.broadcast_control(&frame)
+            {
+                self.log_only(
+                    ErrorClass::Operational,
+                    Some(key.0),
+                    "voice quality",
+                    format!("could not send a quality report: {error}"),
+                );
+            }
+        }
+    }
+
+    /// Apply one verified quality report to the engine or the hub mixer.
+    async fn handle_voice_quality(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        reporter: AuthorId,
+        reports: &[PeerQuality],
+        now: u64,
+    ) {
+        let local = self.client.author_id();
+        let reports = local_quality_reports(local, reports);
+        if reports.is_empty() {
+            return;
+        }
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return;
+        };
+        if local_is_hub(&call, local) {
+            let mut mixers = self.hub_mixers();
+            let Some(state) = mixers.get_mut(&(guild_id, channel_id)) else {
+                return;
+            };
+            for report in &reports {
+                if let Err(error) = state.mixer.observe_listener_quality(reporter, report, now) {
+                    self.log_only(
+                        ErrorClass::Operational,
+                        Some(guild_id),
+                        "hub mixer",
+                        format!("could not apply a quality report: {error}"),
+                    );
+                }
+            }
+        } else {
+            let mut audio = self.audio.lock().await;
+            let Some(call) = audio.get_mut(&(guild_id, channel_id)) else {
+                return;
+            };
+            if let Err(error) = call.handle.send(AudioCommand::Quality {
+                reports,
+                now_ms: now,
+            }) {
+                self.log_only(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "audio service",
+                    format!("could not deliver a quality report: {error}"),
+                );
+            }
+        }
     }
 
     pub async fn expire_control(&self) {
@@ -7616,5 +7752,27 @@ mod tests {
             .expect("keyring")
             .install_peer(new_hub, new_epoch, new_hub_keys.public_key())
             .expect("the new hub's key installs at the new epoch");
+    }
+
+    #[test]
+    fn local_quality_reports_drop_foreign_senders() {
+        let local = AuthorId([1; 32]);
+        let reports = vec![
+            PeerQuality {
+                sender: local,
+                loss_permille: 40,
+                received: 48,
+                expected: 50,
+            },
+            PeerQuality {
+                sender: AuthorId([9; 32]),
+                loss_permille: 80,
+                received: 9,
+                expected: 10,
+            },
+        ];
+        let kept = local_quality_reports(local, &reports);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].sender, local);
     }
 }
