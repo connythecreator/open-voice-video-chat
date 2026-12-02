@@ -27,6 +27,8 @@ use ovvc_media::jitter::{JitterBuffer, JitterStats};
 use ovvc_media::level::SpeakingDetector;
 use ovvc_media::packet::{MediaKind, MediaPacket};
 use ovvc_media::pipeline::MAX_SOURCES;
+use ovvc_media::quality::{PeerQuality, ProfileController, ProfilePolicy, ReceiveQualitySet};
+use ovvc_media::{ProfileSet, VoiceProfile, profile_from_toc};
 
 use crate::backend::{AudioBackend, BackendStats, EngineConfig, pipeline_gain};
 use crate::codec::{OpusCodec, OpusDecoder};
@@ -40,7 +42,7 @@ const SIMULATED_PEER: AuthorId = AuthorId([0x77; 32]);
 const MAX_PLAYBACK_DELAY_FRAMES: usize = 50;
 
 /// Counters for one [`AudioEngine::run_for`] pass.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EngineStats {
     /// Frames read from the backend.
     pub captured: u64,
@@ -70,12 +72,21 @@ pub struct EngineStats {
     pub rms: f32,
     /// Device underruns or overruns reported by the backend.
     pub backend_xruns: u64,
+    /// The profile the microphone encoder currently targets.
+    pub profile: VoiceProfile,
+    /// The profiles this call may choose between.
+    pub allowed_profiles: ProfileSet,
+    /// The lowest profile heard on any active peer stream.
+    pub downlink_profile: Option<VoiceProfile>,
+    /// The receive-quality sample for every sender this engine hears.
+    pub quality: Vec<PeerQuality>,
 }
 
 /// One remote peer's decode path.
 struct PeerStream {
     decoder: OpusDecoder,
     jitter: JitterBuffer,
+    last_profile: Option<VoiceProfile>,
 }
 
 /// The Opus voice path for one call.
@@ -106,6 +117,9 @@ pub struct AudioEngine {
     timestamps: u64,
     decode_errors: u64,
     bad_packets: u64,
+    controller: ProfileController,
+    profile: VoiceProfile,
+    quality: ReceiveQualitySet,
     /// Frames of playback delay, so audio can be held back to match the
     /// video encoder's latency.
     playback_delay_frames: usize,
@@ -131,7 +145,12 @@ impl AudioEngine {
     ) -> Result<Self> {
         config.validate()?;
 
-        let encoder = OpusCodec::new(config.sample_rate, config.frame_ms, config.profile_ceiling)?;
+        let allowed = config.allowed_profiles.intersection(ProfileSet::OPUS);
+        let controller =
+            ProfileController::new(allowed, config.profile_ceiling, ProfilePolicy::default(), 0)
+                .map_err(|error| AudioError::Config(error.to_string()))?;
+        let profile = controller.current();
+        let encoder = OpusCodec::new(config.sample_rate, config.frame_ms, profile)?;
 
         let mut backend = backend;
         backend.start(&config)?;
@@ -156,6 +175,9 @@ impl AudioEngine {
             timestamps: 0,
             decode_errors: 0,
             bad_packets: 0,
+            controller,
+            profile,
+            quality: ReceiveQualitySet::default(),
             playback_delay_frames: 0,
             delay_queue: VecDeque::new(),
         })
@@ -164,6 +186,51 @@ impl AudioEngine {
     /// The active configuration.
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// The profile the microphone encoder currently targets.
+    pub fn profile(&self) -> VoiceProfile {
+        self.profile
+    }
+
+    /// Feed the reports about this sender and apply any profile change.
+    pub fn observe_quality(&mut self, reports: &[PeerQuality], now_ms: u64) -> VoiceProfile {
+        let profile = self.controller.observe(reports, now_ms);
+        self.apply_profile(profile);
+        profile
+    }
+
+    /// Replace the allowed set and ceiling, clamping the current profile.
+    pub fn set_profiles(
+        &mut self,
+        allowed: ProfileSet,
+        ceiling: VoiceProfile,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.controller
+            .set_allowed(allowed.intersection(ProfileSet::OPUS), ceiling, now_ms)
+            .map_err(|error| AudioError::Config(error.to_string()))?;
+        let profile = self.controller.current();
+        self.apply_profile(profile);
+        Ok(())
+    }
+
+    /// The receive-quality sample for every sender this engine hears.
+    pub fn quality_reports(&self) -> Vec<PeerQuality> {
+        self.quality.reports()
+    }
+
+    fn apply_profile(&mut self, profile: VoiceProfile) {
+        if profile != self.profile && self.encoder.set_profile(profile).is_ok() {
+            self.profile = profile;
+        }
+    }
+
+    fn downlink_profile(&self) -> Option<VoiceProfile> {
+        self.peers
+            .values()
+            .filter_map(|peer| peer.last_profile)
+            .min()
     }
 
     /// Hold playback back by `millis` so audio and video stay in step.
@@ -239,6 +306,10 @@ impl AudioEngine {
                 // documented as since the call started.
                 peer.jitter.clear();
                 peer.decoder.reset()?;
+                peer.last_profile = None;
+            }
+            if deafened {
+                self.quality.reset();
             }
             self.deafened = deafened;
         }
@@ -352,6 +423,9 @@ impl AudioEngine {
             produced = true;
             match peer.decoder.decode(&frame.payload) {
                 Ok(samples) => {
+                    if let Some(toc) = frame.payload.first() {
+                        peer.last_profile = Some(profile_from_toc(*toc));
+                    }
                     if samples.len() != frame_samples {
                         // OpusDecoder already rejects a wrong length; this is
                         // a defensive check so a future decoder cannot index
@@ -443,14 +517,22 @@ impl AudioEngine {
             return Ok(());
         }
 
+        self.quality.observe(packet.author, packet.seq);
+
         if !self.peers.contains_key(&packet.author) {
             if self.peers.len() >= MAX_SOURCES {
                 return Ok(());
             }
             let decoder = self.encoder.new_decoder()?;
             let jitter = JitterBuffer::new(self.config.jitter_depth);
-            self.peers
-                .insert(packet.author, PeerStream { decoder, jitter });
+            self.peers.insert(
+                packet.author,
+                PeerStream {
+                    decoder,
+                    jitter,
+                    last_profile: None,
+                },
+            );
         }
 
         let peer = self
@@ -534,6 +616,10 @@ impl AudioEngine {
                 (sum_squares / sample_count as f64).sqrt() as f32
             },
             backend_xruns: backend.xruns,
+            profile: self.profile,
+            allowed_profiles: self.controller.allowed(),
+            downlink_profile: self.downlink_profile(),
+            quality: self.quality.reports(),
         })
     }
 
@@ -563,6 +649,10 @@ impl AudioEngine {
             peak: 0,
             rms: 0.0,
             backend_xruns: backend.xruns,
+            profile: self.profile,
+            allowed_profiles: self.controller.allowed(),
+            downlink_profile: self.downlink_profile(),
+            quality: self.quality.reports(),
         }
     }
 
@@ -623,6 +713,7 @@ mod tests {
     use crate::backend::NullBackend;
     use ovvc_media::VoiceProfile;
     use ovvc_media::packet::MediaKind;
+    use ovvc_media::{PeerQuality, ProfileSet};
 
     const CALL: CallId = CallId([0x6f; 16]);
     const AUTHOR: AuthorId = AuthorId([0x76; 32]);
@@ -1055,5 +1146,71 @@ mod tests {
         );
         engine.set_playback_delay(0);
         assert!(engine.delay_queue.is_empty());
+    }
+
+    #[test]
+    fn quality_reports_move_the_encoder_and_the_stats() {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        assert_eq!(engine.profile(), VoiceProfile::Standard);
+        let report = PeerQuality {
+            sender: AUTHOR,
+            loss_permille: 80,
+            received: 9,
+            expected: 10,
+        };
+        assert_eq!(engine.observe_quality(&[report], 0), VoiceProfile::Standard);
+        let profile = engine.observe_quality(&[report], 4_000);
+        assert_eq!(profile, VoiceProfile::Low);
+        assert_eq!(engine.profile(), VoiceProfile::Low);
+        assert_eq!(engine.stats().profile, VoiceProfile::Low);
+    }
+
+    #[test]
+    fn a_narrower_allowed_set_clamps_the_engine() {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        engine
+            .set_profiles(ProfileSet::from(VoiceProfile::Low), VoiceProfile::Low, 1)
+            .unwrap();
+        assert_eq!(engine.profile(), VoiceProfile::Low);
+    }
+
+    #[test]
+    fn the_engine_quality_window_counts_received_audio() {
+        const PEER: AuthorId = AuthorId([0x33; 32]);
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        for seq in 0..10 {
+            engine
+                .receive(&audio_packet(PEER, seq, vec![0u8; 4]))
+                .unwrap();
+        }
+        let reports = engine.quality_reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].received, 10);
+        assert_eq!(reports[0].expected, 10);
+    }
+
+    #[test]
+    fn a_deafened_engine_stops_and_resets_its_quality_window() {
+        const PEER: AuthorId = AuthorId([0x33; 32]);
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        for seq in 0..10 {
+            engine
+                .receive(&audio_packet(PEER, seq, vec![0u8; 4]))
+                .unwrap();
+        }
+        engine.set_deafened(true).unwrap();
+        for seq in 10..20 {
+            engine
+                .receive(&audio_packet(PEER, seq, vec![0u8; 4]))
+                .unwrap();
+        }
+        assert_eq!(engine.quality_reports().len(), 0);
+        engine.set_deafened(false).unwrap();
+        engine
+            .receive(&audio_packet(PEER, 20, vec![0u8; 4]))
+            .unwrap();
+        let reports = engine.quality_reports();
+        assert_eq!(reports[0].expected, 1);
+        assert_eq!(reports[0].loss_permille, 0);
     }
 }

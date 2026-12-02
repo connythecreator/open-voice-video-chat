@@ -7,6 +7,7 @@
 
 use ovvc_media::MediaError;
 use ovvc_media::VoiceProfile;
+use ovvc_media::codec::ProfileSet;
 use ovvc_media::loopback::{AudioSink, AudioSource, NullSink, SyntheticSource};
 use ovvc_media::pipeline::{AudioNodeKind, AudioPipeline, PipelineRole};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,8 @@ pub struct EngineConfig {
     pub channels: u8,
     /// The best voice profile this call may use. A lower tier is allowed.
     pub profile_ceiling: VoiceProfile,
+    /// The profiles this call may choose between.
+    pub allowed_profiles: ProfileSet,
     /// Packets the jitter buffer collects before it starts playout.
     pub jitter_depth: usize,
     /// The microphone processing graph, ending at the encoder.
@@ -50,6 +53,7 @@ impl Default for EngineConfig {
             frame_ms: 20,
             channels: 1,
             profile_ceiling: VoiceProfile::Standard,
+            allowed_profiles: ProfileSet::OPUS,
             jitter_depth: 3,
             capture_pipeline: pipelines.capture,
             playback_pipeline: pipelines.playback,
@@ -84,6 +88,16 @@ impl EngineConfig {
         if self.profile_ceiling == VoiceProfile::Minimal {
             return Err(AudioError::Config(
                 "Codec 2 is not implemented in this build".to_string(),
+            ));
+        }
+        if self
+            .allowed_profiles
+            .intersection(ProfileSet::at_or_below(self.profile_ceiling))
+            .preferred()
+            .is_none()
+        {
+            return Err(AudioError::Config(
+                "the allowed voice profiles are empty under the ceiling".to_string(),
             ));
         }
         if !(1..=16).contains(&self.jitter_depth) {

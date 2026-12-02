@@ -421,6 +421,7 @@ fn run_pcm(seconds: f64, tone_hz: f32) -> Result<bool> {
             (sum_squares / sample_count as f64).sqrt() as f32
         },
         backend_xruns: backend_stats.xruns,
+        ..EngineStats::default()
     };
 
     Ok(report("pcm", config.frame_ms, frames, &stats))

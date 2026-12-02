@@ -166,7 +166,7 @@ pub struct ProfileController {
     current: VoiceProfile,
     down_since_ms: Option<u64>,
     up_since_ms: Option<u64>,
-    last_change_ms: u64,
+    last_change_ms: Option<u64>,
 }
 
 impl ProfileController {
@@ -174,7 +174,7 @@ impl ProfileController {
         allowed: ProfileSet,
         ceiling: VoiceProfile,
         policy: ProfilePolicy,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> crate::Result<Self> {
         let effective = allowed.intersection(ProfileSet::at_or_below(ceiling));
         let current = effective.preferred().ok_or(MediaError::NoCommonCodec)?;
@@ -184,7 +184,7 @@ impl ProfileController {
             current,
             down_since_ms: None,
             up_since_ms: None,
-            last_change_ms: now_ms,
+            last_change_ms: None,
         })
     }
 
@@ -201,7 +201,7 @@ impl ProfileController {
         &mut self,
         allowed: ProfileSet,
         ceiling: VoiceProfile,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> crate::Result<()> {
         let effective = allowed.intersection(ProfileSet::at_or_below(ceiling));
         let current = VoiceProfile::ALL
@@ -213,7 +213,7 @@ impl ProfileController {
         self.current = current;
         self.down_since_ms = None;
         self.up_since_ms = None;
-        self.last_change_ms = now_ms;
+        self.last_change_ms = None;
         Ok(())
     }
 
@@ -222,8 +222,9 @@ impl ProfileController {
         let Some(worst) = reports.iter().map(|report| report.loss_permille).max() else {
             return self.current;
         };
-        let can_change =
-            now_ms.saturating_sub(self.last_change_ms) >= self.policy.min_dwell_ms;
+        let can_change = self
+            .last_change_ms
+            .is_none_or(|changed| now_ms.saturating_sub(changed) >= self.policy.min_dwell_ms);
 
         if worst >= self.policy.down_permille {
             self.up_since_ms = None;
@@ -231,7 +232,7 @@ impl ProfileController {
             if now_ms.saturating_sub(since) >= self.policy.down_hold_ms && can_change {
                 if let Some(lower) = self.lower() {
                     self.current = lower;
-                    self.last_change_ms = now_ms;
+                    self.last_change_ms = Some(now_ms);
                 }
                 self.down_since_ms = None;
                 self.up_since_ms = None;
@@ -242,7 +243,7 @@ impl ProfileController {
             if now_ms.saturating_sub(since) >= self.policy.up_hold_ms && can_change {
                 if let Some(higher) = self.higher() {
                     self.current = higher;
-                    self.last_change_ms = now_ms;
+                    self.last_change_ms = Some(now_ms);
                 }
                 self.up_since_ms = None;
             }
@@ -418,7 +419,8 @@ mod tests {
 
     #[test]
     fn a_low_ceiling_never_rises() {
-        let mut c = ProfileController::new(ProfileSet::ALL, VoiceProfile::Low, policy(), 0).unwrap();
+        let mut c =
+            ProfileController::new(ProfileSet::ALL, VoiceProfile::Low, policy(), 0).unwrap();
         assert_eq!(c.current(), VoiceProfile::Low);
         assert_eq!(c.observe(&[report(0)], 10_000), VoiceProfile::Low);
     }

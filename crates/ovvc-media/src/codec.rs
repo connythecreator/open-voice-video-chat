@@ -106,6 +106,8 @@ pub struct ProfileSet(pub u8);
 impl ProfileSet {
     pub const NONE: ProfileSet = ProfileSet(0);
     pub const STANDARD: ProfileSet = ProfileSet(VoiceProfile::Standard.bit());
+    /// The Opus tiers this build can encode.
+    pub const OPUS: ProfileSet = ProfileSet(VoiceProfile::Standard.bit() | VoiceProfile::Low.bit());
     pub const ALL: ProfileSet = ProfileSet(
         VoiceProfile::Minimal.bit() | VoiceProfile::Low.bit() | VoiceProfile::Standard.bit(),
     );
@@ -209,9 +211,7 @@ pub fn common_profiles(profiles: impl IntoIterator<Item = ProfileSet>) -> Profil
     let Some(first) = profiles.next() else {
         return ProfileSet::NONE;
     };
-    profiles.fold(first, |common, profiles| {
-        common.intersection(profiles)
-    })
+    profiles.fold(first, |common, profiles| common.intersection(profiles))
 }
 
 /// Read the profile a received Opus packet was encoded at.

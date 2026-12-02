@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use ovvc_core::{AuthorId, ChannelId, GuildId};
 use ovvc_media::call::CallId;
 use ovvc_media::packet::MediaPacket;
+use ovvc_media::{PeerQuality, ProfileSet, VoiceProfile};
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
@@ -126,6 +127,22 @@ pub enum AudioCommand {
         /// Only send while the push-to-talk key is held.
         push_to_talk: bool,
     },
+    /// Feed receiver quality reports about this sender.
+    Quality {
+        /// The samples about the local sender.
+        reports: Vec<PeerQuality>,
+        /// Receipt time, in milliseconds.
+        now_ms: u64,
+    },
+    /// Replace the allowed profile set and ceiling.
+    SetProfiles {
+        /// Profiles the roster and this build allow.
+        allowed: ProfileSet,
+        /// The best profile this call may use.
+        ceiling: VoiceProfile,
+        /// Receipt time, in milliseconds.
+        now_ms: u64,
+    },
     /// Tell the engine whether the push-to-talk key is currently held.
     ///
     /// This is local device state and is never published as a roster flag.
@@ -195,6 +212,14 @@ pub struct AudioStats {
     /// Root-mean-square level of the mixed samples since the previous stats
     /// event.
     pub rms: f32,
+    /// The profile the microphone encoder currently targets.
+    pub profile: VoiceProfile,
+    /// The profiles this call may choose between.
+    pub allowed_profiles: ProfileSet,
+    /// The lowest profile heard on any active peer stream.
+    pub downlink_profile: Option<VoiceProfile>,
+    /// The receive-quality sample for every sender this engine hears.
+    pub quality: Vec<PeerQuality>,
 }
 
 /// Commands the service thread handles on its unbounded control queue.
@@ -209,6 +234,15 @@ enum ServiceCommand {
         push_to_talk: bool,
     },
     PushToTalkHeld(bool),
+    Quality {
+        reports: Vec<PeerQuality>,
+        now_ms: u64,
+    },
+    SetProfiles {
+        allowed: ProfileSet,
+        ceiling: VoiceProfile,
+        now_ms: u64,
+    },
     SetDevices {
         capture_device: String,
         playback_device: String,
@@ -264,6 +298,18 @@ impl AudioHandle {
                 push_to_talk,
             },
             AudioCommand::PushToTalkHeld(held) => ServiceCommand::PushToTalkHeld(held),
+            AudioCommand::Quality { reports, now_ms } => {
+                ServiceCommand::Quality { reports, now_ms }
+            }
+            AudioCommand::SetProfiles {
+                allowed,
+                ceiling,
+                now_ms,
+            } => ServiceCommand::SetProfiles {
+                allowed,
+                ceiling,
+                now_ms,
+            },
             AudioCommand::SetDevices {
                 capture_device,
                 playback_device,
@@ -488,6 +534,21 @@ fn drive(
                     push_to_talk_held = held;
                     engine.set_push_to_talk_held(held);
                 }
+                Ok(ServiceCommand::Quality { reports, now_ms }) => {
+                    engine.observe_quality(&reports, now_ms);
+                }
+                Ok(ServiceCommand::SetProfiles {
+                    allowed,
+                    ceiling,
+                    now_ms,
+                }) => {
+                    if let Err(error) = engine.set_profiles(allowed, ceiling, now_ms) {
+                        // A roster that leaves no common profile must not
+                        // stop a live call. Keep the current encoder and tell
+                        // the frontend why the set did not apply.
+                        let _ = events.send(envelope(AudioEvent::Error(error.to_string())));
+                    }
+                }
                 Ok(ServiceCommand::SetDevices {
                     capture_device,
                     playback_device,
@@ -666,6 +727,10 @@ fn collect_stats(
         latency_ms: backend.latency_ms,
         peak,
         rms,
+        profile: stats.profile,
+        allowed_profiles: stats.allowed_profiles,
+        downlink_profile: stats.downlink_profile,
+        quality: stats.quality,
     }
 }
 

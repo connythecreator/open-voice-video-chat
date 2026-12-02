@@ -20,9 +20,7 @@
 //! [`FrameCodec`]: ovvc_media::loopback::FrameCodec
 //! [`JitterBuffer`]: ovvc_media::jitter::JitterBuffer
 
-use opus_pure::{
-    Application, Bandwidth, OpusDecoder as PureDecoder, OpusEncoder as PureEncoder,
-};
+use opus_pure::{Application, Bandwidth, OpusDecoder as PureDecoder, OpusEncoder as PureEncoder};
 use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::loopback::FrameCodec;
 use ovvc_media::{MediaError, Result as MediaResult, VoiceProfile};
@@ -557,10 +555,7 @@ mod tests {
         let mut codec = OpusCodec::new(48_000, 20, VoiceProfile::Low).expect("codec");
         let input = sine(20, 1_000.0);
         let payload = codec.encode(&input).expect("encode");
-        assert_eq!(
-            ovvc_media::profile_from_toc(payload[0]),
-            VoiceProfile::Low
-        );
+        assert_eq!(ovvc_media::profile_from_toc(payload[0]), VoiceProfile::Low);
         let output = codec.decode(&payload).expect("decode");
         assert_eq!(output.len(), 960);
         assert!(rms(&output) > 100.0);

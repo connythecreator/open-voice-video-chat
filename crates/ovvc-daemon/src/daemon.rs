@@ -1019,6 +1019,7 @@ fn engine_config(config: &ovvc_config::Config) -> Result<EngineConfig, String> {
         frame_ms: settings.frame_ms,
         channels: 1,
         profile_ceiling: profile,
+        allowed_profiles: ovvc_media::ProfileSet::OPUS,
         jitter_depth: DEFAULT_JITTER_DEPTH,
         capture_pipeline: pipelines.capture,
         playback_pipeline: pipelines.playback,
@@ -6739,6 +6740,10 @@ mod tests {
             latency_ms: 20,
             peak: 0,
             rms: 0.0,
+            profile: ovvc_media::VoiceProfile::Standard,
+            allowed_profiles: ovvc_media::ProfileSet::OPUS,
+            downlink_profile: None,
+            quality: Vec::new(),
         };
         daemon
             .handle_audio_event(AudioEventEnvelope {
