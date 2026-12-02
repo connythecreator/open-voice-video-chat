@@ -5,18 +5,18 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use ovvc_client::{
-    Attachment, AttachmentId, AuthorId, ChannelId, ChannelKind, ChannelMeta, ClientError,
-    ClientEvent, Diagnostic, DirectConversation, ErrorClass, EventKind, GuildId, GuildMeta, Invite,
-    MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
-    MAX_PROFILE_PRONOUNS_BYTES, MemberProfile, Multiaddr, NetworkOptions, SignedEvent,
-    TimelineEntry, direct_guild_id, hash_bytes, parse_mentions, peer_id_for_author, timeline,
-};
 use ovvc_config::{
     Config, ConfigLayer, ConfigPaths, LoadedConfig, Overrides, init as config_init,
     load as config_load,
 };
 use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot};
+use ovvc_core::{
+    Attachment, AttachmentId, AuthorId, ChannelId, ChannelKind, ChannelMeta, Diagnostic,
+    DirectConversation, ErrorClass, EventKind, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
+    MemberProfile, SignedEvent, TimelineEntry, direct_guild_id, hash_bytes, parse_mentions,
+    timeline,
+};
 use ovvc_frontend::{
     Presence, append_marker, human_size, media_label, member_markers, policy_axis_rows,
     role_markers, topology_label,
@@ -25,7 +25,10 @@ use ovvc_ipc::{
     AudioDeviceDto, DaemonCapabilities, Endpoint, IPC_PROTOCOL, IpcError, VoiceAudioStats,
     daemon_log_path, read_daemon_info,
 };
-use ovvc_remote::{AudioDeviceState, ConnectOptions, RemoteClient};
+use ovvc_remote::{
+    AudioDeviceState, ClientError, ClientEvent, ConnectOptions, Multiaddr, NetworkOptions, PeerId,
+    RemoteClient, peer_id_for_author,
+};
 use ovvc_theme::{Preset, Theme};
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -3372,7 +3375,7 @@ async fn networked_chat(
     Ok(())
 }
 
-fn print_listen(address: &Multiaddr, peer_id: ovvc_client::PeerId) {
+fn print_listen(address: &Multiaddr, peer_id: PeerId) {
     let text = address.to_string();
     outln!("listening: {text}");
     let dialable = if let Some(rest) = text.strip_prefix("/ip4/0.0.0.0/") {

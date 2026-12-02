@@ -18,9 +18,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use ovvc_client::Multiaddr;
 use ovvc_config::Config;
 use ovvc_ipc::Endpoint;
+use ovvc_remote::Multiaddr;
 use ovvc_remote::{ConnectOptions, Frontend, RemoteClient};
 use ratatui::crossterm::event::{self, Event};
 use ratatui::{DefaultTerminal, try_restore};
@@ -258,7 +258,7 @@ async fn event_loop(
     app: &mut App,
     input_rx: &mut UnboundedReceiver<Event>,
     notice_rx: &mut UnboundedReceiver<Notice>,
-    events: &mut tokio::sync::broadcast::Receiver<ovvc_client::ClientEvent>,
+    events: &mut tokio::sync::broadcast::Receiver<ovvc_remote::ClientEvent>,
     client: Arc<dyn Frontend>,
     notice_tx: UnboundedSender<Notice>,
 ) -> Result<()> {

@@ -74,14 +74,14 @@ pub use ovvc_core::{
 };
 pub use ovvc_core::{Diagnostic, ErrorClass};
 pub use ovvc_media::VoiceAudioStats;
-pub use ovvc_net::{Multiaddr, PeerId, peer_id_for_author};
+pub use ovvc_net::{Multiaddr, PeerId};
 #[cfg(feature = "store")]
 pub use ovvc_store::Store;
 
 pub use ovvc_client_api::{
     AudioDeviceState, BoxFuture, ClientError, ClientEvent, ClientResult, Frontend, NetworkOptions,
     NotificationKind, default_channel_among, direct_peer_among, find_channel_among,
-    find_guild_among,
+    find_guild_among, peer_id_for_author,
 };
 
 mod frontend;

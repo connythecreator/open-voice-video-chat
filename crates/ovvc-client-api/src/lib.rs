@@ -23,6 +23,12 @@ use tokio::sync::broadcast;
 pub use libp2p_identity::PeerId;
 pub use multiaddr::Multiaddr;
 
+/// The libp2p peer id this author's public key names, when it is ed25519.
+pub fn peer_id_for_author(author: AuthorId) -> Option<PeerId> {
+    let key = libp2p_identity::ed25519::PublicKey::try_from_bytes(author.as_bytes()).ok()?;
+    Some(libp2p_identity::PublicKey::from(key).to_peer_id())
+}
+
 /// Errors produced by the client facade.
 ///
 /// Storage and protocol failures keep their original error type so a frontend

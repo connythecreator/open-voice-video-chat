@@ -18,7 +18,6 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
-ovvc-client = { path = "../ovvc-client" }
 ovvc-config = { path = "../ovvc-config" }
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
@@ -32,4 +31,5 @@ time.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "sync", "time"] }
 
 [dev-dependencies]
+ovvc-client = { path = "../ovvc-client" }
 tempfile.workspace = true

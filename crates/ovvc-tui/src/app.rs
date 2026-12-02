@@ -5,18 +5,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use ovvc_client::{
-    AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, ClientEvent, Diagnostic,
-    DirectConversation, ErrorClass, EventId, EventKind, EventPage, GuildId, GuildMeta, Invite,
-    MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
-    MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, Multiaddr, NetworkOptions,
-    NotificationSettings, PeerId, QuietHours, SignedEvent, SyncCursor, parse_mentions,
-    peer_id_for_author,
-};
 use ovvc_control::{ControlKind, PresenceStatus};
+use ovvc_core::{
+    AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, Diagnostic, DirectConversation,
+    ErrorClass, EventId, EventKind, EventPage, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
+    MemberInfo, MemberProfile, NotificationSettings, QuietHours, SignedEvent, SyncCursor,
+    parse_mentions,
+};
 use ovvc_frontend::{Presence, parse_minute};
 use ovvc_ipc::{AudioDeviceDto, PolicyView};
-use ovvc_remote::{AudioDeviceState, Frontend};
+use ovvc_remote::{
+    AudioDeviceState, ClientEvent, Frontend, Multiaddr, NetworkOptions, PeerId, peer_id_for_author,
+};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::broadcast;
 

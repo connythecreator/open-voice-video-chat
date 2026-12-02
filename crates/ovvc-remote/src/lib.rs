@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 pub use ovvc_client_api::{
     AudioDeviceState, BoxFuture, ClientError, ClientEvent, ClientResult, Frontend, Multiaddr,
-    NetworkOptions, NotificationKind, PeerId,
+    NetworkOptions, NotificationKind, PeerId, peer_id_for_author,
 };
 use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{

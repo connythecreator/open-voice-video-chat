@@ -46,7 +46,7 @@ fn faint(t: &Palette) -> Style {
 #[derive(Default)]
 struct ScrollLayout {
     scroll_back: usize,
-    top_anchor: Option<(ovvc_client::EventId, u16)>,
+    top_anchor: Option<(ovvc_core::EventId, u16)>,
     status: Option<String>,
 }
 
@@ -123,7 +123,7 @@ fn status_constraints(app: &App) -> Vec<Constraint> {
 }
 
 /// One row per typing or reply strip, then the input line and its hint.
-fn composer_constraints(app: &App, typing: &[ovvc_client::AuthorId]) -> Vec<Constraint> {
+fn composer_constraints(app: &App, typing: &[ovvc_core::AuthorId]) -> Vec<Constraint> {
     let mut rows = Vec::new();
     if !typing.is_empty() {
         rows.push(Constraint::Length(1));
@@ -327,7 +327,7 @@ fn draw_channel_sidebar(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
         if muted {
             name.push_str(" [m]");
         }
-        if channel.kind == ovvc_client::ChannelKind::Voice
+        if channel.kind == ovvc_core::ChannelKind::Voice
             && let Some(count) = app.voice_sidebar_hint(channel.id)
         {
             name.push_str(&format!(" [{count}]"));
@@ -658,7 +658,7 @@ fn draw_members(frame: &mut Frame, app: &App, area: Rect, t: &Palette) {
     );
 }
 
-fn member_name(app: &App, member: &ovvc_client::MemberInfo) -> String {
+fn member_name(app: &App, member: &ovvc_core::MemberInfo) -> String {
     let mut name = if member.author == app.client.author_id() && !app.profile.is_empty() {
         app.profile.clone()
     } else {
@@ -731,8 +731,8 @@ fn draw_messages(
     frame: &mut Frame,
     app: &App,
     area: Rect,
-    jump_to: Option<ovvc_client::EventId>,
-    anchor_to: Option<(ovvc_client::EventId, u16)>,
+    jump_to: Option<ovvc_core::EventId>,
+    anchor_to: Option<(ovvc_core::EventId, u16)>,
 ) -> ScrollLayout {
     let t = theme::palette();
     frame.render_widget(Block::default().style(surface(t.chat)), area);
@@ -814,13 +814,13 @@ struct Rendered {
     lines: Vec<Line<'static>>,
     /// First rendered line of each message, in transcript order. Used to turn
     /// a jump request into a scroll position.
-    anchors: Vec<(ovvc_client::EventId, usize)>,
+    anchors: Vec<(ovvc_core::EventId, usize)>,
 }
 
 fn message_lines(app: &App, width: usize) -> Rendered {
     let t = theme::palette();
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut anchors: Vec<(ovvc_client::EventId, usize)> = Vec::new();
+    let mut anchors: Vec<(ovvc_core::EventId, usize)> = Vec::new();
     let me = app.client.author_id();
     let mut previous_day: Option<String> = None;
 
@@ -831,7 +831,7 @@ fn message_lines(app: &App, width: usize) -> Rendered {
             format!(
                 "  -- {} channel: no {} UI yet --",
                 channel.kind.label(),
-                if channel.kind == ovvc_client::ChannelKind::Voice {
+                if channel.kind == ovvc_core::ChannelKind::Voice {
                     "call"
                 } else {
                     "thread"
@@ -856,10 +856,10 @@ fn message_lines(app: &App, width: usize) -> Rendered {
 
     // Edits and deletes are separate events; fold them so the transcript shows
     // the same final state on every peer.
-    let entries = ovvc_client::timeline(&app.messages).unwrap_or_default();
+    let entries = ovvc_core::timeline(&app.messages).unwrap_or_default();
     for entry in entries {
         match entry {
-            ovvc_client::TimelineEntry::Message {
+            ovvc_core::TimelineEntry::Message {
                 event,
                 body,
                 edited,
@@ -953,7 +953,7 @@ fn message_lines(app: &App, width: usize) -> Rendered {
                     lines.push(Line::raw(""));
                 }
             }
-            ovvc_client::TimelineEntry::Deleted { event } => {
+            ovvc_core::TimelineEntry::Deleted { event } => {
                 let day = format_date(event.body.timestamp);
                 if previous_day.as_deref() != Some(day.as_str()) {
                     lines.push(day_rule(width, &day, t));
@@ -987,26 +987,26 @@ fn message_lines(app: &App, width: usize) -> Rendered {
                     lines.push(Line::raw(""));
                 }
             }
-            ovvc_client::TimelineEntry::Other(event) => {
+            ovvc_core::TimelineEntry::Other(event) => {
                 let day = format_date(event.body.timestamp);
                 if previous_day.as_deref() != Some(day.as_str()) {
                     lines.push(day_rule(width, &day, t));
                     previous_day = Some(day);
                 }
                 match &event.body.kind {
-                    ovvc_client::EventKind::GuildCreated { name } => {
+                    ovvc_core::EventKind::GuildCreated { name } => {
                         lines.push(system_line(format!("commune \"{name}\" was created"), t));
                     }
-                    ovvc_client::EventKind::ChannelCreated { name } => {
+                    ovvc_core::EventKind::ChannelCreated { name } => {
                         lines.push(system_line(format!("channel #{name} was created"), t));
                     }
-                    ovvc_client::EventKind::MemberJoined { display_name } => {
+                    ovvc_core::EventKind::MemberJoined { display_name } => {
                         lines.push(system_line(format!("{display_name} joined"), t));
                     }
-                    ovvc_client::EventKind::MemberRenamed { display_name } => {
+                    ovvc_core::EventKind::MemberRenamed { display_name } => {
                         lines.push(system_line(format!("{display_name} changed their name"), t));
                     }
-                    ovvc_client::EventKind::MemberLeft => {
+                    ovvc_core::EventKind::MemberLeft => {
                         lines.push(system_line(
                             format!("{} left", event.body.author.short()),
                             t,
@@ -1038,7 +1038,7 @@ fn message_lines(app: &App, width: usize) -> Rendered {
 fn message_header(
     app: &App,
     width: usize,
-    author: ovvc_client::AuthorId,
+    author: ovvc_core::AuthorId,
     timestamp: u64,
     edited: bool,
     mentioned_me: bool,
@@ -1079,7 +1079,7 @@ fn message_header(
 /// One reserved row under every message. The controls appear only for the
 /// current reply target, but the row is always present so the transcript does
 /// not jump when the target changes.
-fn control_line(app: &App, id: ovvc_client::EventId, t: &Palette) -> Line<'static> {
+fn control_line(app: &App, id: ovvc_core::EventId, t: &Palette) -> Line<'static> {
     if app.reply.as_ref().is_some_and(|reply| reply.target == id) {
         Line::from(Span::styled("  [ reply ] [ react ] [ more ]", muted(t)))
     } else {
@@ -1242,7 +1242,7 @@ fn draw_composer(
     app: &App,
     area: Rect,
     t: &Palette,
-    typing: &[ovvc_client::AuthorId],
+    typing: &[ovvc_core::AuthorId],
     constraints: &[Constraint],
 ) {
     let focused = app.focus == Focus::Composer;
@@ -2403,7 +2403,7 @@ fn indent(line: Line<'static>, prefix: &str) -> Line<'static> {
 
 // --- helpers ------------------------------------------------------------
 
-pub(crate) fn display_name(app: &App, author: ovvc_client::AuthorId) -> String {
+pub(crate) fn display_name(app: &App, author: ovvc_core::AuthorId) -> String {
     if author == app.client.author_id() && !app.profile.is_empty() {
         return app.profile.clone();
     }
@@ -2811,7 +2811,7 @@ mod tests {
             .create_channel_in(
                 guild.id,
                 "standup",
-                ovvc_client::ChannelKind::Voice,
+                ovvc_core::ChannelKind::Voice,
                 Some(category.id),
             )
             .expect("channel");

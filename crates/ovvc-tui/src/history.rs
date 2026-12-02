@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use ovvc_client::{AuthorId, EventId, SignedEvent, SyncCursor, TimelineEntry, timeline};
+use ovvc_core::{AuthorId, EventId, SignedEvent, SyncCursor, TimelineEntry, timeline};
 
 /// The oldest event in the loaded window, or `None` when nothing is loaded.
 ///
@@ -85,7 +85,7 @@ pub fn read_cursor_for(
         if event.body.author != author {
             continue;
         }
-        if let ovvc_client::EventKind::ReadUpTo { event_id } = &event.body.kind {
+        if let ovvc_core::EventKind::ReadUpTo { event_id } = &event.body.kind {
             let candidate = SyncCursor {
                 lamport: event.body.lamport,
                 event_id: Some(*event_id),
@@ -162,7 +162,7 @@ mod tests {
         anchored_scroll_back, badge, first_unread, merge_newest_page, oldest_cursor, prepend_page,
         read_cursor_for, unread_after,
     };
-    use ovvc_client::{
+    use ovvc_core::{
         AuthorId, ChannelId, EventBody, EventId, EventKind, GuildId, SignedEvent, SyncCursor,
     };
 

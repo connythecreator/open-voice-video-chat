@@ -6,9 +6,10 @@
 
 use std::collections::HashMap;
 
-use ovvc_client::{AuthorId, ChannelId, ChannelKind, GuildId, VoiceAudioStats};
 use ovvc_control::{VoiceChange, VoiceMemberState, VoiceSnapshot};
+use ovvc_core::{AuthorId, ChannelId, ChannelKind, GuildId};
 use ovvc_frontend::{VOICE_CAPACITY, append_marker, member_markers};
+use ovvc_ipc::VoiceAudioStats;
 use ratatui::crossterm::event::KeyCode;
 
 use super::{App, Overlay};
