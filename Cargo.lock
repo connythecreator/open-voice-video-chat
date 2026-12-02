@@ -5532,6 +5532,7 @@ dependencies = [
  "directories",
  "eframe",
  "egui",
+ "egui-wgpu",
  "egui_kittest",
  "image",
  "ovvc-config",

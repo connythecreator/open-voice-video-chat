@@ -4,6 +4,9 @@
 
 #![cfg(all(feature = "ui", feature = "desktop"))]
 
+#[path = "support/headless.rs"]
+mod headless;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -34,8 +37,8 @@ fn frame(ui: &mut Ui, preview: &mut Preview) {
 static SNAPSHOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn snapshot(name: &str, preview: Preview, size: [f32; 2]) {
-    // The wgpu test renderer is shared process-wide; keep the renders serial so
-    // one test cannot write another test's frame into its PNG.
+    // Serialise the preview writes so one test cannot overwrite a file while
+    // another test is still cropping its frame.
     let _guard = SNAPSHOT_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -46,6 +49,7 @@ fn snapshot(name: &str, preview: Preview, size: [f32; 2]) {
         .with_size(vec2(size[0] + 16.0, size[1] + 16.0))
         .with_context_setup(ovvc_gui::theme::install)
         .with_max_steps(3)
+        .renderer(headless::renderer())
         .build_ui_state(frame, preview);
     harness.run();
     let image = harness.render().expect("the load surface must render");

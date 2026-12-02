@@ -14,6 +14,9 @@
 
 #![cfg(feature = "ui")]
 
+#[path = "support/headless.rs"]
+mod headless;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1562,6 +1565,7 @@ mod raster {
             .with_size(egui::vec2(size[0], size[1]))
             .with_context_setup(ovvc_gui::theme::install)
             .with_max_steps(8)
+            .renderer(headless::renderer())
             .build_ui(move |ui| {
                 let mut actions = Vec::new();
                 ovvc_gui::ui::draw(ui, &mut state, &mut actions);
@@ -1777,6 +1781,7 @@ fn parity_harness(state: AppState) -> egui_kittest::Harness<'static, AppState> {
         .with_context_setup(ovvc_gui::theme::install)
         .with_max_steps(8)
         .with_accessibility_check(false)
+        .renderer(headless::renderer())
         .build_ui_state(
             |ui, state| {
                 let mut actions = Vec::new();
@@ -2796,6 +2801,7 @@ fn dm_harness(state: AppState, size: [f32; 2]) -> egui_kittest::Harness<'static,
         .with_context_setup(ovvc_gui::theme::install)
         .with_max_steps(8)
         .with_accessibility_check(false)
+        .renderer(headless::renderer())
         .build_ui_state(
             |ui, state| {
                 let mut actions = Vec::new();
