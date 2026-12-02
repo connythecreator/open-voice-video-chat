@@ -124,6 +124,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
                     ui.label(egui::RichText::new(error).size(10.0).color(t.red));
                 }
+                // A refused call start has no call channel yet, so its error
+                // belongs on the status row rather than inside the bar.
+                if state.dm.call_channel.is_none()
+                    && let Some(error) = &state.dm.call_error
+                {
+                    ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
+                    ui.label(egui::RichText::new(error).size(10.0).color(t.red));
+                }
                 if let Some(conversation) = &selected {
                     ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
                     ui.label(
@@ -203,9 +211,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         && let Some(guild_id) = state.dm.selected
     {
         let joined = state.dm.call_voice.as_ref().is_some_and(|snapshot| {
-            state
-                .identity
-                .is_some_and(|author| snapshot.members.iter().any(|member| member.author == author))
+            state.identity.is_some_and(|author| {
+                snapshot
+                    .members
+                    .iter()
+                    .any(|member| member.author == author)
+            })
         });
         let muted = state.voice.muted;
         let deafened = state.voice.deafened;
@@ -271,13 +282,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     }
                     if ui
                         .add(egui::Button::new(
-                            egui::RichText::new(if deafened {
-                                "[deafened]"
-                            } else {
-                                "[deafen]"
-                            })
-                            .size(10.0)
-                            .color(if deafened { t.yellow } else { t.muted }),
+                            egui::RichText::new(if deafened { "[deafened]" } else { "[deafen]" })
+                                .size(10.0)
+                                .color(if deafened { t.yellow } else { t.muted }),
                         ))
                         .clicked()
                     {
@@ -319,7 +326,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             });
     }
 
-    egui::Panel::left("dm-conversations")        .exact_size(220.0)
+    egui::Panel::left("dm-conversations")
+        .exact_size(220.0)
         .resizable(false)
         .show(ui, |ui| {
             ui.label(
@@ -477,6 +485,17 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             });
         if jump_rect.is_some() {
             state.dm.jump_to = None;
+        } else if jump.is_some()
+            && !state.dm.history_loading
+            && state.dm.loaded_channel == state.dm.channel
+        {
+            // The hit is older than the page the transcript keeps in memory.
+            // Say so once rather than pinning every later frame to a message
+            // that is not there.
+            state.dm.jump_to = None;
+            state.notice = Some(
+                "that message is older than the loaded history; scroll up to load it".to_string(),
+            );
         }
         let call_snapshot = state.dm.call_voice.clone();
         crate::ui::draw_call_stage(ui, state, call_snapshot.as_ref(), &t);

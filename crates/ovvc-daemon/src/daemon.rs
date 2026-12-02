@@ -4125,9 +4125,7 @@ impl Daemon {
                     .join_voice_call(guild_id, channel_id, false, false, false)
                     .await?
                     .ok_or_else(|| {
-                        IpcError::unsupported(
-                            "the direct call produced no snapshot".to_string(),
-                        )
+                        IpcError::unsupported("the direct call produced no snapshot".to_string())
                     })?;
                 Ok(Reply::DmCall {
                     channel_id,
@@ -4472,7 +4470,12 @@ impl Daemon {
         let views = self.client.list_channel_views(guild_id).map_err(to_ipc)?;
         if let Some(view) = views
             .iter()
-            .find(|view| view.kind == ChannelKind::Voice && view.name == "call")
+            .filter(|view| view.kind == ChannelKind::Voice && view.name == "call")
+            // Two peers can press call at the same time and create a channel
+            // each. Picking the lowest id is the same choice on both sides, so
+            // once the logs converge later joins use one channel instead of
+            // splitting by list order.
+            .min_by_key(|view| view.id)
         {
             return Ok(view.id);
         }

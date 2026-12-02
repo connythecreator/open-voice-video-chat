@@ -2114,7 +2114,13 @@ impl AppState {
                     self.dm.search_hits = hits;
                 }
             }
-            (RequestTag::DmCall { guild_id }, Reply::DmCall { channel_id, snapshot }) => {
+            (
+                RequestTag::DmCall { guild_id },
+                Reply::DmCall {
+                    channel_id,
+                    snapshot,
+                },
+            ) => {
                 if self.dm.selected == Some(guild_id) {
                     self.dm.call_channel = Some(channel_id);
                     self.dm.call_voice = Some(snapshot);

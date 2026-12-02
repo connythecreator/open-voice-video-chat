@@ -2893,6 +2893,22 @@ fn the_dm_page_offers_a_call_and_shows_the_bar_only_with_a_call() {
 }
 
 #[test]
+fn a_refused_dm_call_is_visible_without_a_call_channel() {
+    let mut state = dm_window_state();
+    state.dm.call_channel = None;
+    state.dm.call_error = Some("the call would have no audio".to_string());
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("the call would have no audio")),
+        "a refused dm call did not reach the page: {texts:?}"
+    );
+}
+
+#[test]
 fn the_dm_window_renders_its_list_transcript_and_profile() {
     let mut harness = dm_harness(dm_window_state(), [1180.0, 760.0]);
     harness.run();

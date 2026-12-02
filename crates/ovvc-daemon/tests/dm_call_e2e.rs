@@ -154,7 +154,11 @@ async fn connection(client: &DaemonClient, guild_id: GuildId) -> ovvc_ipc::Conne
 
 async fn wait_listening(client: &DaemonClient, guild_id: GuildId) {
     wait_for(BUDGET, "a listen address", || async {
-        (!connection(client, guild_id).await.listen_addresses.is_empty()).then_some(())
+        (!connection(client, guild_id)
+            .await
+            .listen_addresses
+            .is_empty())
+        .then_some(())
     })
     .await;
 }
@@ -320,12 +324,13 @@ async fn a_direct_message_call_joins_both_sides_on_one_channel() {
     );
     let dm_id = dm.id;
     wait_for(BUDGET, "B to learn the direct conversation", || async {
-        let conversations = expect(client_b.call(Op::ListDirectMessages).await, |reply| {
-            match reply {
+        let conversations = expect(
+            client_b.call(Op::ListDirectMessages).await,
+            |reply| match reply {
                 Reply::DirectMessages(conversations) => Some(conversations.clone()),
                 _ => None,
-            }
-        });
+            },
+        );
         conversations
             .iter()
             .any(|conversation| conversation.guild.id == dm_id)

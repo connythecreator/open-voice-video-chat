@@ -904,6 +904,25 @@ impl App {
                     channel_id,
                 },
             );
+            // `StartDmCall` joins with the daemon's default flags. Re-publish
+            // the local mute, deafen and PTT choices so a muted member does
+            // not appear (or record) as unmuted in the direct call.
+            self.bridge.send(
+                Op::SetVoiceState {
+                    guild_id,
+                    channel_id,
+                    muted: self.state.voice.muted,
+                    deafened: self.state.voice.deafened,
+                    push_to_talk: self.state.voice.push_to_talk,
+                    speaking: false,
+                    video: false,
+                    screen_share: false,
+                },
+                RequestTag::DmVoiceState {
+                    guild_id,
+                    channel_id,
+                },
+            );
         }
 
         // The DM window has its own transcript. Once its channel tree names a
@@ -1753,6 +1772,23 @@ impl App {
                     );
                     self.state.voice.clear_call();
                 }
+                // A direct call is a call too; only one audio service runs.
+                if let (Some(dm_guild), Some(dm_channel)) =
+                    (self.state.dm.selected, self.state.dm.call_channel)
+                {
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: dm_guild,
+                            channel_id: dm_channel,
+                        },
+                        RequestTag::DmVoiceLeave {
+                            guild_id: dm_guild,
+                            channel_id: dm_channel,
+                        },
+                    );
+                    self.state.dm.call_voice = None;
+                    self.state.dm.call_channel = None;
+                }
                 self.state.voice.muted = muted;
                 self.state.voice.deafened = deafened;
                 self.state.voice.push_to_talk = push_to_talk;
@@ -2013,6 +2049,23 @@ impl App {
             Action::ReattachDmWindow => self.state.dm.reattach(),
             Action::CloseDmWindow => self.state.dm.close_window(),
             Action::SelectDm { guild_id } => {
+                // Switching conversation while in a direct call would hide the
+                // leave control while the daemon kept the call running.
+                if let (Some(previous), Some(channel_id)) =
+                    (self.state.dm.selected, self.state.dm.call_channel)
+                    && previous != guild_id
+                {
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: previous,
+                            channel_id,
+                        },
+                        RequestTag::DmVoiceLeave {
+                            guild_id: previous,
+                            channel_id,
+                        },
+                    );
+                }
                 self.state.dm.select(guild_id);
                 self.bridge.send(
                     Op::ChannelTree { guild_id },
@@ -2032,7 +2085,8 @@ impl App {
                     RequestTag::DmSearch { guild_id },
                 );
             }
-            Action::OpenDmSearchHit { event_id } => {                let Some(channel_id) = self
+            Action::OpenDmSearchHit { event_id } => {
+                let Some(channel_id) = self
                     .state
                     .dm
                     .search_hits
@@ -2051,6 +2105,22 @@ impl App {
                 }
             }
             Action::StartDmCall { guild_id } => {
+                // Only one call at a time: hang up a commune call first.
+                if let (Some(previous_guild), Some(previous_channel)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous_channel,
+                        },
+                        RequestTag::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous_channel,
+                        },
+                    );
+                    self.state.voice.clear_call();
+                }
                 self.state.dm.call_error = None;
                 self.bridge.send(
                     Op::StartDmCall { guild_id },
@@ -2064,6 +2134,22 @@ impl App {
                 deafened,
                 push_to_talk,
             } => {
+                // Only one call at a time: hang up a commune call first.
+                if let (Some(previous_guild), Some(previous_channel)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous_channel,
+                        },
+                        RequestTag::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous_channel,
+                        },
+                    );
+                    self.state.voice.clear_call();
+                }
                 self.state.voice.muted = muted;
                 self.state.voice.deafened = deafened;
                 self.state.voice.push_to_talk = push_to_talk;
