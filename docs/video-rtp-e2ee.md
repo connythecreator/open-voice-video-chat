@@ -1,9 +1,12 @@
 # Video RTP and end-to-end encryption
 
-Status: 2026-12-02. The VP9 encoder and the synthetic-header seal
-(`crates/ovvc-rtc/src/video_e2ee.rs`, with round-trip and refusal tests) are
-implemented. The RTP video media line, the receive path and the daemon wiring
-are next.
+Status: 2026-12-02. The VP9 encoder, the synthetic-header seal
+(`crates/ovvc-rtc/src/video_e2ee.rs`), and the RTC video media line are
+implemented. The offer carries audio and video, a sealed VP9 sample is written
+as a 90 kHz RTP sample, and an incoming `MediaData` is routed by codec into
+`RtcEvent::Video` after decryption. A loopback test carries a sealed VP9 frame
+between two managers. The daemon wiring and the resolution/keyframe metadata
+beside RTP are next.
 
 ## Why video RTP needs a different seal than audio
 
