@@ -144,6 +144,9 @@ pub enum AudioCommand {
     /// The mesh engine never receives this command, so the two playback paths
     /// cannot write at the same time. Deafen is still applied by the engine.
     Playback(Vec<i16>),
+    /// Hold playback back by `millis` so audio trails the video encoder's
+    /// latency instead of running ahead of the picture.
+    SetPlaybackDelay { millis: u64 },
     /// Close the device and end the service thread.
     Stop,
 }
@@ -211,6 +214,7 @@ enum ServiceCommand {
         playback_device: String,
     },
     Playback(Vec<i16>),
+    SetPlaybackDelay(u64),
     Stop,
 }
 
@@ -268,6 +272,7 @@ impl AudioHandle {
                 playback_device,
             },
             AudioCommand::Playback(samples) => ServiceCommand::Playback(samples),
+            AudioCommand::SetPlaybackDelay { millis } => ServiceCommand::SetPlaybackDelay(millis),
             AudioCommand::Stop => ServiceCommand::Stop,
         };
         self.control.send(command).map_err(|_| stopped())?;
@@ -461,6 +466,7 @@ fn drive(
     let mut deafened = config.deafened;
     let mut push_to_talk = config.push_to_talk;
     let mut push_to_talk_held = false;
+    let mut playback_delay_ms = 0u64;
 
     loop {
         let mut stop = false;
@@ -506,7 +512,14 @@ fn drive(
                         *last_stats = Instant::now()
                             .checked_sub(STATS_INTERVAL)
                             .unwrap_or_else(Instant::now);
+                        // A replacement engine starts undelayed; keep the
+                        // call's audio/video offset across the switch.
+                        engine.set_playback_delay(playback_delay_ms);
                     }
+                }
+                Ok(ServiceCommand::SetPlaybackDelay(millis)) => {
+                    playback_delay_ms = millis;
+                    engine.set_playback_delay(millis);
                 }
                 Ok(ServiceCommand::Playback(samples)) => {
                     // An empty mix is a valid tick with nothing ready; it must

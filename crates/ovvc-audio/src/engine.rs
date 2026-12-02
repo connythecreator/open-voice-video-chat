@@ -17,6 +17,8 @@
 
 use std::collections::BTreeMap;
 
+use std::collections::VecDeque;
+
 use ovvc_core::AuthorId;
 use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::MediaError;
@@ -32,6 +34,10 @@ use crate::error::{AudioError, Result};
 
 /// The author [`AudioEngine::run_for`] uses for its simulated remote peer.
 const SIMULATED_PEER: AuthorId = AuthorId([0x77; 32]);
+
+/// The longest playback delay a caller may request, in frames at 20 ms.
+/// The video encoder's measured latency is far below a second.
+const MAX_PLAYBACK_DELAY_FRAMES: usize = 50;
 
 /// Counters for one [`AudioEngine::run_for`] pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -100,6 +106,11 @@ pub struct AudioEngine {
     timestamps: u64,
     decode_errors: u64,
     bad_packets: u64,
+    /// Frames of playback delay, so audio can be held back to match the
+    /// video encoder's latency.
+    playback_delay_frames: usize,
+    /// Decoded frames waiting out that delay, oldest first.
+    delay_queue: VecDeque<Vec<i16>>,
 }
 
 impl AudioEngine {
@@ -145,12 +156,52 @@ impl AudioEngine {
             timestamps: 0,
             decode_errors: 0,
             bad_packets: 0,
+            playback_delay_frames: 0,
+            delay_queue: VecDeque::new(),
         })
     }
 
     /// The active configuration.
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// Hold playback back by `millis` so audio and video stay in step.
+    ///
+    /// The video encoder reports its own latency; delaying the decoded mix by
+    /// the same amount keeps the call from sounding ahead of the picture. The
+    /// delay is expressed in whole audio frames and capped at one second.
+    pub fn set_playback_delay(&mut self, millis: u64) {
+        let frame_ms = u64::from(self.config.frame_ms.max(1));
+        let frames = ((millis / frame_ms) as usize).min(MAX_PLAYBACK_DELAY_FRAMES);
+        self.playback_delay_frames = frames;
+        // A shorter delay must take effect now; dropping the oldest frames is
+        // better than playing a burst of stale audio later.
+        while self.delay_queue.len() > frames {
+            self.delay_queue.pop_front();
+        }
+    }
+
+    /// Write one mixed frame through the delay line.
+    ///
+    /// While the line is filling, silence is written so the device keeps its
+    /// pace. Once it holds the requested delay, each call writes the oldest
+    /// held frame, so playback trails the mix by exactly that amount.
+    fn write_delayed(&mut self, samples: &[i16]) -> Result<()> {
+        if self.playback_delay_frames == 0 {
+            return self.backend.write_playback(samples);
+        }
+        self.delay_queue.push_back(samples.to_vec());
+        if self.delay_queue.len() > self.playback_delay_frames {
+            let frame = self
+                .delay_queue
+                .pop_front()
+                .expect("a queue longer than the delay is not empty");
+            self.backend.write_playback(&frame)
+        } else {
+            let silence = vec![0i16; samples.len()];
+            self.backend.write_playback(&silence)
+        }
     }
 
     /// Stop sending microphone audio.
@@ -333,7 +384,7 @@ impl AudioEngine {
             })
             .collect();
 
-        self.backend.write_playback(&mixed)?;
+        self.write_delayed(&mixed)?;
         self.mixed_frames = self.mixed_frames.saturating_add(1);
         Ok(Some(mixed))
     }
@@ -352,18 +403,18 @@ impl AudioEngine {
             return Ok(());
         }
         let gain = pipeline_gain(&self.config.playback_pipeline);
-        if (gain - 1.0).abs() < f32::EPSILON {
-            self.backend.write_playback(samples)?;
+        let output: Vec<i16> = if (gain - 1.0).abs() < f32::EPSILON {
+            samples.to_vec()
         } else {
-            let scaled: Vec<i16> = samples
+            samples
                 .iter()
                 .map(|sample| {
                     let value = (f32::from(*sample) * gain).round();
                     value.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
                 })
-                .collect();
-            self.backend.write_playback(&scaled)?;
-        }
+                .collect()
+        };
+        self.write_delayed(&output)?;
         self.local_mix_frames = self.local_mix_frames.saturating_add(1);
         self.mixed_frames = self.mixed_frames.saturating_add(1);
         Ok(())
@@ -970,5 +1021,38 @@ mod tests {
         }
 
         assert_eq!(engine.stats().peers, MAX_SOURCES);
+    }
+
+    #[test]
+    fn a_requested_playback_delay_holds_frames_before_writing_them() {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        engine.set_playback_delay(60); // Three frames at 20 ms.
+        assert_eq!(engine.playback_delay_frames, 3);
+
+        let frame = vec![1i16; config().frame_samples()];
+        for _ in 0..3 {
+            engine.write_delayed(&frame).expect("delayed write");
+        }
+        assert_eq!(
+            engine.delay_queue.len(),
+            3,
+            "the line fills while silence plays"
+        );
+
+        engine.write_delayed(&frame).expect("delayed write");
+        assert_eq!(
+            engine.delay_queue.len(),
+            3,
+            "the line stays at the requested depth once full"
+        );
+
+        engine.set_playback_delay(20); // One frame.
+        assert_eq!(
+            engine.delay_queue.len(),
+            1,
+            "a shorter delay drops the oldest frames"
+        );
+        engine.set_playback_delay(0);
+        assert!(engine.delay_queue.is_empty());
     }
 }

@@ -47,6 +47,11 @@ pub enum VideoServiceEvent {
         keyframe: bool,
         payload: Vec<u8>,
     },
+    /// The encoder's measured latency, so audio playback can be held back to
+    /// match it. Sent when the figure changes, not per frame.
+    Stats {
+        latency_ms: u64,
+    },
     Stopped,
     Error(String),
 }
@@ -145,6 +150,7 @@ fn run(
             backend,
         },
     )?;
+    let mut last_latency_ms = 0u64;
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -154,6 +160,11 @@ fn run(
         }
         match pipeline.next_packet() {
             Ok(Some(packet)) => {
+                let latency_ms = pipeline.encoder().stats().last_latency_ms;
+                if latency_ms != last_latency_ms {
+                    last_latency_ms = latency_ms;
+                    send(events, config, VideoServiceEvent::Stats { latency_ms })?;
+                }
                 send(
                     events,
                     config,

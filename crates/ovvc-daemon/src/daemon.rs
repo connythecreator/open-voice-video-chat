@@ -1447,6 +1447,13 @@ impl Daemon {
                 )
                 .await;
             }
+            VideoServiceEvent::Stats { latency_ms } => {
+                // Keep audio in step with the encoder: a video frame reaches
+                // the picture only after this much encoding and queueing, so
+                // playing audio immediately would run it ahead.
+                self.set_audio_playback_delay(envelope.guild_id, envelope.channel_id, latency_ms)
+                    .await;
+            }
             VideoServiceEvent::Error(error) => {
                 self.report(
                     ErrorClass::Operational,
@@ -1471,6 +1478,8 @@ impl Daemon {
                 if removed {
                     self.publish_video_flag(envelope.guild_id, envelope.channel_id, source, false)
                         .await;
+                    self.set_audio_playback_delay(envelope.guild_id, envelope.channel_id, 0)
+                        .await;
                 }
             }
             VideoServiceEvent::Stopped => {
@@ -1489,8 +1498,27 @@ impl Daemon {
                 if removed {
                     self.publish_video_flag(envelope.guild_id, envelope.channel_id, source, false)
                         .await;
+                    self.set_audio_playback_delay(envelope.guild_id, envelope.channel_id, 0)
+                        .await;
                 }
             }
+        }
+    }
+
+    /// Apply the video encoder's latency to the call's audio playback.
+    ///
+    /// A video frame reaches the picture only after encoding and queueing, so
+    /// the decoded audio must be held back by the same amount to stay in step.
+    /// Zero restores immediate playback when no local camera or share runs.
+    async fn set_audio_playback_delay(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        millis: u64,
+    ) {
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::SetPlaybackDelay { millis });
         }
     }
 
