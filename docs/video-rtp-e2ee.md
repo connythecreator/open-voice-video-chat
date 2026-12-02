@@ -1,0 +1,77 @@
+# Video RTP and end-to-end encryption
+
+Status: design note, 2026-12-02. The VP9 encoder stage is implemented; the RTP
+video media line is the next stage.
+
+## Why video RTP needs a different seal than audio
+
+Audio writes an Opus payload to str0m. Opus is opaque to the payloader, so the
+daemon seals the payload end to end first and str0m simply packets the
+ciphertext.
+
+VP9 is not opaque to str0m 0.25. Its payloader calls
+`detect_vp9_keyframe_bitstream(payload)`, which reads the first byte of the
+uncompressed VP9 header to decide whether the sample is a keyframe, and uses
+that to set the RTP payload descriptor's `P` and `SS` bits. Sealing the whole
+access unit before `Writer::write` would make that byte opaque, the sample
+would be treated as an inter-frame, and a late joiner would never decode.
+
+The same is true for VP8 and H.264: every video payloader in str0m inspects the
+bitstream.
+
+## Current approach: synthetic header, whole frame sealed
+
+1. The capture service hands the encoder's access unit to the RTC manager.
+2. The manager builds a one-byte **synthetic** VP9 header from the frame's
+   keyframe flag only:
+   - keyframe: `0x82` (`0b10` marker, profile 0, keyframe, show)
+   - inter: `0x86` (`0b10` marker, profile 0, inter-frame, show)
+3. The manager seals the **entire real access unit** with the call's
+   `MediaKeyring`, exactly as audio does.
+4. It writes `synthetic_byte || ciphertext` to str0m. The payloader reads the
+   synthetic byte and packets the ciphertext unchanged.
+5. The receiver reassembles the sample, splits off the synthetic byte, and
+   decrypts the rest. The recovered bytes are the original VP9 access unit.
+
+What leaks: one byte of frame type, which the RTP payload descriptor and the
+receiver's keyframe handling already need to expose. What does not leak: the
+real VP9 uncompressed header, the compressed header, and every pixel byte.
+
+The synthetic byte is not copied from the real header, so it carries no
+picture parameters (resolution, profile, colour, tiling). Those travel in a
+small control frame beside RTP, sent on keyframes and resolution changes and
+retained per `(author, source)`.
+
+## Limits of this approach
+
+- The access unit is sealed as one AEAD frame. A lost RTP packet loses the
+  whole frame, which is already true for any complete-frame decoder.
+- The seal is per access unit, not per RTP packet, so a middlebox that
+  reorders or duplicates RTP packets inside one access unit does not see a
+  per-packet nonce. SRTP already covers reordering and replay on the wire.
+- A hardware encoder that emits multiple spatial layers in one sample needs
+  the synthetic header to describe the layer structure. Single-layer VP9 is
+  the supported case now.
+
+## Future: a custom packetiser with custom encryption
+
+The synthetic-header trick exists only because str0m owns packetisation. The
+right long-term design is our own RTP packetiser and depacketiser with the seal
+below it:
+
+- Packetise the real VP9 access unit first, including keyframe and layer bits.
+- Seal **each RTP packet body** with the call keyring, using a nonce derived
+  from the SSRC and RTP sequence number, so a lost or reordered packet is
+  independent and the receiver can authenticate out of order.
+- Carry the AEAD tag in the RTP payload suffix or a header extension, and keep
+  the RTP header readable for jitter buffering, feedback and congestion
+  control.
+- Negotiate the codec and the encryption scheme together, so a peer without
+  the key never receives picture data and never has to trust a synthetic
+  header.
+- Keep the header-extension metadata (width, height, keyframe) authenticated
+  with the packet, replacing the separate control frame.
+
+That design removes the one-byte leak, gives per-packet authentication, and
+lets the receiver start decoding from any keyframe without a side channel. It
+should be done with the custom packetiser, not bolted onto str0m.
