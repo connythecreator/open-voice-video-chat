@@ -2285,10 +2285,12 @@ impl Daemon {
                     RtcEvent::Signal { .. } | RtcEvent::Stats(_) => {
                         events.send(envelope).await.is_ok()
                     }
-                    RtcEvent::Media { .. } | RtcEvent::Error(_) => matches!(
-                        events.try_send(envelope),
-                        Ok(()) | Err(mpsc::error::TrySendError::Full(_))
-                    ),
+                    RtcEvent::Media { .. } | RtcEvent::Video { .. } | RtcEvent::Error(_) => {
+                        matches!(
+                            events.try_send(envelope),
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_))
+                        )
+                    }
                 };
                 if !sent {
                     return;
@@ -2592,6 +2594,12 @@ impl Daemon {
             }
             RtcEvent::Media { from: _, packet } => {
                 self.deliver_rtc_media(guild_id, channel_id, packet).await;
+            }
+            RtcEvent::Video { .. } => {
+                // Video still travels on the reliable libp2p path; the daemon
+                // sends nothing through the RTC video line yet, so no frame can
+                // arrive here. Receiving, forwarding and the source/resolution
+                // metadata are the next stage of the RTP work.
             }
             RtcEvent::Stats(stats) => {
                 let mut rtc = self.rtc.lock().await;
