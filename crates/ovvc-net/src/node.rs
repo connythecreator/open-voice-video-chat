@@ -12,12 +12,11 @@ use libp2p::multiaddr::Protocol;
 use libp2p::request_response::OutboundRequestId;
 use libp2p::request_response::{self, ProtocolSupport, cbor};
 use libp2p::swarm::DialError;
-use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent};
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, dcutr, identify, kad, mdns, noise,
-    ping, relay, tcp, upnp, yamux,
+    ping, relay, tcp, yamux,
 };
 use ovvc_control::{ControlFrame, ReplayGuard, now_ms};
 use ovvc_core::{
@@ -25,6 +24,7 @@ use ovvc_core::{
     MAX_ATTACHMENT_BYTES, SharedStorage, SignedEvent, SyncCursor, hash_bytes,
 };
 use ovvc_media::{CallId, MediaPacket};
+use ovvc_nat::{MappingProtocols, TransportProtocol, map_port};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
@@ -227,7 +227,6 @@ struct Behaviour {
     mdns: mdns::tokio::Behaviour,
     identify: identify::Behaviour,
     ping: ping::Behaviour,
-    upnp: Toggle<upnp::tokio::Behaviour>,
     relay_client: relay::client::Behaviour,
     dcutr: dcutr::Behaviour,
     kad: kad::Behaviour<MemoryStore>,
@@ -525,7 +524,7 @@ impl Drop for NodeHandle {
 /// stand-in: `replace_known_addrs` has to leave the proving address in the
 /// routing table as well as in `known_addrs`, and only the real behaviour
 /// shows what it actually stores (fully-qualified `/p2p/<peer>` addresses).
-fn build_swarm(identity_seed: [u8; 32], enable_upnp: bool) -> Result<(Swarm<Behaviour>, PeerId)> {
+fn build_swarm(identity_seed: [u8; 32]) -> Result<(Swarm<Behaviour>, PeerId)> {
     let (keypair, peer_id) = crate::transport_identity(identity_seed)?;
     let swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
@@ -544,7 +543,6 @@ fn build_swarm(identity_seed: [u8; 32], enable_upnp: bool) -> Result<(Swarm<Beha
                 key.public(),
             ));
             let ping = ping::Behaviour::new(ping::Config::new());
-            let upnp = Toggle::from(enable_upnp.then(upnp::tokio::Behaviour::default));
             let dcutr = dcutr::Behaviour::new(key.public().to_peer_id());
             let mut kad_config = kad::Config::new(StreamProtocol::new(KAD_PROTOCOL));
             kad_config.set_query_timeout(Duration::from_secs(60));
@@ -588,7 +586,6 @@ fn build_swarm(identity_seed: [u8; 32], enable_upnp: bool) -> Result<(Swarm<Beha
                 mdns,
                 identify,
                 ping,
-                upnp,
                 relay_client,
                 dcutr,
                 kad,
@@ -608,7 +605,7 @@ pub async fn start(
     // The author identity and the transport identity are derived from the same
     // ed25519 seed, which is what lets a peer id pin an author id.
     let author = Identity::from_seed(config.identity_seed);
-    let (mut swarm, peer_id) = build_swarm(config.identity_seed, config.enable_upnp)?;
+    let (mut swarm, peer_id) = build_swarm(config.identity_seed)?;
     trace_net!(
         "node up as {peer_id}: listen {:?}, dial {:?}",
         config.listen,
@@ -661,6 +658,7 @@ pub async fn start(
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let guild_id = config.guild_id;
     let store = config.store;
+    let enable_upnp = config.enable_upnp;
     let enable_natpmp = config.enable_natpmp;
     let status = NodeStatus::default();
     status.mark_started();
@@ -676,6 +674,7 @@ pub async fn start(
         event_tx,
         initial,
         HashSet::new(),
+        enable_upnp,
         enable_natpmp,
         status.clone(),
     ));
@@ -699,6 +698,7 @@ async fn run(
     event_tx: mpsc::UnboundedSender<NodeEvent>,
     initial: HashMap<PeerId, Vec<Multiaddr>>,
     mut listen_addrs: HashSet<Multiaddr>,
+    enable_upnp: bool,
     enable_natpmp: bool,
     status: NodeStatus,
 ) {
@@ -713,10 +713,11 @@ async fn run(
             let _ = event_tx.send(NodeEvent::Error(error));
         }
     }
-    let mut natpmp_ports = HashSet::new();
-    // Dropped when `run` exits. NAT-PMP workers watch it so a shutdown does
-    // not leave one task (holding channel senders open) per listen port.
-    let (_natpmp_shutdown, natpmp_shutdown_rx) = tokio::sync::watch::channel(());
+    let mut mapped_ports = HashSet::new();
+    // Dropped when `run` exits. A mapping worker watches it so a shutdown does
+    // not leave one task (holding channel senders open) per listen port, and
+    // dropping the mapping releases it at the router.
+    let (_mapping_shutdown, mapping_shutdown_rx) = tokio::sync::watch::channel(());
     let mut publish_interval = tokio::time::interval(ANNOUNCE_REPUBLISH);
     publish_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut maintenance_interval = tokio::time::interval(MAINTENANCE_INTERVAL);
@@ -803,15 +804,16 @@ async fn run(
                 match event {
                     SwarmEvent::NewListenAddr { address, .. } => {
                         listen_addrs.insert(address.clone());
-                        if enable_natpmp
+                        if (enable_upnp || enable_natpmp)
                             && let Some(port) = tcp_port(&address)
-                            && natpmp_ports.insert(port)
+                            && mapped_ports.insert(port)
                         {
-                            tokio::spawn(natpmp_worker(
+                            tokio::spawn(mapping_worker(
+                                mapping_protocols(enable_upnp, enable_natpmp),
                                 port,
                                 command_tx.clone(),
                                 event_tx.clone(),
-                                natpmp_shutdown_rx.clone(),
+                                mapping_shutdown_rx.clone(),
                             ));
                         }
                         let _ = event_tx.send(NodeEvent::Listening(address));
@@ -1144,31 +1146,6 @@ async fn run(
                                 false,
                             );
                         }
-                    }
-                    SwarmEvent::Behaviour(BehaviourEvent::Upnp(upnp::Event::NewExternalAddr(
-                        address,
-                    ))) => {
-                        swarm.add_external_address(address.clone());
-                        let _ = event_tx.send(NodeEvent::ExternalAddr(address));
-                        publish_announcement(&mut swarm, &author, &listen_addrs, &state);
-                    }
-                    SwarmEvent::Behaviour(BehaviourEvent::Upnp(
-                        upnp::Event::ExpiredExternalAddr(address),
-                    )) => {
-                        swarm.remove_external_address(&address);
-                        let _ = event_tx.send(NodeEvent::ExternalAddrRemoved(address));
-                    }
-                    SwarmEvent::Behaviour(BehaviourEvent::Upnp(upnp::Event::GatewayNotFound)) => {
-                        let _ = event_tx.send(NodeEvent::Error(
-                            "UPnP gateway not found".to_string(),
-                        ));
-                    }
-                    SwarmEvent::Behaviour(BehaviourEvent::Upnp(
-                        upnp::Event::NonRoutableGateway,
-                    )) => {
-                        let _ = event_tx.send(NodeEvent::Error(
-                            "UPnP gateway is not publicly routable".to_string(),
-                        ));
                     }
                     SwarmEvent::Behaviour(BehaviourEvent::Dcutr(event)) => {
                         let success = event.result.is_ok();
@@ -3461,84 +3438,81 @@ fn tcp_port(address: &Multiaddr) -> Option<u16> {
     })
 }
 
-async fn natpmp_worker(
+/// Which router mapping protocols the configuration asks for.
+///
+/// PCP is tried whenever mapping is enabled at all. It is the newer version of
+/// the same router service as NAT-PMP, so a router that speaks only PCP still
+/// gets a mapping when either legacy option is on.
+fn mapping_protocols(enable_upnp: bool, enable_natpmp: bool) -> MappingProtocols {
+    MappingProtocols {
+        upnp: enable_upnp,
+        pcp: enable_upnp || enable_natpmp,
+        nat_pmp: enable_natpmp,
+        transport: TransportProtocol::Tcp,
+    }
+}
+
+/// Ask the router for an explicit TCP mapping for one listen port.
+///
+/// `portmapper` probes every enabled protocol and reports the first external
+/// address it obtains, so this replaces both libp2p's UPnP behaviour and the
+/// hand-rolled NAT-PMP worker. The `Mapping` is held for as long as the node
+/// runs, which keeps the lease renewed; dropping it releases the mapping.
+async fn mapping_worker(
+    protocols: MappingProtocols,
     port: u16,
     command_tx: mpsc::UnboundedSender<NodeCommand>,
     event_tx: mpsc::UnboundedSender<NodeEvent>,
     mut shutdown: tokio::sync::watch::Receiver<()>,
 ) {
     loop {
-        match natpmp::new_tokio_natpmp().await {
-            Ok(mut client) => {
-                let mapping = tokio::time::timeout(Duration::from_secs(10), async {
-                    client
-                        .send_port_mapping_request(natpmp::Protocol::TCP, port, port, 3600)
-                        .await?;
-                    client.read_response_or_retry().await
-                })
-                .await;
-
-                match mapping {
-                    Ok(Ok(natpmp::Response::TCP(mapping))) => {
-                        let public = tokio::time::timeout(Duration::from_secs(10), async {
-                            client.send_public_address_request().await?;
-                            client.read_response_or_retry().await
-                        })
-                        .await;
-                        match public {
-                            Ok(Ok(natpmp::Response::Gateway(gateway))) => {
-                                let address: Multiaddr = format!(
-                                    "/ip4/{}/tcp/{}",
-                                    gateway.public_address(),
-                                    mapping.public_port()
-                                )
-                                .parse()
-                                .expect("valid NAT-PMP multiaddr");
-                                let _ = command_tx.send(NodeCommand::AddExternalAddr(address));
-                            }
-                            Ok(Ok(_)) => {
-                                let _ = event_tx.send(NodeEvent::Error(
-                                    "NAT-PMP returned an unexpected public-address response"
-                                        .to_string(),
-                                ));
-                            }
-                            Ok(Err(error)) => {
-                                let _ = event_tx.send(NodeEvent::Error(format!(
-                                    "NAT-PMP public address: {error}"
-                                )));
-                            }
-                            Err(_) => {
-                                let _ = event_tx.send(NodeEvent::Error(
-                                    "NAT-PMP public-address request timed out".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                    Ok(Ok(_)) => {
-                        let _ = event_tx.send(NodeEvent::Error(
-                            "NAT-PMP returned an unexpected mapping response".to_string(),
-                        ));
-                    }
-                    Ok(Err(error)) => {
-                        let _ = event_tx
-                            .send(NodeEvent::Error(format!("NAT-PMP mapping failed: {error}")));
-                    }
-                    Err(_) => {
-                        let _ = event_tx
-                            .send(NodeEvent::Error("NAT-PMP mapping timed out".to_string()));
-                    }
-                }
+        let mapping = tokio::select! {
+            result = map_port(protocols, port, Duration::from_secs(10)) => result,
+            _ = shutdown.changed() => return,
+        };
+        match mapping {
+            Ok(mapping) => {
+                let address: Multiaddr = format!(
+                    "/ip4/{}/tcp/{}",
+                    mapping.external.ip(),
+                    mapping.external.port()
+                )
+                .parse()
+                .expect("valid mapping multiaddr");
+                let _ = command_tx.send(NodeCommand::AddExternalAddr(address));
+                // Hold the lease until the node stops, then let it drop.
+                let _ = shutdown.changed().await;
+                return;
             }
             Err(error) => {
-                let _ = event_tx.send(NodeEvent::Error(format!("NAT-PMP unavailable: {error}")));
+                let _ = event_tx.send(NodeEvent::Error(format!("port mapping failed: {error}")));
             }
         }
 
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(1800)) => {}
             // The node is shutting down; stop holding its channels open.
-            _ = shutdown.changed() => break,
+            _ = shutdown.changed() => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::mapping_protocols;
+    use ovvc_nat::TransportProtocol;
+
+    #[test]
+    fn upnp_and_natpmp_map_to_their_own_protocols() {
+        let both = mapping_protocols(true, true);
+        assert!(both.upnp && both.nat_pmp && both.pcp);
+        assert_eq!(both.transport, TransportProtocol::Tcp);
+
+        let upnp_only = mapping_protocols(true, false);
+        assert!(upnp_only.upnp && !upnp_only.nat_pmp && upnp_only.pcp);
+
+        let natpmp_only = mapping_protocols(false, true);
+        assert!(!natpmp_only.upnp && natpmp_only.nat_pmp && natpmp_only.pcp);
     }
 }
 
@@ -4087,7 +4061,7 @@ mod address_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn proving_address_survives_the_announced_cap_in_known_addrs_and_kademlia() {
-        let (mut swarm, _) = build_swarm([7u8; 32], false).expect("building the swarm");
+        let (mut swarm, _) = build_swarm([7u8; 32]).expect("building the swarm");
         let mut state = NodeState::default();
         let peer = PeerId::random();
 
