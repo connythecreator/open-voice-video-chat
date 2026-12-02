@@ -1,7 +1,9 @@
 # Video RTP and end-to-end encryption
 
-Status: design note, 2026-12-02. The VP9 encoder stage is implemented; the RTP
-video media line is the next stage.
+Status: 2026-12-02. The VP9 encoder and the synthetic-header seal
+(`crates/ovvc-rtc/src/video_e2ee.rs`, with round-trip and refusal tests) are
+implemented. The RTP video media line, the receive path and the daemon wiring
+are next.
 
 ## Why video RTP needs a different seal than audio
 
