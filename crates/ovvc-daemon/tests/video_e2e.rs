@@ -41,6 +41,14 @@ use support::DaemonProcess;
 
 impl DaemonProcess {
     fn start_video() -> Self {
+        Self::start_video_on("libp2p")
+    }
+
+    fn start_video_rtc() -> Self {
+        Self::start_video_on("webrtc")
+    }
+
+    fn start_video_on(transport: &str) -> Self {
         DaemonProcess::start_with_config(
             |data_dir, socket| {
                 format!(
@@ -51,9 +59,10 @@ impl DaemonProcess {
                      frame_ms = 20\n\
                      profile = \"voice-standard\"\n\
                      [media]\n\
-                     transport = \"libp2p\"\n",
+                     transport = {:?}\n",
                     data_dir.display().to_string(),
-                    socket.display().to_string()
+                    socket.display().to_string(),
+                    transport
                 )
             },
             &[],
@@ -355,6 +364,15 @@ async fn a_camera_frame_reaches_ipc_and_decodes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_camera_frame_crosses_two_daemons() {
+    camera_frame_crosses_two_daemons(DaemonProcess::start_video).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_frame_crosses_two_daemons_over_rtc() {
+    camera_frame_crosses_two_daemons(DaemonProcess::start_video_rtc).await;
+}
+
+async fn camera_frame_crosses_two_daemons(start: fn() -> DaemonProcess) {
     if !cfg!(all(target_os = "linux", feature = "v4l2")) {
         eprintln!("skipping: the daemon was built without the v4l2 feature");
         return;
@@ -364,8 +382,8 @@ async fn a_camera_frame_crosses_two_daemons() {
         return;
     }
     let _serial = serial();
-    let mut daemon_a = DaemonProcess::start_video();
-    let mut daemon_b = DaemonProcess::start_video();
+    let mut daemon_a = start();
+    let mut daemon_b = start();
     let client_a = connect_client(&mut daemon_a).await;
     let client_b = connect_client(&mut daemon_b).await;
     let mut events_b = client_b.subscribe();
@@ -448,7 +466,15 @@ async fn a_camera_frame_crosses_two_daemons() {
             }
             Ok(Ok(_)) => {}
             Ok(Err(error)) => panic!("B's event stream closed: {error}"),
-            Err(_) => panic!("no peer camera frame arrived within {FRAME_BUDGET:?}"),
+            Err(_) => {
+                daemon_a.kill();
+                daemon_b.kill();
+                let a = daemon_a.stderr();
+                let b = daemon_b.stderr();
+                panic!(
+                    "no peer camera frame arrived within {FRAME_BUDGET:?}\nA stderr:\n{a}\nB stderr:\n{b}"
+                );
+            }
         }
     };
     let mut decoder = VideoDecoder::new(DecoderSettings {

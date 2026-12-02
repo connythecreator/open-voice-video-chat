@@ -146,6 +146,27 @@ impl MediaKeyring {
         lock_cipher(&peer.cipher).decrypt(payload)
     }
 
+    /// Encrypt one whole video access unit for `author`.
+    ///
+    /// Video frames exceed the audio packet bound, so they use the larger
+    /// cipher limit while keeping the same key, epoch and frame layout.
+    pub fn encrypt_video_for(&self, author: AuthorId, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let peer = self.peers.get(&author).ok_or(CryptoError::NoPeerKey)?;
+        if peer.epoch != self.epoch {
+            return Err(CryptoError::WrongEpoch);
+        }
+        lock_cipher(&peer.cipher).encrypt_video(plaintext)
+    }
+
+    /// Decrypt one whole video access unit from `author`.
+    pub fn decrypt_video_from(&self, author: AuthorId, payload: &[u8]) -> Result<Vec<u8>> {
+        let peer = self.peers.get(&author).ok_or(CryptoError::NoPeerKey)?;
+        if peer.epoch != self.epoch {
+            return Err(CryptoError::WrongEpoch);
+        }
+        lock_cipher(&peer.cipher).decrypt_video(payload)
+    }
+
     /// Adopt the hub and epoch the control plane names.
     ///
     /// The control plane advances the key epoch when the roster or the hub
@@ -224,6 +245,33 @@ mod tests {
         assert_eq!(ring.epoch(), 2);
         assert!(!ring.has_peer(peer), "old epoch ciphers must be gone");
         assert_ne!(ring.public_key(), old_public, "a new epoch has a new key");
+    }
+
+    #[test]
+    fn a_video_access_unit_crosses_the_audio_size_limit() {
+        let me = author(1);
+        let peer = author(2);
+        let mut ring_me = MediaKeyring::generate(me, call_id());
+        let mut ring_peer = MediaKeyring::generate(peer, call_id());
+        let me_public = ring_me.public_key();
+        let peer_public = ring_peer.public_key();
+        ring_me
+            .install_peer(peer, 1, peer_public)
+            .expect("peer key");
+        ring_peer.install_peer(me, 1, me_public).expect("my key");
+
+        let frame = vec![0xABu8; 20_000];
+        assert!(
+            ring_me.encrypt_for(peer, &frame).is_err(),
+            "the audio path keeps its 1200-byte bound"
+        );
+        let sealed = ring_me.encrypt_video_for(peer, &frame).expect("seal video");
+        assert_eq!(
+            ring_peer
+                .decrypt_video_from(me, &sealed)
+                .expect("open video"),
+            frame
+        );
     }
 
     #[test]

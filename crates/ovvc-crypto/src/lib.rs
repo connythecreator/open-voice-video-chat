@@ -77,6 +77,13 @@ pub const WIRE_OVERHEAD_BYTES: usize = HEADER_BYTES + TAG_BYTES;
 /// libp2p path.
 pub const MAX_PLAINTEXT_BYTES: usize = ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 
+/// Largest plaintext a single **video** access unit may carry.
+///
+/// A video access unit is a whole frame, far larger than an audio packet, and
+/// the RTC path lets str0m fragment it into RTP packets. Audio keeps the
+/// smaller [`MAX_PLAINTEXT_BYTES`] bound.
+pub const MAX_VIDEO_PLAINTEXT_BYTES: usize = 1024 * 1024;
+
 /// Largest complete wire payload: `HEADER_BYTES + MAX_PLAINTEXT_BYTES + TAG_BYTES`.
 pub const MAX_CIPHERTEXT_BYTES: usize = HEADER_BYTES + MAX_PLAINTEXT_BYTES + TAG_BYTES;
 

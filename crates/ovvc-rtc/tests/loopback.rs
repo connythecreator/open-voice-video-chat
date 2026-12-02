@@ -445,13 +445,13 @@ async fn two_managers_carry_an_opus_payload_over_rtp() {
     );
 }
 
-async fn wait_for_video(rx: &mut mpsc::Receiver<RtcEvent>) -> Option<(bool, Vec<u8>)> {
+async fn wait_for_video(
+    rx: &mut mpsc::Receiver<RtcEvent>,
+) -> Option<(ovvc_rtc::video_e2ee::VideoFrameMeta, Vec<u8>)> {
     for _ in 0..100 {
         while let Ok(event) = rx.try_recv() {
             match event {
-                RtcEvent::Video {
-                    keyframe, payload, ..
-                } => return Some((keyframe, payload)),
+                RtcEvent::Video { meta, payload, .. } => return Some((meta, payload)),
                 RtcEvent::Error(message) => panic!("video error: {message}"),
                 _ => {}
             }
@@ -485,15 +485,23 @@ async fn two_managers_carry_a_sealed_vp9_frame_over_rtp() {
     .await;
 
     // A minimal real VP9 keyframe. The seal replaces the first byte with a
-    // synthetic header and encrypts these bytes as they are.
+    // synthetic header and encrypts these bytes and the envelope as they are.
     let access_unit = [0x82u8, 0x49, 0x83, 0x42, 0x01, 0x02, 0x03];
+    let meta = ovvc_rtc::video_e2ee::VideoFrameMeta {
+        author: low,
+        source: ovvc_rtc::video_e2ee::VideoSource::Camera,
+        timestamp_ms: 1_000,
+        width: 160,
+        height: 120,
+        keyframe: true,
+    };
     low_manager
-        .send_video_to(&access_unit, true, 90_000, &[high])
+        .send_video_to(&meta, &access_unit, 90_000, &[high])
         .await
         .expect("send video");
 
-    let (keyframe, payload) = wait_for_video(&mut high_rx).await.expect("frame");
-    assert!(keyframe);
+    let (received_meta, payload) = wait_for_video(&mut high_rx).await.expect("frame");
+    assert_eq!(received_meta, meta);
     assert_eq!(payload, access_unit);
 }
 

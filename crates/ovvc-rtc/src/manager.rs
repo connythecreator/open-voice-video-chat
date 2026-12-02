@@ -71,8 +71,7 @@ pub enum RtcEvent {
     /// A decrypted VP9 access unit received from `from`.
     Video {
         from: AuthorId,
-        timestamp_ms: u64,
-        keyframe: bool,
+        meta: crate::video_e2ee::VideoFrameMeta,
         payload: Vec<u8>,
     },
     /// A snapshot requested by the audio service.
@@ -518,15 +517,15 @@ impl RtcManager {
         Ok(())
     }
 
-    /// Seal and write one VP9 access unit to `targets`.
+    /// Seal and write one VP9 access unit with its envelope to `targets`.
     ///
-    /// The whole real access unit is encrypted under a synthetic VP9 header,
-    /// because str0m's payloader reads the first byte to mark keyframes. See
-    /// [`crate::video_e2ee`].
+    /// The whole real access unit and its metadata are encrypted under a
+    /// synthetic VP9 header, because str0m's payloader reads the first byte to
+    /// mark keyframes. See [`crate::video_e2ee`].
     pub async fn send_video_to(
         &self,
+        meta: &crate::video_e2ee::VideoFrameMeta,
         access_unit: &[u8],
-        keyframe: bool,
         timestamp_90k: u64,
         targets: &[AuthorId],
     ) -> Result<()> {
@@ -555,7 +554,7 @@ impl RtcManager {
                         continue;
                     }
                 };
-                crate::video_e2ee::seal(&keys, *remote, access_unit, keyframe)
+                crate::video_e2ee::seal(&keys, *remote, meta, access_unit)
             };
             let sealed = match sealed {
                 Ok(sealed) => sealed,

@@ -44,11 +44,10 @@ pub(crate) fn deliver_media(
             Err(_) => return drop_frame(shared),
         };
         match crate::video_e2ee::open(&keys, from, payload) {
-            Ok(Some((keyframe, access_unit))) => {
+            Ok(Some((meta, access_unit))) => {
                 match event_tx.try_send(RtcEvent::Video {
                     from,
-                    timestamp_ms,
-                    keyframe,
+                    meta,
                     payload: access_unit,
                 }) {
                     Ok(()) | Err(TrySendError::Full(_)) => DeliverOutcome::Delivered,

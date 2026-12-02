@@ -32,7 +32,10 @@ use ovvc_ipc::{
 };
 use ovvc_media::call::CallId;
 use ovvc_media::{CallTopology, MediaKind, MediaPacket, VideoReassembler};
-use ovvc_rtc::{RtcEvent, RtcManager, RtcSignal, RtcStats};
+use ovvc_rtc::{
+    RtcEvent, RtcManager, RtcSignal, RtcStats,
+    video_e2ee::{VideoFrameMeta, VideoSource},
+};
 use ovvc_video::{FfmpegSettings, ScreenSettings};
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -1540,6 +1543,35 @@ impl Daemon {
             return;
         };
         let local = self.client.author_id();
+        if self.rtc_enabled() {
+            // The WebRTC path carries video as whole sealed access units with
+            // their metadata; the libp2p fragment path below is the fallback.
+            self.send_rtc_video(
+                guild_id,
+                channel_id,
+                &call,
+                local,
+                source,
+                timestamp_ms,
+                width,
+                height,
+                keyframe,
+                &payload,
+            )
+            .await;
+            self.emit_video_frame(
+                guild_id,
+                channel_id,
+                local,
+                source,
+                timestamp_ms,
+                width,
+                height,
+                keyframe,
+                payload,
+            );
+            return;
+        }
         let kind = match source {
             VideoSourceKind::Camera => MediaKind::Video,
             VideoSourceKind::Screen => MediaKind::Screen,
@@ -2595,11 +2627,13 @@ impl Daemon {
             RtcEvent::Media { from: _, packet } => {
                 self.deliver_rtc_media(guild_id, channel_id, packet).await;
             }
-            RtcEvent::Video { .. } => {
-                // Video still travels on the reliable libp2p path; the daemon
-                // sends nothing through the RTC video line yet, so no frame can
-                // arrive here. Receiving, forwarding and the source/resolution
-                // metadata are the next stage of the RTP work.
+            RtcEvent::Video {
+                from,
+                meta,
+                payload,
+            } => {
+                self.handle_rtc_video(guild_id, channel_id, from, meta, payload)
+                    .await;
             }
             RtcEvent::Stats(stats) => {
                 let mut rtc = self.rtc.lock().await;
@@ -2621,6 +2655,103 @@ impl Daemon {
                 );
             }
         }
+    }
+
+    /// Seal and send one local video access unit over WebRTC.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_rtc_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        call: &VoiceSnapshot,
+        local: AuthorId,
+        source: VideoSourceKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: &[u8],
+    ) {
+        let meta = VideoFrameMeta {
+            author: local,
+            source: match source {
+                VideoSourceKind::Camera => VideoSource::Camera,
+                VideoSourceKind::Screen => VideoSource::Screen,
+            },
+            timestamp_ms,
+            width,
+            height,
+            keyframe,
+        };
+        let targets = media_peers(call, local);
+        let rtc = self.rtc.lock().await;
+        if let Some(rtc_call) = rtc.get(&(guild_id, channel_id)) {
+            let _ = rtc_call
+                .manager
+                .send_video_to(&meta, payload, timestamp_ms.saturating_mul(90), &targets)
+                .await;
+        }
+    }
+
+    /// Display an RTC video frame and forward it when this daemon is the hub.
+    async fn handle_rtc_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        from: AuthorId,
+        meta: VideoFrameMeta,
+        payload: Vec<u8>,
+    ) {
+        let local = self.client.author_id();
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return;
+        };
+        // Only a media peer may send call video, and the frame's claimed origin
+        // must actually be a member of this call.
+        if !media_peers(&call, local).contains(&from)
+            || !call
+                .members
+                .iter()
+                .any(|member| member.author == meta.author)
+        {
+            return;
+        }
+        let source = match meta.source {
+            VideoSource::Camera => VideoSourceKind::Camera,
+            VideoSource::Screen => VideoSourceKind::Screen,
+        };
+        if local_is_hub(&call, local) && meta.author != local {
+            // The hub re-seals each access unit for the other leaves. The
+            // envelope keeps the original author, so forwarding does not
+            // relabel the picture as the hub's.
+            let targets: Vec<AuthorId> = media_peers(&call, local)
+                .into_iter()
+                .filter(|author| *author != from)
+                .collect();
+            let rtc = self.rtc.lock().await;
+            if let Some(rtc_call) = rtc.get(&(guild_id, channel_id)) {
+                let _ = rtc_call
+                    .manager
+                    .send_video_to(
+                        &meta,
+                        &payload,
+                        meta.timestamp_ms.saturating_mul(90),
+                        &targets,
+                    )
+                    .await;
+            }
+        }
+        self.emit_video_frame(
+            guild_id,
+            channel_id,
+            meta.author,
+            source,
+            meta.timestamp_ms,
+            meta.width,
+            meta.height,
+            meta.keyframe,
+            payload,
+        );
     }
 
     /// Write a captured Opus payload to every connected RTC peer.

@@ -285,10 +285,18 @@ pub(crate) async fn spawn_peer(
 ) -> Result<PeerHandle> {
     str0m::crypto::from_feature_flags().install_process_default();
 
-    let mut rtc = Rtc::builder()
+    // Video over this transport is VP9 only: the encoder emits VP9, and
+    // str0m 0.25's AV1 payloader is not enabled. Offering VP8 or H.264 would
+    // let the answerer pick a codec the writer cannot packetise.
+    let rtc_config = Rtc::builder()
         .set_stats_interval(Some(Duration::from_secs(1)))
         .set_dtls_cert(crate::dtls::certificate()?)
-        .build(Instant::now());
+        .enable_vp8(false)
+        .enable_h264(false)
+        .enable_h265(false)
+        .enable_av1(false)
+        .enable_vp9(true);
+    let mut rtc = rtc_config.build(Instant::now());
 
     let mut sockets: Vec<(SocketAddr, Arc<UdpSocket>)> = Vec::new();
     let addresses = local_host_addresses(config)?
