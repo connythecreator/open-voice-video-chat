@@ -2597,6 +2597,7 @@ impl Daemon {
                     wait: std::time::Duration::from_secs(3),
                 }),
                 scan_targets: scan_targets.clone(),
+                probe_nonce: Some(nonce),
             },
             video_send,
             video_recv,

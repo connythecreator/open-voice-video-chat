@@ -59,6 +59,9 @@ pub struct UdpMediaConfig {
     /// Endpoints the peer predicted for its NAT towards us, scanned when the
     /// punch fails.
     pub scan_targets: Vec<SocketAddr>,
+    /// The shared punch nonce to echo when a peer scans our ports, even if
+    /// this side is not punching.
+    pub probe_nonce: Option<[u8; 16]>,
 }
 
 /// The first non-loopback IPv4 address, or loopback when there is none.
@@ -190,10 +193,12 @@ async fn run(
         // the mapping. When that fails, scan the peer's predicted ports: a
         // symmetric NAT allocates one of them for the send that created the
         // mapping, and the scan's nonce finds it.
-        let punched = crate::nat_punch::punch(&socket, remote, &punch.nonce, punch.wait)
-            .await
-            .is_ok();
-        if !punched && !config.scan_targets.is_empty() {
+        let punched = crate::nat_punch::punch(&socket, remote, &punch.nonce, punch.wait).await;
+        if let Ok(source) = punched {
+            // The source that answered is the peer's real mapping for this
+            // socket, which can differ from the advertised candidate.
+            remote = source;
+        } else if !config.scan_targets.is_empty() {
             let ports: Vec<u16> = config
                 .scan_targets
                 .iter()
@@ -230,6 +235,17 @@ async fn run(
                 let Ok((length, from)) = received else {
                     return;
                 };
+                // A peer scanning our predicted ports sends the shared punch
+                // nonce. Echo it before the media source check: the probe comes
+                // from the port the NAT just allocated, so it may differ from
+                // the candidate we know.
+                if let Some(nonce) = config.probe_nonce
+                    && length == nonce.len()
+                    && buffer[..length] == nonce
+                {
+                    let _ = socket.send_to(&buffer[..length], from).await;
+                    continue;
+                }
                 if from != remote || length <= RTP_HEADER_BYTES {
                     continue;
                 }
@@ -394,6 +410,7 @@ mod tests {
             start_counter,
             punch: None,
             scan_targets: Vec::new(),
+            probe_nonce: None,
         }
     }
 
@@ -496,5 +513,69 @@ mod tests {
         };
         assert_eq!(timestamp_48k, 960);
         assert_eq!(payload, b"opus-frame");
+    }
+    #[tokio::test]
+    async fn a_failed_punch_falls_back_to_the_predicted_port_scan() {
+        let (a_socket, a_addr) = socket().await;
+        let (b_socket, b_addr) = socket().await;
+        // A keeps a dummy remote so its punch cannot succeed.
+        let (dummy_socket, dummy_addr) = socket().await;
+        drop(dummy_socket);
+        let nonce = [9u8; 16];
+        let wait = Duration::from_millis(250);
+
+        let (a_tx, _a_rx) = mpsc::channel(4);
+        let (b_tx, mut b_rx) = mpsc::channel(4);
+        let a = spawn(
+            a_socket,
+            UdpMediaConfig {
+                remote: dummy_addr,
+                video_ssrc: 1,
+                audio_ssrc: 2,
+                video_mtu: DEFAULT_VIDEO_MTU,
+                audio_mtu: DEFAULT_AUDIO_MTU,
+                start_counter: 1,
+                punch: Some(super::Punch { nonce, wait }),
+                scan_targets: vec![b_addr],
+                probe_nonce: Some(nonce),
+            },
+            sealer(),
+            sealer(),
+            sealer(),
+            sealer(),
+            a_tx,
+        );
+        let _b = spawn(
+            b_socket,
+            UdpMediaConfig {
+                remote: a_addr,
+                video_ssrc: 3,
+                audio_ssrc: 4,
+                video_mtu: DEFAULT_VIDEO_MTU,
+                audio_mtu: DEFAULT_AUDIO_MTU,
+                start_counter: 1,
+                punch: None,
+                scan_targets: Vec::new(),
+                probe_nonce: Some(nonce),
+            },
+            sealer(),
+            sealer(),
+            sealer(),
+            sealer(),
+            b_tx,
+        );
+
+        // After the punch timeout the actor scans B's port, B echoes the
+        // nonce, and the adopted endpoint carries media.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        a.send_audio(960, b"scanned".to_vec()).await.expect("send");
+        let event = timeout(Duration::from_secs(3), b_rx.recv())
+            .await
+            .expect("a scanned frame arrives")
+            .expect("a frame");
+        let UdpMediaEvent::Audio { payload, .. } = event else {
+            panic!("expected audio");
+        };
+        assert_eq!(payload, b"scanned");
     }
 }
