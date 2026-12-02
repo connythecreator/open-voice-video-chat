@@ -1013,6 +1013,7 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
                         .transpose()?,
                     upnp,
                     natpmp,
+                    stun_servers: Vec::new(),
                 };
                 let find = find
                     .iter()

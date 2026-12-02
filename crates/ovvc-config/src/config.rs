@@ -210,6 +210,9 @@ pub struct NetworkDefaults {
     pub relay: Option<String>,
     pub upnp: bool,
     pub natpmp: bool,
+    /// STUN `host:port` endpoints used to classify this machine's NAT. Empty
+    /// keeps the daemon from sending any classification traffic.
+    pub stun_servers: Vec<String>,
 }
 
 impl NetworkDefaults {
@@ -235,6 +238,20 @@ impl NetworkDefaults {
                 "daemon.network.relay: at most 256 bytes, got {}",
                 relay.len()
             )));
+        }
+        if self.stun_servers.len() > 8 {
+            return Err(ConfigError::Invalid(format!(
+                "daemon.network.stun_servers: at most 8 entries, got {}",
+                self.stun_servers.len()
+            )));
+        }
+        for server in &self.stun_servers {
+            if !(1..=256).contains(&server.len()) {
+                return Err(ConfigError::Invalid(format!(
+                    "daemon.network.stun_servers: each entry must be 1 to 256 bytes, got {}",
+                    server.len()
+                )));
+            }
         }
         Ok(())
     }
@@ -657,6 +674,19 @@ mod tests {
         let text = Config::default_toml();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed, defaults);
+    }
+
+    #[test]
+    fn stun_servers_are_bounded() {
+        let mut config = Config::default();
+        config.daemon.network.stun_servers = vec!["192.0.2.1:3478".to_string(); 9];
+        assert!(config.validate().is_err(), "more than eight observers");
+
+        config.daemon.network.stun_servers = vec![String::new()];
+        assert!(config.validate().is_err(), "an empty endpoint");
+
+        config.daemon.network.stun_servers = vec!["stun.example.org:3478".to_string(); 2];
+        config.validate().expect("two observers are fine");
     }
 
     #[test]

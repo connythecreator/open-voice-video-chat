@@ -3245,6 +3245,7 @@ impl AppState {
                 listen_addresses: Vec::new(),
                 external_addresses: Vec::new(),
                 peers: Vec::new(),
+                nat: None,
             });
         }
         if let Some(connection) = self.connection.as_mut()
@@ -4037,6 +4038,7 @@ mod tests {
             listen_addresses: Vec::new(),
             external_addresses: Vec::new(),
             peers: Vec::new(),
+            nat: None,
         });
         state.control = Some(
             ovvc_control::ControlSession::new(
@@ -4086,6 +4088,7 @@ mod tests {
             listen_addresses: Vec::new(),
             external_addresses: Vec::new(),
             peers: Vec::new(),
+            nat: None,
         });
         state.control = Some(
             ovvc_control::ControlSession::new(
@@ -4440,6 +4443,7 @@ mod tests {
                 listen_addresses: Vec::new(),
                 external_addresses: Vec::new(),
                 peers: Vec::new(),
+                nat: None,
             })),
         );
         assert!(state.is_online(guild));
@@ -4453,6 +4457,7 @@ mod tests {
                 listen_addresses: vec!["/ip4/127.0.0.1/tcp/41000".to_string()],
                 external_addresses: Vec::new(),
                 peers: Vec::new(),
+                nat: None,
             })),
         );
         assert!(state.is_online(guild));
@@ -4472,6 +4477,7 @@ mod tests {
             listen_addresses: vec!["/ip4/127.0.0.1/tcp/41000".to_string()],
             external_addresses: Vec::new(),
             peers: Vec::new(),
+            nat: None,
         });
 
         state.apply_reply(RequestTag::Disconnect(other), Ok(Reply::Unit));
@@ -4494,6 +4500,7 @@ mod tests {
                 listen_addresses: vec!["/ip4/192.0.2.5/tcp/41000".to_string()],
                 external_addresses: Vec::new(),
                 peers: Vec::new(),
+                nat: None,
             })),
         );
         assert!(state.is_online(guild));
@@ -4535,6 +4542,7 @@ mod tests {
             ],
             external_addresses: vec!["/ip4/198.51.100.2/tcp/41000".to_string()],
             peers: Vec::new(),
+            nat: None,
         });
         assert!(state.can_invite(guild));
         assert_eq!(

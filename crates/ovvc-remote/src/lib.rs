@@ -2278,6 +2278,7 @@ fn options_dto(options: &NetworkOptions) -> ovvc_ipc::NetworkOptionsDto {
         relay: options.relay.as_ref().map(ToString::to_string),
         upnp: options.upnp,
         natpmp: options.natpmp,
+        stun_servers: options.stun_servers.clone(),
     }
 }
 

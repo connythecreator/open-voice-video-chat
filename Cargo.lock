@@ -5479,6 +5479,7 @@ dependencies = [
  "ovvc-gui",
  "ovvc-ipc",
  "ovvc-media",
+ "ovvc-net",
  "ovvc-remote",
  "ovvc-rtc",
  "ovvc-video",

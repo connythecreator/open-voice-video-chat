@@ -983,6 +983,18 @@ fn expert_connection_block(ui: &mut egui::Ui, state: &AppState, t: &theme::Palet
             .size(10.0)
             .color(t.muted),
     );
+    if let Some(connection) = &state.connection
+        && let Some(nat) = &connection.nat
+    {
+        ui.label(
+            RichText::new(format!(
+                "nat {} · {} ({} samples)",
+                nat.mapping, nat.allocation, nat.observations
+            ))
+            .size(10.0)
+            .color(t.muted),
+        );
+    }
 }
 
 /// Draw a section label and a hairline rule that fills the rest of the row.

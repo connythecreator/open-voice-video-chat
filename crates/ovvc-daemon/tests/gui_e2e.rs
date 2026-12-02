@@ -316,6 +316,7 @@ fn gui_takes_a_guild_online_and_shows_listen_addresses() {
                 relay: None,
                 upnp: false,
                 natpmp: false,
+                stun_servers: Vec::new(),
             },
         },
         RequestTag::Connect(guild_id),
@@ -404,6 +405,7 @@ fn an_idle_gui_keeps_its_presence_lease_alive() {
                 relay: None,
                 upnp: false,
                 natpmp: false,
+                stun_servers: Vec::new(),
             },
         },
         RequestTag::Connect(guild_id),
@@ -609,6 +611,7 @@ fn gui_surfaces_a_refused_join_in_the_error_strip() {
                 relay: None,
                 upnp: false,
                 natpmp: false,
+                stun_servers: Vec::new(),
             },
         },
         RequestTag::JoinGuild,
@@ -897,6 +900,7 @@ fn a_tui_style_remote_client_holds_its_presence_lease() {
                 relay: None,
                 upnp: false,
                 natpmp: false,
+                stun_servers: Vec::new(),
             },
         )
         .expect("connect");
@@ -1011,6 +1015,7 @@ fn a_remote_client_receives_the_listening_event() {
                 relay: None,
                 upnp: false,
                 natpmp: false,
+                stun_servers: Vec::new(),
             },
         )
         .expect("connect");

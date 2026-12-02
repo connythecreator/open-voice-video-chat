@@ -26,6 +26,7 @@ use ovvc_core::{
 use ovvc_media::{CallId, MediaPacket};
 use ovvc_nat::{MappingProtocols, TransportProtocol, map_port};
 use serde::{Deserialize, Serialize};
+use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::announce::{Announcement, MAX_ANNOUNCED_ADDRESSES};
@@ -315,6 +316,9 @@ pub struct NodeConfig {
     pub relay: Option<Multiaddr>,
     pub enable_upnp: bool,
     pub enable_natpmp: bool,
+    /// STUN endpoints used to classify this machine's NAT when the node starts.
+    /// Empty disables classification, so no traffic leaves the machine.
+    pub stun_servers: Vec<String>,
 }
 
 impl NodeConfig {
@@ -333,6 +337,7 @@ impl NodeConfig {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         }
     }
 }
@@ -355,6 +360,9 @@ pub struct NodeStatusSnapshot {
     /// The same addresses, kept apart by peer so a caller can ask what this
     /// node would dial for one peer rather than for all of them.
     pub known: HashMap<PeerId, Vec<Multiaddr>>,
+    /// This machine's NAT, once a configured STUN observer set has answered.
+    /// `None` means classification was not configured or has not finished.
+    pub nat: Option<ovvc_nat::NatProfile>,
 }
 
 /// The live state behind a [`NodeHandle`].
@@ -379,6 +387,11 @@ impl NodeStatus {
 
     pub fn snapshot(&self) -> NodeStatusSnapshot {
         self.lock().clone()
+    }
+
+    /// Record the NAT profile measured for this machine.
+    fn set_nat(&self, profile: ovvc_nat::NatProfile) {
+        self.lock().nat = Some(profile);
     }
 
     /// Whether the node loop is still running.
@@ -662,6 +675,11 @@ pub async fn start(
     let enable_natpmp = config.enable_natpmp;
     let status = NodeStatus::default();
     status.mark_started();
+    // Classification makes no sense with fewer than two observers, and it must
+    // never delay the node. Run it beside the swarm and publish when it lands.
+    if !config.stun_servers.is_empty() {
+        tokio::spawn(discover_nat(config.stun_servers.clone(), status.clone()));
+    }
     let alive = Arc::clone(&status.alive);
     tokio::spawn(run(
         AliveGuard(alive),
@@ -3497,9 +3515,36 @@ async fn mapping_worker(
     }
 }
 
+/// Classify this machine's NAT from the configured STUN observers.
+///
+/// Best effort: an offline machine, a LAN with no STUN, or one unreachable
+/// observer simply leaves the profile unset. The work runs beside the swarm
+/// and never blocks startup.
+async fn discover_nat(stun_servers: Vec<String>, status: NodeStatus) {
+    let mut observers = Vec::new();
+    for server in stun_servers {
+        if let Ok(addresses) = tokio::net::lookup_host(server.as_str()).await
+            && let Some(address) = addresses.into_iter().find(|address| address.is_ipv4())
+        {
+            observers.push(address);
+        }
+    }
+    if observers.len() < 2 {
+        return;
+    }
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0").await else {
+        return;
+    };
+    let Ok(observations) = ovvc_nat::observe(&socket, &observers, Duration::from_secs(2)).await
+    else {
+        return;
+    };
+    status.set_nat(ovvc_nat::classify(&observations));
+}
+
 #[cfg(test)]
 mod mapping_tests {
-    use super::mapping_protocols;
+    use super::{NodeStatus, mapping_protocols};
     use ovvc_nat::TransportProtocol;
 
     #[test]
@@ -3513,6 +3558,25 @@ mod mapping_tests {
 
         let natpmp_only = mapping_protocols(false, true);
         assert!(!natpmp_only.upnp && natpmp_only.nat_pmp && natpmp_only.pcp);
+    }
+
+    #[test]
+    fn a_classified_nat_profile_reaches_the_status_snapshot() {
+        let status = NodeStatus::default();
+        assert!(status.snapshot().nat.is_none());
+
+        let profile = ovvc_nat::classify(&[
+            ovvc_nat::Observation {
+                observer: "192.0.2.1:3478".parse().expect("observer"),
+                external: "198.51.100.7:5000".parse().expect("external"),
+            },
+            ovvc_nat::Observation {
+                observer: "192.0.2.2:3478".parse().expect("observer"),
+                external: "198.51.100.7:5000".parse().expect("external"),
+            },
+        ]);
+        status.set_nat(profile);
+        assert_eq!(status.snapshot().nat, Some(profile));
     }
 }
 

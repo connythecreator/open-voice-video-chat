@@ -265,6 +265,7 @@ fn populated_state() -> AppState {
                 connected: true,
                 addresses: vec!["/ip4/198.51.100.2/udp/4001/quic-v1".to_string()],
             }],
+            nat: None,
         })),
     );
     state.composer = "a draft message".to_string();
@@ -2755,6 +2756,35 @@ fn dm_harness(state: AppState, size: [f32; 2]) -> egui_kittest::Harness<'static,
             },
             state,
         )
+}
+
+#[test]
+fn the_expert_connection_block_names_the_measured_nat() {
+    let mut state = populated_state();
+    state.detail_level = DetailLevel::Expert;
+    state.connection = Some(ConnectionStateDto {
+        guild_id: GUILD,
+        connected: true,
+        peer_id: Some("12D3KooWexample".to_string()),
+        listen_addresses: vec!["/ip4/0.0.0.0/tcp/41000".to_string()],
+        external_addresses: Vec::new(),
+        peers: Vec::new(),
+        nat: Some(ovvc_ipc::NatProfileDto {
+            mapping: "endpoint-independent".to_string(),
+            allocation: "incremental".to_string(),
+            observations: 3,
+        }),
+    });
+
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("nat endpoint-independent")),
+        "the expert connection block did not name the NAT: {texts:?}"
+    );
 }
 
 #[test]

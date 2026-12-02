@@ -610,6 +610,7 @@ impl Fake {
                             connected: online,
                             addresses: vec!["/ip4/198.51.100.2/tcp/41000".to_string()],
                         }],
+                        nat: None,
                     }),
                 );
             }

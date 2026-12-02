@@ -27,8 +27,8 @@ use ovvc_core::{
 use ovvc_crypto::{CryptoError, KeyTopology, MediaKeyring};
 use ovvc_ipc::{
     AudioDeviceDto, ChannelTreeDto, ConnectionStateDto, DAEMON_CAPABILITIES, DaemonCapabilities,
-    DaemonEvent, DaemonStatusDto, Endpoint, IpcError, NetworkOptionsDto, NotificationSettings, Op,
-    PeerSnapshot, PolicyView, Reply, VideoSourceKind, VoiceAudioStats,
+    DaemonEvent, DaemonStatusDto, Endpoint, IpcError, NatProfileDto, NetworkOptionsDto,
+    NotificationSettings, Op, PeerSnapshot, PolicyView, Reply, VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_media::call::CallId;
 use ovvc_media::{CallTopology, MediaKind, MediaPacket, VideoReassembler};
@@ -949,7 +949,31 @@ fn online_network_options(config: &ovvc_config::Config) -> NetworkOptionsDto {
         relay: network.relay.clone(),
         upnp: network.upnp,
         natpmp: network.natpmp,
+        stun_servers: network.stun_servers.clone(),
         ..NetworkOptionsDto::default()
+    }
+}
+
+/// Map the measured NAT into the frontend-facing strings.
+fn nat_profile_dto(profile: ovvc_net::NatProfile) -> NatProfileDto {
+    use ovvc_net::{AllocationFunction, MappingBehavior};
+    NatProfileDto {
+        mapping: match profile.mapping {
+            MappingBehavior::EndpointIndependent => "endpoint-independent",
+            MappingBehavior::AddressDependent => "address-dependent",
+            MappingBehavior::AddressAndPortDependent => "address-and-port-dependent",
+            MappingBehavior::Unknown => "unknown",
+        }
+        .to_string(),
+        allocation: match profile.allocation {
+            AllocationFunction::Fixed => "fixed",
+            AllocationFunction::Incremental { .. } => "incremental",
+            AllocationFunction::Parity { .. } => "parity",
+            AllocationFunction::Random => "random",
+            AllocationFunction::Unknown => "unknown",
+        }
+        .to_string(),
+        observations: profile.observations,
     }
 }
 
@@ -4777,6 +4801,7 @@ impl Daemon {
                 .map(|address| address.to_string())
                 .collect(),
             peers,
+            nat: live.nat.map(nat_profile_dto),
         }
     }
 
@@ -5497,6 +5522,7 @@ fn network_options(options: NetworkOptionsDto) -> Result<NetworkOptions, IpcErro
         relay: None,
         upnp: options.upnp,
         natpmp: options.natpmp,
+        stun_servers: options.stun_servers,
         ..NetworkOptions::default()
     };
     for address in options.listen {

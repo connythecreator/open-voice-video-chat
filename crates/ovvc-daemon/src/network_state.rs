@@ -69,6 +69,7 @@ impl SavedNetwork {
             relay: self.relay.clone(),
             upnp: self.upnp,
             natpmp: self.natpmp,
+            stun_servers: Vec::new(),
         }
     }
 }
@@ -115,6 +116,7 @@ mod tests {
             relay: Some("/ip4/10.0.0.1/tcp/4001".to_string()),
             upnp: true,
             natpmp: false,
+            stun_servers: Vec::new(),
         }
     }
 

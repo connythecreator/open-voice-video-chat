@@ -15,6 +15,9 @@ use ovvc_core::AuthorId;
 /// drifting apart.
 pub const IDENTIFY_PROTOCOL: &str = "/ovvc/identify/1";
 
+/// The NAT profile measured by [`ovvc_nat`].
+pub use ovvc_nat::{AllocationFunction, MappingBehavior, NatProfile};
+
 /// Build the libp2p transport identity from an ovvc identity seed.
 ///
 /// Both identities are built from the same ed25519 key, so this is a

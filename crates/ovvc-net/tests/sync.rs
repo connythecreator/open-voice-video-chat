@@ -41,6 +41,7 @@ async fn two_nodes_sync_signed_messages() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         alice_tx,
     )
@@ -72,6 +73,7 @@ async fn two_nodes_sync_signed_messages() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         bob_tx,
     )
@@ -213,6 +215,7 @@ async fn two_nodes_transfer_a_blob_in_chunks() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         alice_tx,
     )
@@ -243,6 +246,7 @@ async fn two_nodes_transfer_a_blob_in_chunks() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         bob_tx,
     )
@@ -329,6 +333,7 @@ async fn a_blob_fetch_falls_back_to_a_peer_that_has_it() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         alice_tx,
     )
@@ -359,6 +364,7 @@ async fn a_blob_fetch_falls_back_to_a_peer_that_has_it() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         bob_tx,
     )
@@ -376,6 +382,7 @@ async fn a_blob_fetch_falls_back_to_a_peer_that_has_it() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         dave_tx,
     )
@@ -471,6 +478,7 @@ async fn a_store_write_after_the_live_sync_is_recovered_by_the_periodic_resync()
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         alice_tx,
     )
@@ -501,6 +509,7 @@ async fn a_store_write_after_the_live_sync_is_recovered_by_the_periodic_resync()
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         bob_tx,
     )

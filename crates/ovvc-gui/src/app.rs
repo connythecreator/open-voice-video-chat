@@ -1282,6 +1282,7 @@ impl App {
             },
             upnp: false,
             natpmp: false,
+            stun_servers: Vec::new(),
         }
     }
 

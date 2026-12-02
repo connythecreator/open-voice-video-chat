@@ -191,6 +191,7 @@ impl AppOptions {
             relay: self.relay.clone(),
             upnp: self.upnp,
             natpmp: self.natpmp,
+            stun_servers: Vec::new(),
         }
     }
 }

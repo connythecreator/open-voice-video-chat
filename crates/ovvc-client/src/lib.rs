@@ -137,6 +137,9 @@ pub struct NetworkOptions {
     pub upnp: bool,
     /// Ask the router for a port mapping over NAT-PMP.
     pub natpmp: bool,
+    /// STUN endpoints used to classify this machine's NAT. Empty leaves the
+    /// profile unset and sends no classification traffic.
+    pub stun_servers: Vec<String>,
 }
 
 /// Everything needed to construct a [`Client`].
@@ -342,6 +345,8 @@ pub struct ConnectionState {
     pub listen_addresses: Vec<Multiaddr>,
     pub external_addresses: Vec<Multiaddr>,
     pub dial_addresses: Vec<Multiaddr>,
+    /// This machine's measured NAT, once classification has run.
+    pub nat: Option<ovvc_net::NatProfile>,
 }
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -1616,6 +1621,7 @@ impl Client {
             listen_addresses: status.listening,
             external_addresses: status.external,
             dial_addresses: status.dial,
+            nat: status.nat,
         }
     }
 
@@ -1804,6 +1810,7 @@ impl Runtime {
         config.relay = options.relay;
         config.enable_upnp = options.upnp;
         config.enable_natpmp = options.natpmp;
+        config.stun_servers = options.stun_servers.clone();
         let node = ovvc_net::node::start(config, event_tx)
             .await
             .context("starting network node")?;

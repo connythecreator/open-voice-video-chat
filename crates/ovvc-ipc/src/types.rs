@@ -52,7 +52,7 @@ use crate::transport::Endpoint;
 ///
 /// Compatibility is decided on the major number alone, so a 9.x client and a
 /// 9.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "9.4";
+pub const IPC_PROTOCOL: &str = "9.5";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -136,7 +136,9 @@ pub const IPC_PROTOCOL: &str = "9.4";
 /// 24: protocol 9.4. `Op::StartDmCall` and `Reply::DmCall` add a one-to-one
 ///    call started from the direct-message page. Both variants are appended,
 ///    so no earlier discriminant moves.
-pub const IPC_VERSION: u16 = 24;
+/// 25: protocol 9.5. `ConnectionStateDto` gained the measured NAT profile and
+///    `NetworkOptionsDto` gained the STUN server list used to measure it.
+pub const IPC_VERSION: u16 = 25;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -381,6 +383,8 @@ pub struct NetworkOptionsDto {
     pub relay: Option<String>,
     pub upnp: bool,
     pub natpmp: bool,
+    /// STUN `host:port` endpoints for local NAT classification.
+    pub stun_servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,6 +395,21 @@ pub struct ConnectionStateDto {
     pub listen_addresses: Vec<String>,
     pub external_addresses: Vec<String>,
     pub peers: Vec<PeerSnapshot>,
+    /// This machine's measured NAT, once classification has run.
+    pub nat: Option<NatProfileDto>,
+}
+
+/// The measured NAT behaviour, in a frontend-friendly shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatProfileDto {
+    /// How the NAT chooses an external mapping: `endpoint-independent`,
+    /// `address-dependent`, `address-and-port-dependent` or `unknown`.
+    pub mapping: String,
+    /// How the NAT allocates ports: `fixed`, `incremental`, `parity`,
+    /// `random` or `unknown`.
+    pub allocation: String,
+    /// How many observations the profile is based on.
+    pub observations: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1242,8 +1261,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "9.4");
-        assert_eq!(IPC_VERSION, 24);
+        assert_eq!(IPC_PROTOCOL, "9.5");
+        assert_eq!(IPC_VERSION, 25);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(9));
         // An 8.x daemon has a string `socket` where this build expects a typed
         // endpoint, so both the control snapshot and the welcome are unsafe to
@@ -1260,6 +1279,7 @@ mod tests {
         assert_eq!(protocol_major("9.0"), protocol_major(IPC_PROTOCOL));
         assert_eq!(protocol_major("9.3"), protocol_major(IPC_PROTOCOL));
         assert_eq!(protocol_major("9.4"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(protocol_major("9.5"), protocol_major(IPC_PROTOCOL));
     }
 
     #[test]
@@ -1552,6 +1572,24 @@ mod tests {
         assert_eq!(state.max_frame_bytes, 0);
         assert!(state.last_error.is_none());
         assert_eq!(state.reconnect_attempts, 0);
+    }
+
+    #[test]
+    fn a_connection_state_with_a_nat_profile_roundtrips() {
+        let dto = ConnectionStateDto {
+            guild_id: GuildId([1; 32]),
+            connected: true,
+            peer_id: Some("12D3KooWexample".to_string()),
+            listen_addresses: vec!["/ip4/0.0.0.0/tcp/41000".to_string()],
+            external_addresses: Vec::new(),
+            peers: Vec::new(),
+            nat: Some(NatProfileDto {
+                mapping: "endpoint-independent".to_string(),
+                allocation: "incremental".to_string(),
+                observations: 3,
+            }),
+        };
+        assert_eq!(roundtrip(&dto), dto);
     }
 
     #[test]
