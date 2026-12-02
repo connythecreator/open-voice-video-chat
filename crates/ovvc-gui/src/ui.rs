@@ -1584,6 +1584,8 @@ fn voice_flag_button(
         "mute" => ("m", "Mute your microphone"),
         "deafen" => ("d", "Stop hearing the call"),
         "ptt" => ("p", "Push to talk with F8"),
+        "camera" => ("v", "Toggle your camera"),
+        "screen" => ("s", "Share your screen"),
         _ => ("?", "Toggle this call flag"),
     };
     let text = format!("[{icon}] {label}: {}", if on { "on" } else { "off" });

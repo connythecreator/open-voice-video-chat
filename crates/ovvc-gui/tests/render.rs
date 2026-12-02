@@ -28,14 +28,18 @@ use ovvc_core::{
 use ovvc_gui::state::{
     Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardStep,
 };
-use ovvc_ipc::{ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit, VoiceAudioStats};
+use ovvc_ipc::{
+    ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit, VideoSourceKind,
+    VoiceAudioStats,
+};
 use ovvc_media::{CallId, ProfileSet, VoiceMember};
 
 const GUILD: GuildId = GuildId([1; 32]);
 const GENERAL: ChannelId = ChannelId([2; 16]);
 const OFFTOPIC: ChannelId = ChannelId([3; 16]);
 
-const SIZES: [[f32; 2]; 4] = [
+const SIZES: [[f32; 2]; 5] = [
+    [1920.0, 1080.0],
     [1180.0, 760.0],
     [900.0, 600.0],
     [760.0, 480.0],
@@ -2640,6 +2644,49 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
         .expect("render the share stage")
         .save(dir.join("voice-share-stage.png"))
         .expect("write the share stage screenshot");
+}
+
+#[test]
+fn the_voice_panel_camera_and_screen_buttons_emit_toggles() {
+    let (mut harness, actions) = harness_collecting(voice_grid_state(false), [1180.0, 760.0]);
+    harness.run();
+
+    harness
+        .query_by_label("[v] camera: on")
+        .expect("the camera control should be in the accessibility tree")
+        .click();
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::ToggleVideo {
+                source: VideoSourceKind::Camera,
+                on: false,
+                ..
+            }
+        )),
+        "the camera control did not ask to stop capture: {:?}",
+        actions.borrow()
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_by_label("[s] screen: off")
+        .expect("the screen control should be in the accessibility tree")
+        .click();
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::ToggleVideo {
+                source: VideoSourceKind::Screen,
+                on: true,
+                ..
+            }
+        )),
+        "the screen control did not ask to share: {:?}",
+        actions.borrow()
+    );
 }
 
 #[cfg(not(feature = "unbacked-ui"))]
