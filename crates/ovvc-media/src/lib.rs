@@ -32,7 +32,10 @@ pub use call::{
     VoiceCall, VoiceChange, VoiceMember, VoiceMemberState, VoicePlane, VoiceSnapshot, VoiceUpdate,
     topology_for, topology_for_with_limit,
 };
-pub use codec::{NegotiatedCodec, ProfileSet, SUPPORTED_FRAME_MS, VoiceProfile, negotiate};
+pub use codec::{
+    NegotiatedCodec, ProfileSet, SUPPORTED_FRAME_MS, VoiceProfile, common_profiles, negotiate,
+    profile_from_toc,
+};
 pub use error::{MediaError, Result};
 pub use jitter::{
     DEFAULT_DEPTH, JitterBuffer, JitterStats, MAX_BUFFERED, MediaFrame, PushOutcome,
@@ -51,8 +54,8 @@ pub use pipeline::{
     PipelineError, PipelineRole,
 };
 pub use quality::{
-    MAX_QUALITY_SEQUENCES, PeerQuality, PeerQualityReport, QUALITY_WINDOW_SEQUENCES,
-    ReceiveQuality, ReceiveQualitySet,
+    MAX_QUALITY_SEQUENCES, PeerQuality, PeerQualityReport, ProfileController, ProfilePolicy,
+    QUALITY_WINDOW_SEQUENCES, ReceiveQuality, ReceiveQualitySet,
 };
 pub use video::{
     DEFAULT_MAX_PARTIAL_FRAMES, DEFAULT_PARTIAL_TIMEOUT, MAX_VIDEO_FRAGMENT_BYTES,
