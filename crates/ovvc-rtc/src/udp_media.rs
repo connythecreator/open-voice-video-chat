@@ -23,6 +23,13 @@ use tokio::sync::mpsc;
 /// The largest datagram this actor sends unless configured otherwise.
 pub const DEFAULT_MTU: usize = 1200;
 
+/// A pre-media punch both peers run with the same nonce.
+#[derive(Debug, Clone, Copy)]
+pub struct Punch {
+    pub nonce: [u8; 16],
+    pub wait: std::time::Duration,
+}
+
 /// Where and how one UDP media peer runs.
 #[derive(Debug, Clone, Copy)]
 pub struct UdpMediaConfig {
@@ -37,6 +44,23 @@ pub struct UdpMediaConfig {
     /// The first packet counter. The low 16 bits become the RTP sequence, and
     /// the peer's extended counter derives the nonce.
     pub start_counter: u64,
+    /// Punch the endpoint before carrying media.
+    pub punch: Option<Punch>,
+}
+
+/// The first non-loopback IPv4 address, or loopback when there is none.
+///
+/// A socket bound to `0.0.0.0` advertises this address in its candidate.
+pub fn primary_ipv4() -> std::net::IpAddr {
+    if_addrs::get_if_addrs()
+        .ok()
+        .and_then(|interfaces| {
+            interfaces
+                .into_iter()
+                .map(|interface| interface.ip())
+                .find(|ip| ip.is_ipv4() && !ip.is_loopback())
+        })
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
 }
 
 /// A frame to send.
@@ -104,6 +128,15 @@ async fn run(
     let mut depacketiser = RtpDepacketiser::new();
     let mut extender = StreamCounter::default();
     let mut buffer = vec![0u8; config.mtu.max(DEFAULT_MTU) + 1];
+
+    if let Some(punch) = config.punch {
+        // Both peers send the same nonce, so each side's first reply proves
+        // the mapping. A failed punch is not fatal: the first media frame may
+        // still traverse an endpoint that is reachable already.
+        let outcome =
+            crate::nat_punch::punch(&socket, config.remote, &punch.nonce, punch.wait).await;
+        eprintln!("udp actor: punch {outcome:?} remote={}", config.remote);
+    }
 
     loop {
         tokio::select! {
@@ -250,6 +283,7 @@ mod tests {
                 payload_type: 96,
                 mtu: DEFAULT_MTU,
                 start_counter: 1_000,
+                punch: None,
             },
             a_to_b,
             a_from_b,
@@ -263,6 +297,7 @@ mod tests {
                 payload_type: 96,
                 mtu: DEFAULT_MTU,
                 start_counter: 7_000,
+                punch: None,
             },
             b_to_a,
             b_from_a,

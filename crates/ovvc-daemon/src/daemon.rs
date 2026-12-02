@@ -24,6 +24,7 @@ use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, Diagnostic, ErrorClass, EventKind, GuildId, GuildPolicy,
     SearchHit as CoreSearchHit, has_mention_syntax,
 };
+use ovvc_crypto::StreamSealer;
 use ovvc_crypto::{CryptoError, KeyTopology, MediaKeyring};
 use ovvc_ipc::{
     AudioDeviceDto, ChannelTreeDto, ConnectionStateDto, DAEMON_CAPABILITIES, DaemonCapabilities,
@@ -31,11 +32,18 @@ use ovvc_ipc::{
     NotificationSettings, Op, PeerSnapshot, PolicyView, Reply, VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_media::call::CallId;
+use ovvc_media::rtp::{FrameMeta, FrameSource};
 use ovvc_media::{CallTopology, MediaKind, MediaPacket, VideoReassembler};
+use ovvc_rtc::nat_punch::punch_nonce;
+use ovvc_rtc::udp_media::{
+    OutgoingFrame, Punch, UdpMediaConfig, primary_ipv4, spawn as spawn_udp_media,
+};
 use ovvc_rtc::{
     RtcEvent, RtcManager, RtcSignal, RtcStats,
     video_e2ee::{VideoFrameMeta, VideoSource},
 };
+
+use crate::udp_call::{UdpCall, UdpFrameEvent, UdpPeer, stream_label, stream_ssrc};
 use ovvc_video::{FfmpegSettings, ScreenSettings};
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -427,6 +435,11 @@ pub struct Daemon {
     /// Video service events, drained by the video pump.
     video_events: mpsc::Sender<VideoEventEnvelope>,
     video_event_rx: tokio::sync::Mutex<Option<mpsc::Receiver<VideoEventEnvelope>>>,
+    /// UDP media peers keyed by the call they serve.
+    udp: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), UdpCall>>,
+    /// Completed UDP frames, drained by the UDP pump.
+    udp_frames: mpsc::Sender<UdpFrameEvent>,
+    udp_frame_rx: tokio::sync::Mutex<Option<mpsc::Receiver<UdpFrameEvent>>>,
     /// Incoming fragment reassembly per call.
     video_reassembly: Mutex<HashMap<(GuildId, ChannelId), VideoReassembler>>,
     /// Outgoing fragment ids and sequence numbers per call.
@@ -495,6 +508,7 @@ impl Daemon {
         let (audio_events, _) = broadcast::channel(EVENT_CAPACITY);
         let (rtc_events, rtc_event_rx) = mpsc::channel(RTC_EVENT_CAPACITY);
         let (video_events, video_event_rx) = mpsc::channel(VIDEO_EVENT_CAPACITY);
+        let (udp_frames, udp_frame_rx) = mpsc::channel(VIDEO_EVENT_CAPACITY);
         let control =
             ControlHub::with_media_policy(client.identity().clone(), config.policy.media.clone());
         let settings = Arc::new(Mutex::new(settings::load(&data_dir)));
@@ -520,6 +534,9 @@ impl Daemon {
             video_control: tokio::sync::Mutex::new(()),
             video_events,
             video_event_rx: tokio::sync::Mutex::new(Some(video_event_rx)),
+            udp: tokio::sync::Mutex::new(HashMap::new()),
+            udp_frames,
+            udp_frame_rx: tokio::sync::Mutex::new(Some(udp_frame_rx)),
             video_reassembly: Mutex::new(HashMap::new()),
             video_counters: Mutex::new(HashMap::new()),
             crypto: tokio::sync::Mutex::new(HashMap::new()),
@@ -1071,6 +1088,7 @@ impl Daemon {
         self.stop_video(guild_id, channel_id).await;
         self.stop_audio(guild_id, channel_id).await;
         self.stop_rtc(guild_id, channel_id).await;
+        self.stop_udp_call(guild_id, channel_id).await;
         self.drop_call_crypto(guild_id, channel_id).await;
     }
 
@@ -1567,6 +1585,32 @@ impl Daemon {
             return;
         };
         let local = self.client.author_id();
+        if self.udp_enabled() {
+            self.send_udp_video(
+                guild_id,
+                channel_id,
+                local,
+                source,
+                timestamp_ms,
+                width,
+                height,
+                keyframe,
+                &payload,
+            )
+            .await;
+            self.emit_video_frame(
+                guild_id,
+                channel_id,
+                local,
+                source,
+                timestamp_ms,
+                width,
+                height,
+                keyframe,
+                payload,
+            );
+            return;
+        }
         if self.rtc_enabled() {
             // The WebRTC path carries video as whole sealed access units with
             // their metadata; the libp2p fragment path below is the fallback.
@@ -2243,6 +2287,349 @@ impl Daemon {
         self.config.media.transport == "webrtc"
     }
 
+    /// Whether this daemon carries video over the custom UDP transport.
+    fn udp_enabled(&self) -> bool {
+        self.config.media.transport == "udp"
+    }
+
+    /// Hand the UDP frame receiver to the pump. Called once at startup.
+    pub async fn take_udp_frames(&self) -> Option<mpsc::Receiver<UdpFrameEvent>> {
+        self.udp_frame_rx.lock().await.take()
+    }
+
+    /// Create a UDP socket and candidate for every media peer in a call.
+    async fn start_udp_call(&self, guild_id: GuildId, channel_id: ChannelId) {
+        if !self.udp_enabled() {
+            return;
+        }
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return;
+        };
+        let local = self.client.author_id();
+        let peers = media_peers(&call, local);
+        for peer in peers {
+            self.ensure_udp_peer(guild_id, channel_id, peer).await;
+        }
+    }
+
+    /// Bind one peer's socket and publish this member's candidate for it.
+    async fn ensure_udp_peer(&self, guild_id: GuildId, channel_id: ChannelId, peer: AuthorId) {
+        {
+            let udp = self.udp.lock().await;
+            if udp
+                .get(&(guild_id, channel_id))
+                .is_some_and(|call| call.peers.contains_key(&peer))
+            {
+                return;
+            }
+        }
+        let socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+            Ok(socket) => socket,
+            Err(error) => {
+                self.report(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "udp media",
+                    format!("could not bind a media socket: {error}"),
+                );
+                return;
+            }
+        };
+        let port = socket
+            .local_addr()
+            .map(|address| address.port())
+            .unwrap_or(0);
+        let endpoint = format!("{}:{port}", primary_ipv4());
+        let ssrc = stream_ssrc(self.client.author_id());
+        {
+            let mut udp = self.udp.lock().await;
+            let call = udp
+                .entry((guild_id, channel_id))
+                .or_insert_with(|| UdpCall {
+                    peers: HashMap::new(),
+                });
+            call.peers.insert(
+                peer,
+                UdpPeer {
+                    socket: Arc::new(socket),
+                    remote: None,
+                    handle: None,
+                    ssrc,
+                },
+            );
+        }
+        self.send_nat_candidate(guild_id, channel_id, peer, endpoint, ssrc)
+            .await;
+    }
+
+    async fn send_nat_candidate(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        to: AuthorId,
+        endpoint: String,
+        ssrc: u32,
+    ) {
+        let members = self.members(guild_id);
+        let kind = ControlKind::NatCandidate {
+            channel_id,
+            to,
+            endpoint,
+            predicted: Vec::new(),
+            ssrc,
+        };
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            hub.rtc_signal(guild_id, channel_id, &members, kind, now_ms())
+        };
+        match outcome {
+            Ok(outcome) => self.broadcast_outcome(outcome).await,
+            Err(error) => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "udp media",
+                format!("could not sign a NAT candidate: {error}"),
+            ),
+        }
+    }
+
+    /// Route an authenticated NAT candidate to the punch and media actor.
+    async fn handle_nat_control(&self, guild_id: GuildId, frame: &ControlFrame) {
+        if !self.udp_enabled() {
+            return;
+        }
+        let Some((channel_id, to)) = frame.kind.nat_target() else {
+            return;
+        };
+        if to != self.client.author_id() {
+            return;
+        }
+        let ControlKind::NatCandidate { endpoint, ssrc, .. } = &frame.kind else {
+            return;
+        };
+        let Ok(remote) = endpoint.parse::<std::net::SocketAddr>() else {
+            self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "udp media",
+                format!("a NAT candidate named an invalid endpoint: {endpoint}"),
+            );
+            return;
+        };
+        eprintln!(
+            "udp: nat control from {:?} remote {remote} ssrc={ssrc}",
+            frame.from
+        );
+        self.handle_nat_candidate(guild_id, channel_id, frame.from, remote, *ssrc)
+            .await;
+    }
+
+    async fn handle_nat_candidate(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        from: AuthorId,
+        remote: std::net::SocketAddr,
+        peer_ssrc: u32,
+    ) {
+        self.ensure_udp_peer(guild_id, channel_id, from).await;
+        let (socket, our_ssrc) = {
+            let udp = self.udp.lock().await;
+            let Some(peer) = udp
+                .get(&(guild_id, channel_id))
+                .and_then(|call| call.peers.get(&from))
+            else {
+                return;
+            };
+            if peer.handle.is_some() {
+                return;
+            }
+            (Arc::clone(&peer.socket), peer.ssrc)
+        };
+        let Some(keys) = self.call_keyring(guild_id, channel_id).await else {
+            return;
+        };
+        let (send, recv) = {
+            let keys = keys.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let send = keys.stream_send_key(from, stream_label(our_ssrc).as_bytes());
+            let recv = keys.stream_recv_key(from, stream_label(peer_ssrc).as_bytes());
+            match (send, recv) {
+                (Ok(send), Ok(recv)) => (StreamSealer::new(send), StreamSealer::new(recv)),
+                _ => {
+                    self.report(
+                        ErrorClass::Operational,
+                        Some(guild_id),
+                        "udp media",
+                        "no stream key for the UDP media peer".to_string(),
+                    );
+                    return;
+                }
+            }
+        };
+        let local = self.client.author_id();
+        let nonce = punch_nonce(CallId::for_channel(channel_id), local, from);
+        let (frame_tx, mut frame_rx) = mpsc::channel(8);
+        let events = self.udp_frames.clone();
+        tokio::spawn(async move {
+            while let Some(frame) = frame_rx.recv().await {
+                let event = UdpFrameEvent {
+                    guild_id,
+                    channel_id,
+                    from,
+                    frame,
+                };
+                if events.send(event).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let handle = spawn_udp_media(
+            socket,
+            UdpMediaConfig {
+                remote,
+                ssrc: our_ssrc,
+                payload_type: 96,
+                mtu: ovvc_rtc::udp_media::DEFAULT_MTU,
+                start_counter: 1,
+                punch: Some(Punch {
+                    nonce,
+                    wait: std::time::Duration::from_secs(3),
+                }),
+            },
+            send,
+            recv,
+            frame_tx,
+        );
+        let mut udp = self.udp.lock().await;
+        if let Some(peer) = udp
+            .get_mut(&(guild_id, channel_id))
+            .and_then(|call| call.peers.get_mut(&from))
+        {
+            peer.remote = Some(remote);
+            peer.handle = Some(handle);
+        }
+    }
+
+    /// Send one local video frame to every UDP media peer.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_udp_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        local: AuthorId,
+        source: VideoSourceKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: &[u8],
+    ) {
+        let (Ok(width16), Ok(height16)) = (u16::try_from(width), u16::try_from(height)) else {
+            return;
+        };
+        let meta = FrameMeta {
+            author: local,
+            source: match source {
+                VideoSourceKind::Camera => FrameSource::Camera,
+                VideoSourceKind::Screen => FrameSource::Screen,
+            },
+            width: width16,
+            height: height16,
+        };
+        let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
+            let udp = self.udp.lock().await;
+            udp.get(&(guild_id, channel_id))
+                .map(|call| {
+                    call.peers
+                        .values()
+                        .filter_map(|peer| peer.handle.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let frame = OutgoingFrame {
+            timestamp_90k: (timestamp_ms.saturating_mul(90) & u64::from(u32::MAX)) as u32,
+            keyframe,
+            meta,
+            payload: payload.to_vec(),
+        };
+        for handle in handles {
+            let _ = handle.send_frame(frame.clone()).await;
+        }
+    }
+
+    /// Display a completed UDP frame and forward it when this daemon is the hub.
+    pub async fn handle_udp_frame(&self, event: UdpFrameEvent) {
+        let local = self.client.author_id();
+        let Some(call) = self.call_snapshot(event.guild_id, event.channel_id).await else {
+            return;
+        };
+        if !media_peers(&call, local).contains(&event.from) {
+            return;
+        }
+        if !call
+            .members
+            .iter()
+            .any(|member| member.author == event.frame.meta.author)
+        {
+            return;
+        }
+        // Only the hub may relay another author's frame.
+        if event.frame.meta.author != event.from && call.hub != Some(event.from) {
+            return;
+        }
+        let source = match event.frame.meta.source {
+            FrameSource::Camera => VideoSourceKind::Camera,
+            FrameSource::Screen => VideoSourceKind::Screen,
+        };
+        let timestamp_ms = u64::from(event.frame.timestamp).saturating_mul(1_000) / 90_000;
+        if local_is_hub(&call, local) && event.frame.meta.author != local {
+            let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
+                let udp = self.udp.lock().await;
+                udp.get(&(event.guild_id, event.channel_id))
+                    .map(|call| {
+                        call.peers
+                            .iter()
+                            .filter(|(author, _)| **author != event.from)
+                            .filter_map(|(_, peer)| peer.handle.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let outgoing = OutgoingFrame {
+                timestamp_90k: event.frame.timestamp,
+                keyframe: event.frame.keyframe,
+                meta: event.frame.meta,
+                payload: event.frame.payload.clone(),
+            };
+            for handle in handles {
+                let _ = handle.send_frame(outgoing.clone()).await;
+            }
+        }
+        self.emit_video_frame(
+            event.guild_id,
+            event.channel_id,
+            event.frame.meta.author,
+            source,
+            timestamp_ms,
+            u32::from(event.frame.meta.width),
+            u32::from(event.frame.meta.height),
+            event.frame.keyframe,
+            event.frame.payload,
+        );
+    }
+
+    /// Close every UDP media actor for a call.
+    async fn stop_udp_call(&self, guild_id: GuildId, channel_id: ChannelId) {
+        if let Some(call) = self.udp.lock().await.remove(&(guild_id, channel_id)) {
+            for peer in call.peers.values() {
+                if let Some(handle) = &peer.handle {
+                    handle.close();
+                }
+            }
+        }
+    }
+
     /// Hand the RTC event receiver to the pump. Called once at startup.
     pub async fn take_rtc_events(&self) -> Option<mpsc::Receiver<RtcEventEnvelope>> {
         self.rtc_event_rx.lock().await.take()
@@ -2376,14 +2763,19 @@ impl Daemon {
             .collect();
         for (call_guild, channel_id) in keys {
             self.stop_rtc(call_guild, channel_id).await;
+            self.stop_udp_call(call_guild, channel_id).await;
         }
     }
 
     /// Close every WebRTC transport, for daemon shutdown.
     pub async fn stop_all_rtc(&self) {
         let keys: Vec<(GuildId, ChannelId)> = self.rtc.lock().await.keys().copied().collect();
+        let udp_keys: Vec<(GuildId, ChannelId)> = self.udp.lock().await.keys().copied().collect();
         for (guild_id, channel_id) in keys {
             self.stop_rtc(guild_id, channel_id).await;
+        }
+        for (guild_id, channel_id) in udp_keys {
+            self.stop_udp_call(guild_id, channel_id).await;
         }
     }
 
@@ -2417,6 +2809,7 @@ impl Daemon {
         };
         let Some(call) = voice_call(&snapshot, channel_id) else {
             self.stop_rtc(guild_id, channel_id).await;
+            self.stop_udp_call(guild_id, channel_id).await;
             return;
         };
         if !call
@@ -2425,6 +2818,7 @@ impl Daemon {
             .any(|member| member.author == local_author)
         {
             self.stop_rtc(guild_id, channel_id).await;
+            self.stop_udp_call(guild_id, channel_id).await;
             return;
         }
         // A star is a flat hub: the hub dials every leaf and a leaf dials only
@@ -4753,6 +5147,7 @@ impl Daemon {
                 "the call would have no audio and was not joined: {error}"
             )));
         }
+        self.start_udp_call(guild_id, channel_id).await;
         Ok(snapshot)
     }
 
@@ -5220,14 +5615,21 @@ impl Daemon {
                 }
                 if frame.kind.rtc_target().is_some() {
                     self.handle_rtc_control(guild_id, &frame).await;
-                } else if matches!(
-                    frame.kind,
-                    ControlKind::VoiceJoin { .. } | ControlKind::VoiceLeave { .. }
-                ) && let Some(channel_id) = frame.kind.voice_channel()
+                }
+                if frame.kind.nat_target().is_some() {
+                    self.handle_nat_control(guild_id, &frame).await;
+                }
+                if frame.kind.rtc_target().is_none()
+                    && matches!(
+                        frame.kind,
+                        ControlKind::VoiceJoin { .. } | ControlKind::VoiceLeave { .. }
+                    )
+                    && let Some(channel_id) = frame.kind.voice_channel()
                 {
                     // Only a join or leave changes the peer set; heartbeats and
                     // state updates arrive every second and need no redial.
                     self.reconcile_rtc(guild_id, channel_id).await;
+                    self.start_udp_call(guild_id, channel_id).await;
                 }
                 if let Some(due) = resync
                     && due.allowed
@@ -5417,7 +5819,7 @@ impl Daemon {
             self.emit(event);
         }
         for frame in outcome.outgoing {
-            let result = match frame.kind.rtc_target() {
+            let result = match frame.kind.rtc_target().or_else(|| frame.kind.nat_target()) {
                 // SDP and ICE candidates are addressed to one author and
                 // carry private addresses, so they never go to the guild.
                 Some((_, to)) => self.client.send_control_to(frame.guild_id, to, &frame),

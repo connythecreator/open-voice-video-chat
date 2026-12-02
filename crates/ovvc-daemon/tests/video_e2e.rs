@@ -48,6 +48,10 @@ impl DaemonProcess {
         Self::start_video_on("webrtc")
     }
 
+    fn start_video_udp() -> Self {
+        Self::start_video_on("udp")
+    }
+
     fn start_video_on(transport: &str) -> Self {
         DaemonProcess::start_with_config(
             |data_dir, socket| {
@@ -370,6 +374,11 @@ async fn a_camera_frame_crosses_two_daemons() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_camera_frame_crosses_two_daemons_over_rtc() {
     camera_frame_crosses_two_daemons(DaemonProcess::start_video_rtc).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_frame_crosses_two_daemons_over_udp() {
+    camera_frame_crosses_two_daemons(DaemonProcess::start_video_udp).await;
 }
 
 async fn camera_frame_crosses_two_daemons(start: fn() -> DaemonProcess) {

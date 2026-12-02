@@ -15,6 +15,7 @@ mod network_state;
 mod notifications;
 mod settings;
 mod tray;
+mod udp_call;
 mod video;
 
 use std::path::PathBuf;
@@ -253,6 +254,7 @@ async fn run() -> Result<()> {
     let audio = tokio::spawn(audio_pump(Arc::clone(&daemon)));
     let rtc = tokio::spawn(rtc_pump(Arc::clone(&daemon)));
     let video = tokio::spawn(video_pump(Arc::clone(&daemon)));
+    let udp = tokio::spawn(udp_pump(Arc::clone(&daemon)));
     let media = tokio::spawn(media_tick(Arc::clone(&daemon), shutdown_rx.clone()));
     let heartbeat = tokio::spawn(heartbeat_tick(Arc::clone(&daemon), shutdown_rx.clone()));
     let ticker = tokio::spawn(expiry_tick(
@@ -304,6 +306,7 @@ async fn run() -> Result<()> {
     audio.abort();
     rtc.abort();
     video.abort();
+    udp.abort();
     resume.abort();
     // Close every audio device and peer connection before the process exits.
     // `stop_all_calls` joins each audio service thread with a bounded wait, so
@@ -432,6 +435,16 @@ async fn video_pump(daemon: Arc<Daemon>) {
     };
     while let Some(envelope) = events.recv().await {
         daemon.handle_video_event(envelope).await;
+    }
+}
+
+/// Turn completed custom-UDP frames into daemon actions.
+async fn udp_pump(daemon: Arc<Daemon>) {
+    let Some(mut frames) = daemon.take_udp_frames().await else {
+        return;
+    };
+    while let Some(event) = frames.recv().await {
+        daemon.handle_udp_frame(event).await;
     }
 }
 

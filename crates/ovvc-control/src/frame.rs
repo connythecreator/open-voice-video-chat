@@ -311,6 +311,9 @@ pub enum ControlKind {
         to: AuthorId,
         endpoint: String,
         predicted: Vec<u16>,
+        /// The sender's RTP stream id, so the receiver can derive the stream
+        /// key for packets from this member.
+        ssrc: u32,
     },
 }
 
@@ -877,6 +880,7 @@ mod tests {
                 to: peer,
                 endpoint: "198.51.100.7:5000".to_string(),
                 predicted: vec![5001, 5002],
+                ssrc: 0x1122_3344,
             },
             1,
         )

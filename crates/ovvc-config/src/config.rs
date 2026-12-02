@@ -47,7 +47,7 @@ const AUDIO_ENGINES: [&str; 1] = ["opus"];
 const FRAME_SIZES: [u16; 3] = [10, 20, 40];
 
 /// Media transports the daemon can build.
-const MEDIA_TRANSPORTS: [&str; 2] = ["webrtc", "libp2p"];
+const MEDIA_TRANSPORTS: [&str; 3] = ["webrtc", "libp2p", "udp"];
 
 /// The most ICE servers a single call will be handed.
 const MAX_ICE_SERVERS: usize = 8;
