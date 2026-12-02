@@ -33,8 +33,8 @@ use ovvc_core::{
     Invite, MemberInfo, MemberProfile, NotificationSettings, SignedEvent,
 };
 use ovvc_ipc::{
-    ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, Op, PeerSnapshot,
-    Reply,
+    AudioDeviceDto, ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, Op,
+    PeerSnapshot, Reply,
 };
 
 use crate::app::{App, Backend};
@@ -166,14 +166,8 @@ impl World {
                 channel(OFFTOPIC_A, GUILD_A, "off-topic", &me),
             ],
         );
-        channels.insert(
-            GUILD_B,
-            vec![channel(GENERAL_B, GUILD_B, "general", &me)],
-        );
-        channels.insert(
-            DM_GUILD,
-            vec![channel(DM_CHANNEL, DM_GUILD, "dm", &me)],
-        );
+        channels.insert(GUILD_B, vec![channel(GENERAL_B, GUILD_B, "general", &me)]);
+        channels.insert(DM_GUILD, vec![channel(DM_CHANNEL, DM_GUILD, "dm", &me)]);
         let direct = vec![DirectConversation {
             guild: dm_guild.clone(),
             peer: member(DM_GUILD, &ada, "Ada"),
@@ -284,6 +278,7 @@ impl World {
             about,
             pronouns,
             links,
+            avatar: None,
             joined_at: 1_700_000_000,
             updated_at: 1_700_000_100,
             message_count: count,
@@ -405,6 +400,9 @@ struct Fake {
     delayed: VecDeque<(usize, Message)>,
     frame: usize,
     ops_this_frame: Vec<Op>,
+    /// The requests from the frame that just finished, for tests that check
+    /// the application re-requested something.
+    last_ops: Vec<Op>,
     duplicate: Option<String>,
     looping: Option<String>,
     streaks: HashMap<String, usize>,
@@ -434,6 +432,7 @@ impl Fake {
             delayed: VecDeque::new(),
             frame: 0,
             ops_this_frame: Vec::new(),
+            last_ops: Vec::new(),
             duplicate: None,
             looping: None,
             streaks: HashMap::new(),
@@ -491,7 +490,7 @@ impl Fake {
             }
         }
         self.streaks.retain(|key, _| current.contains(key));
-        self.ops_this_frame.clear();
+        self.last_ops = std::mem::take(&mut self.ops_this_frame);
     }
 
     fn take_failure(&mut self) -> Option<String> {
@@ -526,10 +525,7 @@ impl Fake {
             });
             return;
         }
-        if self.error_chance > 0
-            && injectable_error(&op)
-            && self.rng.chance(self.error_chance)
-        {
+        if self.error_chance > 0 && injectable_error(&op) && self.rng.chance(self.error_chance) {
             self.queue(Message::Reply {
                 tag,
                 result: Err(IpcError::internal("fake daemon refused the request")),
@@ -607,17 +603,14 @@ impl Fake {
                         connected: online,
                         peer_id: Some("12D3KooWfuzz".to_string()),
                         listen_addresses: vec!["/ip4/127.0.0.1/tcp/41000".to_string()],
-                        external_addresses: vec![
-                            "/ip4/203.0.113.9/tcp/41000".to_string(),
-                        ],
+                        external_addresses: vec!["/ip4/203.0.113.9/tcp/41000".to_string()],
                         peers: vec![PeerSnapshot {
                             peer: "12D3KooWpeer".to_string(),
                             author: Some(self.world.ada.author_id()),
                             connected: online,
-                            addresses: vec![
-                                "/ip4/198.51.100.2/tcp/41000".to_string(),
-                            ],
+                            addresses: vec!["/ip4/198.51.100.2/tcp/41000".to_string()],
                         }],
+                        nat: None,
                     }),
                 );
             }
@@ -684,7 +677,10 @@ impl Fake {
                             )
                         })
                         .collect();
-                    EventPage { events, more: false }
+                    EventPage {
+                        events,
+                        more: false,
+                    }
                 };
                 self.reply(tag, Reply::HistoryPage(page));
             }
@@ -726,6 +722,7 @@ impl Fake {
                 about,
                 pronouns,
                 links,
+                avatar: _,
             } => {
                 self.set_profile_calls += 1;
                 self.last_profile_links = links.clone();
@@ -750,10 +747,9 @@ impl Fake {
                 let meta = guild(id, &name, &self.world.me);
                 let channel_id = ChannelId([self.world.next_channel; 16]);
                 self.world.next_channel = self.world.next_channel.wrapping_add(1);
-                self.world.channels.insert(
-                    id,
-                    vec![channel(channel_id, id, "general", &self.world.me)],
-                );
+                self.world
+                    .channels
+                    .insert(id, vec![channel(channel_id, id, "general", &self.world.me)]);
                 self.reply(tag, Reply::GuildCreated(meta));
             }
             Op::CreateChannel { guild_id, name } => {
@@ -833,12 +829,8 @@ impl Fake {
             } => {
                 self.sent_bodies.push(body.clone());
                 let me = self.world.me.clone();
-                let event = self.signed(
-                    &me,
-                    guild_id,
-                    Some(channel_id),
-                    EventKind::Message { body },
-                );
+                let event =
+                    self.signed(&me, guild_id, Some(channel_id), EventKind::Message { body });
                 self.reply(tag, Reply::Event(event));
             }
             Op::CreateInvite {
@@ -890,11 +882,7 @@ impl Fake {
         let mut view = channel(id, guild_id, &name, &self.world.me);
         view.kind = kind;
         view.parent = parent;
-        self.world
-            .channels
-            .entry(guild_id)
-            .or_default()
-            .push(view);
+        self.world.channels.entry(guild_id).or_default().push(view);
         ChannelMeta {
             id,
             guild_id,
@@ -1067,7 +1055,9 @@ impl Target {
 
     fn describe(&self) -> String {
         let label = if self.label.is_empty() {
-            self.value.clone().unwrap_or_else(|| "<unlabelled>".to_string())
+            self.value
+                .clone()
+                .unwrap_or_else(|| "<unlabelled>".to_string())
         } else {
             self.label.clone()
         };
@@ -1168,7 +1158,10 @@ impl FuzzHarness {
         self.harness.input_mut().screen_rect = Some(self.screen);
         let outcome = catch_unwind(AssertUnwindSafe(|| self.harness.step()));
         if let Err(payload) = outcome {
-            self.fail(format!("panicked while rendering: {}", panic_message(payload)));
+            self.fail(format!(
+                "panicked while rendering: {}",
+                panic_message(payload)
+            ));
         }
         self.frames += 1;
         if self.harness.output().shapes.is_empty() {
@@ -1198,10 +1191,7 @@ impl FuzzHarness {
                     return false;
                 }
                 node.data().supports_action(AccessAction::Click)
-                    || matches!(
-                        node.role(),
-                        Role::TextInput | Role::MultilineTextInput
-                    )
+                    || matches!(node.role(), Role::TextInput | Role::MultilineTextInput)
             })
             .filter_map(|node| {
                 let rect = node.rect();
@@ -1241,11 +1231,7 @@ impl FuzzHarness {
     }
 
     fn text_targets(&self) -> Vec<Target> {
-        let mut targets: Vec<Target> = self
-            .targets()
-            .into_iter()
-            .filter(Target::is_text)
-            .collect();
+        let mut targets: Vec<Target> = self.targets().into_iter().filter(Target::is_text).collect();
         targets.sort_by(|a, b| {
             a.rect
                 .top()
@@ -1287,7 +1273,10 @@ impl FuzzHarness {
             });
         }
         self.step();
-        self.harness.input_mut().events.push(Event::PointerMoved(to));
+        self.harness
+            .input_mut()
+            .events
+            .push(Event::PointerMoved(to));
         self.step();
         self.harness.input_mut().events.push(Event::PointerButton {
             pos: to,
@@ -1488,12 +1477,14 @@ impl FuzzHarness {
         for frame in 0..frames {
             if frame == 150 {
                 self.fake.borrow_mut().disconnect();
-                self.log.push(format!("frame {frame}: fake bridge disconnect"));
+                self.log
+                    .push(format!("frame {frame}: fake bridge disconnect"));
                 reconnect_at = Some(frame + 8);
             }
             if reconnect_at == Some(frame) {
                 self.fake.borrow_mut().reconnect();
-                self.log.push(format!("frame {frame}: fake bridge reconnect"));
+                self.log
+                    .push(format!("frame {frame}: fake bridge reconnect"));
             }
 
             if frame % 37 == 0 {
@@ -1504,10 +1495,7 @@ impl FuzzHarness {
                 self.step();
                 let after = self.state().dialog;
                 if before != Dialog::None && after != Dialog::None {
-                    self.fail(format!(
-                        "Escape did not close the {:?} dialog",
-                        before
-                    ));
+                    self.fail(format!("Escape did not close the {:?} dialog", before));
                 }
                 continue;
             }
@@ -1539,13 +1527,16 @@ impl FuzzHarness {
                                 SINGLELINE_WORDS
                             };
                             let word = words[rng.below(words.len())];
-                            self.log
-                                .push(format!("frame {frame}: type {word:?} into {:?}", target.role));
+                            self.log.push(format!(
+                                "frame {frame}: type {word:?} into {:?}",
+                                target.role
+                            ));
                             self.type_text(word);
                         }
                         None => {
                             let inputs = self.text_targets();
-                            if let Some(target) = inputs.get(rng.below(inputs.len().max(1))).cloned()
+                            if let Some(target) =
+                                inputs.get(rng.below(inputs.len().max(1))).cloned()
                             {
                                 self.log
                                     .push(format!("frame {frame}: focus {}", target.describe()));
@@ -1641,9 +1632,7 @@ impl FuzzHarness {
                     .push(format!("frame {}: backend peer event", self.frames));
             }
             _ => {
-                fake.queue(Message::BridgeError(
-                    "the fake bridge hiccuped".to_string(),
-                ));
+                fake.queue(Message::BridgeError("the fake bridge hiccuped".to_string()));
                 self.log
                     .push(format!("frame {}: backend bridge error", self.frames));
             }
@@ -1722,9 +1711,7 @@ fn check_invariants(state: &AppState, modal_frames: &mut usize) -> Option<String
     }
     if let Some(channel_id) = state.selected_channel {
         let Some(guild_id) = state.selected_guild else {
-            return Some(format!(
-                "channel {channel_id:?} is selected with no guild"
-            ));
+            return Some(format!("channel {channel_id:?} is selected with no guild"));
         };
         match state
             .channels
@@ -1764,18 +1751,12 @@ fn check_invariants(state: &AppState, modal_frames: &mut usize) -> Option<String
     if let Some(error) = &state.error
         && error.len() > MAX_STRIP
     {
-        return Some(format!(
-            "the error strip grew to {} bytes",
-            error.len()
-        ));
+        return Some(format!("the error strip grew to {} bytes", error.len()));
     }
     if let Some(notice) = &state.notice
         && notice.len() > MAX_STRIP
     {
-        return Some(format!(
-            "the notice strip grew to {} bytes",
-            notice.len()
-        ));
+        return Some(format!("the notice strip grew to {} bytes", notice.len()));
     }
     if state.dialog != Dialog::None {
         *modal_frames += 1;
@@ -1891,7 +1872,7 @@ fn profile_edit_rejects_an_invalid_link_and_saves_a_valid_one() {
     run.open_profile("Conleth (you)");
     run.wait_for("the fetched profile", |state| state.profile.is_some());
 
-    run.click_label_or_fail("[ edit profile ]");
+    run.click_label_or_fail("[e] edit profile");
     assert!(run.state().profile_editing);
 
     // The links field is the second multiline input in the profile window.
@@ -1910,7 +1891,10 @@ fn profile_edit_rejects_an_invalid_link_and_saves_a_valid_one() {
     run.type_text("not a link");
     run.step();
     run.click_label_or_fail("[ save ]");
-    assert!(run.state().profile_editing, "an invalid draft must stay editable");
+    assert!(
+        run.state().profile_editing,
+        "an invalid draft must stay editable"
+    );
     assert_eq!(run.fake.borrow().set_profile_calls, 0);
     assert!(
         run.state()
@@ -1979,7 +1963,7 @@ fn switching_commune_closes_the_profile_and_its_draft() {
     run.fake.borrow_mut().profile_delay = 0;
     run.open_profile("Conleth (you)");
     run.wait_for("the fetched profile", |state| state.profile.is_some());
-    run.click_label_or_fail("[ edit profile ]");
+    run.click_label_or_fail("[e] edit profile");
     run.type_text("a draft that will be thrown away");
     run.step();
     assert!(run.state().profile_editing);
@@ -1994,7 +1978,8 @@ fn switching_commune_closes_the_profile_and_its_draft() {
         .expect("the profile window close button");
     let title = pos2(close.rect.left() - 200.0, close.rect.center().y);
     let after = pos2(title.x, title.y + 380.0);
-    run.log.push(format!("drag the profile window {title:?} -> {after:?}"));
+    run.log
+        .push(format!("drag the profile window {title:?} -> {after:?}"));
     run.drag(title, after);
     run.click_label_or_fail("[2] Second Commune");
     assert_eq!(run.state().selected_guild, Some(GUILD_B));
@@ -2019,26 +2004,21 @@ fn opens_a_dm_from_a_profile_selects_it_and_sends_a_message() {
     run.wait_for("the fetched profile", |state| state.profile.is_some());
     run.click_label_or_fail("[ message ]");
     run.wait_for("the direct conversation", |state| {
-        state.selected_guild == Some(DM_GUILD)
+        // The profile action opens the dm page and leaves the commune alone.
+        state.dm.open && state.dm.selected == Some(DM_GUILD)
     });
     assert_eq!(run.state().dialog, Dialog::None);
+    assert_ne!(run.state().selected_guild, Some(DM_GUILD));
 
-    // Go back to the commune, then select the conversation from the sidebar.
-    run.click_label_or_fail("[1] The Guild");
-    run.wait_for("the commune channel", |state| {
-        state.selected_guild == Some(GUILD_A) && state.selected_channel.is_some()
-    });
-    run.click_label_or_fail("direct message with Ada");
-    assert_eq!(run.state().selected_guild, Some(DM_GUILD));
     run.wait_for("the DM channel", |state| {
-        state.selected_channel == Some(DM_CHANNEL)
+        state.dm.selected == Some(DM_GUILD) && state.dm.channel == Some(DM_CHANNEL)
     });
 
     let composer = run
         .text_targets()
         .into_iter()
-        .find(|target| target.role == Role::MultilineTextInput)
-        .expect("the composer");
+        .find(|target| target.role == Role::TextInput)
+        .expect("the dm composer");
     run.click_target(&composer);
     run.step();
     run.type_text("hello from the fuzz harness");
@@ -2054,7 +2034,7 @@ fn opens_a_dm_from_a_profile_selects_it_and_sends_a_message() {
         "sent bodies: {:?}",
         run.fake.borrow().sent_bodies
     );
-    assert!(run.state().composer.is_empty());
+    assert!(run.state().dm.composer.is_empty());
 }
 
 #[test]
@@ -2095,43 +2075,6 @@ fn the_window_close_button_drops_a_late_profile_reply() {
     }
     assert_eq!(run.state().dialog, Dialog::None);
     assert!(run.state().profile.is_none());
-}
-
-#[test]
-fn reselecting_the_open_conversation_asks_for_one_page_at_a_time() {
-    let mut run = FuzzHarness::new(50);
-    run.fake.borrow_mut().error_chance = 0;
-    run.fake.borrow_mut().dm_delay = 0;
-    run.click_label_or_fail("direct message with Ada");
-    run.wait_for("the direct conversation's channel", |state| {
-        state.selected_guild == Some(DM_GUILD) && state.selected_channel == Some(DM_CHANNEL)
-    });
-
-    // Selecting the commune that is already on screen, then the channel that
-    // is already open, used to reset the history bookkeeping after the frame's
-    // sync and send the same page twice in one frame. The clicks are injected
-    // into consecutive frames with no settle frame between them, which is the
-    // order the random loop produced.
-    let dm_row = run
-        .targets()
-        .into_iter()
-        .find(|target| target.label == "direct message with Ada")
-        .expect("the DM row");
-    run.click_target(&dm_row);
-    run.step();
-
-    let dm_channel = run
-        .targets()
-        .into_iter()
-        .find(|target| target.label == "# dm (text)")
-        .expect("the open DM channel");
-    run.click_target(&dm_channel);
-    run.step();
-    // The next frame's poll checks what the previous frame asked for.
-    run.step();
-
-    assert_eq!(run.state().selected_guild, Some(DM_GUILD));
-    assert_eq!(run.state().selected_channel, Some(DM_CHANNEL));
 }
 
 #[test]
@@ -2230,13 +2173,13 @@ fn your_own_profile_is_marked_you_and_shows_the_published_fields() {
         );
     }
     assert!(
-        texts.iter().any(|text| text == "[ edit profile ]"),
+        texts.iter().any(|text| text == "[e] edit profile"),
         "your profile did not offer the edit action: {texts:?}"
     );
 }
 
 #[test]
-fn the_sidebar_lists_direct_messages_under_their_own_header_and_selects_one() {
+fn the_commune_has_a_dms_entry_and_no_sidebar_dm_rows() {
     let mut run = FuzzHarness::new(63);
     run.fake.borrow_mut().error_chance = 0;
     run.fake.borrow_mut().dm_delay = 0;
@@ -2245,94 +2188,63 @@ fn the_sidebar_lists_direct_messages_under_their_own_header_and_selects_one() {
     });
 
     let texts = run.visible_texts();
-    let header = run.node_with_label("direct messages").unwrap_or_else(|| {
-        panic!("the direct messages section header; text: {texts:?}")
-    });
-    let row = run
-        .node_with_label("direct message with Ada")
-        .expect("the Ada DM row");
+    let entry = run
+        .node_with_label("[dms]")
+        .unwrap_or_else(|| panic!("the [dms] entry; text: {texts:?}"));
+    assert!(
+        entry.rect.right() <= 1180.0,
+        "the [dms] entry was not in the top bar: {:?}",
+        entry.rect
+    );
+    assert!(
+        !texts.iter().any(|text| text == "direct messages"),
+        "the commune sidebar still has a direct messages section: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text == "direct message with Ada"),
+        "the commune sidebar still has a DM row: {texts:?}"
+    );
     let channel = run
         .node_with_label("# general (text)")
         .expect("the general channel row");
-    let tab = run
-        .targets()
-        .into_iter()
-        .find(|target| target.label.starts_with("[1] The Guild"))
-        .expect("the first commune tab");
-
     assert!(
-        header.rect.right() <= 220.0,
-        "the direct messages header was not in the sidebar: {:?}",
-        header.rect
-    );
-    assert!(
-        tab.rect.bottom() <= header.rect.top(),
-        "the DM list was drawn among the commune tabs: tab {:?}, header {:?}",
-        tab.rect,
-        header.rect
-    );
-    assert!(
-        header.rect.top() <= row.rect.top(),
-        "the DM row was drawn above its own header: header {:?}, row {:?}",
-        header.rect,
-        row.rect
-    );
-    assert!(
-        row.rect.bottom() <= channel.rect.top(),
-        "the DM row was mixed into the channel rows: row {:?}, channel {:?}",
-        row.rect,
+        channel.rect.right() <= 220.0,
+        "the channel list was not in the sidebar: {:?}",
         channel.rect
     );
 
-    run.click_label_or_fail("direct message with Ada");
-    assert_eq!(run.state().selected_guild, Some(DM_GUILD));
-    let ada = run.fake.borrow().world.ada.author_id();
-    assert_eq!(
-        run.state().selected_dm().map(|conversation| conversation.peer.author),
-        Some(ada)
+    run.click_label_or_fail("[dms]");
+    assert!(
+        run.state().dm.open,
+        "the [dms] entry did not open the window"
     );
-    run.wait_for("the DM channel", |state| {
-        state.selected_channel == Some(DM_CHANNEL)
-    });
 }
 
 #[test]
-fn the_member_list_in_a_direct_message_opens_the_peers_profile() {
+fn a_direct_message_shows_the_peers_profile_on_the_page() {
     let mut run = FuzzHarness::new(64);
     run.fake.borrow_mut().error_chance = 0;
     run.fake.borrow_mut().profile_delay = 0;
     run.fake.borrow_mut().dm_delay = 0;
-    let ada = run.fake.borrow().world.ada.author_id();
 
-    run.click_label_or_fail("direct message with Ada");
-    run.wait_for("the DM roster", |state| {
-        state.selected_guild == Some(DM_GUILD)
-            && state.members.iter().any(|member| member.author == ada)
+    run.open_profile("Ada");
+    run.wait_for("the fetched profile", |state| state.profile.is_some());
+    run.click_label_or_fail("[ message ]");
+    run.wait_for("the dm page", |state| {
+        state.dm.open && state.dm.selected == Some(DM_GUILD)
     });
+    assert_eq!(run.state().dm.selected, Some(DM_GUILD));
 
-    run.click_label_or_fail("Ada");
-    run.wait_for("the peer profile", |state| {
-        state.dialog == Dialog::Profile && state.profile.is_some()
-    });
-    assert_eq!(run.state().profile_guild, Some(DM_GUILD));
-    assert_eq!(run.state().profile_author, Some(ada));
-
+    // The page carries the peers profile in its own panel rather than
+    // switching the commune to the DM guild's member list.
     let texts = run.visible_texts();
-    for needle in [
-        "Ada",
-        "builds small tools and reads logs",
-        "she/her",
-        "https://example.com/ada",
-    ] {
+    for needle in ["Ada", "profile"] {
         assert!(
             texts.iter().any(|text| text.contains(needle)),
-            "the DM peer profile did not show {needle:?}; text: {texts:?}"
+            "the dm page did not show {needle:?}; text: {texts:?}"
         );
     }
-    assert!(
-        texts.iter().any(|text| text == "[ message ]"),
-        "the DM peer profile did not offer the message action: {texts:?}"
-    );
+    assert_ne!(run.state().selected_guild, Some(DM_GUILD));
 }
 
 #[test]
@@ -2387,17 +2299,23 @@ fn the_window_says_commune_and_never_says_guild() {
     run.step();
     assert!(run.state().profile_author.is_none());
 
-    run.click_label_or_fail("direct message with Ada");
-    run.wait_for("the DM view", |state| {
-        state.selected_guild == Some(DM_GUILD)
-    });
-    run.assert_no_guild("the direct message view");
-
+    // The profile editor must avoid "guild" on the commune; the dm page that
+    // opens from [ message ] has no member list of its own.
     run.click_label_or_fail("Conleth (you)");
-    run.wait_for("your profile in a DM", |state| state.profile.is_some());
+    run.wait_for("your profile", |state| state.profile.is_some());
     run.harness.state_mut().state.begin_profile_edit();
     run.step();
     run.assert_no_guild("the profile editor");
+    run.press_escape();
+    run.step();
+
+    run.open_profile("Ada");
+    run.wait_for("Ada's profile", |state| state.profile.is_some());
+    run.click_label_or_fail("[ message ]");
+    run.wait_for("the dm page", |state| {
+        state.dm.open && state.dm.selected == Some(DM_GUILD)
+    });
+    run.assert_no_guild("the direct message page");
 
     run.harness.state_mut().state.wizard_step = Some(WizardStep::Identity);
     run.step();
@@ -2458,6 +2376,27 @@ fn disconnect_and_reconnect_keeps_the_window_usable() {
 }
 
 #[test]
+fn a_lagged_event_stream_requests_history_and_control_again() {
+    let mut run = FuzzHarness::new(49);
+    run.fake.borrow_mut().error_chance = 0;
+    // The fake has no event backlog to lag, so inject the message the bridge
+    // sends when the broadcast channel reports `Lagged`.
+    run.fake.borrow_mut().queue(Message::Resync);
+    run.step();
+    // The next poll finishes the resync frame and keeps its requests.
+    run.step();
+    let ops = run.fake.borrow().last_ops.clone();
+    assert!(
+        ops.iter().any(|op| matches!(op, Op::HistoryBefore { .. })),
+        "a dropped event stream must re-request history: {ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(op, Op::ControlJoin { .. })),
+        "a dropped event stream must re-request control state: {ops:?}"
+    );
+}
+
+#[test]
 fn finishing_setup_creates_a_commune_and_opens_the_invite() {
     let mut run = FuzzHarness::new(71);
     run.fake.borrow_mut().error_chance = 0;
@@ -2474,7 +2413,7 @@ fn finishing_setup_creates_a_commune_and_opens_the_invite() {
         state.online_hint = None;
     }
     run.step();
-    run.click_label_or_fail("[ finish ]");
+    run.click_label_or_fail("[>] finish");
 
     // Finish closes setup, creates the commune, brings it online on the fixed
     // listen address and opens the invite without another click.
@@ -2500,4 +2439,178 @@ fn finishing_setup_creates_a_commune_and_opens_the_invite() {
             .any(|text| text.contains("this code is the whole invitation")),
         "the invite window did not explain the code: {texts:?}"
     );
+}
+
+/// Render the main chat with the icon buttons for design review.
+#[test]
+fn render_main_chat_with_icon_buttons() {
+    let mut run = FuzzHarness::new(90);
+    run.step();
+    let image = run.harness.render().expect("render the main chat");
+    let dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/design-preview");
+    std::fs::create_dir_all(&dir).expect("create the preview directory");
+    let path = dir.join("main-chat-icons.png");
+    image.save(&path).expect("write the main chat preview");
+    eprintln!("main chat preview: {}", path.display());
+}
+
+#[test]
+fn the_voice_settings_pickers_show_the_current_devices() {
+    let mut state = AppState::new();
+    state.wizard_done = true;
+    state.screen = ScreenView::Settings;
+    state.settings_tab = SettingsTab::VoiceVideo;
+    state.audio_devices = vec![
+        AudioDeviceDto {
+            name: "plughw:1,0".to_string(),
+            description: "USB microphone".to_string(),
+            input: true,
+            output: false,
+        },
+        AudioDeviceDto {
+            name: "plughw:0,0".to_string(),
+            description: "Built-in speakers".to_string(),
+            input: false,
+            output: true,
+        },
+    ];
+    state.capture_device = "plughw:1,0".to_string();
+    state.playback_device = "plughw:0,0".to_string();
+
+    let mut run = FuzzHarness::with_state(71, state);
+    run.step();
+    let texts = run.visible_texts();
+    assert!(
+        texts.iter().any(|text| text.contains("plughw:1,0")),
+        "the capture picker did not show the current device: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("plughw:0,0")),
+        "the playback picker did not show the current device: {texts:?}"
+    );
+}
+
+#[test]
+fn hostile_backend_messages_do_not_corrupt_the_window() {
+    let mut run = FuzzHarness::new(73);
+    run.fake.borrow_mut().error_chance = 0;
+    run.fake.borrow_mut().profile_delay = 0;
+    for _ in 0..25 {
+        run.step();
+    }
+    let channel = run
+        .state()
+        .selected_channel
+        .expect("the initial load selected a channel");
+
+    let ada = run.fake.borrow().world.ada.author_id();
+    let me = run.fake.borrow().world.me.clone();
+    let foreign_guild = GuildId([201; 32]);
+    let foreign_channel = ChannelId([202; 16]);
+    let foreign = run.fake.borrow_mut().signed(
+        &me,
+        foreign_guild,
+        Some(foreign_channel),
+        EventKind::Message {
+            body: "from a commune this window never loaded".to_string(),
+        },
+    );
+
+    // An event for a guild the window does not know.
+    run.fake
+        .borrow_mut()
+        .queue(Message::Event(DaemonEvent::Event {
+            guild_id: foreign_guild,
+            event: foreign.clone(),
+            local: false,
+        }));
+    // The same event relabelled into the loaded guild but for a channel that
+    // is not in its tree.
+    run.fake
+        .borrow_mut()
+        .queue(Message::Event(DaemonEvent::Event {
+            guild_id: GUILD_A,
+            event: foreign,
+            local: false,
+        }));
+    // Typing and presence for authors and channels that are not in the roster.
+    run.fake
+        .borrow_mut()
+        .queue(Message::Event(DaemonEvent::Typing {
+            guild_id: GUILD_A,
+            channel_id: foreign_channel,
+            author: AuthorId([203; 32]),
+            until_ms: ovvc_control::now_ms() + 5_000,
+        }));
+    run.fake
+        .borrow_mut()
+        .queue(Message::Event(DaemonEvent::Presence {
+            guild_id: foreign_guild,
+            author: ada,
+            status: PresenceStatus::Offline,
+        }));
+    // A reply whose shape does not match its tag.
+    run.fake.borrow_mut().queue(Message::Reply {
+        tag: RequestTag::Guilds,
+        result: Ok(Reply::Unit),
+    });
+    // An empty body and an oversized one on the open channel.
+    let empty = run.fake.borrow_mut().signed(
+        &me,
+        GUILD_A,
+        Some(channel),
+        EventKind::Message {
+            body: String::new(),
+        },
+    );
+    run.fake
+        .borrow_mut()
+        .queue(Message::Event(DaemonEvent::Event {
+            guild_id: GUILD_A,
+            event: empty,
+            local: false,
+        }));
+    let huge = run.fake.borrow_mut().signed(
+        &me,
+        GUILD_A,
+        Some(channel),
+        EventKind::Message {
+            body: "x".repeat(32 * 1024),
+        },
+    );
+    // Delivered twice, as a resync racing a live broadcast would.
+    for _ in 0..2 {
+        run.fake
+            .borrow_mut()
+            .queue(Message::Event(DaemonEvent::Event {
+                guild_id: GUILD_A,
+                event: huge.clone(),
+                local: false,
+            }));
+    }
+    // A bridge hiccup from the fake transport.
+    run.fake
+        .borrow_mut()
+        .queue(Message::BridgeError("a hostile hiccup".to_string()));
+
+    for _ in 0..10 {
+        run.step();
+    }
+
+    // The window is still on a guild and channel it can show, and the
+    // duplicate did not double the transcript entry.
+    assert_eq!(run.state().selected_guild, Some(GUILD_A));
+    assert_eq!(run.state().selected_channel, Some(channel));
+    assert!(
+        !run.state().guilds.is_empty(),
+        "a mismatched reply cleared the guild list"
+    );
+    let huge_count = run
+        .state()
+        .messages
+        .iter()
+        .filter(|message| message.body.len() == 32 * 1024)
+        .count();
+    assert_eq!(huge_count, 1, "the duplicate event was inserted twice");
 }

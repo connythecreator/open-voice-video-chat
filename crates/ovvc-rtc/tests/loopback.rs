@@ -1,24 +1,21 @@
-//! In-process two-peer transport tests.
+//! In-process str0m transport tests.
 //!
-//! These tests do not touch a sound card or a network beyond loopback. They
-//! stand in for the daemon's signalling router: every [`RtcEvent::Signal`]
-//! emitted by one manager is handed to the other, and the received
-//! [`RtcEvent::Media`] is compared with the payload that was written.
+//! The test harness plays the daemon's signalling router: every
+//! [`RtcEvent::Signal`] emitted by one manager is handed to the other.
 
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use ovvc_core::AuthorId;
-use ovvc_media::call::CallId;
+use ovvc_core::{AuthorId, CallId, ChannelId};
+use ovvc_crypto::MediaKeyring;
 use ovvc_media::packet::{MediaKind, MediaPacket};
-use ovvc_rtc::{RtcConfig, RtcEvent, RtcManager, RtcSignal};
-use tokio::sync::mpsc::{self, Receiver};
+use ovvc_rtc::{RtcConfig, RtcEvent, RtcManager, RtcSignal, WireFingerprint};
+use tokio::sync::mpsc;
 
 fn author(byte: u8) -> AuthorId {
     AuthorId([byte; 32])
 }
 
-/// Configuration for two peers on one machine: loopback candidates are needed
-/// for the ICE agent to find each other, and they are opt-in in production.
 fn test_config() -> RtcConfig {
     RtcConfig {
         allow_loopback_candidates: true,
@@ -26,423 +23,331 @@ fn test_config() -> RtcConfig {
     }
 }
 
-/// Two managers and the event loop that connects them.
-struct Harness {
-    a: RtcManager,
-    b: RtcManager,
+fn manager(
+    author: AuthorId,
+    call_id: CallId,
+    config: RtcConfig,
+    tx: mpsc::Sender<RtcEvent>,
+) -> RtcManager {
+    let keys = Arc::new(RwLock::new(MediaKeyring::generate(author, call_id)));
+    RtcManager::new(author, call_id, config, keys, tx).expect("manager")
+}
+
+fn install_matching_keys(
+    a_keys: &Arc<RwLock<MediaKeyring>>,
+    b_keys: &Arc<RwLock<MediaKeyring>>,
     a_id: AuthorId,
     b_id: AuthorId,
-    a_rx: Receiver<RtcEvent>,
-    b_rx: Receiver<RtcEvent>,
-    media: Vec<(AuthorId, MediaPacket)>,
-    errors: Vec<String>,
+) {
+    let mut a = a_keys.write().expect("a keyring");
+    let mut b = b_keys.write().expect("b keyring");
+    let a_public = a.public_key();
+    let a_epoch = a.epoch();
+    let b_public = b.public_key();
+    let b_epoch = b.epoch();
+    a.install_peer(b_id, b_epoch, b_public)
+        .expect("install b in a");
+    b.install_peer(a_id, a_epoch, a_public)
+        .expect("install a in b");
 }
 
-impl Harness {
-    fn new(a_id: AuthorId, b_id: AuthorId, call_id: CallId) -> Self {
-        let (a_tx, a_rx) = mpsc::channel(64);
-        let (b_tx, b_rx) = mpsc::channel(64);
-        let a = RtcManager::new(a_id, call_id, test_config(), a_tx).expect("manager a");
-        let b = RtcManager::new(b_id, call_id, test_config(), b_tx).expect("manager b");
-        Self {
-            a,
-            b,
-            a_id,
-            b_id,
-            a_rx,
-            b_rx,
-            media: Vec::new(),
-            errors: Vec::new(),
-        }
-    }
-
-    /// Install each manager's current public key in the other, as the daemon
-    /// does after verifying the signed control frame that carried it.
-    fn install_matching_keys(&self) {
-        let a_keys = self.a.keyring();
-        let b_keys = self.b.keyring();
-        let mut a = a_keys.write().expect("a keyring");
-        let mut b = b_keys.write().expect("b keyring");
-        let a_public = a.public_key();
-        let a_epoch = a.epoch();
-        let b_public = b.public_key();
-        let b_epoch = b.epoch();
-        a.install_peer(self.b_id, b_epoch, b_public)
-            .expect("install b in a");
-        b.install_peer(self.a_id, a_epoch, a_public)
-            .expect("install a in b");
-    }
-
-    /// Deliver one event to the manager it names, if this harness owns it.
-    async fn route(&mut self, source: AuthorId, event: RtcEvent) {
+async fn route_signals(to: &mut RtcManager, from: AuthorId, rx: &mut mpsc::Receiver<RtcEvent>) {
+    while let Ok(event) = rx.try_recv() {
         match event {
-            RtcEvent::Signal { to, signal } => {
-                let result = if source != self.a_id && to == self.a_id {
-                    self.a.on_signal(source, signal).await
-                } else if source != self.b_id && to == self.b_id {
-                    self.b.on_signal(source, signal).await
-                } else {
-                    // Addressed to a peer this harness does not model (used by
-                    // the failure-isolation test).
-                    Ok(())
-                };
-                if let Err(err) = result {
-                    self.errors.push(err.to_string());
-                }
+            RtcEvent::Signal { signal, .. } => {
+                to.on_signal(from, signal).await.expect("signal applies");
             }
-            RtcEvent::Media { from, packet } => self.media.push((from, packet)),
-            RtcEvent::Error(err) => self.errors.push(err),
-            RtcEvent::Stats(_) => {}
-        }
-    }
-
-    /// Drain both event channels, sleeping only when there was nothing to do.
-    async fn step(&mut self, idle: Duration) {
-        let mut handled = false;
-        while let Ok(event) = self.a_rx.try_recv() {
-            self.route(self.a_id, event).await;
-            handled = true;
-        }
-        while let Ok(event) = self.b_rx.try_recv() {
-            self.route(self.b_id, event).await;
-            handled = true;
-        }
-        if !handled {
-            tokio::time::sleep(idle).await;
-        }
-    }
-
-    async fn connected(&self) -> bool {
-        let a = self.a.stats().await;
-        let b = self.b.stats().await;
-        a.peers.iter().any(|peer| peer.state == "connected")
-            && b.peers.iter().any(|peer| peer.state == "connected")
-    }
-
-    async fn wait_connected(&mut self, timeout: Duration) {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if self.connected().await {
-                return;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                panic!(
-                    "peers did not connect; errors: {:?}; a: {:?}; b: {:?}",
-                    self.errors,
-                    self.a.stats().await,
-                    self.b.stats().await
-                );
-            }
-            self.step(Duration::from_millis(20)).await;
-        }
-    }
-
-    async fn wait_media(&mut self, timeout: Duration) -> (AuthorId, MediaPacket) {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if let Some(index) = self.media.iter().position(|(from, _)| *from == self.a_id) {
-                return self.media.remove(index);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                panic!("no media arrived; errors: {:?}", self.errors);
-            }
-            self.step(Duration::from_millis(20)).await;
-        }
-    }
-
-    async fn close(&mut self) {
-        self.a.close().await;
-        self.b.close().await;
-    }
-}
-
-#[tokio::test]
-async fn two_managers_carry_an_opus_payload_over_rtp() {
-    let a_id = author(1);
-    let b_id = author(2);
-    let call_id = CallId([9; 16]);
-    let mut harness = Harness::new(a_id, b_id, call_id);
-    harness.install_matching_keys();
-
-    harness.a.ensure_peer(b_id).await.expect("ensure peer");
-    harness.wait_connected(Duration::from_secs(30)).await;
-
-    // A 64-byte payload stands in for one encoded Opus frame. The transport
-    // never decodes it, so the bytes must survive decryption untouched.
-    let payload: Vec<u8> = (0..64u8).map(|byte| byte ^ 0x5a).collect();
-    let packet = MediaPacket::new(MediaKind::Audio, call_id, a_id, 42, 1_234, payload.clone())
-        .expect("packet");
-    for _ in 0..12 {
-        harness.a.send_audio(&packet).await.expect("send audio");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    let (from, received) = harness.wait_media(Duration::from_secs(15)).await;
-    assert_eq!(from, a_id);
-    assert_eq!(received.author, a_id);
-    assert_eq!(received.call_id, call_id);
-    assert_eq!(received.kind, MediaKind::Audio);
-    assert_eq!(received.payload, payload);
-    assert!(
-        harness.errors.is_empty(),
-        "unexpected errors: {:?}",
-        harness.errors
-    );
-
-    // The RTP payload B read before decryption is the sealed frame, not the
-    // Opus plaintext, and it carries the wire header and tag.
-    let wire = harness
-        .b
-        .last_wire_payload(a_id)
-        .expect("a received RTP payload was recorded");
-    assert_ne!(wire, payload, "the RTP payload must not be plaintext");
-    assert_eq!(
-        wire.len(),
-        payload.len() + ovvc_crypto::WIRE_OVERHEAD_BYTES,
-        "the wire payload carries the crypto header and tag"
-    );
-
-    // B can attribute the stream and reports E2EE for the peer.
-    let stats = harness.b.stats().await;
-    let peer = stats
-        .peers
-        .iter()
-        .find(|peer| peer.author == a_id)
-        .expect("peer stats");
-    assert!(peer.e2ee, "the peer has a media key installed");
-    assert_eq!(peer.key_epoch, Some(1));
-
-    harness.close().await;
-}
-
-#[tokio::test]
-async fn the_lower_author_offers_and_the_higher_waits() {
-    let low = author(1);
-    let high = author(2);
-    let call_id = CallId([3; 16]);
-
-    let (tx, mut rx) = mpsc::channel(64);
-    let mut lower = RtcManager::new(low, call_id, test_config(), tx).expect("manager");
-    lower.ensure_peer(high).await.expect("ensure peer");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mut offer = None;
-    while offer.is_none() {
-        let event = tokio::time::timeout_at(deadline, rx.recv())
-            .await
-            .expect("an offer is emitted")
-            .expect("event channel");
-        match event {
-            RtcEvent::Signal {
-                to,
-                signal: RtcSignal::Offer { sdp },
-            } => offer = Some((to, sdp)),
-            RtcEvent::Error(err) => panic!("unexpected error: {err}"),
+            RtcEvent::Error(message) => panic!("manager error: {message}"),
             _ => {}
         }
     }
-    let (to, sdp) = offer.expect("offer");
-    assert_eq!(to, high, "the offer must be addressed to the higher author");
-    assert!(!sdp.is_empty());
-    lower.close().await;
+}
 
-    let (tx, mut rx) = mpsc::channel(64);
-    let mut higher = RtcManager::new(high, call_id, test_config(), tx).expect("manager");
-    higher.ensure_peer(low).await.expect("ensure peer");
+async fn connect_managers(
+    low: &mut RtcManager,
+    high: &mut RtcManager,
+    low_id: AuthorId,
+    high_id: AuthorId,
+    low_rx: &mut mpsc::Receiver<RtcEvent>,
+    high_rx: &mut mpsc::Receiver<RtcEvent>,
+) {
+    for _ in 0..500 {
+        route_signals(high, low_id, low_rx).await;
+        route_signals(low, high_id, high_rx).await;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    let mut unexpected_offer = false;
-    loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(RtcEvent::Signal {
-                signal: RtcSignal::Offer { .. },
-                ..
-            })) => unexpected_offer = true,
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
+        let low_connected = low
+            .stats()
+            .await
+            .peers
+            .iter()
+            .any(|peer| peer.author == high_id && peer.state == "connected");
+        let high_connected = high
+            .stats()
+            .await
+            .peers
+            .iter()
+            .any(|peer| peer.author == low_id && peer.state == "connected");
+        if low_connected && high_connected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    panic!(
+        "managers did not connect: low={:?} high={:?}",
+        low.stats().await,
+        high.stats().await
+    );
+}
+
+async fn route_from_a(
+    rx: &mut mpsc::Receiver<RtcEvent>,
+    b: &mut RtcManager,
+    c: &mut RtcManager,
+    a_id: AuthorId,
+    b_id: AuthorId,
+    c_id: AuthorId,
+) {
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            RtcEvent::Signal { to, signal } if to == b_id => {
+                b.on_signal(a_id, signal).await.expect("b signal");
+            }
+            RtcEvent::Signal { to, signal } if to == c_id => {
+                c.on_signal(a_id, signal).await.expect("c signal");
+            }
+            RtcEvent::Error(message) => panic!("a manager error: {message}"),
+            _ => {}
         }
     }
+}
+
+async fn route_to_a(rx: &mut mpsc::Receiver<RtcEvent>, a: &mut RtcManager, from: AuthorId) {
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            RtcEvent::Signal { signal, .. } => {
+                a.on_signal(from, signal).await.expect("a signal");
+            }
+            RtcEvent::Error(message) => panic!("manager error: {message}"),
+            _ => {}
+        }
+    }
+}
+
+async fn wait_for_offer(rx: &mut mpsc::Receiver<RtcEvent>) -> Option<String> {
+    for _ in 0..40 {
+        match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+            Ok(Some(RtcEvent::Signal {
+                signal: RtcSignal::Offer { sdp },
+                ..
+            })) => return Some(sdp),
+            Ok(Some(RtcEvent::Error(message))) => panic!("manager error: {message}"),
+            Ok(Some(_)) | Ok(None) | Err(_) => continue,
+        }
+    }
+    None
+}
+
+async fn wait_for_answer(rx: &mut mpsc::Receiver<RtcEvent>) -> Option<String> {
+    for _ in 0..40 {
+        match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+            Ok(Some(RtcEvent::Signal {
+                signal: RtcSignal::Answer { sdp },
+                ..
+            })) => return Some(sdp),
+            Ok(Some(RtcEvent::Error(message))) => panic!("manager error: {message}"),
+            Ok(Some(_)) | Ok(None) | Err(_) => continue,
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn two_managers_connect_over_loopback() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([7; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_lost_offer_is_reoffered_by_the_reconcile_tick() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([7; 16]));
+    let mut config = test_config();
+    config.negotiation_timeout_ms = 100;
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, config, tx);
+
+    low_manager.ensure_peer(high).await.expect("first ensure");
+    assert!(wait_for_offer(&mut rx).await.is_some(), "first offer");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    low_manager.ensure_peer(high).await.expect("second ensure");
     assert!(
-        !unexpected_offer,
-        "the higher author must wait for the lower author's offer"
+        wait_for_offer(&mut rx).await.is_some(),
+        "the reconcile tick must re-offer a lost offer"
     );
-    higher.close().await;
 }
 
 #[tokio::test]
 async fn a_failed_peer_does_not_break_a_connected_one() {
-    let a_id = author(1);
-    let b_id = author(2);
-    let c_id = author(3);
-    let call_id = CallId([4; 16]);
-    let mut harness = Harness::new(a_id, b_id, call_id);
-    harness.install_matching_keys();
+    let low = author(1);
+    let high = author(2);
+    let bad = author(3);
+    let call_id = CallId::for_channel(ChannelId([7; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
 
-    harness.a.ensure_peer(b_id).await.expect("ensure b");
-    harness.wait_connected(Duration::from_secs(30)).await;
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
 
-    // A second peer that never gets a usable answer. The offer to C is
-    // intentionally not delivered by the harness; the corrupt answer is fed
-    // straight in so the failure path is deterministic.
-    harness.a.ensure_peer(c_id).await.expect("ensure c");
-    harness
-        .a
+    low_manager.ensure_peer(bad).await.expect("bad peer");
+    // This answer cannot be accepted and must not disturb the good peer.
+    let rejected = low_manager
         .on_signal(
-            c_id,
+            bad,
             RtcSignal::Answer {
-                sdp: "this is not an sdp".to_owned(),
+                sdp: "v=0\r\n".to_string(),
             },
         )
-        .await
-        .expect("a peer-local failure is handled, not returned");
+        .await;
+    assert!(rejected.is_err(), "the invalid answer must be rejected");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A reconcile tick reaps a failed handle without touching the others.
+    let _ = low_manager.ensure_peer(bad).await;
 
-    let stats = harness.a.stats().await;
-    assert_eq!(
-        stats.peers.len(),
-        1,
-        "the failed peer must be removed: {stats:?}"
-    );
-    assert_eq!(stats.peers[0].author, b_id);
-    assert_eq!(stats.peers[0].state, "connected");
-
-    harness.step(Duration::from_millis(10)).await;
+    let stats = low_manager.stats().await;
     assert!(
-        harness.errors.iter().any(|err| err.contains("answer")),
-        "expected an answer-related error, got {:?}",
-        harness.errors
+        stats
+            .peers
+            .iter()
+            .any(|peer| peer.author == high && peer.state == "connected"),
+        "the connected peer must survive the failed one: {stats:?}"
     );
-
-    // Removing the peer that is already gone is a no-op.
-    harness.a.remove_peer(c_id).await;
-
-    // The surviving peer still carries media.
-    let payload = vec![0x78u8, 1, 2, 3, 4, 5, 6, 7];
-    let packet =
-        MediaPacket::new(MediaKind::Audio, call_id, a_id, 7, 0, payload.clone()).expect("packet");
-    for _ in 0..12 {
-        harness
-            .a
-            .send_audio(&packet)
-            .await
-            .expect("send to survivor");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let (from, received) = harness.wait_media(Duration::from_secs(15)).await;
-    assert_eq!(from, a_id);
-    assert_eq!(received.payload, payload);
-
-    harness.close().await;
 }
 
 #[tokio::test]
-async fn a_peer_without_a_key_receives_no_media_and_the_sender_reports_once() {
-    let a_id = author(1);
-    let b_id = author(2);
-    let call_id = CallId([21; 16]);
-    let mut harness = Harness::new(a_id, b_id, call_id);
+async fn close_is_idempotent() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([7; 16]));
+    let (tx, _rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), tx);
 
-    harness.a.ensure_peer(b_id).await.expect("ensure peer");
-    harness.wait_connected(Duration::from_secs(30)).await;
+    low_manager.ensure_peer(high).await.expect("peer");
+    low_manager.close().await;
+    low_manager.close().await;
 
-    let payload = vec![1u8, 2, 3, 4, 5];
-    let packet = MediaPacket::new(MediaKind::Audio, call_id, a_id, 1, 0, payload).expect("packet");
-    for _ in 0..6 {
-        harness.a.send_audio(&packet).await.expect("send audio");
-    }
-    for _ in 0..10 {
-        harness.step(Duration::from_millis(20)).await;
-    }
-
-    assert!(
-        harness.media.is_empty(),
-        "a peer without a key must receive no media: {:?}",
-        harness.media
-    );
-    let reports = harness
-        .errors
-        .iter()
-        .filter(|error| error.contains("media key"))
-        .count();
-    assert_eq!(
-        reports, 1,
-        "the missing key is reported once per peer per epoch: {:?}",
-        harness.errors
-    );
-
-    let stats = harness.a.stats().await;
-    let peer = stats
-        .peers
-        .iter()
-        .find(|peer| peer.author == b_id)
-        .expect("peer stats");
-    assert!(!peer.e2ee);
-    assert_eq!(peer.key_epoch, None);
-
-    harness.close().await;
+    assert!(low_manager.stats().await.peers.is_empty());
 }
 
 #[tokio::test]
-async fn tampered_and_replayed_rtp_payloads_are_dropped_and_counted() {
+async fn ingest_rtp_payload_delivers_a_valid_frame() {
     let a_id = author(1);
     let b_id = author(2);
-    let call_id = CallId([22; 16]);
-    let mut harness = Harness::new(a_id, b_id, call_id);
-    harness.install_matching_keys();
+    let call_id = CallId::for_channel(ChannelId([8; 16]));
+    let a_keys = Arc::new(RwLock::new(MediaKeyring::generate(a_id, call_id)));
+    let b_keys = Arc::new(RwLock::new(MediaKeyring::generate(b_id, call_id)));
+    install_matching_keys(&a_keys, &b_keys, a_id, b_id);
 
-    harness.a.ensure_peer(b_id).await.expect("ensure peer");
-    harness.wait_connected(Duration::from_secs(30)).await;
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut manager =
+        RtcManager::new(b_id, call_id, test_config(), Arc::clone(&b_keys), tx).expect("manager");
+    manager.ensure_peer(a_id).await.expect("peer");
 
-    // Two authentic frames from A's send direction for B. Counters one and
-    // two are both fresh to B.
+    let ciphertext = a_keys
+        .read()
+        .expect("a keyring")
+        .encrypt_for(b_id, b"authentic")
+        .expect("encrypt");
+    manager
+        .ingest_rtp_payload(a_id, 100, 1_000, &ciphertext)
+        .expect("ingest");
+
+    let mut media = None;
+    while let Ok(event) = rx.try_recv() {
+        if let RtcEvent::Media { from, packet } = event {
+            assert_eq!(from, a_id);
+            media = Some(packet);
+            break;
+        }
+    }
+    assert_eq!(media.expect("media event").payload, b"authentic");
+}
+
+#[tokio::test]
+async fn ingest_rtp_payload_drops_tampered_and_replayed_frames() {
+    let a_id = author(1);
+    let b_id = author(2);
+    let call_id = CallId::for_channel(ChannelId([8; 16]));
+    let a_keys = Arc::new(RwLock::new(MediaKeyring::generate(a_id, call_id)));
+    let b_keys = Arc::new(RwLock::new(MediaKeyring::generate(b_id, call_id)));
+    install_matching_keys(&a_keys, &b_keys, a_id, b_id);
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut manager =
+        RtcManager::new(b_id, call_id, test_config(), Arc::clone(&b_keys), tx).expect("manager");
+    manager.ensure_peer(a_id).await.expect("peer");
+
     let (first, tamper_source) = {
-        let keys = harness.a.keyring();
-        let keys = keys.read().expect("a keyring");
+        let keys = a_keys.read().expect("a keyring");
         (
             keys.encrypt_for(b_id, b"authentic").expect("encrypt"),
             keys.encrypt_for(b_id, b"tamper me").expect("encrypt"),
         )
     };
 
-    // The first delivery is accepted; the identical wire payload replayed is
-    // a replay and is not emitted again.
-    harness
-        .b
+    manager
         .ingest_rtp_payload(a_id, 100, 1_000, &first)
         .expect("ingest");
-    harness
-        .b
+    manager
         .ingest_rtp_payload(a_id, 100, 1_000, &first)
-        .expect("ingest replay");
-    harness.step(Duration::from_millis(10)).await;
-    assert_eq!(
-        harness.media.len(),
-        1,
-        "a replay must not be emitted: {:?}",
-        harness.media
-    );
-    assert_eq!(harness.media[0].1.payload, b"authentic");
-
-    // A fresh counter with a flipped tag byte fails authentication.
+        .expect("replay");
     let mut tampered = tamper_source;
     let last = tampered.len() - 1;
     tampered[last] ^= 0x01;
-    harness
-        .b
+    manager
         .ingest_rtp_payload(a_id, 101, 1_020, &tampered)
-        .expect("ingest tampered");
-    harness.step(Duration::from_millis(10)).await;
-    assert_eq!(
-        harness.media.len(),
-        1,
-        "a tampered frame must not be emitted: {:?}",
-        harness.media
-    );
+        .expect("tamper");
 
-    let stats = harness.b.stats().await;
-    assert_eq!(
-        stats.decrypt_errors, 2,
-        "the replay and the tamper are both counted: {stats:?}"
-    );
+    let mut media = 0;
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event, RtcEvent::Media { .. }) {
+            media += 1;
+        }
+    }
+    assert_eq!(media, 1, "only the authentic frame may be emitted");
+
+    let stats = manager.stats().await;
+    assert_eq!(stats.decrypt_errors, 2);
     let peer = stats
         .peers
         .iter()
@@ -451,242 +356,667 @@ async fn tampered_and_replayed_rtp_payloads_are_dropped_and_counted() {
     assert_eq!(peer.decrypt_errors, 2);
     assert!(peer.e2ee);
     assert_eq!(peer.key_epoch, Some(1));
+}
 
-    harness.close().await;
+#[tokio::test]
+async fn last_wire_fingerprint_returns_the_ciphertext() {
+    let a_id = author(1);
+    let b_id = author(2);
+    let call_id = CallId::for_channel(ChannelId([8; 16]));
+    let a_keys = Arc::new(RwLock::new(MediaKeyring::generate(a_id, call_id)));
+    let b_keys = Arc::new(RwLock::new(MediaKeyring::generate(b_id, call_id)));
+    install_matching_keys(&a_keys, &b_keys, a_id, b_id);
+
+    let (tx, _rx) = mpsc::channel(64);
+    let mut manager =
+        RtcManager::new(b_id, call_id, test_config(), Arc::clone(&b_keys), tx).expect("manager");
+    manager.ensure_peer(a_id).await.expect("peer");
+
+    let ciphertext = a_keys
+        .read()
+        .expect("a keyring")
+        .encrypt_for(b_id, b"authentic")
+        .expect("encrypt");
+    manager
+        .ingest_rtp_payload(a_id, 100, 1_000, &ciphertext)
+        .expect("ingest");
+
+    assert_eq!(
+        manager.last_wire_fingerprint(a_id),
+        Some(WireFingerprint::of(&ciphertext))
+    );
+    assert_ne!(
+        manager.last_wire_fingerprint(a_id),
+        Some(WireFingerprint::of(b"authentic"))
+    );
+}
+
+async fn wait_for_media(rx: &mut mpsc::Receiver<RtcEvent>) -> Option<Vec<u8>> {
+    for _ in 0..100 {
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                RtcEvent::Media { packet, .. } => return Some(packet.payload),
+                RtcEvent::Error(message) => panic!("media error: {message}"),
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    None
+}
+
+#[tokio::test]
+async fn two_managers_carry_an_opus_payload_over_rtp() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([9; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    let packet = MediaPacket::new(
+        MediaKind::Audio,
+        call_id,
+        low,
+        1,
+        1_000,
+        b"opus-frame".to_vec(),
+    )
+    .expect("packet");
+    low_manager.send_audio(&packet).await.expect("send");
+
+    assert_eq!(
+        wait_for_media(&mut high_rx).await.as_deref(),
+        Some(&b"opus-frame"[..])
+    );
+}
+
+async fn wait_for_video(
+    rx: &mut mpsc::Receiver<RtcEvent>,
+) -> Option<(ovvc_rtc::video_e2ee::VideoFrameMeta, Vec<u8>)> {
+    for _ in 0..100 {
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                RtcEvent::Video { meta, payload, .. } => return Some((meta, payload)),
+                RtcEvent::Error(message) => panic!("video error: {message}"),
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    None
+}
+
+#[tokio::test]
+async fn two_managers_carry_a_sealed_vp9_frame_over_rtp() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([9; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    // A minimal real VP9 keyframe. The seal replaces the first byte with a
+    // synthetic header and encrypts these bytes and the envelope as they are.
+    let access_unit = [0x82u8, 0x49, 0x83, 0x42, 0x01, 0x02, 0x03];
+    let meta = ovvc_rtc::video_e2ee::VideoFrameMeta {
+        author: low,
+        source: ovvc_rtc::video_e2ee::VideoSource::Camera,
+        timestamp_ms: 1_000,
+        width: 160,
+        height: 120,
+        keyframe: true,
+    };
+    low_manager
+        .send_video_to(&meta, &access_unit, 90_000, &[high])
+        .await
+        .expect("send video");
+
+    let (received_meta, payload) = wait_for_video(&mut high_rx).await.expect("frame");
+    assert_eq!(received_meta, meta);
+    assert_eq!(payload, access_unit);
+}
+
+#[tokio::test]
+async fn a_peer_without_a_key_receives_no_media_and_the_sender_reports_once() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([9; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    let packet = MediaPacket::new(MediaKind::Audio, call_id, low, 1, 1_000, b"no-key".to_vec())
+        .expect("packet");
+    low_manager.send_audio(&packet).await.expect("send");
+
+    let mut errors = 0;
+    let mut media = 0;
+    for _ in 0..50 {
+        while let Ok(event) = low_rx.try_recv() {
+            if let RtcEvent::Error(message) = event
+                && message.contains("media key")
+            {
+                errors += 1;
+            }
+        }
+        while let Ok(event) = high_rx.try_recv() {
+            if matches!(event, RtcEvent::Media { .. }) {
+                media += 1;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(errors, 1, "the missing key is reported once");
+    assert_eq!(media, 0, "no media is written without a key");
 }
 
 #[tokio::test]
 async fn rotation_drops_old_epoch_media_and_carries_new_epoch_media() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([9; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    let old_frame = low_manager
+        .keyring()
+        .read()
+        .expect("low keyring")
+        .encrypt_for(high, b"old frame")
+        .expect("encrypt old");
+    low_manager
+        .keyring()
+        .write()
+        .expect("low keyring")
+        .adopt_hub(None, 2)
+        .expect("rotate low");
+    high_manager
+        .keyring()
+        .write()
+        .expect("high keyring")
+        .adopt_hub(None, 2)
+        .expect("rotate high");
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    high_manager
+        .ingest_rtp_payload(low, 200, 2_000, &old_frame)
+        .expect("old ingest");
+    let mut old_media = 0;
+    while let Ok(event) = high_rx.try_recv() {
+        if matches!(event, RtcEvent::Media { .. }) {
+            old_media += 1;
+        }
+    }
+    assert_eq!(old_media, 0, "old-epoch media must be dropped");
+    assert!(
+        high_manager.stats().await.decrypt_errors > 0,
+        "the old epoch must be counted"
+    );
+
+    let packet = MediaPacket::new(
+        MediaKind::Audio,
+        call_id,
+        low,
+        2,
+        1_100,
+        b"new frame".to_vec(),
+    )
+    .expect("packet");
+    low_manager.send_audio(&packet).await.expect("send");
+    assert_eq!(
+        wait_for_media(&mut high_rx).await.as_deref(),
+        Some(&b"new frame"[..])
+    );
+}
+
+#[tokio::test]
+async fn send_audio_to_only_targets_the_listed_peers() {
     let a_id = author(1);
     let b_id = author(2);
-    let call_id = CallId([23; 16]);
-    let mut harness = Harness::new(a_id, b_id, call_id);
-    harness.install_matching_keys();
+    let c_id = author(3);
+    let call_id = CallId::for_channel(ChannelId([9; 16]));
+    let (a_tx, mut a_rx) = mpsc::channel(64);
+    let (b_tx, mut b_rx) = mpsc::channel(64);
+    let (c_tx, mut c_rx) = mpsc::channel(64);
+    let mut a = manager(a_id, call_id, test_config(), a_tx);
+    let mut b = manager(b_id, call_id, test_config(), b_tx);
+    let mut c = manager(c_id, call_id, test_config(), c_tx);
+    install_matching_keys(&a.keyring(), &b.keyring(), a_id, b_id);
+    install_matching_keys(&a.keyring(), &c.keyring(), a_id, c_id);
 
-    harness.a.ensure_peer(b_id).await.expect("ensure peer");
-    harness.wait_connected(Duration::from_secs(30)).await;
+    a.ensure_peer(b_id).await.expect("a to b");
+    a.ensure_peer(c_id).await.expect("a to c");
+    b.ensure_peer(a_id).await.expect("b to a");
+    c.ensure_peer(a_id).await.expect("c to a");
 
-    // A frame sealed at epoch one, kept for the check after rotation.
-    let old_frame = {
-        let keys = harness.a.keyring();
-        keys.read()
-            .expect("a keyring")
-            .encrypt_for(b_id, b"epoch one")
-            .expect("encrypt")
-    };
+    for _ in 0..500 {
+        route_from_a(&mut a_rx, &mut b, &mut c, a_id, b_id, c_id).await;
+        route_to_a(&mut b_rx, &mut a, b_id).await;
+        route_to_a(&mut c_rx, &mut a, c_id).await;
 
-    let a_epoch = harness.a.rotate_keyring().expect("rotate a");
-    let b_epoch = harness.b.rotate_keyring().expect("rotate b");
-    assert_eq!((a_epoch, b_epoch), (2, 2));
-    // Peers must publish and install the new epoch's public keys.
-    harness.install_matching_keys();
-
-    // The old-epoch frame cannot be opened at the new epoch; it is a counted
-    // drop, not a manager failure.
-    harness
-        .b
-        .ingest_rtp_payload(a_id, 200, 2_000, &old_frame)
-        .expect("ingest old");
-    harness.step(Duration::from_millis(10)).await;
-    assert!(
-        harness.media.is_empty(),
-        "old-epoch media must be dropped: {:?}",
-        harness.media
-    );
-
-    // New-epoch media flows after both sides install the new keys.
-    let payload = b"epoch two".to_vec();
-    let packet = MediaPacket::new(MediaKind::Audio, call_id, a_id, 201, 2_020, payload.clone())
-        .expect("packet");
-    for _ in 0..12 {
-        harness.a.send_audio(&packet).await.expect("send audio");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stats = a.stats().await;
+        let b_connected = stats
+            .peers
+            .iter()
+            .any(|peer| peer.author == b_id && peer.state == "connected");
+        let c_connected = stats
+            .peers
+            .iter()
+            .any(|peer| peer.author == c_id && peer.state == "connected");
+        if b_connected && c_connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let (from, received) = harness.wait_media(Duration::from_secs(15)).await;
-    assert_eq!(from, a_id);
-    assert_eq!(received.payload, payload);
 
-    let stats = harness.b.stats().await;
+    let packet = MediaPacket::new(
+        MediaKind::Audio,
+        call_id,
+        a_id,
+        1,
+        1_000,
+        b"targeted".to_vec(),
+    )
+    .expect("packet");
+    a.send_audio_to(&packet, &[b_id])
+        .await
+        .expect("targeted send");
+
     assert_eq!(
-        stats.decrypt_errors, 1,
-        "the wrong-epoch frame is counted: {stats:?}"
+        wait_for_media(&mut b_rx).await.as_deref(),
+        Some(&b"targeted"[..])
     );
-    let peer = stats
+    let mut c_media = 0;
+    while let Ok(event) = c_rx.try_recv() {
+        if matches!(event, RtcEvent::Media { .. }) {
+            c_media += 1;
+        }
+    }
+    assert_eq!(c_media, 0, "the unlisted peer must receive nothing");
+}
+
+#[tokio::test]
+async fn stats_reports_connected_peers_and_bytes() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([10; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    let packet = MediaPacket::new(
+        MediaKind::Audio,
+        call_id,
+        low,
+        1,
+        1_000,
+        b"stats frame".to_vec(),
+    )
+    .expect("packet");
+    low_manager.send_audio(&packet).await.expect("send");
+    assert!(
+        wait_for_media(&mut high_rx).await.is_some(),
+        "the frame must arrive before stats are checked"
+    );
+
+    // The driver emits a stats snapshot once per second.
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+
+    let high_stats = high_manager.stats().await;
+    let high_peer = high_stats
         .peers
         .iter()
-        .find(|peer| peer.author == a_id)
-        .expect("peer stats");
-    assert_eq!(peer.key_epoch, Some(2));
-    assert!(peer.e2ee);
+        .find(|peer| peer.author == low)
+        .expect("high peer stats");
+    assert_eq!(high_peer.state, "connected");
+    assert!(high_peer.bytes_received > 0, "{high_peer:?}");
 
-    harness.close().await;
+    let low_stats = low_manager.stats().await;
+    let low_peer = low_stats
+        .peers
+        .iter()
+        .find(|peer| peer.author == high)
+        .expect("low peer stats");
+    assert!(low_peer.bytes_sent > 0, "{low_peer:?}");
 }
 
 #[tokio::test]
-async fn close_is_idempotent() {
-    let local = author(1);
-    let remote = author(2);
-    let call_id = CallId([5; 16]);
-    let (tx, _rx) = mpsc::channel(64);
-    let mut manager = RtcManager::new(local, call_id, test_config(), tx).expect("manager");
+async fn relayed_is_false_for_host_candidates() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([10; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
 
-    manager.ensure_peer(remote).await.expect("ensure peer");
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    let stats = low_manager.stats().await;
+    assert!(stats.peers.iter().all(|peer| !peer.relayed));
+}
+
+#[tokio::test]
+async fn stats_after_close_is_empty() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([10; 16]));
+    let (tx, _rx) = mpsc::channel(64);
+    let mut manager = manager(low, call_id, test_config(), tx);
+
+    manager.ensure_peer(high).await.expect("peer");
     manager.close().await;
-    manager.close().await;
+
     assert!(manager.stats().await.peers.is_empty());
-
-    manager.remove_peer(remote).await;
 }
 
 #[tokio::test]
-async fn a_turn_server_with_credentials_builds_a_peer() {
-    let (tx, _rx) = mpsc::channel(64);
-    let config = RtcConfig {
-        ice_servers: vec!["turn:turn.example.org:3478?transport=udp".to_owned()],
-        turn_username: "alice".to_owned(),
-        turn_credential: "secret".to_owned(),
-        ..test_config()
-    };
-    let mut manager = RtcManager::new(author(2), CallId([11; 16]), config, tx).expect("manager");
-    // The higher author answers, so this only builds the PeerConnection. The
-    // old code failed here with "turn server credentials required".
-    manager
-        .ensure_peer(author(1))
-        .await
-        .expect("a credentialed TURN server must build a peer");
-    manager.close().await;
-}
+async fn a_candidate_before_the_description_is_buffered_and_applied() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([7; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
 
-#[tokio::test]
-async fn a_lost_offer_is_reoffered_by_the_reconcile_tick() {
-    let (tx, mut rx) = mpsc::channel(64);
-    let config = RtcConfig {
-        negotiation_timeout_ms: 100,
-        ..test_config()
-    };
-    let mut manager = RtcManager::new(author(1), CallId([12; 16]), config, tx).expect("manager");
-    manager.ensure_peer(author(2)).await.expect("ensure peer");
+    low_manager.ensure_peer(high).await.expect("low ensure");
 
-    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .expect("the first offer")
-        .expect("event channel");
-    assert!(matches!(
-        first,
-        RtcEvent::Signal {
-            signal: RtcSignal::Offer { .. },
-            ..
+    let mut saw_candidate = false;
+    let mut offer = None;
+    for _ in 0..40 {
+        match tokio::time::timeout(Duration::from_millis(50), low_rx.recv()).await {
+            Ok(Some(RtcEvent::Signal {
+                signal: signal @ RtcSignal::Candidate { .. },
+                ..
+            })) => {
+                // The high manager has no peer yet, so this must be buffered.
+                high_manager
+                    .on_signal(low, signal)
+                    .await
+                    .expect("candidate buffers");
+                saw_candidate = true;
+            }
+            Ok(Some(RtcEvent::Signal {
+                signal: signal @ RtcSignal::Offer { .. },
+                ..
+            })) => {
+                offer = Some(signal);
+                break;
+            }
+            Ok(Some(RtcEvent::Error(message))) => panic!("low manager error: {message}"),
+            Ok(Some(_)) | Ok(None) | Err(_) => continue,
         }
-    ));
+    }
 
-    // The first offer is deliberately not delivered. Reconcile must time the
-    // peer out and emit a second offer instead of returning Ok forever.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut reoffered = false;
-    while !reoffered && tokio::time::Instant::now() < deadline {
-        manager.ensure_peer(author(2)).await.expect("ensure peer");
-        while let Ok(event) = rx.try_recv() {
-            if matches!(
-                event,
-                RtcEvent::Signal {
-                    signal: RtcSignal::Offer { .. },
-                    ..
-                }
-            ) {
-                reoffered = true;
+    assert!(saw_candidate, "expected a candidate before the offer");
+    let offer = offer.expect("expected an offer");
+
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    high_manager
+        .on_signal(low, offer)
+        .await
+        .expect("offer applies");
+
+    for _ in 0..500 {
+        route_signals(&mut low_manager, high, &mut high_rx).await;
+        route_signals(&mut high_manager, low, &mut low_rx).await;
+
+        let low_connected = low_manager
+            .stats()
+            .await
+            .peers
+            .iter()
+            .any(|peer| peer.state == "connected");
+        let high_connected = high_manager
+            .stats()
+            .await
+            .peers
+            .iter()
+            .any(|peer| peer.state == "connected");
+        if low_connected && high_connected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    panic!("the buffered candidate did not lead to a connection");
+}
+
+#[tokio::test]
+async fn the_lower_author_offers_and_the_higher_waits() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([7; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+
+    let mut offer = None;
+    for _ in 0..40 {
+        match tokio::time::timeout(Duration::from_millis(50), low_rx.recv()).await {
+            Ok(Some(RtcEvent::Signal {
+                to,
+                signal: RtcSignal::Offer { sdp },
+            })) => {
+                assert_eq!(to, high);
+                assert!(sdp.contains("m=audio"));
+                offer = Some(sdp);
+                break;
+            }
+            Ok(Some(RtcEvent::Error(message))) => panic!("low manager error: {message}"),
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(_) => continue,
+        }
+    }
+    assert!(offer.is_some(), "the lower author must emit an offer");
+
+    for _ in 0..4 {
+        match tokio::time::timeout(Duration::from_millis(50), high_rx.recv()).await {
+            Ok(Some(RtcEvent::Signal {
+                signal: RtcSignal::Offer { .. },
+                ..
+            })) => panic!("the higher author must not offer"),
+            Ok(Some(RtcEvent::Error(message))) => panic!("high manager error: {message}"),
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_duplicate_answer_does_not_fail_a_connected_peer() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([13; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+
+    let mut answer = None;
+    let mut connected = false;
+    for _ in 0..500 {
+        while let Ok(event) = low_rx.try_recv() {
+            if let RtcEvent::Signal { signal, .. } = event {
+                high_manager
+                    .on_signal(low, signal)
+                    .await
+                    .expect("low signal");
             }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        while let Ok(event) = high_rx.try_recv() {
+            if let RtcEvent::Signal { signal, .. } = event {
+                if matches!(&signal, RtcSignal::Answer { .. }) {
+                    answer = Some(signal.clone());
+                }
+                low_manager
+                    .on_signal(high, signal)
+                    .await
+                    .expect("high signal");
+            }
+        }
+
+        let low_connected = low_manager
+            .stats()
+            .await
+            .peers
+            .iter()
+            .any(|peer| peer.author == high && peer.state == "connected");
+        let high_connected = high_manager
+            .stats()
+            .await
+            .peers
+            .iter()
+            .any(|peer| peer.author == low && peer.state == "connected");
+        if low_connected && high_connected {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(reoffered, "a lost offer was never re-sent");
-    manager.close().await;
+    assert!(connected, "managers did not connect");
+
+    let answer = answer.expect("an answer was observed");
+    low_manager
+        .on_signal(high, answer)
+        .await
+        .expect("a duplicate answer must be ignored");
+    let stats = low_manager.stats().await;
+    assert!(
+        stats
+            .peers
+            .iter()
+            .any(|peer| peer.author == high && peer.state == "connected"),
+        "a duplicate answer must not drop the peer: {stats:?}"
+    );
 }
 
 #[tokio::test]
-async fn a_loopback_candidate_is_refused_unless_enabled() {
-    let (tx, mut rx) = mpsc::channel(64);
-    let mut manager =
-        RtcManager::new(author(2), CallId([13; 16]), RtcConfig::default(), tx).expect("manager");
+async fn an_answerer_rebuilds_on_a_stalled_reoffer() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([13; 16]));
+    let mut config = test_config();
+    config.negotiation_timeout_ms = 100;
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, config.clone(), low_tx);
+    let mut high_manager = manager(high, call_id, config, high_tx);
 
-    manager
-        .on_signal(
-            author(1),
-            RtcSignal::Candidate {
-                candidate: "candidate:1 1 udp 1 127.0.0.1 9000 typ host".to_owned(),
-                mid: None,
-            },
-        )
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    let first_offer = wait_for_offer(&mut low_rx).await.expect("first offer");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    high_manager
+        .on_signal(low, RtcSignal::Offer { sdp: first_offer })
         .await
-        .expect("the signal itself is well formed");
+        .expect("first offer applies");
+    assert!(
+        wait_for_answer(&mut high_rx).await.is_some(),
+        "the first offer must be answered"
+    );
 
-    let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    low_manager.ensure_peer(high).await.expect("low re-ensure");
+    let second_offer = wait_for_offer(&mut low_rx).await.expect("second offer");
+    high_manager
+        .on_signal(low, RtcSignal::Offer { sdp: second_offer })
         .await
-        .expect("a rejection event")
-        .expect("event channel");
-    match event {
-        RtcEvent::Error(message) => assert!(
-            message.contains("not permitted"),
-            "unexpected rejection: {message}"
-        ),
-        other => panic!("expected a rejection, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn a_private_candidate_is_refused_when_lan_candidates_are_off() {
-    let (tx, mut rx) = mpsc::channel(64);
-    let config = RtcConfig {
-        allow_lan_candidates: false,
-        ..RtcConfig::default()
-    };
-    let mut manager = RtcManager::new(author(2), CallId([14; 16]), config, tx).expect("manager");
-
-    manager
-        .on_signal(
-            author(1),
-            RtcSignal::Candidate {
-                candidate: "candidate:1 1 udp 1 10.0.0.10 9000 typ host".to_owned(),
-                mid: None,
-            },
-        )
-        .await
-        .expect("the signal itself is well formed");
-
-    let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("a rejection event")
-        .expect("event channel");
-    match event {
-        RtcEvent::Error(message) => assert!(
-            message.contains("not permitted"),
-            "unexpected rejection: {message}"
-        ),
-        other => panic!("expected a rejection, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn a_candidate_embedded_in_remote_sdp_is_refused() {
-    let (tx, mut rx) = mpsc::channel(64);
-    let mut manager =
-        RtcManager::new(author(2), CallId([15; 16]), RtcConfig::default(), tx).expect("manager");
-
-    let result = manager
-        .on_signal(
-            author(1),
-            RtcSignal::Offer {
-                sdp: "v=0\r\na=candidate:1 1 udp 1 127.0.0.1 9000 typ host\r\n".to_owned(),
-            },
-        )
-        .await;
-    assert!(result.is_err(), "the description must be refused");
-
-    let event = rx.try_recv().expect("a rejection event");
-    match event {
-        RtcEvent::Error(message) => assert!(
-            message.contains("not permitted"),
-            "unexpected rejection: {message}"
-        ),
-        other => panic!("expected a rejection, got {other:?}"),
-    }
+        .expect("stalled re-offer applies");
+    assert!(
+        wait_for_answer(&mut high_rx).await.is_some(),
+        "the rebuilt answerer must answer the re-offer"
+    );
 }

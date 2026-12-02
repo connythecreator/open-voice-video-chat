@@ -14,17 +14,19 @@
 
 #![cfg(feature = "ui")]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use egui::{Context, RawInput, Rect, pos2, vec2};
+use egui_kittest::kittest::Queryable;
 use ovvc_control::{CallTopology, PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelKind, ChannelMeta, DirectConversation, EventBody, EventId,
-    EventKind, GuildId, GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
+    Attachment, AttachmentId, ChannelId, ChannelKind, ChannelMeta, DirectConversation, EventBody,
+    EventId, EventKind, GuildId, GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
 };
 use ovvc_gui::state::{
-    Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardCommune,
-    WizardStep,
+    Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardStep,
 };
 use ovvc_ipc::{ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit, VoiceAudioStats};
 use ovvc_media::{CallId, ProfileSet, VoiceMember};
@@ -91,6 +93,19 @@ fn channel(id: ChannelId, name: &str) -> ChannelMeta {
     }
 }
 
+fn channel_view(id: ChannelId, name: &str) -> ovvc_core::ChannelView {
+    let meta = channel(id, name);
+    ovvc_core::ChannelView {
+        id: meta.id,
+        guild_id: meta.guild_id,
+        name: meta.name,
+        created_by: meta.created_by,
+        created_at: meta.created_at,
+        kind: ovvc_core::ChannelKind::Text,
+        parent: None,
+    }
+}
+
 fn member(identity: &Identity, name: &str) -> MemberInfo {
     MemberInfo {
         guild_id: GUILD,
@@ -111,6 +126,7 @@ fn profile(identity: &Identity, name: &str) -> MemberProfile {
             "https://example.com/~ada".to_string(),
             "https://example.com/notes".to_string(),
         ],
+        avatar: None,
         joined_at: 1_700_000_000,
         updated_at: 1_700_000_100,
         message_count: 42,
@@ -139,11 +155,14 @@ fn with_guilds() -> AppState {
 fn populated_state() -> AppState {
     let mut state = with_guilds();
     state.apply_reply(
-        RequestTag::Channels(GUILD),
-        Ok(Reply::Channels(vec![
-            channel(GENERAL, "general"),
-            channel(OFFTOPIC, "off-topic"),
-        ])),
+        RequestTag::ChannelTree(GUILD),
+        Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+            categories: Vec::new(),
+            channels: vec![
+                channel_view(GENERAL, "general"),
+                channel_view(OFFTOPIC, "off-topic"),
+            ],
+        })),
     );
     state.apply_reply(
         RequestTag::Members(GUILD),
@@ -199,11 +218,15 @@ fn populated_state() -> AppState {
         },
     );
     state.apply_reply(
-        RequestTag::History {
+        RequestTag::HistoryBefore {
             guild_id: GUILD,
             channel_id: GENERAL,
+            cursor: None,
         },
-        Ok(Reply::Events(vec![first, second, third_message, reaction])),
+        Ok(Reply::HistoryPage(ovvc_core::EventPage {
+            events: vec![first, second, third_message, reaction],
+            more: false,
+        })),
     );
 
     state.apply_event(DaemonEvent::Event {
@@ -242,6 +265,7 @@ fn populated_state() -> AppState {
                 connected: true,
                 addresses: vec!["/ip4/198.51.100.2/udp/4001/quic-v1".to_string()],
             }],
+            nat: None,
         })),
     );
     state.composer = "a draft message".to_string();
@@ -432,11 +456,11 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
     harness.run();
     let texts = visible_texts(&harness);
     assert!(
-        texts.iter().any(|text| text.contains("media: star")),
+        texts.iter().any(|text| text.contains("media star")),
         "the panel should name the star media path: {texts:?}"
     );
     assert!(
-        texts.iter().any(|text| text.contains("keys: leaf->hub")),
+        texts.iter().any(|text| text.contains("keys leaf->hub")),
         "the panel should name the star key rule: {texts:?}"
     );
     assert!(
@@ -521,6 +545,32 @@ fn harness_with(state: AppState, size: [f32; 2]) -> egui_kittest::Harness<'stati
         )
 }
 
+/// A harness that keeps the intents the UI emits, for tests that check the
+/// action rather than a state write the application now owns.
+fn harness_collecting(
+    state: AppState,
+    size: [f32; 2],
+) -> (
+    egui_kittest::Harness<'static, AppState>,
+    Rc<RefCell<Vec<Action>>>,
+) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&actions);
+    let harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(size[0], size[1]))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .build_ui_state(
+            move |ui, state| {
+                let mut emitted = Vec::new();
+                ovvc_gui::ui::draw(ui, state, &mut emitted);
+                sink.borrow_mut().append(&mut emitted);
+            },
+            state,
+        );
+    (harness, actions)
+}
+
 /// Every AccessKit label and value in the frame, the same text an assistive
 /// technology reads and the fuzz harness asserts on.
 fn visible_texts(harness: &egui_kittest::Harness<'_, AppState>) -> Vec<String> {
@@ -577,14 +627,14 @@ fn the_global_detail_slider_changes_the_level() {
     let mut state = populated_state();
     state.screen = ScreenView::Settings;
     state.settings_tab = SettingsTab::User;
-    let mut harness = harness_with(state, [1180.0, 760.0]);
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
     harness.run();
 
     let rect = harness
         .query_by_label("detail level slider")
         .expect("the detail slider should be in the accessibility tree")
         .rect();
-    // The slider is global. Clicking the right end selects expert.
+    // The slider is global. Clicking the right end asks for expert.
     let pos = egui::pos2(rect.right() - 3.0, rect.center().y);
     let events = harness.input_mut();
     events.events.push(egui::Event::PointerMoved(pos));
@@ -601,7 +651,15 @@ fn the_global_detail_slider_changes_the_level() {
         modifiers: egui::Modifiers::default(),
     });
     harness.run();
-    assert_eq!(harness.state().detail_level, DetailLevel::Expert);
+    assert!(
+        actions
+            .borrow()
+            .contains(&Action::SetDetailLevel(DetailLevel::Expert)),
+        "the slider must emit the level change: {:?}",
+        actions.borrow()
+    );
+    // The application owns the write; the render pass must not change it.
+    assert_eq!(harness.state().detail_level, DetailLevel::Simple);
 }
 
 #[test]
@@ -656,7 +714,7 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
 
     assert!(
         harness
-            .query_by_label("[ next ]")
+            .query_by_label("[>] next")
             .expect("the next action should be present")
             .accesskit_node()
             .is_disabled(),
@@ -667,7 +725,7 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
     harness.run();
     assert!(
         !harness
-            .query_by_label("[ next ]")
+            .query_by_label("[>] next")
             .expect("the next action should be present")
             .accesskit_node()
             .is_disabled(),
@@ -689,88 +747,83 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
 }
 
 #[test]
-fn setup_creates_or_joins_a_commune_without_the_cli() {
+fn setup_requires_an_identity_and_a_theme_and_leaves_the_commune_to_the_empty_state() {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     let mut state = populated_state();
-    state.wizard_step = Some(WizardStep::Commune);
-    state.wizard_name = "Conleth".to_string();
-    state.wizard_commune = WizardCommune::Create;
-    state.wizard_commune_name.clear();
+    state.wizard_step = Some(WizardStep::Identity);
+    state.wizard_name.clear();
+    state.wizard_theme_index = None;
     let mut harness = harness_with(state, [1180.0, 760.0]);
     harness.run();
-
-    // The commune step is required: neither an empty name nor an empty invite
-    // may move the flow forward.
     assert!(
         harness
-            .query_by_label("[ next ]")
+            .query_by_label("[>] next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
-        "next must wait for a commune name"
-    );
-    harness.state_mut().wizard_commune_name = "late night devs".to_string();
-    harness.run();
-    assert!(
-        !harness
-            .query_by_label("[ next ]")
-            .expect("next")
-            .accesskit_node()
-            .is_disabled(),
-        "a commune name should enable next"
+        "next must wait for a display name"
     );
 
-    // The join path asks for a pasted invite instead.
-    harness.state_mut().wizard_commune = WizardCommune::Join;
-    harness.state_mut().wizard_join_code.clear();
+    harness.state_mut().wizard_name = "Conleth".to_string();
+    harness.state_mut().wizard_step = Some(WizardStep::Theme);
     harness.run();
     assert!(
         harness
-            .query_by_label("[ next ]")
+            .query_by_label("[>] next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
-        "the join path must wait for an invite"
+        "next must wait for a theme choice"
     );
-    harness.state_mut().wizard_join_code = "ovvc://invite".to_string();
+
+    harness.state_mut().wizard_theme_index = Some(0);
     harness.run();
     assert!(
         !harness
-            .query_by_label("[ next ]")
+            .query_by_label("[>] next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
-        "a pasted invite should enable next"
+        "a chosen theme should enable next"
     );
 
-    // Finish is only live when the identity and commune steps are complete.
     harness.state_mut().wizard_step = Some(WizardStep::Review);
-    harness.state_mut().wizard_commune_name.clear();
-    harness.state_mut().wizard_commune = WizardCommune::Create;
-    harness.run();
-    assert!(
-        harness
-            .query_by_label("[ finish ]")
-            .expect("finish")
-            .accesskit_node()
-            .is_disabled(),
-        "finish must not run while the commune step is incomplete"
-    );
-    harness.state_mut().wizard_commune_name = "late night devs".to_string();
     harness.run();
     assert!(
         !harness
-            .query_by_label("[ finish ]")
+            .query_by_label("[>] finish")
             .expect("finish")
             .accesskit_node()
             .is_disabled(),
-        "a complete identity and commune should enable finish"
+        "a complete identity and theme should enable finish"
     );
+    let texts = visible_texts(&harness);
+    assert!(
+        !texts.iter().any(|text| text.trim() == "commune"),
+        "the review still lists a commune step that is not in the design: {texts:?}"
+    );
+    assert!(
+        !WizardStep::steps()
+            .iter()
+            .any(|step| step.label() == "commune"),
+        "the visible setup flow still has a commune step"
+    );
+
+    // The empty state owns the first commune now.
+    let mut harness = harness_with(connected_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in ["start a commune", "join a friend"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the empty state is missing {expected:?}: {texts:?}"
+        );
+    }
 }
 
 #[test]
-fn network_settings_expose_the_fixed_port_public_address_and_relay() {
+fn network_settings_expose_the_listen_port_public_address_and_relay() {
     use egui_kittest::kittest::Queryable;
 
     let mut state = populated_state();
@@ -793,17 +846,26 @@ fn network_settings_expose_the_fixed_port_public_address_and_relay() {
     }
     let texts = visible_texts(&harness);
     assert!(
-        texts.iter().any(|text| text.contains("TCP 41000")),
-        "the fixed listen port should be explained: {texts:?}"
+        texts.iter().any(|text| text.contains("listen port")),
+        "the listen port should be explained: {texts:?}"
     );
     assert!(
         texts.iter().any(|text| text.contains("UPnP")),
         "the router limitation should be explained: {texts:?}"
     );
-    for hidden in ["relay only", "hide my IP", "mDNS", "sandbox"] {
+    #[cfg(not(feature = "unbacked-ui"))]
+    {
+        for hidden in ["relay only", "hide my IP", "sandbox"] {
+            assert!(
+                !texts.iter().any(|text| text.contains(hidden)),
+                "v0.1 must not surface the unimplemented {hidden} control: {texts:?}"
+            );
+        }
+        // The design's network subtitle names mDNS. It is copy, not a control;
+        // the unimplemented control would be its own label.
         assert!(
-            !texts.iter().any(|text| text.contains(hidden)),
-            "v0.1 must not surface the unimplemented {hidden} control: {texts:?}"
+            !texts.iter().any(|text| text.trim() == "mDNS"),
+            "v0.1 must not surface the unimplemented mDNS control: {texts:?}"
         );
     }
 }
@@ -834,11 +896,13 @@ fn the_invite_dialog_names_the_address_and_the_join_path() {
     assert!(
         texts
             .iter()
-            .any(|text| text.contains("forward TCP 41000")),
+            .any(|text| text.contains("forward the listen port")),
         "invite should explain the remote path: {texts:?}"
     );
     assert!(
-        harness.query_by_label("[ join a friend instead ]").is_some(),
+        harness
+            .query_by_label("[>] join a friend instead")
+            .is_some(),
         "invite should offer the join path"
     );
 }
@@ -1015,8 +1079,11 @@ fn unicode_names_and_channels_render() {
     let ctx = context();
     let mut state = with_guilds();
     state.apply_reply(
-        RequestTag::Channels(GUILD),
-        Ok(Reply::Channels(vec![channel(GENERAL, "\u{1f680}-launch")])),
+        RequestTag::ChannelTree(GUILD),
+        Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+            categories: Vec::new(),
+            channels: vec![channel_view(GENERAL, "\u{1f680}-launch")],
+        })),
     );
     state.apply_reply(
         RequestTag::Members(GUILD),
@@ -1053,19 +1120,6 @@ fn rendering_is_stable_across_many_frames() {
     for _ in 0..30 {
         render(&ctx, &mut state, [1180.0, 760.0]);
     }
-}
-
-#[test]
-fn author_colours_are_deterministic() {
-    let author: AuthorId = other().author_id();
-    let first = ovvc_gui::ui::author_color(author);
-    let second = ovvc_gui::ui::author_color(author);
-    assert_eq!(first, second);
-
-    let distinct = (0u8..32)
-        .map(|seed| ovvc_gui::ui::author_color(Identity::from_seed([seed; 32]).author_id()))
-        .collect::<std::collections::HashSet<_>>();
-    assert!(distinct.len() > 1, "every author got the same colour");
 }
 
 #[test]
@@ -1192,12 +1246,13 @@ fn profile_dialogs_render_for_another_member_and_self_editing() {
             about: "a draft about".to_string(),
             pronouns: "they/them".to_string(),
             links: vec!["https://example.com/new".to_string()],
+            avatar: None,
         }
     );
 }
 
 #[test]
-fn the_direct_message_list_and_header_render() {
+fn the_direct_message_state_and_window_render() {
     let ctx = context();
     let dm = GuildMeta {
         id: GuildId([6; 32]),
@@ -1222,7 +1277,7 @@ fn the_direct_message_list_and_header_render() {
     );
     state.dm_unread.insert(dm.id, 2);
 
-    // The DM row renders next to the commune channels without being selected.
+    // A listed conversation is state even while the window is closed.
     for size in SIZES {
         render(&ctx, &mut state, size);
     }
@@ -1272,6 +1327,15 @@ fn the_direct_message_list_and_header_render() {
         Some(dm.id)
     );
     assert!(!state.members.is_empty());
+
+    // The DM itself now renders in its own window, not in the commune.
+    let mut harness = dm_harness(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("Ada")),
+        "the DM window did not list the conversation: {texts:?}"
+    );
 }
 
 #[test]
@@ -1352,13 +1416,13 @@ fn the_reply_band_is_reserved_and_does_not_oscillate_on_hover() {
     // The band exists at rest, before the pointer enters the row. That is what
     // keeps a hover from reflowing the transcript.
     let first = harness
-        .query_all_by_label("[ reply ]")
+        .query_all_by_label("[<] reply")
         .next()
         .expect("the reply band should be in the layout at rest")
         .rect();
     assert!(
         !harness
-            .query_all_by_label("[ reply ]")
+            .query_all_by_label("[<] reply")
             .next()
             .expect("reply control")
             .accesskit_node()
@@ -1371,14 +1435,16 @@ fn the_reply_band_is_reserved_and_does_not_oscillate_on_hover() {
     // the button disappear and come back on alternating frames.
     {
         let events = harness.input_mut();
-        events.events.push(egui::Event::PointerMoved(first.center()));
+        events
+            .events
+            .push(egui::Event::PointerMoved(first.center()));
     }
     harness.step();
 
     for frame in 0..12 {
         harness.step();
         let reply = harness
-            .query_all_by_label("[ reply ]")
+            .query_all_by_label("[<] reply")
             .next()
             .unwrap_or_else(|| panic!("the reply control vanished on frame {frame}"));
         assert_eq!(
@@ -1661,4 +1727,1244 @@ mod raster {
             .expect("write the busy-state screenshot");
         }
     }
+}
+
+/// Design-review screenshots of every state the parity checklist covers.
+#[test]
+fn parity_screenshots_are_written() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/design-preview/current");
+    std::fs::create_dir_all(&dir).expect("create the parity screenshot directory");
+    for (name, state) in parity_states() {
+        let path = dir.join(format!("{name}.png"));
+        write_parity_screenshot(&path, state);
+        let len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        assert!(len > 0, "{name} produced an empty screenshot");
+    }
+
+    // The DM window is a second viewport, so it has its own draw entry and is
+    // not reached through `ui::draw`.
+    let mut dm = dm_harness(dm_window_state(), [1180.0, 760.0]);
+    dm.run();
+    let image = dm.render().expect("render the DM window");
+    image
+        .save(dir.join("dm-window.png"))
+        .expect("write the DM window screenshot");
+    std::fs::write(dir.join("dm-window.txt"), visible_texts(&dm).join("\n"))
+        .expect("write the DM window text dump");
+}
+
+fn write_parity_screenshot(path: &std::path::Path, state: AppState) {
+    let mut harness = parity_harness(state);
+    harness.run();
+    let image = harness.render().expect("render a parity screenshot");
+    image.save(path).expect("write a parity screenshot");
+    let texts = visible_texts(&harness);
+    std::fs::write(path.with_extension("txt"), texts.join("\n"))
+        .expect("write the parity text dump");
+}
+
+/// The screenshot harness is for raster comparison, not accessibility
+/// assertions. The invite code field currently has no accessible name; the
+/// utility-screen task fixes that with its own test.
+fn parity_harness(state: AppState) -> egui_kittest::Harness<'static, AppState> {
+    egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1180.0, 760.0))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, state| {
+                let mut actions = Vec::new();
+                ovvc_gui::ui::draw(ui, state, &mut actions);
+            },
+            state,
+        )
+}
+
+fn parity_visible_texts(state: AppState) -> Vec<String> {
+    let mut harness = parity_harness(state);
+    harness.run();
+    visible_texts(&harness)
+}
+
+#[cfg(not(feature = "unbacked-ui"))]
+#[test]
+fn the_forum_channel_kind_is_absent_by_default() {
+    let mut state = populated_state();
+    state.dialog = Dialog::CreateChannel;
+    let texts = parity_visible_texts(state);
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.to_lowercase().contains("forum")),
+        "a default build must not offer a forum channel without a thread view: {texts:?}"
+    );
+}
+
+#[cfg(feature = "unbacked-ui")]
+#[test]
+fn the_forum_channel_kind_is_present_with_the_feature() {
+    let mut state = populated_state();
+    state.dialog = Dialog::CreateChannel;
+    let texts = parity_visible_texts(state);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.to_lowercase().contains("forum")),
+        "the design-review build should show the forum channel kind: {texts:?}"
+    );
+}
+
+#[cfg(not(feature = "unbacked-ui"))]
+#[test]
+fn a_default_build_has_no_placeholder_copy() {
+    let banned = [
+        "not implemented",
+        "coming soon",
+        "tbd",
+        "no thread ui yet",
+        "initials in v0.1",
+    ];
+    let mut states = parity_states();
+    let mut forum = populated_state();
+    forum.channels[1].kind = ChannelKind::Forum;
+    forum.selected_channel = Some(OFFTOPIC);
+    states.push(("forum", forum));
+    let mut create_forum = populated_state();
+    create_forum.dialog = Dialog::CreateChannel;
+    create_forum.channel_kind = ChannelKind::Forum;
+    states.push(("create-forum", create_forum));
+
+    for (name, state) in states {
+        let texts = parity_visible_texts(state);
+        for phrase in banned {
+            assert!(
+                !texts
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(phrase)),
+                "{name} contains {phrase:?}: {texts:?}"
+            );
+        }
+    }
+}
+
+fn parity_states() -> Vec<(&'static str, AppState)> {
+    vec![
+        ("main-chat", populated_state()),
+        ("main-chat-expert", expert_state()),
+        (
+            "settings-user",
+            settings_state(SettingsTab::User, DetailLevel::Simple),
+        ),
+        (
+            "settings-voice-video",
+            settings_state(SettingsTab::VoiceVideo, DetailLevel::Simple),
+        ),
+        (
+            "settings-network",
+            settings_state(SettingsTab::Network, DetailLevel::Simple),
+        ),
+        (
+            "settings-preferences",
+            settings_state(SettingsTab::Preferences, DetailLevel::Simple),
+        ),
+        ("setup-identity", wizard_state(WizardStep::Identity)),
+        ("setup-profile", wizard_state(WizardStep::Profile)),
+        ("setup-theme", wizard_state(WizardStep::Theme)),
+        ("setup-voice-video", wizard_state(WizardStep::VoiceVideo)),
+        ("setup-network", wizard_state(WizardStep::Network)),
+        ("setup-review", wizard_state(WizardStep::Review)),
+        ("voice-joined", voice_state(true, DetailLevel::Simple)),
+        ("voice-not-joined", voice_state(false, DetailLevel::Simple)),
+        ("voice-expert", voice_state(true, DetailLevel::Expert)),
+        ("network-map", network_map_state()),
+        ("diagnostics", diagnostics_state()),
+        ("empty", connected_state()),
+        (
+            "theme-picker",
+            settings_state(SettingsTab::Preferences, DetailLevel::Simple),
+        ),
+        ("invite", invite_state()),
+        ("search", search_state()),
+    ]
+}
+
+fn expert_state() -> AppState {
+    let mut state = populated_state();
+    state.detail_level = DetailLevel::Expert;
+    state
+}
+
+fn settings_state(tab: SettingsTab, level: DetailLevel) -> AppState {
+    let mut state = populated_state();
+    state.screen = ScreenView::Settings;
+    state.settings_tab = tab;
+    state.detail_level = level;
+    state
+}
+
+fn wizard_state(step: WizardStep) -> AppState {
+    let mut state = populated_state();
+    state.wizard_step = Some(step);
+    state.wizard_name = "Conleth".to_string();
+    state.wizard_theme_index = Some(0);
+    state
+}
+
+fn voice_state(joined: bool, level: DetailLevel) -> AppState {
+    let mut state = populated_state();
+    state.detail_level = level;
+    let voice_id = ChannelId([5; 16]);
+    let mut voice_channel = state.channels[0].clone();
+    voice_channel.id = voice_id;
+    voice_channel.name = "standup".to_string();
+    voice_channel.kind = ChannelKind::Voice;
+    state.channels.push(voice_channel);
+    state.selected_channel = Some(voice_id);
+    if !joined {
+        return state;
+    }
+
+    state.voice.guild = state.selected_guild;
+    state.voice.channel = Some(voice_id);
+    state.voice.audio = Some(VoiceAudioStats {
+        backend: "pipewire".to_string(),
+        captured: 480,
+        packets: 24,
+        played: 480,
+        concealed: 0,
+        lost: 0,
+        decode_errors: 0,
+        peers: 2,
+        xruns: 0,
+        latency_ms: 20,
+        peak: 300,
+        rms: 0.125,
+        transport: "webrtc".to_string(),
+        rtt_ms: 35,
+        packets_lost: 12,
+        relayed: true,
+        e2ee: true,
+        epoch: 1,
+        e2ee_errors: 0,
+    });
+    let local = me().author_id();
+    let peer = other().author_id();
+    state.voice.snapshots.insert(
+        voice_id,
+        VoiceSnapshot {
+            channel_id: voice_id,
+            call_id: CallId::for_channel(voice_id),
+            members: vec![
+                VoiceMember {
+                    author: local,
+                    joined_at_ms: 10,
+                    last_seen_ms: 20,
+                    state: VoiceMemberState {
+                        speaking: true,
+                        ..VoiceMemberState::default()
+                    },
+                    profiles: ProfileSet::STANDARD,
+                },
+                VoiceMember {
+                    author: peer,
+                    joined_at_ms: 11,
+                    last_seen_ms: 21,
+                    state: VoiceMemberState {
+                        deafened: true,
+                        ..VoiceMemberState::default()
+                    },
+                    profiles: ProfileSet::STANDARD,
+                },
+            ],
+            topology: CallTopology::Star {
+                hub: local,
+                leaves: vec![peer],
+            },
+            hub: Some(local),
+            scope: ovvc_core::CallScope::Star,
+            hub_policy: ovvc_core::HubPolicy::elected(),
+            key_epoch: 1,
+            codec: None,
+            started_at_ms: 10,
+            updated_at_ms: 20,
+            master: Some(local),
+            backup: Some(peer),
+            term: 1,
+        },
+    );
+    state
+}
+
+fn fourth() -> Identity {
+    Identity::from_seed([13u8; 32])
+}
+
+fn voice_grid_state(share: bool) -> AppState {
+    let mut state = voice_state(true, DetailLevel::Simple);
+    let voice_id = ChannelId([5; 16]);
+    let local = me().author_id();
+    let ada = other().author_id();
+    let grace = third().author_id();
+    let noah = fourth().author_id();
+    let member_state = |speaking, video, screen_share| VoiceMemberState {
+        speaking,
+        video,
+        screen_share,
+        ..VoiceMemberState::default()
+    };
+    if let Some(snapshot) = state.voice.snapshots.get_mut(&voice_id) {
+        snapshot.members = vec![
+            VoiceMember {
+                author: local,
+                joined_at_ms: 10,
+                last_seen_ms: 20,
+                state: member_state(true, true, false),
+                profiles: ProfileSet::STANDARD,
+            },
+            VoiceMember {
+                author: ada,
+                joined_at_ms: 11,
+                last_seen_ms: 21,
+                state: member_state(false, true, share),
+                profiles: ProfileSet::STANDARD,
+            },
+            VoiceMember {
+                author: grace,
+                joined_at_ms: 12,
+                last_seen_ms: 22,
+                state: member_state(false, false, false),
+                profiles: ProfileSet::STANDARD,
+            },
+            VoiceMember {
+                author: noah,
+                joined_at_ms: 13,
+                last_seen_ms: 23,
+                state: member_state(false, true, false),
+                profiles: ProfileSet::STANDARD,
+            },
+        ];
+    }
+    state
+}
+
+fn network_map_state() -> AppState {
+    let mut state = populated_state();
+    state.screen = ScreenView::NetworkMap;
+    state
+}
+
+fn diagnostics_state() -> AppState {
+    let mut state = populated_state();
+    state.screen = ScreenView::Diagnostics;
+    state.error = Some("attachment fetch failed".to_string());
+    state.error_log = Some("/tmp/ovvc/daemon.log".to_string());
+    state
+}
+
+fn dm_state() -> AppState {
+    let dm = GuildMeta {
+        id: GuildId([6; 32]),
+        name: "ada, conleth".to_string(),
+        founder: me().author_id(),
+        created_at: 1_700_000_100,
+    };
+    let dm_channel = ChannelId([7; 16]);
+    let peer = MemberInfo {
+        guild_id: dm.id,
+        author: other().author_id(),
+        display_name: "Ada".to_string(),
+        joined_at: 1_700_000_000,
+    };
+    let mut state = populated_state();
+    state.apply_reply(
+        RequestTag::DirectMessages,
+        Ok(Reply::DirectMessages(vec![DirectConversation {
+            guild: dm.clone(),
+            peer: peer.clone(),
+        }])),
+    );
+    state.dm_unread.insert(dm.id, 2);
+    state.select_guild(dm.id);
+    state.apply_reply(
+        RequestTag::ChannelTree(dm.id),
+        Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+            categories: Vec::new(),
+            channels: vec![ovvc_core::ChannelView {
+                id: dm_channel,
+                guild_id: dm.id,
+                name: "direct".to_string(),
+                created_by: me().author_id(),
+                created_at: 1_700_000_100,
+                kind: ChannelKind::Text,
+                parent: None,
+            }],
+        })),
+    );
+    state.apply_reply(
+        RequestTag::Members(dm.id),
+        Ok(Reply::Members(vec![
+            member(&me(), "Conleth"),
+            MemberInfo {
+                guild_id: dm.id,
+                ..peer
+            },
+        ])),
+    );
+    state.apply_event(DaemonEvent::Presence {
+        guild_id: dm.id,
+        author: other().author_id(),
+        status: PresenceStatus::Online,
+    });
+    let message = other()
+        .sign_body(EventBody {
+            version: 2,
+            guild_id: dm.id,
+            channel_id: Some(dm_channel),
+            author: other().author_id(),
+            seq: 20,
+            lamport: 20,
+            timestamp: 1_700_000_300,
+            prev: None,
+            kind: EventKind::Message {
+                body: "the invite is in your inbox.".to_string(),
+            },
+        })
+        .expect("sign a direct message");
+    state.apply_reply(
+        RequestTag::HistoryBefore {
+            guild_id: dm.id,
+            channel_id: dm_channel,
+            cursor: None,
+        },
+        Ok(Reply::HistoryPage(ovvc_core::EventPage {
+            events: vec![message],
+            more: false,
+        })),
+    );
+    state
+}
+
+fn invite_state() -> AppState {
+    let mut state = populated_state();
+    state.dialog = Dialog::Invite;
+    state.invite_code = "ovvc1-invite-code-that-is-long-enough-to-wrap".to_string();
+    state
+}
+
+fn search_state() -> AppState {
+    let mut state = populated_state();
+    state.search_query = "daemon".to_string();
+    let hit = event(
+        &other(),
+        9,
+        EventKind::Message {
+            body: "the daemon build is green".to_string(),
+        },
+    );
+    state.apply_reply(
+        RequestTag::Search(GUILD),
+        Ok(Reply::Search(vec![SearchHit {
+            guild_id: GUILD,
+            channel_id: GENERAL,
+            event: hit,
+            body: "the daemon build is green".to_string(),
+        }])),
+    );
+    state
+}
+
+#[cfg(not(feature = "unbacked-ui"))]
+#[test]
+fn every_setup_step_matches_the_design() {
+    let labels: Vec<&str> = WizardStep::steps()
+        .iter()
+        .map(|step| step.label())
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "identity",
+            "avatar and bio",
+            "theme",
+            "voice and video",
+            "network and privacy",
+            "review"
+        ],
+        "the setup step order does not match the design"
+    );
+    for step in WizardStep::steps() {
+        let texts = parity_visible_texts(wizard_state(step));
+        let header = format!("step {} / {}", step.index(), WizardStep::steps().len());
+        assert!(
+            texts.iter().any(|text| text.contains(&header)),
+            "the {step:?} step is missing its {header:?} header: {texts:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "unbacked-ui"))]
+#[test]
+fn setup_hides_the_plugin_step_by_default() {
+    let texts = parity_visible_texts(wizard_state(WizardStep::Identity));
+    assert!(
+        !texts.iter().any(|text| text.contains("plugins")),
+        "a default build shows the plugins setup step: {texts:?}"
+    );
+}
+
+#[cfg(feature = "unbacked-ui")]
+#[test]
+fn setup_shows_the_plugin_step_with_the_feature() {
+    let labels: Vec<&str> = WizardStep::steps()
+        .iter()
+        .map(|step| step.label())
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "identity",
+            "avatar and bio",
+            "theme",
+            "voice and video",
+            "network and privacy",
+            "plugins",
+            "review"
+        ],
+        "the design-review build is missing the plugins step"
+    );
+
+    let state = wizard_state(WizardStep::Plugins);
+    let mut harness = parity_harness(state);
+    harness.run();
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/design-preview/current");
+    std::fs::create_dir_all(&dir).expect("create the parity screenshot directory");
+    harness
+        .render()
+        .expect("render the plugins setup step")
+        .save(dir.join("setup-plugins.png"))
+        .expect("write the plugins setup screenshot");
+}
+
+#[test]
+fn the_settings_tabs_match_the_design() {
+    let user = parity_visible_texts(settings_state(SettingsTab::User, DetailLevel::Simple));
+    for expected in [
+        "[U] user",
+        "[V] v2",
+        "[N] network",
+        "[P] preferences",
+        "identity and profile; the level rail decides which rows are visible",
+    ] {
+        assert!(
+            user.iter().any(|text| text.contains(expected)),
+            "the user tab is missing {expected:?}: {user:?}"
+        );
+    }
+
+    let voice = parity_visible_texts(settings_state(SettingsTab::VoiceVideo, DetailLevel::Simple));
+    for expected in [
+        "voice and video; every value starts as a deliberate choice or an explicit off",
+        "input device",
+        "output device",
+        "push-to-talk",
+    ] {
+        assert!(
+            voice.iter().any(|text| text.contains(expected)),
+            "the v2 tab is missing {expected:?}: {voice:?}"
+        );
+    }
+
+    let network = parity_visible_texts(settings_state(SettingsTab::Network, DetailLevel::Simple));
+    for expected in [
+        "listen and dial addresses, peers, mDNS and the online state",
+        "state",
+        "peers",
+    ] {
+        assert!(
+            network.iter().any(|text| text.contains(expected)),
+            "the network tab is missing {expected:?}: {network:?}"
+        );
+    }
+
+    let preferences = parity_visible_texts(settings_state(
+        SettingsTab::Preferences,
+        DetailLevel::Simple,
+    ));
+    for expected in ["preferences", "theme", "notifications"] {
+        assert!(
+            preferences.iter().any(|text| text.contains(expected)),
+            "the preferences tab is missing {expected:?}: {preferences:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "unbacked-ui"))]
+#[test]
+fn the_plugins_tab_and_unbacked_rows_are_absent_by_default() {
+    for tab in SettingsTab::ALL {
+        for level in [DetailLevel::Advanced, DetailLevel::Expert] {
+            let texts = parity_visible_texts(settings_state(tab, level));
+            for banned in [
+                "[X] plugins",
+                "noise suppression",
+                "video quality",
+                "relay only",
+                "hide my IP",
+                "density",
+                "copy level",
+                "plugin permissions",
+            ] {
+                assert!(
+                    !texts.iter().any(|text| text.contains(banned)),
+                    "a default build shows {banned:?} under {tab:?} at {level:?}: {texts:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "unbacked-ui")]
+#[test]
+fn the_plugins_tab_is_present_with_the_feature() {
+    let state = settings_state(SettingsTab::Plugins, DetailLevel::Simple);
+    let texts = parity_visible_texts(state);
+    for expected in [
+        "[X] plugins",
+        "installed",
+        "available",
+        "permissions",
+        "sandbox",
+    ] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the plugins tab is missing {expected:?}: {texts:?}"
+        );
+    }
+
+    let state = settings_state(SettingsTab::Plugins, DetailLevel::Simple);
+    let mut harness = parity_harness(state);
+    harness.run();
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/design-preview/current");
+    std::fs::create_dir_all(&dir).expect("create the parity screenshot directory");
+    harness
+        .render()
+        .expect("render the plugins tab")
+        .save(dir.join("settings-plugins.png"))
+        .expect("write the plugins screenshot");
+}
+
+#[test]
+fn the_main_chat_matches_the_design() {
+    let texts = parity_visible_texts(populated_state());
+    for expected in ["[dms]", "find:", "1 peer", "@Conleth", "[>] send"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the main chat is missing {expected:?}: {texts:?}"
+        );
+    }
+    assert!(
+        texts.iter().filter(|text| *text == "*").count() >= 2,
+        "the online members do not carry the design's presence mark: {texts:?}"
+    );
+
+    let expert = parity_visible_texts(expert_state());
+    for expected in ["connection", "trust signed", "transport"] {
+        assert!(
+            expert.iter().any(|text| text.contains(expected)),
+            "the expert main chat is missing {expected:?}: {expert:?}"
+        );
+    }
+}
+
+#[test]
+fn the_main_chat_renders_at_every_size() {
+    let ctx = context();
+    let mut state = populated_state();
+    for size in SIZES {
+        render(&ctx, &mut state, size);
+    }
+}
+
+#[test]
+fn the_dm_window_has_its_composer_and_status_bar() {
+    let mut harness = dm_harness(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in ["[>] send", "net:online", "dms", "@Conleth"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the DM window is missing {expected:?}: {texts:?}"
+        );
+    }
+}
+
+#[test]
+fn the_setup_and_settings_avatar_rows_do_not_overflow() {
+    use egui_kittest::kittest::Queryable;
+
+    let avatar = format!("avatar {}", me().author_id().short());
+    for (state, next_label) in [
+        (
+            settings_state(SettingsTab::User, DetailLevel::Simple),
+            "display name",
+        ),
+        (wizard_state(WizardStep::Profile), "bio and links"),
+    ] {
+        let mut harness = harness_with(state, [1180.0, 760.0]);
+        harness.run();
+        let avatar_rect = harness
+            .query_by_label(&avatar)
+            .expect("the avatar tile")
+            .rect();
+        let next_rect = harness
+            .query_by_label(next_label)
+            .expect("the row after the avatar")
+            .rect();
+        assert!(
+            avatar_rect.bottom() <= next_rect.top(),
+            "the avatar overlapped {next_label}: avatar {:?}, next {:?}",
+            avatar_rect,
+            next_rect
+        );
+    }
+}
+
+#[test]
+fn the_attach_control_emits_the_picker_action() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, actions) = harness_collecting(populated_state(), [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("[a] attach")
+        .expect("the attach control")
+        .click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::PickAttachment)),
+        "the attach control did not emit PickAttachment: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
+fn an_image_attachment_asks_for_its_preview() {
+    let hash = AttachmentId([9u8; 32]);
+    let attachment = Attachment {
+        hash,
+        size: 4,
+        mime: "image/png".to_string(),
+        name: "pic.png".to_string(),
+    };
+    let mut state = populated_state();
+    state.apply_event(DaemonEvent::Event {
+        guild_id: GUILD,
+        event: event_in(
+            &other(),
+            9,
+            GENERAL,
+            EventKind::MessageV3 {
+                body: "a picture".to_string(),
+                reply_to: None,
+                mentions: Vec::new(),
+                attachments: vec![attachment],
+            },
+        ),
+        local: false,
+    });
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::LoadAttachmentPreview { hash: requested, .. } if *requested == hash
+        )),
+        "an image attachment did not ask for its preview: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
+fn the_avatar_picker_emits_an_action() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, actions) = harness_collecting(
+        settings_state(SettingsTab::User, DetailLevel::Simple),
+        [1180.0, 760.0],
+    );
+    harness.run();
+    harness
+        .query_by_label("[+] pick image")
+        .expect("the avatar picker")
+        .click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::PickAvatar)),
+        "the avatar picker did not emit PickAvatar: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
+fn the_utility_screens_match_the_design() {
+    let invite = parity_visible_texts(invite_state());
+    for expected in [
+        "this code is the whole invitation",
+        "[c] copy",
+        "[+] create another",
+    ] {
+        assert!(
+            invite.iter().any(|text| text.contains(expected)),
+            "the invite dialog is missing {expected:?}: {invite:?}"
+        );
+    }
+
+    let search = parity_visible_texts(search_state());
+    assert!(
+        search
+            .iter()
+            .any(|text| text.contains("the daemon build is green")),
+        "the search results lost the hit body: {search:?}"
+    );
+
+    let diagnostics = parity_visible_texts(diagnostics_state());
+    for expected in ["diagnostics", "error classes", "current alert"] {
+        assert!(
+            diagnostics.iter().any(|text| text.contains(expected)),
+            "the diagnostics screen is missing {expected:?}: {diagnostics:?}"
+        );
+    }
+
+    let empty = parity_visible_texts(connected_state());
+    for expected in [
+        "welcome to ovvc",
+        "[+] start a commune",
+        "[>] join a friend",
+    ] {
+        assert!(
+            empty.iter().any(|text| text.contains(expected)),
+            "the empty state is missing {expected:?}: {empty:?}"
+        );
+    }
+
+    let theme = parity_visible_texts(settings_state(
+        SettingsTab::Preferences,
+        DetailLevel::Simple,
+    ));
+    for preset in ["[ Phosphor ]", "[ Amber ]", "[ Ice ]", "[ Paper ]"] {
+        assert!(
+            theme.iter().any(|text| text.contains(preset)),
+            "the theme picker is missing {preset:?}: {theme:?}"
+        );
+    }
+}
+
+#[test]
+fn the_invite_code_field_has_an_accessible_name() {
+    let mut harness = harness_with(invite_state(), [1180.0, 760.0]);
+    // The strict harness panics if an input widget has no accessible name.
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("invite code")),
+        "the invite code field has no accessible name: {texts:?}"
+    );
+}
+
+#[test]
+fn the_network_map_matches_the_design() {
+    let mut state = network_map_state();
+    state.detail_level = DetailLevel::Expert;
+    let texts = parity_visible_texts(state);
+    for expected in [
+        "network map: swarms and peers",
+        "connection",
+        "net:online",
+        "e2ee epoch",
+        "swarms",
+        "this device",
+        "solid: direct link",
+        "dashed: relayed link",
+        "ring: swarm boundary",
+        "dot: peer device",
+    ] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the network map is missing {expected:?}: {texts:?}"
+        );
+    }
+}
+
+#[test]
+fn the_camera_grid_and_share_stage_match_the_sketch() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/design-preview/current");
+    std::fs::create_dir_all(&dir).expect("create the parity screenshot directory");
+
+    let mut harness = parity_harness(voice_grid_state(false));
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in ["participants", "[camera on]", "[camera off]"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the camera grid is missing {expected:?}: {texts:?}"
+        );
+    }
+    harness
+        .render()
+        .expect("render the camera grid")
+        .save(dir.join("voice-camera-grid.png"))
+        .expect("write the camera grid screenshot");
+
+    let mut harness = parity_harness(voice_grid_state(true));
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in ["participants", "[sharing]"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the share stage is missing {expected:?}: {texts:?}"
+        );
+    }
+    harness
+        .render()
+        .expect("render the share stage")
+        .save(dir.join("voice-share-stage.png"))
+        .expect("write the share stage screenshot");
+}
+
+#[cfg(not(feature = "unbacked-ui"))]
+#[test]
+fn the_source_picker_is_absent_by_default() {
+    let texts = parity_visible_texts(voice_grid_state(false));
+    assert!(
+        !texts.iter().any(|text| text.contains("source picker")),
+        "a default build shows the unbacked source picker: {texts:?}"
+    );
+}
+
+#[cfg(feature = "unbacked-ui")]
+#[test]
+fn the_source_picker_shows_with_the_feature() {
+    let mut state = voice_grid_state(true);
+    state.voice.source_picker_open = true;
+    let mut harness = parity_harness(state);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("source picker")),
+        "the design-review build did not show the source picker: {texts:?}"
+    );
+    for deleted in ["share source title", "[display]"] {
+        assert!(
+            !texts.iter().any(|text| text.contains(deleted)),
+            "deleted design text was restored as {deleted:?}: {texts:?}"
+        );
+    }
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/design-preview/current");
+    std::fs::create_dir_all(&dir).expect("create the parity screenshot directory");
+    harness
+        .render()
+        .expect("render the source picker")
+        .save(dir.join("video-source-picker.png"))
+        .expect("write the source picker screenshot");
+}
+
+#[test]
+fn the_commune_has_a_dms_entry_and_no_dm_rows() {
+    let peer = other().author_id();
+    let dm_guild = GuildMeta {
+        id: GuildId([6; 32]),
+        name: "ada, conleth".to_string(),
+        founder: peer,
+        created_at: 1_700_000_100,
+    };
+    let mut state = populated_state();
+    state.apply_reply(
+        RequestTag::DirectMessages,
+        Ok(Reply::DirectMessages(vec![DirectConversation {
+            guild: dm_guild,
+            peer: MemberInfo {
+                guild_id: GuildId([6; 32]),
+                author: peer,
+                display_name: "Ada".to_string(),
+                joined_at: 1_700_000_000,
+            },
+        }])),
+    );
+
+    let texts = parity_visible_texts(state);
+    assert!(
+        texts.iter().any(|text| text.contains("[dms]")),
+        "the commune top bar has no [dms] entry: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("direct messages")),
+        "the commune sidebar still has a direct messages section: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("dm @")),
+        "the commune sidebar still has a DM row: {texts:?}"
+    );
+}
+
+fn dm_window_state() -> AppState {
+    let mut state = dm_state();
+    let grace_guild = GuildMeta {
+        id: GuildId([8; 32]),
+        name: "grace, conleth".to_string(),
+        founder: third().author_id(),
+        created_at: 1_700_000_100,
+    };
+    state.dm.open_window();
+    state.dm.conversations = state.direct_messages.clone();
+    state.dm.conversations.push(DirectConversation {
+        guild: grace_guild.clone(),
+        peer: MemberInfo {
+            guild_id: grace_guild.id,
+            author: third().author_id(),
+            display_name: "Grace".to_string(),
+            joined_at: 1_700_000_000,
+        },
+    });
+    state.dm.select(GuildId([6; 32]));
+    state.dm.channel = Some(ChannelId([7; 16]));
+    state.dm.messages = state.messages.clone();
+    state
+}
+
+fn dm_harness(state: AppState, size: [f32; 2]) -> egui_kittest::Harness<'static, AppState> {
+    egui_kittest::Harness::builder()
+        .with_size(egui::vec2(size[0], size[1]))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, state| {
+                let mut actions = Vec::new();
+                ovvc_gui::dm_window::draw(ui, state, &mut actions);
+            },
+            state,
+        )
+}
+
+#[test]
+fn the_expert_connection_block_names_the_measured_nat() {
+    let mut state = populated_state();
+    state.detail_level = DetailLevel::Expert;
+    state.connection = Some(ConnectionStateDto {
+        guild_id: GUILD,
+        connected: true,
+        peer_id: Some("12D3KooWexample".to_string()),
+        listen_addresses: vec!["/ip4/0.0.0.0/tcp/41000".to_string()],
+        external_addresses: Vec::new(),
+        peers: Vec::new(),
+        nat: Some(ovvc_ipc::NatProfileDto {
+            mapping: "endpoint-independent".to_string(),
+            allocation: "incremental".to_string(),
+            observations: 3,
+        }),
+    });
+
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("nat endpoint-independent")),
+        "the expert connection block did not name the NAT: {texts:?}"
+    );
+}
+
+#[test]
+fn the_dm_page_replaces_the_commune_in_the_main_window() {
+    let mut harness = harness_with(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("conversations")),
+        "the dm page did not replace the commune: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("[dms]")),
+        "the commune chrome is still drawn behind the dm page: {texts:?}"
+    );
+}
+
+#[test]
+fn the_dm_page_renders_at_every_size() {
+    let ctx = context();
+    for size in SIZES {
+        let mut state = dm_window_state();
+        render(&ctx, &mut state, size);
+    }
+}
+
+#[test]
+fn the_dm_page_renders_its_own_search_hits() {
+    let mut state = dm_window_state();
+    let dm_guild = state.dm.selected.expect("a selected conversation");
+    state.dm.search_open = true;
+    state.dm.searched_query = Some("inbox".to_string());
+    state.dm.search_hits = vec![SearchHit {
+        guild_id: dm_guild,
+        channel_id: ChannelId([7; 16]),
+        event: event_in(
+            &other(),
+            9,
+            ChannelId([7; 16]),
+            EventKind::Message {
+                body: "the invite is in your inbox.".to_string(),
+            },
+        ),
+        body: "the invite is in your inbox.".to_string(),
+    }];
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("the invite is in your inbox.")),
+        "the dm page did not render its own search hits: {texts:?}"
+    );
+}
+
+#[test]
+fn detaching_the_page_requests_the_window() {
+    let (mut harness, actions) = harness_collecting(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("[o] window")
+        .expect("the dm page has no detach control")
+        .click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::DetachDmWindow)),
+        "the detach control did not emit a detach action: {:?}",
+        actions.borrow()
+    );
+}
+
+fn dm_voice_snapshot(channel: ChannelId, author: Identity) -> VoiceSnapshot {
+    VoiceSnapshot {
+        channel_id: channel,
+        call_id: CallId::for_channel(channel),
+        members: vec![VoiceMember {
+            author: author.author_id(),
+            joined_at_ms: 10,
+            last_seen_ms: 20,
+            state: VoiceMemberState::default(),
+            profiles: ovvc_media::ProfileSet::STANDARD,
+        }],
+        topology: CallTopology::Mesh,
+        hub: None,
+        scope: ovvc_core::CallScope::Auto,
+        hub_policy: ovvc_core::HubPolicy::default(),
+        key_epoch: 0,
+        codec: None,
+        started_at_ms: 10,
+        updated_at_ms: 20,
+        master: Some(author.author_id()),
+        backup: None,
+        term: 1,
+    }
+}
+
+#[test]
+fn the_dm_page_hides_the_call_control_without_the_capability() {
+    let mut harness = harness_with(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        !texts.iter().any(|text| text.contains("[call]")),
+        "a daemon without dm-call must not show the control: {texts:?}"
+    );
+}
+
+#[test]
+fn the_dm_page_offers_a_call_and_shows_the_bar_only_with_a_call() {
+    // No call at all: the page offers to start one, but only when the daemon
+    // advertised the capability.
+    let mut state = dm_window_state();
+    state.capabilities = vec![ovvc_ipc::CAP_DM_CALL.to_string()];
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("[call]")),
+        "the dm page has no call control: {texts:?}"
+    );
+
+    // A call exists but the local member is not in it: idle join.
+    let dm_channel = ChannelId([7; 16]);
+    let mut state = dm_window_state();
+    state.dm.call_channel = Some(dm_channel);
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("[ join call ]")),
+        "the dm call bar did not offer a join: {texts:?}"
+    );
+
+    // Joined: leave and the roster are shown, and no call state is invented
+    // without the snapshot.
+    let mut state = dm_window_state();
+    state.dm.call_channel = Some(dm_channel);
+    state.dm.call_voice = Some(dm_voice_snapshot(dm_channel, me()));
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("leave call")),
+        "the joined dm call bar has no leave control: {texts:?}"
+    );
+}
+
+#[test]
+fn a_refused_dm_call_is_visible_without_a_call_channel() {
+    let mut state = dm_window_state();
+    state.dm.call_channel = None;
+    state.dm.call_error = Some("the call would have no audio".to_string());
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("the call would have no audio")),
+        "a refused dm call did not reach the page: {texts:?}"
+    );
+}
+
+#[test]
+fn the_dm_window_renders_its_list_transcript_and_profile() {
+    let mut harness = dm_harness(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    for expected in ["Ada", "Grace", "the invite is in your inbox.", "profile"] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the DM window is missing {expected:?}: {texts:?}"
+        );
+    }
+
+    // The same content must lay out in a narrow window without panicking.
+    let mut narrow = dm_harness(dm_window_state(), [320.0, 240.0]);
+    narrow.run();
 }

@@ -9,9 +9,14 @@ use std::time::Duration;
 use ovvc_core::{
     Attachment, AuthorId, ChannelId, EventId, GuildId, MAX_ATTACHMENT_BYTES, attachment_for_file,
 };
-use ovvc_ipc::{DaemonClient, Op, Reply};
+use ovvc_ipc::{DaemonClient, Endpoint, Op, Reply};
 
 use crate::state::{Message, RequestTag, StagedAttachment};
+
+/// How many messages may wait for the UI. A stalled window applies
+/// backpressure to the daemon rather than growing a video-sized inbox without
+/// bound.
+const INBOX_CAPACITY: usize = 512;
 
 enum Command {
     Call {
@@ -38,24 +43,29 @@ enum Command {
 
 pub struct Bridge {
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
-    inbox: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    inbox: tokio::sync::mpsc::Receiver<Message>,
 }
 
 impl Bridge {
     /// Start the daemon client on its own runtime and thread.
     ///
     /// `ctx` is used only to wake egui when a reply or event arrives.
-    pub fn start(socket: PathBuf, ctx: egui::Context) -> Self {
-        Self::start_with_cache(socket, ctx, attachment_cache_dir())
+    pub fn start(endpoint: impl Into<Endpoint>, ctx: egui::Context) -> Self {
+        Self::start_with_cache(endpoint, ctx, attachment_cache_dir())
     }
 
     /// Start the bridge with an explicit download directory.
     ///
     /// Tests use this so a download lands in a temporary directory instead of
     /// the person's cache; the running application always passes the real one.
-    pub fn start_with_cache(socket: PathBuf, ctx: egui::Context, cache_dir: PathBuf) -> Self {
+    pub fn start_with_cache(
+        endpoint: impl Into<Endpoint>,
+        ctx: egui::Context,
+        cache_dir: PathBuf,
+    ) -> Self {
+        let endpoint = endpoint.into();
         let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (message_tx, inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (message_tx, inbox) = tokio::sync::mpsc::channel(INBOX_CAPACITY);
         let spawned = std::thread::Builder::new()
             .name("ovvc-gui-bridge".to_string())
             .spawn(move || {
@@ -65,14 +75,14 @@ impl Bridge {
                 {
                     Ok(runtime) => runtime,
                     Err(error) => {
-                        let _ = message_tx.send(Message::BridgeError(format!(
+                        let _ = message_tx.try_send(Message::BridgeError(format!(
                             "could not start the daemon client runtime: {error}"
                         )));
                         ctx.request_repaint();
                         return;
                     }
                 };
-                runtime.block_on(supervisor(socket, cache_dir, command_rx, message_tx, ctx));
+                runtime.block_on(supervisor(endpoint, cache_dir, command_rx, message_tx, ctx));
             });
         if let Err(error) = spawned {
             // The thread could not start; the UI will simply stay offline.
@@ -136,13 +146,13 @@ impl Bridge {
 }
 
 async fn supervisor(
-    socket: PathBuf,
+    endpoint: Endpoint,
     cache_dir: PathBuf,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
-    messages: tokio::sync::mpsc::UnboundedSender<Message>,
+    messages: tokio::sync::mpsc::Sender<Message>,
     ctx: egui::Context,
 ) {
-    let client = Arc::new(DaemonClient::new(socket));
+    let client = Arc::new(DaemonClient::new(endpoint));
     let mut events = client.subscribe();
     let mut ticker = tokio::time::interval(Duration::from_millis(750));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -161,11 +171,13 @@ async fn supervisor(
                     match command {
                         Command::Call { op, tag } => {
                             let result = client.call(op).await;
-                            let _ = messages.send(Message::Reply { tag, result });
+                            let _ = messages.send(Message::Reply { tag, result }).await;
                         }
                         Command::StageAttachment { path } => {
                             let result = stage_attachment(path.clone()).await;
-                            let _ = messages.send(Message::AttachmentStaged { path, result });
+                            let _ = messages
+                                .send(Message::AttachmentStaged { path, result })
+                                .await;
                         }
                         Command::SendRich {
                             send_id,
@@ -186,10 +198,12 @@ async fn supervisor(
                                 attachments,
                             )
                             .await;
-                            let _ = messages.send(Message::Reply {
-                                tag: RequestTag::SendRichMessage(send_id),
-                                result,
-                            });
+                            let _ = messages
+                                .send(Message::Reply {
+                                    tag: RequestTag::SendRichMessage(send_id),
+                                    result,
+                                })
+                                .await;
                         }
                         Command::SaveAttachment {
                             guild_id,
@@ -198,7 +212,9 @@ async fn supervisor(
                             let name = attachment.name.clone();
                             let result =
                                 save_attachment(&client, &cache_dir, guild_id, attachment).await;
-                            let _ = messages.send(Message::AttachmentSaved { name, result });
+                            let _ = messages
+                                .send(Message::AttachmentSaved { name, result })
+                                .await;
                         }
                     }
                     ctx.request_repaint();
@@ -207,15 +223,21 @@ async fn supervisor(
             event = events.recv() => {
                 match event {
                     Ok(event) => {
-                        let _ = messages.send(Message::Event(event));
+                        let _ = messages.send(Message::Event(event)).await;
                         ctx.request_repaint();
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Events were dropped, so the view cannot trust its
+                        // incremental state. Ask the application to request the
+                        // guild's history and control snapshot again.
+                        let _ = messages.send(Message::Resync).await;
+                        ctx.request_repaint();
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
             _ = ticker.tick() => {
-                let _ = messages.send(Message::DaemonState(client.state()));
+                let _ = messages.send(Message::DaemonState(client.state())).await;
                 ctx.request_repaint();
             }
         }

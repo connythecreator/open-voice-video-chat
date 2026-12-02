@@ -67,8 +67,10 @@ engineering, not new product surface:
 ### Platform
 
 * macOS and Windows builds, with the same event model and media path, once the
-  Linux and star media work has settled. The Windows work lives in a separate
-  fork today.
+  Linux and star media work has settled. The Windows port lives on the
+  `windows-parity` branch: the daemon and frontends cross-check for
+  `x86_64-pc-windows-msvc` and use a per-user named pipe, while audio and video
+  capture, the tray, packaging and a two-machine Windows test are still open.
 * A web or mobile frontend built on the `ovvc-client` facade, with no change to
   the daemon protocol beyond what the version rules already allow.
 

@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ControlError, Result};
 
 /// Version 7 extends `Priority` with the memory and recent-failure samples
-/// the daemon feeds into the election.
-pub const CONTROL_VERSION: u16 = 7;
+/// the daemon feeds into the election. Version 8 removes the unused `State`
+/// kind, which shifts the postcard variant indices that follow it. Version 9
+/// appends `NatCandidate`, a signed UDP media endpoint for NAT traversal.
+pub const CONTROL_VERSION: u16 = 9;
 /// Control frames carry a roster, a codec decision, a typing marker or an
 /// SDP/ICE signal, never media itself. A frame larger than this is a protocol
 /// error, not a big payload.
@@ -25,7 +27,10 @@ pub const MAX_CANDIDATE_BYTES: usize = 2 * 1024;
 pub const MAX_RTC_MID_BYTES: usize = 64;
 /// Frames older or newer than this window are refused. A correct clock is not
 /// assumed, but a frame cannot be replayed hours later either.
-const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
+///
+/// The replay guard uses the same window, because a nonce older than this is
+/// already refused by [`ControlFrame::check_freshness`].
+pub(crate) const CLOCK_WINDOW_MS: u64 = 5 * 60 * 1000;
 const CONTROL_SIGNING_DOMAIN: &[u8] = b"ovvc/control/v1\0";
 const VOICE_SESSION_DOMAIN: &[u8] = b"ovvc/voice-session/v1\0";
 pub const MAX_DISPLAY_NAME_BYTES: usize = 100;
@@ -167,16 +172,6 @@ impl Role {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum Topology {
-    #[default]
-    Mesh,
-    Star {
-        center: AuthorId,
-    },
-    ForwardingMesh,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodecDecision {
     pub audio: String,
@@ -208,14 +203,6 @@ pub enum ControlKind {
     Heartbeat {
         role: Role,
         priority: crate::election::Priority,
-    },
-    /// A coordinator's authoritative view. Peers accept only a higher term.
-    State {
-        master: Option<AuthorId>,
-        backup: Option<AuthorId>,
-        term: u64,
-        topology: Topology,
-        codec: Option<CodecDecision>,
     },
     Roster {
         members: Vec<RosterMember>,
@@ -311,6 +298,23 @@ pub enum ControlKind {
     VoiceSyncRequest {
         channel_id: ChannelId,
     },
+    /// A call member's UDP media endpoint for NAT traversal, addressed to one
+    /// peer.
+    ///
+    /// `endpoint` is an `ip:port` the sender believes the peer can reach.
+    /// `predicted` lists ports the sender's NAT is expected to allocate for
+    /// this peer, so the receiver can scan them when a direct endpoint fails.
+    /// The frame is signed, so the endpoint and predictions are authenticated
+    /// by the sender's identity.
+    NatCandidate {
+        channel_id: ChannelId,
+        to: AuthorId,
+        endpoint: String,
+        predicted: Vec<u16>,
+        /// The sender's RTP stream id, so the receiver can derive the stream
+        /// key for packets from this member.
+        ssrc: u32,
+    },
 }
 
 impl ControlKind {
@@ -329,7 +333,8 @@ impl ControlKind {
             | ControlKind::RtcCandidate { channel_id, .. }
             | ControlKind::RtcBye { channel_id, .. }
             | ControlKind::VoiceKey { channel_id, .. }
-            | ControlKind::VoiceSyncRequest { channel_id } => Some(*channel_id),
+            | ControlKind::VoiceSyncRequest { channel_id }
+            | ControlKind::NatCandidate { channel_id, .. } => Some(*channel_id),
             _ => None,
         }
     }
@@ -344,6 +349,14 @@ impl ControlKind {
             | ControlKind::RtcAnswer { channel_id, to, .. }
             | ControlKind::RtcCandidate { channel_id, to, .. }
             | ControlKind::RtcBye { channel_id, to } => Some((*channel_id, *to)),
+            _ => None,
+        }
+    }
+
+    /// The call and peer a NAT candidate is addressed to, if this is one.
+    pub fn nat_target(&self) -> Option<(ChannelId, AuthorId)> {
+        match self {
+            ControlKind::NatCandidate { channel_id, to, .. } => Some((*channel_id, *to)),
             _ => None,
         }
     }
@@ -471,8 +484,8 @@ impl ControlFrame {
         if self.timestamp_ms == 0 {
             return Err(ControlError::Stale);
         }
-        let too_old = now_ms.saturating_sub(self.timestamp_ms) > MAX_CLOCK_SKEW_MS;
-        let too_new = self.timestamp_ms.saturating_sub(now_ms) > MAX_CLOCK_SKEW_MS;
+        let too_old = now_ms.saturating_sub(self.timestamp_ms) > CLOCK_WINDOW_MS;
+        let too_new = self.timestamp_ms.saturating_sub(now_ms) > CLOCK_WINDOW_MS;
         if too_old || too_new {
             return Err(ControlError::Stale);
         }
@@ -532,23 +545,6 @@ fn validate_kind(kind: &ControlKind) -> Result<()> {
                 return Err(ControlError::Invalid(
                     "display name contains control characters".to_string(),
                 ));
-            }
-        }
-        ControlKind::State {
-            topology, codec, ..
-        } => {
-            if let Topology::Star { center } = topology
-                && center.0.iter().all(|byte| *byte == 0)
-            {
-                return Err(ControlError::Invalid(
-                    "star topology has an empty centre".to_string(),
-                ));
-            }
-            if let Some(codec) = codec
-                && (codec.audio.len() > 64
-                    || codec.video.as_ref().is_some_and(|video| video.len() > 64))
-            {
-                return Err(ControlError::Invalid("codec name is too long".to_string()));
             }
         }
         ControlKind::Roster { members } if members.len() > 4096 => {
@@ -709,11 +705,11 @@ mod tests {
         frame.verify().unwrap();
         frame.check_freshness(now).unwrap();
         assert!(matches!(
-            frame.check_freshness(now + MAX_CLOCK_SKEW_MS + 1),
+            frame.check_freshness(now + CLOCK_WINDOW_MS + 1),
             Err(ControlError::Stale)
         ));
         assert!(matches!(
-            frame.check_freshness(now.saturating_sub(MAX_CLOCK_SKEW_MS + 1)),
+            frame.check_freshness(now.saturating_sub(CLOCK_WINDOW_MS + 1)),
             Err(ControlError::Stale)
         ));
     }
@@ -867,5 +863,31 @@ mod tests {
             public_key: [0; 32],
         };
         assert!(matches!(sign(zero_key), Err(ControlError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_nat_candidate_frame_signs_and_routes_to_one_peer() {
+        let identity = Identity::generate();
+        let peer = AuthorId([3; 32]);
+        let channel = ChannelId([2; 16]);
+        let frame = ControlFrame::sign(
+            &identity,
+            guild(),
+            SessionId::for_guild(guild()),
+            0,
+            ControlKind::NatCandidate {
+                channel_id: channel,
+                to: peer,
+                endpoint: "198.51.100.7:5000".to_string(),
+                predicted: vec![5001, 5002],
+                ssrc: 0x1122_3344,
+            },
+            1,
+        )
+        .expect("sign");
+        frame.verify().expect("verify");
+        assert_eq!(frame.kind.voice_channel(), Some(channel));
+        assert_eq!(frame.kind.nat_target(), Some((channel, peer)));
+        assert_eq!(frame.kind.rtc_target(), None);
     }
 }

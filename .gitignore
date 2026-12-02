@@ -1,3 +1,6 @@
+# Generated graphify knowledge graph and tree. Rebuild with `graphify extract . --code-only --cargo`.
+/graphify-out/
+
 # Rust build output. The aarch64 and per-runner target directories are kept
 # separate from the host build so a cross build cannot poison it.
 /target
@@ -54,3 +57,6 @@ __pycache__/
 *.pen
 /screenshots/
 /*-screenshot.png
+
+# Superpowers execution workspace (ledger and review scratch).
+/.superpowers/

@@ -61,58 +61,68 @@ impl Rgb {
     }
 }
 
-/// Every colour the interface paints.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Colors {
-    pub background: Rgb,
-    pub panel: Rgb,
-    pub chat: Rgb,
-    pub input: Rgb,
-    pub hover: Rgb,
-    pub border: Rgb,
-    pub accent: Rgb,
-    pub accent_dim: Rgb,
-    pub text: Rgb,
-    pub bright: Rgb,
-    pub muted: Rgb,
-    pub faint: Rgb,
-    pub green: Rgb,
-    pub yellow: Rgb,
-    pub red: Rgb,
-    pub cyan: Rgb,
-    pub magenta: Rgb,
-    pub blue: Rgb,
-    pub code: Rgb,
-    pub selection_background: Rgb,
-    pub selection_foreground: Rgb,
+/// Define one colour table that expands to the runtime palette, the
+/// `theme.toml` mirror and the overlay constructor, so the three cannot drift
+/// and `deny_unknown_fields` cannot reject a key the palette accepts.
+macro_rules! color_table {
+    ($($field:ident => ($r:expr, $g:expr, $b:expr)),+ $(,)?) => {
+        /// Every colour the interface paints.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct Colors {
+            $(pub $field: Rgb,)+
+        }
+
+        impl Default for Colors {
+            fn default() -> Self {
+                Self {
+                    $($field: Rgb::new($r, $g, $b),)+
+                }
+            }
+        }
+
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct ColorsFile {
+            $($field: Option<String>,)+
+        }
+
+        impl ColorsFile {
+            /// Merge the file's explicit colours over `fallback`.
+            fn overlay(self, fallback: Colors) -> Result<Colors> {
+                Ok(Colors {
+                    $($field: color(
+                        self.$field,
+                        fallback.$field,
+                        concat!("colors.", stringify!($field)),
+                    )?,)+
+                })
+            }
+        }
+    };
 }
 
-impl Default for Colors {
-    fn default() -> Self {
-        Self {
-            background: Rgb::new(0x08, 0x0c, 0x09),
-            panel: Rgb::new(0x0c, 0x11, 0x0d),
-            chat: Rgb::new(0x09, 0x0e, 0x0a),
-            input: Rgb::new(0x05, 0x09, 0x06),
-            hover: Rgb::new(0x15, 0x24, 0x19),
-            border: Rgb::new(0x22, 0x3a, 0x28),
-            accent: Rgb::new(0x5c, 0xff, 0x8a),
-            accent_dim: Rgb::new(0x1c, 0x4d, 0x2d),
-            text: Rgb::new(0xb8, 0xd4, 0xbc),
-            bright: Rgb::new(0xe0, 0xff, 0xe6),
-            muted: Rgb::new(0x74, 0x8f, 0x7a),
-            faint: Rgb::new(0x4b, 0x63, 0x50),
-            green: Rgb::new(0x5c, 0xff, 0x8a),
-            yellow: Rgb::new(0xff, 0xc2, 0x57),
-            red: Rgb::new(0xff, 0x6b, 0x6b),
-            cyan: Rgb::new(0x6c, 0xe6, 0xf2),
-            magenta: Rgb::new(0xd8, 0x8b, 0xe8),
-            blue: Rgb::new(0x7c, 0xb8, 0xff),
-            code: Rgb::new(0x11, 0x1c, 0x14),
-            selection_background: Rgb::new(0x5c, 0xff, 0x8a),
-            selection_foreground: Rgb::new(0x08, 0x0c, 0x09),
-        }
-    }
+color_table! {
+    background => (0x08, 0x0c, 0x09),
+    panel => (0x0c, 0x11, 0x0d),
+    chat => (0x09, 0x0e, 0x0a),
+    input => (0x05, 0x09, 0x06),
+    hover => (0x15, 0x24, 0x19),
+    border => (0x22, 0x3a, 0x28),
+    accent => (0x5c, 0xff, 0x8a),
+    accent_dim => (0x1c, 0x4d, 0x2d),
+    text => (0xb8, 0xd4, 0xbc),
+    bright => (0xe0, 0xff, 0xe6),
+    muted => (0x74, 0x8f, 0x7a),
+    faint => (0x4b, 0x63, 0x50),
+    green => (0x5c, 0xff, 0x8a),
+    yellow => (0xff, 0xc2, 0x57),
+    red => (0xff, 0x6b, 0x6b),
+    cyan => (0x6c, 0xe6, 0xf2),
+    magenta => (0xd8, 0x8b, 0xe8),
+    blue => (0x7c, 0xb8, 0xff),
+    code => (0x11, 0x1c, 0x14),
+    selection_background => (0x5c, 0xff, 0x8a),
+    selection_foreground => (0x08, 0x0c, 0x09),
 }
 
 /// A built-in palette the frontends can switch between at runtime. `Phosphor`
@@ -345,6 +355,19 @@ impl Default for Theme {
     }
 }
 
+/// The stable FNV-1a hash behind an author's colour and identicon.
+///
+/// Every frontend and the identicon use this one function, so one identity
+/// reads the same in the GUI, the terminal and the CLI.
+pub fn author_hash(seed: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for byte in seed {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 impl Theme {
     /// Build the built-in theme for `preset`. `Phosphor` is exactly
     /// [`Theme::default`], so leaving the file out keeps the original look.
@@ -368,15 +391,10 @@ impl Theme {
     /// A stable author colour: the same person reads the same in every
     /// channel and every frontend.
     pub fn author_color(&self, seed: &[u8]) -> Rgb {
-        let mut hash = 0x811c_9dc5u32;
-        for byte in seed {
-            hash ^= u32::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0193);
-        }
         if self.authors.is_empty() {
             return self.colors.text;
         }
-        self.authors[(hash as usize) % self.authors.len()]
+        self.authors[(author_hash(seed) as usize) % self.authors.len()]
     }
 
     /// Parse a theme file. Unknown keys and bad colours are errors so a typo
@@ -400,8 +418,7 @@ impl Theme {
 
 /// Where the theme file lives unless `OVVC_THEME` overrides it.
 pub fn default_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("org", "ovvc", "ovvc")
-        .map(|dirs| dirs.config_dir().join(THEME_FILE))
+    ovvc_config::config_dir().map(|dir| dir.join(THEME_FILE))
 }
 
 pub fn theme_path() -> Option<PathBuf> {
@@ -438,6 +455,88 @@ pub fn load_from_over(path: &Path, base: Theme) -> Result<Option<Theme>> {
     }
 }
 
+/// Load the configured theme file, returning the built-in palette and a
+/// diagnostic on any problem. A missing file is not a problem.
+pub fn load_with_notice() -> (Theme, Option<String>) {
+    let Some(path) = theme_path() else {
+        return (Theme::default(), None);
+    };
+    match load_from(&path) {
+        Ok(Some(theme)) => (theme, None),
+        Ok(None) => (Theme::default(), None),
+        Err(error) => (
+            Theme::default(),
+            Some(format!("{error:#} (using the built-in theme)")),
+        ),
+    }
+}
+
+/// The configured theme keys, as plain values rather than a frontend's
+/// `ClientConfig`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ThemeConfig<'a> {
+    /// `client.theme`, a preset name.
+    pub preset_name: Option<&'a str>,
+    /// `client.theme_file`, a file layered over the preset.
+    pub theme_file: Option<&'a Path>,
+}
+
+/// Resolve the configured theme with the precedence every frontend shares.
+///
+/// `client.theme_file` is layered over `client.theme`; a missing or broken
+/// file falls back to the configured preset, not to the legacy `theme.toml`,
+/// so a config typo does not silently pick a different palette. With neither
+/// key set, the `theme.toml`/`OVVC_THEME` path applies, then the built-in
+/// theme.
+///
+/// Diagnostics go to `warn` without a frontend prefix; each caller supplies
+/// its own `ovvc-gui:` or `ovvc-tui:` prefix.
+pub fn load_configured(config: ThemeConfig<'_>, mut warn: impl FnMut(&str)) -> Theme {
+    let preset = match config.preset_name {
+        Some(name) => match Preset::from_name(name) {
+            Some(preset) => Some(preset),
+            None => {
+                warn(&format!(
+                    "unknown client.theme {name:?} (using theme.toml or the built-in theme)"
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+
+    if let Some(path) = config.theme_file {
+        let base = preset.map(Preset::theme).unwrap_or_default();
+        match load_from_over(path, base) {
+            Ok(Some(theme)) => return theme,
+            Ok(None) => warn(&format!(
+                "client.theme_file {} does not exist (using the configured fallback)",
+                path.display()
+            )),
+            Err(error) => warn(&format!(
+                "client.theme_file: {error:#} (using the configured fallback)"
+            )),
+        }
+        if let Some(preset) = preset {
+            return preset.theme();
+        }
+        return fallback_theme(&mut warn);
+    }
+
+    if let Some(preset) = preset {
+        return preset.theme();
+    }
+    fallback_theme(&mut warn)
+}
+
+fn fallback_theme(warn: &mut impl FnMut(&str)) -> Theme {
+    let (theme, notice) = load_with_notice();
+    if let Some(notice) = notice {
+        warn(&notice);
+    }
+    theme
+}
+
 /// Write `preset` to `path`, replacing the file and creating its parent
 /// directory. Only the `preset` key is written: any previous explicit colour
 /// overrides are deliberately discarded, because the caller chose a preset.
@@ -467,32 +566,6 @@ struct ThemeFile {
     colors: ColorsFile,
     fonts: FontsFile,
     authors: AuthorsFile,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ColorsFile {
-    background: Option<String>,
-    panel: Option<String>,
-    chat: Option<String>,
-    input: Option<String>,
-    hover: Option<String>,
-    border: Option<String>,
-    accent: Option<String>,
-    accent_dim: Option<String>,
-    text: Option<String>,
-    bright: Option<String>,
-    muted: Option<String>,
-    faint: Option<String>,
-    green: Option<String>,
-    yellow: Option<String>,
-    red: Option<String>,
-    cyan: Option<String>,
-    magenta: Option<String>,
-    blue: Option<String>,
-    code: Option<String>,
-    selection_background: Option<String>,
-    selection_foreground: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -533,39 +606,7 @@ impl ThemeFile {
             }
             None => fallback,
         };
-        let c = self.colors;
-        let d = base.colors;
-        let colors = Colors {
-            background: color(c.background, d.background, "colors.background")?,
-            panel: color(c.panel, d.panel, "colors.panel")?,
-            chat: color(c.chat, d.chat, "colors.chat")?,
-            input: color(c.input, d.input, "colors.input")?,
-            hover: color(c.hover, d.hover, "colors.hover")?,
-            border: color(c.border, d.border, "colors.border")?,
-            accent: color(c.accent, d.accent, "colors.accent")?,
-            accent_dim: color(c.accent_dim, d.accent_dim, "colors.accent_dim")?,
-            text: color(c.text, d.text, "colors.text")?,
-            bright: color(c.bright, d.bright, "colors.bright")?,
-            muted: color(c.muted, d.muted, "colors.muted")?,
-            faint: color(c.faint, d.faint, "colors.faint")?,
-            green: color(c.green, d.green, "colors.green")?,
-            yellow: color(c.yellow, d.yellow, "colors.yellow")?,
-            red: color(c.red, d.red, "colors.red")?,
-            cyan: color(c.cyan, d.cyan, "colors.cyan")?,
-            magenta: color(c.magenta, d.magenta, "colors.magenta")?,
-            blue: color(c.blue, d.blue, "colors.blue")?,
-            code: color(c.code, d.code, "colors.code")?,
-            selection_background: color(
-                c.selection_background,
-                d.selection_background,
-                "colors.selection_background",
-            )?,
-            selection_foreground: color(
-                c.selection_foreground,
-                d.selection_foreground,
-                "colors.selection_foreground",
-            )?,
-        };
+        let colors = self.colors.overlay(base.colors)?;
         let fonts = Fonts {
             heading: font_size(self.fonts.heading, base.fonts.heading, "fonts.heading")?,
             body: font_size(self.fonts.body, base.fonts.body, "fonts.body")?,
@@ -755,5 +796,67 @@ mod tests {
         std::fs::write(&path, "[colors]\naccent = \"#ff0000\"\n").unwrap();
         let theme = load_from(&path).unwrap().unwrap();
         assert_eq!(theme.colors.accent, Rgb::new(0xff, 0, 0));
+    }
+
+    #[test]
+    fn the_author_hash_is_stable_and_drives_the_palette() {
+        assert_eq!(author_hash(b""), 0x811c_9dc5);
+        let theme = Theme::default();
+        let seed = b"author";
+        let index = author_hash(seed) as usize % theme.authors.len();
+        assert_eq!(theme.author_color(seed), theme.authors[index]);
+        assert_eq!(theme.author_color(seed), theme.author_color(seed));
+    }
+
+    #[test]
+    fn a_theme_file_layers_over_the_configured_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.toml");
+        std::fs::write(&path, "[colors]\naccent = \"#ffb000\"\n").unwrap();
+
+        let theme = load_configured(
+            ThemeConfig {
+                preset_name: Some("ice"),
+                theme_file: Some(&path),
+            },
+            |_| {},
+        );
+        let ice = Theme::preset(Preset::Ice);
+        assert_eq!(theme.colors.accent, Rgb::new(0xff, 0xb0, 0x00));
+        assert_eq!(theme.colors.background, ice.colors.background);
+        assert_eq!(theme.colors.text, ice.colors.text);
+    }
+
+    #[test]
+    fn a_missing_theme_file_falls_back_to_the_configured_preset() {
+        let theme = load_configured(
+            ThemeConfig {
+                preset_name: Some("amber"),
+                theme_file: Some(Path::new("/definitely/missing/theme.toml")),
+            },
+            |_| {},
+        );
+        assert_eq!(theme, Theme::preset(Preset::Amber));
+    }
+
+    #[test]
+    fn an_unknown_preset_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.toml");
+        std::fs::write(&path, "").unwrap();
+        let mut messages = Vec::new();
+        let _ = load_configured(
+            ThemeConfig {
+                preset_name: Some("vaporwave"),
+                theme_file: Some(&path),
+            },
+            |message| messages.push(message.to_string()),
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("unknown client.theme")),
+            "{messages:?}"
+        );
     }
 }

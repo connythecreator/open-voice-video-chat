@@ -9,20 +9,27 @@
 //! * the `desktop` feature (on by default) adds the eframe shell.
 
 pub mod markdown;
+pub mod startup;
 pub mod state;
 
 #[cfg(feature = "desktop")]
 pub mod app;
+#[cfg(feature = "ui")]
+pub mod bridge;
+#[cfg(feature = "ui")]
+pub mod dm_window;
 /// Deterministic interaction fuzzer for the window, compiled only for tests.
 #[cfg(all(test, feature = "desktop"))]
 mod fuzz;
 #[cfg(feature = "ui")]
-pub mod bridge;
-#[cfg(feature = "ui")]
 pub mod loading;
+#[cfg(feature = "ui")]
+pub mod startup_ui;
 #[cfg(feature = "ui")]
 pub mod theme;
 #[cfg(feature = "ui")]
 pub mod ui;
+#[cfg(feature = "ui")]
+pub mod widgets;
 
 pub use state::{Action, AppState, Dialog, Message, RequestTag};

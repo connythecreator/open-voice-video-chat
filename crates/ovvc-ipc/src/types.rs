@@ -8,6 +8,8 @@ use ovvc_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::transport::Endpoint;
+
 /// The protocol version exchanged in `Hello` and `Welcome`, as `major.minor`.
 ///
 /// The flat counter in [`IPC_VERSION`] records each shape change but is not
@@ -22,9 +24,35 @@ use serde::{Deserialize, Serialize};
 /// fail to decode a diagnostic event, so the major number is bumped rather
 /// than relying on capability negotiation for an event class.
 ///
-/// Compatibility is decided on the major number alone, so a 6.x client and a
-/// 6.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "6.0";
+/// Version 7.0 fences the control v7 election `Priority` fields
+/// (`mem_used_pct` and `recent_failures`). A `Priority` travels inside
+/// `ElectionView`, `ControlSnapshot` and `ControlFrame`, so a 6.x frontend
+/// would accept the handshake and then misdecode a control frame. The fields
+/// are not postcard-compatible, so the major number is bumped rather than
+/// relying on the frame version check, which runs after decode.
+///
+/// Version 8.0 removes the unused parallel control state: `ControlKind::State`
+/// and `ControlSnapshot`'s `topology` and `codec` fields. Removing the variant
+/// shifts every later `ControlKind` index, and removing struct fields changes
+/// the snapshot shape, so a 7.x peer would misdecode after a successful
+/// handshake and the major number is bumped.
+///
+/// Version 9.0 is the first handshake whose `Welcome` names a typed
+/// [`Endpoint`] instead of a display-only socket string, so a client can open
+/// either a Unix socket or a Windows named pipe. Postcard is not
+/// self-describing, so an old daemon's `Welcome` cannot be read by a new
+/// client; the major bump makes the existing handshake refuse that daemon
+/// instead of failing later.
+///
+/// Version 9.1 adds camera and screen capture ops and events. Version 9.2 adds
+/// the audio device picker ops (`ListAudioDevices` and `SetAudioDevices`) and
+/// the `Reply::AudioDevices` payload as new variants at the end of [`Op`] and
+/// [`Reply`], so no existing variant index moves. The `video` and
+/// `audio-devices` capabilities let a frontend check for them before asking.
+///
+/// Compatibility is decided on the major number alone, so a 9.x client and a
+/// 9.y daemon keep talking when only additive frames changed.
+pub const IPC_PROTOCOL: &str = "9.5";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -82,7 +110,35 @@ pub const IPC_PROTOCOL: &str = "6.0";
 ///    the leaf-to-hub key rule can key. The two variants have different
 ///    postcard shapes, so the major number is bumped to refuse an old daemon
 ///    at the handshake rather than misdecode a voice snapshot.
-pub const IPC_VERSION: u16 = 17;
+/// 18: protocol 7.0. Control v7 added `Priority.mem_used_pct` and
+///    `Priority.recent_failures`, and `Priority` is embedded in
+///    `ElectionView`, `ControlSnapshot` and `ControlFrame`. The shape change
+///    is not postcard-compatible, so the major number is bumped.
+/// 19: protocol 8.0. `ControlKind::State` and `ControlSnapshot`'s `topology`
+///    and `codec` fields were removed. Removing a variant shifts the later
+///    postcard variant indices and removing fields changes the snapshot, so
+///    the major number is bumped.
+/// 20: protocol 9.0. `Welcome.socket: String` became `Welcome.endpoint:
+///    Endpoint`, the transport abstraction shared by Unix sockets and Windows
+///    named pipes. This is also a postcard-incompatible shape change.
+/// 21: protocol 9.1. `Op::StartVideo`/`StopVideo`, `DaemonEvent::VideoFrame`
+///    and `VideoSourceKind` add camera and screen capture to a call, behind
+///    the new `video` capability. The variants are appended, so an old client
+///    that does not advertise the capability never receives the event.
+/// 22: protocol 9.2. Audio device picker ops (`ListAudioDevices` and
+///    `SetAudioDevices`) and `Reply::AudioDevices` were appended to [`Op`] and
+///    [`Reply`], behind the `audio-devices` capability. The addition is
+///    postcard-compatible, so the major number stays at 9.
+/// 23: protocol 9.3. `Op::SetProfile` gained an optional avatar attachment id
+///    and the profile event can carry the image hash. This is a postcard
+///    shape change, so the major number stays at 9 because the field is
+///    appended and a 9.2 frontend never sends it.
+/// 24: protocol 9.4. `Op::StartDmCall` and `Reply::DmCall` add a one-to-one
+///    call started from the direct-message page. Both variants are appended,
+///    so no earlier discriminant moves.
+/// 25: protocol 9.5. `ConnectionStateDto` gained the measured NAT profile and
+///    `NetworkOptionsDto` gained the STUN server list used to measure it.
+pub const IPC_VERSION: u16 = 25;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -106,6 +162,9 @@ pub const CLIENT_NAME: &str = "ovvc-client";
 pub const CAP_VOICE: &str = "voice";
 /// Local audio engine counters for an active call.
 pub const CAP_VOICE_AUDIO: &str = "voice-audio";
+/// Camera and screen capture in a call, and the encoded frame events that
+/// carry them to a frontend.
+pub const CAP_VIDEO: &str = "video";
 /// Control sessions and snapshots.
 pub const CAP_CONTROL: &str = "control";
 /// Presence status.
@@ -114,6 +173,11 @@ pub const CAP_PRESENCE: &str = "presence";
 pub const CAP_TYPING: &str = "typing";
 /// Direct conversations.
 pub const CAP_DM: &str = "dm";
+/// A one-to-one call can be started from the direct-message page.
+///
+/// A frontend checks this before sending [`Op::StartDmCall`], so an older
+/// daemon is never asked for an op it cannot decode.
+pub const CAP_DM_CALL: &str = "dm-call";
 /// Attachment upload, fetch and caching.
 pub const CAP_ATTACHMENTS: &str = "attachments";
 /// Notification settings and notification events.
@@ -130,19 +194,29 @@ pub const CAP_THEME: &str = "theme";
 /// means a new client's `Hello` is still accepted by an older daemon, which
 /// rejects unknown client capability names.
 pub const CAP_CAPABILITIES: &str = "capabilities";
+/// The daemon can list capture and playback devices and switch the live call
+/// between them.
+///
+/// A frontend checks this before sending [`Op::ListAudioDevices`] or
+/// [`Op::SetAudioDevices`], so an older daemon is never asked for an op it
+/// cannot decode.
+pub const CAP_AUDIO_DEVICES: &str = "audio-devices";
 
 /// Everything this build's daemon can serve.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_VOICE,
     CAP_VOICE_AUDIO,
+    CAP_VIDEO,
     CAP_CONTROL,
     CAP_PRESENCE,
     CAP_TYPING,
     CAP_DM,
+    CAP_DM_CALL,
     CAP_ATTACHMENTS,
     CAP_NOTIFICATIONS,
     CAP_POLICY,
     CAP_CAPABILITIES,
+    CAP_AUDIO_DEVICES,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -154,10 +228,12 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
 pub const CLIENT_CAPABILITIES: &[&str] = &[
     CAP_VOICE,
     CAP_VOICE_AUDIO,
+    CAP_VIDEO,
     CAP_CONTROL,
     CAP_PRESENCE,
     CAP_TYPING,
     CAP_DM,
+    CAP_DM_CALL,
     CAP_ATTACHMENTS,
     CAP_NOTIFICATIONS,
     CAP_POLICY,
@@ -251,7 +327,9 @@ pub struct Welcome {
     pub public_key_hex: String,
     pub peer_id: Option<String>,
     pub data_dir: String,
-    pub socket: String,
+    /// Where this daemon listens. A client can use it to reattach, and the
+    /// display form is in [`Endpoint`]'s `Display` implementation.
+    pub endpoint: Endpoint,
 }
 
 impl Welcome {
@@ -262,7 +340,7 @@ impl Welcome {
         public_key_hex: impl Into<String>,
         peer_id: Option<String>,
         data_dir: impl Into<String>,
-        socket: impl Into<String>,
+        endpoint: Endpoint,
     ) -> Self {
         Self {
             protocol: IPC_PROTOCOL.to_string(),
@@ -276,7 +354,7 @@ impl Welcome {
             public_key_hex: public_key_hex.into(),
             peer_id,
             data_dir: data_dir.into(),
-            socket: socket.into(),
+            endpoint,
         }
     }
 }
@@ -305,6 +383,8 @@ pub struct NetworkOptionsDto {
     pub relay: Option<String>,
     pub upnp: bool,
     pub natpmp: bool,
+    /// STUN `host:port` endpoints for local NAT classification.
+    pub stun_servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +395,21 @@ pub struct ConnectionStateDto {
     pub listen_addresses: Vec<String>,
     pub external_addresses: Vec<String>,
     pub peers: Vec<PeerSnapshot>,
+    /// This machine's measured NAT, once classification has run.
+    pub nat: Option<NatProfileDto>,
+}
+
+/// The measured NAT behaviour, in a frontend-friendly shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatProfileDto {
+    /// How the NAT chooses an external mapping: `endpoint-independent`,
+    /// `address-dependent`, `address-and-port-dependent` or `unknown`.
+    pub mapping: String,
+    /// How the NAT allocates ports: `fixed`, `incremental`, `parity`,
+    /// `random` or `unknown`.
+    pub allocation: String,
+    /// How many observations the profile is based on.
+    pub observations: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,6 +475,24 @@ pub struct DaemonCapabilities {
     pub video_descriptor_only: bool,
 }
 
+/// One capture or playback device a picker can offer.
+///
+/// The daemon maps the audio crate's device record into this shape so a
+/// frontend does not depend on the backend or its direction enum.
+/// `input` and `output` are both true for a device that can do either, such as
+/// the ALSA `default` hint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceDto {
+    /// The name stored in the runtime selection and passed to the backend.
+    pub name: String,
+    /// A human-readable description for the picker.
+    pub description: String,
+    /// Whether the device can capture.
+    pub input: bool,
+    /// Whether the device can play back.
+    pub output: bool,
+}
+
 /// A guild's sidebar: categories plus every channel with its kind resolved.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelTreeDto {
@@ -394,6 +507,13 @@ pub use ovvc_core::{Diagnostic, ErrorClass, NotificationSettings, QuietHours};
 /// The definition lives in `ovvc-media` so the client event surface can name
 /// it without the frontend SDK depending on the local daemon protocol.
 pub use ovvc_control::VoiceAudioStats;
+
+/// Which capture the local video service should run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VideoSourceKind {
+    Camera,
+    Screen,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Op {
@@ -475,6 +595,7 @@ pub enum Op {
         about: String,
         pronouns: String,
         links: Vec<String>,
+        avatar: Option<AttachmentId>,
     },
     /// One member's profile plus counts derived from the guild log.
     GetMember {
@@ -683,6 +804,40 @@ pub enum Op {
     /// What this daemon build compiled and selected: audio backends,
     /// transports, codecs, features and the video descriptor state.
     Capabilities,
+    /// Start camera or screen capture for the local member's call.
+    ///
+    /// Appended after every older variant so a 9.0 client's postcard
+    /// discriminant for `Policy`, `ShutdownDaemon` and `Capabilities` does not
+    /// move.
+    StartVideo {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+    },
+    /// Stop the local member's video capture for a call.
+    StopVideo {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// List the audio devices a picker can offer, together with the devices
+    /// currently selected. Appended after the video ops so no earlier variant
+    /// index moves; gated by [`CAP_AUDIO_DEVICES`].
+    ListAudioDevices,
+    /// Choose the capture and playback devices. The daemon persists the
+    /// choice and switches every live call to it; the reply is the refreshed
+    /// device list, exactly as [`Op::ListAudioDevices`] would return.
+    SetAudioDevices {
+        capture_device: String,
+        playback_device: String,
+    },
+    /// Start or join the one-to-one voice call in a direct-message guild.
+    ///
+    /// Appended after the audio device ops so no earlier variant index moves.
+    /// The daemon finds or creates the `call` voice channel in the direct
+    /// guild and joins it through the same path as [`Op::VoiceJoin`].
+    StartDmCall {
+        guild_id: GuildId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -730,6 +885,20 @@ pub enum Reply {
     Policy(PolicyView),
     /// The runtime capability report; see [`Op::Capabilities`].
     Capabilities(DaemonCapabilities),
+    /// The devices a picker can offer and the current capture and playback
+    /// choices. Both audio device ops return this, so a setter reply also
+    /// refreshes the picker state. Appended after [`Reply::Capabilities`].
+    AudioDevices {
+        devices: Vec<AudioDeviceDto>,
+        capture_device: String,
+        playback_device: String,
+    },
+    /// The direct-message call channel and its snapshot after
+    /// [`Op::StartDmCall`]. Appended after [`Reply::AudioDevices`].
+    DmCall {
+        channel_id: ChannelId,
+        snapshot: ovvc_control::VoiceSnapshot,
+    },
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -853,6 +1022,22 @@ pub enum DaemonEvent {
     /// bug, a security rejection and a user error, so a frontend can colour and
     /// retain each one appropriately.
     Diagnostic(Diagnostic),
+    /// One complete encoded camera or screen access unit for a call.
+    ///
+    /// The payload is a VP9 (the default) or AV1 access unit. A frontend
+    /// feeds it to a decoder and starts a decoder only on a `keyframe` unit. The event is only sent to
+    /// clients that advertise [`CAP_VIDEO`].
+    VideoFrame {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        author: AuthorId,
+        source: VideoSourceKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1060,7 +1245,7 @@ mod tests {
             "00",
             None,
             "/tmp/ovvc",
-            "/tmp/ovvc/daemon.sock",
+            Endpoint::Unix("/tmp/ovvc/daemon.sock".into()),
         );
         assert_eq!(welcome.protocol, IPC_PROTOCOL);
         assert_eq!(
@@ -1075,18 +1260,77 @@ mod tests {
     }
 
     #[test]
-    fn the_flat_star_shape_change_is_fenced_by_a_major_bump() {
-        assert_eq!(IPC_PROTOCOL, "6.0");
-        assert_eq!(IPC_VERSION, 17);
-        assert_eq!(protocol_major(IPC_PROTOCOL), Some(6));
-        // A 5.x daemon cannot decode the new voice snapshot.
+    fn the_current_wire_shape_is_fenced_from_every_older_major() {
+        assert_eq!(IPC_PROTOCOL, "9.5");
+        assert_eq!(IPC_VERSION, 25);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(9));
+        // An 8.x daemon has a string `socket` where this build expects a typed
+        // endpoint, so both the control snapshot and the welcome are unsafe to
+        // decode from an older peer.
+        assert_ne!(protocol_major("8.0"), protocol_major(IPC_PROTOCOL));
+        assert_ne!(protocol_major("7.0"), protocol_major(IPC_PROTOCOL));
+        assert_ne!(protocol_major("6.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("5.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("4.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("3.1"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("2.0"), protocol_major(IPC_PROTOCOL));
         assert_ne!(protocol_major("1.0"), protocol_major(IPC_PROTOCOL));
-        // A 6.0 client and a 6.y daemon share a major and keep talking.
-        assert_eq!(protocol_major("6.0"), protocol_major(IPC_PROTOCOL));
+        // A 9.0 client and a 9.y daemon share a major and keep talking.
+        assert_eq!(protocol_major("9.0"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(protocol_major("9.3"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(protocol_major("9.4"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(protocol_major("9.5"), protocol_major(IPC_PROTOCOL));
+    }
+
+    #[test]
+    fn the_audio_device_ops_and_reply_roundtrip() {
+        let request = Op::ListAudioDevices;
+        assert_eq!(roundtrip(&request), request);
+
+        let set = Op::SetAudioDevices {
+            capture_device: "plughw:1,0".to_string(),
+            playback_device: "default".to_string(),
+        };
+        assert_eq!(roundtrip(&set), set);
+
+        let reply = Reply::AudioDevices {
+            devices: vec![
+                AudioDeviceDto {
+                    name: "default".to_string(),
+                    description: "Default device".to_string(),
+                    input: true,
+                    output: true,
+                },
+                AudioDeviceDto {
+                    name: "plughw:0,0".to_string(),
+                    description: "Built-in audio".to_string(),
+                    input: false,
+                    output: true,
+                },
+            ],
+            capture_device: "default".to_string(),
+            playback_device: "plughw:0,0".to_string(),
+        };
+        assert_eq!(roundtrip(&reply), reply);
+    }
+
+    #[test]
+    fn the_audio_devices_capability_is_advertised_by_the_daemon() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_AUDIO_DEVICES));
+        let welcome = Welcome::for_daemon(
+            "0.1.0",
+            AuthorId([1u8; 32]),
+            "00",
+            None,
+            "/d",
+            Endpoint::Unix("/s".into()),
+        );
+        assert!(
+            welcome
+                .capabilities
+                .iter()
+                .any(|name| name == CAP_AUDIO_DEVICES)
+        );
     }
 
     #[test]
@@ -1167,8 +1411,20 @@ mod tests {
         // in the client registry.
         assert!(DAEMON_CAPABILITIES.contains(&CAP_CAPABILITIES));
         assert!(!CLIENT_CAPABILITIES.contains(&CAP_CAPABILITIES));
-        let welcome = Welcome::for_daemon("0.1.0", AuthorId([1u8; 32]), "00", None, "/d", "/s");
-        assert!(welcome.capabilities.iter().any(|name| name == CAP_CAPABILITIES));
+        let welcome = Welcome::for_daemon(
+            "0.1.0",
+            AuthorId([1u8; 32]),
+            "00",
+            None,
+            "/d",
+            Endpoint::Unix("/s".into()),
+        );
+        assert!(
+            welcome
+                .capabilities
+                .iter()
+                .any(|name| name == CAP_CAPABILITIES)
+        );
     }
 
     #[test]
@@ -1218,6 +1474,28 @@ mod tests {
             guild_id: GuildId([4u8; 32]),
         };
         assert_eq!(roundtrip(&op), op);
+    }
+
+    #[test]
+    fn a_control_snapshot_roundtrips_after_the_shape_change() {
+        use ovvc_control::{ControlSession, ElectionConfig};
+
+        let guild = GuildId([4u8; 32]);
+        let snapshot = ControlSession::new(
+            guild,
+            SessionId::for_guild(guild),
+            ElectionConfig::default(),
+            [],
+        )
+        .snapshot(0);
+
+        let reply = Reply::Control(snapshot.clone());
+        assert_eq!(roundtrip(&reply), reply);
+        let event = DaemonEvent::ControlState {
+            guild_id: guild,
+            snapshot,
+        };
+        assert_eq!(roundtrip(&event), event);
     }
 
     #[test]
@@ -1297,6 +1575,24 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_state_with_a_nat_profile_roundtrips() {
+        let dto = ConnectionStateDto {
+            guild_id: GuildId([1; 32]),
+            connected: true,
+            peer_id: Some("12D3KooWexample".to_string()),
+            listen_addresses: vec!["/ip4/0.0.0.0/tcp/41000".to_string()],
+            external_addresses: Vec::new(),
+            peers: Vec::new(),
+            nat: Some(NatProfileDto {
+                mapping: "endpoint-independent".to_string(),
+                allocation: "incremental".to_string(),
+                observations: 3,
+            }),
+        };
+        assert_eq!(roundtrip(&dto), dto);
+    }
+
+    #[test]
     fn frames_roundtrip_with_requests_and_results() {
         let hello = Frame::Hello(Hello::new(CLIENT_NAME));
         assert_eq!(roundtrip(&hello), hello);
@@ -1345,6 +1641,7 @@ mod tests {
                 about: "hi".to_string(),
                 pronouns: "they".to_string(),
                 links: vec!["https://example.com".to_string()],
+                avatar: None,
             },
         ];
         for op in ops {

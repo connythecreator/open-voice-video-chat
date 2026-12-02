@@ -17,16 +17,11 @@
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ovvc_ipc::{CAP_CAPABILITIES, DaemonCapabilities, DaemonClient, Op, Reply};
-use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
 const STARTUP: Duration = Duration::from_secs(15);
 const SHUTDOWN: Duration = Duration::from_secs(10);
 
@@ -42,127 +37,42 @@ fn pipewire_build() -> bool {
     cfg!(all(target_os = "linux", feature = "pipewire"))
 }
 
-struct DaemonProcess {
-    child: Child,
-    _root: TempDir,
-    socket: PathBuf,
-}
+#[path = "support/mod.rs"]
+mod support;
+use support::DaemonProcess;
 
 impl DaemonProcess {
     /// Start a daemon whose config selects `backend`.
     fn start(backend: &str) -> Self {
-        let root = tempfile::tempdir().expect("temp dir");
-        let config_dir = root.path().join("config");
-        let data_dir = root.path().join("data");
-        let run_dir = root.path().join("run");
-        let home = root.path().join("home");
-        std::fs::create_dir_all(&config_dir).expect("config dir");
-        std::fs::create_dir_all(&run_dir).expect("run dir");
-        std::fs::create_dir_all(home.join("runtime")).expect("home runtime dir");
-
-        let socket = run_dir.join("daemon.sock");
-        let config_file = root.path().join("daemon.toml");
-        std::fs::write(
-            &config_file,
-            format!(
-                "data_dir = {:?}\nsocket = {:?}\n\
-                 [audio]\n\
-                 backend = {:?}\n\
-                 engine = \"opus\"\n\
-                 sample_rate = 48000\n\
-                 frame_ms = 20\n\
-                 profile = \"voice-standard\"\n\
-                 [media]\n\
-                 transport = \"webrtc\"\n\
-                 ice_servers = []\n",
-                data_dir.display().to_string(),
-                socket.display().to_string(),
-                backend,
-            ),
+        DaemonProcess::start_with_config(
+            |data_dir, socket| {
+                format!(
+                    "data_dir = {:?}\nsocket = {:?}\n\
+                     [audio]\n\
+                     backend = {:?}\n\
+                     engine = \"opus\"\n\
+                     sample_rate = 48000\n\
+                     frame_ms = 20\n\
+                     profile = \"voice-standard\"\n\
+                     [media]\n\
+                     transport = \"webrtc\"\n\
+                     ice_servers = []\n",
+                    data_dir.display().to_string(),
+                    socket.display().to_string(),
+                    backend,
+                )
+            },
+            &[],
+            false,
         )
-        .expect("write config");
-
-        let child = Command::new(BIN)
-            .arg("--config")
-            .arg(&config_file)
-            .env("OVVC_CONFIG_DIR", &config_dir)
-            .env("OVVC_SYSTEM_CONFIG", config_dir.join("system.toml"))
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", home.join(".local").join("share"))
-            .env("XDG_RUNTIME_DIR", home.join("runtime"))
-            .env_remove("OVVC_DATA_DIR")
-            .env_remove("OVVC_SOCKET")
-            .env_remove("OVVC_PROFILE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ovvc-daemon");
-        Self {
-            child,
-            _root: root,
-            socket,
-        }
-    }
-
-    fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    async fn wait_for_socket(&mut self, budget: Duration) -> bool {
-        let deadline = Instant::now() + budget;
-        loop {
-            if self.socket.exists() {
-                return true;
-            }
-            if self.child.try_wait().ok().flatten().is_some() {
-                return false;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    async fn wait_exit(&mut self, budget: Duration) -> bool {
-        let deadline = Instant::now() + budget;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return true,
-                Ok(None) if Instant::now() >= deadline => return false,
-                Ok(None) => {}
-                Err(error) => panic!("waiting for daemon: {error}"),
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    /// The daemon's stderr, for a process that has already exited.
-    fn stderr(&mut self) -> String {
-        let mut text = String::new();
-        if let Some(mut pipe) = self.child.stderr.take() {
-            let _ = pipe.read_to_string(&mut text);
-        }
-        text
     }
 
     async fn shutdown(&mut self, client: &DaemonClient) {
         let _ = client.call(Op::ShutdownDaemon).await;
         assert!(
-            self.wait_exit(SHUTDOWN).await,
+            self.wait_exit(SHUTDOWN).await.is_some(),
             "daemon did not exit after ShutdownDaemon"
         );
-    }
-}
-
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 }
 
@@ -197,7 +107,10 @@ async fn a_default_build_reports_null_and_a_pipewire_build_reports_auto() {
     // sent a request it cannot parse.
     let state = client.state();
     assert!(
-        state.capabilities.iter().any(|name| name == CAP_CAPABILITIES),
+        state
+            .capabilities
+            .iter()
+            .any(|name| name == CAP_CAPABILITIES),
         "Welcome did not advertise the capability report: {:?}",
         state.capabilities
     );
@@ -219,8 +132,12 @@ async fn a_default_build_reports_null_and_a_pipewire_build_reports_auto() {
     );
     assert_eq!(report.media_transport_selected, "webrtc");
     assert!(
-        report.video_descriptor_only,
-        "video has no live path and must say so: {report:?}"
+        !report.video_descriptor_only,
+        "this build now has a live video service and must say so: {report:?}"
+    );
+    assert!(
+        report.features.iter().any(|feature| feature == "video"),
+        "the video feature must be reported: {report:?}"
     );
     assert!(
         report.features.iter().any(|feature| feature == "e2ee"),
@@ -247,15 +164,34 @@ async fn a_default_build_reports_null_and_a_pipewire_build_reports_auto() {
             "a pipewire build must report live audio: {report:?}"
         );
     } else {
-        assert_eq!(
-            report.audio_backends_compiled,
-            vec!["null".to_string()],
+        let compiled = &report.audio_backends_compiled;
+        assert!(
+            compiled.contains(&"null".to_string()),
+            "a default build must always report the null backend: {report:?}"
+        );
+        assert!(
+            !compiled.contains(&"pipewire".to_string()),
             "a default build must not claim PipeWire: {report:?}"
         );
-        assert_eq!(
-            report.audio_backend_selected, "null",
-            "auto must resolve to the silent null backend and say so"
-        );
+        // The ALSA backend is compiled on Linux and loads libasound at run
+        // time, so a default Linux build reports it without claiming a live
+        // call path.
+        if cfg!(target_os = "linux") {
+            assert!(
+                compiled.contains(&"alsa".to_string()),
+                "the ALSA backend is compiled on Linux: {report:?}"
+            );
+            assert_eq!(
+                report.audio_backend_selected, "auto",
+                "auto is the configured selection, and Linux has a live backend behind it: \
+                 {report:?}"
+            );
+        } else {
+            assert_eq!(
+                report.audio_backend_selected, "null",
+                "without a live backend auto resolves to null and says so"
+            );
+        }
         assert!(
             !report
                 .features
@@ -287,7 +223,7 @@ async fn an_explicit_pipewire_backend_without_the_feature_refuses_to_start() {
         daemon.shutdown(&client).await;
     } else {
         assert!(
-            daemon.wait_exit(STARTUP).await,
+            daemon.wait_exit(STARTUP).await.is_some(),
             "a default daemon must refuse audio.backend = \"pipewire\" instead of starting"
         );
         let status = daemon

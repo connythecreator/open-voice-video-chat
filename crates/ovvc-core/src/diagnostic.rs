@@ -58,9 +58,13 @@ impl ErrorClass {
 
     /// Classify a core error.
     ///
-    /// Not found and invalid input are user conditions; a signature failure is
-    /// a security rejection; storage, I/O, decoding and impossible-id failures
-    /// are bugs because the domain should not produce them from valid input.
+    /// Not found and invalid input are user conditions; signature, decoding
+    /// and corrupt-log failures are security rejections; a storage backend
+    /// failing is an operational condition. I/O is split by its [`ErrorKind`],
+    /// because a dropped connection and a permission error deserve different
+    /// advice. Only an impossible id remains a bug.
+    ///
+    /// [`ErrorKind`]: std::io::ErrorKind
     pub fn from_core_error(error: &CoreError) -> Self {
         match error {
             CoreError::NotFound(_) | CoreError::InvalidInput(_) | CoreError::InvalidId(_) => {
@@ -68,12 +72,41 @@ impl ErrorClass {
             }
             CoreError::EventTooLarge(_) => ErrorClass::User,
             CoreError::InvalidSignature | CoreError::Signature(_) => ErrorClass::Security,
-            CoreError::Io(_)
-            | CoreError::Backend(_)
-            | CoreError::Postcard(_)
-            | CoreError::InvalidEventId
-            | CoreError::CorruptLog { .. } => ErrorClass::Bug,
+            // Bytes that do not decode were refused at the trust boundary;
+            // they are not evidence of a defect in this binary.
+            CoreError::Postcard(_) => ErrorClass::Security,
+            // A log that fails its own checks has been damaged or tampered
+            // with, so it is refused rather than reported as a bug.
+            CoreError::CorruptLog { .. } => ErrorClass::Security,
+            // A backend failure is a runtime condition the daemon can report
+            // and retry.
+            CoreError::Backend(_) => ErrorClass::Operational,
+            CoreError::Io(error) => io_class(error.kind()),
+            CoreError::InvalidEventId => ErrorClass::Bug,
         }
+    }
+}
+
+/// Classify an I/O error by the condition it names.
+///
+/// A peer dropping a connection, a timeout or a non-blocking retry is part of
+/// normal operation. A permission, path or data error is not, and stays a bug
+/// so it is reported with context instead of being retried silently.
+fn io_class(kind: std::io::ErrorKind) -> ErrorClass {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::BrokenPipe
+        | ErrorKind::NotConnected
+        | ErrorKind::TimedOut
+        | ErrorKind::WouldBlock
+        | ErrorKind::Interrupted
+        | ErrorKind::UnexpectedEof
+        | ErrorKind::AddrInUse
+        | ErrorKind::AddrNotAvailable => ErrorClass::Operational,
+        _ => ErrorClass::Bug,
     }
 }
 
@@ -211,21 +244,41 @@ mod tests {
             (CoreError::InvalidId("id".to_string()), ErrorClass::User),
             (CoreError::EventTooLarge(9), ErrorClass::User),
             (CoreError::InvalidSignature, ErrorClass::Security),
-            (CoreError::Backend("db".to_string()), ErrorClass::Bug),
+            (
+                CoreError::Backend("db".to_string()),
+                ErrorClass::Operational,
+            ),
             (CoreError::InvalidEventId, ErrorClass::Bug),
             (
                 CoreError::CorruptLog {
                     path: std::path::PathBuf::from("/tmp/log"),
                     reason: "torn".to_string(),
                 },
-                ErrorClass::Bug,
+                ErrorClass::Security,
             ),
         ];
         for (error, expected) in table {
             assert_eq!(ErrorClass::from_core_error(&error), expected, "{error}");
         }
-        let io: CoreError = std::io::Error::other("disk").into();
-        assert_eq!(ErrorClass::from_core_error(&io), ErrorClass::Bug);
+
+        let postcard: CoreError = postcard::from_bytes::<u32>(&[]).unwrap_err().into();
+        assert_eq!(ErrorClass::from_core_error(&postcard), ErrorClass::Security);
+
+        for (kind, expected) in [
+            (std::io::ErrorKind::TimedOut, ErrorClass::Operational),
+            (std::io::ErrorKind::ConnectionReset, ErrorClass::Operational),
+            (std::io::ErrorKind::UnexpectedEof, ErrorClass::Operational),
+            (std::io::ErrorKind::PermissionDenied, ErrorClass::Bug),
+            (std::io::ErrorKind::InvalidData, ErrorClass::Bug),
+            (std::io::ErrorKind::Other, ErrorClass::Bug),
+        ] {
+            let io: CoreError = std::io::Error::new(kind, "io").into();
+            assert_eq!(
+                ErrorClass::from_core_error(&io),
+                expected,
+                "io kind {kind:?}"
+            );
+        }
     }
 
     #[test]

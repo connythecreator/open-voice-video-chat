@@ -21,4 +21,5 @@ mod log;
 mod store;
 
 pub use error::{Result, StoreError};
+pub use log::{RECORD_CHECKSUM_FLAG, SEGMENT_MAGIC};
 pub use store::Store;

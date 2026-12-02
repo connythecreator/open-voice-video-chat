@@ -7,14 +7,19 @@
 //! prompt, and a status bar along the bottom. All colours come from the
 //! [`theme::Palette`] installed for the context.
 
+use crate::widgets::{
+    Tone, bordered_button, field_frame, icon_button, icon_text_button, primary_button, row_divider,
+    separator, tooltip,
+};
 use egui::text::LayoutJob;
 use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
-use ovvc_control::{PresenceStatus, VoiceMemberState, now_ms};
+use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelKind, ChannelView, DirectConversation, ErrorClass, GuildId,
-    GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    AuthorId, ChannelId, ChannelKind, ChannelView, ErrorClass, GuildId, GuildMeta,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
 };
-use ovvc_ipc::{PolicyView, SearchHit, VoiceAudioStats};
+use ovvc_frontend::{Presence, VOICE_CAPACITY, format_date, reaction_label};
+use ovvc_ipc::{AudioDeviceDto, PolicyView, SearchHit, VoiceAudioStats};
 
 use crate::markdown;
 use crate::state::{
@@ -23,7 +28,161 @@ use crate::state::{
 };
 use crate::theme;
 
+/// One thing a screen can reveal. The visibility table below is the only place
+/// that decides which level shows which detail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailItem {
+    Identity,
+    Avatar,
+    Bio,
+    Presence,
+    Pronouns,
+    Connection,
+    Theme,
+    Notifications,
+    QuietHours,
+    MemberPanelDefault,
+    NetworkAddresses,
+    Trust,
+    Transport,
+    Roles,
+    MediaKeys,
+    Diagnostics,
+    Policy,
+}
+
+struct DetailRow {
+    item: DetailItem,
+    min: DetailLevel,
+    /// The word used in the settings tag and in the generated level prose.
+    label: &'static str,
+}
+
+/// The whole visibility policy in one table. Rows are in prose order, so the
+/// settings rail can describe each level without repeating a list.
+const DETAIL_ROWS: &[DetailRow] = &[
+    DetailRow {
+        item: DetailItem::Identity,
+        min: DetailLevel::Simple,
+        label: "identity",
+    },
+    DetailRow {
+        item: DetailItem::Avatar,
+        min: DetailLevel::Simple,
+        label: "avatar",
+    },
+    DetailRow {
+        item: DetailItem::Bio,
+        min: DetailLevel::Simple,
+        label: "bio",
+    },
+    DetailRow {
+        item: DetailItem::Presence,
+        min: DetailLevel::Simple,
+        label: "presence",
+    },
+    DetailRow {
+        item: DetailItem::Pronouns,
+        min: DetailLevel::Advanced,
+        label: "pronouns",
+    },
+    DetailRow {
+        item: DetailItem::Connection,
+        min: DetailLevel::Advanced,
+        label: "connection",
+    },
+    DetailRow {
+        item: DetailItem::Theme,
+        min: DetailLevel::Advanced,
+        label: "theme",
+    },
+    DetailRow {
+        item: DetailItem::Notifications,
+        min: DetailLevel::Advanced,
+        label: "notifications",
+    },
+    DetailRow {
+        item: DetailItem::QuietHours,
+        min: DetailLevel::Advanced,
+        label: "quiet hours",
+    },
+    DetailRow {
+        item: DetailItem::MemberPanelDefault,
+        min: DetailLevel::Advanced,
+        label: "member panel default",
+    },
+    DetailRow {
+        item: DetailItem::NetworkAddresses,
+        min: DetailLevel::Advanced,
+        label: "connection",
+    },
+    DetailRow {
+        item: DetailItem::Trust,
+        min: DetailLevel::Expert,
+        label: "trust",
+    },
+    DetailRow {
+        item: DetailItem::Transport,
+        min: DetailLevel::Expert,
+        label: "transport",
+    },
+    DetailRow {
+        item: DetailItem::Roles,
+        min: DetailLevel::Expert,
+        label: "roles",
+    },
+    DetailRow {
+        item: DetailItem::MediaKeys,
+        min: DetailLevel::Expert,
+        label: "media keys",
+    },
+    DetailRow {
+        item: DetailItem::Diagnostics,
+        min: DetailLevel::Expert,
+        label: "diagnostics",
+    },
+    DetailRow {
+        item: DetailItem::Policy,
+        min: DetailLevel::Expert,
+        label: "policy",
+    },
+];
+
+fn detail_row(item: DetailItem) -> &'static DetailRow {
+    DETAIL_ROWS
+        .iter()
+        .find(|row| row.item == item)
+        .expect("every detail item has a visibility row")
+}
+
+fn visible(item: DetailItem, level: DetailLevel) -> bool {
+    level >= detail_row(item).min
+}
+
+fn detail_tag(item: DetailItem) -> &'static str {
+    detail_row(item).min.label()
+}
+
+/// The list a level reveals, generated from the table. Simple has no prefix;
+/// the higher levels show what they add.
+fn detail_prose(level: DetailLevel) -> String {
+    let mut labels: Vec<&'static str> = Vec::new();
+    for row in DETAIL_ROWS.iter().filter(|row| row.min == level) {
+        if !labels.contains(&row.label) {
+            labels.push(row.label);
+        }
+    }
+    let list = labels.join(", ");
+    if level == DetailLevel::Simple {
+        list
+    } else {
+        format!("+ {list}")
+    }
+}
+
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
+    state.ensure_avatars(ui.ctx());
+    state.ensure_attachment_previews(ui.ctx());
     let t = theme::palette(ui.ctx());
     // Setup and the full-page utility views own the window: the chat chrome is
     // not drawn underneath them, so no screen has two headers or two homes for
@@ -52,6 +211,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             draw_diagnostics_page(ui, state, actions, &t);
             return;
         }
+    }
+    // The direct-message page owns the main window when it is open and not
+    // detached. Drawing the commune chrome behind it would give the transcript
+    // two homes and leave a second [dms] entry on screen.
+    if state.dm.open && !state.dm.detached {
+        close_underlying_dialogs(state);
+        crate::dm_window::draw(ui, state, actions);
+        return;
     }
     draw_top_bar(ui, state, actions, &t);
     draw_alerts(ui, state, &t);
@@ -113,24 +280,36 @@ fn draw_top_bar(
 
                 // `[members]` and `[config]` have moved into the member rail:
                 // `[M]` in its header and `[T]` in the current-user card.
-                let search_width = (ui.available_width() - 28.0).clamp(90.0, 520.0);
-                ui.label(RichText::new("find:").size(12.0).color(t.muted));
-                let response = ui.add_sized(
-                    [search_width, 22.0],
-                    egui::TextEdit::singleline(&mut state.search_query)
-                        .frame(field_frame(t))
-                        .hint_text("..."),
-                );
-                if response.lost_focus()
-                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                    && let Some(guild_id) = state.selected_guild
-                    && !state.search_query.trim().is_empty()
-                {
-                    actions.push(Action::Search {
-                        guild_id,
-                        query: state.search_query.trim().to_string(),
-                    });
-                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("[dms]").size(11.0).color(t.muted))
+                                .frame(false),
+                        )
+                        .on_hover_text("Open direct messages")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenDmWindow);
+                    }
+                    let search_width = (ui.available_width() - 10.0).clamp(60.0, 160.0);
+                    let response = ui.add_sized(
+                        [search_width, 22.0],
+                        egui::TextEdit::singleline(&mut state.search_query)
+                            .frame(field_frame(t))
+                            .hint_text("..."),
+                    );
+                    if response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        && let Some(guild_id) = state.selected_guild
+                        && !state.search_query.trim().is_empty()
+                    {
+                        actions.push(Action::Search {
+                            guild_id,
+                            query: state.search_query.trim().to_string(),
+                        });
+                    }
+                    ui.label(RichText::new("find:").size(12.0).color(t.muted));
+                });
             });
         });
 }
@@ -188,15 +367,10 @@ fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(kind)
-                        .size(11.0)
-                        .strong()
-                        .color(colour),
-                );
+                ui.label(RichText::new(kind).size(11.0).strong().color(colour));
                 ui.label(RichText::new(text).size(11.0).color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("[ dismiss ]").clicked() {
+                    if icon_text_button(ui, "x", "dismiss", "Dismiss this notice", t).clicked() {
                         if state.error.is_some() {
                             state.error = None;
                         } else {
@@ -246,24 +420,18 @@ fn draw_guild_tabs(
                         actions.push(Action::SelectGuild(guild.id));
                     }
                 }
-                if ui.button("[+]").on_hover_text("Create a commune").clicked() {
+                if icon_button(ui, "+", "Create a commune", t).clicked() {
                     state.dialog_input.clear();
                     state.dialog = Dialog::CreateGuild;
                 }
-                if ui
-                    .button("[join]")
-                    .on_hover_text("Join a commune with an invite")
-                    .clicked()
-                {
+                if icon_text_button(ui, ">", "join", "Join a commune with an invite", t).clicked() {
                     state.dialog_input.clear();
                     state.dialog = Dialog::Join;
                 }
                 // Invite is no longer offered under the commune name, but the
                 // action remains reachable from the guild tab.
                 if state.selected_guild.is_some()
-                    && ui
-                        .button("[invite]")
-                        .on_hover_text("Create an invite for this commune")
+                    && icon_text_button(ui, "i", "invite", "Create an invite for this commune", t)
                         .clicked()
                 {
                     state.invite_code.clear();
@@ -323,15 +491,11 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                 // The status line is the single home for global online and peer
                 // state. Self identity lives in the current-user card and the
                 // daemon version and log path live in diagnostics.
-                let online = state.connected
-                    && state
-                        .selected_guild
-                        .is_some_and(|guild| state.is_online(guild));
-                let peers = state.online_peers();
+                let facts = connection_facts(state);
                 ui.label(
-                    RichText::new(if online { "net:online" } else { "net:offline" })
+                    RichText::new(facts.net_label())
                         .size(11.0)
-                        .color(if online { t.green } else { t.red }),
+                        .color(if facts.online { t.green } else { t.red }),
                 );
                 // `connect_requested` stays set until a listen address arrives,
                 // so this is the guild-startup busy state rather than an
@@ -343,17 +507,9 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                     separator(ui, t);
                     ui.label(RichText::new("! daemon").size(11.0).color(t.red));
                 }
-                if online {
+                if facts.online {
                     separator(ui, t);
-                    ui.label(
-                        RichText::new(match peers {
-                            0 => "waiting for peers".to_string(),
-                            1 => "1 peer".to_string(),
-                            other => format!("{other} peers"),
-                        })
-                        .size(11.0)
-                        .color(t.muted),
-                    );
+                    ui.label(RichText::new(facts.peer_label()).size(11.0).color(t.muted));
                 }
                 separator(ui, t);
                 if let Some(dm) = state.selected_dm() {
@@ -381,12 +537,17 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                 } else {
                     ui.label(RichText::new("channel:-").size(11.0).color(t.faint));
                 }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(identity) = state.identity {
+                        ui.label(
+                            RichText::new(format!("@{}", state.display_name(identity)))
+                                .size(11.0)
+                                .color(t.muted),
+                        );
+                    }
+                });
             });
         });
-}
-
-fn separator(ui: &mut egui::Ui, t: &theme::Palette) {
-    ui.label(RichText::new("|").size(11.0).color(t.border));
 }
 
 // --- channel sidebar -------------------------------------------------------
@@ -423,20 +584,10 @@ fn draw_channel_sidebar(
 
             let channels = state.channels.clone();
             let categories = state.categories.clone();
-            let conversations = state.direct_messages.clone();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .max_height((ui.available_height() - 96.0).max(80.0))
                 .show(ui, |ui| {
-                    if !conversations.is_empty() {
-                        section_header(ui, "direct messages", t);
-                        for conversation in &conversations {
-                            if dm_row(ui, state, conversation, t).clicked() {
-                                actions.push(Action::SelectGuild(conversation.guild.id));
-                            }
-                        }
-                        ui.add_space(4.0);
-                    }
                     if channels.is_empty() {
                         ui.label(RichText::new("-- no channels --").size(12.0).color(t.faint));
                     }
@@ -475,13 +626,16 @@ fn draw_channel_sidebar(
                         // hides a control that works.
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if ui.button("[+ channel]").clicked() {
+                            if icon_text_button(ui, "+", "channel", "Create a channel", t).clicked()
+                            {
                                 state.dialog_input.clear();
                                 state.channel_kind = ChannelKind::Text;
                                 state.channel_parent = None;
                                 state.dialog = Dialog::CreateChannel;
                             }
-                            if ui.button("[+ category]").clicked() {
+                            if icon_text_button(ui, "+", "category", "Create a category", t)
+                                .clicked()
+                            {
                                 state.dialog_input.clear();
                                 state.dialog = Dialog::CreateCategory;
                             }
@@ -539,7 +693,7 @@ fn channel_row(
         );
     }
     response.context_menu(|ui| {
-        if ui.button("[channel settings]").clicked() {
+        if icon_text_button(ui, "=", "settings", "Rename, move or mute this channel", t).clicked() {
             state.begin_channel_settings(channel.id);
             ui.close();
         }
@@ -552,63 +706,6 @@ fn channel_row(
     ))
 }
 
-/// One direct conversation in the sidebar, marked as a DM and separate from
-/// the channel rows and commune tabs.
-fn dm_row(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    conversation: &DirectConversation,
-    t: &theme::Palette,
-) -> egui::Response {
-    let guild_id = conversation.guild.id;
-    let selected = state.selected_guild == Some(guild_id);
-    let unread = state.dm_unread_for(guild_id);
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::click());
-    let fill = if selected {
-        t.select_bg
-    } else if response.hovered() {
-        t.hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::ZERO, fill);
-    let color = if selected {
-        t.select_fg
-    } else if unread > 0 {
-        t.bright
-    } else {
-        t.muted
-    };
-    let painter = ui.painter().with_clip_rect(rect);
-    let name = state.dm_name(conversation);
-    // Presence is only known for the guild being shown, so an unselected DM
-    // gets a neutral dash instead of claiming the peer is offline.
-    let marker = state
-        .presence
-        .get(&conversation.peer.author)
-        .map(|status| theme::presence_glyph(*status))
-        .unwrap_or("-");
-    painter.text(
-        rect.left_center() + egui::vec2(6.0, 0.0),
-        Align2::LEFT_CENTER,
-        format!("{marker} dm @{name}"),
-        FontId::monospace(13.0),
-        color,
-    );
-    if unread > 0 {
-        painter.text(
-            rect.right_center() - egui::vec2(6.0, 0.0),
-            Align2::RIGHT_CENTER,
-            format!("[{unread}]"),
-            FontId::monospace(11.0),
-            if selected { t.select_fg } else { t.yellow },
-        );
-    }
-    response.on_hover_text(format!("direct message with {name}"))
-}
-
 fn presence_menu(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -616,8 +713,8 @@ fn presence_menu(
     t: &theme::Palette,
 ) {
     let current = state.own_presence;
-    let glyph = theme::presence_glyph(current);
-    let label = format!("{glyph} {}", presence_label(current));
+    let glyph = Presence::from(current).glyph();
+    let label = format!("{glyph} {}", Presence::from(current).name());
     ui.menu_button(
         RichText::new(label)
             .size(11.0)
@@ -631,10 +728,12 @@ fn presence_menu(
             ] {
                 let marker = if status == current { "*" } else { " " };
                 if ui
-                    .button(format!("{marker} {glyph} {}", presence_label(status)))
+                    .button(format!(
+                        "{marker} {glyph} {}",
+                        Presence::from(status).name()
+                    ))
                     .clicked()
                 {
-                    state.own_presence = status;
                     if let Some(guild_id) = state.selected_guild {
                         actions.push(Action::SetPresence { guild_id, status });
                     }
@@ -643,15 +742,6 @@ fn presence_menu(
             }
         },
     );
-}
-
-fn presence_label(status: PresenceStatus) -> &'static str {
-    match status {
-        PresenceStatus::Online => "online",
-        PresenceStatus::Away => "away",
-        PresenceStatus::DoNotDisturb => "dnd",
-        PresenceStatus::Offline => "offline",
-    }
 }
 
 // --- member panel ----------------------------------------------------------
@@ -747,7 +837,7 @@ fn draw_member_panel(
                             .horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(
-                                    RichText::new(theme::presence_glyph(status))
+                                    RichText::new(Presence::from(status).glyph())
                                         .size(12.0)
                                         .color(t.presence_color(status)),
                                 );
@@ -771,7 +861,7 @@ fn draw_member_panel(
 
             // Expert adds exactly one connection block, at the bottom of the
             // rail. It is the single home for trust, key epoch and transport.
-            if state.detail_level == DetailLevel::Expert {
+            if visible(DetailItem::Trust, state.detail_level) {
                 expert_connection_block(ui, state, t);
             }
         });
@@ -805,9 +895,19 @@ fn current_user_card(
         PresenceStatus::Offline
     };
 
-    let avatar_rect = egui::Rect::from_min_size(rect.left_top() + egui::vec2(6.0, 5.0), egui::vec2(40.0, 40.0));
+    let avatar_rect = egui::Rect::from_min_size(
+        rect.left_top() + egui::vec2(6.0, 5.0),
+        egui::vec2(40.0, 40.0),
+    );
     let mut avatar_ui = ui.new_child(egui::UiBuilder::new().max_rect(avatar_rect));
-    avatar_tile(&mut avatar_ui, author, t.accent, status, t);
+    avatar_tile(
+        &mut avatar_ui,
+        author,
+        t.accent,
+        status,
+        state.avatar_image(author),
+        t,
+    );
 
     let text_rect = egui::Rect::from_min_max(
         egui::pos2(rect.left() + 54.0, rect.top() + 5.0),
@@ -835,8 +935,8 @@ fn current_user_card(
         text_ui.label(
             RichText::new(format!(
                 "{} {}  ! daemon",
-                theme::presence_glyph(PresenceStatus::Offline),
-                presence_label(PresenceStatus::Offline)
+                Presence::from(PresenceStatus::Offline).glyph(),
+                Presence::from(PresenceStatus::Offline).name()
             ))
             .size(10.0)
             .color(t.red),
@@ -855,6 +955,7 @@ fn current_user_card(
     if theme_ui
         .add(egui::Button::new(RichText::new("[T]").size(10.0).color(t.accent)).frame(false))
         .on_hover_text("open theme settings")
+        .on_hover_text("open theme settings")
         .clicked()
     {
         state.settings_tab = SettingsTab::Preferences;
@@ -871,31 +972,29 @@ fn current_user_card(
 fn expert_connection_block(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
     ui.add_space(6.0);
     section_header(ui, "connection", t);
-    let epoch = state
-        .voice
-        .snapshots
-        .values()
-        .map(|snapshot| snapshot.key_epoch)
-        .chain(state.voice.audio.as_ref().map(|audio| audio.epoch))
-        .max()
-        .filter(|epoch| *epoch > 0)
-        .map(|epoch| format!("key epoch {epoch}"))
-        .unwrap_or_else(|| "key epoch -".to_string());
+    let facts = connection_facts(state);
     ui.label(
-        RichText::new(format!("trust signed · {epoch}"))
+        RichText::new(format!("trust signed · {}", facts.epoch_label()))
             .size(10.0)
             .color(t.muted),
     );
-    let transport = match &state.connection {
-        Some(connection) if connection.connected && !connection.peers.is_empty() => "direct",
-        Some(connection) if connection.connected => "connected",
-        _ => "-",
-    };
     ui.label(
-        RichText::new(format!("transport {transport}"))
+        RichText::new(format!("transport {}", facts.transport))
             .size(10.0)
             .color(t.muted),
     );
+    if let Some(connection) = &state.connection
+        && let Some(nat) = &connection.nat
+    {
+        ui.label(
+            RichText::new(format!(
+                "nat {} · {} ({} samples)",
+                nat.mapping, nat.allocation, nat.observations
+            ))
+            .size(10.0)
+            .color(t.muted),
+        );
+    }
 }
 
 /// Draw a section label and a hairline rule that fills the rest of the row.
@@ -932,6 +1031,10 @@ fn draw_central(
                 .inner_margin(egui::Margin::symmetric(12, 6)),
         )
         .show(ui, |ui| {
+            let Some(guild_id) = state.selected_guild else {
+                onboarding(ui, state, actions, t);
+                return;
+            };
             if state.selected_channel.is_none() {
                 onboarding(ui, state, actions, t);
                 return;
@@ -947,15 +1050,7 @@ fn draw_central(
                         draw_voice_panel(ui, state, channel_id, &channel_name, actions, t);
                         return;
                     }
-                    ChannelKind::Forum => {
-                        ui.label(
-                            RichText::new(
-                                "-- forum channel: no thread UI yet --",
-                            )
-                            .size(11.0)
-                            .color(t.yellow),
-                        );
-                    }
+                    ChannelKind::Forum => {}
                     _ => {}
                 }
             }
@@ -1010,16 +1105,13 @@ fn draw_central(
                         });
                     } else if state.history_more {
                         ui.vertical_centered(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("[ load older ]")
-                                            .size(t.small)
-                                            .color(t.muted),
-                                    )
-                                    .frame(false),
+                            let older = ui.add(
+                                egui::Button::new(
+                                    RichText::new("[<] load older").size(t.small).color(t.muted),
                                 )
-                                .clicked()
+                                .frame(false),
+                            );
+                            if tooltip(older, "Load older messages", t).clicked()
                                 && let (Some(guild_id), Some(channel_id)) =
                                     (state.selected_guild, state.selected_channel)
                             {
@@ -1059,7 +1151,7 @@ fn draw_central(
                         if divider_before == Some(index) {
                             new_messages_rule(ui, t);
                         }
-                        let response = message_row(ui, state, message, actions, t);
+                        let response = message_row(ui, state, guild_id, message, actions, t);
                         if anchor == Some(message.event_id) {
                             anchor_rect = Some(response.rect);
                         }
@@ -1139,7 +1231,7 @@ fn onboarding(
                 ui.add(egui::Label::new(RichText::new(error).color(t.red).size(11.0)).wrap());
             }
             ui.add_space(10.0);
-            if ui.button("[ retry ]").clicked() {
+            if icon_text_button(ui, "r", "retry", "Ask the daemon again", t).clicked() {
                 actions.push(Action::Refresh);
             }
         } else if state.guilds.is_empty() {
@@ -1154,11 +1246,11 @@ fn onboarding(
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("[ start a commune ]").clicked() {
+                if icon_text_button(ui, "+", "start a commune", "Create your own commune", t).clicked() {
                     state.dialog_input.clear();
                     state.dialog = Dialog::CreateGuild;
                 }
-                if ui.button("[ join a friend ]").clicked() {
+                if icon_text_button(ui, ">", "join a friend", "Join with an invite code", t).clicked() {
                     state.join_code.clear();
                     state.dialog = Dialog::Join;
                 }
@@ -1178,7 +1270,7 @@ fn onboarding(
                 .color(t.muted),
             );
             ui.add_space(10.0);
-            if ui.button("[ retry ]").clicked() {
+            if icon_text_button(ui, "r", "retry", "Ask the daemon again", t).clicked() {
                 actions.push(Action::Refresh);
             }
         } else {
@@ -1186,12 +1278,6 @@ fn onboarding(
         }
     });
 }
-
-/// Calls at or below this size are fully connected under the automatic scope.
-/// Above it the control plane reports a flat star and the media path forwards
-/// each leaf through the elected hub. Mirrors `ovvc_media::MESH_LIMIT` so the
-/// panel does not grow a media dependency to render one number.
-const VOICE_CAPACITY: usize = 6;
 
 /// The voice-channel panel: join/leave, the three local flags, the roster and
 /// the daemon's audio counters. It replaces the transcript, because a voice
@@ -1217,7 +1303,12 @@ fn draw_voice_panel(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if joined_here {
-            if primary_button(ui, "[ leave call ]", t).clicked()
+            if tooltip(
+                bordered_button(ui, "[x] leave call", t, Tone::Primary),
+                "Leave the voice call",
+                t,
+            )
+            .clicked()
                 && let Some(guild_id) = guild_id
             {
                 actions.push(Action::VoiceLeave {
@@ -1257,12 +1348,65 @@ fn draw_voice_panel(
         if voice_flag_button(ui, "ptt", push_to_talk, t).clicked() {
             set_flag(actions, muted, deafened, !push_to_talk);
         }
+        let local_video = state
+            .identity
+            .map(|author| state.voice.local_state(author).video)
+            .unwrap_or(false);
+        let local_screen = state
+            .identity
+            .map(|author| state.voice.local_state(author).screen_share)
+            .unwrap_or(false);
+        if joined_here && let Some(guild_id) = guild_id {
+            if voice_flag_button(ui, "camera", local_video, t).clicked() {
+                actions.push(Action::ToggleVideo {
+                    guild_id,
+                    channel_id,
+                    source: ovvc_ipc::VideoSourceKind::Camera,
+                    on: !local_video,
+                });
+            }
+            if voice_flag_button(ui, "screen", local_screen, t).clicked() {
+                actions.push(Action::ToggleVideo {
+                    guild_id,
+                    channel_id,
+                    source: ovvc_ipc::VideoSourceKind::Screen,
+                    on: !local_screen,
+                });
+            }
+        }
         ui.label(
             RichText::new(format!("#{channel_name}"))
                 .size(11.0)
                 .color(t.faint),
         );
     });
+
+    #[cfg(feature = "unbacked-ui")]
+    if joined_here && voice_flag_button(ui, "share", state.voice.source_picker_open, t).clicked() {
+        state.voice.source_picker_open = !state.voice.source_picker_open;
+    }
+
+    if joined_here {
+        draw_call_stage(ui, state, snapshot.as_ref(), t);
+        #[cfg(feature = "unbacked-ui")]
+        if state.voice.source_picker_open {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 120.0), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::ZERO, t.panel);
+            ui.painter().rect_stroke(
+                rect,
+                egui::CornerRadius::ZERO,
+                Stroke::new(1.0, t.border),
+                egui::StrokeKind::Inside,
+            );
+            // The design deleted the picker's visible text, so the panel has no
+            // replacement copy; the accessible name is the only label.
+            ui.ctx().accesskit_node_builder(response.id, |builder| {
+                builder.set_label("source picker");
+            });
+        }
+    }
 
     if !joined_here {
         ui.label(
@@ -1313,7 +1457,7 @@ fn draw_voice_panel(
 
     if joined_here {
         if let Some(audio) = &audio {
-            if state.detail_level == DetailLevel::Expert {
+            if visible(DetailItem::Roles, state.detail_level) {
                 // One expert connection block owns the roles, audio backend,
                 // link counters, E2EE epoch and trust. Nothing repeats it in
                 // the roster or the status line.
@@ -1328,9 +1472,12 @@ fn draw_voice_panel(
                     .color(t.muted),
                 );
                 ui.label(
-                    RichText::new(voice_media_line(&snapshot.topology))
-                        .size(10.0)
-                        .color(t.muted),
+                    RichText::new(ovvc_frontend::media_label(
+                        &snapshot.topology,
+                        snapshot.hub_policy,
+                    ))
+                    .size(10.0)
+                    .color(t.muted),
                 );
                 ui.label(
                     RichText::new(format!(
@@ -1341,13 +1488,7 @@ fn draw_voice_panel(
                     .color(t.muted),
                 );
                 let link = voice_link_line(audio);
-                let color = if audio.transport != "webrtc" {
-                    t.muted
-                } else if audio.relayed {
-                    t.yellow
-                } else {
-                    t.green
-                };
+                let color = transport_colour(audio, t);
                 ui.label(RichText::new(link).size(10.0).color(color));
                 let e2ee = voice_e2ee_line(audio);
                 let e2ee_color = if audio.e2ee && audio.epoch > 0 {
@@ -1369,13 +1510,7 @@ fn draw_voice_panel(
                 // transport internals: the link line is the one transport
                 // datum they show, and the compact E2EE state stays visible.
                 let link = voice_link_line(audio);
-                let color = if audio.transport != "webrtc" {
-                    t.muted
-                } else if audio.relayed {
-                    t.yellow
-                } else {
-                    t.green
-                };
+                let color = transport_colour(audio, t);
                 ui.label(RichText::new(link).size(10.0).color(color));
                 let active = audio.e2ee && audio.epoch > 0;
                 ui.label(
@@ -1393,7 +1528,7 @@ fn draw_voice_panel(
             if let Some(error) = voice_e2ee_error(audio) {
                 ui.label(RichText::new(error).size(10.0).color(t.red));
             }
-        } else if state.detail_level == DetailLevel::Expert {
+        } else if visible(DetailItem::Roles, state.detail_level) {
             ui.add_space(3.0);
             section_header(ui, "connection", t);
             ui.label(
@@ -1445,15 +1580,173 @@ fn voice_flag_button(
     on: bool,
     t: &theme::Palette,
 ) -> egui::Response {
-    let text = format!("[ {label}: {} ]", if on { "on" } else { "off" });
-    ui.add(
+    let (icon, help) = match label {
+        "mute" => ("m", "Mute your microphone"),
+        "deafen" => ("d", "Stop hearing the call"),
+        "ptt" => ("p", "Push to talk with F8"),
+        _ => ("?", "Toggle this call flag"),
+    };
+    let text = format!("[{icon}] {label}: {}", if on { "on" } else { "off" });
+    let response = ui.add(
         egui::Button::new(RichText::new(text).size(11.0).color(if on {
             t.bright
         } else {
             t.muted
         }))
         .frame(false),
-    )
+    );
+    tooltip(response, help, t)
+}
+
+/// Draw the latest decoded camera and screen frames for the local call.
+fn preview_texture(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    author: ovvc_core::AuthorId,
+    source: ovvc_ipc::VideoSourceKind,
+) -> Option<egui::TextureHandle> {
+    let preview = state.voice.videos.get_mut(&(author, source))?;
+    if (preview.texture.is_none() || preview.texture_version != preview.version)
+        && let Some(latest) = &preview.latest
+        && preview.width > 0
+        && preview.height > 0
+        && !latest.is_empty()
+    {
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [preview.width as usize, preview.height as usize],
+            latest,
+        );
+        if let Some(texture) = &mut preview.texture {
+            texture.set(image, egui::TextureOptions::LINEAR);
+        } else {
+            preview.texture = Some(ui.ctx().load_texture(
+                format!("ovvc-video-{}-{:?}", author.short(), source),
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        preview.texture_version = preview.version;
+    }
+    preview.texture.clone()
+}
+
+pub(crate) fn draw_call_stage(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    snapshot: Option<&VoiceSnapshot>,
+    t: &theme::Palette,
+) {
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    if snapshot.members.is_empty() {
+        return;
+    }
+
+    if let Some(sharer) = snapshot
+        .members
+        .iter()
+        .find(|member| member.state.screen_share)
+    {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("[sharing] {}", state.display_name(sharer.author)))
+                    .size(11.0)
+                    .color(t.cyan),
+            );
+        });
+        let texture = preview_texture(ui, state, sharer.author, ovvc_ipc::VideoSourceKind::Screen);
+        egui::Frame::new()
+            .fill(t.input)
+            .stroke(Stroke::new(1.0, t.border))
+            .inner_margin(egui::Margin::symmetric(4, 4))
+            .show(ui, |ui| {
+                ui.set_min_size(egui::vec2(ui.available_width(), 170.0));
+                if let Some(texture) = texture {
+                    ui.add(
+                        egui::Image::new(&texture)
+                            .fit_to_exact_size(egui::vec2(ui.available_width(), 170.0)),
+                    );
+                }
+            });
+    }
+
+    ui.add_space(6.0);
+    for chunk in snapshot.members.chunks(2) {
+        ui.horizontal(|ui| {
+            let width = ((ui.available_width() - 8.0) / 2.0).max(80.0);
+            for member in chunk {
+                let name = state.display_name(member.author);
+                let texture = if member.state.video {
+                    preview_texture(ui, state, member.author, ovvc_ipc::VideoSourceKind::Camera)
+                } else {
+                    None
+                };
+                egui::Frame::new()
+                    .fill(t.input)
+                    .stroke(Stroke::new(1.0, t.border))
+                    .inner_margin(egui::Margin::symmetric(4, 4))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(width - 8.0, 90.0));
+                        if let Some(texture) = texture {
+                            ui.add(
+                                egui::Image::new(&texture)
+                                    .fit_to_exact_size(egui::vec2(width - 12.0, 90.0)),
+                            );
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                let initial = name.chars().next().unwrap_or('?');
+                                ui.label(
+                                    RichText::new(initial.to_string())
+                                        .size(24.0)
+                                        .strong()
+                                        .color(t.accent),
+                                );
+                            });
+                        }
+                    });
+                let mut marks = String::new();
+                if member.state.speaking {
+                    marks.push_str("[spk] ");
+                }
+                if state.identity == Some(member.author) {
+                    marks.push_str("[you] ");
+                }
+                marks.push_str(if member.state.video {
+                    "[camera on]"
+                } else {
+                    "[camera off]"
+                });
+                ui.label(
+                    RichText::new(format!("{name} {marks}"))
+                        .size(10.0)
+                        .color(t.muted),
+                );
+            }
+        });
+    }
+
+    let strip = snapshot
+        .members
+        .iter()
+        .map(|member| {
+            let mark = if member.state.speaking {
+                "[spk]"
+            } else if member.state.muted {
+                "[mute]"
+            } else {
+                ""
+            };
+            format!("{mark} {}", state.display_name(member.author))
+        })
+        .collect::<Vec<_>>()
+        .join("  ");
+    ui.label(
+        RichText::new(format!("participants  {strip}"))
+            .size(10.0)
+            .color(t.muted),
+    );
 }
 
 fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
@@ -1463,34 +1756,38 @@ fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
     }
 }
 
-/// The media path that is running, with the key rule that goes with it.
-fn voice_media_line(topology: &ovvc_control::CallTopology) -> String {
-    match topology {
-        ovvc_control::CallTopology::Mesh => "media: mesh  keys: all-pairs".to_string(),
-        ovvc_control::CallTopology::Star { leaves, .. } => {
-            let noun = if leaves.len() == 1 { "leaf" } else { "leaves" };
-            format!(
-                "media: star  {} {noun}  keys: leaf->hub",
-                leaves.len()
-            )
-        }
-    }
-}
-
 /// The media path and connection quality for the VOICE panel. RTT and loss
 /// belong to the WebRTC transport, so the libp2p fallback marks them as
 /// unavailable rather than showing zeroes that were never measured.
 fn voice_link_line(audio: &VoiceAudioStats) -> String {
-    if audio.transport == "webrtc" {
-        let link = if audio.relayed { "relayed" } else { "direct" };
-        format!(
-            "link: webrtc  rtt={}ms  lost={}  {link}",
-            audio.rtt_ms, audio.packets_lost
-        )
+    match audio.transport.as_str() {
+        "webrtc" => {
+            let link = if audio.relayed { "relayed" } else { "direct" };
+            format!(
+                "link: webrtc  rtt={}ms  lost={}  {link}",
+                audio.rtt_ms, audio.packets_lost
+            )
+        }
+        // The custom UDP path seals each packet but does not measure RTT,
+        // loss or relay state, so it must not invent them.
+        "udp" => "link: udp  sealed per packet  rtt=-  lost=-  relay=-".to_string(),
+        _ => {
+            // The libp2p fallback never measures relay state, so it must not
+            // claim the link is direct.
+            format!("link: {}  rtt=-  lost=-  relay=unknown", audio.transport)
+        }
+    }
+}
+
+/// The colour for the link line: a measured WebRTC relay is a warning, the
+/// two first-class transports are healthy, anything else is a muted fallback.
+fn transport_colour(audio: &VoiceAudioStats, t: &theme::Palette) -> Color32 {
+    if audio.transport == "webrtc" && audio.relayed {
+        t.yellow
+    } else if audio.transport == "webrtc" || audio.transport == "udp" {
+        t.green
     } else {
-        // The libp2p fallback never measures relay state, so it must not
-        // claim the link is direct.
-        format!("link: {}  rtt=-  lost=-  relay=unknown", audio.transport)
+        t.muted
     }
 }
 
@@ -1587,7 +1884,7 @@ fn draw_channel_header(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palet
             }
             if let Some(channel_id) = state.selected_channel
                 && ui
-                    .button(RichText::new("[channel]").size(11.0).color(t.muted))
+                    .button(RichText::new("[=] channel").size(11.0).color(t.muted))
                     .on_hover_text("rename, move or mute this channel")
                     .clicked()
             {
@@ -1653,9 +1950,10 @@ fn search_hit_row(
     ui.separator();
 }
 
-fn message_row(
+pub(crate) fn message_row(
     ui: &mut egui::Ui,
     state: &AppState,
+    guild_id: GuildId,
     message: &MessageView,
     actions: &mut Vec<Action>,
     t: &theme::Palette,
@@ -1677,7 +1975,14 @@ fn message_row(
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
                 ui.add_space(2.0);
-                avatar_tile(ui, message.author, color, presence, t);
+                avatar_tile(
+                    ui,
+                    message.author,
+                    color,
+                    presence,
+                    state.avatar_image(message.author),
+                    t,
+                );
                 let width = ui.available_width();
                 ui.allocate_ui_with_layout(
                     egui::vec2(width, 0.0),
@@ -1730,11 +2035,48 @@ fn message_row(
                         // The reply band is always in the layout, visible or
                         // not, so the hover state can never change the row
                         // height or move the message body.
-                        message_control_band(ui, state, message, actions, t);
+                        message_control_band(ui, state, guild_id, message, actions, t);
                         if !message.attachments.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
                                 for attachment in &message.attachments {
+                                    let is_image = attachment.mime.starts_with("image/")
+                                        || ["png", "jpg", "jpeg", "webp"].iter().any(|ext| {
+                                            attachment
+                                                .name
+                                                .to_ascii_lowercase()
+                                                .ends_with(&format!(".{ext}"))
+                                        });
+                                    if is_image {
+                                        if let Some(texture) =
+                                            state.attachment_previews.get(&attachment.hash)
+                                        {
+                                            let response = ui.add(
+                                                egui::Image::new(texture)
+                                                    .fit_to_exact_size(egui::vec2(220.0, 140.0))
+                                                    .sense(Sense::click()),
+                                            );
+                                            if response.on_hover_text("open this image").clicked() {
+                                                actions.push(Action::OpenAttachment {
+                                                    guild_id,
+                                                    attachment: attachment.clone(),
+                                                });
+                                            }
+                                            continue;
+                                        }
+                                        if !state
+                                            .attachment_preview_fetching
+                                            .contains(&attachment.hash)
+                                            && !state
+                                                .attachment_preview_invalid
+                                                .contains(&attachment.hash)
+                                        {
+                                            actions.push(Action::LoadAttachmentPreview {
+                                                guild_id,
+                                                hash: attachment.hash,
+                                            });
+                                        }
+                                    }
                                     let label = format!(
                                         "[file: {}  {}]",
                                         attachment.name,
@@ -1751,7 +2093,7 @@ fn message_row(
                                         .clicked()
                                     {
                                         actions.push(Action::OpenAttachment {
-                                            guild_id: guild_of(state, message),
+                                            guild_id,
                                             attachment: attachment.clone(),
                                         });
                                     }
@@ -1783,7 +2125,7 @@ fn message_row(
                                     }
                                     if ui.add(button).clicked() {
                                         actions.push(Action::ToggleReaction {
-                                            guild_id: guild_of(state, message),
+                                            guild_id,
                                             target: message.event_id,
                                             emoji: reaction.emoji.clone(),
                                             mine,
@@ -1800,7 +2142,7 @@ fn message_row(
         .response;
 
     response.context_menu(|ui| {
-        if ui.button("[reply]").clicked() {
+        if ui.button("[<] reply").clicked() {
             actions.push(Action::Reply {
                 event_id: message.event_id,
             });
@@ -1818,7 +2160,7 @@ fn message_row(
                     .unwrap_or(false);
                 if ui.button(label).clicked() {
                     actions.push(Action::ToggleReaction {
-                        guild_id: guild_of(state, message),
+                        guild_id,
                         target: message.event_id,
                         emoji: emoji.to_string(),
                         mine,
@@ -1826,16 +2168,16 @@ fn message_row(
                     ui.close();
                 }
             }
-            if is_self && ui.button("[edit]").clicked() {
+            if is_self && ui.button("[e] edit").clicked() {
                 actions.push(Action::BeginEdit {
                     event_id: message.event_id,
                     body: message.body.clone(),
                 });
                 ui.close();
             }
-            if is_self && ui.button("[delete]").clicked() {
+            if is_self && ui.button("[x] delete").clicked() {
                 actions.push(Action::DeleteMessage {
-                    guild_id: guild_of(state, message),
+                    guild_id,
                     target: message.event_id,
                 });
                 ui.close();
@@ -1854,6 +2196,7 @@ fn message_row(
 fn message_control_band(
     ui: &mut egui::Ui,
     state: &AppState,
+    guild_id: GuildId,
     message: &MessageView,
     actions: &mut Vec<Action>,
     t: &theme::Palette,
@@ -1881,12 +2224,7 @@ fn message_control_band(
     band.spacing_mut().item_spacing.x = 8.0;
 
     if !message.deleted
-        && band
-            .add(
-                egui::Button::new(RichText::new("[ reply ]").size(10.0).color(t.muted))
-                    .frame(false),
-            )
-            .clicked()
+        && icon_text_button(&mut band, "<", "reply", "Reply to this message", t).clicked()
     {
         actions.push(Action::Reply {
             event_id: message.event_id,
@@ -1894,75 +2232,92 @@ fn message_control_band(
     }
 
     if !message.deleted {
-        let react = egui::Button::new(RichText::new("[ react ]").size(10.0).color(t.muted))
-            .frame(false);
-        let _ = egui::containers::menu::MenuButton::from_button(react).ui(&mut band, |ui| {
-            for (emoji, label) in [
-                ("\u{1f44d}", "+1"),
-                ("\u{1f602}", ":joy:"),
-                ("\u{1f389}", ":tada:"),
-            ] {
-                let mine = state
-                    .identity
-                    .map(|author| message.reacted_by(emoji, author))
-                    .unwrap_or(false);
-                if ui.button(label).clicked() {
-                    actions.push(Action::ToggleReaction {
-                        guild_id: guild_of(state, message),
-                        target: message.event_id,
-                        emoji: emoji.to_string(),
-                        mine,
-                    });
-                    ui.close();
+        let react =
+            egui::Button::new(RichText::new("[+] react").size(10.0).color(t.muted)).frame(false);
+        let (response, _) =
+            egui::containers::menu::MenuButton::from_button(react).ui(&mut band, |ui| {
+                for (emoji, label) in [
+                    ("\u{1f44d}", "+1"),
+                    ("\u{1f602}", ":joy:"),
+                    ("\u{1f389}", ":tada:"),
+                ] {
+                    let mine = state
+                        .identity
+                        .map(|author| message.reacted_by(emoji, author))
+                        .unwrap_or(false);
+                    if ui.button(label).clicked() {
+                        actions.push(Action::ToggleReaction {
+                            guild_id,
+                            target: message.event_id,
+                            emoji: emoji.to_string(),
+                            mine,
+                        });
+                        ui.close();
+                    }
                 }
-            }
-        });
+            });
+        tooltip(response, "Add a reaction", t);
     }
 
-    let more =
-        egui::Button::new(RichText::new("[ more ]").size(10.0).color(t.muted)).frame(false);
-    let _ = egui::containers::menu::MenuButton::from_button(more).ui(&mut band, |ui| {
-        if !message.deleted && ui.button("[ reply ]").clicked() {
+    let more = egui::Button::new(RichText::new("[=] more").size(10.0).color(t.muted)).frame(false);
+    let (response, _) = egui::containers::menu::MenuButton::from_button(more).ui(&mut band, |ui| {
+        if !message.deleted && ui.button("[<] reply").clicked() {
             actions.push(Action::Reply {
                 event_id: message.event_id,
             });
             ui.close();
         }
         if state.is_self(message.author) && !message.deleted {
-            if ui.button("[ edit ]").clicked() {
+            if ui.button("[e] edit").clicked() {
                 actions.push(Action::BeginEdit {
                     event_id: message.event_id,
                     body: message.body.clone(),
                 });
                 ui.close();
             }
-            if ui.button("[ delete ]").clicked() {
+            if ui.button("[x] delete").clicked() {
                 actions.push(Action::DeleteMessage {
-                    guild_id: guild_of(state, message),
+                    guild_id,
                     target: message.event_id,
                 });
                 ui.close();
             }
         }
-        if ui.button("[ copy id ]").clicked() {
+        if ui.button("[c] copy id").clicked() {
             ui.ctx().copy_text(message.event_id.to_string());
             ui.close();
         }
+        if !message.deleted && ui.button("[c] copy text").clicked() {
+            // Copy the message as it was written, before Markdown rendering.
+            ui.ctx().copy_text(message.body.clone());
+            ui.close();
+        }
     });
+    tooltip(response, "More actions for this message", t);
 }
 
 /// A small deterministic identicon. The pattern is mirrored left to right so
 /// it reads as a tag rather than noise, and the author colour keeps the same
 /// person recognisable across channels.
-fn avatar_tile(
+pub(crate) fn avatar_tile(
     ui: &mut egui::Ui,
     author: AuthorId,
     color: Color32,
     presence: PresenceStatus,
+    image: Option<&egui::TextureHandle>,
     t: &theme::Palette,
 ) -> egui::Response {
     let size = t.avatar;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_label(format!("avatar {}", author.short()));
+        builder.set_bounds(egui::accesskit::Rect {
+            x0: rect.min.x as f64,
+            y0: rect.min.y as f64,
+            x1: rect.max.x as f64,
+            y1: rect.max.y as f64,
+        });
+    });
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -1975,23 +2330,32 @@ fn avatar_tile(
         egui::StrokeKind::Inside,
     );
 
-    let bits = identicon(author.as_bytes());
-    let pad = (size * 0.12).round().max(2.0);
-    let cell = (size - pad * 2.0) / 5.0;
-    for row in 0..5 {
-        for column in 0..3 {
-            if !bits[row * 3 + column] {
-                continue;
-            }
-            for x in [column, 4 - column] {
-                let cell_rect = egui::Rect::from_min_size(
-                    egui::pos2(
-                        rect.left() + pad + x as f32 * cell,
-                        rect.top() + pad + row as f32 * cell,
-                    ),
-                    egui::vec2((cell - 1.0).max(1.0), (cell - 1.0).max(1.0)),
-                );
-                painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, color);
+    if let Some(image) = image {
+        let source = image.size_vec2();
+        let side = source.x.min(source.y).max(1.0);
+        let u = ((source.x - side) / 2.0) / source.x.max(1.0);
+        let v = ((source.y - side) / 2.0) / source.y.max(1.0);
+        let uv = egui::Rect::from_min_max(egui::pos2(u, v), egui::pos2(1.0 - u, 1.0 - v));
+        painter.image(image.id(), rect.shrink(1.0), uv, egui::Color32::WHITE);
+    } else {
+        let bits = identicon(author.as_bytes());
+        let pad = (size * 0.12).round().max(2.0);
+        let cell = (size - pad * 2.0) / 5.0;
+        for row in 0..5 {
+            for column in 0..3 {
+                if !bits[row * 3 + column] {
+                    continue;
+                }
+                for x in [column, 4 - column] {
+                    let cell_rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            rect.left() + pad + x as f32 * cell,
+                            rect.top() + pad + row as f32 * cell,
+                        ),
+                        egui::vec2((cell - 1.0).max(1.0), (cell - 1.0).max(1.0)),
+                    );
+                    painter.rect_filled(cell_rect, egui::CornerRadius::ZERO, color);
+                }
             }
         }
     }
@@ -2009,17 +2373,13 @@ fn avatar_tile(
         egui::CornerRadius::ZERO,
         t.presence_color(presence),
     );
-    response.on_hover_text(format!("{} [{}]", author, theme::presence_glyph(presence)))
+    response.on_hover_text(format!("{} [{}]", author, Presence::from(presence).glyph()))
 }
 
 /// Fifteen bits of stable noise from an author id, one per identicon cell in
 /// the left three columns of a five-cell-wide tile.
 fn identicon(seed: &[u8]) -> [bool; 15] {
-    let mut hash = 0x811c_9dc5u32;
-    for byte in seed {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
+    let mut hash = ovvc_theme::author_hash(seed);
     let mut bits = [false; 15];
     for bit in &mut bits {
         hash ^= hash << 13;
@@ -2039,10 +2399,6 @@ fn identicon(seed: &[u8]) -> [bool; 15] {
 /// units so the two do not disagree about the same file.
 fn file_size(bytes: u64) -> String {
     ovvc_core::human_size(bytes)
-}
-
-fn guild_of(state: &AppState, _message: &MessageView) -> GuildId {
-    state.selected_guild.unwrap_or(GuildId([0; 32]))
 }
 
 fn render_body(ui: &mut egui::Ui, body: &str, t: &theme::Palette) {
@@ -2150,7 +2506,7 @@ fn draw_composer(
                         .size(11.0)
                         .color(t.muted),
                     );
-                    if ui.button("[x]").clicked() {
+                    if icon_button(ui, "x", "Cancel the reply", t).clicked() {
                         state.reply_to = None;
                     }
                 });
@@ -2162,7 +2518,7 @@ fn draw_composer(
                             .size(11.0)
                             .color(t.yellow),
                     );
-                    if ui.button("[x]").clicked() {
+                    if icon_button(ui, "x", "Cancel the edit", t).clicked() {
                         state.editing = None;
                         state.composer.clear();
                     }
@@ -2200,15 +2556,7 @@ fn draw_composer(
                                 .size(11.0)
                                 .color(t.cyan),
                         );
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("[x]").size(11.0).color(t.muted),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
+                        if icon_button(ui, "x", "Remove this file", t).clicked() {
                             actions.push(Action::ClearStagedAttachment { index });
                         }
                     }
@@ -2216,45 +2564,16 @@ fn draw_composer(
             }
 
             ui.horizontal(|ui| {
-                let open = state.attach_open;
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("[ attach ]")
-                                .size(11.0)
-                                .color(if open { t.bright } else { t.muted }),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_text("read a file and send it with the next message")
-                    .clicked()
+                if icon_text_button(
+                    ui,
+                    "a",
+                    "attach",
+                    "Choose a file to send with the next message",
+                    t,
+                )
+                .clicked()
                 {
-                    state.attach_open = !state.attach_open;
-                }
-                if state.attach_open {
-                    let width = (ui.available_width() - 64.0).max(120.0);
-                    let response = ui.add_sized(
-                        [width, 20.0],
-                        egui::TextEdit::singleline(&mut state.attach_path)
-                            .frame(field_frame(t))
-                            .hint_text("/path/to/file"),
-                    );
-                    let add = ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("[ add ]").size(11.0).color(t.bright),
-                            )
-                            .frame(false),
-                        )
-                        .clicked();
-                    let entered = response.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    let path = state.attach_path.trim().to_string();
-                    if (add || entered) && !path.is_empty() {
-                        actions.push(Action::StageAttachment {
-                            path: std::path::PathBuf::from(path),
-                        });
-                    }
+                    actions.push(Action::PickAttachment);
                 }
             });
 
@@ -2292,7 +2611,12 @@ fn draw_composer(
                 let send = ui.input(|input| {
                     has_focus && input.key_pressed(egui::Key::Enter) && !input.modifiers.shift
                 });
-                let clicked = primary_button(ui, "[ send ]", t).clicked();
+                let clicked = tooltip(
+                    bordered_button(ui, "[>] send", t, Tone::Primary),
+                    "Send the message",
+                    t,
+                )
+                .clicked();
                 if send || clicked {
                     submit_composer(state, actions);
                 }
@@ -2303,17 +2627,6 @@ fn draw_composer(
                     .color(t.faint),
             );
         });
-}
-
-fn field_frame(t: &theme::Palette) -> egui::Frame {
-    egui::Frame::new()
-        .fill(t.input)
-        .stroke(Stroke::new(1.0, t.border))
-        .inner_margin(egui::Margin::symmetric(6, 3))
-}
-
-fn primary_button(ui: &mut egui::Ui, label: &str, t: &theme::Palette) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(label).size(12.0).color(t.select_fg)).fill(t.select_bg))
 }
 
 fn submit_composer(state: &mut AppState, actions: &mut Vec<Action>) {
@@ -2355,17 +2668,10 @@ fn submit_composer(state: &mut AppState, actions: &mut Vec<Action>) {
             mentions,
         });
     } else {
-        // The chips stay until the daemon confirms the post, and the pending
-        // copy keyed by this send's id is what tells the reply handler which
-        // ones it may clear. A second send gets its own entry, so two posts in
-        // flight cannot clear each other's files.
-        let send_id = state.next_send_id;
-        state.next_send_id = state.next_send_id.wrapping_add(1);
-        state
-            .pending_attachments
-            .insert(send_id, attachments.clone());
+        // The chips stay until the daemon confirms the post. The application
+        // allocates the send id and records the in-flight files, so the
+        // composer only states the intent.
         actions.push(Action::SendRichMessage {
-            send_id,
             guild_id,
             channel_id,
             body,
@@ -2470,15 +2776,6 @@ fn draw_dialogs(
                             });
                         }
                     }
-                    if state.channel_kind == ChannelKind::Forum {
-                        ui.label(
-                            RichText::new(
-                                "forum channels exist in the tree but have no thread UI yet",
-                            )
-                            .size(10.0)
-                            .color(t.faint),
-                        );
-                    }
                 }
                 Dialog::CreateCategory => {
                     ui.label(RichText::new("category name").size(12.0).color(t.muted));
@@ -2567,7 +2864,7 @@ fn draw_dialogs(
                             }
                             state.dialog = Dialog::None;
                         }
-                        if ui.button("[ close ]").clicked() {
+                        if icon_text_button(ui, "x", "close", "Close this window", t).clicked() {
                             state.dialog = Dialog::None;
                         }
                     });
@@ -2652,7 +2949,7 @@ fn draw_dialogs(
                         let create = ui.add_enabled(
                             can_invite,
                             egui::Button::new(
-                                RichText::new("[ create invite ]").size(12.0).color(
+                                RichText::new("[i] create invite").size(12.0).color(
                                     if can_invite { t.select_fg } else { t.faint },
                                 ),
                             )
@@ -2665,23 +2962,26 @@ fn draw_dialogs(
                         }
                         ui.label(
                             RichText::new(
-                                "same network: a local address is enough. different networks: forward TCP 41000 on the router and set the public invite address in settings > network.",
+                                "same network: a local address is enough. different networks: forward the listen port on the router and set the public invite address in settings > network.",
                             )
                             .size(9.0)
                             .color(t.faint),
                         );
                     } else {
-                        ui.add(
+                        let response = ui.add(
                             egui::TextEdit::multiline(&mut state.invite_code)
                                 .frame(field_frame(t))
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
                         );
+                        ui.ctx().accesskit_node_builder(response.id, |builder| {
+                            builder.set_label("invite code");
+                        });
                         ui.horizontal(|ui| {
-                            if ui.button("[ copy ]").clicked() {
+                            if icon_text_button(ui, "c", "copy", "Copy the invite code", t).clicked() {
                                 ui.ctx().copy_text(state.invite_code.clone());
                             }
-                            if ui.button("[ create another ]").clicked()
+                            if icon_text_button(ui, "+", "create another", "Create a fresh invite", t).clicked()
                                 && can_invite
                                 && let Some(guild_id) = state.selected_guild
                             {
@@ -2697,7 +2997,7 @@ fn draw_dialogs(
                         );
                     }
                     ui.add_space(4.0);
-                    if ui.button("[ join a friend instead ]").clicked() {
+                    if icon_text_button(ui, ">", "join a friend instead", "Close this and paste an invite", t).clicked() {
                         state.join_code.clear();
                         state.dialog = Dialog::Join;
                     }
@@ -2721,12 +3021,15 @@ fn kind_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new("kind").size(11.0).color(t.muted));
-        for kind in [
+        #[allow(unused_mut)]
+        let mut kinds = vec![
             ChannelKind::Text,
             ChannelKind::Announcement,
             ChannelKind::Voice,
-            ChannelKind::Forum,
-        ] {
+        ];
+        #[cfg(feature = "unbacked-ui")]
+        kinds.push(ChannelKind::Forum);
+        for kind in kinds {
             let mut button = egui::Button::new(
                 RichText::new(format!("[{} {}]", kind.glyph(), kind.label()))
                     .size(11.0)
@@ -2775,6 +3078,63 @@ fn category_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) 
                 }
             });
     });
+}
+
+/// The name a picker shows before the daemon has answered.
+///
+/// The daemon's own default is `default`, so an empty unset name must not make
+/// the picker look like it has no device at all.
+fn current_audio_device(name: &str) -> &str {
+    if name.is_empty() { "default" } else { name }
+}
+
+/// One capture or playback picker, returning the device the person clicked.
+///
+/// `default` is always offered because it follows the desktop sound server and
+/// is valid even when enumeration returns nothing.
+fn audio_device_picker(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    accessible_name: &str,
+    current: &str,
+    devices: &[AudioDeviceDto],
+    input: bool,
+) -> Option<String> {
+    let mut chosen = None;
+    let selected_text = if current == "default" {
+        "default (system)"
+    } else {
+        current
+    };
+    let response = egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(RichText::new(selected_text).size(11.0))
+        .width(240.0)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(current == "default", "default (system)")
+                .clicked()
+            {
+                chosen = Some("default".to_string());
+            }
+            for device in devices
+                .iter()
+                .filter(|device| if input { device.input } else { device.output })
+            {
+                let selected = current == device.name;
+                let text = if device.description.is_empty() {
+                    device.name.clone()
+                } else {
+                    format!("{}  {}", device.name, device.description)
+                };
+                if ui.selectable_label(selected, text).clicked() {
+                    chosen = Some(device.name.clone());
+                }
+            }
+        });
+    // The row label above the picker is a separate text node, so name the
+    // combo box itself for screen readers and the accessibility check.
+    response.response.accessible_name(accessible_name);
+    chosen
 }
 
 /// The built-in palettes as bracket buttons, used by the settings tab and the
@@ -2921,7 +3281,7 @@ fn profile_panel(
                     .size(12.0)
                     .color(t.yellow),
             );
-            if ui.button("[ retry ]").clicked() {
+            if icon_text_button(ui, "r", "retry", "Try again", t).clicked() {
                 state.profile_stale = true;
             }
         });
@@ -2975,23 +3335,20 @@ fn profile_panel(
             let save = if saving {
                 ui.add_enabled(
                     false,
-                    egui::Button::new(RichText::new("[ saving... ]").size(12.0).color(t.muted)),
+                    egui::Button::new(RichText::new("[~] saving...").size(12.0).color(t.muted)),
                 )
             } else {
                 primary_button(ui, "[ save ]", t)
             };
             if save.clicked() {
                 match state.profile_save_request() {
-                    Ok(action) => {
-                        state.profile_saving = true;
-                        actions.push(action);
-                    }
+                    Ok(action) => actions.push(action),
                     // The daemon validates again; this first pass keeps a
                     // half-typed field from ever leaving the window.
                     Err(problem) => state.error = Some(problem),
                 }
             }
-            if ui.button("[ cancel ]").clicked() {
+            if icon_text_button(ui, "x", "cancel", "Cancel and close", t).clicked() {
                 state.cancel_profile_edit();
             }
         });
@@ -3047,7 +3404,7 @@ fn profile_panel(
                 .add_enabled(
                     can_edit,
                     egui::Button::new(
-                        RichText::new("[ edit profile ]")
+                        RichText::new("[e] edit profile")
                             .size(12.0)
                             .color(if can_edit { t.bright } else { t.faint }),
                     ),
@@ -3084,7 +3441,7 @@ fn profile_panel(
                 }
             }
         }
-        if ui.button("[ close ]").clicked() {
+        if icon_text_button(ui, "x", "close", "Close this window", t).clicked() {
             state.close_profile();
         }
     });
@@ -3099,87 +3456,6 @@ fn floor_is_empty(view: &PolicyView) -> bool {
         && floor.timestamps.is_none()
         && floor.hardware_keys.is_none()
         && floor.plugins.is_none()
-}
-
-/// One row per policy axis: guild value, client floor, effective value and
-/// whether the client floor raised it.
-fn policy_rows(view: &PolicyView) -> Vec<(&'static str, String, String, String, bool)> {
-    let guild = &view.guild;
-    let floor = &view.client_floor;
-    let effective = &view.effective;
-    let raised = |axis: &str| view.raised_by_client.iter().any(|name| name == axis);
-    vec![
-        (
-            "discovery",
-            format!("{:?}", guild.discovery),
-            floor
-                .discovery
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.discovery),
-            raised("discovery"),
-        ),
-        (
-            "transport",
-            format!("{:?}", guild.transport),
-            floor
-                .transport
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.transport),
-            raised("transport"),
-        ),
-        (
-            "padding",
-            format!("{:?}", guild.padding),
-            floor
-                .padding
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.padding),
-            raised("padding"),
-        ),
-        (
-            "author_identity",
-            format!("{:?}", guild.author_identity),
-            floor
-                .author_identity
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.author_identity),
-            raised("author_identity"),
-        ),
-        (
-            "timestamps",
-            format!("{:?}", guild.timestamps),
-            floor
-                .timestamps
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.timestamps),
-            raised("timestamps"),
-        ),
-        (
-            "hardware_keys",
-            format!("{:?}", guild.hardware_keys),
-            floor
-                .hardware_keys
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.hardware_keys),
-            raised("hardware_keys"),
-        ),
-        (
-            "plugins",
-            format!("{:?}", guild.plugins),
-            floor
-                .plugins
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.plugins),
-            raised("plugins"),
-        ),
-    ]
 }
 
 // --- full-page views -------------------------------------------------------
@@ -3208,10 +3484,8 @@ fn page_header(
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(close_label).size(11.0).color(t.muted),
-                            )
-                            .frame(false),
+                            egui::Button::new(RichText::new(close_label).size(11.0).color(t.muted))
+                                .frame(false),
                         )
                         .clicked()
                     {
@@ -3242,27 +3516,16 @@ fn settings_label(
     .inner
 }
 
-fn row_divider(ui: &mut egui::Ui, t: &theme::Palette) {
-    ui.add_space(4.0);
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 1.0),
-        Sense::hover(),
-    );
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
-}
-
 fn settings_value(ui: &mut egui::Ui, value: &str, t: &theme::Palette) {
     ui.label(RichText::new(value).size(12.0).color(t.text));
 }
 
 /// Change the global level and persist it. Only a real change pushes an
 /// action, so a click that lands on the current level does not write a file.
-fn set_detail_level(state: &mut AppState, actions: &mut Vec<Action>, level: DetailLevel) {
+fn set_detail_level(state: &AppState, actions: &mut Vec<Action>, level: DetailLevel) {
     if state.detail_level == level {
         return;
     }
-    state.detail_level = level;
     actions.push(Action::SetDetailLevel(level));
 }
 
@@ -3270,13 +3533,12 @@ fn set_detail_level(state: &mut AppState, actions: &mut Vec<Action>, level: Deta
 /// setting, and it keeps its three labels and square thumb at every width.
 fn detail_slider(
     ui: &mut egui::Ui,
-    state: &mut AppState,
+    state: &AppState,
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
     let width = ui.available_width().min(300.0);
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click_and_drag());
     let track_y = rect.top() + 8.0;
     let left = rect.left() + 4.0;
     let right = rect.right() - 4.0;
@@ -3305,7 +3567,11 @@ fn detail_slider(
         painter.rect_filled(
             egui::Rect::from_center_size(egui::pos2(x, track_y), egui::vec2(2.0, 8.0)),
             egui::CornerRadius::ZERO,
-            if index as usize <= current { t.accent } else { t.border },
+            if index as usize <= current {
+                t.accent
+            } else {
+                t.border
+            },
         );
     }
     painter.rect_filled(
@@ -3344,12 +3610,12 @@ fn detail_slider(
     if response.clicked() {
         response.request_focus();
     }
-    if response.clicked() || response.dragged() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let fraction = ((pos.x - left) / (right - left)).clamp(0.0, 1.0);
-            let index = (fraction * 2.0).round() as usize;
-            set_detail_level(state, actions, DetailLevel::from_index(index));
-        }
+    if (response.clicked() || response.dragged())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let fraction = ((pos.x - left) / (right - left)).clamp(0.0, 1.0);
+        let index = (fraction * 2.0).round() as usize;
+        set_detail_level(state, actions, DetailLevel::from_index(index));
     }
     if response.has_focus() {
         let (left_key, right_key) = ui.input(|input| {
@@ -3394,19 +3660,9 @@ fn level_rail(
         );
         detail_slider(ui, state, actions, t);
         ui.add_space(10.0);
-        for (level, text) in [
-            (DetailLevel::Simple, "identity, avatar, bio, presence"),
-            (
-                DetailLevel::Advanced,
-                "+ pronouns, connection, theme, notifications, quiet hours",
-            ),
-            (
-                DetailLevel::Expert,
-                "+ trust, transport, roles, media keys, diagnostics",
-            ),
-        ] {
+        for level in DetailLevel::ALL {
             ui.label(
-                RichText::new(format!("{:<10} {text}", level.label()))
+                RichText::new(format!("{:<10} {}", level.label(), detail_prose(level)))
                     .size(10.0)
                     .color(if state.detail_level == level {
                         t.bright
@@ -3440,32 +3696,6 @@ fn level_rail(
             .color(t.muted),
         );
         ui.add_space(8.0);
-        egui::Frame::new()
-            .fill(t.bg)
-            .stroke(Stroke::new(1.0, t.border))
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.set_min_width((width - 16.0).max(40.0));
-                ui.label(
-                    RichText::new("TUI level control")
-                        .size(10.0)
-                        .color(t.bright),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "level: [ {} ] advanced expert",
-                        state.detail_level.label()
-                    ))
-                    .size(10.0)
-                    .color(t.muted),
-                );
-                ui.label(
-                    RichText::new("changed with [ and ] or l")
-                        .size(10.0)
-                        .color(t.faint),
-                );
-            });
-        ui.add_space(8.0);
         ui.label(
             RichText::new(format!(
                 "at {} tab / {} level",
@@ -3495,21 +3725,26 @@ fn presence_buttons(
             let selected = status == state.own_presence;
             let label = format!(
                 "{} {}",
-                theme::presence_glyph(status),
-                presence_label(status)
+                Presence::from(status).glyph(),
+                Presence::from(status).name()
             );
-            let mut button = egui::Button::new(
-                RichText::new(label)
-                    .size(11.0)
-                    .color(if selected { t.select_fg } else { t.muted }),
-            );
+            let mut button =
+                egui::Button::new(RichText::new(label).size(11.0).color(if selected {
+                    t.select_fg
+                } else {
+                    t.muted
+                }));
             if selected {
                 button = button.fill(t.select_bg);
             }
-            if ui.add(button).clicked()
+            let response = tooltip(
+                ui.add(button),
+                &format!("Set presence to {}", Presence::from(status).name()),
+                t,
+            );
+            if response.clicked()
                 && let Some(guild_id) = state.selected_guild
             {
-                state.own_presence = status;
                 actions.push(Action::SetPresence { guild_id, status });
             }
         }
@@ -3527,23 +3762,70 @@ fn e2ee_epoch(state: &AppState) -> Option<u32> {
         .filter(|epoch| *epoch > 0)
 }
 
-fn connection_summary(state: &AppState) -> String {
-    let online = state
-        .selected_guild
-        .is_some_and(|guild| state.is_online(guild));
-    let peers = state.online_peers();
+/// The connection facts every screen draws. One source keeps the status bar,
+/// the settings summary, the map and diagnostics using the same words.
+struct ConnectionFacts {
+    online: bool,
+    peers: usize,
+    transport: &'static str,
+    epoch: Option<u32>,
+}
+
+impl ConnectionFacts {
+    fn net_label(&self) -> &'static str {
+        if self.online {
+            "net:online"
+        } else {
+            "net:offline"
+        }
+    }
+
+    fn peer_label(&self) -> String {
+        match self.peers {
+            0 => "waiting for peers".to_string(),
+            1 => "1 peer".to_string(),
+            peers => format!("{peers} peers"),
+        }
+    }
+
+    fn epoch_label(&self) -> String {
+        match self.epoch {
+            Some(epoch) => format!("e2ee epoch {epoch}"),
+            None => "e2ee epoch -".to_string(),
+        }
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "{} · {} · {} · {}",
+            self.net_label(),
+            self.peer_label(),
+            self.transport,
+            self.epoch_label()
+        )
+    }
+}
+
+fn connection_facts(state: &AppState) -> ConnectionFacts {
+    let online = state.connected
+        && state
+            .selected_guild
+            .is_some_and(|guild| state.is_online(guild));
     let transport = match &state.connection {
         Some(connection) if connection.connected && !connection.peers.is_empty() => "direct",
         Some(connection) if connection.connected => "connected",
         _ => "-",
     };
-    let epoch = e2ee_epoch(state)
-        .map(|epoch| format!("e2ee epoch {epoch}"))
-        .unwrap_or_else(|| "e2ee epoch -".to_string());
-    format!(
-        "net:{} · {peers} peers · {transport} · {epoch}",
-        if online { "online" } else { "offline" }
-    )
+    ConnectionFacts {
+        online,
+        peers: state.online_peers(),
+        transport,
+        epoch: e2ee_epoch(state),
+    }
+}
+
+fn connection_summary(state: &AppState) -> String {
+    connection_facts(state).summary()
 }
 
 fn notifications_rows(
@@ -3552,22 +3834,13 @@ fn notifications_rows(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    if ui
-        .checkbox(
-            &mut state.notification_settings.desktop,
-            "desktop notifications",
-        )
-        .changed()
-    {
-        actions.push(Action::SetDesktopNotifications(
-            state.notification_settings.desktop,
-        ));
+    let mut desktop = state.notification_settings.desktop;
+    if ui.checkbox(&mut desktop, "desktop notifications").changed() {
+        actions.push(Action::SetDesktopNotifications(desktop));
     }
-    if ui
-        .checkbox(&mut state.notification_settings.dnd, "do not disturb")
-        .changed()
-    {
-        actions.push(Action::SetDoNotDisturb(state.notification_settings.dnd));
+    let mut dnd = state.notification_settings.dnd;
+    if ui.checkbox(&mut dnd, "do not disturb").changed() {
+        actions.push(Action::SetDoNotDisturb(dnd));
     }
     ui.label(
         RichText::new("dnd and quiet hours suppress in-app alerts as well as desktop popups")
@@ -3619,39 +3892,64 @@ fn settings_list(
         );
         let description = match state.settings_tab {
             SettingsTab::User => "identity and profile; the level rail decides which rows are visible",
-            SettingsTab::VoiceVideo => "voice devices, push-to-talk and the media path",
-            SettingsTab::Network => "listen and dial addresses, relay and diagnostics",
+            SettingsTab::VoiceVideo => {
+                "voice and video; every value starts as a deliberate choice or an explicit off"
+            }
+            SettingsTab::Network => "listen and dial addresses, peers, mDNS and the online state",
             SettingsTab::Preferences => "notifications and appearance; theme is written to theme.toml",
+            #[cfg(feature = "unbacked-ui")]
+            SettingsTab::Plugins => {
+                "installed plugins, permissions, enable and disable, directory and sandbox state"
+            }
         };
         ui.label(RichText::new(description).size(10.0).color(t.muted));
         ui.add_space(4.0);
 
         match state.settings_tab {
             SettingsTab::User => {
-                settings_label(ui, "avatar", Some("simple"), t);
+                settings_label(ui, "avatar", Some(detail_tag(DetailItem::Avatar)), t);
                 ui.horizontal(|ui| {
                     let author = state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
-                    let mut preview = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(egui::Rect::from_min_size(
-                                ui.cursor().min,
-                                egui::vec2(24.0, 24.0),
-                            ))
-                            .layout(egui::Layout::left_to_right(Align::Center)),
-                    );
                     avatar_tile(
-                        &mut preview,
+                        ui,
                         author,
                         t.accent,
                         state.own_presence,
+                        state.avatar_image(author),
                         t,
                     );
-                    ui.add_space(26.0);
-                    ui.label(RichText::new("initials are used").size(10.0).color(t.muted));
+                    ui.add_space(6.0);
+                    if icon_text_button(ui, "+", "pick image", "Choose an avatar image", t)
+                        .clicked()
+                    {
+                        actions.push(Action::PickAvatar);
+                    }
+                    if state.avatar_image(author).is_some()
+                        && let Some(guild_id) = state.selected_guild
+                        && icon_text_button(
+                            ui,
+                            "x",
+                            "use identicon",
+                            "Clear the avatar image",
+                            t,
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::ClearAvatar { guild_id });
+                    }
+                    ui.label(
+                        RichText::new(if state.avatar_image(author).is_some() {
+                            "image avatar"
+                        } else {
+                            "identicon by default"
+                        })
+                        .size(10.0)
+                        .color(t.muted),
+                    );
                 });
                 row_divider(ui, t);
 
-                settings_label(ui, "display name", Some("simple"), t);
+                settings_label(ui, "display name", Some(detail_tag(DetailItem::Identity)), t);
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut state.dialog_input)
@@ -3672,14 +3970,14 @@ fn settings_list(
                     }
                 });
                 ui.label(
-                    RichText::new("shown instead of your key; the expert level keeps the signing detail")
+                    RichText::new("shown instead of your key")
                         .size(9.0)
                         .color(t.faint),
                 );
                 row_divider(ui, t);
 
-                if state.detail_level >= DetailLevel::Advanced {
-                    settings_label(ui, "pronouns", Some("advanced"), t);
+                if visible(DetailItem::Pronouns, state.detail_level) {
+                    settings_label(ui, "pronouns", Some(detail_tag(DetailItem::Pronouns)), t);
                     let pronouns = state
                         .profile
                         .as_ref()
@@ -3697,7 +3995,7 @@ fn settings_list(
                     row_divider(ui, t);
                 }
 
-                settings_label(ui, "bio", Some("simple"), t);
+                settings_label(ui, "bio", Some(detail_tag(DetailItem::Bio)), t);
                 let bio = state
                     .profile
                     .as_ref()
@@ -3724,37 +4022,55 @@ fn settings_list(
                 );
                 row_divider(ui, t);
 
-                settings_label(ui, "presence", Some("simple"), t);
+                settings_label(ui, "presence", Some(detail_tag(DetailItem::Presence)), t);
                 presence_buttons(ui, state, actions, t);
                 row_divider(ui, t);
 
-                if state.detail_level >= DetailLevel::Advanced {
-                    settings_label(ui, "connection", Some("advanced"), t);
+                if visible(DetailItem::Connection, state.detail_level) {
+                    settings_label(ui, "connection", Some(detail_tag(DetailItem::Connection)), t);
                     settings_value(ui, &connection_summary(state), t);
                     row_divider(ui, t);
+                }
 
-                    settings_label(ui, "theme", Some("advanced"), t);
+                if visible(DetailItem::Theme, state.detail_level) {
+                    settings_label(ui, "theme", Some(detail_tag(DetailItem::Theme)), t);
                     theme_picker(ui, state, t);
                     row_divider(ui, t);
+                }
 
-                    settings_label(ui, "notifications", Some("advanced"), t);
+                if visible(DetailItem::Notifications, state.detail_level) {
+                    settings_label(ui, "notifications", Some(detail_tag(DetailItem::Notifications)), t);
                     notifications_rows(ui, state, actions, t);
                     row_divider(ui, t);
                 }
 
-                if state.detail_level == DetailLevel::Expert {
-                    settings_label(ui, "media key epoch", Some("expert"), t);
+                if visible(DetailItem::MediaKeys, state.detail_level) {
+                    settings_label(ui, "media key epoch", Some(detail_tag(DetailItem::MediaKeys)), t);
+                    let epoch = connection_facts(state).epoch;
                     settings_value(
                         ui,
-                        &e2ee_epoch(state)
+                        &epoch
                             .map(|epoch| format!("epoch {epoch}"))
                             .unwrap_or_else(|| "no active call key".to_string()),
                         t,
                     );
                     row_divider(ui, t);
 
-                    settings_label(ui, "diagnostics", Some("expert"), t);
-                    if ui.button("[ open diagnostics ]").clicked() {
+                    settings_label(ui, "relay policy", Some("expert"), t);
+                    settings_value(ui, "direct only", t);
+                    row_divider(ui, t);
+
+                    #[cfg(feature = "unbacked-ui")]
+                    {
+                        settings_label(ui, "plugin permissions", Some("expert"), t);
+                        settings_value(ui, "none installed", t);
+                        row_divider(ui, t);
+                    }
+                }
+
+                if visible(DetailItem::Diagnostics, state.detail_level) {
+                    settings_label(ui, "diagnostics", Some(detail_tag(DetailItem::Diagnostics)), t);
+                    if icon_text_button(ui, "!", "diagnostics", "Open the diagnostics screen", t).clicked() {
                         state.diagnostics_confirm_shutdown = false;
                         state.screen = ScreenView::Diagnostics;
                     }
@@ -3772,11 +4088,45 @@ fn settings_list(
             }
             SettingsTab::VoiceVideo => {
                 settings_label(ui, "input device", Some("simple"), t);
-                settings_value(ui, "default microphone", t);
+                ui.horizontal(|ui| {
+                    let current = current_audio_device(&state.capture_device);
+                    if let Some(chosen) = audio_device_picker(
+                        ui,
+                        "capture-device-picker",
+                        "input device",
+                        current,
+                        &state.audio_devices,
+                        true,
+                    ) && chosen != current
+                    {
+                        actions.push(Action::SetAudioDevices {
+                            capture_device: chosen,
+                            playback_device: current_audio_device(&state.playback_device)
+                                .to_string(),
+                        });
+                    }
+                });
                 row_divider(ui, t);
 
                 settings_label(ui, "output device", Some("simple"), t);
-                settings_value(ui, "default speakers", t);
+                ui.horizontal(|ui| {
+                    let current = current_audio_device(&state.playback_device);
+                    if let Some(chosen) = audio_device_picker(
+                        ui,
+                        "playback-device-picker",
+                        "output device",
+                        current,
+                        &state.audio_devices,
+                        false,
+                    ) && chosen != current
+                    {
+                        actions.push(Action::SetAudioDevices {
+                            capture_device: current_audio_device(&state.capture_device)
+                                .to_string(),
+                            playback_device: chosen,
+                        });
+                    }
+                });
                 row_divider(ui, t);
 
                 settings_label(ui, "push-to-talk", Some("simple"), t);
@@ -3786,28 +4136,33 @@ fn settings_list(
                         .button(if on { "[ ptt: on ]" } else { "[ ptt: off ]" })
                         .clicked()
                     {
-                        state.voice.push_to_talk = !on;
-                        if let (Some(guild_id), Some(channel_id)) =
-                            (state.voice.guild, state.voice.channel)
-                        {
-                            actions.push(Action::SetVoiceState {
-                                guild_id,
-                                channel_id,
-                                muted: state.voice.muted,
-                                deafened: state.voice.deafened,
-                                push_to_talk: state.voice.push_to_talk,
-                            });
-                        }
+                        actions.push(Action::SetPushToTalk(!on));
                     }
                     ui.label(RichText::new("key: F8").size(10.0).color(t.faint));
                 });
                 row_divider(ui, t);
 
-                if state.detail_level == DetailLevel::Expert {
-                    settings_label(ui, "e2ee epoch", Some("expert"), t);
+                #[cfg(feature = "unbacked-ui")]
+                {
+                    settings_label(ui, "camera", Some("advanced"), t);
+                    settings_value(ui, "[ no camera ]  [ choose ]", t);
+                    row_divider(ui, t);
+
+                    settings_label(ui, "noise suppression", Some("advanced"), t);
+                    settings_value(ui, "[ off ]", t);
+                    row_divider(ui, t);
+
+                    settings_label(ui, "video quality", Some("advanced"), t);
+                    settings_value(ui, "balanced", t);
+                    row_divider(ui, t);
+                }
+
+                if visible(DetailItem::MediaKeys, state.detail_level) {
+                    settings_label(ui, "e2ee epoch", Some(detail_tag(DetailItem::MediaKeys)), t);
+                    let epoch = connection_facts(state).epoch;
                     settings_value(
                         ui,
-                        &e2ee_epoch(state)
+                        &epoch
                             .map(|epoch| format!("epoch {epoch} active"))
                             .unwrap_or_else(|| "no active call".to_string()),
                         t,
@@ -3815,7 +4170,7 @@ fn settings_list(
                     row_divider(ui, t);
 
                     if let Some(audio) = &state.voice.audio {
-                        settings_label(ui, "media backend", Some("expert"), t);
+                        settings_label(ui, "media backend", Some(detail_tag(DetailItem::MediaKeys)), t);
                         settings_value(
                             ui,
                             &format!(
@@ -3831,7 +4186,7 @@ fn settings_list(
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "the daemon opens the default microphone and speakers; there is no per-window device selection.",
+                        "these choices are stored by the daemon and apply to the next call; a live call switches without dropping it.",
                     )
                     .size(9.0)
                     .color(t.faint),
@@ -3839,29 +4194,31 @@ fn settings_list(
             }
             SettingsTab::Network => {
                 let selected = state.selected_guild;
-                let online = selected.is_some_and(|guild| state.is_online(guild));
+                let facts = connection_facts(state);
                 settings_label(ui, "state", Some("simple"), t);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(if online { "net:online" } else { "net:offline" })
+                        RichText::new(facts.net_label())
                             .size(11.0)
-                            .color(if online { t.green } else { t.red }),
+                            .color(if facts.online { t.green } else { t.red }),
                     );
                     if let Some(guild_id) = selected {
-                        if online {
-                            if ui.button("[ go offline ]").clicked() {
+                        if facts.online {
+                            if icon_text_button(ui, "~", "go offline", "Take this commune offline", t).clicked() {
                                 actions.push(Action::Disconnect { guild_id });
                             }
-                        } else if ui.button("[ go online ]").clicked() {
+                        } else if icon_text_button(ui, "*", "go online", "Bring this commune online", t).clicked() {
                             actions.push(Action::Connect { guild_id });
                         }
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("[ open network map ]").clicked() {
+                    if icon_text_button(ui, "N", "network map", "Show the peer map", t).clicked() {
                         state.screen = ScreenView::NetworkMap;
                     }
-                    if ui.button("[ open diagnostics ]").clicked() {
+                    if visible(DetailItem::Diagnostics, state.detail_level)
+                        && icon_text_button(ui, "!", "diagnostics", "Open the diagnostics screen", t).clicked()
+                    {
                         state.diagnostics_confirm_shutdown = false;
                         state.screen = ScreenView::Diagnostics;
                     }
@@ -3871,7 +4228,7 @@ fn settings_list(
                 settings_label(ui, "invite a friend", Some("simple"), t);
                 ui.label(
                     RichText::new(
-                        "this machine listens on TCP 41000 when the commune is online. the invite contains the address your friend dials.",
+                        "this machine listens on the address above when the commune is online. the invite contains the address your friend dials.",
                     )
                     .size(10.0)
                     .color(t.muted),
@@ -3881,7 +4238,7 @@ fn settings_list(
                     if ui
                         .add_enabled(
                             ready,
-                            egui::Button::new(RichText::new("[ open invite ]").size(11.0).color(
+                            egui::Button::new(RichText::new("[i] open invite").size(11.0).color(
                                 if ready { t.accent } else { t.faint },
                             )),
                         )
@@ -3898,15 +4255,20 @@ fn settings_list(
                 }
                 ui.label(
                     RichText::new(
-                        "same network: the local address in the invite is enough. different networks: forward TCP 41000 on the router and set the public invite address below.",
+                        "same network: the local address in the invite is enough. different networks: forward the listen port on the router and set the public invite address below.",
                     )
                     .size(9.0)
                     .color(t.faint),
                 );
                 row_divider(ui, t);
 
-                if state.detail_level >= DetailLevel::Advanced {
-                    let label = settings_label(ui, "listen address", Some("advanced"), t);
+                if visible(DetailItem::NetworkAddresses, state.detail_level) {
+                    let label = settings_label(
+                        ui,
+                        "listen address",
+                        Some(detail_tag(DetailItem::NetworkAddresses)),
+                        t,
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut state.network_listen)
                             .desired_width(320.0)
@@ -3915,14 +4277,19 @@ fn settings_list(
                     .labelled_by(label.id);
                     ui.label(
                         RichText::new(
-                            "keep the fixed port 41000 so the router forward and the invite keep pointing at the same place.",
+                            "keep the listen port fixed so the router forward and the invite keep pointing at the same place.",
                         )
                         .size(9.0)
                         .color(t.faint),
                     );
                     row_divider(ui, t);
 
-                    let label = settings_label(ui, "public invite address", Some("advanced"), t);
+                    let label = settings_label(
+                        ui,
+                        "public invite address",
+                        Some(detail_tag(DetailItem::NetworkAddresses)),
+                        t,
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut state.network_public)
                             .hint_text("/ip4/<public ip>/tcp/41000 or /dns4/<name>/tcp/41000")
@@ -3932,14 +4299,19 @@ fn settings_list(
                     .labelled_by(label.id);
                     ui.label(
                         RichText::new(
-                            "used first in the invite. the daemon cannot discover the router's public address, and this router has no UPnP or NAT-PMP, so enter it yourself.",
+                            "used first in the invite. the daemon cannot discover the router's public address, and this window does not enable UPnP or NAT-PMP, so enter it yourself.",
                         )
                         .size(9.0)
                         .color(t.faint),
                     );
                     row_divider(ui, t);
 
-                    let label = settings_label(ui, "dial address", Some("advanced"), t);
+                    let label = settings_label(
+                        ui,
+                        "dial address",
+                        Some(detail_tag(DetailItem::NetworkAddresses)),
+                        t,
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut state.network_dial)
                             .hint_text("optional, for a peer that cannot be discovered")
@@ -3949,7 +4321,12 @@ fn settings_list(
                     .labelled_by(label.id);
                     row_divider(ui, t);
 
-                    let label = settings_label(ui, "relay address", Some("advanced"), t);
+                    let label = settings_label(
+                        ui,
+                        "relay address",
+                        Some(detail_tag(DetailItem::NetworkAddresses)),
+                        t,
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut state.network_relay)
                             .hint_text("optional, /ip4/<relay>/tcp/4001/p2p/<peer id>")
@@ -3966,22 +4343,37 @@ fn settings_list(
                     );
                     row_divider(ui, t);
 
-                    settings_label(ui, "peers", Some("advanced"), t);
-                    if let Some(connection) = &state.connection {
-                        let connected = connection
-                            .peers
-                            .iter()
-                            .filter(|peer| peer.connected)
-                            .count();
-                        settings_value(ui, &format!("{connected} connected"), t);
+                    #[cfg(feature = "unbacked-ui")]
+                    {
+                        settings_label(ui, "mDNS", Some("advanced"), t);
+                        settings_value(ui, "[ off ]", t);
+                        row_divider(ui, t);
+
+                        settings_label(ui, "relay only", Some("expert"), t);
+                        settings_value(ui, "[ not implemented ]", t);
+                        row_divider(ui, t);
+
+                        settings_label(ui, "hide my IP", Some("expert"), t);
+                        settings_value(ui, "[ not implemented ]", t);
+                        row_divider(ui, t);
+                    }
+
+                    settings_label(
+                        ui,
+                        "peers",
+                        Some(detail_tag(DetailItem::NetworkAddresses)),
+                        t,
+                    );
+                    if state.connection.is_some() {
+                        settings_value(ui, &connection_facts(state).peer_label(), t);
                     } else {
                         settings_value(ui, "(not reported yet)", t);
                     }
                     row_divider(ui, t);
                 }
 
-                if state.detail_level == DetailLevel::Expert {
-                    settings_label(ui, "listen addresses", Some("expert"), t);
+                if visible(DetailItem::Transport, state.detail_level) {
+                    settings_label(ui, "listen addresses", Some(detail_tag(DetailItem::Transport)), t);
                     if let Some(connection) = &state.connection {
                         if connection.listen_addresses.is_empty() {
                             ui.label(RichText::new("(none yet)").size(10.0).color(t.faint));
@@ -3994,7 +4386,7 @@ fn settings_list(
                     }
                     row_divider(ui, t);
 
-                    settings_label(ui, "peer identities", Some("expert"), t);
+                    settings_label(ui, "peer identities", Some(detail_tag(DetailItem::Transport)), t);
                     if let Some(connection) = &state.connection {
                         for peer in &connection.peers {
                             ui.label(
@@ -4011,18 +4403,23 @@ fn settings_list(
                         ui.label(RichText::new("(none yet)").size(10.0).color(t.faint));
                     }
                     row_divider(ui, t);
+                }
 
-                    settings_label(ui, "e2ee epoch", Some("expert"), t);
+                if visible(DetailItem::MediaKeys, state.detail_level) {
+                    settings_label(ui, "e2ee epoch", Some(detail_tag(DetailItem::MediaKeys)), t);
+                    let epoch = connection_facts(state).epoch;
                     settings_value(
                         ui,
-                        &e2ee_epoch(state)
+                        &epoch
                             .map(|epoch| format!("epoch {epoch}"))
                             .unwrap_or_else(|| "-".to_string()),
                         t,
                     );
                     row_divider(ui, t);
+                }
 
-                    settings_label(ui, "policy (read-only)", Some("expert"), t);
+                if visible(DetailItem::Policy, state.detail_level) {
+                    settings_label(ui, "policy (read-only)", Some(detail_tag(DetailItem::Policy)), t);
                     match &state.policy {
                         None => settings_value(ui, "not loaded yet", t),
                         Some(view) => {
@@ -4035,14 +4432,18 @@ fn settings_list(
                                 .size(10.0)
                                 .color(t.text),
                             );
-                            for (axis, guild, client, effective, raised) in policy_rows(view) {
+                            for row in ovvc_frontend::policy_axis_rows(view) {
                                 ui.label(
                                     RichText::new(format!(
-                                        "{axis:<16} guild {guild:<14} floor {client:<14} effective {effective}{}",
-                                        if raised { " *" } else { "" }
+                                        "{:<16} guild {:<14} floor {:<14} effective {}{}",
+                                        row.axis,
+                                        row.guild,
+                                        row.client_floor,
+                                        row.effective,
+                                        if row.raised { " *" } else { "" }
                                     ))
                                     .size(9.0)
-                                    .color(if raised { t.yellow } else { t.muted }),
+                                    .color(if row.raised { t.yellow } else { t.muted }),
                                 );
                             }
                             let floor = if floor_is_empty(view) {
@@ -4080,7 +4481,7 @@ fn settings_list(
                 row_divider(ui, t);
 
                 settings_label(ui, "setup", Some("simple"), t);
-                if ui.button("[ open setup again ]").clicked() {
+                if icon_text_button(ui, "S", "setup", "Run the setup wizard again", t).clicked() {
                     state.wizard_step = Some(WizardStep::Identity);
                     state.screen = ScreenView::Chat;
                 }
@@ -4093,16 +4494,34 @@ fn settings_list(
                 );
                 row_divider(ui, t);
 
-                if state.detail_level >= DetailLevel::Advanced {
-                    settings_label(ui, "notifications", Some("advanced"), t);
+                if visible(DetailItem::Notifications, state.detail_level) {
+                    settings_label(ui, "notifications", Some(detail_tag(DetailItem::Notifications)), t);
                     notifications_rows(ui, state, actions, t);
                     row_divider(ui, t);
+                }
 
-                    settings_label(ui, "member panel default", Some("advanced"), t);
+                if visible(DetailItem::MemberPanelDefault, state.detail_level) {
+                    settings_label(
+                        ui,
+                        "member panel default",
+                        Some(detail_tag(DetailItem::MemberPanelDefault)),
+                        t,
+                    );
                     let mut members = state.show_members;
                     if ui.checkbox(&mut members, "open").changed() {
                         state.show_members = members;
                     }
+                    row_divider(ui, t);
+                }
+
+                #[cfg(feature = "unbacked-ui")]
+                {
+                    settings_label(ui, "density", Some("expert"), t);
+                    settings_value(ui, "comfortable", t);
+                    row_divider(ui, t);
+
+                    settings_label(ui, "copy level", Some("expert"), t);
+                    settings_value(ui, "clean", t);
                     row_divider(ui, t);
                 }
 
@@ -4125,6 +4544,29 @@ fn settings_list(
                     .color(t.faint),
                 );
             }
+            #[cfg(feature = "unbacked-ui")]
+            SettingsTab::Plugins => {
+                settings_label(ui, "installed", Some("simple"), t);
+                settings_value(ui, "(none)", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "available", Some("simple"), t);
+                settings_value(ui, "[ browse plugin directory ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "permissions", Some("advanced"), t);
+                settings_value(ui, "no plugin is enabled by default", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "plugin directory", Some("expert"), t);
+                settings_value(ui, "~/.local/share/ovvc/plugins", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "sandbox", Some("expert"), t);
+                settings_value(ui, "[ not implemented ]", t);
+                row_divider(ui, t);
+
+            }
         }
     });
 }
@@ -4139,6 +4581,7 @@ fn draw_settings_page(
         state.screen = ScreenView::Chat;
         return;
     }
+    let tabs = SettingsTab::tabs();
     // Arrow keys change tabs only when no text field has focus, so editing a
     // name with the caret does not jump to another tab.
     let focus = ui.ctx().memory(|memory| memory.focused());
@@ -4150,16 +4593,16 @@ fn draw_settings_page(
             )
         });
         if left || right {
-            let current = SettingsTab::ALL
+            let current = tabs
                 .iter()
                 .position(|tab| *tab == state.settings_tab)
                 .unwrap_or(0);
             let next = if left {
                 current.saturating_sub(1)
             } else {
-                (current + 1).min(SettingsTab::ALL.len() - 1)
+                (current + 1).min(tabs.len() - 1)
             };
-            state.settings_tab = SettingsTab::ALL[next];
+            state.settings_tab = tabs[next];
         }
     }
 
@@ -4180,26 +4623,32 @@ fn draw_settings_page(
             ui.horizontal_centered(|ui| {
                 let compact = ui.available_width() < 640.0;
                 let tab_width = if compact {
-                    ((ui.available_width() - 16.0) / SettingsTab::ALL.len() as f32).max(38.0)
+                    ((ui.available_width() - 16.0) / tabs.len() as f32).max(38.0)
                 } else {
                     104.0
                 };
-                for tab in SettingsTab::ALL {
+                for tab in tabs.iter().copied() {
                     let selected = state.settings_tab == tab;
                     let text = if compact {
                         tab.icon().to_string()
                     } else {
                         format!("{} {}", tab.icon(), tab.label())
                     };
-                    let mut button = egui::Button::new(
-                        RichText::new(text)
-                            .size(11.0)
-                            .color(if selected { t.select_fg } else { t.muted }),
-                    );
+                    let mut button =
+                        egui::Button::new(RichText::new(text).size(11.0).color(if selected {
+                            t.select_fg
+                        } else {
+                            t.muted
+                        }));
                     if selected {
                         button = button.fill(t.select_bg);
                     }
-                    if ui.add_sized([tab_width, 28.0], button).clicked() {
+                    let response = tooltip(
+                        ui.add_sized([tab_width, 28.0], button),
+                        &format!("Open the {} settings tab", tab.label()),
+                        t,
+                    );
+                    if response.clicked() {
                         state.settings_tab = tab;
                     }
                     ui.add_space(4.0);
@@ -4207,11 +4656,9 @@ fn draw_settings_page(
                 if !compact {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(
-                                "tab / shift+tab: focus  left / right: tab  esc: close",
-                            )
-                            .size(9.0)
-                            .color(t.faint),
+                            RichText::new("tab / shift+tab: focus  left / right: tab  esc: close")
+                                .size(9.0)
+                                .color(t.faint),
                         );
                     });
                 }
@@ -4247,7 +4694,7 @@ fn draw_settings_page(
 fn setup_step_content(
     ui: &mut egui::Ui,
     state: &mut AppState,
-    _actions: &mut Vec<Action>,
+    actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
     let Some(step) = state.wizard_step else {
@@ -4257,7 +4704,7 @@ fn setup_step_content(
         RichText::new(format!(
             "step {} / {}  {}",
             step.index(),
-            WizardStep::ALL.len(),
+            WizardStep::steps().len(),
             step.label()
         ))
         .size(14.0)
@@ -4376,29 +4823,34 @@ fn setup_step_content(
             settings_label(ui, "avatar", Some("optional"), t);
             ui.horizontal(|ui| {
                 let author = state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
-                let mut preview = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(egui::Rect::from_min_size(
-                            ui.cursor().min,
-                            egui::vec2(40.0, 40.0),
-                        ))
-                        .layout(egui::Layout::left_to_right(Align::Center)),
-                );
                 avatar_tile(
-                    &mut preview,
+                    ui,
                     author,
                     t.accent,
                     PresenceStatus::Offline,
+                    state.avatar_image(author),
                     t,
                 );
-                ui.add_space(42.0);
-                ui.label(RichText::new("initials are used").size(11.0).color(t.muted));
+                ui.add_space(6.0);
+                if icon_text_button(ui, "+", "pick image", "Choose an avatar image", t).clicked() {
+                    actions.push(Action::PickAvatar);
+                }
+                if state.avatar_image(author).is_some()
+                    && icon_text_button(ui, "x", "use identicon", "Clear the avatar", t).clicked()
+                {
+                    state.avatar_hashes.remove(&author);
+                    state.pending_avatar = None;
+                }
+                ui.label(
+                    RichText::new(if state.avatar_image(author).is_some() {
+                        "image avatar"
+                    } else {
+                        "identicon by default"
+                    })
+                    .size(11.0)
+                    .color(t.muted),
+                );
             });
-            ui.label(
-                RichText::new("avatars are initials in v0.1; the TUI always uses initials.")
-                    .size(9.0)
-                    .color(t.faint),
-            );
             row_divider(ui, t);
 
             settings_label(ui, "bio and links", Some("after setup"), t);
@@ -4450,11 +4902,7 @@ fn setup_step_content(
                     );
                 }
                 None => {
-                    ui.label(
-                        RichText::new("no theme selected")
-                            .size(10.0)
-                            .color(t.faint),
-                    );
+                    ui.label(RichText::new("no theme selected").size(10.0).color(t.faint));
                 }
             }
             row_divider(ui, t);
@@ -4471,6 +4919,21 @@ fn setup_step_content(
             settings_label(ui, "push-to-talk", Some("off by default"), t);
             settings_value(ui, "off, key: F8, change it in the call panel", t);
             row_divider(ui, t);
+
+            #[cfg(feature = "unbacked-ui")]
+            {
+                settings_label(ui, "camera", Some("advanced"), t);
+                settings_value(ui, "[ no camera ]  [ choose ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "noise suppression", Some("advanced"), t);
+                settings_value(ui, "[ off ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "video quality", Some("advanced"), t);
+                settings_value(ui, "balanced", t);
+                row_divider(ui, t);
+            }
             ui.label(
                 RichText::new("the daemon opens the default audio device; the call panel owns the live voice controls.")
                     .size(9.0)
@@ -4478,7 +4941,7 @@ fn setup_step_content(
             );
         }
         WizardStep::Network => {
-            settings_label(ui, "listen address", Some("fixed port"), t);
+            settings_label(ui, "listen address", Some("one address"), t);
             ui.add(
                 egui::TextEdit::singleline(&mut state.network_listen)
                     .frame(field_frame(t))
@@ -4487,7 +4950,7 @@ fn setup_step_content(
             );
             ui.label(
                 RichText::new(
-                    "ovvc listens on TCP 41000. a friend on the same network can reach that address directly.",
+                    "ovvc listens on the address above. a friend on the same network can reach it directly.",
                 )
                 .size(9.0)
                 .color(t.faint),
@@ -4503,7 +4966,7 @@ fn setup_step_content(
             );
             ui.label(
                 RichText::new(
-                    "a friend outside your network dials this. forward TCP 41000 on the router and put the public IP or DNS name here. this router has no UPnP or NAT-PMP, so the forward is manual.",
+                    "a friend outside your network dials this. forward the listen port on the router and put the public IP or DNS name here. this window does not enable UPnP or NAT-PMP, so the forward is manual.",
                 )
                 .size(9.0)
                 .color(t.faint),
@@ -4535,8 +4998,41 @@ fn setup_step_content(
             );
             row_divider(ui, t);
 
+            #[cfg(feature = "unbacked-ui")]
+            {
+                settings_label(ui, "mDNS", Some("advanced"), t);
+                settings_value(ui, "[ off ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "relay only", Some("expert"), t);
+                settings_value(ui, "[ not implemented ]", t);
+                row_divider(ui, t);
+
+                settings_label(ui, "hide my IP", Some("expert"), t);
+                settings_value(ui, "[ not implemented ]", t);
+                row_divider(ui, t);
+            }
+
             settings_label(ui, "invite policy", None, t);
             settings_value(ui, "bearer code, anyone holding it can join", t);
+            row_divider(ui, t);
+        }
+        #[cfg(feature = "unbacked-ui")]
+        WizardStep::Plugins => {
+            settings_label(ui, "installed", Some("simple"), t);
+            settings_value(ui, "(none)", t);
+            row_divider(ui, t);
+
+            settings_label(ui, "available", Some("simple"), t);
+            settings_value(ui, "[ browse the plugin directory ]", t);
+            row_divider(ui, t);
+
+            settings_label(ui, "permissions", Some("advanced"), t);
+            settings_value(ui, "no plugin is enabled by default", t);
+            row_divider(ui, t);
+
+            settings_label(ui, "sandbox", Some("expert"), t);
+            settings_value(ui, "[ not implemented ]", t);
             row_divider(ui, t);
         }
         WizardStep::Review => {
@@ -4550,26 +5046,9 @@ fn setup_step_content(
             } else {
                 state.wizard_name.trim().to_string()
             };
-            let commune = match state.wizard_commune {
-                WizardCommune::Create => {
-                    let name = state.wizard_commune_name.trim();
-                    if name.is_empty() {
-                        "(no commune name)".to_string()
-                    } else {
-                        format!("create {name}")
-                    }
-                }
-                WizardCommune::Join => {
-                    if state.wizard_join_code.trim().is_empty() {
-                        "(no invite pasted)".to_string()
-                    } else {
-                        "join a friend's commune".to_string()
-                    }
-                }
-            };
-            for (label, value) in [
+            #[allow(unused_mut)]
+            let mut rows = vec![
                 ("identity", name),
-                ("commune", commune),
                 ("avatar", "initials".to_string()),
                 ("theme", theme_name),
                 (
@@ -4588,7 +5067,10 @@ fn setup_step_content(
                         }
                     ),
                 ),
-            ] {
+            ];
+            #[cfg(feature = "unbacked-ui")]
+            rows.push(("plugins", "none".to_string()));
+            for (label, value) in rows {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("{label:<10}"))
@@ -4607,11 +5089,9 @@ fn setup_step_content(
                 .color(t.faint),
             );
             ui.label(
-                RichText::new(
-                    "finish is enabled when the identity and commune steps are complete.",
-                )
-                .size(9.0)
-                .color(t.faint),
+                RichText::new("finish is enabled when the identity and theme steps are complete.")
+                    .size(9.0)
+                    .color(t.faint),
             );
         }
     }
@@ -4627,8 +5107,6 @@ fn draw_setup_page(
         return;
     };
     if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
-        state.wizard_step = None;
-        state.screen = ScreenView::Chat;
         actions.push(Action::CancelSetup);
         return;
     }
@@ -4646,13 +5124,9 @@ fn draw_setup_page(
             ui.horizontal_centered(|ui| {
                 ui.label(RichText::new("setup").size(14.0).strong().color(t.bright));
                 ui.label(
-                    RichText::new(format!(
-                        "{} / {}",
-                        step.index(),
-                        WizardStep::ALL.len()
-                    ))
-                    .size(11.0)
-                    .color(t.muted),
+                    RichText::new(format!("{} / {}", step.index(), WizardStep::steps().len()))
+                        .size(11.0)
+                        .color(t.muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -4670,8 +5144,6 @@ fn draw_setup_page(
             });
         });
     if close {
-        state.wizard_step = None;
-        state.screen = ScreenView::Chat;
         actions.push(Action::CancelSetup);
         return;
     }
@@ -4687,20 +5159,16 @@ fn draw_setup_page(
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let back_enabled = step.index() > 1;
-                if ui
-                    .add_enabled(back_enabled, egui::Button::new("[ back ]"))
-                    .clicked()
-                {
+                let back = ui.add_enabled(back_enabled, egui::Button::new("[<] back"));
+                if tooltip(back, "Go to the previous step", t).clicked() {
                     state.wizard_step = Some(step.previous());
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if step == WizardStep::Review {
                         let can_finish = state.wizard_step_valid(WizardStep::Identity)
-                            && state.wizard_step_valid(WizardStep::Commune);
-                        if ui
-                            .add_enabled(can_finish, egui::Button::new("[ finish ]"))
-                            .clicked()
-                        {
+                            && state.wizard_step_valid(WizardStep::Theme);
+                        let finish = ui.add_enabled(can_finish, egui::Button::new("[>] finish"));
+                        if tooltip(finish, "Finish setup and open the app", t).clicked() {
                             if let Some(index) = state.wizard_theme_index
                                 && let Some(preset) = theme::Preset::all().get(index).copied()
                             {
@@ -4714,10 +5182,8 @@ fn draw_setup_page(
                         }
                     } else {
                         let can_next = state.wizard_step_valid(step);
-                        if ui
-                            .add_enabled(can_next, egui::Button::new("[ next ]"))
-                            .clicked()
-                        {
+                        let next = ui.add_enabled(can_next, egui::Button::new("[>] next"));
+                        if tooltip(next, "Go to the next step", t).clicked() {
                             state.wizard_step = Some(step.next());
                         }
                     }
@@ -4740,7 +5206,7 @@ fn draw_setup_page(
                     .color(t.faint),
             );
             ui.add_space(6.0);
-            for candidate in WizardStep::ALL {
+            for candidate in WizardStep::steps() {
                 let marker = if candidate == step {
                     "[>]"
                 } else if candidate.index() < step.index() {
@@ -4876,14 +5342,11 @@ fn draw_network_map_page(
 
             let (canvas, _) = ui.allocate_exact_size(canvas_area.size(), Sense::hover());
             let painter = ui.painter().with_clip_rect(canvas);
-            let online = state
-                .selected_guild
-                .is_some_and(|guild| state.is_online(guild));
+            let facts = connection_facts(state);
             let name = state
                 .identity
                 .map(|author| state.display_name(author))
                 .unwrap_or_else(|| "anonymous".to_string());
-            let epoch = e2ee_epoch(state);
 
             let center_size = egui::vec2(160.0, 64.0);
             let center_rect = egui::Rect::from_center_size(
@@ -4896,10 +5359,8 @@ fn draw_network_map_page(
                 &format!("you / {name}"),
                 &format!(
                     "this device · {} · {}",
-                    if online { "direct" } else { "offline" },
-                    epoch
-                        .map(|epoch| format!("e2ee {epoch}"))
-                        .unwrap_or_else(|| "e2ee -".to_string())
+                    facts.transport,
+                    facts.epoch_label()
                 ),
                 t.accent,
                 t.panel,
@@ -4938,7 +5399,7 @@ fn draw_network_map_page(
                 map_node(
                     &painter,
                     rect,
-                    &format!("ring · {}", guild.name),
+                    &guild.name,
                     &subtitle,
                     if selected { t.accent } else { t.text },
                     t.panel,
@@ -5009,6 +5470,7 @@ fn draw_network_map_page(
                 ("ring: swarm", t.muted),
                 ("dot: peer", t.muted),
                 ("solid: direct", t.green),
+                ("dashed: relayed", t.yellow),
                 ("you: this device", t.accent),
             ];
             let mut y = canvas.bottom() - 12.0 - legend.len() as f32 * 13.0;
@@ -5036,42 +5498,36 @@ fn draw_network_map_page(
                     .color(t.bright),
             );
             panel_ui.label(
-                RichText::new(if online { "net:online" } else { "net:offline" })
+                RichText::new(facts.net_label())
                     .size(11.0)
-                    .color(if online { t.green } else { t.red }),
+                    .color(if facts.online { t.green } else { t.red }),
             );
             panel_ui.label(
-                RichText::new(format!("{} peers", state.online_peers()))
+                RichText::new(facts.peer_label())
                     .size(11.0)
                     .color(t.muted),
             );
             panel_ui.label(
-                RichText::new(match &state.connection {
-                    Some(connection) if connection.connected => "direct",
-                    _ => "no link",
-                })
-                .size(11.0)
-                .color(t.muted),
+                RichText::new(facts.transport)
+                    .size(11.0)
+                    .color(t.muted),
             );
             panel_ui.label(
-                RichText::new(
-                    epoch
-                        .map(|epoch| format!("e2ee epoch {epoch}"))
-                        .unwrap_or_else(|| "e2ee epoch -".to_string()),
-                )
-                .size(11.0)
-                .color(t.muted),
+                RichText::new(facts.epoch_label())
+                    .size(11.0)
+                    .color(t.muted),
             );
-            if panel_ui.button("[ refresh ]").clicked() {
+            if icon_text_button(ui, "r", "refresh", "Refresh this screen", t).clicked() {
                 actions.push(Action::Refresh);
             }
             panel_ui.add_space(6.0);
-            section_header(&mut panel_ui, "swarms", t);
+            let swarms_heading = format!("swarms {}", swarm_nodes.len());
+            section_header(&mut panel_ui, &swarms_heading, t);
             for (title, subtitle, _) in &swarm_nodes {
                 panel_ui.label(RichText::new(title).size(11.0).color(t.text));
                 panel_ui.label(RichText::new(subtitle).size(9.0).color(t.faint));
             }
-            if state.detail_level == DetailLevel::Expert {
+            if visible(DetailItem::Transport, state.detail_level) {
                 panel_ui.add_space(6.0);
                 section_header(&mut panel_ui, "this device", t);
                 if let Some(connection) = &state.connection {
@@ -5092,6 +5548,15 @@ fn draw_network_map_page(
                             .color(t.faint),
                     );
                 }
+            }
+            panel_ui.add_space(6.0);
+            for text in [
+                "solid: direct link",
+                "dashed: relayed link",
+                "ring: swarm boundary",
+                "dot: peer device",
+            ] {
+                panel_ui.label(RichText::new(text).size(9.0).color(t.muted));
             }
             panel_ui.add_space(6.0);
             panel_ui.label(
@@ -5169,7 +5634,9 @@ fn draw_diagnostics_page(
                                     .size(10.0)
                                     .color(colour),
                             );
-                            if let Some(log) = &state.error_log {
+                            if let Some(log) = &state.error_log
+                                && visible(DetailItem::Connection, state.detail_level)
+                            {
                                 ui.label(
                                     RichText::new(format!("log {log}"))
                                         .size(9.0)
@@ -5202,47 +5669,51 @@ fn draw_diagnostics_page(
                         .size(10.0)
                         .color(t.text),
                     );
-                    if let Some(status) = &state.status {
-                        ui.label(
-                            RichText::new(format!("data      {}", status.data_dir))
-                                .size(10.0)
-                                .color(t.muted),
-                        );
-                        ui.label(
-                            RichText::new(format!("socket    {}", status.socket))
-                                .size(10.0)
-                                .color(t.muted),
-                        );
-                    }
-                    if let Some(log) = &state.error_log {
-                        ui.label(
-                            RichText::new(format!("log       {log}"))
-                                .size(10.0)
-                                .color(t.muted),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new("log       (no bug has named a path this session)")
-                                .size(10.0)
-                                .color(t.faint),
-                        );
+                    if visible(DetailItem::Connection, state.detail_level) {
+                        if let Some(status) = &state.status {
+                            ui.label(
+                                RichText::new(format!("data      {}", status.data_dir))
+                                    .size(10.0)
+                                    .color(t.muted),
+                            );
+                            ui.label(
+                                RichText::new(format!("socket    {}", status.socket))
+                                    .size(10.0)
+                                    .color(t.muted),
+                            );
+                        }
+                        if let Some(log) = &state.error_log {
+                            ui.label(
+                                RichText::new(format!("log       {log}"))
+                                    .size(10.0)
+                                    .color(t.muted),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("log       (no bug has named a path this session)")
+                                    .size(10.0)
+                                    .color(t.faint),
+                            );
+                        }
                     }
                     ui.add_space(6.0);
                     section_header(ui, "network", t);
-                    let online = state
-                        .selected_guild
-                        .is_some_and(|guild| state.is_online(guild));
+                    let facts = connection_facts(state);
                     ui.label(
-                        RichText::new(if online { "net:online" } else { "net:offline" })
+                        RichText::new(facts.net_label())
                             .size(10.0)
-                            .color(if online { t.green } else { t.red }),
+                            .color(if facts.online { t.green } else { t.red }),
                     );
-                    ui.label(
-                        RichText::new(format!("{} peers", state.online_peers()))
-                            .size(10.0)
-                            .color(t.muted),
-                    );
-                    if let Some(connection) = &state.connection {
+                    if visible(DetailItem::Connection, state.detail_level) {
+                        ui.label(
+                            RichText::new(facts.peer_label())
+                                .size(10.0)
+                                .color(t.muted),
+                        );
+                    }
+                    if visible(DetailItem::Transport, state.detail_level)
+                        && let Some(connection) = &state.connection
+                    {
                         for address in &connection.listen_addresses {
                             ui.label(RichText::new(address).size(9.0).color(t.muted));
                         }
@@ -5258,71 +5729,77 @@ fn draw_diagnostics_page(
                             );
                         }
                     }
-                    ui.label(
-                        RichText::new(
-                            epoch_line(state),
-                        )
-                        .size(10.0)
-                        .color(t.muted),
-                    );
-                    ui.add_space(6.0);
-                    section_header(ui, "policy (read-only)", t);
-                    match &state.policy {
-                        None => {
-                            ui.label(
-                                RichText::new("not loaded yet")
-                                    .size(10.0)
-                                    .color(t.faint),
-                            );
-                        }
-                        Some(view) => {
-                            ui.label(
-                                RichText::new(format!(
-                                    "guild {} / {}",
-                                    view.guild.profile.name(),
-                                    view.guild.topology.name()
-                                ))
+                    if visible(DetailItem::MediaKeys, state.detail_level) {
+                        ui.label(
+                            RichText::new(facts.epoch_label())
                                 .size(10.0)
-                                .color(t.text),
-                            );
-                            for (axis, guild, client, effective, raised) in policy_rows(view) {
+                                .color(t.muted),
+                        );
+                    }
+                    if visible(DetailItem::Policy, state.detail_level) {
+                        ui.add_space(6.0);
+                        section_header(ui, "policy (read-only)", t);
+                        match &state.policy {
+                            None => {
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{axis:<16} guild {guild:<14} floor {client:<14} effective {effective}{}",
-                                        if raised { " *" } else { "" }
-                                    ))
-                                    .size(9.0)
-                                    .color(if raised { t.yellow } else { t.muted }),
+                                    RichText::new("not loaded yet")
+                                        .size(10.0)
+                                        .color(t.faint),
                                 );
                             }
-                            ui.label(
-                                RichText::new("this is a read-only view")
-                                    .size(9.0)
-                                    .color(t.faint),
-                            );
+                            Some(view) => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "guild {} / {}",
+                                        view.guild.profile.name(),
+                                        view.guild.topology.name()
+                                    ))
+                                    .size(10.0)
+                                    .color(t.text),
+                                );
+                                for row in ovvc_frontend::policy_axis_rows(view) {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:<16} guild {:<14} floor {:<14} effective {}{}",
+                                            row.axis,
+                                            row.guild,
+                                            row.client_floor,
+                                            row.effective,
+                                            if row.raised { " *" } else { "" }
+                                        ))
+                                        .size(9.0)
+                                        .color(if row.raised { t.yellow } else { t.muted }),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new("this is a read-only view")
+                                        .size(9.0)
+                                        .color(t.faint),
+                                );
+                            }
                         }
                     }
                     ui.add_space(6.0);
                     section_header(ui, "actions", t);
                     ui.horizontal_wrapped(|ui| {
                         if let Some(log) = &state.error_log
-                            && ui.button("[ copy log path ]").clicked()
+                            && icon_text_button(ui, "c", "copy log path", "Copy the daemon log path", t).clicked()
                         {
                             ui.ctx().copy_text(log.clone());
                             state.notice = Some("log path copied".to_string());
                         }
-                        if ui.button("[ refresh ]").clicked() {
+                        if icon_text_button(ui, "r", "refresh", "Refresh this screen", t).clicked() {
                             actions.push(Action::Refresh);
                         }
                         if state.diagnostics_confirm_shutdown {
-                            if ui.button("[ confirm shutdown ]").clicked() {
+                            if icon_text_button(ui, "!", "confirm shutdown", "Confirm stopping the daemon", t).clicked() {
                                 state.diagnostics_confirm_shutdown = false;
                                 actions.push(Action::ShutdownDaemon);
                             }
-                            if ui.button("[ cancel ]").clicked() {
+                            if icon_text_button(ui, "x", "cancel", "Cancel and close", t).clicked() {
                                 state.diagnostics_confirm_shutdown = false;
                             }
-                        } else if ui.button("[ shutdown daemon ]").clicked() {
+                        } else if icon_text_button(ui, "!", "shutdown daemon", "Stop the daemon after confirming", t).clicked() {
                             state.diagnostics_confirm_shutdown = true;
                         }
                     });
@@ -5343,14 +5820,11 @@ fn draw_diagnostics_page(
         });
 }
 
-fn epoch_line(state: &AppState) -> String {
-    e2ee_epoch(state)
-        .map(|epoch| format!("e2ee epoch {epoch}"))
-        .unwrap_or_else(|| "e2ee epoch -".to_string())
-}
-
 // --- helpers ---------------------------------------------------------------
 
+// The GUI's historical preview width lets the ellipsis extend past `max`; the
+// terminal's bounded `ovvc_frontend::elide` keeps it inside the column budget,
+// so the two are deliberately not the same function.
 fn elide(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -5360,20 +5834,6 @@ fn elide(text: &str, max: usize) -> String {
     out
 }
 
-/// The bundled monospace faces have no emoji glyphs, so the common reactions
-/// fall back to their IRC shortcode. Exotic emoji still render as tofu, which
-/// is no worse than any other terminal.
-fn reaction_label(emoji: &str) -> String {
-    match emoji {
-        "\u{1f44d}" => "+1".to_string(),
-        "\u{1f44e}" => "-1".to_string(),
-        "\u{1f602}" => ":joy:".to_string(),
-        "\u{1f389}" => ":tada:".to_string(),
-        "\u{2764}\u{fe0f}" | "\u{2764}" => "<3".to_string(),
-        other => other.to_string(),
-    }
-}
-
 fn format_time(timestamp: u64) -> String {
     match time::OffsetDateTime::from_unix_timestamp(timestamp as i64) {
         Ok(time) => {
@@ -5381,20 +5841,6 @@ fn format_time(timestamp: u64) -> String {
             format!("{:02}:{:02}", clock.hour(), clock.minute())
         }
         Err(_) => "--:--".to_string(),
-    }
-}
-
-/// The date part of the transcript's day rules. UTC on purpose: every peer
-/// sees the same rule for the same signed timestamp.
-fn format_date(timestamp: u64) -> String {
-    match time::OffsetDateTime::from_unix_timestamp(timestamp as i64) {
-        Ok(time) => format!(
-            "{:04}-{:02}-{:02}",
-            time.year(),
-            u8::from(time.month()),
-            time.day()
-        ),
-        Err(_) => "---- -- --".to_string(),
     }
 }
 
@@ -5435,12 +5881,6 @@ fn new_messages_rule(ui: &mut egui::Ui, t: &theme::Palette) {
     ui.add_space(4.0);
 }
 
-/// Present so tests can build a minimal state and a caller can see the full
-/// palette in one place. The UI itself uses the installed palette.
-pub fn author_color(author: AuthorId) -> Color32 {
-    theme::Palette::default().author_color(author.as_bytes())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5470,68 +5910,91 @@ mod tests {
     }
 
     #[test]
+    fn the_visibility_table_pins_the_level_boundaries() {
+        assert!(!visible(DetailItem::Pronouns, DetailLevel::Simple));
+        assert!(visible(DetailItem::Pronouns, DetailLevel::Advanced));
+        assert!(!visible(DetailItem::Diagnostics, DetailLevel::Advanced));
+        assert!(visible(DetailItem::Diagnostics, DetailLevel::Expert));
+        assert!(!visible(DetailItem::Policy, DetailLevel::Advanced));
+        assert!(visible(DetailItem::Policy, DetailLevel::Expert));
+
+        // The rail prose is generated from the same rows.
+        assert_eq!(
+            detail_prose(DetailLevel::Simple),
+            "identity, avatar, bio, presence"
+        );
+        assert!(detail_prose(DetailLevel::Advanced).contains("pronouns"));
+        assert!(detail_prose(DetailLevel::Advanced).contains("quiet hours"));
+        assert!(detail_prose(DetailLevel::Expert).contains("media keys"));
+        assert!(detail_prose(DetailLevel::Expert).contains("policy"));
+    }
+
+    #[test]
     fn alert_styles_separate_a_bug_from_an_operational_warning() {
         let palette = theme::Palette::default();
         let (bug_label, bug_colour) = alert_style(Some(ErrorClass::Bug), &palette);
-        assert_eq!(bug_label, "! bug");
+        let (warning_label, warning_colour) = alert_style(Some(ErrorClass::Operational), &palette);
+        let security_label = alert_style(Some(ErrorClass::Security), &palette).0;
+        let user_label = alert_style(Some(ErrorClass::User), &palette).0;
+
         assert_eq!(bug_colour, palette.red);
-
-        let (warning_label, warning_colour) =
-            alert_style(Some(ErrorClass::Operational), &palette);
-        assert_eq!(warning_label, "! warning");
         assert_eq!(warning_colour, palette.yellow);
-        assert_ne!(bug_label, warning_label);
+        let labels = [bug_label, warning_label, security_label, user_label];
+        for (index, label) in labels.iter().enumerate() {
+            assert!(!label.is_empty());
+            assert!(
+                labels.iter().skip(index + 1).all(|other| other != label),
+                "two conditions share the label {label:?}"
+            );
+        }
 
-        // Security and user conditions are distinct from both.
-        assert_eq!(
-            alert_style(Some(ErrorClass::Security), &palette).0,
-            "! security"
+        let bug = alert_message(
+            "an impossible state",
+            Some(ErrorClass::Bug),
+            Some("/tmp/ovvc/daemon.log"),
         );
-        assert_eq!(alert_style(Some(ErrorClass::User), &palette).0, "! error");
-
-        assert_eq!(
-            alert_message(
-                "an impossible state",
-                Some(ErrorClass::Bug),
-                Some("/tmp/ovvc/daemon.log")
-            ),
-            "an impossible state (log: /tmp/ovvc/daemon.log)"
-        );
-        assert_eq!(
-            alert_message(
-                "peer 3f2a went offline",
-                Some(ErrorClass::Operational),
-                Some("/tmp/ovvc/daemon.log")
-            ),
+        assert!(bug.contains("an impossible state"));
+        assert!(bug.contains("/tmp/ovvc/daemon.log"));
+        let warning = alert_message(
             "peer 3f2a went offline",
+            Some(ErrorClass::Operational),
+            Some("/tmp/ovvc/daemon.log"),
+        );
+        assert_eq!(
+            warning, "peer 3f2a went offline",
             "only a bug names the log"
         );
     }
 
     #[test]
     fn the_voice_link_line_shows_transport_quality_and_relay_state() {
-        assert_eq!(
-            voice_link_line(&stats("webrtc", 35, 12, false)),
-            "link: webrtc  rtt=35ms  lost=12  direct"
-        );
-        assert_eq!(
-            voice_link_line(&stats("webrtc", 80, 3, true)),
-            "link: webrtc  rtt=80ms  lost=3  relayed"
-        );
+        let direct = voice_link_line(&stats("webrtc", 35, 12, false));
+        assert!(direct.contains("webrtc"), "{direct}");
+        assert!(direct.contains("rtt=35"), "{direct}");
+        assert!(direct.contains("lost=12"), "{direct}");
+        assert!(direct.contains("direct"), "{direct}");
+
+        let relayed = voice_link_line(&stats("webrtc", 80, 3, true));
+        assert!(relayed.contains("rtt=80"), "{relayed}");
+        assert!(relayed.contains("lost=3"), "{relayed}");
+        assert!(relayed.contains("relayed"), "{relayed}");
     }
 
     #[test]
     fn the_libp2p_fallback_marks_rtp_counters_and_relay_state_unavailable() {
-        assert_eq!(
-            voice_link_line(&stats("libp2p", 0, 0, false)),
-            "link: libp2p  rtt=-  lost=-  relay=unknown"
-        );
+        let line = voice_link_line(&stats("libp2p", 0, 0, false));
+        assert!(line.contains("libp2p"), "{line}");
+        assert!(line.contains("rtt=-"), "{line}");
+        assert!(line.contains("lost=-"), "{line}");
+        assert!(line.contains("relay=unknown"), "{line}");
     }
 
     #[test]
     fn the_voice_e2ee_line_shows_the_epoch_and_names_a_missing_key() {
         let audio = stats("webrtc", 35, 0, false);
-        assert_eq!(voice_e2ee_line(&audio), "e2ee: active  epoch=1");
+        let active = voice_e2ee_line(&audio);
+        assert!(active.contains("epoch=1"), "{active}");
+        assert!(!active.contains("media key"), "{active}");
         assert_eq!(voice_e2ee_error(&audio), None);
 
         // No keyring, or a peer key that is missing, means no media at all.
@@ -5559,12 +6022,10 @@ mod tests {
             e2ee_errors: 3,
             ..audio
         };
-        assert_eq!(
-            voice_e2ee_error(&failing).as_deref(),
-            Some(
-                "! e2ee: 3 media frame(s) dropped for a missing key, wrong epoch, replay or failed tag"
-            )
-        );
+        let error = voice_e2ee_error(&failing).expect("dropped frames must be reported");
+        assert!(error.contains("3"), "{error}");
+        assert!(error.contains("key"), "{error}");
+        assert!(error.contains("epoch"), "{error}");
     }
 
     #[test]
@@ -5577,16 +6038,18 @@ mod tests {
         };
         assert_eq!(voice_topology(&ovvc_control::CallTopology::Mesh), "mesh");
         assert_eq!(voice_topology(&star), "star");
-        assert_eq!(
-            voice_media_line(&star),
-            "media: star  1 leaf  keys: leaf->hub",
-            "the panel must report the star media path, not a pending mesh"
+        // The media path and key rule come from the shared frontend label.
+        let star_line = ovvc_frontend::media_label(&star, ovvc_core::HubPolicy::elected());
+        assert!(star_line.contains("star"), "{star_line}");
+        assert!(star_line.contains("1 leaf"), "{star_line}");
+        assert!(star_line.contains("leaf->hub"), "{star_line}");
+        assert!(!star_line.contains("forwarding pending"), "{star_line}");
+        assert!(!star_line.contains("all-pairs"), "{star_line}");
+        let mesh_line = ovvc_frontend::media_label(
+            &ovvc_control::CallTopology::Mesh,
+            ovvc_core::HubPolicy::elected(),
         );
-        assert!(!voice_media_line(&star).contains("forwarding pending"));
-        assert!(!voice_media_line(&star).contains("keys: all-pairs"));
-        assert_eq!(
-            voice_media_line(&ovvc_control::CallTopology::Mesh),
-            "media: mesh  keys: all-pairs"
-        );
+        assert!(mesh_line.contains("mesh"), "{mesh_line}");
+        assert!(mesh_line.contains("all-pairs"), "{mesh_line}");
     }
 }

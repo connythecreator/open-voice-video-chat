@@ -1,0 +1,23 @@
+[package]
+name = "ovvc-frontend"
+description = "UI-agnostic presentation logic shared by the ovvc frontends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ovvc-config = { path = "../ovvc-config" }
+ovvc-control = { path = "../ovvc-control" }
+ovvc-core = { path = "../ovvc-core" }
+ovvc-ipc = { path = "../ovvc-ipc" }
+ovvc-media = { path = "../ovvc-media" }
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

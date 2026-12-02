@@ -14,17 +14,22 @@
 //! depends on the extension: without it the tray is simply not displayed,
 //! while IPC shutdown, SIGTERM and Ctrl-C still stop the daemon.
 //!
+//! Windows has no ksni backend. The next slice moves the tray into the GUI
+//! process with `tray-icon`/`Shell_NotifyIcon`; a tray in the headless daemon
+//! would force a window message loop into a process that should have no UI.
+//!
 //! The icon is an embedded 3x3 loading-grid pixmap as well as the
 //! `utilities-terminal` icon name, so a host with no matching theme icon still
 //! shows the ovvc mark.
 
-#[cfg(feature = "tray")]
+#[cfg(all(feature = "tray", unix))]
 mod enabled {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::sync::Arc;
 
     use ksni::TrayMethods;
+    use ovvc_ipc::Endpoint;
     use tokio::sync::{broadcast, watch};
 
     use crate::daemon::Daemon;
@@ -81,19 +86,24 @@ mod enabled {
         peers: usize,
         shutdown: watch::Sender<bool>,
         data_dir: PathBuf,
-        socket: PathBuf,
+        endpoint: Endpoint,
+        /// The GUI binary configured at the process boundary, if any.
+        gui_binary: Option<PathBuf>,
     }
 
     impl OvvcTray {
         /// Start the GUI against this daemon. If the binary cannot be found or
         /// spawned, the menu item is a no-op apart from a log line.
         fn open_gui(&self) {
-            let binary = gui_binary();
+            let binary = match &self.gui_binary {
+                Some(path) => path.clone(),
+                None => default_gui_binary(),
+            };
             match Command::new(&binary)
                 .arg("--data-dir")
                 .arg(&self.data_dir)
-                .arg("--socket")
-                .arg(&self.socket)
+                .arg("--endpoint")
+                .arg(self.endpoint.to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -162,12 +172,9 @@ mod enabled {
         }
     }
 
-    /// Resolve the GUI binary: `OVVC_GUI`, then a sibling of this executable,
-    /// then `ovvc-gui` on `PATH`.
-    fn gui_binary() -> PathBuf {
-        if let Some(path) = std::env::var_os("OVVC_GUI") {
-            return PathBuf::from(path);
-        }
+    /// Resolve the GUI binary when the daemon was not given one: a sibling of
+    /// this executable, then `ovvc-gui` on `PATH`.
+    fn default_gui_binary() -> PathBuf {
         if let Some(sibling) = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|parent| parent.join("ovvc-gui")))
@@ -182,9 +189,10 @@ mod enabled {
     /// daemon's lifetime.
     pub fn start(
         data_dir: PathBuf,
-        socket: PathBuf,
+        endpoint: Endpoint,
         shutdown: watch::Sender<bool>,
         daemon: Arc<Daemon>,
+        gui_binary: Option<PathBuf>,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let mut shutdown_rx = shutdown.subscribe();
         Some(tokio::spawn(async move {
@@ -192,7 +200,8 @@ mod enabled {
                 peers: daemon.peer_count(),
                 shutdown,
                 data_dir,
-                socket,
+                endpoint,
+                gui_binary,
             };
             let handle = match tray.spawn().await {
                 Ok(handle) => handle,
@@ -242,7 +251,8 @@ mod enabled {
                 peers,
                 shutdown,
                 data_dir: PathBuf::from("/tmp/ovvc"),
-                socket: PathBuf::from("/tmp/ovvc/daemon.sock"),
+                endpoint: Endpoint::Unix("/tmp/ovvc/daemon.sock".into()),
+                gui_binary: None,
             }
         }
 
@@ -337,51 +347,42 @@ mod enabled {
             assert_eq!(pixmaps[0].data.len(), icon.data.len());
         }
 
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
         #[test]
-        fn gui_binary_uses_the_override_and_reports_spawn_failures() {
-            let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-            // SAFETY: this test holds ENV_LOCK and is the only test that
-            // mutates the environment.
-            unsafe {
-                std::env::remove_var("OVVC_GUI");
-            }
-            assert!(gui_binary().to_string_lossy().ends_with("ovvc-gui"));
+        fn a_configured_gui_binary_is_used_and_spawn_failures_are_reported() {
+            // No configured binary resolves the sibling or PATH entry.
+            assert!(default_gui_binary().to_string_lossy().ends_with("ovvc-gui"));
 
-            unsafe {
-                std::env::set_var("OVVC_GUI", "/bin/true");
-            }
-            assert_eq!(gui_binary(), PathBuf::from("/bin/true"));
             let mut tray = tray(0);
+            tray.gui_binary = Some(PathBuf::from("/bin/true"));
             ksni::Tray::activate(&mut tray, 0, 0);
 
-            unsafe {
-                std::env::set_var("OVVC_GUI", "/nonexistent/ovvc-gui");
-            }
+            tray.gui_binary = Some(PathBuf::from("/nonexistent/ovvc-gui"));
+            // The spawn error only logs; the menu action must not panic.
             ksni::Tray::activate(&mut tray, 0, 0);
-            assert_eq!(gui_binary(), PathBuf::from("/nonexistent/ovvc-gui"));
-
-            unsafe {
-                std::env::remove_var("OVVC_GUI");
-            }
         }
     }
 }
 
-#[cfg(not(feature = "tray"))]
+#[cfg(any(not(feature = "tray"), not(unix)))]
 pub fn start(
     _data_dir: std::path::PathBuf,
-    _socket: std::path::PathBuf,
+    _endpoint: ovvc_ipc::Endpoint,
     _shutdown: tokio::sync::watch::Sender<bool>,
     _daemon: std::sync::Arc<crate::daemon::Daemon>,
+    _gui_binary: Option<std::path::PathBuf>,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    #[cfg(not(feature = "tray"))]
     eprintln!(
         "ovvc-daemon: system tray unavailable: this build has no `tray` feature; \
+         continuing without a tray"
+    );
+    #[cfg(all(feature = "tray", not(unix)))]
+    eprintln!(
+        "ovvc-daemon: system tray unavailable: the tray is Unix-only in this build; \
          continuing without a tray"
     );
     None
 }
 
-#[cfg(feature = "tray")]
+#[cfg(all(feature = "tray", unix))]
 pub use enabled::start;

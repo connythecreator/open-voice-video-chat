@@ -4,7 +4,6 @@ description = "Ephemeral, signed ovvc-c control protocol and media election"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
 keywords.workspace = true
@@ -20,5 +19,3 @@ serde.workspace = true
 thiserror.workspace = true
 time.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true

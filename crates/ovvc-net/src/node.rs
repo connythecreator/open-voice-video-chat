@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use futures::StreamExt;
 use libp2p::connection_limits::{self, ConnectionLimits};
 use libp2p::kad::store::MemoryStore;
@@ -12,12 +12,11 @@ use libp2p::multiaddr::Protocol;
 use libp2p::request_response::OutboundRequestId;
 use libp2p::request_response::{self, ProtocolSupport, cbor};
 use libp2p::swarm::DialError;
-use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent};
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, dcutr, identify, kad, mdns, noise,
-    ping, relay, tcp, upnp, yamux,
+    ping, relay, tcp, yamux,
 };
 use ovvc_control::{ControlFrame, ReplayGuard, now_ms};
 use ovvc_core::{
@@ -25,7 +24,9 @@ use ovvc_core::{
     MAX_ATTACHMENT_BYTES, SharedStorage, SignedEvent, SyncCursor, hash_bytes,
 };
 use ovvc_media::{CallId, MediaPacket};
+use ovvc_nat::{MappingProtocols, TransportProtocol, map_port};
 use serde::{Deserialize, Serialize};
+use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::announce::{Announcement, MAX_ANNOUNCED_ADDRESSES};
@@ -48,20 +49,41 @@ macro_rules! trace_net {
     };
 }
 
-const PROTOCOL: &str = "/ovvc/1";
+/// Version 2 adds `WireResponse::GuildMismatch`. An older node cannot decode
+/// the variant, so the protocol name changes and the connection fails at
+/// negotiation instead of timing out on a response it cannot read. This node
+/// still understands the old `Error` text from a legacy peer.
+const PROTOCOL: &str = "/ovvc/2";
 const SYNC_BATCH: u32 = 500;
 /// Keep one sync response comfortably below the request-response codec's
 /// response limit (10 MiB) and small enough that a slow page does not stall
 /// the event loop. A single oversized event is still sent on its own.
 const SYNC_MAX_BYTES: usize = 768 * 1024;
-/// A single sync walk may not page forever. If it does, restart from the
-/// beginning after a pause; duplicate events are cheap because imports dedupe.
+/// A single sync walk may not page forever. If it does, pause and resume from
+/// the cursor reached so far; duplicate events are cheap because imports
+/// dedupe.
 const SYNC_MAX_PAGES: u32 = 200;
 const SYNC_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Delay before retrying a Hello that could not be sent safely, or that timed
+/// out. Kept separate from `SYNC_RETRY_DELAY` so the two concerns can diverge
+/// without one silently changing the other's pacing.
+const HELLO_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Safety net: periodically re-walk a peer's history even when nothing failed.
 /// Incoming deliveries are already live; this closes any gap left by a lost
 /// delivery or a page that raced a concurrent write.
-const SYNC_RESYNC_INTERVAL: Duration = Duration::from_secs(300);
+///
+/// The walk starts at the cursor reached by the last completed sync, so an
+/// idle guild costs one small response per peer per interval. It is also the
+/// receiver's recovery path for a broadcast the sender could not deliver, so
+/// it has to be short enough that a lost message does not look like a bug.
+/// Half a minute is one request per peer on an idle guild, and a storm does
+/// not make it run more often because a walk already in flight is left alone.
+const SYNC_RESYNC_INTERVAL: Duration = Duration::from_secs(30);
+/// The DHT only learns about peers that joined after the first bootstrap, so
+/// it is refreshed periodically. This stays on its own longer timer because a
+/// bootstrap is a routing query, not a history recovery, and it should not
+/// follow the sync interval down.
+const KAD_BOOTSTRAP_INTERVAL: Duration = Duration::from_secs(300);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 /// A guild peer that drops is redialled automatically, with exponential
 /// backoff. Without this a chat left open overnight stays silent after one
@@ -97,6 +119,14 @@ const DISCOVERY_DIAL_COOLDOWN: Duration = Duration::from_secs(2);
 /// resync is the final backstop.
 const DELIVERY_RETRY_BASE: Duration = Duration::from_secs(2);
 const DELIVERY_MAX_ATTEMPTS: u32 = 6;
+/// After the fast retries, a delivery keeps going at this slower pace. The
+/// limit is high enough that a peer stuck behind a long stall still recovers,
+/// and the queue cap bounds the memory a permanently half-dead peer can use.
+const DELIVERY_SLOW_DELAY: Duration = Duration::from_secs(30);
+const DELIVERY_SLOW_ATTEMPTS: u32 = 64;
+/// A message body can be 16 KiB, so this cap is about 8 MiB of retained events.
+/// Anything evicted is still recovered by the periodic sync.
+const DELIVERY_QUEUE_CAP: usize = 512;
 /// A connected peer that never completes Hello (it does not speak the
 /// protocol, or keeps failing the exchange) is dropped after this many tries
 /// instead of being asked every two seconds forever.
@@ -186,6 +216,11 @@ enum WireResponse {
     Error {
         message: String,
     },
+    /// The request named a guild this node does not serve.
+    ///
+    /// A typed refusal keeps the caller's quarantine and retry path off the
+    /// error text: rewording an `Error` message used to disable it silently.
+    GuildMismatch,
 }
 
 #[derive(NetworkBehaviour)]
@@ -193,7 +228,6 @@ struct Behaviour {
     mdns: mdns::tokio::Behaviour,
     identify: identify::Behaviour,
     ping: ping::Behaviour,
-    upnp: Toggle<upnp::tokio::Behaviour>,
     relay_client: relay::client::Behaviour,
     dcutr: dcutr::Behaviour,
     kad: kad::Behaviour<MemoryStore>,
@@ -282,6 +316,30 @@ pub struct NodeConfig {
     pub relay: Option<Multiaddr>,
     pub enable_upnp: bool,
     pub enable_natpmp: bool,
+    /// STUN endpoints used to classify this machine's NAT when the node starts.
+    /// Empty disables classification, so no traffic leaves the machine.
+    pub stun_servers: Vec<String>,
+}
+
+impl NodeConfig {
+    /// A node for `identity` in `guild_id`, with networking off.
+    ///
+    /// The seed is taken here so callers do not reach for an inner identity
+    /// field or derive the transport key themselves. Set the fields they need
+    /// before calling [`start`].
+    pub fn new(identity: &Identity, guild_id: GuildId, store: SharedStorage) -> Self {
+        Self {
+            identity_seed: identity.seed(),
+            guild_id,
+            store,
+            listen: Vec::new(),
+            dial: Vec::new(),
+            relay: None,
+            enable_upnp: false,
+            enable_natpmp: false,
+            stun_servers: Vec::new(),
+        }
+    }
 }
 
 /// A point-in-time view of a running node.
@@ -296,12 +354,15 @@ pub struct NodeStatusSnapshot {
     pub external: Vec<Multiaddr>,
     pub connected: Vec<PeerId>,
     /// Addresses this node has learned for peers, including peers that have
-    /// not completed Hello. Stored in insertion order: `dial_peer_addrs`
-    /// ranks and caps them when it dials.
+    /// not completed Hello. Sorted best first, matching what
+    /// `dial_peer_addrs` would prefer.
     pub dial: Vec<Multiaddr>,
     /// The same addresses, kept apart by peer so a caller can ask what this
     /// node would dial for one peer rather than for all of them.
     pub known: HashMap<PeerId, Vec<Multiaddr>>,
+    /// This machine's NAT, once a configured STUN observer set has answered.
+    /// `None` means classification was not configured or has not finished.
+    pub nat: Option<ovvc_nat::NatProfile>,
 }
 
 /// The live state behind a [`NodeHandle`].
@@ -328,6 +389,11 @@ impl NodeStatus {
         self.lock().clone()
     }
 
+    /// Record the NAT profile measured for this machine.
+    fn set_nat(&self, profile: ovvc_nat::NatProfile) {
+        self.lock().nat = Some(profile);
+    }
+
     /// Whether the node loop is still running.
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
@@ -349,6 +415,16 @@ impl NodeStatus {
                 inner.dial.push(address.clone());
             }
         }
+        // `known_addrs` is a map, so iteration order says nothing about which
+        // address is reachable. Rank the flattened view the same way the dial
+        // path does, or a caller showing this list would present arbitrary
+        // addresses as "best first".
+        let external = inner.external.clone();
+        inner.dial.sort_by(|left, right| {
+            address_score(right, external.contains(right))
+                .cmp(&address_score(left, external.contains(left)))
+                .then_with(|| left.to_string().cmp(&right.to_string()))
+        });
     }
 }
 
@@ -461,11 +537,8 @@ impl Drop for NodeHandle {
 /// stand-in: `replace_known_addrs` has to leave the proving address in the
 /// routing table as well as in `known_addrs`, and only the real behaviour
 /// shows what it actually stores (fully-qualified `/p2p/<peer>` addresses).
-fn build_swarm(identity_seed: [u8; 32], enable_upnp: bool) -> Result<(Swarm<Behaviour>, PeerId)> {
-    let mut seed = identity_seed;
-    let keypair = libp2p::identity::Keypair::ed25519_from_bytes(&mut seed)
-        .context("creating libp2p identity")?;
-    let peer_id = keypair.public().to_peer_id();
+fn build_swarm(identity_seed: [u8; 32]) -> Result<(Swarm<Behaviour>, PeerId)> {
+    let (keypair, peer_id) = crate::transport_identity(identity_seed)?;
     let swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
         .with_tcp(
@@ -479,11 +552,10 @@ fn build_swarm(identity_seed: [u8; 32], enable_upnp: bool) -> Result<(Swarm<Beha
                 mdns::tokio::Behaviour::new(mdns::Config::default(), key.public().to_peer_id())
                     .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
             let identify = identify::Behaviour::new(identify::Config::new(
-                "/ovvc/identify/1".to_string(),
+                crate::IDENTIFY_PROTOCOL.to_string(),
                 key.public(),
             ));
             let ping = ping::Behaviour::new(ping::Config::new());
-            let upnp = Toggle::from(enable_upnp.then(upnp::tokio::Behaviour::default));
             let dcutr = dcutr::Behaviour::new(key.public().to_peer_id());
             let mut kad_config = kad::Config::new(StreamProtocol::new(KAD_PROTOCOL));
             kad_config.set_query_timeout(Duration::from_secs(60));
@@ -527,7 +599,6 @@ fn build_swarm(identity_seed: [u8; 32], enable_upnp: bool) -> Result<(Swarm<Beha
                 mdns,
                 identify,
                 ping,
-                upnp,
                 relay_client,
                 dcutr,
                 kad,
@@ -547,7 +618,7 @@ pub async fn start(
     // The author identity and the transport identity are derived from the same
     // ed25519 seed, which is what lets a peer id pin an author id.
     let author = Identity::from_seed(config.identity_seed);
-    let (mut swarm, peer_id) = build_swarm(config.identity_seed, config.enable_upnp)?;
+    let (mut swarm, peer_id) = build_swarm(config.identity_seed)?;
     trace_net!(
         "node up as {peer_id}: listen {:?}, dial {:?}",
         config.listen,
@@ -600,9 +671,15 @@ pub async fn start(
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let guild_id = config.guild_id;
     let store = config.store;
+    let enable_upnp = config.enable_upnp;
     let enable_natpmp = config.enable_natpmp;
     let status = NodeStatus::default();
     status.mark_started();
+    // Classification makes no sense with fewer than two observers, and it must
+    // never delay the node. Run it beside the swarm and publish when it lands.
+    if !config.stun_servers.is_empty() {
+        tokio::spawn(discover_nat(config.stun_servers.clone(), status.clone()));
+    }
     let alive = Arc::clone(&status.alive);
     tokio::spawn(run(
         AliveGuard(alive),
@@ -615,6 +692,7 @@ pub async fn start(
         event_tx,
         initial,
         HashSet::new(),
+        enable_upnp,
         enable_natpmp,
         status.clone(),
     ));
@@ -638,6 +716,7 @@ async fn run(
     event_tx: mpsc::UnboundedSender<NodeEvent>,
     initial: HashMap<PeerId, Vec<Multiaddr>>,
     mut listen_addrs: HashSet<Multiaddr>,
+    enable_upnp: bool,
     enable_natpmp: bool,
     status: NodeStatus,
 ) {
@@ -652,15 +731,17 @@ async fn run(
             let _ = event_tx.send(NodeEvent::Error(error));
         }
     }
-    let mut natpmp_ports = HashSet::new();
-    // Dropped when `run` exits. NAT-PMP workers watch it so a shutdown does
-    // not leave one task (holding channel senders open) per listen port.
-    let (_natpmp_shutdown, natpmp_shutdown_rx) = tokio::sync::watch::channel(());
+    let mut mapped_ports = HashSet::new();
+    // Dropped when `run` exits. A mapping worker watches it so a shutdown does
+    // not leave one task (holding channel senders open) per listen port, and
+    // dropping the mapping releases it at the router.
+    let (_mapping_shutdown, mapping_shutdown_rx) = tokio::sync::watch::channel(());
     let mut publish_interval = tokio::time::interval(ANNOUNCE_REPUBLISH);
     publish_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut maintenance_interval = tokio::time::interval(MAINTENANCE_INTERVAL);
     maintenance_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_resync = Instant::now();
+    let mut last_bootstrap = Instant::now();
 
     loop {
         status.observe(&swarm, &state);
@@ -717,9 +798,12 @@ async fn run(
                 if now.duration_since(last_resync) >= SYNC_RESYNC_INTERVAL {
                     last_resync = now;
                     resync_all(&mut swarm, &mut state, guild_id);
+                }
+                if now.duration_since(last_bootstrap) >= KAD_BOOTSTRAP_INTERVAL {
+                    last_bootstrap = now;
                     // The DHT only learns about peers that joined after the
-                    // first bootstrap, so refresh it with the periodic resync
-                    // rather than on every connection.
+                    // first bootstrap, so refresh it periodically rather than
+                    // on every connection.
                     let _ = swarm.behaviour_mut().kad.bootstrap();
                 }
                 // A Hello that proved a guild peer asks for one announcement,
@@ -738,15 +822,16 @@ async fn run(
                 match event {
                     SwarmEvent::NewListenAddr { address, .. } => {
                         listen_addrs.insert(address.clone());
-                        if enable_natpmp
+                        if (enable_upnp || enable_natpmp)
                             && let Some(port) = tcp_port(&address)
-                            && natpmp_ports.insert(port)
+                            && mapped_ports.insert(port)
                         {
-                            tokio::spawn(natpmp_worker(
+                            tokio::spawn(mapping_worker(
+                                mapping_protocols(enable_upnp, enable_natpmp),
                                 port,
                                 command_tx.clone(),
                                 event_tx.clone(),
-                                natpmp_shutdown_rx.clone(),
+                                mapping_shutdown_rx.clone(),
                             ));
                         }
                         let _ = event_tx.send(NodeEvent::Listening(address));
@@ -1080,31 +1165,6 @@ async fn run(
                             );
                         }
                     }
-                    SwarmEvent::Behaviour(BehaviourEvent::Upnp(upnp::Event::NewExternalAddr(
-                        address,
-                    ))) => {
-                        swarm.add_external_address(address.clone());
-                        let _ = event_tx.send(NodeEvent::ExternalAddr(address));
-                        publish_announcement(&mut swarm, &author, &listen_addrs, &state);
-                    }
-                    SwarmEvent::Behaviour(BehaviourEvent::Upnp(
-                        upnp::Event::ExpiredExternalAddr(address),
-                    )) => {
-                        swarm.remove_external_address(&address);
-                        let _ = event_tx.send(NodeEvent::ExternalAddrRemoved(address));
-                    }
-                    SwarmEvent::Behaviour(BehaviourEvent::Upnp(upnp::Event::GatewayNotFound)) => {
-                        let _ = event_tx.send(NodeEvent::Error(
-                            "UPnP gateway not found".to_string(),
-                        ));
-                    }
-                    SwarmEvent::Behaviour(BehaviourEvent::Upnp(
-                        upnp::Event::NonRoutableGateway,
-                    )) => {
-                        let _ = event_tx.send(NodeEvent::Error(
-                            "UPnP gateway is not publicly routable".to_string(),
-                        ));
-                    }
                     SwarmEvent::Behaviour(BehaviourEvent::Dcutr(event)) => {
                         let success = event.result.is_ok();
                         let _ = event_tx.send(NodeEvent::HolePunch {
@@ -1276,7 +1336,7 @@ struct NodeState {
     /// In-flight `Deliver` requests, kept with the event so a rejection or a
     /// lost request can be retried instead of silently dropped.
     deliveries: HashMap<OutboundRequestId, (PeerId, SignedEvent, u32)>,
-    delivery_retries: Vec<PendingDelivery>,
+    delivery_retries: VecDeque<PendingDelivery>,
     /// In-flight blob chunk requests. One entry per chunk, carrying the bytes
     /// assembled so far and the channel the caller is waiting on.
     fetch_blobs: HashMap<OutboundRequestId, PendingBlob>,
@@ -1307,14 +1367,71 @@ struct PendingBlob {
 /// Candidates are sorted by peer id so two runs of the same topology ask the
 /// same peer first, which keeps a failed fetch reproducible in tests.
 fn next_blob_peer(swarm: &Swarm<Behaviour>, state: &NodeState, tried: &[PeerId]) -> Option<PeerId> {
-    let mut candidates: Vec<PeerId> = state
-        .peer_guilds
-        .keys()
-        .copied()
-        .filter(|peer| swarm.is_connected(peer) && !tried.contains(peer))
+    next_blob_peer_from(
+        state
+            .peer_guilds
+            .keys()
+            .copied()
+            .filter(|peer| swarm.is_connected(peer)),
+        tried,
+    )
+}
+
+/// Pick the next candidate from an already-filtered peer set.
+///
+/// Kept free of the swarm so the retry policy can be tested without a network:
+/// a peer that returned an unusable chunk is in `tried`, so the next call must
+/// move on rather than ask it again.
+fn next_blob_peer_from(
+    peers: impl IntoIterator<Item = PeerId>,
+    tried: &[PeerId],
+) -> Option<PeerId> {
+    let mut candidates: Vec<PeerId> = peers
+        .into_iter()
+        .filter(|peer| !tried.contains(peer))
         .collect();
     candidates.sort();
     candidates.into_iter().next()
+}
+
+/// The reason a blob response cannot be trusted, if any.
+///
+/// These are integrity failures: the response does not answer the request, or
+/// the bytes cannot belong to the attachment. They say this peer is buggy or
+/// hostile, so the fetch moves to another peer instead of failing outright.
+fn blob_response_problem(
+    pending: &PendingBlob,
+    hash: AttachmentId,
+    offset: u64,
+    total: u64,
+    data: &[u8],
+) -> Option<String> {
+    if hash != pending.hash || offset != pending.offset {
+        return Some(format!(
+            "blob response for {hash} at {offset} did not match the request"
+        ));
+    }
+    if total > MAX_ATTACHMENT_BYTES {
+        return Some(format!(
+            "blob is {total} bytes, over the {MAX_ATTACHMENT_BYTES} limit"
+        ));
+    }
+    if let Some(known) = pending.total
+        && known != total
+    {
+        return Some(format!(
+            "blob size changed mid-download: {known} then {total}"
+        ));
+    }
+    if data.len() as u64 > BLOB_CHUNK_BYTES as u64
+        || pending.data.len() as u64 + data.len() as u64 > total
+        || (data.is_empty() && total > 0)
+    {
+        return Some(format!(
+            "blob chunk at {offset} is not usable ({total} byte blob)"
+        ));
+    }
+    None
 }
 
 /// Point `pending` at a fresh peer, restarting the download from byte zero.
@@ -1347,7 +1464,11 @@ fn start_blob_fetch(
     hash: AttachmentId,
     reply: oneshot::Sender<std::result::Result<Vec<u8>, String>>,
 ) {
-    match store.lock().expect("store mutex poisoned").get_blob(hash) {
+    match store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_blob(hash)
+    {
         Ok(Some(bytes)) => {
             let _ = reply.send(Ok(bytes));
             return;
@@ -1405,14 +1526,40 @@ fn send_delivery(
     state.deliveries.insert(request_id, (peer, event, attempts));
 }
 
+/// Exponential backoff shared by delivery, sync and reconnect retries.
+///
+/// Doubles from `base` for each attempt, caps the shift so the multiply cannot
+/// overflow, and stops at [`RECONNECT_MAX`].
+fn backoff_delay(base: Duration, attempts: u32) -> Duration {
+    base.saturating_mul(1u32 << attempts.min(4))
+        .min(RECONNECT_MAX)
+}
+
+/// Queue a failed delivery for another attempt.
+///
+/// The first few retries are close together so a transient failure is
+/// invisible. After that the event stays in a slow retry lane rather than
+/// being dropped: a peer that is connected but not answering must keep getting
+/// the event until either it acknowledges, it disconnects (and the reconnect
+/// sync recovers the gap), or the bounded queue evicts it. The periodic sync
+/// is the final backstop, but it must not be the *first* recovery for a lost
+/// broadcast.
 fn schedule_delivery_retry(state: &mut NodeState, peer: PeerId, event: SignedEvent, attempts: u32) {
-    if attempts >= DELIVERY_MAX_ATTEMPTS {
+    if attempts >= DELIVERY_SLOW_ATTEMPTS {
         return;
     }
-    let delay = DELIVERY_RETRY_BASE
-        .saturating_mul(1u32 << attempts.min(4))
-        .min(RECONNECT_MAX);
-    state.delivery_retries.push(PendingDelivery {
+    let delay = if attempts < DELIVERY_MAX_ATTEMPTS {
+        backoff_delay(DELIVERY_RETRY_BASE, attempts)
+    } else {
+        DELIVERY_SLOW_DELAY
+    };
+    // A peer that never answers must not grow this queue without bound. The
+    // oldest entry is the least likely to still matter, and the periodic sync
+    // still recovers it, so evicting it is safe.
+    if state.delivery_retries.len() >= DELIVERY_QUEUE_CAP {
+        state.delivery_retries.pop_front();
+    }
+    state.delivery_retries.push_back(PendingDelivery {
         at: Instant::now() + delay,
         peer,
         event,
@@ -1422,6 +1569,11 @@ fn schedule_delivery_retry(state: &mut NodeState, peer: PeerId, event: SignedEve
 
 fn hello_in_flight(state: &NodeState, peer: &PeerId) -> bool {
     state.hello_in_flight.values().any(|value| value == peer)
+}
+
+/// Queue one Hello retry at the shared handshake pace.
+fn schedule_hello_retry(state: &mut NodeState, peer: PeerId, now: Instant) {
+    state.hello_retry.insert(peer, now + HELLO_RETRY_DELAY);
 }
 
 /// Whether a Hello for `peer` can be sent without it possibly leaving over a
@@ -1561,9 +1713,7 @@ fn start_sync(
 
 fn schedule_sync_retry(state: &mut NodeState, peer: PeerId, cursor: SyncCursor, page: u32) {
     let attempts = state.sync_attempts.entry(peer).or_insert(0);
-    let delay = SYNC_RETRY_DELAY
-        .saturating_mul(1u32 << (*attempts).min(4))
-        .min(RECONNECT_MAX);
+    let delay = backoff_delay(SYNC_RETRY_DELAY, *attempts);
     *attempts = attempts.saturating_add(1);
     state.sync_retry.insert(
         peer,
@@ -1739,7 +1889,7 @@ fn import_and_announce(
 ) -> std::result::Result<bool, String> {
     match store
         .lock()
-        .expect("store mutex poisoned")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .import_event(event.clone())
     {
         Ok(imported) => {
@@ -1807,14 +1957,19 @@ fn run_maintenance(
             // connection the peer dialled. Keep the retry queued and let the
             // peer's own Hello prove it; if the inbound connection later
             // closes the retry becomes safe.
-            state.hello_retry.insert(peer, now + SYNC_RETRY_DELAY);
+            schedule_hello_retry(state, peer, now);
         }
     }
 
-    let (due_deliveries, later_deliveries): (Vec<_>, Vec<_>) =
-        std::mem::take(&mut state.delivery_retries)
-            .into_iter()
-            .partition(|retry| retry.at <= now);
+    let mut due_deliveries = Vec::new();
+    let mut later_deliveries = VecDeque::new();
+    for retry in std::mem::take(&mut state.delivery_retries) {
+        if retry.at <= now {
+            due_deliveries.push(retry);
+        } else {
+            later_deliveries.push_back(retry);
+        }
+    }
     state.delivery_retries = later_deliveries;
     for retry in due_deliveries {
         if state.peer_guilds.get(&retry.peer) == Some(&guild_id) && swarm.is_connected(&retry.peer)
@@ -1823,7 +1978,7 @@ fn run_maintenance(
         } else if state.wanted.contains(&retry.peer) {
             // The peer is temporarily away. Hold the retry until it is back
             // rather than dropping a message it has never seen.
-            state.delivery_retries.push(PendingDelivery {
+            state.delivery_retries.push_back(PendingDelivery {
                 at: now + RECONNECT_MIN,
                 ..retry
             });
@@ -1902,9 +2057,7 @@ fn run_maintenance(
         .collect();
     for peer in due_redials {
         let attempts = state.reconnect_attempts.entry(peer).or_insert(0);
-        let delay = RECONNECT_MIN
-            .saturating_mul(1u32 << (*attempts).min(4))
-            .min(RECONNECT_MAX);
+        let delay = backoff_delay(RECONNECT_MIN, *attempts);
         *attempts = attempts.saturating_add(1);
         state.reconnect_at.insert(peer, now + delay);
         let Some(addresses) = state.known_addrs.get(&peer).cloned() else {
@@ -2091,17 +2244,16 @@ fn handle_request_response(
                         let _ = swarm.close_connection(connection_id);
                         reject_peer_unless_proven(state, peer);
                     } else {
-                        state
-                            .hello_retry
-                            .insert(peer, Instant::now() + SYNC_RETRY_DELAY);
+                        schedule_hello_retry(state, peer, Instant::now());
                     }
                 } else {
                     // The peer is gone; ConnectionClosed schedules the redial.
                     state.hello_retry.remove(&peer);
                 }
             } else if let Some((peer, event, attempts)) = state.deliveries.remove(&request_id) {
-                // A delivery that never got an answer is retried; the periodic
-                // resync is the backstop if every attempt fails.
+                // A delivery that never got an answer is retried. The
+                // receiver's periodic sync also recovers it, but the retry
+                // lane gets it there without waiting for that sweep.
                 schedule_delivery_retry(state, peer, event, attempts);
             }
         }
@@ -2158,12 +2310,7 @@ fn handle_request(
                     state.tag
                 );
                 mark_wrong_guild(state, *peer, parse_addrs(&peer_addrs));
-                return (
-                    WireResponse::Error {
-                        message: "guild mismatch".to_string(),
-                    },
-                    true,
-                );
+                return (WireResponse::GuildMismatch, true);
             }
             trace_net!(
                 "[{}] hello from {peer} accepted for guild {guild_id}",
@@ -2218,20 +2365,14 @@ fn handle_request(
             limit,
         } => {
             if requested_guild != guild_id {
-                return (
-                    WireResponse::Error {
-                        message: "guild mismatch".to_string(),
-                    },
-                    false,
-                );
+                return (WireResponse::GuildMismatch, false);
             }
             let limit = (limit.max(1) as usize).min(SYNC_BATCH as usize);
-            match store.lock().expect("store mutex poisoned").events_after(
-                guild_id,
-                cursor,
-                limit,
-                SYNC_MAX_BYTES,
-            ) {
+            match store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .events_after(guild_id, cursor, limit, SYNC_MAX_BYTES)
+            {
                 Ok(page) => (
                     WireResponse::Events {
                         events: page.events,
@@ -2249,12 +2390,7 @@ fn handle_request(
         }
         WireRequest::Control { frame } => {
             if frame.guild_id != guild_id {
-                return (
-                    WireResponse::Error {
-                        message: "guild mismatch".to_string(),
-                    },
-                    false,
-                );
+                return (WireResponse::GuildMismatch, false);
             }
             let now = now_ms();
             if let Err(error) = frame.verify().and_then(|()| frame.check_freshness(now)) {
@@ -2288,7 +2424,11 @@ fn handle_request(
                     false,
                 );
             }
-            match store.lock().expect("store mutex poisoned").get_blob(hash) {
+            match store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_blob(hash)
+            {
                 Ok(Some(bytes)) => {
                     let total = bytes.len() as u64;
                     if offset > total {
@@ -2346,12 +2486,7 @@ fn handle_request(
         }
         WireRequest::Deliver { event } => {
             if event.body.guild_id != guild_id {
-                return (
-                    WireResponse::Error {
-                        message: "guild mismatch".to_string(),
-                    },
-                    false,
-                );
+                return (WireResponse::GuildMismatch, false);
             }
             match import_and_announce(swarm, state, store, event_tx, guild_id, event, Some(*peer)) {
                 // Ok includes duplicates: delivery is idempotent.
@@ -2561,52 +2696,25 @@ fn handle_response(
                 // A late chunk from a fetch whose caller went away.
                 return;
             };
-            let fail = |pending: PendingBlob, message: String| {
-                let _ = pending.reply.send(Err(message));
-            };
-            if hash != pending.hash || offset != pending.offset {
-                fail(
-                    pending,
-                    format!("blob response for {hash} at {offset} did not match the request"),
-                );
-                return;
-            }
-            if total > MAX_ATTACHMENT_BYTES {
-                fail(
-                    pending,
-                    format!("blob is {total} bytes, over the {MAX_ATTACHMENT_BYTES} limit"),
-                );
-                return;
-            }
-            if let Some(known) = pending.total
-                && known != total
-            {
-                fail(
-                    pending,
-                    format!("blob size changed mid-download: {known} then {total}"),
-                );
+            if let Some(message) = blob_response_problem(&pending, hash, offset, total, &data) {
+                retry_blob_or_fail(swarm, state, pending, message);
                 return;
             }
             pending.total = Some(total);
-            if data.len() as u64 > BLOB_CHUNK_BYTES as u64
-                || pending.data.len() as u64 + data.len() as u64 > total
-                || (data.is_empty() && total > 0)
-            {
-                fail(
-                    pending,
-                    format!("blob chunk at {offset} is not usable ({total} byte blob)"),
-                );
-                return;
-            }
             pending.data.extend_from_slice(&data);
             if pending.data.len() as u64 == total {
                 if hash_bytes(&pending.data) != hash {
-                    fail(pending, "blob contents do not match its hash".to_string());
+                    retry_blob_or_fail(
+                        swarm,
+                        state,
+                        pending,
+                        "blob contents do not match its hash".to_string(),
+                    );
                     return;
                 }
                 if let Err(error) = store
                     .lock()
-                    .expect("store mutex poisoned")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .put_blob(hash, &pending.data)
                 {
                     let _ = event_tx.send(NodeEvent::Error(format!(
@@ -2631,6 +2739,16 @@ fn handle_response(
             state.fetch_blobs.insert(request_id, pending);
         }
         WireResponse::Ack => {}
+        WireResponse::GuildMismatch => {
+            // A guild mismatch names the connection, not the request, so a blob
+            // fetch in flight over it is moved to another peer.
+            let retried_blob = fetching.is_some();
+            if let Some(pending) = fetching {
+                retry_blob_or_fail(swarm, state, pending, "guild mismatch".to_string());
+            }
+            show_guild_mismatch(state, event_tx, &peer, retried_blob);
+            quarantine_guild_mismatch(swarm, state, connection_id, peer, pending, delivered);
+        }
         WireResponse::Error { message } => {
             let mut retried_blob = false;
             if let Some(mut pending) = fetching {
@@ -2651,9 +2769,11 @@ fn handle_response(
             // any connection to that peer, and this one reached a port of
             // another guild. The request is retried over the peer's other
             // addresses, so the refusal belongs in the trace, not in a banner
-            // the user can do nothing about. A peer the user asked for, which
-            // has never proved this guild, is the exception: its invite or
-            // dial address really is wrong.
+            // the user can do nothing about.
+            //
+            // A peer older than the typed `GuildMismatch` still reports this as
+            // text, so the sentinel stays accepted for compatibility. Our own
+            // nodes send the typed refusal and never depend on this match.
             let guild_mismatch = message.contains("guild mismatch");
             let worth_showing = !retried_blob
                 && (!guild_mismatch
@@ -2662,38 +2782,87 @@ fn handle_response(
                 let _ = event_tx.send(NodeEvent::Error(format!("{peer}: {message}")));
             }
             if guild_mismatch {
-                // The connection this request travelled over reached a node of
-                // another guild, which means the address behind it is one this
-                // guild does not answer on. Set that address aside and close
-                // only this connection: the peer may hold a good one too.
-                // Retrying the same address cannot work, but the peer's other
-                // addresses may, so the request is retried through the normal
-                // path rather than dropped.
-                let address = state.connection_addrs.get(&connection_id).cloned();
-                trace_net!(
-                    "[{}] {peer} answered guild mismatch over {address:?}",
-                    state.tag
-                );
-                if let Some(address) = address {
-                    mark_wrong_guild(state, peer, [address]);
-                }
-                let _ = swarm.close_connection(connection_id);
-                state.sync_retry.remove(&peer);
-                match (pending, delivered) {
-                    (Some(pending), _) => {
-                        schedule_sync_retry(state, peer, pending.cursor, pending.page)
-                    }
-                    (None, Some((delivered_peer, event, attempts))) => {
-                        schedule_delivery_retry(state, delivered_peer, event, attempts)
-                    }
-                    (None, None) => schedule_mismatch_retry(state, peer),
-                }
+                quarantine_guild_mismatch(swarm, state, connection_id, peer, pending, delivered);
             } else if let Some(pending) = pending {
                 schedule_sync_retry(state, peer, pending.cursor, pending.page);
             } else if let Some(delivery) = delivered {
                 let (delivered_peer, event, attempts) = delivery;
                 schedule_delivery_retry(state, delivered_peer, event, attempts);
             }
+        }
+    }
+}
+
+/// Send a node-level error for a refusal the user may be able to act on.
+///
+/// A mismatch on a peer the user explicitly asked for, which has never proved
+/// this guild, is a wrong invite or dial address. Everything else is routine
+/// discovery noise and stays in the trace.
+fn show_guild_mismatch(
+    state: &NodeState,
+    event_tx: &mpsc::UnboundedSender<NodeEvent>,
+    peer: &PeerId,
+    retried_blob: bool,
+) {
+    if !retried_blob && state.wanted.contains(peer) && !state.peer_guilds.contains_key(peer) {
+        let _ = event_tx.send(NodeEvent::Error(format!("{peer}: guild mismatch")));
+    }
+}
+
+/// Set the refusing address aside and retry the request through the normal
+/// path.
+///
+/// The connection this request travelled over reached a node of another guild,
+/// which means the address behind it is one this guild does not answer on. Set
+/// that address aside and close only this connection: the peer may hold a good
+/// one too. Retrying the same address cannot work, but the peer's other
+/// addresses may.
+fn quarantine_guild_mismatch(
+    swarm: &mut Swarm<Behaviour>,
+    state: &mut NodeState,
+    connection_id: ConnectionId,
+    peer: PeerId,
+    pending: Option<PendingSync>,
+    delivered: Option<(PeerId, SignedEvent, u32)>,
+) {
+    let address = state.connection_addrs.get(&connection_id).cloned();
+    trace_net!(
+        "[{}] {peer} answered guild mismatch over {address:?}",
+        state.tag
+    );
+    if let Some(address) = address {
+        mark_wrong_guild(state, peer, [address]);
+    }
+    let _ = swarm.close_connection(connection_id);
+    state.sync_retry.remove(&peer);
+    match (pending, delivered) {
+        (Some(pending), _) => schedule_sync_retry(state, peer, pending.cursor, pending.page),
+        (None, Some((delivered_peer, event, attempts))) => {
+            schedule_delivery_retry(state, delivered_peer, event, attempts)
+        }
+        (None, None) => schedule_mismatch_retry(state, peer),
+    }
+}
+
+/// Continue a blob fetch on another peer, or report the failure to the caller
+/// when every candidate has been tried.
+///
+/// An integrity failure (a chunk outside the request, a changed size, or bytes
+/// that do not hash to the attachment id) says this peer is buggy or hostile,
+/// not that the blob is unavailable. Moving to the next peer keeps one bad
+/// source from denying a fetch the rest of the guild could serve.
+fn retry_blob_or_fail(
+    swarm: &mut Swarm<Behaviour>,
+    state: &mut NodeState,
+    mut pending: PendingBlob,
+    message: String,
+) {
+    match next_blob_request(swarm, state, &mut pending) {
+        Some(request_id) => {
+            state.fetch_blobs.insert(request_id, pending);
+        }
+        None => {
+            let _ = pending.reply.send(Err(message));
         }
     }
 }
@@ -3287,84 +3456,127 @@ fn tcp_port(address: &Multiaddr) -> Option<u16> {
     })
 }
 
-async fn natpmp_worker(
+/// Which router mapping protocols the configuration asks for.
+///
+/// PCP is tried whenever mapping is enabled at all. It is the newer version of
+/// the same router service as NAT-PMP, so a router that speaks only PCP still
+/// gets a mapping when either legacy option is on.
+fn mapping_protocols(enable_upnp: bool, enable_natpmp: bool) -> MappingProtocols {
+    MappingProtocols {
+        upnp: enable_upnp,
+        pcp: enable_upnp || enable_natpmp,
+        nat_pmp: enable_natpmp,
+        transport: TransportProtocol::Tcp,
+    }
+}
+
+/// Ask the router for an explicit TCP mapping for one listen port.
+///
+/// `portmapper` probes every enabled protocol and reports the first external
+/// address it obtains, so this replaces both libp2p's UPnP behaviour and the
+/// hand-rolled NAT-PMP worker. The `Mapping` is held for as long as the node
+/// runs, which keeps the lease renewed; dropping it releases the mapping.
+async fn mapping_worker(
+    protocols: MappingProtocols,
     port: u16,
     command_tx: mpsc::UnboundedSender<NodeCommand>,
     event_tx: mpsc::UnboundedSender<NodeEvent>,
     mut shutdown: tokio::sync::watch::Receiver<()>,
 ) {
     loop {
-        match natpmp::new_tokio_natpmp().await {
-            Ok(mut client) => {
-                let mapping = tokio::time::timeout(Duration::from_secs(10), async {
-                    client
-                        .send_port_mapping_request(natpmp::Protocol::TCP, port, port, 3600)
-                        .await?;
-                    client.read_response_or_retry().await
-                })
-                .await;
-
-                match mapping {
-                    Ok(Ok(natpmp::Response::TCP(mapping))) => {
-                        let public = tokio::time::timeout(Duration::from_secs(10), async {
-                            client.send_public_address_request().await?;
-                            client.read_response_or_retry().await
-                        })
-                        .await;
-                        match public {
-                            Ok(Ok(natpmp::Response::Gateway(gateway))) => {
-                                let address: Multiaddr = format!(
-                                    "/ip4/{}/tcp/{}",
-                                    gateway.public_address(),
-                                    mapping.public_port()
-                                )
-                                .parse()
-                                .expect("valid NAT-PMP multiaddr");
-                                let _ = command_tx.send(NodeCommand::AddExternalAddr(address));
-                            }
-                            Ok(Ok(_)) => {
-                                let _ = event_tx.send(NodeEvent::Error(
-                                    "NAT-PMP returned an unexpected public-address response"
-                                        .to_string(),
-                                ));
-                            }
-                            Ok(Err(error)) => {
-                                let _ = event_tx.send(NodeEvent::Error(format!(
-                                    "NAT-PMP public address: {error}"
-                                )));
-                            }
-                            Err(_) => {
-                                let _ = event_tx.send(NodeEvent::Error(
-                                    "NAT-PMP public-address request timed out".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                    Ok(Ok(_)) => {
-                        let _ = event_tx.send(NodeEvent::Error(
-                            "NAT-PMP returned an unexpected mapping response".to_string(),
-                        ));
-                    }
-                    Ok(Err(error)) => {
-                        let _ = event_tx
-                            .send(NodeEvent::Error(format!("NAT-PMP mapping failed: {error}")));
-                    }
-                    Err(_) => {
-                        let _ = event_tx
-                            .send(NodeEvent::Error("NAT-PMP mapping timed out".to_string()));
-                    }
-                }
+        let mapping = tokio::select! {
+            result = map_port(protocols, port, Duration::from_secs(10)) => result,
+            _ = shutdown.changed() => return,
+        };
+        match mapping {
+            Ok(mapping) => {
+                let address: Multiaddr = format!(
+                    "/ip4/{}/tcp/{}",
+                    mapping.external.ip(),
+                    mapping.external.port()
+                )
+                .parse()
+                .expect("valid mapping multiaddr");
+                let _ = command_tx.send(NodeCommand::AddExternalAddr(address));
+                // Hold the lease until the node stops, then let it drop.
+                let _ = shutdown.changed().await;
+                return;
             }
             Err(error) => {
-                let _ = event_tx.send(NodeEvent::Error(format!("NAT-PMP unavailable: {error}")));
+                let _ = event_tx.send(NodeEvent::Error(format!("port mapping failed: {error}")));
             }
         }
 
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(1800)) => {}
             // The node is shutting down; stop holding its channels open.
-            _ = shutdown.changed() => break,
+            _ = shutdown.changed() => return,
         }
+    }
+}
+
+/// Classify this machine's NAT from the configured STUN observers.
+///
+/// Best effort: an offline machine, a LAN with no STUN, or one unreachable
+/// observer simply leaves the profile unset. The work runs beside the swarm
+/// and never blocks startup.
+async fn discover_nat(stun_servers: Vec<String>, status: NodeStatus) {
+    let mut observers = Vec::new();
+    for server in stun_servers {
+        if let Ok(addresses) = tokio::net::lookup_host(server.as_str()).await
+            && let Some(address) = addresses.into_iter().find(|address| address.is_ipv4())
+        {
+            observers.push(address);
+        }
+    }
+    if observers.len() < 2 {
+        return;
+    }
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0").await else {
+        return;
+    };
+    let Ok(observations) = ovvc_nat::observe(&socket, &observers, Duration::from_secs(2)).await
+    else {
+        return;
+    };
+    status.set_nat(ovvc_nat::classify(&observations));
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::{NodeStatus, mapping_protocols};
+    use ovvc_nat::TransportProtocol;
+
+    #[test]
+    fn upnp_and_natpmp_map_to_their_own_protocols() {
+        let both = mapping_protocols(true, true);
+        assert!(both.upnp && both.nat_pmp && both.pcp);
+        assert_eq!(both.transport, TransportProtocol::Tcp);
+
+        let upnp_only = mapping_protocols(true, false);
+        assert!(upnp_only.upnp && !upnp_only.nat_pmp && upnp_only.pcp);
+
+        let natpmp_only = mapping_protocols(false, true);
+        assert!(!natpmp_only.upnp && natpmp_only.nat_pmp && natpmp_only.pcp);
+    }
+
+    #[test]
+    fn a_classified_nat_profile_reaches_the_status_snapshot() {
+        let status = NodeStatus::default();
+        assert!(status.snapshot().nat.is_none());
+
+        let profile = ovvc_nat::classify(&[
+            ovvc_nat::Observation {
+                observer: "192.0.2.1:3478".parse().expect("observer"),
+                external: "198.51.100.7:5000".parse().expect("external"),
+            },
+            ovvc_nat::Observation {
+                observer: "192.0.2.2:3478".parse().expect("observer"),
+                external: "198.51.100.7:5000".parse().expect("external"),
+            },
+        ]);
+        status.set_nat(profile);
+        assert_eq!(status.snapshot().nat, Some(profile));
     }
 }
 
@@ -3396,10 +3608,15 @@ fn ranked_addresses(addresses: Vec<String>, external: &HashSet<String>) -> Vec<S
     let mut seen = HashSet::new();
     let mut scored: Vec<(i32, String)> = addresses
         .into_iter()
-        .filter(|address| is_dialable(address))
         .filter(|address| seen.insert(address.clone()))
         .filter_map(|address| {
             let parsed = address.parse::<Multiaddr>().ok()?;
+            // Use the same dialability rule as the dial path, so an address
+            // this node would refuse does not take an announcement slot from
+            // one every receiver could use.
+            if !is_dialable_addr(&parsed) {
+                return None;
+            }
             let score = address_score(&parsed, external.contains(&address));
             Some((score, address))
         })
@@ -3461,20 +3678,99 @@ fn ipv6_score(ip: Ipv6Addr) -> i32 {
     }
 }
 
-/// Docker's default bridge and the first compose network. They are real
-/// addresses inside one host, but they are usually the least useful thing to
-/// announce, so they rank below loopback's score plus every LAN address.
+/// Docker's private range (172.16.0.0/12), which includes the default bridge
+/// and the first compose networks. These are real addresses inside one host,
+/// but they are usually the least useful thing to announce, so they rank below
+/// loopback's score plus every LAN address.
 fn is_docker_bridge(ip: Ipv4Addr) -> bool {
     let [first, second, ..] = ip.octets();
-    first == 172 && (second == 17 || second == 18)
+    first == 172 && (16..=31).contains(&second)
 }
 
 fn is_loopback_str(address: &str) -> bool {
     address.starts_with("/ip4/127.") || address.starts_with("/ip6/::1/")
 }
 
-fn is_dialable(address: &str) -> bool {
-    !address.starts_with("/ip4/0.0.0.0/") && !address.starts_with("/ip6/::/")
+#[cfg(test)]
+mod blob_tests {
+    use super::*;
+
+    fn pending_blob(peer: PeerId, tried: Vec<PeerId>, hash: AttachmentId) -> PendingBlob {
+        let (reply, _receiver) = oneshot::channel();
+        PendingBlob {
+            peer,
+            tried,
+            hash,
+            offset: 0,
+            total: None,
+            data: Vec::new(),
+            reply,
+        }
+    }
+
+    /// A peer that answers with the wrong bytes must not fail the fetch while
+    /// other peers could still serve it. The handler marks the bad peer as
+    /// tried, and the next candidate is chosen from the remainder.
+    #[test]
+    fn an_integrity_failure_moves_to_the_next_peer() {
+        let mut peers = vec![PeerId::random(), PeerId::random()];
+        peers.sort();
+        let hash = AttachmentId([9u8; 32]);
+        let pending = pending_blob(peers[0], vec![peers[0]], hash);
+
+        let problem = blob_response_problem(&pending, AttachmentId([8u8; 32]), 0, 4, b"junk")
+            .expect("a response for another hash is an integrity failure");
+        assert!(problem.contains("did not match the request"));
+        assert_eq!(
+            next_blob_peer_from(peers.clone(), &pending.tried),
+            Some(peers[1]),
+            "the peer that sent unusable bytes must not be asked again"
+        );
+
+        let mut all_tried = pending;
+        all_tried.tried.push(peers[1]);
+        assert_eq!(
+            next_blob_peer_from(peers, &all_tried.tried),
+            None,
+            "once every peer has been tried the fetch must fail instead of looping"
+        );
+    }
+
+    #[test]
+    fn oversized_missized_and_empty_chunks_are_integrity_failures() {
+        let peer = PeerId::random();
+        let hash = AttachmentId([7u8; 32]);
+
+        let pending = pending_blob(peer, vec![peer], hash);
+        assert!(
+            blob_response_problem(&pending, hash, 0, MAX_ATTACHMENT_BYTES + 1, b"x").is_some(),
+            "a blob over the attachment limit must not be accepted"
+        );
+        assert!(
+            blob_response_problem(&pending, hash, 1, 4, b"data").is_some(),
+            "a chunk at the wrong offset must not be accepted"
+        );
+        assert!(
+            blob_response_problem(&pending, hash, 0, 4, b"").is_some(),
+            "an empty chunk for a non-empty blob must not be accepted"
+        );
+
+        let mut partial = pending_blob(peer, vec![peer], hash);
+        partial.total = Some(4);
+        partial.data = vec![1, 2, 3];
+        assert!(
+            blob_response_problem(&partial, hash, 0, 4, b"xx").is_some(),
+            "a chunk that would overrun the announced total must not be accepted"
+        );
+        assert!(
+            blob_response_problem(&partial, hash, 0, 5, b"x").is_some(),
+            "a size that changes mid-download must not be accepted"
+        );
+        assert!(
+            blob_response_problem(&partial, hash, 0, 4, b"x").is_none(),
+            "a usable final byte must be accepted"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3829,7 +4125,7 @@ mod address_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn proving_address_survives_the_announced_cap_in_known_addrs_and_kademlia() {
-        let (mut swarm, _) = build_swarm([7u8; 32], false).expect("building the swarm");
+        let (mut swarm, _) = build_swarm([7u8; 32]).expect("building the swarm");
         let mut state = NodeState::default();
         let peer = PeerId::random();
 
@@ -3967,13 +4263,10 @@ mod address_tests {
     }
 
     #[test]
-    fn delivery_retries_back_off_and_stop_at_the_cap() {
+    fn delivery_retries_back_off_then_move_to_the_slow_lane() {
         let mut state = NodeState::default();
         let peer = PeerId::random();
         let event = signed_message();
-
-        schedule_delivery_retry(&mut state, peer, event.clone(), DELIVERY_MAX_ATTEMPTS);
-        assert!(state.delivery_retries.is_empty(), "the cap is final");
 
         schedule_delivery_retry(&mut state, peer, event.clone(), 0);
         schedule_delivery_retry(&mut state, peer, event.clone(), 2);
@@ -3981,6 +4274,23 @@ mod address_tests {
         assert_eq!(state.delivery_retries[0].attempts, 1);
         assert_eq!(state.delivery_retries[1].attempts, 3);
         assert!(state.delivery_retries[0].at <= state.delivery_retries[1].at);
+
+        // Past the fast cap the event is still retried, just slowly, so a
+        // lost broadcast is not abandoned to the periodic sweep.
+        schedule_delivery_retry(&mut state, peer, event.clone(), DELIVERY_MAX_ATTEMPTS);
+        let slow = state.delivery_retries.back().expect("a slow retry");
+        assert_eq!(slow.attempts, DELIVERY_MAX_ATTEMPTS + 1);
+        assert!(slow.at >= Instant::now() + DELIVERY_SLOW_DELAY - Duration::from_secs(1));
+
+        // The lane ends at a fixed attempt count.
+        schedule_delivery_retry(&mut state, peer, event.clone(), DELIVERY_SLOW_ATTEMPTS);
+        assert_eq!(state.delivery_retries.len(), 3, "the slow lane is finite");
+
+        // A peer that never answers cannot grow the queue without bound.
+        for _ in 0..DELIVERY_QUEUE_CAP {
+            schedule_delivery_retry(&mut state, peer, event.clone(), 0);
+        }
+        assert_eq!(state.delivery_retries.len(), DELIVERY_QUEUE_CAP);
     }
 
     #[test]
@@ -4042,14 +4352,21 @@ mod address_tests {
             author.as_bytes().to_vec()
         );
 
+        assert!(is_docker_bridge(Ipv4Addr::new(172, 16, 0, 1)));
         assert!(is_docker_bridge(Ipv4Addr::new(172, 17, 0, 1)));
         assert!(is_docker_bridge(Ipv4Addr::new(172, 18, 0, 1)));
-        assert!(!is_docker_bridge(Ipv4Addr::new(172, 19, 0, 1)));
+        assert!(is_docker_bridge(Ipv4Addr::new(172, 19, 0, 1)));
+        assert!(is_docker_bridge(Ipv4Addr::new(172, 31, 255, 1)));
+        assert!(!is_docker_bridge(Ipv4Addr::new(172, 32, 0, 1)));
+        assert!(!is_docker_bridge(Ipv4Addr::new(192, 168, 1, 1)));
         assert!(is_loopback_str("/ip4/127.0.0.1/tcp/1"));
         assert!(is_loopback_str("/ip6/::1/tcp/1"));
         assert!(!is_loopback_str("/ip4/192.0.2.5/tcp/1"));
-        assert!(!is_dialable("/ip4/0.0.0.0/tcp/1"));
-        assert!(is_dialable("/ip4/192.0.2.5/tcp/1"));
+        assert!(!is_dialable_addr(&"/ip4/0.0.0.0/tcp/1".parse().unwrap()));
+        assert!(is_dialable_addr(&"/ip4/192.0.2.5/tcp/1".parse().unwrap()));
+        assert!(!is_dialable_addr(
+            &"/ip4/192.0.2.5/udp/1/quic-v1".parse().unwrap()
+        ));
 
         assert!(benign_dial_error(&DialError::NoAddresses));
         assert!(benign_dial_error(&DialError::Aborted));

@@ -183,16 +183,14 @@ fn doctor_reports_runtime_capabilities_and_calls_video_a_descriptor() {
         backends.iter().any(|name| name == "null"),
         "the null backend must be reported: {capabilities}"
     );
-    let codecs = capabilities["audio_codecs"]
-        .as_array()
-        .expect("codec list");
+    let codecs = capabilities["audio_codecs"].as_array().expect("codec list");
     assert!(
         codecs.iter().any(|name| name == "opus"),
         "Opus must be reported: {capabilities}"
     );
     assert_eq!(
-        capabilities["video_descriptor_only"], true,
-        "video must be reported as descriptor only: {capabilities}"
+        capabilities["video_descriptor_only"], false,
+        "video is live and must not be reported as descriptor only: {capabilities}"
     );
     assert!(
         capabilities["media_transports_compiled"]
@@ -221,8 +219,8 @@ fn doctor_reports_runtime_capabilities_and_calls_video_a_descriptor() {
         detail("media")
     );
     assert!(
-        detail("video").contains("descriptor only"),
-        "video check was not honest: {}",
+        detail("video").contains("live video"),
+        "video check did not use the runtime report: {}",
         detail("video")
     );
 
@@ -231,7 +229,7 @@ fn doctor_reports_runtime_capabilities_and_calls_video_a_descriptor() {
     let text = String::from_utf8_lossy(&human.stdout);
     assert!(text.contains("compiled backends"), "{text}");
     assert!(text.contains("compiled transports"), "{text}");
-    assert!(text.contains("warn: video: descriptor only"), "{text}");
+    assert!(text.contains("video: live video"), "{text}");
 }
 
 /// A daemon started with an explicit `--socket` that the config does not name

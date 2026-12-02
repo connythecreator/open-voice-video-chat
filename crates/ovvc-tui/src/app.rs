@@ -14,8 +14,9 @@ use ovvc_client::{
     peer_id_for_author,
 };
 use ovvc_control::{ControlKind, PresenceStatus};
-use ovvc_ipc::PolicyView;
-use ovvc_remote::Frontend;
+use ovvc_frontend::{Presence, parse_minute};
+use ovvc_ipc::{AudioDeviceDto, PolicyView};
+use ovvc_remote::{AudioDeviceState, Frontend};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::broadcast;
 
@@ -48,71 +49,8 @@ pub enum Screen {
     Diagnostics,
 }
 
-/// The global detail level, shared with the GUI through the same config file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum DetailLevel {
-    #[default]
-    Simple,
-    Advanced,
-    Expert,
-}
-
-impl DetailLevel {
-    pub const fn label(self) -> &'static str {
-        match self {
-            DetailLevel::Simple => "simple",
-            DetailLevel::Advanced => "advanced",
-            DetailLevel::Expert => "expert",
-        }
-    }
-
-    pub const fn index(self) -> usize {
-        match self {
-            DetailLevel::Simple => 0,
-            DetailLevel::Advanced => 1,
-            DetailLevel::Expert => 2,
-        }
-    }
-
-    pub const fn from_index(index: usize) -> Self {
-        match index {
-            0 => DetailLevel::Simple,
-            1 => DetailLevel::Advanced,
-            _ => DetailLevel::Expert,
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "simple" => Some(DetailLevel::Simple),
-            "advanced" => Some(DetailLevel::Advanced),
-            "expert" => Some(DetailLevel::Expert),
-            _ => None,
-        }
-    }
-
-    pub fn path() -> Option<std::path::PathBuf> {
-        directories::ProjectDirs::from("org", "ovvc", "ovvc")
-            .map(|dirs| dirs.config_dir().join("detail-level"))
-    }
-
-    pub fn load() -> Self {
-        Self::path()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| Self::parse(&text))
-            .unwrap_or_default()
-    }
-
-    pub fn save(self) -> std::io::Result<()> {
-        let Some(path) = Self::path() else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, format!("{}\n", self.label()))
-    }
-}
+/// The global detail level, shared with the GUI through `ovvc-frontend`.
+pub use ovvc_frontend::DetailLevel;
 
 /// The four full-page settings tabs. The order matches the design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -253,6 +191,7 @@ impl AppOptions {
             relay: self.relay.clone(),
             upnp: self.upnp,
             natpmp: self.natpmp,
+            stun_servers: Vec::new(),
         }
     }
 }
@@ -267,7 +206,7 @@ pub struct App {
     /// The global detail level, persisted next to the GUI's copy.
     pub detail_level: DetailLevel,
     pub settings_tab: SettingsTab,
-    /// The setup step, 1 to 7, and the name being collected.
+    /// The setup step, 1 to 6, and the name being collected.
     pub setup_step: usize,
     pub setup_name: String,
     /// The theme picked in setup. The TUI palette is installed once at start,
@@ -364,6 +303,13 @@ pub struct App {
     pub typing: HashMap<ChannelId, HashMap<AuthorId, u64>>,
     /// Local voice-call state and the snapshots the sidebar renders.
     pub(crate) voice: voice::VoiceUi,
+    /// The audio devices the daemon can open, for `/devices` and the settings
+    /// tab. Empty until the daemon has answered.
+    pub audio_devices: Vec<AudioDeviceDto>,
+    /// The capture and playback devices currently selected. An empty name is
+    /// treated as `default`.
+    pub capture_device: String,
+    pub playback_device: String,
     /// The bracket spinner position. It only advances while something is
     /// actually loading, so an idle terminal is not redrawn every frame.
     pub(crate) spinner: Spinner,
@@ -409,6 +355,9 @@ impl App {
     pub fn new(client: Arc<dyn Frontend>, data_dir: PathBuf, options: AppOptions) -> Result<Self> {
         let existing_name = profile::load(&data_dir);
         let daemon_version = client.daemon_status().ok().map(|status| status.version);
+        // A daemon that predates the picker does not advertise the
+        // capability, so this simply leaves the `default` names in place.
+        let audio = client.audio_devices().ok();
         let screen = if existing_name.is_some() {
             Screen::Chat
         } else {
@@ -471,6 +420,18 @@ impl App {
             search_hits: Vec::new(),
             typing: HashMap::new(),
             voice: voice::VoiceUi::default(),
+            audio_devices: audio
+                .as_ref()
+                .map(|state| state.devices.clone())
+                .unwrap_or_default(),
+            capture_device: audio
+                .as_ref()
+                .map(|state| state.capture_device.clone())
+                .unwrap_or_else(|| "default".to_string()),
+            playback_device: audio
+                .as_ref()
+                .map(|state| state.playback_device.clone())
+                .unwrap_or_else(|| "default".to_string()),
             spinner: Spinner::default(),
             connecting: false,
             syncing: false,
@@ -641,7 +602,7 @@ impl App {
             Some(guild) => self.client.list_categories(guild).unwrap_or_default(),
             None => Vec::new(),
         };
-        self.notifications = self.client.notification_settings().unwrap_or_default();
+        self.refresh_notifications();
         self.channel_index = previous
             .and_then(|id| self.channels.iter().position(|channel| channel.id == id))
             .unwrap_or(0);
@@ -1184,6 +1145,19 @@ impl App {
         }
     }
 
+    /// Step the global level by `delta`. Clamping at the ends is the rule on
+    /// both screens; `wrap` is kept for a caller that explicitly wants a loop.
+    fn step_detail(&mut self, delta: isize, wrap: bool) {
+        let current = self.detail_level.index() as isize;
+        let last = DetailLevel::ALL.len() as isize - 1;
+        let index = if wrap {
+            (current + delta).rem_euclid(last + 1)
+        } else {
+            (current + delta).clamp(0, last)
+        };
+        self.set_detail_level(DetailLevel::from_index(index as usize));
+    }
+
     fn on_settings_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Chat,
@@ -1199,16 +1173,16 @@ impl App {
                     .iter()
                     .position(|tab| *tab == self.settings_tab)
                     .unwrap_or(0);
-                self.settings_tab =
-                    SettingsTab::ALL[(current + 1).min(SettingsTab::ALL.len() - 1)];
+                self.settings_tab = SettingsTab::ALL[(current + 1).min(SettingsTab::ALL.len() - 1)];
             }
-            KeyCode::Char('[') => {
-                let index = self.detail_level.index().saturating_sub(1);
-                self.set_detail_level(DetailLevel::from_index(index));
+            KeyCode::Char('[') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.step_detail(-1, false);
             }
-            KeyCode::Char(']') | KeyCode::Char('l') => {
-                let index = (self.detail_level.index() + 1).min(2);
-                self.set_detail_level(DetailLevel::from_index(index));
+            KeyCode::Char(']') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.step_detail(1, false);
+            }
+            KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.step_detail(1, false);
             }
             KeyCode::Char('u') => self.settings_tab = SettingsTab::User,
             KeyCode::Char('v') => self.settings_tab = SettingsTab::VoiceVideo,
@@ -1221,40 +1195,48 @@ impl App {
         }
     }
 
+    /// Validate the current setup step and move on, finishing at the last one.
+    fn setup_advance(&mut self) {
+        if self.setup_step == 1 {
+            let name = self.input.text().trim().to_string();
+            if name.is_empty() {
+                self.status = "a display name is required".to_string();
+                return;
+            }
+            self.setup_name = name;
+        }
+        if self.setup_step == 6 {
+            if !self.setup_name.is_empty() {
+                self.profile = self.setup_name.clone();
+                if let Err(error) = profile::save(&self.data_dir, &self.setup_name) {
+                    self.status = format!("could not save profile: {error}");
+                }
+            }
+            if let Some(index) = self.setup_theme
+                && let Some(preset) = ovvc_theme::Preset::all().get(index).copied()
+            {
+                let _ = ovvc_theme::save_preset(preset);
+            }
+            self.screen = Screen::Chat;
+            self.status = "setup finished".to_string();
+        } else {
+            self.setup_step = (self.setup_step + 1).min(6);
+        }
+    }
+
     fn on_setup_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
                 self.screen = Screen::Chat;
                 self.status = "setup cancelled; nothing was applied".to_string();
             }
-            KeyCode::Char('n') | KeyCode::Down | KeyCode::Enter => {
-                if self.setup_step == 1 {
-                    let name = self.input.text().trim().to_string();
-                    if name.is_empty() {
-                        self.status = "a display name is required".to_string();
-                        return;
-                    }
-                    self.setup_name = name;
-                }
-                if self.setup_step == 6 {
-                    if !self.setup_name.is_empty() {
-                        self.profile = self.setup_name.clone();
-                        if let Err(error) = profile::save(&self.data_dir, &self.setup_name) {
-                            self.status = format!("could not save profile: {error}");
-                        }
-                    }
-                    if let Some(index) = self.setup_theme
-                        && let Some(preset) = ovvc_theme::Preset::all().get(index).copied()
-                    {
-                        let _ = ovvc_theme::save_preset(preset);
-                    }
-                    self.screen = Screen::Chat;
-                    self.status = "setup finished".to_string();
-                } else {
-                    self.setup_step = (self.setup_step + 1).min(6);
-                }
-            }
-            KeyCode::Char('p') | KeyCode::Up => {
+            KeyCode::Enter => self.setup_advance(),
+            // Step 1 is the name field, so `n` and `p` are characters there,
+            // not move keys. The arrow keys never type, so they still move.
+            KeyCode::Down => self.setup_advance(),
+            KeyCode::Char('n') if self.setup_step != 1 => self.setup_advance(),
+            KeyCode::Up => self.setup_step = self.setup_step.saturating_sub(1).max(1),
+            KeyCode::Char('p') if self.setup_step != 1 => {
                 self.setup_step = self.setup_step.saturating_sub(1).max(1);
             }
             KeyCode::Char(character)
@@ -1480,24 +1462,19 @@ impl App {
             _ => {}
         }
 
-        // The global level is a text control in the TUI. It is changed with
-        // `[` and `]` or `l` when the composer is empty, so it never steals a
-        // bracket from a message draft.
-        if self.input.is_empty() && !key.modifiers.contains(KeyModifiers::CONTROL) {
+        // The global level is a modifier control: Alt with `[`, `]` or `l`.
+        // Requiring Alt keeps a bracket or an `l` in a message draft a
+        // character, not a screen change.
+        if key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+        {
             match key.code {
                 KeyCode::Char('[') => {
-                    let index = self.detail_level.index().saturating_sub(1);
-                    self.set_detail_level(DetailLevel::from_index(index));
+                    self.step_detail(-1, false);
                     return;
                 }
-                KeyCode::Char(']') => {
-                    let index = (self.detail_level.index() + 1).min(2);
-                    self.set_detail_level(DetailLevel::from_index(index));
-                    return;
-                }
-                KeyCode::Char('l') => {
-                    let index = (self.detail_level.index() + 1) % 3;
-                    self.set_detail_level(DetailLevel::from_index(index));
+                KeyCode::Char(']') | KeyCode::Char('l') => {
+                    self.step_detail(1, false);
                     return;
                 }
                 _ => {}
@@ -1637,6 +1614,16 @@ impl App {
         }
     }
 
+    /// Refresh everything a posted message changes. Every post path uses this,
+    /// so a new send cannot forget one of the refreshes.
+    fn after_post(&mut self) {
+        self.scroll_back = 0;
+        self.reload_messages();
+        self.mark_seen_if_at_bottom();
+        self.reload_members();
+        self.unread_dirty = true;
+    }
+
     fn send_message(&mut self, body: &str, reply_to: Option<EventId>) -> bool {
         let Some((guild, channel)) = self.current_ids() else {
             self.status = "create or join a commune before sending".to_string();
@@ -1648,11 +1635,7 @@ impl App {
             .post_message_full(guild, channel, body, reply_to, &mentions)
         {
             Ok(_) => {
-                self.scroll_back = 0;
-                self.reload_messages();
-                self.mark_seen_if_at_bottom();
-                self.reload_members();
-                self.unread_dirty = true;
+                self.after_post();
                 true
             }
             Err(error) => {
@@ -1686,13 +1669,7 @@ impl App {
             .client
             .post_message_full(guild, channel, body, Some(target), &mentions)
         {
-            Ok(_) => {
-                self.scroll_back = 0;
-                self.reload_messages();
-                self.mark_seen_if_at_bottom();
-                self.reload_members();
-                self.unread_dirty = true;
-            }
+            Ok(_) => self.after_post(),
             Err(error) => self.status = format!("reply failed: {error}"),
         }
     }
@@ -1795,11 +1772,7 @@ impl App {
             .post_message_rich(guild, channel, &caption, None, &mentions, &attachments)
         {
             Ok(_) => {
-                self.scroll_back = 0;
-                self.reload_messages();
-                self.mark_seen_if_at_bottom();
-                self.reload_members();
-                self.unread_dirty = true;
+                self.after_post();
                 self.status = format!("attached {}", path.display());
             }
             Err(error) => self.status = format!("send failed: {error}"),
@@ -1841,6 +1814,10 @@ impl App {
                         "/unmute [channel|guild]".to_string(),
                         "/voice <sub>        voice calls: join, leave, mute, deafen, ptt, status"
                             .to_string(),
+                        "/devices            audio devices, with the current capture and playback"
+                            .to_string(),
+                        "/device input <name>   choose the capture device".to_string(),
+                        "/device output <name>  choose the playback device".to_string(),
                         "/settings [tab]     full-page settings: user, voice, network, preferences"
                             .to_string(),
                         "/setup              the stepped first-run setup flow".to_string(),
@@ -2072,7 +2049,7 @@ impl App {
                                 index + 1,
                                 channel,
                                 crate::ui::display_name(self, hit.event.body.author),
-                                crate::ui::elide(&ovvc_core::markdown::plain(&hit.body), 64)
+                                ovvc_frontend::elide(&ovvc_core::markdown::plain(&hit.body), 64)
                             ));
                         }
                         if body.is_empty() {
@@ -2118,7 +2095,7 @@ impl App {
                 }
             }
             "presence" => {
-                let Some(status) = presence_from_name(rest) else {
+                let Some(status) = Presence::parse(rest).map(Presence::status) else {
                     self.status = "usage: /presence <online|away|dnd|offline>".to_string();
                     return;
                 };
@@ -2204,6 +2181,8 @@ impl App {
                 }
             }
             "voice" => self.voice_command(rest),
+            "devices" => self.devices_command(),
+            "device" => self.device_command(rest),
             "mute" | "unmute" => {
                 let Some(guild) = self.current_guild().map(|guild| guild.id) else {
                     self.status = "no commune selected".to_string();
@@ -2635,7 +2614,10 @@ impl App {
             }
             _ => return,
         };
-        match self.client.set_profile(guild, &about, &pronouns, &links) {
+        match self
+            .client
+            .set_profile(guild, &about, &pronouns, &links, None)
+        {
             Ok(_) => {
                 self.error = None;
                 self.status = match field {
@@ -2763,6 +2745,49 @@ impl App {
             title: "direct messages".to_string(),
             body,
         });
+    }
+
+    /// `/devices`: read the list from the daemon and show it in the overlay.
+    fn devices_command(&mut self) {
+        match self.client.audio_devices() {
+            Ok(state) => {
+                self.audio_devices = state.devices.clone();
+                self.capture_device = state.capture_device.clone();
+                self.playback_device = state.playback_device.clone();
+                self.overlay = Some(Overlay {
+                    title: "audio devices".to_string(),
+                    body: audio_device_lines(&state),
+                });
+            }
+            Err(error) => self.error = Some(format!("could not list audio devices: {error}")),
+        }
+    }
+
+    /// `/device input <name>` or `/device output <name>`.
+    fn device_command(&mut self, rest: &str) {
+        let choice = match parse_device_command(rest) {
+            Ok(choice) => choice,
+            Err(message) => {
+                self.status = message;
+                return;
+            }
+        };
+        let (capture, playback) = match choice {
+            DeviceChoice::Input(name) => (name, self.playback_device.clone()),
+            DeviceChoice::Output(name) => (self.capture_device.clone(), name),
+        };
+        match self.client.set_audio_devices(&capture, &playback) {
+            Ok(state) => {
+                self.audio_devices = state.devices;
+                self.capture_device = state.capture_device.clone();
+                self.playback_device = state.playback_device.clone();
+                self.status = format!(
+                    "audio devices: capture={} playback={}",
+                    self.capture_device, self.playback_device
+                );
+            }
+            Err(error) => self.error = Some(format!("could not set audio devices: {error}")),
+        }
     }
 
     fn refresh_notifications(&mut self) {
@@ -3061,7 +3086,8 @@ impl App {
                         self.members_dirty = true;
                         self.unread_dirty = true;
                     }
-                    EventKind::MemberProfileUpdated { .. } => {
+                    EventKind::MemberProfileUpdated { .. }
+                    | EventKind::MemberProfileUpdatedV2 { .. } => {
                         if self.profile_author == Some(event.body.author) {
                             self.refresh_profile_overlay();
                         }
@@ -3441,26 +3467,13 @@ fn channel_kind_of(channels: &[ChannelView], channel_id: ChannelId) -> ChannelKi
         .unwrap_or_default()
 }
 
-fn presence_from_name(name: &str) -> Option<PresenceStatus> {
-    match name.trim().to_lowercase().as_str() {
-        "online" => Some(PresenceStatus::Online),
-        "away" => Some(PresenceStatus::Away),
-        "dnd" | "busy" | "do-not-disturb" => Some(PresenceStatus::DoNotDisturb),
-        "offline" | "invisible" => Some(PresenceStatus::Offline),
-        _ => None,
-    }
-}
-
 /// The policy overlay body: one row per axis with the raised marker.
 fn policy_lines(view: &PolicyView) -> Vec<String> {
-    let guild = &view.guild;
-    let floor = &view.client_floor;
-    let effective = &view.effective;
     let mut lines = vec![
         format!(
             "commune policy (read-only): {} ({})",
-            guild.profile.name(),
-            guild.topology.name()
+            view.guild.profile.name(),
+            view.guild.topology.name()
         ),
         String::new(),
         format!(
@@ -3468,80 +3481,14 @@ fn policy_lines(view: &PolicyView) -> Vec<String> {
             "axis", "guild", "client floor", "effective", "raised"
         ),
     ];
-    let rows = [
-        (
-            "discovery",
-            format!("{:?}", guild.discovery),
-            floor
-                .discovery
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.discovery),
-        ),
-        (
-            "transport",
-            format!("{:?}", guild.transport),
-            floor
-                .transport
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.transport),
-        ),
-        (
-            "padding",
-            format!("{:?}", guild.padding),
-            floor
-                .padding
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.padding),
-        ),
-        (
-            "author_identity",
-            format!("{:?}", guild.author_identity),
-            floor
-                .author_identity
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.author_identity),
-        ),
-        (
-            "timestamps",
-            format!("{:?}", guild.timestamps),
-            floor
-                .timestamps
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.timestamps),
-        ),
-        (
-            "hardware_keys",
-            format!("{:?}", guild.hardware_keys),
-            floor
-                .hardware_keys
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.hardware_keys),
-        ),
-        (
-            "plugins",
-            format!("{:?}", guild.plugins),
-            floor
-                .plugins
-                .map(|value| format!("{value:?}"))
-                .unwrap_or_else(|| "-".to_string()),
-            format!("{:?}", effective.plugins),
-        ),
-    ];
-    for (axis, published, client, effective) in rows {
-        let raised = if view.raised_by_client.iter().any(|name| name == axis) {
-            "*"
-        } else {
-            ""
-        };
+    for row in ovvc_frontend::policy_axis_rows(view) {
         lines.push(format!(
             "{:<16} {:<21} {:<21} {:<21} {}",
-            axis, published, client, effective, raised
+            row.axis,
+            row.guild,
+            row.client_floor,
+            row.effective,
+            if row.raised { "*" } else { "" }
         ));
     }
     lines.push(String::new());
@@ -3564,15 +3511,69 @@ fn toggle_id<T: PartialEq + Copy>(list: &mut Vec<T>, id: T, mute: bool) {
     }
 }
 
-fn parse_minute(text: &str) -> Option<u16> {
-    let (hours, minutes) = text.trim().split_once(':')?;
-    let hours: u16 = hours.trim().parse().ok()?;
-    let minutes: u16 = minutes.trim().parse().ok()?;
-    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
-}
-
 fn is_dialable(address: &str) -> bool {
     !address.starts_with("/ip4/0.0.0.0/") && !address.starts_with("/ip6/::/")
+}
+
+/// Which side of the call a `/device` command changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeviceChoice {
+    Input(String),
+    Output(String),
+}
+
+/// Parse `/device input <name>` or `/device output <name>`.
+///
+/// The name is everything after the direction, so an ALSA name with a space
+/// would survive, and an empty name is refused before anything is sent.
+fn parse_device_command(rest: &str) -> std::result::Result<DeviceChoice, String> {
+    let Some((direction, name)) = rest.split_once(char::is_whitespace) else {
+        return Err("usage: /device input <name> or /device output <name>".to_string());
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("usage: /device input <name> or /device output <name>".to_string());
+    }
+    match direction {
+        "input" => Ok(DeviceChoice::Input(name.to_string())),
+        "output" => Ok(DeviceChoice::Output(name.to_string())),
+        other => Err(format!(
+            "unknown device direction {other:?}; use /device input or /device output"
+        )),
+    }
+}
+
+/// The `/devices` overlay body, with the current selection marked.
+fn audio_device_lines(state: &AudioDeviceState) -> Vec<String> {
+    let mut lines = vec!["capture:".to_string()];
+    for device in state.devices.iter().filter(|device| device.input) {
+        let marker = if device.name == state.capture_device {
+            "*"
+        } else {
+            " "
+        };
+        lines.push(format!(
+            "  {marker} {}  {}",
+            device.name, device.description
+        ));
+    }
+    lines.push("playback:".to_string());
+    for device in state.devices.iter().filter(|device| device.output) {
+        let marker = if device.name == state.playback_device {
+            "*"
+        } else {
+            " "
+        };
+        lines.push(format!(
+            "  {marker} {}  {}",
+            device.name, device.description
+        ));
+    }
+    lines.push(format!(
+        "current: capture={} playback={}",
+        state.capture_device, state.playback_device
+    ));
+    lines
 }
 
 pub fn parse_invite(code: &str) -> Result<Invite> {
@@ -4042,6 +4043,7 @@ mod tests {
                 "about me",
                 "they/them",
                 &["https://example.com".into()],
+                None,
             )
             .expect("own profile");
         let bob = add_member(&client, guild, "bob", 7).author_id();
@@ -4088,7 +4090,7 @@ mod tests {
         assert!(overlay_text(&app).contains("(not set)"));
 
         let event = client
-            .set_profile(guild, "written elsewhere", "", &[])
+            .set_profile(guild, "written elsewhere", "", &[], None)
             .expect("profile");
         app.on_client_event(ClientEvent::Event {
             guild_id: guild,
@@ -4320,6 +4322,28 @@ mod tests {
             )),
             "a message meant for the DM leaked into the public channel"
         );
+    }
+
+    #[test]
+    fn device_commands_parse_directions_and_names() {
+        assert_eq!(
+            parse_device_command("input plughw:1,0"),
+            Ok(DeviceChoice::Input("plughw:1,0".to_string()))
+        );
+        assert_eq!(
+            parse_device_command("output default"),
+            Ok(DeviceChoice::Output("default".to_string()))
+        );
+        // The name is the rest of the line, so an unusual name with a space
+        // still arrives whole.
+        assert_eq!(
+            parse_device_command("input usb microphone"),
+            Ok(DeviceChoice::Input("usb microphone".to_string()))
+        );
+        assert!(parse_device_command("").is_err());
+        assert!(parse_device_command("input").is_err());
+        assert!(parse_device_command("input   ").is_err());
+        assert!(parse_device_command("sideways default").is_err());
     }
 
     /// Once the DM guild syncs, the paused `/dm` must become the selected

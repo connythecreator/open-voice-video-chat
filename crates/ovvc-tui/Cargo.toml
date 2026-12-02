@@ -4,7 +4,6 @@ description = "Terminal frontend for ovvc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
 keywords.workspace = true
@@ -18,11 +17,11 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-directories.workspace = true
 ovvc-client = { path = "../ovvc-client" }
 ovvc-config = { path = "../ovvc-config" }
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
+ovvc-frontend = { path = "../ovvc-frontend" }
 ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-remote = { path = "../ovvc-remote" }
 ovvc-theme = { path = "../ovvc-theme" }

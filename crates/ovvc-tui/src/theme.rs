@@ -4,11 +4,10 @@
 //! reads, so `theme.toml` and `OVVC_THEME` restyle both frontends. A terminal
 //! has one cell size, so the font scale is parsed but not used here.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result};
-use ovvc_theme::{Preset, Rgb, Theme};
+use ovvc_theme::{Rgb, Theme};
 use ratatui::style::Color;
 
 #[cfg(test)]
@@ -84,15 +83,10 @@ impl Default for Palette {
 impl Palette {
     /// The same stable author colour the GUI paints for this identity.
     pub fn author_color(&self, seed: &[u8]) -> Color {
-        let mut hash = 0x811c_9dc5u32;
-        for byte in seed {
-            hash ^= u32::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0193);
-        }
         if self.authors.is_empty() {
             return self.text;
         }
-        self.authors[(hash as usize) % self.authors.len()]
+        self.authors[(ovvc_theme::author_hash(seed) as usize) % self.authors.len()]
     }
 
     pub fn presence_color(&self, status: ovvc_control::PresenceStatus) -> Color {
@@ -126,82 +120,15 @@ pub fn theme_path() -> Option<PathBuf> {
 
 /// Load the configured theme, falling back to the built-in palette on any
 /// problem. The terminal must still start when the file is missing or broken.
-pub fn load() -> Palette {
-    let Some(path) = theme_path() else {
-        return Palette::default();
-    };
-    match load_from(&path) {
-        Ok(Some(palette)) => palette,
-        Ok(None) => Palette::default(),
-        Err(error) => {
-            eprintln!("ovvc-tui: {error:#} (using the built-in theme)");
-            Palette::default()
-        }
-    }
-}
-
-/// Parse a preset name, reporting an unknown one but still allowing the
-/// caller to fall back to the legacy `theme.toml` path.
-fn configured_preset(client: Option<&ovvc_config::ClientConfig>) -> Option<Preset> {
-    let name = client?.theme.as_deref()?;
-    match Preset::from_name(name) {
-        Some(preset) => Some(preset),
-        None => {
-            eprintln!("ovvc-tui: unknown client.theme {name:?} (using theme.toml or the built-in theme)");
-            None
-        }
-    }
-}
-
-/// Load the client theme named by the layered configuration.
-///
-/// `client.theme_file` is layered on top of `client.theme`: a file that sets
-/// only the accent colour keeps the preset's other colours. When the file is
-/// missing or broken the configured preset is used, rather than the legacy
-/// `theme.toml`, so a config typo does not silently pick a different palette.
-/// With neither key set the existing `theme.toml`/`OVVC_THEME` path applies.
 pub fn load_configured(client: Option<&ovvc_config::ClientConfig>) -> Palette {
-    let preset = configured_preset(client);
-    if let Some(path) = client.and_then(|client| client.theme_file.as_deref()) {
-        let base = preset.map(|preset| preset.theme()).unwrap_or_default();
-        match ovvc_theme::load_from_over(path, base) {
-            Ok(Some(theme)) => return Palette::from(&theme),
-            Ok(None) => {
-                eprintln!(
-                    "ovvc-tui: client.theme_file {} does not exist (using the configured fallback)",
-                    path.display()
-                );
-            }
-            Err(error) => {
-                eprintln!(
-                    "ovvc-tui: client.theme_file: {error:#} (using the configured fallback)"
-                );
-            }
-        }
-        if let Some(preset) = preset {
-            return Palette::from(&preset.theme());
-        }
-        return load();
-    }
-    if let Some(preset) = preset {
-        return Palette::from(&preset.theme());
-    }
-    load()
-}
-
-pub fn load_from(path: &Path) -> Result<Option<Palette>> {
-    ovvc_theme::load_from(path)
-        .with_context(|| format!("loading {}", path.display()))
-        .map(|theme| theme.map(|theme| Palette::from(&theme)))
-}
-
-pub fn presence_glyph(status: ovvc_control::PresenceStatus) -> &'static str {
-    match status {
-        ovvc_control::PresenceStatus::Online => "*",
-        ovvc_control::PresenceStatus::Away => "~",
-        ovvc_control::PresenceStatus::DoNotDisturb => "!",
-        ovvc_control::PresenceStatus::Offline => "-",
-    }
+    let theme = ovvc_theme::load_configured(
+        ovvc_theme::ThemeConfig {
+            preset_name: client.and_then(|client| client.theme.as_deref()),
+            theme_file: client.and_then(|client| client.theme_file.as_deref()),
+        },
+        |message| eprintln!("ovvc-tui: {message}"),
+    );
+    Palette::from(&theme)
 }
 
 #[cfg(test)]
@@ -223,49 +150,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(THEME_FILE);
         std::fs::write(&path, "[colors]\naccent = \"#ffb000\"\n").unwrap();
-        let palette = load_from(&path).unwrap().unwrap();
+        let theme = ovvc_theme::load_from(&path).unwrap().unwrap();
+        let palette = Palette::from(&theme);
         assert_eq!(palette.accent, Color::Rgb(0xff, 0xb0, 0x00));
         assert_eq!(palette.text, Palette::default().text);
-    }
-
-    #[test]
-    fn a_theme_file_layers_over_the_configured_preset() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("custom.toml");
-        std::fs::write(&path, "[colors]\naccent = \"#ffb000\"\n").unwrap();
-        let client = ovvc_config::ClientConfig {
-            theme: Some("ice".to_string()),
-            theme_file: Some(path),
-            keybindings: Default::default(),
-        };
-
-        let palette = load_configured(Some(&client));
-        let ice = Palette::from(&Preset::Ice.theme());
-        assert_eq!(palette.accent, Color::Rgb(0xff, 0xb0, 0x00));
-        assert_eq!(palette.bg, ice.bg, "unset colours stay from the preset");
-        assert_eq!(palette.text, ice.text);
-    }
-
-    #[test]
-    fn a_missing_theme_file_falls_back_to_the_configured_preset() {
-        let client = ovvc_config::ClientConfig {
-            theme: Some("amber".to_string()),
-            theme_file: Some(PathBuf::from("/definitely/missing/theme.toml")),
-            keybindings: Default::default(),
-        };
-
-        assert_eq!(
-            load_configured(Some(&client)),
-            Palette::from(&Preset::Amber.theme())
-        );
-    }
-
-    #[test]
-    fn presence_glyphs_are_the_gui_glyphs() {
-        use ovvc_control::PresenceStatus;
-        assert_eq!(presence_glyph(PresenceStatus::Online), "*");
-        assert_eq!(presence_glyph(PresenceStatus::Away), "~");
-        assert_eq!(presence_glyph(PresenceStatus::DoNotDisturb), "!");
-        assert_eq!(presence_glyph(PresenceStatus::Offline), "-");
     }
 }

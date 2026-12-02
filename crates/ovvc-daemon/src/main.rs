@@ -1,17 +1,22 @@
 //! `ovvc-daemon`: the local process that owns ovvc state and networking.
 //!
-//! Start it once per user/data directory. Frontends attach over the Unix socket
-//! and never open the store themselves, which keeps redb single-writer and
-//! lets a CLI, TUI and GUI run side by side.
+//! Start it once per user/data directory. Frontends attach over a local
+//! transport (a Unix socket or a Windows named pipe) and never open the store
+//! themselves, which keeps redb single-writer and lets a CLI, TUI and GUI run
+//! side by side.
 
+mod audio_devices;
 mod capacity;
 mod control_hub;
 mod daemon;
 mod daemon_log;
+mod fsutil;
 mod network_state;
 mod notifications;
 mod settings;
 mod tray;
+mod udp_call;
+mod video;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,14 +26,14 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use ovvc_client::Client;
 use ovvc_config::{ConfigPaths, LoadedConfig, Overrides, load};
-use ovvc_ipc::server::{bind_socket, peer_uid_allowed, remove_socket};
 use ovvc_ipc::{
-    CAP_VOICE, CAP_VOICE_AUDIO, CLIENT_CAPABILITIES, DaemonEvent, DaemonInfo, Frame, IPC_PROTOCOL,
-    MAX_HANDSHAKE_BYTES, Op, Welcome, capabilities_ok, default_data_dir, default_socket_path,
-    protocol_major, read_frame, read_frame_limited, remove_daemon_info, unknown_capabilities,
+    CAP_VIDEO, CAP_VOICE, CAP_VOICE_AUDIO, CLIENT_CAPABILITIES, DaemonEvent, DaemonInfo, Endpoint,
+    Frame, IPC_PROTOCOL, Listener, MAX_HANDSHAKE_BYTES, Op, Stream, Welcome, capabilities_ok,
+    default_data_dir, default_endpoint, protocol_major, read_frame, read_frame_limited,
+    remove_daemon_info, remove_endpoint, require_supported, unknown_capabilities,
     write_daemon_info, write_frame, write_frame_limited,
 };
-use tokio::net::UnixStream;
+use tokio::io::AsyncWrite;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::timeout;
 
@@ -48,9 +53,15 @@ struct Args {
     data_dir: Option<PathBuf>,
 
     /// Unix socket to listen on. Defaults to a per-user runtime path derived
-    /// from the data directory.
+    /// from the data directory. Use `--endpoint` on Windows.
     #[arg(long, env = "OVVC_SOCKET")]
     socket: Option<PathBuf>,
+
+    /// Transport endpoint: `unix:/path` or `pipe:\\.\pipe\name`. Overrides
+    /// `--socket`. Defaults to the per-user endpoint derived from the data
+    /// directory (a runtime socket on Unix, a per-user named pipe on Windows).
+    #[arg(long, env = "OVVC_ENDPOINT")]
+    endpoint: Option<String>,
 
     /// Read configuration from this file instead of the user config file.
     #[arg(long, value_name = "FILE")]
@@ -79,6 +90,23 @@ struct Args {
     /// opening the app puts you back online without another click.
     #[arg(long)]
     online: bool,
+
+    /// How often a guild that should be online but is not is retried, in
+    /// seconds. A test that holds a port uses a short interval; production
+    /// leaves the default.
+    #[arg(long, value_name = "SECS", default_value_t = NETWORK_REPAIR_INTERVAL.as_secs())]
+    network_repair_secs: u64,
+
+    /// Synthetic tone, in hertz, for the null audio backend. This is a
+    /// diagnostic and test fixture, not a call setting; without it the null
+    /// device is silent.
+    #[arg(long, value_name = "HZ")]
+    audio_test_tone_hz: Option<f32>,
+
+    /// Binary the tray's "Open ovvc GUI" entry runs. Defaults to a sibling of
+    /// this executable, then `ovvc-gui` on `PATH`.
+    #[arg(long, value_name = "FILE")]
+    gui_binary: Option<PathBuf>,
 }
 
 /// Whether this daemon should start the tray task.
@@ -92,7 +120,6 @@ fn tray_requested(flag: bool, configured: bool) -> bool {
 }
 
 /// Load the layered configuration, naming the file in a failure.
-#[cfg(unix)]
 fn load_config(args: &Args) -> Result<LoadedConfig> {
     let paths = ConfigPaths::discover().context("locating configuration")?;
     let origin = args.config.clone().unwrap_or_else(|| paths.user.clone());
@@ -107,7 +134,6 @@ fn load_config(args: &Args) -> Result<LoadedConfig> {
         .with_context(|| format!("loading configuration from {}", origin.display()))
 }
 
-#[cfg(unix)]
 fn main() -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -116,17 +142,11 @@ fn main() -> Result<()> {
         .block_on(run())
 }
 
-#[cfg(not(unix))]
-fn main() -> Result<()> {
-    anyhow::bail!("the ovvc daemon IPC transport is Unix-only")
-}
-
-#[cfg(unix)]
 async fn run() -> Result<()> {
     let args = Args::parse();
-    // Load before choosing the data directory and socket: an explicit --config
-    // can point both of them somewhere else, and a broken file must stop the
-    // daemon rather than silently falling back to defaults.
+    // Load before choosing the data directory and endpoint: an explicit
+    // --config can point both of them somewhere else, and a broken file must
+    // stop the daemon rather than silently falling back to defaults.
     let loaded = load_config(&args)?;
 
     // Refuse a configured backend this binary cannot open before binding the
@@ -156,13 +176,14 @@ async fn run() -> Result<()> {
         let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    let socket = match args.socket.clone() {
-        Some(socket) => socket,
-        None => loaded
-            .config
-            .socket
-            .clone()
-            .unwrap_or_else(|| default_socket_path(&data_dir)),
+    let endpoint = match args.endpoint.as_deref() {
+        Some(raw) => raw
+            .parse::<Endpoint>()
+            .with_context(|| format!("parsing --endpoint {raw:?}"))?,
+        None => match args.socket.clone().or_else(|| loaded.config.socket.clone()) {
+            Some(socket) => Endpoint::Unix(socket),
+            None => default_endpoint(&data_dir),
+        },
     };
 
     // Notifications are opt-in. The tray is on by default through the
@@ -172,20 +193,20 @@ async fn run() -> Result<()> {
     let tray_enabled = tray_requested(args.tray, loaded.config.daemon.tray);
     let online = args.online || loaded.config.daemon.online;
 
-    // Bind first: if another daemon already owns this socket, it is still
+    // Refuse a transport this build cannot open before trying to bind it.
+    require_supported(&endpoint).context("checking the daemon endpoint")?;
+
+    // Bind first: if another daemon already owns this endpoint, it is still
     // holding the redb write lock and opening the store would only produce a
     // second, more confusing failure.
-    let listener = bind_socket(&socket).await.with_context(|| {
-        format!(
-            "binding daemon socket {} (is another ovvc-daemon running?)",
-            socket.display()
-        )
+    let listener = Listener::bind(&endpoint).await.with_context(|| {
+        format!("binding daemon endpoint {endpoint} (is another ovvc-daemon running?)")
     })?;
 
     let client = match Client::open_local(&data_dir) {
         Ok(client) => Arc::new(client),
         Err(error) => {
-            remove_socket(&socket);
+            remove_endpoint(&endpoint);
             return Err(error).context("opening local client");
         }
     };
@@ -195,15 +216,17 @@ async fn run() -> Result<()> {
         Arc::clone(&client),
         Arc::new(loaded.config.clone()),
         data_dir.clone(),
-        socket.clone(),
+        endpoint.clone(),
         shutdown_tx.clone(),
+        args.audio_test_tone_hz,
     ));
 
     let info = DaemonInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
         data_dir: data_dir.display().to_string(),
-        socket: socket.display().to_string(),
+        endpoint: endpoint.clone(),
+        socket: endpoint.socket_label(),
         started_at: daemon.started_at,
     };
     write_daemon_info(&data_dir, &info).context("writing daemon discovery record")?;
@@ -211,7 +234,7 @@ async fn run() -> Result<()> {
     eprintln!(
         "ovvc-daemon {} listening on {} (data: {})",
         env!("CARGO_PKG_VERSION"),
-        socket.display(),
+        endpoint,
         data_dir.display()
     );
     let present: Vec<String> = loaded
@@ -230,8 +253,15 @@ async fn run() -> Result<()> {
     let pump = tokio::spawn(pump_client_events(Arc::clone(&daemon)));
     let audio = tokio::spawn(audio_pump(Arc::clone(&daemon)));
     let rtc = tokio::spawn(rtc_pump(Arc::clone(&daemon)));
+    let video = tokio::spawn(video_pump(Arc::clone(&daemon)));
+    let udp = tokio::spawn(udp_pump(Arc::clone(&daemon)));
     let media = tokio::spawn(media_tick(Arc::clone(&daemon), shutdown_rx.clone()));
-    let ticker = tokio::spawn(expiry_tick(Arc::clone(&daemon), shutdown_rx.clone()));
+    let heartbeat = tokio::spawn(heartbeat_tick(Arc::clone(&daemon), shutdown_rx.clone()));
+    let ticker = tokio::spawn(expiry_tick(
+        Arc::clone(&daemon),
+        repair_interval(args.network_repair_secs),
+        shutdown_rx.clone(),
+    ));
     let accept = tokio::spawn(accept_loop(
         listener,
         Arc::clone(&daemon),
@@ -257,9 +287,10 @@ async fn run() -> Result<()> {
     let tray = if tray_enabled {
         tray::start(
             data_dir.clone(),
-            socket.clone(),
+            endpoint.clone(),
             shutdown_tx.clone(),
             Arc::clone(&daemon),
+            args.gui_binary.clone(),
         )
     } else {
         None
@@ -269,16 +300,18 @@ async fn run() -> Result<()> {
 
     accept.abort();
     ticker.abort();
+    heartbeat.abort();
     media.abort();
     pump.abort();
     audio.abort();
     rtc.abort();
+    video.abort();
+    udp.abort();
     resume.abort();
     // Close every audio device and peer connection before the process exits.
-    // The pumps are already gone, so the workers only have to observe `Stop`.
-    daemon.stop_all_audio().await;
-    daemon.stop_all_rtc().await;
-    daemon.clear_all_crypto().await;
+    // `stop_all_calls` joins each audio service thread with a bounded wait, so
+    // a slow device closes cleanly rather than being abandoned mid-teardown.
+    daemon.stop_all_calls().await;
     if let Some(notifier) = notifier {
         notifier.abort();
     }
@@ -286,20 +319,15 @@ async fn run() -> Result<()> {
         tray.abort();
     }
 
-    // Give already-queued responses and the shutdown reply a moment to reach
-    // the socket before the process tears the runtime down.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
     for guild in client.list_guilds().unwrap_or_default() {
         client.disconnect(guild.id);
     }
     remove_daemon_info(&data_dir);
-    remove_socket(&socket);
+    remove_endpoint(&endpoint);
     eprintln!("ovvc-daemon stopped");
     Ok(())
 }
 
-#[cfg(unix)]
 async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
     #[cfg(unix)]
     {
@@ -326,7 +354,19 @@ async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
     }
     #[cfg(not(unix))]
     {
-        let _ = shutdown.changed().await;
+        // Windows has no SIGTERM by default. Ctrl+C is the console path; a
+        // console-less daemon is stopped through `Op::ShutdownDaemon`, which
+        // sends the watch value. A named shutdown event is a follow-up.
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow_and_update() {
+                        return;
+                    }
+                }
+                _ = tokio::signal::ctrl_c() => return,
+            }
+        }
     }
 }
 
@@ -388,16 +428,54 @@ async fn rtc_pump(daemon: Arc<Daemon>) {
     }
 }
 
-/// The retry cadence for a guild that should be online but is not. The
-/// environment override exists so a test can prove the retry without waiting
-/// half a minute; production leaves it unset.
-fn repair_interval() -> Duration {
-    std::env::var("OVVC_NETWORK_REPAIR_SECS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .map(Duration::from_secs)
-        .unwrap_or(NETWORK_REPAIR_INTERVAL)
+/// Turn video capture events into daemon actions.
+async fn video_pump(daemon: Arc<Daemon>) {
+    let Some(mut events) = daemon.take_video_events().await else {
+        return;
+    };
+    while let Some(envelope) = events.recv().await {
+        daemon.handle_video_event(envelope).await;
+    }
+}
+
+/// Turn completed custom-UDP frames into daemon actions.
+async fn udp_pump(daemon: Arc<Daemon>) {
+    let Some(mut frames) = daemon.take_udp_frames().await else {
+        return;
+    };
+    while let Some(event) = frames.recv().await {
+        daemon.handle_udp_frame(event).await;
+    }
+}
+
+/// The retry cadence for a guild that should be online but is not.
+///
+/// The `--network-repair-secs` flag carries this. Production defaults to half
+/// a minute, while a test that holds a port shortens it explicitly.
+fn repair_interval(seconds: u64) -> Duration {
+    Duration::from_secs(seconds.max(1))
+}
+
+/// Renew the media-plane leases and the election coordinator's heartbeat.
+///
+/// This is deliberately separate from the one-second expiry tick: the lease
+/// is short, and a tick that spends its time sampling capacity, expiring
+/// sessions and reconciling audio must not delay the very heartbeat that
+/// keeps a call alive.
+async fn heartbeat_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
+    let interval = daemon.heartbeat_interval().await;
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => daemon.heartbeat_control().await,
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Pump the star hub's per-listener mixer at the Opus frame period.
@@ -421,21 +499,25 @@ async fn media_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
     }
 }
 
-async fn expiry_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
+async fn expiry_tick(
+    daemon: Arc<Daemon>,
+    repair_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut interval = tokio::time::interval(CONTROL_TICK);
     // A slow tick must not be followed by a burst of catch-up ticks. Besides
     // doubling the heartbeat and media work, a burst samples CPU and transport
     // counters over a few milliseconds and turns ordinary load into a spurious
     // health breach.
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut repair = tokio::time::interval(repair_interval());
+    let mut repair = tokio::time::interval(repair_interval);
     repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first interval tick is immediate. Hold it back briefly so the
     // startup resume is the only thing starting nodes during boot, then let
     // the first repair run soon after. A saved listen port can still be held
     // for a moment by a daemon that is shutting down, and without this early
     // pass a failed resume would stay dark until the next full interval.
-    tokio::time::sleep(repair_interval().min(Duration::from_secs(5))).await;
+    tokio::time::sleep(repair_interval.min(Duration::from_secs(5))).await;
     loop {
         tokio::select! {
             _ = interval.tick() => daemon.expire_control().await,
@@ -449,9 +531,8 @@ async fn expiry_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
     }
 }
 
-#[cfg(unix)]
 async fn accept_loop(
-    listener: tokio::net::UnixListener,
+    mut listener: Listener,
     daemon: Arc<Daemon>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -463,7 +544,7 @@ async fn accept_loop(
                 }
             }
             accepted = listener.accept() => {
-                let (stream, _address) = match accepted {
+                let (stream, peer) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
                         daemon.report(
@@ -475,44 +556,34 @@ async fn accept_loop(
                         continue;
                     }
                 };
-                match peer_uid_allowed(&stream) {
-                    Ok(true) => {
-                        let daemon = Arc::clone(&daemon);
-                        let log_daemon = Arc::clone(&daemon);
-                        tokio::spawn(async move {
-                            if let Err(error) = serve_connection(stream, daemon).await {
-                                log_daemon.log_only(
-                                    ovvc_core::ErrorClass::Operational,
-                                    None,
-                                    "client session",
-                                    format!("client connection ended: {error}"),
-                                );
-                            }
-                        });
-                    }
-                    Ok(false) => {
-                        daemon.report(
-                            ovvc_core::ErrorClass::Security,
-                            None,
-                            "client auth",
-                            "refused a client from another OS user",
-                        );
-                    }
-                    Err(error) => daemon.log_only(
-                        ovvc_core::ErrorClass::Operational,
+                if peer.allowed() {
+                    let daemon = Arc::clone(&daemon);
+                    let log_daemon = Arc::clone(&daemon);
+                    tokio::spawn(async move {
+                        if let Err(error) = serve_connection(stream, daemon).await {
+                            log_daemon.log_only(
+                                ovvc_core::ErrorClass::Operational,
+                                None,
+                                "client session",
+                                format!("client connection ended: {error}"),
+                            );
+                        }
+                    });
+                } else {
+                    daemon.report(
+                        ovvc_core::ErrorClass::Security,
                         None,
                         "client auth",
-                        format!("could not read peer credentials: {error}"),
-                    ),
+                        format!("refused a client from another OS user: {}", peer.detail()),
+                    );
                 }
             }
         }
     }
 }
 
-#[cfg(unix)]
-async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Result<()> {
-    let (mut reader, mut writer) = stream.into_split();
+async fn serve_connection(stream: Stream, daemon: Arc<Daemon>) -> anyhow::Result<()> {
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
     // The handshake is read under the small pre-auth cap: an unauthenticated
     // peer must not be able to make the daemon allocate a post-handshake frame
@@ -594,24 +665,37 @@ async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Re
     });
 
     let mut events = daemon.subscribe();
+    let mut video_frames = daemon.subscribe_video();
     let event_tx = outbound_tx.clone();
     let forward_task = tokio::spawn(async move {
         loop {
-            match events.recv().await {
-                Ok(event) => {
-                    // A peer that did not advertise a capability cannot use
-                    // those events, and old frontends should not receive a
-                    // frame shape they never negotiated. Everything else is
-                    // still best-effort fanout.
-                    if !event_allowed(&event, &client_capabilities) {
-                        continue;
+            tokio::select! {
+                result = events.recv() => match result {
+                    Ok(event) => {
+                        // A peer that did not advertise a capability cannot use
+                        // those events, and old frontends should not receive a
+                        // frame shape they never negotiated. Everything else is
+                        // still best-effort fanout.
+                        if event_allowed(&event, &client_capabilities)
+                            && event_tx.send(Frame::Event(event)).await.is_err()
+                        {
+                            return;
+                        }
                     }
-                    if event_tx.send(Frame::Event(event)).await.is_err() {
-                        return;
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+                result = video_frames.recv() => match result {
+                    Ok(event) => {
+                        if event_allowed(&event, &client_capabilities)
+                            && event_tx.send(Frame::Event(event)).await.is_err()
+                        {
+                            return;
+                        }
                     }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
             }
         }
     });
@@ -661,11 +745,10 @@ async fn serve_connection(stream: UnixStream, daemon: Arc<Daemon>) -> anyhow::Re
     Ok(())
 }
 
-#[cfg(unix)]
-async fn reject_handshake(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
-    reason: impl Into<String>,
-) -> anyhow::Result<()> {
+async fn reject_handshake<W>(writer: &mut W, reason: impl Into<String>) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     write_frame_limited(
         writer,
         &Frame::Rejected {
@@ -681,18 +764,18 @@ async fn reject_handshake(
 
 /// Whether a peer that advertised `capabilities` should see `event`.
 ///
-/// Only the two voice event classes are gated for now. The older event kinds
-/// predate the capability registry, so they keep flowing to every frontend
-/// rather than making an older client silently lose messages.
+/// The voice and video event classes are gated; the older event kinds predate
+/// the capability registry, so they keep flowing to every frontend rather than
+/// making an older client silently lose messages.
 fn event_allowed(event: &DaemonEvent, capabilities: &[String]) -> bool {
     match event {
         DaemonEvent::Voice { .. } => capabilities_ok(capabilities, &[CAP_VOICE]),
         DaemonEvent::VoiceAudio { .. } => capabilities_ok(capabilities, &[CAP_VOICE_AUDIO]),
+        DaemonEvent::VideoFrame { .. } => capabilities_ok(capabilities, &[CAP_VIDEO]),
         _ => true,
     }
 }
 
-#[cfg(unix)]
 fn make_welcome(daemon: &Daemon) -> Welcome {
     let peer_id = daemon
         .client
@@ -707,7 +790,7 @@ fn make_welcome(daemon: &Daemon) -> Welcome {
         daemon.client.identity().public_key_hex(),
         peer_id,
         daemon.data_dir.display().to_string(),
-        daemon.socket.display().to_string(),
+        daemon.endpoint.clone(),
     );
     // Build the advertised names from the running daemon rather than the
     // compile-time constant, so a capability the build does not serve is not

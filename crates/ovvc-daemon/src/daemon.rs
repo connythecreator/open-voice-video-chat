@@ -9,40 +9,65 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use ovvc_audio::{
     AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
-    BackendKind, EngineConfig, HubMixer, ListenerFrame,
+    BackendKind, EngineConfig, HubMixer, ListenerFrame, ListenerOutcome, SendOutcome,
 };
 use ovvc_client::{Client, ClientError, ClientEvent, Invite, NetworkOptions};
-use ovvc_control::{ControlFrame, ControlKind, Priority, SessionId, VoiceSnapshot, now_ms};
+use ovvc_control::{
+    ControlFrame, ControlKind, Priority, SessionId, VoiceChange, VoiceSnapshot, now_ms,
+};
 use ovvc_core::model::now_unix;
 use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, Diagnostic, ErrorClass, EventKind, GuildId, GuildPolicy,
     SearchHit as CoreSearchHit, has_mention_syntax,
 };
+use ovvc_crypto::StreamSealer;
 use ovvc_crypto::{CryptoError, KeyTopology, MediaKeyring};
-use ovvc_media::CallTopology;
 use ovvc_ipc::{
-    ChannelTreeDto, ConnectionStateDto, DAEMON_CAPABILITIES, DaemonCapabilities, DaemonEvent,
-    DaemonStatusDto, IpcError, NetworkOptionsDto, NotificationSettings, Op, PeerSnapshot,
-    PolicyView, Reply, VoiceAudioStats,
+    AudioDeviceDto, ChannelTreeDto, ConnectionStateDto, DAEMON_CAPABILITIES, DaemonCapabilities,
+    DaemonEvent, DaemonStatusDto, Endpoint, IpcError, NatProfileDto, NetworkOptionsDto,
+    NotificationSettings, Op, PeerSnapshot, PolicyView, Reply, VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_media::call::CallId;
-use ovvc_rtc::{RtcEvent, RtcManager, RtcSignal, RtcStats};
+use ovvc_media::rtp::{FrameMeta, FrameSource};
+use ovvc_media::{CallTopology, MediaKind, MediaPacket, VideoReassembler};
+use ovvc_rtc::nat_punch::punch_nonce;
+use ovvc_rtc::udp_media::{
+    DEFAULT_AUDIO_MTU, DEFAULT_VIDEO_MTU, OutgoingFrame, Punch, UdpMediaConfig, UdpMediaEvent,
+    primary_ipv4, spawn as spawn_udp_media,
+};
+use ovvc_rtc::{
+    RtcEvent, RtcManager, RtcSignal, RtcStats,
+    video_e2ee::{VideoFrameMeta, VideoSource},
+};
+
+use crate::udp_call::{
+    UdpCall, UdpFrameEvent, UdpPeer, audio_label, audio_ssrc, stream_label, stream_ssrc,
+};
+use ovvc_video::{FfmpegSettings, ScreenSettings};
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::audio_devices::{self, AudioDevices};
 use crate::capacity::{CapacitySampler, FailureCounter, SampleInput, TransportSample};
 use crate::control_hub::{ControlHub, HubOutcome};
 use crate::daemon_log::DaemonLog;
 use crate::network_state::{self, SavedNetwork};
 use crate::notifications::{NotificationFilter, notification_reason};
 use crate::settings;
+use crate::video::{VideoEventEnvelope, VideoServiceConfig, VideoServiceEvent};
 
 /// How many events a slow frontend may fall behind before it sees a lag
 /// notification. Events are best-effort by design: a frontend that needs an
 /// exact history reloads it from storage.
 const EVENT_CAPACITY: usize = 512;
+
+/// How many encoded video frames a frontend may fall behind before the oldest
+/// is dropped. Video has its own broadcast so a 4 MiB frame cannot push chat,
+/// control or voice events out of the shared ring or pin gigabytes of them.
+const VIDEO_FRAME_RING_CAPACITY: usize = 8;
 
 /// How many RTC events one call or the shared pump may buffer.
 ///
@@ -50,6 +75,13 @@ const EVENT_CAPACITY: usize = 512;
 /// manager when this fills. A capacity well above the audio jitter buffer
 /// keeps a normal burst intact without letting a flooding peer grow memory.
 const RTC_EVENT_CAPACITY: usize = 256;
+
+/// How many encoded video units may wait for the daemon's video pump.
+///
+/// The capture thread blocks when this fills, which backpressures the encoder
+/// instead of letting a slow network path grow memory. The screen source still
+/// drops frames in its own two-frame capture queue.
+const VIDEO_EVENT_CAPACITY: usize = 64;
 
 /// How far ahead of an aligned local keyring a received `VoiceKey` epoch may
 /// be.
@@ -86,6 +118,18 @@ const KEY_REPUBLISH_INTERVAL_MS: u64 = 3_000;
 /// backend, so this is only a bound on a device that hangs. A timeout is
 /// reported to the joiner instead of leaving a silent call.
 const START_AUDIO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Packets the jitter buffer collects before playout starts.
+///
+/// Three frames cover ordinary network jitter while keeping the added latency
+/// to about three frame periods. Every audio path shares this value.
+const DEFAULT_JITTER_DEPTH: usize = 3;
+
+/// How long a daemon waits for an audio service thread to close its device.
+const STOP_AUDIO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a daemon that stopped being the media hub ranks behind its peers.
+const HUB_COOLDOWN_MS: u64 = 30_000;
 
 /// How long one call must wait between automatic resync announcements.
 ///
@@ -153,11 +197,32 @@ fn push_unique(list: &mut Vec<String>, value: String) {
 /// One running audio service and the last counters it reported.
 struct AudioCall {
     handle: AudioHandle,
+    /// The service thread, joined on stop so a slow device close finishes
+    /// instead of being abandoned mid-teardown.
+    thread: Option<std::thread::JoinHandle<()>>,
     /// Distinguishes this service from a replacement on the same call key, so
     /// a late `Stopped` or `Error` from the old thread cannot retire the new
     /// one.
     generation: u64,
     last_stats: Option<VoiceAudioStats>,
+}
+
+/// One running video capture service and the source it is running.
+struct VideoCall {
+    handle: crate::video::VideoHandle,
+    /// The capture thread, joined on stop.
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Matches the audio rule: a late event from a replaced service must not
+    /// retire the service that replaced it.
+    generation: u64,
+    source: ovvc_ipc::VideoSourceKind,
+}
+
+/// The fragment ids and sequence number for one call's outgoing video.
+#[derive(Debug, Default)]
+struct VideoCounters {
+    frame_id: u32,
+    seq: u16,
 }
 
 /// One running WebRTC transport and the last peer snapshot sampled from it.
@@ -221,6 +286,30 @@ struct HubCallState {
     /// listener is a separate downlink, so a shared counter would look like a
     /// reordered stream.
     seq: HashMap<AuthorId, u16>,
+    /// Listeners already refused for capacity, so the media tick logs once per
+    /// author rather than fifty times a second.
+    refused: HashSet<AuthorId>,
+}
+
+/// Whether this daemon has recently served as a star hub.
+///
+/// The election gives a peer a short cooldown after it stops serving so the
+/// role does not immediately churn back to the same overloaded machine.
+#[derive(Debug, Default)]
+struct HubDuty {
+    serving: bool,
+    stopped_at_ms: Option<u64>,
+}
+
+/// Where a media frame came from, which decides the non-hub path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaDirection {
+    /// The local capture service produced a packet for the network.
+    Outgoing,
+    /// A decrypted packet arrived over the libp2p transport.
+    IncomingLibp2p,
+    /// A decrypted RTP payload arrived over WebRTC.
+    IncomingRtc,
 }
 
 /// What a received `VoiceKey` epoch should do to the local keyring.
@@ -315,9 +404,14 @@ pub struct Daemon {
     /// The layered configuration this process started with.
     pub config: Arc<ovvc_config::Config>,
     pub data_dir: PathBuf,
-    pub socket: PathBuf,
+    /// The transport frontends attach to. Its `Display` form is the status
+    /// line's socket/pipe label.
+    pub endpoint: Endpoint,
     pub started_at: u64,
     pub events: broadcast::Sender<DaemonEvent>,
+    /// Encoded video frames, separate from the control event ring because they
+    /// are large and only a frontend with `CAP_VIDEO` consumes them.
+    video_frames: broadcast::Sender<DaemonEvent>,
     /// Audio service events, consumed by the audio pump.
     audio_events: broadcast::Sender<AudioEventEnvelope>,
     /// Audio services keyed by the call they carry.
@@ -325,17 +419,43 @@ pub struct Daemon {
     /// Next audio service generation, so events can be matched to the thread
     /// that produced them.
     audio_generation: AtomicU64,
+    /// The device names the daemon opens, chosen at runtime and persisted
+    /// beside the store. This overrides the configuration file's device
+    /// fields; the file itself is never rewritten.
+    audio_devices: Mutex<AudioDevices>,
     /// WebRTC transports keyed by the call they carry. Empty unless
     /// `media.transport` is `"webrtc"`.
     rtc: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), RtcCall>>,
     /// Next WebRTC generation, matching the audio service rule above.
     rtc_generation: AtomicU64,
+    /// Video capture services keyed by the call they serve.
+    video: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), VideoCall>>,
+    /// Next video service generation, matching the audio rule.
+    video_generation: AtomicU64,
+    /// Serialises start and stop, so two concurrent IPC requests cannot each
+    /// observe no service and then both insert one.
+    video_control: tokio::sync::Mutex<()>,
+    /// Video service events, drained by the video pump.
+    video_events: mpsc::Sender<VideoEventEnvelope>,
+    video_event_rx: tokio::sync::Mutex<Option<mpsc::Receiver<VideoEventEnvelope>>>,
+    /// UDP media peers keyed by the call they serve.
+    udp: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), UdpCall>>,
+    /// Completed UDP frames, drained by the UDP pump.
+    udp_frames: mpsc::Sender<UdpFrameEvent>,
+    udp_frame_rx: tokio::sync::Mutex<Option<mpsc::Receiver<UdpFrameEvent>>>,
+    /// Incoming fragment reassembly per call.
+    video_reassembly: Mutex<HashMap<(GuildId, ChannelId), VideoReassembler>>,
+    /// Outgoing fragment ids and sequence numbers per call.
+    video_counters: Mutex<HashMap<(GuildId, ChannelId), VideoCounters>>,
     /// Media keyrings keyed by the call they belong to. Voice media is always
     /// encrypted, so a call without an entry has no usable media path.
     crypto: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), CallCrypto>>,
     /// Hub mixers for star calls this daemon is currently serving. Empty for a
     /// leaf, a mesh call or a direct pair.
     hub_mix: Mutex<HashMap<(GuildId, ChannelId), HubCallState>>,
+    /// When this daemon last stopped serving as a star hub, for the election
+    /// cooldown.
+    hub_duty: Mutex<HubDuty>,
     /// The measured capacity advertised in the election. Replaced every
     /// control tick, never left as the constant placeholder.
     capacity: Mutex<CapacitySampler>,
@@ -343,6 +463,9 @@ pub struct Daemon {
     /// between ticks into `Priority::recent_failures`, so a hub that keeps
     /// failing to decode or send loses its role.
     media_failures: FailureCounter,
+    /// Synthetic tone the null backend should emit, supplied once at the
+    /// process boundary. `None` is a silent null device.
+    audio_test_tone_hz: Option<f32>,
     /// Raw libp2p media bytes, for the bandwidth sample on the transport that
     /// does not expose socket counters. WebRTC uses its own RTP counters.
     media_bytes_sent: AtomicU64,
@@ -379,33 +502,52 @@ impl Daemon {
         client: Arc<Client>,
         config: Arc<ovvc_config::Config>,
         data_dir: PathBuf,
-        socket: PathBuf,
+        endpoint: Endpoint,
         shutdown: watch::Sender<bool>,
+        audio_test_tone_hz: Option<f32>,
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (video_frames, _) = broadcast::channel(VIDEO_FRAME_RING_CAPACITY);
         let (audio_events, _) = broadcast::channel(EVENT_CAPACITY);
         let (rtc_events, rtc_event_rx) = mpsc::channel(RTC_EVENT_CAPACITY);
+        let (video_events, video_event_rx) = mpsc::channel(VIDEO_EVENT_CAPACITY);
+        let (udp_frames, udp_frame_rx) = mpsc::channel(VIDEO_EVENT_CAPACITY);
         let control =
             ControlHub::with_media_policy(client.identity().clone(), config.policy.media.clone());
         let settings = Arc::new(Mutex::new(settings::load(&data_dir)));
         let saved_network = Mutex::new(network_state::load(&data_dir));
+        let audio_devices = Mutex::new(audio_devices::load(&data_dir));
         let log = DaemonLog::new(&data_dir, env!("CARGO_PKG_VERSION"), std::process::id());
         Self {
             client,
             config,
             data_dir,
-            socket,
+            endpoint,
             started_at: now_unix(),
             events,
+            video_frames,
             audio_events,
             audio: tokio::sync::Mutex::new(HashMap::new()),
             audio_generation: AtomicU64::new(0),
+            audio_devices,
             rtc: tokio::sync::Mutex::new(HashMap::new()),
             rtc_generation: AtomicU64::new(0),
+            video: tokio::sync::Mutex::new(HashMap::new()),
+            video_generation: AtomicU64::new(0),
+            video_control: tokio::sync::Mutex::new(()),
+            video_events,
+            video_event_rx: tokio::sync::Mutex::new(Some(video_event_rx)),
+            udp: tokio::sync::Mutex::new(HashMap::new()),
+            udp_frames,
+            udp_frame_rx: tokio::sync::Mutex::new(Some(udp_frame_rx)),
+            video_reassembly: Mutex::new(HashMap::new()),
+            video_counters: Mutex::new(HashMap::new()),
             crypto: tokio::sync::Mutex::new(HashMap::new()),
             hub_mix: Mutex::new(HashMap::new()),
+            hub_duty: Mutex::new(HubDuty::default()),
             capacity: Mutex::new(CapacitySampler::new()),
             media_failures: FailureCounter::default(),
+            audio_test_tone_hz,
             media_bytes_sent: AtomicU64::new(0),
             media_bytes_received: AtomicU64::new(0),
             rtc_events,
@@ -615,19 +757,13 @@ impl Daemon {
                     .is_some_and(|guild_id| guilds.iter().any(|guild| guild.id == guild_id))
             });
             if online_by_default {
+                let options = online_network_options(&self.config);
                 for guild in &guilds {
                     if !saved
                         .iter()
                         .any(|entry| entry.guild_id == guild.id.to_hex())
                     {
-                        saved.push(SavedNetwork::new(
-                            guild.id,
-                            true,
-                            &NetworkOptionsDto {
-                                listen: vec!["/ip4/0.0.0.0/tcp/0".to_string()],
-                                ..NetworkOptionsDto::default()
-                            },
-                        ));
+                        saved.push(SavedNetwork::new(guild.id, true, &options));
                     }
                 }
             }
@@ -797,11 +933,182 @@ impl Daemon {
         self.events.subscribe()
     }
 
+    /// Subscribe to encoded video frames, which have their own ring.
+    pub fn subscribe_video(&self) -> broadcast::Receiver<DaemonEvent> {
+        self.video_frames.subscribe()
+    }
+
     // --- call audio ------------------------------------------------------
 
     /// Subscribe to the audio services' media, speaking and stats events.
     pub fn subscribe_audio(&self) -> broadcast::Receiver<AudioEventEnvelope> {
         self.audio_events.subscribe()
+    }
+}
+
+/// The codec, jitter and pipeline settings every audio path for a call shares.
+///
+/// The mesh engine, the RTC manager and the star hub mixer are all built from
+/// these values, so a hub's per-listener encoders match the leaves' decoders.
+/// An unknown profile is an error rather than a silent bitrate fallback; the
+/// configuration layer validates the name too, so this only fires for a config
+/// assembled in code.
+/// The network options the daemon uses when it brings a guild online.
+///
+/// A configured listen address is used as written, so an invite can name a
+/// stable endpoint. With no configured address the node binds an ephemeral
+/// wildcard port, which is what a desktop wants by default.
+fn online_network_options(config: &ovvc_config::Config) -> NetworkOptionsDto {
+    let network = &config.daemon.network;
+    NetworkOptionsDto {
+        listen: if network.listen.is_empty() {
+            vec!["/ip4/0.0.0.0/tcp/0".to_string()]
+        } else {
+            network.listen.clone()
+        },
+        relay: network.relay.clone(),
+        upnp: network.upnp,
+        natpmp: network.natpmp,
+        stun_servers: network.stun_servers.clone(),
+        ..NetworkOptionsDto::default()
+    }
+}
+
+/// Map the measured NAT into the frontend-facing strings.
+fn nat_profile_dto(profile: ovvc_net::NatProfile) -> NatProfileDto {
+    use ovvc_net::{AllocationFunction, MappingBehavior};
+    NatProfileDto {
+        mapping: match profile.mapping {
+            MappingBehavior::EndpointIndependent => "endpoint-independent",
+            MappingBehavior::AddressDependent => "address-dependent",
+            MappingBehavior::AddressAndPortDependent => "address-and-port-dependent",
+            MappingBehavior::Unknown => "unknown",
+        }
+        .to_string(),
+        allocation: match profile.allocation {
+            AllocationFunction::Fixed => "fixed",
+            AllocationFunction::Incremental { .. } => "incremental",
+            AllocationFunction::Parity { .. } => "parity",
+            AllocationFunction::Random => "random",
+            AllocationFunction::Unknown => "unknown",
+        }
+        .to_string(),
+        observations: profile.observations,
+    }
+}
+
+fn engine_config(config: &ovvc_config::Config) -> Result<EngineConfig, String> {
+    let settings = &config.audio;
+    let profile = ovvc_media::VoiceProfile::from_name(&settings.profile)
+        .ok_or_else(|| format!("unknown voice profile {:?}", settings.profile))?;
+    let pipelines = match &settings.pipeline {
+        Some(path) => ovvc_audio::pipeline_config::load(path).map_err(|error| {
+            format!(
+                "could not load the audio pipeline from {}: {error}",
+                path.display()
+            )
+        })?,
+        None => ovvc_audio::default_pipelines(),
+    };
+    Ok(EngineConfig {
+        sample_rate: settings.sample_rate,
+        frame_ms: settings.frame_ms,
+        channels: 1,
+        bitrate_kbps: profile.bitrate_kbps(),
+        jitter_depth: DEFAULT_JITTER_DEPTH,
+        capture_pipeline: pipelines.capture,
+        playback_pipeline: pipelines.playback,
+        capture_device: settings.capture_device.clone(),
+        playback_device: settings.playback_device.clone(),
+    })
+}
+
+/// Map one backend device into the picker shape the wire protocol carries.
+fn audio_device_dto(device: ovvc_audio::AudioDevice) -> AudioDeviceDto {
+    let (input, output) = match device.direction {
+        ovvc_audio::DeviceDirection::Input => (true, false),
+        ovvc_audio::DeviceDirection::Output => (false, true),
+        ovvc_audio::DeviceDirection::Both => (true, true),
+    };
+    AudioDeviceDto {
+        name: device.name,
+        description: device.description,
+        input,
+        output,
+    }
+}
+
+impl Daemon {
+    /// Start every per-call resource in the one order the daemon uses.
+    ///
+    /// Creates and publishes the media key, starts the audio service with the
+    /// join gates already applied, then reconciles the WebRTC transport. Any
+    /// failure rolls back what this call started and returns the reason, so a
+    /// join never leaves a half-open call behind. A new per-call resource
+    /// belongs in this pair, not at each call site.
+    async fn start_call(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    ) -> Result<(), String> {
+        // A call whose key this daemon could not publish would encrypt for
+        // peers that never receive the key, so refuse rather than start
+        // silent audio.
+        match self.refresh_call_keys(guild_id, channel_id, true).await {
+            Ok(true) => {}
+            Ok(false) => {
+                self.stop_call(guild_id, channel_id).await;
+                return Err("the call has no published media key".to_string());
+            }
+            Err(error) => {
+                self.stop_call(guild_id, channel_id).await;
+                return Err(error);
+            }
+        }
+        if let Err(error) = self
+            .start_audio(guild_id, channel_id, muted, deafened, push_to_talk)
+            .await
+        {
+            self.stop_call(guild_id, channel_id).await;
+            return Err(error);
+        }
+        // The roster join already carries these flags, but the audio engine
+        // starts with them off. Apply them to the new service (or an existing
+        // one, since start_audio is idempotent) so a member who was muted,
+        // deafened or on push-to-talk before this call does not transmit or
+        // play until they change it.
+        self.set_audio_state(guild_id, channel_id, muted, deafened, push_to_talk)
+            .await;
+        self.reconcile_rtc(guild_id, channel_id).await;
+        Ok(())
+    }
+
+    /// Close every transport and drop the keys for one call.
+    async fn stop_call(&self, guild_id: GuildId, channel_id: ChannelId) {
+        self.stop_video(guild_id, channel_id).await;
+        self.stop_audio(guild_id, channel_id).await;
+        self.stop_rtc(guild_id, channel_id).await;
+        self.stop_udp_call(guild_id, channel_id).await;
+        self.drop_call_crypto(guild_id, channel_id).await;
+    }
+
+    /// Close every call in a guild, for leaving and disconnect.
+    async fn stop_guild_calls(&self, guild_id: GuildId) {
+        self.stop_video_guild(guild_id).await;
+        self.stop_audio_guild(guild_id).await;
+        self.stop_rtc_guild(guild_id).await;
+        self.drop_guild_crypto(guild_id).await;
+    }
+
+    /// Close every call, for daemon shutdown.
+    pub async fn stop_all_calls(&self) {
+        self.stop_all_video().await;
+        self.stop_all_audio().await;
+        self.stop_all_rtc().await;
+        self.clear_all_crypto().await;
     }
 
     /// Start the audio service for a call, idempotently.
@@ -812,35 +1119,6 @@ impl Daemon {
     /// open is reported to the joiner in the `VoiceJoin` reply rather than
     /// only on the event stream. The central pump still turns the service's
     /// events into network traffic and frontend events.
-    /// The codec, jitter and pipeline settings every audio path for a call
-    /// shares. The engine and the hub mixer are built from the same values, so
-    /// the hub's per-listener encoders match the leaves' decoders.
-    fn audio_engine_config(&self) -> Result<EngineConfig, String> {
-        let settings = &self.config.audio;
-        let bitrate_kbps = ovvc_media::VoiceProfile::from_name(&settings.profile)
-            .map(ovvc_media::VoiceProfile::bitrate_kbps)
-            .unwrap_or(16);
-        let mut engine = EngineConfig {
-            sample_rate: settings.sample_rate,
-            frame_ms: settings.frame_ms,
-            bitrate_kbps,
-            jitter_depth: 3,
-            ..EngineConfig::default()
-        };
-        let pipelines = match &settings.pipeline {
-            Some(path) => ovvc_audio::pipeline_config::load(path).map_err(|error| {
-                format!(
-                    "could not load the audio pipeline from {}: {error}",
-                    path.display()
-                )
-            })?,
-            None => ovvc_audio::default_pipelines(),
-        };
-        engine.capture_pipeline = pipelines.capture;
-        engine.playback_pipeline = pipelines.playback;
-        Ok(engine)
-    }
-
     pub async fn start_audio(
         &self,
         guild_id: GuildId,
@@ -859,7 +1137,7 @@ impl Daemon {
             return Ok(());
         }
 
-        let engine = match self.audio_engine_config() {
+        let mut engine = match engine_config(&self.config) {
             Ok(engine) => engine,
             Err(message) => {
                 self.report(
@@ -871,6 +1149,16 @@ impl Daemon {
                 return Err(message);
             }
         };
+        // A device chosen in a picker outranks the configuration file for this
+        // process. The file is the fallback and is never rewritten here.
+        {
+            let devices = self
+                .audio_devices
+                .lock()
+                .expect("audio devices mutex poisoned");
+            engine.capture_device = devices.capture.clone();
+            engine.playback_device = devices.playback.clone();
+        }
 
         let settings = &self.config.audio;
         let backend = BackendKind::parse(&settings.backend).unwrap_or_default();
@@ -894,6 +1182,9 @@ impl Daemon {
             local_author: self.client.author_id(),
             engine,
             backend,
+            test_tone_hz: self
+                .audio_test_tone_hz
+                .filter(|hz| hz.is_finite() && *hz > 0.0),
             muted,
             deafened,
             push_to_talk,
@@ -902,7 +1193,7 @@ impl Daemon {
         };
         // Subscribe before spawning so the first sample cannot be missed.
         let mut events = self.audio_events.subscribe();
-        let (handle, _thread) = match ovvc_audio::spawn(config) {
+        let (handle, thread) = match ovvc_audio::spawn(config) {
             Ok(pair) => pair,
             Err(error) => {
                 let message = format!("could not start call audio: {error}");
@@ -919,6 +1210,7 @@ impl Daemon {
             key,
             AudioCall {
                 handle,
+                thread: Some(thread),
                 generation,
                 last_stats: None,
             },
@@ -964,11 +1256,601 @@ impl Daemon {
     }
 
     /// Stop the audio service for a call, if one is running.
+    ///
+    /// The service is sent `Stop` and its thread is joined with a bounded
+    /// wait, so a device that takes a moment to close finishes instead of
+    /// being abandoned, while a hung device cannot stall shutdown forever.
     pub async fn stop_audio(&self, guild_id: GuildId, channel_id: ChannelId) {
         let call = self.audio.lock().await.remove(&(guild_id, channel_id));
-        if let Some(call) = call {
-            let _ = call.handle.send(AudioCommand::Stop);
+        let Some(call) = call else {
+            return;
+        };
+        let _ = call.handle.send(AudioCommand::Stop);
+        drop(call.handle);
+        let Some(thread) = call.thread else {
+            return;
+        };
+        let joined = tokio::time::timeout(
+            STOP_AUDIO_TIMEOUT,
+            tokio::task::spawn_blocking(move || thread.join()),
+        )
+        .await;
+        match joined {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(_))) => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "audio service",
+                "the audio service thread panicked while closing",
+            ),
+            Ok(Err(error)) => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "audio service",
+                format!("could not join the audio service thread: {error}"),
+            ),
+            Err(_) => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "audio service",
+                format!(
+                    "the audio service did not close its device within {}s",
+                    STOP_AUDIO_TIMEOUT.as_secs()
+                ),
+            ),
         }
+    }
+
+    /// Start camera or screen capture for a call, replacing any existing
+    /// service on the same call.
+    pub async fn start_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+    ) -> Result<(), String> {
+        let _control = self.video_control.lock().await;
+        let local = self.client.author_id();
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return Err("not in a voice call".to_string());
+        };
+        if !call.members.iter().any(|member| member.author == local) {
+            return Err("not in a voice call".to_string());
+        }
+        if source == VideoSourceKind::Camera && !cfg!(all(target_os = "linux", feature = "v4l2")) {
+            return Err(
+                "this daemon build has no camera backend; rebuild with --features v4l2".to_string(),
+            );
+        }
+        self.stop_video_locked(guild_id, channel_id).await;
+        let generation = self.video_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let screen = ScreenSettings::default();
+        let keyframe_interval = match source {
+            VideoSourceKind::Screen => u64::from(screen.frame_rate_num.max(1)) * 2,
+            VideoSourceKind::Camera => 60,
+        };
+        let config = VideoServiceConfig {
+            guild_id,
+            channel_id,
+            source,
+            camera_index: 0,
+            screen,
+            keyframe_interval,
+            encoder: FfmpegSettings {
+                keyframe_interval,
+                ..FfmpegSettings::default()
+            },
+            generation,
+        };
+        let (handle, thread) = crate::video::spawn(config, self.video_events.clone())?;
+        self.video.lock().await.insert(
+            (guild_id, channel_id),
+            VideoCall {
+                handle,
+                thread: Some(thread),
+                generation,
+                source,
+            },
+        );
+        // The roster flag is published when the source has actually opened
+        // (`Started`), not when the thread is spawned. A camera that is busy or
+        // a portal the user cancels must not leave the call claiming video.
+        Ok(())
+    }
+
+    /// Stop the video capture for a call, if one is running.
+    pub async fn stop_video(&self, guild_id: GuildId, channel_id: ChannelId) {
+        let _control = self.video_control.lock().await;
+        self.stop_video_locked(guild_id, channel_id).await;
+    }
+
+    /// The stop body, under the start/stop lock held by the caller.
+    async fn stop_video_locked(&self, guild_id: GuildId, channel_id: ChannelId) {
+        // A call can end without this daemon ever capturing, but its receive
+        // reassembler may still hold partial frames from a peer.
+        if let Ok(mut frames) = self.video_reassembly.lock() {
+            frames.remove(&(guild_id, channel_id));
+        }
+        if let Ok(mut counters) = self.video_counters.lock() {
+            counters.remove(&(guild_id, channel_id));
+        }
+        let call = self.video.lock().await.remove(&(guild_id, channel_id));
+        let Some(call) = call else {
+            return;
+        };
+        call.handle.stop();
+        let source = call.source;
+        if let Some(thread) = call.thread {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || thread.join()),
+            )
+            .await;
+        }
+        self.publish_video_flag(guild_id, channel_id, source, false)
+            .await;
+    }
+
+    /// Stop every video capture in a guild, including receive-only calls that
+    /// never started a local service.
+    pub async fn stop_video_guild(&self, guild_id: GuildId) {
+        let mut keys: HashSet<(GuildId, ChannelId)> = self
+            .video
+            .lock()
+            .await
+            .keys()
+            .filter(|(guild, _)| *guild == guild_id)
+            .copied()
+            .collect();
+        if let Ok(frames) = self.video_reassembly.lock() {
+            keys.extend(
+                frames
+                    .keys()
+                    .filter(|(guild, _)| *guild == guild_id)
+                    .copied(),
+            );
+        }
+        if let Ok(counters) = self.video_counters.lock() {
+            keys.extend(
+                counters
+                    .keys()
+                    .filter(|(guild, _)| *guild == guild_id)
+                    .copied(),
+            );
+        }
+        for (guild_id, channel_id) in keys {
+            self.stop_video(guild_id, channel_id).await;
+        }
+    }
+
+    /// Stop every video capture and forget every receive buffer, for shutdown.
+    pub async fn stop_all_video(&self) {
+        let mut keys: HashSet<(GuildId, ChannelId)> =
+            self.video.lock().await.keys().copied().collect();
+        if let Ok(frames) = self.video_reassembly.lock() {
+            keys.extend(frames.keys().copied());
+        }
+        if let Ok(counters) = self.video_counters.lock() {
+            keys.extend(counters.keys().copied());
+        }
+        for (guild_id, channel_id) in keys {
+            self.stop_video(guild_id, channel_id).await;
+        }
+    }
+
+    /// Hand the video event receiver to the pump. Called once at startup.
+    pub async fn take_video_events(&self) -> Option<mpsc::Receiver<VideoEventEnvelope>> {
+        self.video_event_rx.lock().await.take()
+    }
+
+    /// Apply one service event. A late event from a replaced service is
+    /// ignored by generation, the same rule the audio and RTC pumps use.
+    pub async fn handle_video_event(&self, envelope: VideoEventEnvelope) {
+        let key = (envelope.guild_id, envelope.channel_id);
+        let (generation, source) = {
+            let video = self.video.lock().await;
+            let Some(call) = video.get(&key) else {
+                return;
+            };
+            (call.generation, call.source)
+        };
+        if generation != envelope.generation {
+            return;
+        }
+        match envelope.event {
+            VideoServiceEvent::Started {
+                width,
+                height,
+                frame_rate_num,
+                frame_rate_den,
+                backend,
+            } => {
+                self.log_only(
+                    ErrorClass::Operational,
+                    Some(envelope.guild_id),
+                    "video capture",
+                    format!(
+                        "{source:?} started at {width}x{height} {frame_rate_num}/{frame_rate_den} using {backend}"
+                    ),
+                );
+                self.publish_video_flag(envelope.guild_id, envelope.channel_id, source, true)
+                    .await;
+            }
+            VideoServiceEvent::Unit {
+                timestamp_ms,
+                width,
+                height,
+                keyframe,
+                payload,
+            } => {
+                self.broadcast_local_video(
+                    envelope.guild_id,
+                    envelope.channel_id,
+                    source,
+                    timestamp_ms,
+                    width,
+                    height,
+                    keyframe,
+                    payload,
+                )
+                .await;
+            }
+            VideoServiceEvent::Stats { latency_ms } => {
+                // Keep audio in step with the encoder: a video frame reaches
+                // the picture only after this much encoding and queueing, so
+                // playing audio immediately would run it ahead.
+                self.set_audio_playback_delay(envelope.guild_id, envelope.channel_id, latency_ms)
+                    .await;
+            }
+            VideoServiceEvent::Error(error) => {
+                self.report(
+                    ErrorClass::Operational,
+                    Some(envelope.guild_id),
+                    "video capture",
+                    format!("{source:?} stopped: {error}"),
+                );
+                // Only remove the service this event belongs to. A replacement
+                // may have been inserted while the error was in flight.
+                let removed = {
+                    let mut video = self.video.lock().await;
+                    if video
+                        .get(&key)
+                        .is_some_and(|call| call.generation == envelope.generation)
+                    {
+                        video.remove(&key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if removed {
+                    self.publish_video_flag(envelope.guild_id, envelope.channel_id, source, false)
+                        .await;
+                    self.set_audio_playback_delay(envelope.guild_id, envelope.channel_id, 0)
+                        .await;
+                }
+            }
+            VideoServiceEvent::Stopped => {
+                let removed = {
+                    let mut video = self.video.lock().await;
+                    if video
+                        .get(&key)
+                        .is_some_and(|call| call.generation == envelope.generation)
+                    {
+                        video.remove(&key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if removed {
+                    self.publish_video_flag(envelope.guild_id, envelope.channel_id, source, false)
+                        .await;
+                    self.set_audio_playback_delay(envelope.guild_id, envelope.channel_id, 0)
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Apply the video encoder's latency to the call's audio playback.
+    ///
+    /// A video frame reaches the picture only after encoding and queueing, so
+    /// the decoded audio must be held back by the same amount to stay in step.
+    /// Zero restores immediate playback when no local camera or share runs.
+    async fn set_audio_playback_delay(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        millis: u64,
+    ) {
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::SetPlaybackDelay { millis });
+        }
+    }
+
+    /// Fragment one local access unit, show it locally and send it to the
+    /// call's media neighbours.
+    #[allow(clippy::too_many_arguments)]
+    async fn broadcast_local_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: Vec<u8>,
+    ) {
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return;
+        };
+        let local = self.client.author_id();
+        if self.udp_enabled() {
+            self.send_udp_video(
+                guild_id,
+                channel_id,
+                local,
+                source,
+                timestamp_ms,
+                width,
+                height,
+                keyframe,
+                &payload,
+            )
+            .await;
+            self.emit_video_frame(
+                guild_id,
+                channel_id,
+                local,
+                source,
+                timestamp_ms,
+                width,
+                height,
+                keyframe,
+                payload,
+            );
+            return;
+        }
+        if self.rtc_enabled() {
+            // The WebRTC path carries video as whole sealed access units with
+            // their metadata; the libp2p fragment path below is the fallback.
+            self.send_rtc_video(
+                guild_id,
+                channel_id,
+                &call,
+                local,
+                source,
+                timestamp_ms,
+                width,
+                height,
+                keyframe,
+                &payload,
+            )
+            .await;
+            self.emit_video_frame(
+                guild_id,
+                channel_id,
+                local,
+                source,
+                timestamp_ms,
+                width,
+                height,
+                keyframe,
+                payload,
+            );
+            return;
+        }
+        let kind = match source {
+            VideoSourceKind::Camera => MediaKind::Video,
+            VideoSourceKind::Screen => MediaKind::Screen,
+        };
+        let (Ok(width16), Ok(height16)) = (u16::try_from(width), u16::try_from(height)) else {
+            self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "video capture",
+                format!("frame dimensions {width}x{height} do not fit the wire header"),
+            );
+            return;
+        };
+        let (frame_id, mut seq) = {
+            let mut counters = match self.video_counters.lock() {
+                Ok(counters) => counters,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let counter = counters.entry((guild_id, channel_id)).or_default();
+            let frame_id = counter.frame_id;
+            counter.frame_id = counter.frame_id.wrapping_add(1);
+            (frame_id, counter.seq)
+        };
+        let fragments = match ovvc_media::fragment_video(
+            kind,
+            CallId::for_channel(channel_id),
+            local,
+            local,
+            frame_id,
+            timestamp_ms,
+            width16,
+            height16,
+            keyframe,
+            &payload,
+            &mut seq,
+        ) {
+            Ok(fragments) => fragments,
+            Err(error) => {
+                self.report(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "video capture",
+                    format!("could not fragment a frame: {error}"),
+                );
+                return;
+            }
+        };
+        if let Ok(mut counters) = self.video_counters.lock()
+            && let Some(counter) = counters.get_mut(&(guild_id, channel_id))
+        {
+            counter.seq = seq;
+        }
+        self.emit_video_frame(
+            guild_id,
+            channel_id,
+            local,
+            source,
+            timestamp_ms,
+            width,
+            height,
+            keyframe,
+            payload,
+        );
+        for fragment in fragments {
+            self.route_video_fragment(
+                guild_id,
+                channel_id,
+                fragment,
+                MediaDirection::Outgoing,
+                &call,
+            )
+            .await;
+        }
+    }
+
+    /// Reassemble incoming fragments for local display and forward fragments
+    /// when this daemon is the star hub.
+    async fn route_video_fragment(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: MediaPacket,
+        direction: MediaDirection,
+        call: &VoiceSnapshot,
+    ) {
+        let local = self.client.author_id();
+        let author = packet.author;
+        if matches!(
+            direction,
+            MediaDirection::IncomingLibp2p | MediaDirection::IncomingRtc
+        ) && let Some(unit) = self.push_video_fragment(guild_id, channel_id, &packet)
+        {
+            let source = if unit.kind == MediaKind::Screen {
+                VideoSourceKind::Screen
+            } else {
+                VideoSourceKind::Camera
+            };
+            self.emit_video_frame(
+                guild_id,
+                channel_id,
+                unit.author,
+                source,
+                unit.timestamp_ms,
+                unit.width,
+                unit.height,
+                unit.keyframe,
+                unit.payload,
+            );
+        }
+        match direction {
+            MediaDirection::Outgoing => {
+                self.forward_media(guild_id, channel_id, packet, call, None)
+                    .await;
+            }
+            MediaDirection::IncomingLibp2p | MediaDirection::IncomingRtc
+                if local_is_hub(call, local) =>
+            {
+                // The transport authenticates the sender of a sealed packet, so
+                // the hub must send a forwarded fragment as itself. The
+                // fragment header keeps the original author for display.
+                let mut forwarded = packet;
+                forwarded.author = local;
+                self.forward_media(guild_id, channel_id, forwarded, call, Some(author))
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
+    fn push_video_fragment(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: &MediaPacket,
+    ) -> Option<ovvc_media::VideoUnit> {
+        let mut frames = match self.video_reassembly.lock() {
+            Ok(frames) => frames,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let reassembler = frames.entry((guild_id, channel_id)).or_default();
+        match reassembler.push(packet, Instant::now()) {
+            Ok(unit) => unit,
+            Err(_) => {
+                // A malformed fragment is a media-path failure, not a reason to
+                // raise a per-packet frontend event.
+                self.media_failures.record();
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_video_frame(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        author: AuthorId,
+        source: VideoSourceKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: Vec<u8>,
+    ) {
+        let _ = self.video_frames.send(DaemonEvent::VideoFrame {
+            guild_id,
+            channel_id,
+            author,
+            source,
+            timestamp_ms,
+            width,
+            height,
+            keyframe,
+            payload,
+        });
+    }
+
+    /// Publish the local member's video/screen flag after a capture starts or
+    /// stops, so the roster and every frontend agree with the service.
+    async fn publish_video_flag(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+        enabled: bool,
+    ) {
+        let local = self.client.author_id();
+        let members = self.members(guild_id);
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            let snapshot = hub.voice_snapshot(guild_id, channel_id, &members, now_ms());
+            let Some(call) = voice_call(&snapshot, channel_id) else {
+                return;
+            };
+            let Some(member) = call.members.iter().find(|member| member.author == local) else {
+                return;
+            };
+            let mut state = member.state;
+            match source {
+                VideoSourceKind::Camera => state.video = enabled,
+                VideoSourceKind::Screen => state.screen_share = enabled,
+            }
+            match hub.set_voice_state(guild_id, channel_id, &members, state, now_ms()) {
+                Ok(outcome) => outcome,
+                Err(_) => return,
+            }
+        };
+        self.broadcast_outcome(outcome).await;
     }
 
     /// Stop every call running in a guild, for disconnect and leaving.
@@ -1018,6 +1900,8 @@ impl Daemon {
     ///
     /// A fresh keyring starts at epoch one; a join request forces one rotation
     /// so the first epoch published is tied to the roster the join produced.
+    /// A poisoned keyring lock or a refused rotation is an error: media must
+    /// not start on a key set this daemon cannot read or advance.
     async fn sync_call_crypto(
         &self,
         guild_id: GuildId,
@@ -1026,7 +1910,7 @@ impl Daemon {
         hub: Option<AuthorId>,
         announced_epoch: u32,
         force_rotate: bool,
-    ) -> Option<(Arc<RwLock<MediaKeyring>>, bool)> {
+    ) -> Result<(Arc<RwLock<MediaKeyring>>, bool), String> {
         let roster: BTreeSet<AuthorId> = roster.iter().copied().collect();
         let key = (guild_id, channel_id);
         let mut crypto = self.crypto.lock().await;
@@ -1034,7 +1918,9 @@ impl Daemon {
             let mut keyring =
                 MediaKeyring::generate(self.client.author_id(), CallId::for_channel(channel_id));
             if force_rotate {
-                keyring.rotate();
+                keyring
+                    .adopt_hub(hub, 2)
+                    .map_err(|error| format!("could not rotate the call key: {error}"))?;
             }
             let keyring = Arc::new(RwLock::new(keyring));
             crypto.insert(
@@ -1050,7 +1936,7 @@ impl Daemon {
                     errors: 0,
                 },
             );
-            return Some((keyring, true));
+            return Ok((keyring, true));
         };
         // A changed hub is a takeover: the pairwise key set changes from the
         // old hub's leaves to the new hub's leaves, so every old cipher must
@@ -1063,12 +1949,18 @@ impl Daemon {
             // A rotation clears every peer cipher; peers republish their keys
             // for the new epoch when they see ours. The new epoch is a fresh
             // roster term, so one remote advance is allowed again.
-            let mut keys = entry.keyring.write().ok()?;
+            let mut keys = entry
+                .keyring
+                .write()
+                .map_err(|_| "the call keyring lock is poisoned".to_string())?;
             if hub_changed || force_rotate {
                 let next = keys.epoch().max(announced_epoch).saturating_add(1).max(1);
-                keys.rotate_to(next).ok()?;
+                keys.adopt_hub(hub, next)
+                    .map_err(|error| format!("could not rotate the call key: {error}"))?;
             } else {
-                keys.rotate();
+                let next = keys.epoch().saturating_add(1).max(1);
+                keys.adopt_hub(hub, next)
+                    .map_err(|error| format!("could not rotate the call key: {error}"))?;
             }
             drop(keys);
             entry.roster = roster;
@@ -1077,7 +1969,7 @@ impl Daemon {
             entry.published = None;
             entry.advances_since_rotation = 0;
         }
-        Some((Arc::clone(&entry.keyring), changed))
+        Ok((Arc::clone(&entry.keyring), changed))
     }
 
     /// Publish the local media public key for the call's current epoch.
@@ -1106,7 +1998,7 @@ impl Daemon {
         };
         match outcome {
             Ok(outcome) => {
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 if let Some(entry) = self.crypto.lock().await.get_mut(&(guild_id, channel_id)) {
                     let still_current = match entry.keyring.read() {
                         Ok(keys) => keys.epoch() == epoch && keys.public_key() == public_key,
@@ -1140,12 +2032,17 @@ impl Daemon {
     /// A local join forces a rotation; a remote join or leave rotates because
     /// the roster changed. A call the local author is not in has no keyring at
     /// all, so a stale key cannot keep a dead transport usable.
+    ///
+    /// Returns whether the local key for the current epoch is published. A
+    /// call with no keyring, or a publish the hub did not accept, is `Ok(false)`
+    /// so a join can refuse to start silent audio. A keyring that cannot be
+    /// read or rotated is an `Err`.
     async fn refresh_call_keys(
         &self,
         guild_id: GuildId,
         channel_id: ChannelId,
         force_rotate: bool,
-    ) {
+    ) -> Result<bool, String> {
         let members = self.members(guild_id);
         let snapshot = {
             let mut hub = self.control.lock().await;
@@ -1154,7 +2051,7 @@ impl Daemon {
         let local_author = self.client.author_id();
         let Some(call) = voice_call(&snapshot, channel_id) else {
             self.drop_call_crypto(guild_id, channel_id).await;
-            return;
+            return Ok(false);
         };
         if !call
             .members
@@ -1162,10 +2059,10 @@ impl Daemon {
             .any(|member| member.author == local_author)
         {
             self.drop_call_crypto(guild_id, channel_id).await;
-            return;
+            return Ok(false);
         }
         let roster: Vec<AuthorId> = call.members.iter().map(|member| member.author).collect();
-        let Some((keyring, changed)) = self
+        let (keyring, changed) = self
             .sync_call_crypto(
                 guild_id,
                 channel_id,
@@ -1174,10 +2071,7 @@ impl Daemon {
                 call.key_epoch,
                 force_rotate,
             )
-            .await
-        else {
-            return;
-        };
+            .await?;
         let republish = {
             let crypto = self.crypto.lock().await;
             match crypto.get(&(guild_id, channel_id)) {
@@ -1188,14 +2082,19 @@ impl Daemon {
                         keys.public_key(),
                         now_ms(),
                     ),
-                    Err(_) => false,
+                    Err(_) => {
+                        return Err("the call keyring lock is poisoned".to_string());
+                    }
                 },
                 None => false,
             }
         };
         if changed || republish {
-            self.publish_call_key(guild_id, channel_id, &members, keyring)
-                .await;
+            Ok(self
+                .publish_call_key(guild_id, channel_id, &members, keyring)
+                .await)
+        } else {
+            Ok(true)
         }
     }
 
@@ -1242,11 +2141,11 @@ impl Daemon {
         // Only a key peer for this member's side of the topology may install a
         // cipher. In a star a leaf accepts the hub's key and nothing else, so
         // a leaf-to-leaf key can never be created even if both leaves publish.
-        let key_topology = KeyTopology::for_call_with_hub(&call.topology, call.hub_policy);
+        let key_topology = KeyTopology::for_call_with_hub(call.topology.hub(), call.hub_policy);
         if !key_topology.includes(local_author, frame.from, &members) {
             return;
         }
-        let Some((keyring, local_changed)) = self
+        let Ok((keyring, local_changed)) = self
             .sync_call_crypto(
                 guild_id,
                 channel_id,
@@ -1257,6 +2156,15 @@ impl Daemon {
             )
             .await
         else {
+            self.log_only(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "media key",
+                format!(
+                    "could not align the call key with a key from {}",
+                    frame.from.short()
+                ),
+            );
             return;
         };
         let advanced = {
@@ -1278,7 +2186,7 @@ impl Daemon {
                 epoch,
                 entry.aligned,
                 entry.advances_since_rotation,
-            ) && keys.rotate_to(target).is_ok()
+            ) && keys.adopt_hub(call.hub, target).is_ok()
             {
                 advanced = true;
                 entry.aligned = true;
@@ -1382,6 +2290,484 @@ impl Daemon {
         self.config.media.transport == "webrtc"
     }
 
+    /// Whether this daemon carries video over the custom UDP transport.
+    fn udp_enabled(&self) -> bool {
+        self.config.media.transport == "udp"
+    }
+
+    /// Hand the UDP frame receiver to the pump. Called once at startup.
+    pub async fn take_udp_frames(&self) -> Option<mpsc::Receiver<UdpFrameEvent>> {
+        self.udp_frame_rx.lock().await.take()
+    }
+
+    /// Create a UDP socket and candidate for every media peer in a call.
+    async fn start_udp_call(&self, guild_id: GuildId, channel_id: ChannelId) {
+        if !self.udp_enabled() {
+            return;
+        }
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return;
+        };
+        let local = self.client.author_id();
+        let peers = media_peers(&call, local);
+        for peer in peers {
+            self.ensure_udp_peer(guild_id, channel_id, peer).await;
+        }
+    }
+
+    /// Bind one peer's socket and publish this member's candidate for it.
+    async fn ensure_udp_peer(&self, guild_id: GuildId, channel_id: ChannelId, peer: AuthorId) {
+        {
+            let udp = self.udp.lock().await;
+            let existing = udp.get(&(guild_id, channel_id)).and_then(|call| {
+                call.peers.get(&peer).map(|p| {
+                    (
+                        p.handle.is_some(),
+                        p.endpoint.clone(),
+                        p.ssrc,
+                        p.predicted.clone(),
+                        call.started_at,
+                    )
+                })
+            });
+            if let Some((has_handle, endpoint, ssrc, predicted, started_at)) = existing {
+                // A candidate can race the peer's VoiceJoin and be refused as
+                // outside the call. Both sides resend for a short window so a
+                // lost first frame is recovered, then stop once actors exist.
+                const RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+                if has_handle && started_at.elapsed() >= RETRY {
+                    return;
+                }
+                drop(udp);
+                self.send_nat_candidate(guild_id, channel_id, peer, endpoint, ssrc, predicted)
+                    .await;
+                return;
+            }
+        }
+        let socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+            Ok(socket) => socket,
+            Err(error) => {
+                self.report(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "udp media",
+                    format!("could not bind a media socket: {error}"),
+                );
+                return;
+            }
+        };
+        let port = socket
+            .local_addr()
+            .map(|address| address.port())
+            .unwrap_or(0);
+        // With STUN configured, publish the public mapping the router gave
+        // this socket. Without it, a host address is the only candidate, which
+        // works on a LAN and not across a NAT.
+        let (external, predicted) = self.observe_media(&socket).await;
+        let endpoint = match external {
+            Some(external) => external.to_string(),
+            None => format!("{}:{port}", primary_ipv4()),
+        };
+        let ssrc = stream_ssrc(self.client.author_id());
+        {
+            let mut udp = self.udp.lock().await;
+            let call = udp
+                .entry((guild_id, channel_id))
+                .or_insert_with(|| UdpCall {
+                    peers: HashMap::new(),
+                    started_at: std::time::Instant::now(),
+                });
+            call.peers.insert(
+                peer,
+                UdpPeer {
+                    socket: Arc::new(socket),
+                    endpoint: endpoint.clone(),
+                    remote: None,
+                    handle: None,
+                    ssrc,
+                    predicted: predicted.clone(),
+                },
+            );
+        }
+        self.send_nat_candidate(guild_id, channel_id, peer, endpoint, ssrc, predicted)
+            .await;
+    }
+
+    /// The public endpoint and predicted ports of one media socket, observed
+    /// through the configured STUN servers. Both are empty when none are
+    /// configured or none answer.
+    async fn observe_media(
+        &self,
+        socket: &tokio::net::UdpSocket,
+    ) -> (Option<std::net::SocketAddr>, Vec<u16>) {
+        let servers = &self.config.daemon.network.stun_servers;
+        if servers.is_empty() {
+            return (None, Vec::new());
+        }
+        let mut observers = Vec::new();
+        for server in servers {
+            if let Ok(addresses) = tokio::net::lookup_host(server.as_str()).await
+                && let Some(address) = addresses.into_iter().find(|address| address.is_ipv4())
+            {
+                observers.push(address);
+            }
+        }
+        if observers.len() < 2 {
+            return (None, Vec::new());
+        }
+        let Ok(Ok(observations)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ovvc_nat::observe(socket, &observers, std::time::Duration::from_secs(1)),
+        )
+        .await
+        else {
+            return (None, Vec::new());
+        };
+        let profile = ovvc_nat::classify(&observations);
+        let predicted = ovvc_nat::predict(
+            &profile,
+            &observations,
+            std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            32,
+        );
+        (
+            observations.first().map(|observation| observation.external),
+            predicted,
+        )
+    }
+
+    async fn send_nat_candidate(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        to: AuthorId,
+        endpoint: String,
+        ssrc: u32,
+        predicted: Vec<u16>,
+    ) {
+        let members = self.members(guild_id);
+        let kind = ControlKind::NatCandidate {
+            channel_id,
+            to,
+            endpoint,
+            predicted,
+            ssrc,
+        };
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            hub.rtc_signal(guild_id, channel_id, &members, kind, now_ms())
+        };
+        match outcome {
+            Ok(outcome) => self.broadcast_outcome(outcome).await,
+            Err(error) => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "udp media",
+                format!("could not sign a NAT candidate: {error}"),
+            ),
+        }
+    }
+
+    /// Route an authenticated NAT candidate to the punch and media actor.
+    async fn handle_nat_control(&self, guild_id: GuildId, frame: &ControlFrame) {
+        if !self.udp_enabled() {
+            return;
+        }
+        let Some((channel_id, to)) = frame.kind.nat_target() else {
+            return;
+        };
+        if to != self.client.author_id() {
+            return;
+        }
+        let ControlKind::NatCandidate {
+            endpoint,
+            ssrc,
+            predicted,
+            ..
+        } = &frame.kind
+        else {
+            return;
+        };
+        let Ok(remote) = endpoint.parse::<std::net::SocketAddr>() else {
+            self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "udp media",
+                format!("a NAT candidate named an invalid endpoint: {endpoint}"),
+            );
+            return;
+        };
+        self.handle_nat_candidate(
+            guild_id,
+            channel_id,
+            frame.from,
+            remote,
+            *ssrc,
+            predicted.clone(),
+        )
+        .await;
+    }
+
+    async fn handle_nat_candidate(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        from: AuthorId,
+        remote: std::net::SocketAddr,
+        peer_ssrc: u32,
+        predicted: Vec<u16>,
+    ) {
+        self.ensure_udp_peer(guild_id, channel_id, from).await;
+        let scan_targets: Vec<std::net::SocketAddr> = predicted
+            .iter()
+            .filter(|port| **port != remote.port())
+            .map(|port| std::net::SocketAddr::new(remote.ip(), *port))
+            .collect();
+        let (socket, our_ssrc) = {
+            let mut udp = self.udp.lock().await;
+            let Some(peer) = udp
+                .get_mut(&(guild_id, channel_id))
+                .and_then(|call| call.peers.get_mut(&from))
+            else {
+                return;
+            };
+            if peer.handle.is_some() {
+                peer.predicted = predicted.clone();
+                return;
+            }
+            (Arc::clone(&peer.socket), peer.ssrc)
+        };
+        let Some(keys) = self.call_keyring(guild_id, channel_id).await else {
+            return;
+        };
+        let our_audio = audio_ssrc(our_ssrc);
+        let peer_audio = audio_ssrc(peer_ssrc);
+        let (video_send, video_recv, audio_send, audio_recv) = {
+            let keys = keys.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let video_send = keys.stream_send_key(from, stream_label(our_ssrc).as_bytes());
+            let video_recv = keys.stream_recv_key(from, stream_label(peer_ssrc).as_bytes());
+            let audio_send = keys.stream_send_key(from, audio_label(our_audio).as_bytes());
+            let audio_recv = keys.stream_recv_key(from, audio_label(peer_audio).as_bytes());
+            match (video_send, video_recv, audio_send, audio_recv) {
+                (Ok(vs), Ok(vr), Ok(asend), Ok(arecv)) => (
+                    StreamSealer::new(vs),
+                    StreamSealer::new(vr),
+                    StreamSealer::new(asend),
+                    StreamSealer::new(arecv),
+                ),
+                _ => {
+                    self.report(
+                        ErrorClass::Operational,
+                        Some(guild_id),
+                        "udp media",
+                        "no stream key for the UDP media peer".to_string(),
+                    );
+                    return;
+                }
+            }
+        };
+        let local = self.client.author_id();
+        let nonce = punch_nonce(CallId::for_channel(channel_id), local, from);
+        let (frame_tx, mut frame_rx) = mpsc::channel(8);
+        let events = self.udp_frames.clone();
+        tokio::spawn(async move {
+            while let Some(event) = frame_rx.recv().await {
+                let envelope = UdpFrameEvent {
+                    guild_id,
+                    channel_id,
+                    from,
+                    event,
+                };
+                if events.send(envelope).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let handle = spawn_udp_media(
+            socket,
+            UdpMediaConfig {
+                remote,
+                video_ssrc: our_ssrc,
+                audio_ssrc: our_audio,
+                video_mtu: DEFAULT_VIDEO_MTU,
+                audio_mtu: DEFAULT_AUDIO_MTU,
+                start_counter: 1,
+                punch: Some(Punch {
+                    nonce,
+                    wait: std::time::Duration::from_secs(3),
+                }),
+                scan_targets: scan_targets.clone(),
+                probe_nonce: Some(nonce),
+            },
+            video_send,
+            video_recv,
+            audio_send,
+            audio_recv,
+            frame_tx,
+        );
+        let mut udp = self.udp.lock().await;
+        if let Some(peer) = udp
+            .get_mut(&(guild_id, channel_id))
+            .and_then(|call| call.peers.get_mut(&from))
+        {
+            peer.remote = Some(remote);
+            peer.handle = Some(handle);
+            peer.predicted = predicted;
+        }
+    }
+
+    /// Send one local video frame to every UDP media peer.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_udp_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        local: AuthorId,
+        source: VideoSourceKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: &[u8],
+    ) {
+        let (Ok(width16), Ok(height16)) = (u16::try_from(width), u16::try_from(height)) else {
+            return;
+        };
+        let meta = FrameMeta {
+            author: local,
+            source: match source {
+                VideoSourceKind::Camera => FrameSource::Camera,
+                VideoSourceKind::Screen => FrameSource::Screen,
+            },
+            width: width16,
+            height: height16,
+        };
+        let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
+            let udp = self.udp.lock().await;
+            udp.get(&(guild_id, channel_id))
+                .map(|call| {
+                    call.peers
+                        .values()
+                        .filter_map(|peer| peer.handle.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let frame = OutgoingFrame {
+            timestamp_90k: (timestamp_ms.saturating_mul(90) & u64::from(u32::MAX)) as u32,
+            keyframe,
+            meta,
+            payload: payload.to_vec(),
+        };
+        for handle in handles {
+            let _ = handle.send_frame(frame.clone()).await;
+        }
+    }
+
+    /// Display a completed UDP frame and forward it when this daemon is the hub.
+    pub async fn handle_udp_frame(&self, envelope: UdpFrameEvent) {
+        let local = self.client.author_id();
+        let Some(call) = self
+            .call_snapshot(envelope.guild_id, envelope.channel_id)
+            .await
+        else {
+            return;
+        };
+        if !media_peers(&call, local).contains(&envelope.from) {
+            return;
+        }
+        match envelope.event {
+            UdpMediaEvent::Video(frame) => {
+                if !call
+                    .members
+                    .iter()
+                    .any(|member| member.author == frame.meta.author)
+                {
+                    return;
+                }
+                // Only the hub may relay another author's frame.
+                if frame.meta.author != envelope.from && call.hub != Some(envelope.from) {
+                    return;
+                }
+                let source = match frame.meta.source {
+                    FrameSource::Camera => VideoSourceKind::Camera,
+                    FrameSource::Screen => VideoSourceKind::Screen,
+                };
+                let timestamp_ms = u64::from(frame.timestamp).saturating_mul(1_000) / 90_000;
+                if local_is_hub(&call, local) && frame.meta.author != local {
+                    let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
+                        let udp = self.udp.lock().await;
+                        udp.get(&(envelope.guild_id, envelope.channel_id))
+                            .map(|call| {
+                                call.peers
+                                    .iter()
+                                    .filter(|(author, _)| **author != envelope.from)
+                                    .filter_map(|(_, peer)| peer.handle.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let outgoing = OutgoingFrame {
+                        timestamp_90k: frame.timestamp,
+                        keyframe: frame.keyframe,
+                        meta: frame.meta,
+                        payload: frame.payload.clone(),
+                    };
+                    for handle in handles {
+                        let _ = handle.send_frame(outgoing.clone()).await;
+                    }
+                }
+                self.emit_video_frame(
+                    envelope.guild_id,
+                    envelope.channel_id,
+                    frame.meta.author,
+                    source,
+                    timestamp_ms,
+                    u32::from(frame.meta.width),
+                    u32::from(frame.meta.height),
+                    frame.keyframe,
+                    frame.payload,
+                );
+            }
+            UdpMediaEvent::Audio {
+                sequence,
+                timestamp_48k,
+                payload,
+            } => {
+                let timestamp_ms = u64::from(timestamp_48k).saturating_mul(1_000) / 48_000;
+                let Ok(packet) = ovvc_media::MediaPacket::new(
+                    MediaKind::Audio,
+                    CallId::for_channel(envelope.channel_id),
+                    envelope.from,
+                    sequence,
+                    timestamp_ms,
+                    payload,
+                ) else {
+                    return;
+                };
+                self.route_media(
+                    envelope.guild_id,
+                    envelope.channel_id,
+                    packet,
+                    MediaDirection::IncomingRtc,
+                    &call,
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Close every UDP media actor for a call.
+    async fn stop_udp_call(&self, guild_id: GuildId, channel_id: ChannelId) {
+        if let Some(call) = self.udp.lock().await.remove(&(guild_id, channel_id)) {
+            for peer in call.peers.values() {
+                if let Some(handle) = &peer.handle {
+                    handle.close();
+                }
+            }
+        }
+    }
+
     /// Hand the RTC event receiver to the pump. Called once at startup.
     pub async fn take_rtc_events(&self) -> Option<mpsc::Receiver<RtcEventEnvelope>> {
         self.rtc_event_rx.lock().await.take()
@@ -1412,9 +2798,13 @@ impl Daemon {
         if rtc.contains_key(&(guild_id, channel_id)) {
             return true;
         }
-        let bitrate_kbps = ovvc_media::VoiceProfile::from_name(&self.config.audio.profile)
-            .map(ovvc_media::VoiceProfile::bitrate_kbps)
-            .unwrap_or(16);
+        let audio = match engine_config(&self.config) {
+            Ok(audio) => audio,
+            Err(message) => {
+                self.report(ErrorClass::User, Some(guild_id), "webrtc media", message);
+                return false;
+            }
+        };
         let config = ovvc_rtc::RtcConfig {
             ice_servers: self.config.media.ice_servers.clone(),
             turn_username: self.config.media.turn_username.clone().unwrap_or_default(),
@@ -1427,8 +2817,8 @@ impl Daemon {
             force_relay: self.config.media.force_relay,
             allow_loopback_candidates: self.config.media.allow_loopback_candidates,
             allow_lan_candidates: self.config.media.allow_lan_candidates,
-            audio_frame_ms: self.config.audio.frame_ms,
-            audio_bitrate_kbps: bitrate_kbps,
+            audio_frame_ms: audio.frame_ms,
+            audio_bitrate_kbps: audio.bitrate_kbps,
             negotiation_timeout_ms: 5_000,
         };
         let generation = self.rtc_generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1437,14 +2827,10 @@ impl Daemon {
             self.client.author_id(),
             CallId::for_channel(channel_id),
             config,
+            keyring,
             tx,
         ) {
-            Ok(mut manager) => {
-                // Attach the call's shared keyring before any peer connection
-                // exists, so every track reader and sender sees the same keys.
-                manager.set_keyring(keyring);
-                manager
-            }
+            Ok(manager) => manager,
             Err(error) => {
                 self.report(
                     ErrorClass::Operational,
@@ -1480,10 +2866,12 @@ impl Daemon {
                     RtcEvent::Signal { .. } | RtcEvent::Stats(_) => {
                         events.send(envelope).await.is_ok()
                     }
-                    RtcEvent::Media { .. } | RtcEvent::Error(_) => matches!(
-                        events.try_send(envelope),
-                        Ok(()) | Err(mpsc::error::TrySendError::Full(_))
-                    ),
+                    RtcEvent::Media { .. } | RtcEvent::Video { .. } | RtcEvent::Error(_) => {
+                        matches!(
+                            events.try_send(envelope),
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_))
+                        )
+                    }
                 };
                 if !sent {
                     return;
@@ -1513,14 +2901,19 @@ impl Daemon {
             .collect();
         for (call_guild, channel_id) in keys {
             self.stop_rtc(call_guild, channel_id).await;
+            self.stop_udp_call(call_guild, channel_id).await;
         }
     }
 
     /// Close every WebRTC transport, for daemon shutdown.
     pub async fn stop_all_rtc(&self) {
         let keys: Vec<(GuildId, ChannelId)> = self.rtc.lock().await.keys().copied().collect();
+        let udp_keys: Vec<(GuildId, ChannelId)> = self.udp.lock().await.keys().copied().collect();
         for (guild_id, channel_id) in keys {
             self.stop_rtc(guild_id, channel_id).await;
+        }
+        for (guild_id, channel_id) in udp_keys {
+            self.stop_udp_call(guild_id, channel_id).await;
         }
     }
 
@@ -1534,7 +2927,15 @@ impl Daemon {
         // The roster drives both transports. This also creates the keyring on
         // the first reconcile and rotates it after a membership change, so a
         // rotation gap can never leave a transport running on old keys.
-        self.refresh_call_keys(guild_id, channel_id, false).await;
+        if let Err(error) = self.refresh_call_keys(guild_id, channel_id, false).await {
+            self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "media key",
+                format!("could not refresh the call key: {error}"),
+            );
+            return;
+        }
         if !self.rtc_enabled() {
             return;
         }
@@ -1546,6 +2947,7 @@ impl Daemon {
         };
         let Some(call) = voice_call(&snapshot, channel_id) else {
             self.stop_rtc(guild_id, channel_id).await;
+            self.stop_udp_call(guild_id, channel_id).await;
             return;
         };
         if !call
@@ -1554,6 +2956,7 @@ impl Daemon {
             .any(|member| member.author == local_author)
         {
             self.stop_rtc(guild_id, channel_id).await;
+            self.stop_udp_call(guild_id, channel_id).await;
             return;
         }
         // A star is a flat hub: the hub dials every leaf and a leaf dials only
@@ -1647,7 +3050,15 @@ impl Daemon {
     /// every frame to be dropped cannot be reported as a sealed call. A call
     /// with no keyring reports `e2ee = false` rather than pretending the
     /// plaintext it is dropping was secure.
-    async fn e2ee_metrics(&self, guild_id: GuildId, channel_id: ChannelId) -> (bool, u32, u64) {
+    ///
+    /// `call` is the same snapshot the caller used for the rest of the sample,
+    /// so the peer count and the sealed state describe one roster.
+    async fn e2ee_metrics(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        call: Option<&VoiceSnapshot>,
+    ) -> (bool, u32, u64) {
         let (keyring, roster, local_errors) = {
             let crypto = self.crypto.lock().await;
             match crypto.get(&(guild_id, channel_id)) {
@@ -1669,21 +3080,18 @@ impl Daemon {
         // not an unsealed call. When no live snapshot exists yet, the crypto
         // roster is the best available member list and the all-pairs rule is
         // the conservative reading.
-        let key_peers = {
-            let members = self.members(guild_id);
-            let snapshot = {
-                let mut hub = self.control.lock().await;
-                hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
-            };
-            match voice_call(&snapshot, channel_id) {
-                Some(call) => KeyTopology::for_call_with_hub(&call.topology, call.hub_policy)
-                    .peers_for(local_author, &members),
-                None => roster
-                    .iter()
-                    .copied()
-                    .filter(|author| *author != local_author)
-                    .collect(),
+        let key_peers = match call {
+            Some(call) => {
+                let members: Vec<AuthorId> =
+                    call.members.iter().map(|member| member.author).collect();
+                KeyTopology::for_call_with_hub(call.topology.hub(), call.hub_policy)
+                    .peers_for(local_author, &members)
             }
+            None => roster
+                .iter()
+                .copied()
+                .filter(|author| *author != local_author)
+                .collect(),
         };
         let live = self.live_media_authors(guild_id).await;
         let (epoch, peers_have_keys) = match keyring.read() {
@@ -1775,6 +3183,14 @@ impl Daemon {
             RtcEvent::Media { from: _, packet } => {
                 self.deliver_rtc_media(guild_id, channel_id, packet).await;
             }
+            RtcEvent::Video {
+                from,
+                meta,
+                payload,
+            } => {
+                self.handle_rtc_video(guild_id, channel_id, from, meta, payload)
+                    .await;
+            }
             RtcEvent::Stats(stats) => {
                 let mut rtc = self.rtc.lock().await;
                 if let Some(call) = rtc.get_mut(&(guild_id, channel_id))
@@ -1797,6 +3213,108 @@ impl Daemon {
         }
     }
 
+    /// Seal and send one local video access unit over WebRTC.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_rtc_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        call: &VoiceSnapshot,
+        local: AuthorId,
+        source: VideoSourceKind,
+        timestamp_ms: u64,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+        payload: &[u8],
+    ) {
+        let meta = VideoFrameMeta {
+            author: local,
+            source: match source {
+                VideoSourceKind::Camera => VideoSource::Camera,
+                VideoSourceKind::Screen => VideoSource::Screen,
+            },
+            timestamp_ms,
+            width,
+            height,
+            keyframe,
+        };
+        let targets = media_peers(call, local);
+        let rtc = self.rtc.lock().await;
+        if let Some(rtc_call) = rtc.get(&(guild_id, channel_id)) {
+            let _ = rtc_call
+                .manager
+                .send_video_to(&meta, payload, timestamp_ms.saturating_mul(90), &targets)
+                .await;
+        }
+    }
+
+    /// Display an RTC video frame and forward it when this daemon is the hub.
+    async fn handle_rtc_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        from: AuthorId,
+        meta: VideoFrameMeta,
+        payload: Vec<u8>,
+    ) {
+        let local = self.client.author_id();
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return;
+        };
+        // Only a media peer may send call video, and the frame's claimed origin
+        // must actually be a member of this call.
+        if !media_peers(&call, local).contains(&from)
+            || !call
+                .members
+                .iter()
+                .any(|member| member.author == meta.author)
+        {
+            return;
+        }
+        // Only the hub may relay another author's frame. A direct peer that
+        // claims a different origin is impersonating that author.
+        if meta.author != from && call.hub != Some(from) {
+            return;
+        }
+        let source = match meta.source {
+            VideoSource::Camera => VideoSourceKind::Camera,
+            VideoSource::Screen => VideoSourceKind::Screen,
+        };
+        if local_is_hub(&call, local) && meta.author != local {
+            // The hub re-seals each access unit for the other leaves. The
+            // envelope keeps the original author, so forwarding does not
+            // relabel the picture as the hub's.
+            let targets: Vec<AuthorId> = media_peers(&call, local)
+                .into_iter()
+                .filter(|author| *author != from)
+                .collect();
+            let rtc = self.rtc.lock().await;
+            if let Some(rtc_call) = rtc.get(&(guild_id, channel_id)) {
+                let _ = rtc_call
+                    .manager
+                    .send_video_to(
+                        &meta,
+                        &payload,
+                        meta.timestamp_ms.saturating_mul(90),
+                        &targets,
+                    )
+                    .await;
+            }
+        }
+        self.emit_video_frame(
+            guild_id,
+            channel_id,
+            meta.author,
+            source,
+            meta.timestamp_ms,
+            meta.width,
+            meta.height,
+            meta.keyframe,
+            payload,
+        );
+    }
+
     /// Write a captured Opus payload to every connected RTC peer.
     async fn send_rtc_audio(
         &self,
@@ -1813,7 +3331,79 @@ impl Daemon {
         let _ = call.manager.send_audio(&packet).await;
     }
 
-    /// Hand a decrypted RTP payload to the call's audio path.
+    /// Offer one media packet to the call's audio service.
+    ///
+    /// Returns whether the packet reached the bounded media queue. A full
+    /// queue is a real loss, so it is recorded in the capacity sampler's
+    /// failure counter instead of disappearing silently.
+    async fn send_audio_media(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: ovvc_media::MediaPacket,
+    ) -> bool {
+        let audio = self.audio.lock().await;
+        let Some(call) = audio.get(&(guild_id, channel_id)) else {
+            return false;
+        };
+        match call.handle.send(AudioCommand::Media(packet)) {
+            Ok(SendOutcome::Delivered) => true,
+            Ok(SendOutcome::Dropped) => {
+                self.media_failures.record();
+                false
+            }
+            Err(_) => {
+                self.media_failures.record();
+                false
+            }
+        }
+    }
+
+    /// Route one packet through the call's media path.
+    ///
+    /// On a star hub the mixer owns the call: the hub's own capture feeds the
+    /// mix, and an incoming leaf does too, never the mesh engine as well.
+    /// Everywhere else an outgoing packet takes the transport the call uses
+    /// and an incoming packet goes to the local engine. The caller passes the
+    /// snapshot its membership and topology checks used, so one packet cannot
+    /// be accepted against one roster and routed against another.
+    async fn route_media(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: ovvc_media::MediaPacket,
+        direction: MediaDirection,
+        call: &VoiceSnapshot,
+    ) {
+        if packet.kind != MediaKind::Audio {
+            self.route_video_fragment(guild_id, channel_id, packet, direction, call)
+                .await;
+            return;
+        }
+        let local = self.client.author_id();
+        if local_is_hub(call, local) {
+            self.reconcile_hub_mixer(guild_id, call, local);
+            self.hub_receive(guild_id, channel_id, &packet);
+            return;
+        }
+        match direction {
+            MediaDirection::Outgoing if self.udp_enabled() => {
+                self.send_udp_audio(guild_id, channel_id, &packet).await;
+            }
+            MediaDirection::Outgoing if self.rtc_enabled() => {
+                self.send_rtc_audio(guild_id, channel_id, packet).await;
+            }
+            MediaDirection::Outgoing => {
+                self.forward_media(guild_id, channel_id, packet, call, None)
+                    .await;
+            }
+            MediaDirection::IncomingLibp2p | MediaDirection::IncomingRtc => {
+                self.send_audio_media(guild_id, channel_id, packet).await;
+            }
+        }
+    }
+
+    /// Hand a decrypted RTP payload to the call's media path.
     ///
     /// A leaf plays one mixed stream from the hub. The hub feeds each leaf's
     /// plaintext frame into its mixer instead and never hands it to the mesh
@@ -1825,20 +3415,20 @@ impl Daemon {
         packet: ovvc_media::MediaPacket,
     ) {
         let local = self.client.author_id();
-        if let Some(call) = self.call_snapshot(guild_id, channel_id).await {
-            if !media_peers(&call, local).contains(&packet.author) {
-                return;
-            }
-            if local_is_hub(&call, local) {
-                self.reconcile_hub_mixer(guild_id, &call, local);
-                self.hub_receive(guild_id, channel_id, &packet);
-                return;
-            }
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return;
+        };
+        if !media_peers(&call, local).contains(&packet.author) {
+            return;
         }
-        let audio = self.audio.lock().await;
-        if let Some(call) = audio.get(&(guild_id, channel_id)) {
-            let _ = call.handle.send(AudioCommand::Media(packet));
-        }
+        self.route_media(
+            guild_id,
+            channel_id,
+            packet,
+            MediaDirection::IncomingRtc,
+            &call,
+        )
+        .await;
     }
 
     /// Sign one RTC signalling frame for `to` and send it to that peer only.
@@ -1873,7 +3463,7 @@ impl Daemon {
             hub.rtc_signal(guild_id, channel_id, &members, kind, now_ms())
         };
         match outcome {
-            Ok(outcome) => self.broadcast_outcome(outcome),
+            Ok(outcome) => self.broadcast_outcome(outcome).await,
             Err(error) => self.report(
                 ErrorClass::Operational,
                 Some(guild_id),
@@ -2029,21 +3619,16 @@ impl Daemon {
                 if self
                     .audio_generation_matches(guild_id, channel_id, generation)
                     .await
+                    && let Some(call) = self.call_snapshot(guild_id, channel_id).await
                 {
-                    let local = self.client.author_id();
-                    let call = self.call_snapshot(guild_id, channel_id).await;
-                    if let Some(call) = call.as_ref().filter(|call| local_is_hub(call, local)) {
-                        // The hub's own microphone is one source of the mix,
-                        // not a packet to relay verbatim. The mixer includes it
-                        // in every listener's mix and excludes it from the
-                        // hub's local playback.
-                        self.reconcile_hub_mixer(guild_id, call, local);
-                        self.hub_receive(guild_id, channel_id, &packet);
-                    } else if self.rtc_enabled() {
-                        self.send_rtc_audio(guild_id, channel_id, packet).await;
-                    } else {
-                        self.forward_media(guild_id, channel_id, packet).await;
-                    }
+                    self.route_media(
+                        guild_id,
+                        channel_id,
+                        packet,
+                        MediaDirection::Outgoing,
+                        &call,
+                    )
+                    .await;
                 }
             }
             AudioEvent::Speaking(speaking) => {
@@ -2060,8 +3645,13 @@ impl Daemon {
                     .await;
             }
             AudioEvent::Error(message) => {
+                // An error does not always end the service: a refused device
+                // switch keeps the running engine and emits this event. The
+                // service follows a fatal error with `Stopped`, which is what
+                // retires the call, so a bad picker choice cannot kill a live
+                // call.
                 if self
-                    .remove_audio_if_generation(guild_id, channel_id, generation)
+                    .audio_generation_matches(guild_id, channel_id, generation)
                     .await
                 {
                     self.report(
@@ -2093,20 +3683,18 @@ impl Daemon {
         guild_id: GuildId,
         channel_id: ChannelId,
         packet: ovvc_media::MediaPacket,
+        call: &VoiceSnapshot,
+        exclude: Option<AuthorId>,
     ) {
-        let members = self.members(guild_id);
-        let snapshot = {
-            let mut hub = self.control.lock().await;
-            hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
-        };
-        let Some(call) = voice_call(&snapshot, channel_id) else {
-            return;
-        };
         let local_author = self.client.author_id();
         // A leaf sends its uplink only to the hub; the hub sends its own
         // voice to every leaf; a mesh sends to every other member. It is the
-        // same topology rule the media peer set uses.
-        let authors = media_peers(&call, local_author);
+        // same topology rule the media peer set uses. The hub excludes the
+        // author when it forwards that author's video.
+        let authors: Vec<AuthorId> = media_peers(call, local_author)
+            .into_iter()
+            .filter(|author| Some(*author) != exclude)
+            .collect();
         if authors.is_empty() {
             return;
         }
@@ -2187,7 +3775,7 @@ impl Daemon {
             hub.set_voice_state(guild_id, channel_id, &members, state, now_ms())
         };
         match outcome {
-            Ok(outcome) => self.broadcast_outcome(outcome),
+            Ok(outcome) => self.broadcast_outcome(outcome).await,
             Err(error) => self.report(
                 ErrorClass::Operational,
                 Some(guild_id),
@@ -2208,9 +3796,16 @@ impl Daemon {
         // The engine keeps a decoder per author it has ever heard, so its own
         // `peers` counter cannot fall when a member leaves. Cap it by the live
         // call roster, which keeps the value meaning "mixed streams" while
-        // letting it drop as members leave.
-        let roster_peers = self.voice_peer_count(guild_id, channel_id).await;
+        // letting it drop as members leave. One snapshot serves the peer count
+        // and the sealed state below, so a sample cannot mix two rosters.
         let local_author = self.client.author_id();
+        let call = self.call_snapshot(guild_id, channel_id).await;
+        let roster_peers = call.as_ref().map_or(0, |call| {
+            call.members
+                .iter()
+                .filter(|member| member.author != local_author)
+                .count()
+        });
         // On a hub-role call the mixer, not the mesh engine, decodes each
         // leaf. The engine's `peers` counter is therefore zero on the hub, but
         // the frontend and the verification harness need the number of leaf
@@ -2232,15 +3827,16 @@ impl Daemon {
         // counter would then claim two downlinks where the star has one.
         let peers = match mixer_peers {
             Some(count) => count,
-            None => match self.call_snapshot(guild_id, channel_id).await {
-                Some(call) if local_is_hub(&call, local_author) => 0,
-                Some(call) => media_peers(&call, local_author).len(),
+            None => match call.as_ref() {
+                Some(call) if local_is_hub(call, local_author) => 0,
+                Some(call) => media_peers(call, local_author).len(),
                 None => stats.peers.min(roster_peers),
             },
         };
         let (transport, rtt_ms, packets_lost, relayed) =
             self.rtc_metrics(guild_id, channel_id).await;
-        let (e2ee, epoch, e2ee_errors) = self.e2ee_metrics(guild_id, channel_id).await;
+        let (e2ee, epoch, e2ee_errors) =
+            self.e2ee_metrics(guild_id, channel_id, call.as_ref()).await;
         let stats = VoiceAudioStats {
             backend: stats.backend,
             captured: stats.captured,
@@ -2328,24 +3924,6 @@ impl Daemon {
         voice_call(&snapshot, channel_id)
     }
 
-    /// Other members named by the call's current voice snapshot.
-    async fn voice_peer_count(&self, guild_id: GuildId, channel_id: ChannelId) -> usize {
-        let local_author = self.client.author_id();
-        let members = self.members(guild_id);
-        let snapshot = {
-            let mut hub = self.control.lock().await;
-            hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
-        };
-        voice_call(&snapshot, channel_id)
-            .map(|call| {
-                call.members
-                    .iter()
-                    .filter(|member| member.author != local_author)
-                    .count()
-            })
-            .unwrap_or(0)
-    }
-
     /// Accept a media frame from the network and hand it to the local engine.
     async fn handle_incoming_media(
         &self,
@@ -2354,9 +3932,11 @@ impl Daemon {
         packet: ovvc_media::MediaPacket,
         from: &str,
     ) {
-        // With WebRTC selected the libp2p media path is closed: an incoming
-        // frame could only be a stale sender and must not enter the call.
-        if self.rtc_enabled() {
+        // With WebRTC selected the libp2p audio path is closed: an incoming
+        // audio frame could only be a stale sender. Video uses the libp2p path
+        // even when audio uses WebRTC, because the RTC transport is audio-only
+        // in this phase.
+        if self.rtc_enabled() && packet.kind == MediaKind::Audio {
             return;
         }
         let members = self.client.list_members(guild_id).unwrap_or_default();
@@ -2368,21 +3948,10 @@ impl Daemon {
         if author != packet.author {
             return;
         }
-        // A guild member outside the call cannot inject audio into it.
+        // One snapshot serves both the membership test and the topology test,
+        // so a roster change between them cannot let a frame through one and
+        // reject it against the other.
         let authors: Vec<AuthorId> = members.iter().map(|member| member.author).collect();
-        let in_call = {
-            let mut hub = self.control.lock().await;
-            let snapshot = hub.voice_snapshot(guild_id, channel_id, &authors, now_ms());
-            voice_call(&snapshot, channel_id)
-                .is_some_and(|call| call.members.iter().any(|member| member.author == author))
-        };
-        if !in_call {
-            return;
-        }
-        // A star member exchanges media only with its topology neighbour. A
-        // leaf that receives a direct leaf-to-leaf frame rejects it before any
-        // key or decode work, which is the media-plane half of "no leaf to
-        // leaf media".
         let snapshot = {
             let mut hub = self.control.lock().await;
             hub.voice_snapshot(guild_id, channel_id, &authors, now_ms())
@@ -2390,7 +3959,15 @@ impl Daemon {
         let Some(call) = voice_call(&snapshot, channel_id) else {
             return;
         };
+        // A guild member outside the call cannot inject audio into it.
+        if !call.members.iter().any(|member| member.author == author) {
+            return;
+        }
         let local_author = self.client.author_id();
+        // A star member exchanges media only with its topology neighbour. A
+        // leaf that receives a direct leaf-to-leaf frame rejects it before any
+        // key or decode work, which is the media-plane half of "no leaf to
+        // leaf media".
         if !media_peers(&call, local_author).contains(&author) {
             // A direct leaf-to-leaf frame in a star is a protocol violation.
             // It is dropped before decrypt; it is not a hub health sample.
@@ -2407,18 +3984,14 @@ impl Daemon {
         };
         self.media_bytes_received
             .fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
-        if call.hub == Some(local_author) && call.topology.is_star() {
-            // The hub owns the mix and its own playback for this call. Feeding
-            // the same leaf packet to the mesh engine as well would play it
-            // twice.
-            self.reconcile_hub_mixer(guild_id, &call, local_author);
-            self.hub_receive(guild_id, channel_id, &packet);
-            return;
-        }
-        let audio = self.audio.lock().await;
-        if let Some(call) = audio.get(&(guild_id, channel_id)) {
-            let _ = call.handle.send(AudioCommand::Media(packet));
-        }
+        self.route_media(
+            guild_id,
+            channel_id,
+            packet,
+            MediaDirection::IncomingLibp2p,
+            &call,
+        )
+        .await;
     }
 
     // --- star hub media ---------------------------------------------------
@@ -2437,18 +4010,38 @@ impl Daemon {
     /// stops the local playback path from mixing stale sources.
     fn reconcile_hub_mixer(&self, guild_id: GuildId, call: &VoiceSnapshot, local: AuthorId) {
         let key = (guild_id, call.channel_id);
-        if !local_is_hub(call, local) {
+        let serving = local_is_hub(call, local);
+        // Record the transition out of the hub role for the election cooldown.
+        {
+            let mut duty = self
+                .hub_duty
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if serving {
+                duty.serving = true;
+                duty.stopped_at_ms = None;
+            } else if duty.serving {
+                duty.serving = false;
+                duty.stopped_at_ms = Some(now_ms());
+            }
+        }
+        if !serving {
             self.hub_mixers().remove(&key);
             return;
         }
         let members: HashSet<AuthorId> = call.members.iter().map(|member| member.author).collect();
         let listeners = media_peers(call, local);
         let mut mixers = self.hub_mixers();
-        if !mixers.contains_key(&key) {
-            let config = match self.audio_engine_config() {
+        if let std::collections::hash_map::Entry::Vacant(entry) = mixers.entry(key) {
+            let config = match engine_config(&self.config) {
                 Ok(config) => config,
                 Err(message) => {
-                    self.log_only(ErrorClass::Operational, Some(guild_id), "hub mixer", message);
+                    self.log_only(
+                        ErrorClass::Operational,
+                        Some(guild_id),
+                        "hub mixer",
+                        message,
+                    );
                     return;
                 }
             };
@@ -2464,20 +4057,34 @@ impl Daemon {
                     return;
                 }
             };
-            mixers.insert(
-                key,
-                HubCallState {
-                    mixer,
-                    seq: HashMap::new(),
-                },
-            );
+            entry.insert(HubCallState {
+                mixer,
+                seq: HashMap::new(),
+                refused: HashSet::new(),
+            });
         }
         let Some(state) = mixers.get_mut(&key) else {
             return;
         };
         for listener in &listeners {
             match state.mixer.add_listener(*listener) {
-                Ok(_) => {}
+                Ok(ListenerOutcome::Added) | Ok(ListenerOutcome::AlreadyPresent) => {
+                    state.refused.remove(listener);
+                }
+                Ok(ListenerOutcome::AtCapacity) => {
+                    if state.refused.insert(*listener) {
+                        self.log_only(
+                            ErrorClass::Operational,
+                            Some(guild_id),
+                            "hub mixer",
+                            format!(
+                                "listener {} was refused: the call already has {} listeners",
+                                listener.short(),
+                                ovvc_media::pipeline::MAX_SOURCES
+                            ),
+                        );
+                    }
+                }
                 Err(error) => {
                     self.log_only(
                         ErrorClass::Operational,
@@ -2493,6 +4100,7 @@ impl Daemon {
             if !listeners.contains(&listener) {
                 state.mixer.remove_listener(listener);
                 state.seq.remove(&listener);
+                state.refused.remove(&listener);
             }
         }
         let sources: Vec<AuthorId> = state.mixer.sources().collect();
@@ -2573,7 +4181,10 @@ impl Daemon {
                 }
             };
             let mut outputs = Vec::with_capacity(frame.listener_frames.len());
-            for ListenerFrame { listener, payload, .. } in frame.listener_frames {
+            for ListenerFrame {
+                listener, payload, ..
+            } in frame.listener_frames
+            {
                 let seq = state.seq.entry(listener).or_insert(0);
                 let packet = match ovvc_media::MediaPacket::new(
                     ovvc_media::MediaKind::Audio,
@@ -2597,19 +4208,82 @@ impl Daemon {
 
         if let Some(samples) = playback {
             let audio = self.audio.lock().await;
-            if let Some(call) = audio.get(&(guild_id, channel_id)) {
-                let _ = call.handle.send(AudioCommand::Playback(samples));
+            if let Some(call) = audio.get(&(guild_id, channel_id))
+                && !matches!(
+                    call.handle.send(AudioCommand::Playback(samples)),
+                    Ok(SendOutcome::Delivered)
+                )
+            {
+                // A full or closed queue loses the hub's local playback for
+                // this tick; count it like any other media drop.
+                self.media_failures.record();
             }
         }
 
         for (listener, packet) in outputs {
-            if self.rtc_enabled() {
+            if self.udp_enabled() {
+                self.send_udp_audio_to(guild_id, channel_id, &packet, listener)
+                    .await;
+            } else if self.rtc_enabled() {
                 self.send_rtc_media_to(guild_id, channel_id, &packet, listener)
                     .await;
             } else {
                 self.send_sealed_media_to(guild_id, channel_id, &packet, listener)
                     .await;
             }
+        }
+    }
+
+    /// Send one encoded audio packet to every UDP media peer in a call.
+    async fn send_udp_audio(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: &ovvc_media::MediaPacket,
+    ) {
+        let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
+            let udp = self.udp.lock().await;
+            udp.get(&(guild_id, channel_id))
+                .map(|call| {
+                    call.peers
+                        .values()
+                        .filter_map(|peer| peer.handle.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let timestamp_48k = packet.timestamp_ms.saturating_mul(48) as u32;
+        eprintln!(
+            "udp audio: {} handles, {} bytes",
+            handles.len(),
+            packet.payload.len()
+        );
+        for handle in handles {
+            let _ = handle
+                .send_audio(timestamp_48k, packet.payload.clone())
+                .await;
+        }
+    }
+
+    /// Send one encoded audio packet to one UDP media peer.
+    async fn send_udp_audio_to(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: &ovvc_media::MediaPacket,
+        target: AuthorId,
+    ) {
+        let handle = {
+            let udp = self.udp.lock().await;
+            udp.get(&(guild_id, channel_id))
+                .and_then(|call| call.peers.get(&target))
+                .and_then(|peer| peer.handle.clone())
+        };
+        if let Some(handle) = handle {
+            let timestamp_48k = packet.timestamp_ms.saturating_mul(48) as u32;
+            let _ = handle
+                .send_audio(timestamp_48k, packet.payload.clone())
+                .await;
         }
     }
 
@@ -2675,12 +4349,7 @@ impl Daemon {
         let Some(call) = rtc.get(&(guild_id, channel_id)) else {
             return;
         };
-        if call
-            .manager
-            .send_audio_to(packet, &[target])
-            .await
-            .is_err()
-        {
+        if call.manager.send_audio_to(packet, &[target]).await.is_err() {
             self.media_failures.record();
         }
     }
@@ -2716,6 +4385,19 @@ impl Daemon {
             )
         };
         let active_calls = self.audio.lock().await.len().min(u8::MAX as usize) as u8;
+        let (member_count, connected) = self.media_reachability().await;
+        let hub_cooldown_ms = {
+            let duty = self
+                .hub_duty
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match duty.stopped_at_ms {
+                Some(at) => HUB_COOLDOWN_MS
+                    .saturating_sub(now_ms().saturating_sub(at))
+                    .min(u64::from(u32::MAX)) as u32,
+                None => 0,
+            }
+        };
         let input = SampleInput {
             transport: TransportSample {
                 rtt_ms,
@@ -2726,12 +4408,46 @@ impl Daemon {
             active_calls,
             failures: self.media_failures.total(),
             uptime_secs: now_unix().saturating_sub(self.started_at),
+            member_count,
+            connected,
+            hub_cooldown_ms,
         };
         let mut sampler = self
             .capacity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         sampler.sample(now_ms(), input)
+    }
+
+    /// Media peers this daemon knows about and whether any transport peer is
+    /// live at all.
+    ///
+    /// The set is the topology's direct peers, not every call member: a star
+    /// leaf is intentionally not connected to the other leaves, so counting
+    /// them would mark every leaf unreachable.
+    async fn media_reachability(&self) -> (u8, bool) {
+        let mut keys: HashSet<(GuildId, ChannelId)> =
+            self.audio.lock().await.keys().copied().collect();
+        keys.extend(self.rtc.lock().await.keys().copied());
+        keys.extend(self.crypto.lock().await.keys().copied());
+        let local = self.client.author_id();
+        let mut peers: HashSet<AuthorId> = HashSet::new();
+        let mut guilds: HashSet<GuildId> = HashSet::new();
+        for (guild_id, channel_id) in keys {
+            if let Some(call) = self.call_snapshot(guild_id, channel_id).await {
+                guilds.insert(guild_id);
+                peers.extend(media_peers(&call, local));
+            }
+        }
+        let mut connected = false;
+        for guild_id in guilds {
+            if let Some(authors) = self.live_media_authors(guild_id).await
+                && !authors.is_empty()
+            {
+                connected = true;
+            }
+        }
+        (peers.len().min(u8::MAX as usize) as u8, connected)
     }
 
     // --- request dispatch ------------------------------------------------
@@ -2838,9 +4554,10 @@ impl Daemon {
                 about,
                 pronouns,
                 links,
+                avatar,
             } => Ok(Reply::Event(
                 self.client
-                    .set_profile(guild_id, &about, &pronouns, &links)
+                    .set_profile(guild_id, &about, &pronouns, &links, avatar)
                     .map_err(to_ipc)?,
             )),
             Op::GetMember { guild_id, author } => Ok(Reply::Member(
@@ -2875,9 +4592,7 @@ impl Daemon {
                 self.client.list_direct_messages().map_err(to_ipc)?,
             )),
             Op::LeaveGuild { guild_id } => {
-                self.stop_audio_guild(guild_id).await;
-                self.stop_rtc_guild(guild_id).await;
-                self.drop_guild_crypto(guild_id).await;
+                self.stop_guild_calls(guild_id).await;
                 self.client.leave_guild(guild_id).map_err(to_ipc)?;
                 self.client.disconnect(guild_id);
                 self.network
@@ -3086,9 +4801,7 @@ impl Daemon {
                 Ok(Reply::Unit)
             }
             Op::Disconnect { guild_id } => {
-                self.stop_audio_guild(guild_id).await;
-                self.stop_rtc_guild(guild_id).await;
-                self.drop_guild_crypto(guild_id).await;
+                self.stop_guild_calls(guild_id).await;
                 self.client.disconnect(guild_id);
                 self.network
                     .lock()
@@ -3124,7 +4837,7 @@ impl Daemon {
                     )
                     .map_err(control_error)?
                 };
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 Ok(Reply::Unit)
             }
             Op::SetPresence { guild_id, status } => {
@@ -3140,7 +4853,7 @@ impl Daemon {
                     )
                     .map_err(control_error)?
                 };
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 Ok(Reply::Unit)
             }
             Op::ControlSnapshot {
@@ -3168,7 +4881,7 @@ impl Daemon {
                         .map_err(control_error)?
                 };
                 let snapshot = outcome.snapshot.clone();
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 Ok(Reply::Control(snapshot))
             }
             Op::ControlLeave {
@@ -3182,7 +4895,7 @@ impl Daemon {
                         .map_err(control_error)?
                 };
                 let snapshot = outcome.snapshot.clone();
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 Ok(Reply::Control(snapshot))
             }
             Op::VoiceJoin {
@@ -3191,79 +4904,22 @@ impl Daemon {
                 muted,
                 deafened,
                 push_to_talk,
-            } => {
-                if !self.is_voice_channel(guild_id, channel_id)? {
-                    return Err(IpcError::invalid("not a voice channel"));
-                }
-                let members = self.members(guild_id);
-                let local = self.client.author_id();
-                let (outcome, added) = {
-                    let mut hub = self.control.lock().await;
-                    // Only undo the control join below when this request
-                    // actually added the local member. A concurrent join that
-                    // lost the start_audio race must not tear down the call the
-                    // winning request just reported as joined.
-                    let added = voice_call(
-                        &hub.voice_snapshot(guild_id, channel_id, &members, now_ms()),
-                        channel_id,
-                    )
-                    .map(|call| !call.members.iter().any(|member| member.author == local))
-                    .unwrap_or(true);
-                    let outcome = hub
-                        .voice_join(
-                            guild_id,
-                            channel_id,
-                            &members,
-                            muted,
-                            deafened,
-                            push_to_talk,
-                            now_ms(),
-                        )
-                        .map_err(control_error)?;
-                    (outcome, added)
-                };
-                let snapshot = voice_call(&outcome.snapshot, channel_id);
-                self.broadcast_outcome(outcome);
-                // Create the call's keyring and publish its first epoch before
-                // any media can flow. The join forces a rotation, so the first
-                // published epoch is tied to the roster the join produced.
-                self.refresh_call_keys(guild_id, channel_id, true).await;
-                // The call now exists locally, so start capturing and playing
-                // even if the only member is this one. If the audio service
-                // cannot open, undo the join and return the reason in this
-                // reply rather than leaving a silent call behind.
-                if let Err(error) = self
-                    .start_audio(guild_id, channel_id, muted, deafened, push_to_talk)
-                    .await
-                {
-                    if added {
-                        let members = self.members(guild_id);
-                        let rolled_back = {
-                            let mut hub = self.control.lock().await;
-                            hub.voice_leave(guild_id, channel_id, &members, now_ms())
-                        };
-                        if let Ok(outcome) = rolled_back {
-                            self.broadcast_outcome(outcome);
-                        }
-                        self.stop_audio(guild_id, channel_id).await;
-                        self.stop_rtc(guild_id, channel_id).await;
-                        self.drop_call_crypto(guild_id, channel_id).await;
-                    }
-                    return Err(IpcError::unsupported(format!(
-                        "the call would have no audio and was not joined: {error}"
-                    )));
-                }
-                // The roster join already carries these flags, but the audio
-                // engine starts with them off. Apply them to the new service
-                // (or an existing one, since start_audio is idempotent) so a
-                // member who was muted, deafened or on push-to-talk before
-                // this call does not transmit or play until they change it.
-                self.set_audio_state(guild_id, channel_id, muted, deafened, push_to_talk)
-                    .await;
-                // The call exists now, so build the WebRTC transport and dial
-                // every remote member already in it.
-                self.reconcile_rtc(guild_id, channel_id).await;
-                Ok(Reply::Voice(snapshot))
+            } => self
+                .join_voice_call(guild_id, channel_id, muted, deafened, push_to_talk)
+                .await
+                .map(Reply::Voice),
+            Op::StartDmCall { guild_id } => {
+                let channel_id = self.ensure_dm_call_channel(guild_id)?;
+                let snapshot = self
+                    .join_voice_call(guild_id, channel_id, false, false, false)
+                    .await?
+                    .ok_or_else(|| {
+                        IpcError::unsupported("the direct call produced no snapshot".to_string())
+                    })?;
+                Ok(Reply::DmCall {
+                    channel_id,
+                    snapshot,
+                })
             }
             Op::VoiceLeave {
                 guild_id,
@@ -3279,10 +4935,8 @@ impl Daemon {
                         .map_err(control_error)?
                 };
                 let snapshot = voice_call(&outcome.snapshot, channel_id);
-                self.broadcast_outcome(outcome);
-                self.stop_audio(guild_id, channel_id).await;
-                self.stop_rtc(guild_id, channel_id).await;
-                self.drop_call_crypto(guild_id, channel_id).await;
+                self.broadcast_outcome(outcome).await;
+                self.stop_call(guild_id, channel_id).await;
                 Ok(Reply::Voice(snapshot))
             }
             Op::SetVoiceState {
@@ -3313,7 +4967,7 @@ impl Daemon {
                         .map_err(control_error)?
                 };
                 let snapshot = voice_call(&outcome.snapshot, channel_id);
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 self.set_audio_state(guild_id, channel_id, muted, deafened, push_to_talk)
                     .await;
                 Ok(Reply::Voice(snapshot))
@@ -3357,8 +5011,67 @@ impl Daemon {
                     .and_then(|call| call.last_stats.clone());
                 Ok(Reply::VoiceAudio(stats))
             }
+            Op::StartVideo {
+                guild_id,
+                channel_id,
+                source,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                self.start_video(guild_id, channel_id, source)
+                    .await
+                    .map_err(IpcError::unsupported)?;
+                Ok(Reply::Unit)
+            }
+            Op::StopVideo {
+                guild_id,
+                channel_id,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                self.stop_video(guild_id, channel_id).await;
+                Ok(Reply::Unit)
+            }
             Op::ShutdownDaemon => Ok(Reply::Unit),
             Op::Capabilities => Ok(Reply::Capabilities(self.capabilities())),
+            Op::ListAudioDevices => Ok(self.audio_devices_reply()),
+            Op::SetAudioDevices {
+                capture_device,
+                playback_device,
+            } => {
+                if let Err(message) = audio_devices::validate(&capture_device, &playback_device) {
+                    self.report(ErrorClass::User, None, "audio devices", message.clone());
+                    return Err(IpcError::invalid(message));
+                }
+                let selected = AudioDevices {
+                    capture: capture_device,
+                    playback: playback_device,
+                };
+                // Persist first: a choice that cannot survive a restart must
+                // not be applied to the running calls.
+                if let Err(error) = audio_devices::save(&self.data_dir, &selected) {
+                    let message = format!("could not save the audio devices: {error}");
+                    self.report(ErrorClass::User, None, "audio devices", message.clone());
+                    return Err(IpcError::invalid(message));
+                }
+                *self
+                    .audio_devices
+                    .lock()
+                    .expect("audio devices mutex poisoned") = selected.clone();
+                // Every live call gets the new devices. A service that has
+                // already exited is ignored; its call is being torn down.
+                let audio = self.audio.lock().await;
+                for call in audio.values() {
+                    let _ = call.handle.send(AudioCommand::SetDevices {
+                        capture_device: selected.capture.clone(),
+                        playback_device: selected.playback.clone(),
+                    });
+                }
+                drop(audio);
+                Ok(self.audio_devices_reply())
+            }
             Op::Policy { guild_id } => {
                 // A stale or invented guild id must be distinguishable from a
                 // guild that is present and using the default policy.
@@ -3415,9 +5128,8 @@ impl Daemon {
     /// it silently falls back to the null backend when the device or server
     /// cannot open. The per-call stats name the backend that actually started,
     /// and [`resolved_backend`](ovvc_audio::resolved_backend) only names
-    /// `null` when the build has no live backend to try. Video is always
-    /// descriptor-only in this tree and is reported as such rather than as a
-    /// working engine.
+    /// `null` when the build has no live backend to try. Video reports the
+    /// capture path as available and names the camera feature separately.
     pub fn capabilities(&self) -> DaemonCapabilities {
         let requested = BackendKind::parse(&self.config.audio.backend).unwrap_or_default();
         let mut features = Vec::new();
@@ -3430,6 +5142,10 @@ impl Daemon {
         if ovvc_audio::pipewire_compiled() {
             features.push("live-audio".to_string());
         }
+        features.push("video".to_string());
+        if cfg!(feature = "v4l2") {
+            features.push("camera".to_string());
+        }
         features.push("e2ee".to_string());
         DaemonCapabilities {
             audio_backends_compiled: ovvc_audio::compiled_backends()
@@ -3438,10 +5154,14 @@ impl Daemon {
                 .collect(),
             audio_backend_selected: ovvc_audio::resolved_backend(requested).to_string(),
             audio_codecs: vec!["opus".to_string()],
-            media_transports_compiled: vec!["webrtc".to_string(), "libp2p".to_string()],
+            media_transports_compiled: vec![
+                "webrtc".to_string(),
+                "udp".to_string(),
+                "libp2p".to_string(),
+            ],
             media_transport_selected: self.config.media.transport.clone(),
             features,
-            video_descriptor_only: true,
+            video_descriptor_only: false,
         }
     }
 
@@ -3454,6 +5174,39 @@ impl Daemon {
             .iter()
             .map(|name| (*name).to_string())
             .collect()
+    }
+
+    /// The device list and the current runtime selection, shared by
+    /// `ListAudioDevices` and the setter's refreshed reply.
+    ///
+    /// A machine where the device backend cannot enumerate still has the
+    /// current names to show, so an enumeration failure is reported as a
+    /// diagnostic and the list is left empty rather than failing the request.
+    fn audio_devices_reply(&self) -> Reply {
+        let (capture_device, playback_device) = {
+            let devices = self
+                .audio_devices
+                .lock()
+                .expect("audio devices mutex poisoned");
+            (devices.capture.clone(), devices.playback.clone())
+        };
+        let devices = match ovvc_audio::list_devices() {
+            Ok(devices) => devices.into_iter().map(audio_device_dto).collect(),
+            Err(error) => {
+                self.report(
+                    ErrorClass::Operational,
+                    None,
+                    "audio devices",
+                    format!("could not list audio devices: {error}"),
+                );
+                Vec::new()
+            }
+        };
+        Reply::AudioDevices {
+            devices,
+            capture_device,
+            playback_device,
+        }
     }
 
     fn status(&self) -> DaemonStatusDto {
@@ -3469,7 +5222,7 @@ impl Daemon {
             version: env!("CARGO_PKG_VERSION").to_string(),
             pid: std::process::id(),
             data_dir: self.data_dir.display().to_string(),
-            socket: self.socket.display().to_string(),
+            socket: self.endpoint.socket_label(),
             started_at: self.started_at,
             uptime_secs: now_unix().saturating_sub(self.started_at),
             author_id: self.client.author_id(),
@@ -3479,7 +5232,7 @@ impl Daemon {
     }
 
     /// Connected peers across every guild, for the tray status line.
-    #[cfg(feature = "tray")]
+    #[cfg(all(feature = "tray", unix))]
     pub fn peer_count(&self) -> usize {
         self.client
             .list_guilds()
@@ -3501,6 +5254,104 @@ impl Daemon {
     /// Whether `channel_id` is a voice channel in this guild. Voice ops refuse
     /// a text channel rather than creating a control session that can never
     /// carry audio.
+    /// Find or create the one-to-one call channel in a direct-message guild.
+    ///
+    /// Direct guilds start with only a text channel, so the first call creates
+    /// a `call` voice channel on the shared log. Later calls on either side
+    /// find the same one, which is what makes both peers join one session.
+    fn ensure_dm_call_channel(&self, guild_id: GuildId) -> Result<ChannelId, IpcError> {
+        let views = self.client.list_channel_views(guild_id).map_err(to_ipc)?;
+        if let Some(view) = views
+            .iter()
+            .filter(|view| view.kind == ChannelKind::Voice && view.name == "call")
+            // Two peers can press call at the same time and create a channel
+            // each. Picking the lowest id is the same choice on both sides, so
+            // once the logs converge later joins use one channel instead of
+            // splitting by list order.
+            .min_by_key(|view| view.id)
+        {
+            return Ok(view.id);
+        }
+        Ok(self
+            .client
+            .create_channel_in(guild_id, "call", ChannelKind::Voice, None)
+            .map_err(to_ipc)?
+            .id)
+    }
+
+    /// Join one voice channel and start its media resources.
+    ///
+    /// Shared by [`Op::VoiceJoin`] and [`Op::StartDmCall`], so a direct call
+    /// takes exactly the same control, keyring, election and audio path as a
+    /// commune call.
+    async fn join_voice_call(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    ) -> Result<Option<VoiceSnapshot>, IpcError> {
+        if !self.is_voice_channel(guild_id, channel_id)? {
+            return Err(IpcError::invalid("not a voice channel"));
+        }
+        let members = self.members(guild_id);
+        let local = self.client.author_id();
+        let (outcome, added) = {
+            let mut hub = self.control.lock().await;
+            // Only undo the control join below when this request actually
+            // added the local member. A concurrent join that lost the
+            // start_audio race must not tear down the call the winning request
+            // just reported as joined.
+            let added = voice_call(
+                &hub.voice_snapshot(guild_id, channel_id, &members, now_ms()),
+                channel_id,
+            )
+            .map(|call| !call.members.iter().any(|member| member.author == local))
+            .unwrap_or(true);
+            let outcome = hub
+                .voice_join(
+                    guild_id,
+                    channel_id,
+                    &members,
+                    muted,
+                    deafened,
+                    push_to_talk,
+                    now_ms(),
+                )
+                .map_err(control_error)?;
+            (outcome, added)
+        };
+        let snapshot = voice_call(&outcome.snapshot, channel_id);
+        self.broadcast_outcome(outcome).await;
+        // Create the call's keyring, publish its first epoch and start every
+        // per-call resource before any media can flow. The join forces a
+        // rotation, so the first published epoch is tied to the roster the join
+        // produced. A failure means the call would have no audio, so undo the
+        // control membership and return the reason rather than leaving a silent
+        // call behind.
+        if let Err(error) = self
+            .start_call(guild_id, channel_id, muted, deafened, push_to_talk)
+            .await
+        {
+            if added {
+                let members = self.members(guild_id);
+                let rolled_back = {
+                    let mut hub = self.control.lock().await;
+                    hub.voice_leave(guild_id, channel_id, &members, now_ms())
+                };
+                if let Ok(outcome) = rolled_back {
+                    self.broadcast_outcome(outcome).await;
+                }
+            }
+            return Err(IpcError::unsupported(format!(
+                "the call would have no audio and was not joined: {error}"
+            )));
+        }
+        self.start_udp_call(guild_id, channel_id).await;
+        Ok(snapshot)
+    }
+
     fn is_voice_channel(&self, guild_id: GuildId, channel_id: ChannelId) -> Result<bool, IpcError> {
         Ok(self
             .client
@@ -3546,6 +5397,7 @@ impl Daemon {
                 .map(|address| address.to_string())
                 .collect(),
             peers,
+            nat: live.nat.map(nat_profile_dto),
         }
     }
 
@@ -3879,7 +5731,7 @@ impl Daemon {
             hub.reannounce_voice_join(guild_id, channel_id, &members, now_ms())
         };
         match outcome {
-            Ok(Some(outcome)) => self.broadcast_outcome(outcome),
+            Ok(Some(outcome)) => self.broadcast_outcome(outcome).await,
             Ok(None) => return,
             Err(error) => {
                 self.report(
@@ -3906,7 +5758,7 @@ impl Daemon {
             hub.voice_sync_request(guild_id, channel_id, &members, now_ms())
         };
         match outcome {
-            Ok(outcome) => self.broadcast_outcome(outcome),
+            Ok(outcome) => self.broadcast_outcome(outcome).await,
             Err(error) => self.report(
                 ErrorClass::Operational,
                 Some(guild_id),
@@ -3954,7 +5806,7 @@ impl Daemon {
         };
         match outcome {
             Ok(outcome) => {
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 // The hub verified the frame, so an RTC signal is authentic
                 // and may be handed to the media transport. A media key is
                 // installed before the roster reconcile so the new epoch is
@@ -3964,14 +5816,35 @@ impl Daemon {
                 }
                 if frame.kind.rtc_target().is_some() {
                     self.handle_rtc_control(guild_id, &frame).await;
-                } else if matches!(
-                    frame.kind,
-                    ControlKind::VoiceJoin { .. } | ControlKind::VoiceLeave { .. }
-                ) && let Some(channel_id) = frame.kind.voice_channel()
+                }
+                if frame.kind.nat_target().is_some() {
+                    self.handle_nat_control(guild_id, &frame).await;
+                }
+                if frame.kind.rtc_target().is_none()
+                    && matches!(
+                        frame.kind,
+                        ControlKind::VoiceJoin { .. } | ControlKind::VoiceLeave { .. }
+                    )
+                    && let Some(channel_id) = frame.kind.voice_channel()
                 {
                     // Only a join or leave changes the peer set; heartbeats and
                     // state updates arrive every second and need no redial.
                     self.reconcile_rtc(guild_id, channel_id).await;
+                }
+                // Candidate frames can race a peer's VoiceJoin, so retry the
+                // exchange on the call's one-second traffic until the actor
+                // exists. `ensure_udp_peer` stops resending once it does.
+                if self.udp_enabled()
+                    && matches!(
+                        frame.kind,
+                        ControlKind::VoiceJoin { .. }
+                            | ControlKind::VoiceLeave { .. }
+                            | ControlKind::VoiceHeartbeat { .. }
+                            | ControlKind::VoiceState { .. }
+                    )
+                    && let Some(channel_id) = frame.kind.voice_channel()
+                {
+                    self.start_udp_call(guild_id, channel_id).await;
                 }
                 if let Some(due) = resync
                     && due.allowed
@@ -4047,34 +5920,59 @@ impl Daemon {
         }
     }
 
-    pub async fn expire_control(&self) {
+    /// Renew every lease this daemon owes, and broadcast the frames.
+    ///
+    /// This runs on its own timer at the election's heartbeat interval, not
+    /// on the one-second control tick. The lease is only a few heartbeats
+    /// long, and a busy second on the tick (capacity sampling, expiry,
+    /// audio reconcile) used to consume most of that margin; a single delayed
+    /// tick could then let a healthy master's lease lapse and rotate the
+    /// coordinator for no reason. At the advertised interval the margin is
+    /// the full lease, so ordinary load cannot churn the election.
+    pub async fn heartbeat_control(&self) {
         let now = now_ms();
-        // Sample before the heartbeat so the frame this tick signs carries the
-        // current real capacity rather than last tick's value or the constant
-        // placeholder.
+        // Sample before the heartbeat so the frame carries the current real
+        // capacity rather than the last sample or the constant placeholder.
         let priority = self.sample_capacity().await;
-        {
-            let mut hub = self.control.lock().await;
-            hub.set_local_priority(priority);
-            // Renew the local heartbeats first: the lease and the member
-            // last-seen stamps must be current before the expiry pass
-            // considers dropping anything. A call with no user input then
-            // stays up indefinitely.
-            match hub.heartbeat(now) {
-                Ok(outgoing) => {
-                    for frame in outgoing {
-                        self.client.broadcast_control(&frame);
+        let mut hub = self.control.lock().await;
+        hub.set_local_priority(priority);
+        // Renew the local heartbeats first: the lease and the member
+        // last-seen stamps must be current before the expiry pass considers
+        // dropping anything. A call with no user input then stays up
+        // indefinitely.
+        match hub.heartbeat(now) {
+            Ok(outgoing) => {
+                for frame in outgoing {
+                    if let Err(error) = self.client.broadcast_control(&frame) {
+                        self.log_only(
+                            ErrorClass::Operational,
+                            Some(frame.guild_id),
+                            "control heartbeat",
+                            format!("could not send control heartbeat: {error}"),
+                        );
                     }
                 }
-                Err(error) => {
-                    self.report(
-                        ErrorClass::Operational,
-                        None,
-                        "control heartbeat",
-                        format!("could not sign control heartbeat: {error}"),
-                    );
-                }
             }
+            Err(error) => {
+                self.report(
+                    ErrorClass::Operational,
+                    None,
+                    "control heartbeat",
+                    format!("could not sign control heartbeat: {error}"),
+                );
+            }
+        }
+    }
+
+    /// The cadence the election expects heartbeats at.
+    pub async fn heartbeat_interval(&self) -> std::time::Duration {
+        self.control.lock().await.heartbeat_interval()
+    }
+
+    pub async fn expire_control(&self) {
+        let now = now_ms();
+        {
+            let mut hub = self.control.lock().await;
             for event in hub.expire(now) {
                 self.emit(event);
             }
@@ -4109,9 +6007,7 @@ impl Daemon {
                     .any(|member| member.author == local_author)
             });
             if !still_in_call {
-                self.stop_audio(guild_id, channel_id).await;
-                self.stop_rtc(guild_id, channel_id).await;
-                self.drop_call_crypto(guild_id, channel_id).await;
+                self.stop_call(guild_id, channel_id).await;
             } else {
                 // A member lease that expired changes the call's peer set even
                 // though no control frame was produced.
@@ -4120,17 +6016,46 @@ impl Daemon {
         }
     }
 
-    fn broadcast_outcome(&self, outcome: HubOutcome) {
+    async fn broadcast_outcome(&self, outcome: HubOutcome) {
         for event in outcome.events {
+            // A peer that just joined cannot decode video until a keyframe
+            // arrives. Ask the local capture services for one now instead of
+            // waiting up to a whole interval.
+            if let DaemonEvent::Voice {
+                guild_id,
+                channel_id,
+                change,
+                ..
+            } = &event
+                && matches!(change, VoiceChange::Joined(_))
+            {
+                self.request_video_keyframe(*guild_id, *channel_id).await;
+            }
             self.emit(event);
         }
         for frame in outcome.outgoing {
-            match frame.kind.rtc_target() {
+            let result = match frame.kind.rtc_target().or_else(|| frame.kind.nat_target()) {
                 // SDP and ICE candidates are addressed to one author and
                 // carry private addresses, so they never go to the guild.
                 Some((_, to)) => self.client.send_control_to(frame.guild_id, to, &frame),
                 None => self.client.broadcast_control(&frame),
+            };
+            if let Err(error) = result {
+                self.log_only(
+                    ErrorClass::Operational,
+                    Some(frame.guild_id),
+                    "control send",
+                    format!("could not send control frame: {error}"),
+                );
             }
+        }
+    }
+
+    /// Ask every local video service on this call to key its next frame.
+    async fn request_video_keyframe(&self, guild_id: GuildId, channel_id: ChannelId) {
+        let video = self.video.lock().await;
+        if let Some(call) = video.get(&(guild_id, channel_id)) {
+            call.handle.request_keyframe();
         }
     }
 }
@@ -4185,14 +6110,9 @@ fn is_stale_voice_control(
     if !members.contains(&frame.from) || frame.verify().is_err() {
         return false;
     }
-    let ovvc_control::ControlError::Invalid(message) = error else {
-        return false;
-    };
     matches!(
-        message.as_str(),
-        "voice coordinator frame from a member outside the call"
-            | "voice key from a member outside the call"
-            | "rtc signalling from a member outside the call"
+        error,
+        ovvc_control::ControlError::OutsideCall(_) | ovvc_control::ControlError::RtcOutsideCall
     )
 }
 
@@ -4219,6 +6139,7 @@ fn network_options(options: NetworkOptionsDto) -> Result<NetworkOptions, IpcErro
         relay: None,
         upnp: options.upnp,
         natpmp: options.natpmp,
+        stun_servers: options.stun_servers,
         ..NetworkOptions::default()
     };
     for address in options.listen {
@@ -4329,6 +6250,8 @@ fn classify_control_error(error: &ovvc_control::ControlError) -> ErrorClass {
         | ControlError::TooLarge(_)
         | ControlError::UnsupportedVersion(_)
         | ControlError::Postcard(_)
+        | ControlError::OutsideCall(_)
+        | ControlError::RtcOutsideCall
         | ControlError::Invalid(_) => ErrorClass::Security,
         ControlError::RateLimited | ControlError::Media(_) => ErrorClass::Operational,
         ControlError::Core(error) => ErrorClass::from_core_error(error),
@@ -4363,6 +6286,22 @@ mod tests {
     use super::*;
     use tokio::sync::watch;
 
+    #[test]
+    fn a_configured_listen_address_is_used_for_online_guilds() {
+        let mut config = ovvc_config::Config::default();
+        config.daemon.network.listen = vec!["/ip4/192.0.2.10/tcp/41000".to_string()];
+        config.daemon.network.upnp = true;
+        let options = online_network_options(&config);
+        assert_eq!(
+            options.listen,
+            vec!["/ip4/192.0.2.10/tcp/41000".to_string()]
+        );
+        assert!(options.upnp);
+
+        let default = online_network_options(&ovvc_config::Config::default());
+        assert_eq!(default.listen, vec!["/ip4/0.0.0.0/tcp/0".to_string()]);
+    }
+
     fn test_daemon(dir: &std::path::Path) -> Daemon {
         test_daemon_with_config(dir, ovvc_config::Config::default())
     }
@@ -4374,8 +6313,9 @@ mod tests {
             client,
             Arc::new(config),
             dir.to_path_buf(),
-            dir.join("daemon.sock"),
+            Endpoint::Unix(dir.join("daemon.sock")),
             shutdown,
+            None,
         )
     }
 
@@ -4497,6 +6437,10 @@ mod tests {
             daemon.client.author_id(),
             CallId::for_channel(channel_id),
             ovvc_rtc::RtcConfig::default(),
+            Arc::new(RwLock::new(MediaKeyring::generate(
+                daemon.client.author_id(),
+                CallId::for_channel(channel_id),
+            ))),
             tx,
         )
         .expect("RTC manager");
@@ -4566,36 +6510,127 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_error_event_removes_the_dead_service_and_clears_its_stats() {
+    async fn an_error_reports_without_retiring_a_service_that_keeps_running() {
         let dir = tempfile::tempdir().expect("temp dir");
         let daemon = test_daemon(dir.path());
         let (guild_id, channel_id, generation) = start(&daemon).await;
+        let mut events = daemon.subscribe();
 
+        // A refused device switch emits Error but the service keeps running.
         daemon
             .handle_audio_event(AudioEventEnvelope {
                 guild_id,
                 channel_id,
                 generation,
-                event: AudioEvent::Error("device unplugged".to_string()),
+                event: AudioEvent::Error("could not switch devices".to_string()),
             })
             .await;
 
+        assert!(
+            daemon
+                .audio
+                .lock()
+                .await
+                .contains_key(&(guild_id, channel_id)),
+            "an error retired a service that is still running"
+        );
+        match events.try_recv().expect("diagnostic event") {
+            DaemonEvent::Diagnostic(diagnostic) => {
+                assert!(diagnostic.message.contains("could not switch devices"))
+            }
+            other => panic!("expected an audio diagnostic, got {other:?}"),
+        }
+
+        // A fatal error is followed by Stopped, and that retires the service.
+        daemon
+            .handle_audio_event(AudioEventEnvelope {
+                guild_id,
+                channel_id,
+                generation,
+                event: AudioEvent::Stopped,
+            })
+            .await;
         assert!(
             !daemon
                 .audio
                 .lock()
                 .await
                 .contains_key(&(guild_id, channel_id)),
-            "an error left a handle to the exited service in the map"
+            "the matching Stopped did not retire the service"
         );
-        assert!(
-            daemon
-                .audio
-                .lock()
-                .await
-                .get(&(guild_id, channel_id))
-                .is_none(),
-            "the old stats must not outlive the service"
+    }
+
+    #[tokio::test]
+    async fn setting_audio_devices_updates_the_reply_and_the_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+
+        let reply = daemon
+            .dispatch(Op::SetAudioDevices {
+                capture_device: "plughw:1,0".to_string(),
+                playback_device: "plughw:0,0".to_string(),
+            })
+            .await
+            .expect("the device choice is accepted");
+        match reply {
+            Reply::AudioDevices {
+                capture_device,
+                playback_device,
+                ..
+            } => {
+                assert_eq!(capture_device, "plughw:1,0");
+                assert_eq!(playback_device, "plughw:0,0");
+            }
+            other => panic!("unexpected audio device reply: {other:?}"),
+        }
+        assert_eq!(
+            audio_devices::load(dir.path()),
+            AudioDevices {
+                capture: "plughw:1,0".to_string(),
+                playback: "plughw:0,0".to_string(),
+            }
+        );
+
+        // Release the store lock before pretending to restart: the daemon
+        // owns the only client handle, so dropping it closes redb.
+        drop(daemon);
+        // A restart reads the same file, so the choice outlives the process.
+        let restarted = test_daemon(dir.path());
+        match restarted
+            .dispatch(Op::ListAudioDevices)
+            .await
+            .expect("list")
+        {
+            Reply::AudioDevices {
+                capture_device,
+                playback_device,
+                ..
+            } => {
+                assert_eq!(capture_device, "plughw:1,0");
+                assert_eq!(playback_device, "plughw:0,0");
+            }
+            other => panic!("unexpected audio device reply: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_audio_device_choice_is_refused_and_not_saved() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let before = audio_devices::load(dir.path());
+
+        let error = daemon
+            .dispatch(Op::SetAudioDevices {
+                capture_device: String::new(),
+                playback_device: "default".to_string(),
+            })
+            .await
+            .expect_err("an empty device name is invalid");
+        assert!(matches!(error.kind, ovvc_ipc::ErrorKind::InvalidInput));
+        assert_eq!(
+            audio_devices::load(dir.path()),
+            before,
+            "a refused choice was written to the file"
         );
     }
 
@@ -4815,7 +6850,10 @@ mod tests {
             .expect("local join");
         let mut events = daemon.events.subscribe();
 
-        daemon.refresh_call_keys(guild_id, channel_id, true).await;
+        daemon
+            .refresh_call_keys(guild_id, channel_id, true)
+            .await
+            .expect("the join key is published");
         let first = next_voice_key(&mut events, guild_id, channel_id).await;
 
         // The first frame was never confirmed: either the hub rejected the
@@ -4828,7 +6866,10 @@ mod tests {
             .get_mut(&(guild_id, channel_id))
             .expect("crypto entry")
             .published = None;
-        daemon.refresh_call_keys(guild_id, channel_id, false).await;
+        daemon
+            .refresh_call_keys(guild_id, channel_id, false)
+            .await
+            .expect("the retry key is published");
         let second = next_voice_key(&mut events, guild_id, channel_id).await;
 
         assert_eq!(
@@ -4844,7 +6885,7 @@ mod tests {
         let call_id = CallId::for_channel(channel_id);
         let mut peer_keys = MediaKeyring::generate(peer, call_id);
         peer_keys
-            .rotate_to(epoch)
+            .adopt_hub(None, epoch)
             .expect("peer aligns to the epoch");
         peer_keys
             .install_peer(local, epoch, daemon_public)
@@ -4897,12 +6938,7 @@ mod tests {
             EpochUpdate::Advance(103)
         );
         assert_eq!(
-            plan_epoch_update(
-                103,
-                104,
-                true,
-                MAX_EPOCH_ADVANCES_PER_ROTATION - 1
-            ),
+            plan_epoch_update(103, 104, true, MAX_EPOCH_ADVANCES_PER_ROTATION - 1),
             EpochUpdate::Advance(104)
         );
         // The budget is exhausted: a member cannot spin the rotation forever.
@@ -4916,10 +6952,7 @@ mod tests {
             EpochUpdate::Ignore
         );
         // A stale epoch is always ignored.
-        assert_eq!(
-            plan_epoch_update(101, 100, true, 0),
-            EpochUpdate::Ignore
-        );
+        assert_eq!(plan_epoch_update(101, 100, true, 0), EpochUpdate::Ignore);
     }
 
     #[test]
@@ -4963,7 +6996,7 @@ mod tests {
             },
         );
 
-        let (e2ee, reported_epoch, _) = daemon.e2ee_metrics(guild_id, channel_id).await;
+        let (e2ee, reported_epoch, _) = daemon.e2ee_metrics(guild_id, channel_id, None).await;
         assert_eq!(reported_epoch, epoch);
         assert!(
             !e2ee,
@@ -4984,7 +7017,7 @@ mod tests {
                 .install_peer(peer, epoch, peer_keys.public_key())
                 .expect("peer key");
         }
-        let (e2ee, _, _) = daemon.e2ee_metrics(guild_id, channel_id).await;
+        let (e2ee, _, _) = daemon.e2ee_metrics(guild_id, channel_id, None).await;
         assert!(e2ee, "a keyed peer pair must report E2EE");
     }
 
@@ -5179,15 +7212,9 @@ mod tests {
             1,
         )
         .expect("sign a member frame");
-        let stale = ovvc_control::ControlError::Invalid(
-            "voice coordinator frame from a member outside the call".to_string(),
-        );
-        let key = ovvc_control::ControlError::Invalid(
-            "voice key from a member outside the call".to_string(),
-        );
-        let rtc = ovvc_control::ControlError::Invalid(
-            "rtc signalling from a member outside the call".to_string(),
-        );
+        let stale = ovvc_control::ControlError::OutsideCall("voice coordinator frame");
+        let key = ovvc_control::ControlError::OutsideCall("voice key");
+        let rtc = ovvc_control::ControlError::RtcOutsideCall;
         for error in [&stale, &key, &rtc] {
             assert!(
                 is_stale_voice_control(error, &frame, &members),

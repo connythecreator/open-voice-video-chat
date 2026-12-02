@@ -4,6 +4,7 @@ pub mod error;
 pub mod identity;
 pub mod invite;
 pub mod markdown;
+pub mod media;
 pub mod mentions;
 pub mod model;
 pub mod policy;
@@ -20,18 +21,21 @@ pub use diagnostic::{Diagnostic, ErrorClass};
 pub use error::{CoreError, Result};
 pub use identity::Identity;
 pub use invite::{Invite, InviteBody};
-pub use mentions::{has_mention_syntax, parse_mentions};
-pub use policy::{
-    CallScope, ClientPolicyFloor, Discovery, GuildPolicy, GuildProfile, GuildTopology, HardwareKeys,
-    HubMode, HubPolicy, HubTrust, IdentityPolicy, KeyCustody, MediaPolicy, MediaTopology,
-    POLICY_VERSION, PaddingPolicy, PluginPolicy, RetentionPolicy, StoragePolicy, TimestampPolicy,
-    TransportPolicy,
+pub use media::{
+    CallId, MAX_MEDIA_PACKET_BYTES, MAX_MEDIA_PLAINTEXT_BYTES, MEDIA_WIRE_OVERHEAD_BYTES,
 };
+pub use mentions::{has_mention_syntax, parse_mentions};
 pub use model::{
     AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView, DirectConversation,
-    EventBody, EventId, EventKind, GuildId, GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS,
-    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_PRONOUNS_BYTES,
-    MemberInfo, MemberProfile, SearchHit, SignedEvent, direct_guild_id,
+    EVENT_VERSION, EventBody, EventId, EventKind, GuildId, GuildMeta, MAX_EMOJI_BYTES,
+    MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, SearchHit, SignedEvent,
+    decode_canonical, direct_guild_id, now_unix, supported_event_version,
+};
+pub use policy::{
+    CallScope, ClientPolicyFloor, Discovery, GuildPolicy, GuildTopology, HardwareKeys, HubMode,
+    HubPolicy, HubTrust, IdentityPolicy, KeyCustody, MediaPolicy, MediaTopology, POLICY_VERSION,
+    PaddingPolicy, PluginPolicy, RetentionPolicy, StoragePolicy, TimestampPolicy, TransportPolicy,
 };
 pub use settings::{NotificationSettings, QuietHours};
 pub use storage::{CreatedGuild, EventPage, SharedStorage, Storage, SyncCursor, shared_storage};

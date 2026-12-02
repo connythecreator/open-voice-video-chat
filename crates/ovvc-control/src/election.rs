@@ -279,11 +279,25 @@ pub struct Candidate {
 impl Candidate {
     /// Strictly better than `other`, with a deterministic author-id tie-break.
     /// A lower author id wins so every peer computes the same result.
+    ///
+    /// This uses [`Priority`]'s `Ord`, which buckets noisy fields such as RTT,
+    /// not its derived `Eq`, which compares them raw. Raw values almost never
+    /// match, so an `==` test here would skip the tie-break and leave every
+    /// peer to pick an arbitrary candidate out of hash order.
     fn better_than(&self, other: &Candidate) -> bool {
-        self.priority > other.priority
-            || (self.priority == other.priority && self.author < other.author)
+        match self.priority.cmp(&other.priority) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => self.author < other.author,
+        }
     }
 }
+
+/// The default election lease, and the presence expiry it implies.
+pub const DEFAULT_LEASE_MS: u64 = 3000;
+/// A presence stamp stays visible for two lease windows. Frontends that
+/// refresh a held presence use this rather than copying the value.
+pub const DEFAULT_PRESENCE_TTL_MS: u64 = 2 * DEFAULT_LEASE_MS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElectionConfig {
@@ -329,11 +343,18 @@ pub struct ElectionConfig {
     pub health_sustain_ms: u64,
 }
 
+impl ElectionConfig {
+    /// How long a presence stamp stays visible, derived from this lease.
+    pub const fn presence_ttl_ms(&self) -> u64 {
+        2 * self.lease_ms
+    }
+}
+
 impl Default for ElectionConfig {
     fn default() -> Self {
         Self {
-            lease_ms: 3000,
-            heartbeat_ms: 500,
+            lease_ms: DEFAULT_LEASE_MS,
+            heartbeat_ms: 1000,
             preemption_dampen_ms: 5000,
             takeover_grace_ms: 500,
             claim_timeout_ms: 20_000,
@@ -495,11 +516,17 @@ impl Election {
         }
     }
 
-    pub fn view(&self) -> ElectionView {
+    /// The visible election state at `now_ms`.
+    ///
+    /// The caller supplies the clock so a snapshot taken between ticks still
+    /// hides candidates whose freshness window has elapsed. Using the clock of
+    /// the last election call would return a view that is older than the
+    /// caller asked for.
+    pub fn view(&self, now_ms: u64) -> ElectionView {
         let mut candidates: Vec<_> = self
             .claims
             .iter()
-            .filter(|(_, claim)| self.visible(claim, self.now_ms))
+            .filter(|(_, claim)| self.visible(claim, now_ms))
             .map(|(author, claim)| Candidate {
                 author: *author,
                 priority: claim.priority,
@@ -521,11 +548,29 @@ impl Election {
                 Ordering::Equal
             }
         });
+        // A caller can ask for a view between ticks. If the master or backup
+        // has since gone silent, naming it would let a snapshot route media
+        // to a member its own candidate list has already dropped.
+        let master = self.master.clone().filter(|candidate| {
+            self.claims
+                .get(&candidate.author)
+                .is_some_and(|claim| claim.is_live(now_ms, self.config.claim_timeout_ms))
+        });
+        let backup = self.backup.clone().filter(|candidate| {
+            self.claims
+                .get(&candidate.author)
+                .is_some_and(|claim| claim.is_live(now_ms, self.config.claim_timeout_ms))
+        });
+        let lease_until_ms = if master.is_some() {
+            self.lease_until_ms
+        } else {
+            0
+        };
         ElectionView {
             term: self.term,
-            master: self.master.clone(),
-            backup: self.backup.clone(),
-            lease_until_ms: self.lease_until_ms,
+            master,
+            backup,
+            lease_until_ms,
             candidates,
         }
     }
@@ -638,8 +683,11 @@ impl Election {
         // keeps its claim and its liveness, but it cannot be the replacement's
         // backup or take the role straight back on the next heartbeat.
         if let Some(claim) = self.claims.get_mut(&author) {
-            claim.degraded_until_ms = now_ms
-                .saturating_add(self.config.health_sustain_ms.max(self.config.preemption_dampen_ms));
+            claim.degraded_until_ms = now_ms.saturating_add(
+                self.config
+                    .health_sustain_ms
+                    .max(self.config.preemption_dampen_ms),
+            );
         }
         self.term = self.term.saturating_add(1);
         self.last_change_ms = now_ms;
@@ -722,7 +770,11 @@ impl Election {
                 .lease_until_ms
                 .saturating_add(self.config.takeover_grace_ms)
         {
-            return ElectionChange::Unchanged;
+            // The backup is a pure function of the live claims. Recompute it
+            // even when nothing expired: a heartbeat from the current backup
+            // returns early, so without this a stale backup can outlive a
+            // better candidate and two peers can settle on different backups.
+            return self.recompute(now_ms, false);
         }
 
         // The master is silent. Record the expiry instant as the positive
@@ -1103,6 +1155,14 @@ mod tests {
     use super::*;
     use ovvc_core::GuildId;
 
+    #[test]
+    fn the_presence_ttl_matches_the_default_lease() {
+        assert_eq!(
+            ElectionConfig::default().presence_ttl_ms(),
+            DEFAULT_PRESENCE_TTL_MS
+        );
+    }
+
     fn election() -> Election {
         let guild = GuildId([1; 32]);
         Election::new(
@@ -1147,6 +1207,67 @@ mod tests {
         election.claim(bob, priority(1), 0);
         election.claim(alice, priority(1), 0);
         assert_eq!(election.master().unwrap().author, alice);
+    }
+
+    #[test]
+    fn bucket_equal_priorities_still_tie_break_on_the_author() {
+        let low = AuthorId([1; 32]);
+        let high = AuthorId([2; 32]);
+        // Same rank bucket, different raw samples: the derived `Eq` sees a
+        // difference, the bucketed `Ord` does not. The lower author must still
+        // win, or two peers can pick different coordinators.
+        let mut low_priority = priority(1);
+        low_priority.rtt_ms = 20;
+        low_priority.worst_rtt_ms = 20;
+        low_priority.uptime_secs = 900;
+        let mut high_priority = priority(1);
+        high_priority.rtt_ms = 10;
+        high_priority.worst_rtt_ms = 10;
+        high_priority.uptime_secs = 1;
+        assert_eq!(low_priority.cmp(&high_priority), Ordering::Equal);
+        assert_ne!(low_priority, high_priority);
+
+        let low = Candidate {
+            author: low,
+            priority: low_priority,
+        };
+        let high = Candidate {
+            author: high,
+            priority: high_priority,
+        };
+        assert!(low.better_than(&high));
+        assert!(!high.better_than(&low));
+    }
+
+    #[test]
+    fn a_tick_repairs_a_stale_backup_without_an_expiry() {
+        let mut election = election();
+        let master = AuthorId([1; 32]);
+        let low = AuthorId([2; 32]);
+        let high = AuthorId([3; 32]);
+        election.claim(master, priority(1), 1_000);
+        election.claim(low, priority(1), 1_000);
+        election.claim(high, priority(1), 1_000);
+        assert_eq!(election.master().unwrap().author, master);
+        assert_eq!(election.backup().unwrap().author, low);
+
+        // A heartbeat from the master returns early, so this is the state a
+        // missed heartbeat from the lower author leaves behind: the stored
+        // backup is still the higher author while both claims are live.
+        election.backup = Some(Candidate {
+            author: high,
+            priority: priority(1),
+        });
+        election.heartbeat(master, Role::Master, priority(1), 1_500);
+        assert_eq!(election.backup().unwrap().author, high);
+
+        let change = election.tick(1_500);
+        assert_eq!(
+            election.backup().unwrap().author,
+            low,
+            "the tick did not recompute the backup"
+        );
+        assert!(matches!(change, ElectionChange::BackupChanged { .. }));
     }
 
     #[test]
@@ -1323,7 +1444,7 @@ mod tests {
         election.claim(bob, Priority::local(), 0);
         assert_eq!(election.master().unwrap().author, bob);
         assert_eq!(
-            election.view().candidates.first().unwrap().author,
+            election.view(0).candidates.first().unwrap().author,
             bob,
             "eligible candidates sort before ineligible ones"
         );
@@ -1485,7 +1606,11 @@ mod tests {
         assert_eq!(election.master().unwrap().author, bob);
         assert_eq!(election.backup().unwrap().author, carol);
         assert!(
-            !election.view().candidates.iter().any(|c| c.author == alice),
+            !election
+                .view(21_001)
+                .candidates
+                .iter()
+                .any(|c| c.author == alice),
             "a dead master must not remain a candidate"
         );
         assert!(!election.claims.contains_key(&alice));
@@ -1511,7 +1636,36 @@ mod tests {
         ));
         assert!(election.master().is_none());
         assert!(election.backup().is_none());
-        assert!(election.view().candidates.is_empty());
+        assert!(election.view(21_001).candidates.is_empty());
+    }
+
+    #[test]
+    fn a_view_between_ticks_does_not_name_an_expired_master() {
+        let mut election = election();
+        let alice = AuthorId([1; 32]);
+        let bob = AuthorId([2; 32]);
+        election.claim(alice, priority(5), 1000);
+        election.claim(bob, priority(4), 1000);
+        election.tick(1000);
+        assert_eq!(
+            election.master().map(|candidate| candidate.author),
+            Some(alice)
+        );
+
+        let later = 1000 + election.config.claim_timeout_ms + 1;
+        let view = election.view(later);
+        assert!(
+            view.master.is_none(),
+            "an expired master must not be named between ticks"
+        );
+        assert_eq!(view.lease_until_ms, 0);
+        assert!(
+            !view
+                .candidates
+                .iter()
+                .any(|candidate| candidate.author == alice),
+            "the same view must not list the expired master as a candidate"
+        );
     }
 
     #[test]
@@ -1608,7 +1762,10 @@ mod tests {
             } if new == carol
         ));
         assert_eq!(election.master().unwrap().author, carol);
-        assert!(election.backup().is_none(), "the dead backup is not promoted");
+        assert!(
+            election.backup().is_none(),
+            "the dead backup is not promoted"
+        );
     }
 
     #[test]
@@ -1665,7 +1822,7 @@ mod tests {
         assert_ne!(election.master().unwrap().author, bob);
         assert!(
             !election
-                .view()
+                .view(6200)
                 .candidates
                 .iter()
                 .any(|candidate| candidate.author == alice),

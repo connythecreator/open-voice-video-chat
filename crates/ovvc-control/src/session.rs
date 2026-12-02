@@ -8,10 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::election::{Election, ElectionConfig, ElectionView};
 use crate::error::{ControlError, Result};
-use crate::frame::{
-    CodecDecision, ControlFrame, ControlKind, PresenceStatus, Role, RosterMember, SessionId,
-    Topology,
-};
+use crate::frame::{ControlFrame, ControlKind, PresenceStatus, Role, RosterMember, SessionId};
 use crate::replay::{RateLimiter, ReplayGuard};
 
 /// A presence/typing entry for the frontend.
@@ -29,8 +26,6 @@ pub struct ControlSnapshot {
     pub session_id: SessionId,
     pub roster: Vec<RosterMember>,
     pub election: ElectionView,
-    pub topology: Topology,
-    pub codec: Option<CodecDecision>,
     pub typing: Vec<TypingState>,
     /// One entry per live voice call in this session.
     pub voice: Vec<VoiceSnapshot>,
@@ -78,8 +73,6 @@ pub struct ControlSession {
     pub session_id: SessionId,
     pub roster: BTreeMap<AuthorId, RosterMember>,
     pub election: Election,
-    pub topology: Topology,
-    pub codec: Option<CodecDecision>,
     pub members: BTreeSet<AuthorId>,
     typing: HashMap<(AuthorId, ChannelId), u64>,
     voice: VoicePlane,
@@ -121,8 +114,6 @@ impl ControlSession {
             session_id,
             roster: BTreeMap::new(),
             election: Election::new(guild_id, session_id, config),
-            topology: Topology::default(),
-            codec: None,
             members: members.into_iter().collect(),
             typing: HashMap::new(),
             voice: VoicePlane::with_policy(media_policy.call_scope, media_policy.hub),
@@ -281,24 +272,16 @@ impl ControlSession {
             match &frame.kind {
                 ControlKind::Claim { .. }
                 | ControlKind::Heartbeat { .. }
-                | ControlKind::State { .. }
                 | ControlKind::Roster { .. } => {
-                    return Err(ControlError::Invalid(
-                        "voice coordinator frame from a member outside the call".to_string(),
-                    ));
+                    return Err(ControlError::OutsideCall("voice coordinator frame"));
                 }
                 ControlKind::RtcOffer { .. }
                 | ControlKind::RtcAnswer { .. }
                 | ControlKind::RtcCandidate { .. }
-                | ControlKind::RtcBye { .. } => {
-                    return Err(ControlError::Invalid(
-                        "rtc signalling from a member outside the call".to_string(),
-                    ));
-                }
+                | ControlKind::RtcBye { .. }
+                | ControlKind::NatCandidate { .. } => return Err(ControlError::RtcOutsideCall),
                 ControlKind::VoiceKey { .. } => {
-                    return Err(ControlError::Invalid(
-                        "voice key from a member outside the call".to_string(),
-                    ));
+                    return Err(ControlError::OutsideCall("voice key"));
                 }
                 _ => {}
             }
@@ -349,7 +332,7 @@ impl ControlSession {
                 self.roster.remove(&frame.from);
                 self.typing.retain(|(author, _), _| *author != frame.from);
                 if self.election.remove(frame.from, now_ms).is_change() {
-                    effects.push(SessionEffect::ElectionChanged(self.election.view()));
+                    effects.push(SessionEffect::ElectionChanged(self.election.view(now_ms)));
                 }
                 effects.push(SessionEffect::Presence {
                     author: frame.from,
@@ -360,7 +343,7 @@ impl ControlSession {
             ControlKind::Claim { priority } => {
                 let change = self.election.claim(frame.from, *priority, now_ms);
                 if change.is_change() {
-                    effects.push(SessionEffect::ElectionChanged(self.election.view()));
+                    effects.push(SessionEffect::ElectionChanged(self.election.view(now_ms)));
                 }
             }
             ControlKind::Heartbeat { role, priority } => {
@@ -368,31 +351,7 @@ impl ControlSession {
                     .election
                     .heartbeat(frame.from, *role, *priority, now_ms);
                 if change.is_change() {
-                    effects.push(SessionEffect::ElectionChanged(self.election.view()));
-                }
-            }
-            ControlKind::State {
-                master,
-                backup,
-                term,
-                topology,
-                codec,
-            } => {
-                // A coordinator's word is only worth taking from a coordinator.
-                if !self.election.role_for(frame.from).is_coordinator() {
-                    return Err(ControlError::Invalid(
-                        "state frame from a non-coordinator".to_string(),
-                    ));
-                }
-                if self.election.observe_state(*term, *master, *backup, now_ms) {
-                    self.topology = topology.clone();
-                    self.codec = codec.clone();
-                    effects.push(SessionEffect::ElectionChanged(self.election.view()));
-                    effects.push(SessionEffect::StateChanged {
-                        term: *term,
-                        master: *master,
-                        backup: *backup,
-                    });
+                    effects.push(SessionEffect::ElectionChanged(self.election.view(now_ms)));
                 }
             }
             ControlKind::Roster { members } => {
@@ -459,21 +418,23 @@ impl ControlSession {
                     },
                     now_ms,
                 )?;
-                effects.push(SessionEffect::Voice(self.stamp_voice(update)));
+                effects.push(SessionEffect::Voice(self.stamp_voice(now_ms, update)));
             }
             ControlKind::VoiceLeave { channel_id } => {
                 match self
                     .voice
                     .apply(*channel_id, frame.from, VoiceAction::Leave, now_ms)
                 {
-                    Ok(update) => effects.push(SessionEffect::Voice(self.stamp_voice(update))),
+                    Ok(update) => {
+                        effects.push(SessionEffect::Voice(self.stamp_voice(now_ms, update)))
+                    }
                     // Leave is idempotent: a duplicate or racing leave is a
                     // no-op, not an error.
                     Err(MediaError::NotInCall) => {}
                     Err(error) => return Err(error.into()),
                 }
                 if self.election.remove(frame.from, now_ms).is_change() {
-                    effects.push(SessionEffect::ElectionChanged(self.election.view()));
+                    effects.push(SessionEffect::ElectionChanged(self.election.view(now_ms)));
                 }
             }
             ControlKind::VoiceState {
@@ -499,7 +460,9 @@ impl ControlSession {
                     VoiceAction::Update { state },
                     now_ms,
                 ) {
-                    Ok(update) => effects.push(SessionEffect::Voice(self.stamp_voice(update))),
+                    Ok(update) => {
+                        effects.push(SessionEffect::Voice(self.stamp_voice(now_ms, update)))
+                    }
                     // A state update can overtake a leave on the wire; the
                     // call is gone, so there is nothing to update.
                     Err(MediaError::NotInCall) => {}
@@ -518,7 +481,8 @@ impl ControlSession {
             ControlKind::RtcOffer { .. }
             | ControlKind::RtcAnswer { .. }
             | ControlKind::RtcCandidate { .. }
-            | ControlKind::RtcBye { .. } => {}
+            | ControlKind::RtcBye { .. }
+            | ControlKind::NatCandidate { .. } => {}
             // A media key is broadcast to the call, verified and passed on.
             // The media plane owns the keyring; the session records only the
             // newest announced epoch so every snapshot can show it. A rejoin
@@ -537,7 +501,7 @@ impl ControlSession {
                 };
                 if advanced {
                     self.voice.set_key_epoch(*channel_id, *epoch);
-                    if let Some(update) = self.voice_media_update(*channel_id) {
+                    if let Some(update) = self.voice_media_update(*channel_id, now_ms) {
                         effects.push(SessionEffect::Voice(update));
                     }
                 }
@@ -563,13 +527,13 @@ impl ControlSession {
     /// Fill the elected coordinator and media fields on a voice snapshot.
     /// The media plane has no knowledge of the control election, and every
     /// consumer expects a self-contained snapshot.
-    fn stamp_voice(&self, mut update: VoiceUpdate) -> VoiceUpdate {
-        self.stamp_snapshot(&mut update.snapshot);
+    fn stamp_voice(&self, now_ms: u64, mut update: VoiceUpdate) -> VoiceUpdate {
+        self.stamp_snapshot(now_ms, &mut update.snapshot);
         update
     }
 
-    fn stamp_snapshot(&self, snapshot: &mut VoiceSnapshot) {
-        let view = self.election.view();
+    fn stamp_snapshot(&self, now_ms: u64, snapshot: &mut VoiceSnapshot) {
+        let view = self.election.view(now_ms);
         let elected_hub = view.master.as_ref().map(|candidate| candidate.author);
         let hub = match self.media_policy.hub.mode {
             HubMode::None => None,
@@ -625,7 +589,7 @@ impl ControlSession {
                 updates.push(VoiceUpdate {
                     channel_id,
                     change: VoiceChange::MediaChanged,
-                    snapshot: self.stamp_voice_snapshot(snapshot),
+                    snapshot: self.stamp_voice_snapshot(now_ms, snapshot),
                 });
             }
         }
@@ -649,18 +613,18 @@ impl ControlSession {
         self.set_voice_epoch(channel_id, next)
     }
 
-    fn stamp_voice_snapshot(&self, mut snapshot: VoiceSnapshot) -> VoiceSnapshot {
-        self.stamp_snapshot(&mut snapshot);
+    fn stamp_voice_snapshot(&self, now_ms: u64, mut snapshot: VoiceSnapshot) -> VoiceSnapshot {
+        self.stamp_snapshot(now_ms, &mut snapshot);
         snapshot
     }
 
     /// Emit a media update for `channel_id` if the call is live.
-    fn voice_media_update(&self, channel_id: ChannelId) -> Option<VoiceUpdate> {
+    fn voice_media_update(&self, channel_id: ChannelId, now_ms: u64) -> Option<VoiceUpdate> {
         let snapshot = self.voice.snapshot(channel_id)?;
         Some(VoiceUpdate {
             channel_id,
             change: VoiceChange::MediaChanged,
-            snapshot: self.stamp_voice_snapshot(snapshot),
+            snapshot: self.stamp_voice_snapshot(now_ms, snapshot),
         })
     }
 
@@ -669,7 +633,7 @@ impl ControlSession {
         let hubs_before = self.voice_hubs();
         let mut effects = Vec::new();
         if self.election.tick(now_ms).is_change() {
-            effects.push(SessionEffect::ElectionChanged(self.election.view()));
+            effects.push(SessionEffect::ElectionChanged(self.election.view(now_ms)));
         }
         let expired: Vec<_> = self
             .typing
@@ -687,7 +651,7 @@ impl ControlSession {
         // A member that has been silent for two lease windows is shown
         // offline, but stays in the roster: presence is ephemeral, membership
         // is durable and comes from the signed log.
-        let stale_after = now_ms.saturating_sub(2 * self.election.config().lease_ms);
+        let stale_after = now_ms.saturating_sub(self.election.config().presence_ttl_ms());
         for member in self.roster.values_mut() {
             if member.presence != PresenceStatus::Offline
                 && member.last_seen_ms > 0
@@ -707,9 +671,9 @@ impl ControlSession {
             if let VoiceChange::Expired(author) = &update.change
                 && self.election.remove(*author, now_ms).is_change()
             {
-                effects.push(SessionEffect::ElectionChanged(self.election.view()));
+                effects.push(SessionEffect::ElectionChanged(self.election.view(now_ms)));
             }
-            effects.push(SessionEffect::Voice(self.stamp_voice(update)));
+            effects.push(SessionEffect::Voice(self.stamp_voice(now_ms, update)));
         }
         let live: BTreeSet<ChannelId> = self.voice.calls().map(|call| call.channel_id).collect();
         self.voice_epochs
@@ -728,12 +692,12 @@ impl ControlSession {
         let updates = self.voice.remove_author(author, now_ms);
         let mut effects = Vec::new();
         if !updates.is_empty() && self.election.remove(author, now_ms).is_change() {
-            effects.push(SessionEffect::ElectionChanged(self.election.view()));
+            effects.push(SessionEffect::ElectionChanged(self.election.view(now_ms)));
         }
         effects.extend(
             updates
                 .into_iter()
-                .map(|update| SessionEffect::Voice(self.stamp_voice(update))),
+                .map(|update| SessionEffect::Voice(self.stamp_voice(now_ms, update))),
         );
         let live: BTreeSet<ChannelId> = self.voice.calls().map(|call| call.channel_id).collect();
         self.voice_epochs
@@ -745,19 +709,17 @@ impl ControlSession {
     }
 
     pub fn snapshot(&self, now_ms: u64) -> ControlSnapshot {
-        let election = self.election.view();
+        let election = self.election.view(now_ms);
         let voice = self
             .voice
             .calls()
-            .map(|call| self.stamp_voice_snapshot(call.snapshot()))
+            .map(|call| self.stamp_voice_snapshot(now_ms, call.snapshot()))
             .collect();
         ControlSnapshot {
             guild_id: self.guild_id,
             session_id: self.session_id,
             roster: self.roster.values().cloned().collect(),
             election,
-            topology: self.topology.clone(),
-            codec: self.codec.clone(),
             typing: self
                 .typing
                 .iter()
@@ -1103,7 +1065,9 @@ mod tests {
                     &identities[hub_index],
                     guild,
                     session_id,
-                    ControlKind::VoiceLeave { channel_id: channel },
+                    ControlKind::VoiceLeave {
+                        channel_id: channel,
+                    },
                     200,
                     now,
                 ),
@@ -1198,7 +1162,9 @@ mod tests {
                     &identities[master_index],
                     guild,
                     session_id,
-                    ControlKind::VoiceLeave { channel_id: channel },
+                    ControlKind::VoiceLeave {
+                        channel_id: channel,
+                    },
                     200,
                     now,
                 ),
@@ -1484,10 +1450,7 @@ mod tests {
         assert_eq!(leaves.len(), authors.len() - 1);
         for leaf in leaves {
             assert_ne!(leaf, hub, "the hub is not its own leaf");
-            assert!(
-                authors.contains(leaf),
-                "every leaf is a call member"
-            );
+            assert!(authors.contains(leaf), "every leaf is a call member");
             assert_eq!(
                 snapshot.voice[0].topology.parent_of(*leaf),
                 Some(*hub),
@@ -1559,6 +1522,14 @@ mod tests {
         assert!(matches!(
             old.verify(),
             Err(ControlError::UnsupportedVersion(5))
+        ));
+
+        // The version 8 bump fences out version 7, whose `ControlKind` indices
+        // differ because the unused `State` variant was removed.
+        old.version = 7;
+        assert!(matches!(
+            old.verify(),
+            Err(ControlError::UnsupportedVersion(7))
         ));
     }
 
@@ -1660,7 +1631,7 @@ mod tests {
                 ),
                 now
             ),
-            Err(ControlError::Invalid(_))
+            Err(ControlError::OutsideCall(_))
         ));
         assert!(matches!(
             session.apply(
@@ -1677,7 +1648,7 @@ mod tests {
                 ),
                 now
             ),
-            Err(ControlError::Invalid(_))
+            Err(ControlError::OutsideCall(_))
         ));
         assert_eq!(session.role_for(bob.author_id()), Role::Member);
         assert_eq!(session.role_for(alice.author_id()), Role::Master);
@@ -1969,7 +1940,7 @@ mod tests {
                 &sign_voice(bob, guild, session_id, offer.clone(), 2, now),
                 now
             ),
-            Err(ControlError::Invalid(_))
+            Err(ControlError::RtcOutsideCall)
         ));
 
         // Mallory is not even a guild member.
@@ -2088,7 +2059,7 @@ mod tests {
                 &sign_voice(bob, guild, session_id, voice_key(channel, 1), 2, now),
                 now
             ),
-            Err(ControlError::Invalid(_))
+            Err(ControlError::OutsideCall(_))
         ));
 
         // Mallory is not even a guild member.

@@ -11,6 +11,8 @@
 //! its own styled text (an `egui::text::LayoutJob` in the GUI, ratatui
 //! `Span`s in the terminal), and tests and the fuzzer exercise it directly.
 
+use crate::mentions::{is_word_char, mention_token_len, token_len};
+
 /// Styling attributes for a run of text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
@@ -247,11 +249,7 @@ fn match_inline(rest: &str, previous: Option<char>) -> Option<(usize, Span)> {
         ));
     }
     if let Some(name) = rest.strip_prefix('#') {
-        let end = name
-            .char_indices()
-            .find(|(_, c)| !(c.is_alphanumeric() || matches!(c, '_' | '-')))
-            .map(|(index, _)| index)
-            .unwrap_or(name.len());
+        let end = token_len(name, is_word_char);
         let at_word_start = previous.is_none_or(|c| !c.is_alphanumeric());
         if end > 0 && at_word_start {
             return Some((
@@ -267,11 +265,7 @@ fn match_inline(rest: &str, previous: Option<char>) -> Option<(usize, Span)> {
         }
     }
     if let Some(rest) = rest.strip_prefix('@') {
-        let end = rest
-            .char_indices()
-            .find(|(_, c)| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
-            .map(|(index, _)| index)
-            .unwrap_or(rest.len());
+        let end = mention_token_len(rest);
         if end > 0 {
             return Some((
                 end + 1,

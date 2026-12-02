@@ -7,17 +7,11 @@
 use std::collections::HashMap;
 
 use ovvc_client::{AuthorId, ChannelId, ChannelKind, GuildId, VoiceAudioStats};
-use ovvc_control::{CallTopology, VoiceChange, VoiceMemberState, VoiceSnapshot};
+use ovvc_control::{VoiceChange, VoiceMemberState, VoiceSnapshot};
+use ovvc_frontend::{VOICE_CAPACITY, append_marker, member_markers};
 use ratatui::crossterm::event::KeyCode;
 
 use super::{App, Overlay};
-
-/// Mirrors `ovvc_media::MESH_LIMIT`: calls at or below this size are fully
-/// connected under the automatic scope, and above it the control plane may
-/// report a star. The media path is still all-pairs until hub forwarding
-/// lands, which the call panel says explicitly. It is repeated here so the
-/// terminal crate does not grow a media dependency just to render one number.
-pub const VOICE_CAPACITY: usize = 6;
 
 /// The key held to talk while `/voice ptt on` is active. Function keys do not
 /// collide with typing, so holding it never swallows message text.
@@ -155,38 +149,48 @@ pub fn parse_voice_command(rest: &str) -> VoiceCommand {
     }
 }
 
-/// The bracketed markers for one member, in a stable order. ASCII only.
-pub fn member_markers(state: VoiceMemberState) -> String {
-    let mut markers = String::new();
-    if state.speaking {
-        markers.push_str("[spk]");
-    }
-    if state.muted {
-        push_marker(&mut markers, "[mute]");
-    }
-    if state.deafened {
-        push_marker(&mut markers, "[deaf]");
-    }
-    if state.push_to_talk {
-        push_marker(&mut markers, "[ptt]");
-    }
-    markers
+/// A coordinator role a call member can carry. The render pass shows it only
+/// at the expert level, and never has to strip a literal marker back out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoleMarker {
+    Hub,
+    Master,
+    Backup,
 }
 
-fn push_marker(markers: &mut String, marker: &str) {
-    if !markers.is_empty() {
-        markers.push(' ');
+impl RoleMarker {
+    const fn label(self) -> &'static str {
+        match self {
+            RoleMarker::Hub => "[hub]",
+            RoleMarker::Master => "[master]",
+            RoleMarker::Backup => "[backup]",
+        }
     }
-    markers.push_str(marker);
 }
 
 /// One line of the call roster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RosterRow {
     pub author: AuthorId,
+    /// Speaking, mute, deaf and push-to-talk markers, which every level shows.
     pub markers: String,
-    pub master: bool,
+    /// Coordinator roles, ordered hub/master then backup.
+    pub roles: Vec<RoleMarker>,
     pub speaking: bool,
+}
+
+impl RosterRow {
+    /// The bracketed markers for this row. Coordinator roles are expert detail;
+    /// the state markers are always shown.
+    pub fn markers(&self, show_roles: bool) -> String {
+        let mut markers = self.markers.clone();
+        if show_roles {
+            for role in &self.roles {
+                append_marker(&mut markers, role.label());
+            }
+        }
+        markers
+    }
 }
 
 /// The roster for the selected voice channel.
@@ -205,34 +209,6 @@ pub(crate) struct VoiceRoster {
 /// `N/6` for the sidebar and the call header.
 pub fn capacity_hint(snapshot: &VoiceSnapshot) -> String {
     format!("{}/{}", snapshot.members.len(), VOICE_CAPACITY)
-}
-
-/// The signalled call topology.
-///
-/// The control plane elects a hub and reports a flat star above two members.
-/// A two-member call is a direct pair, and a larger call under the automatic
-/// scope stays a mesh until it passes the mesh limit.
-pub fn topology_label(snapshot: &VoiceSnapshot) -> &'static str {
-    match snapshot.topology {
-        CallTopology::Mesh => "mesh",
-        CallTopology::Star { .. } => "star",
-    }
-}
-
-/// The media path that is actually running, with the key rule that goes with
-/// it. A star forwards leaf traffic through the hub and keys only leaf-to-hub
-/// pairs; a mesh keeps one key for every pair.
-pub fn media_label(snapshot: &VoiceSnapshot) -> String {
-    match &snapshot.topology {
-        CallTopology::Mesh => "media mesh · keys all-pairs".to_string(),
-        CallTopology::Star { leaves, .. } => {
-            let noun = if leaves.len() == 1 { "leaf" } else { "leaves" };
-            format!(
-                "media star · {} {noun} · keys leaf->hub",
-                leaves.len()
-            )
-        }
-    }
 }
 
 /// The hub, backup, trust tier and key epoch for the call panel.
@@ -260,22 +236,19 @@ pub fn roster_entries(snapshot: &VoiceSnapshot) -> Vec<RosterRow> {
         .members
         .iter()
         .map(|member| {
-            let mut markers = member_markers(member.state);
-            let is_hub = snapshot.hub == Some(member.author);
-            let is_master = snapshot.master == Some(member.author);
-            let is_backup = snapshot.backup == Some(member.author);
-            if is_hub {
-                push_marker(&mut markers, "[hub]");
-            } else if is_master {
-                push_marker(&mut markers, "[master]");
+            let mut roles = Vec::new();
+            if snapshot.hub == Some(member.author) {
+                roles.push(RoleMarker::Hub);
+            } else if snapshot.master == Some(member.author) {
+                roles.push(RoleMarker::Master);
             }
-            if is_backup {
-                push_marker(&mut markers, "[backup]");
+            if snapshot.backup == Some(member.author) {
+                roles.push(RoleMarker::Backup);
             }
             RosterRow {
                 author: member.author,
-                markers,
-                master: is_hub || is_master,
+                markers: member_markers(member.state),
+                roles,
                 speaking: member.state.speaking,
             }
         })
@@ -722,8 +695,8 @@ impl App {
         let snapshot = self.voice.snapshots.get(&channel.id)?;
         Some(VoiceRoster {
             capacity: capacity_hint(snapshot),
-            topology: topology_label(snapshot),
-            media: media_label(snapshot),
+            topology: ovvc_frontend::topology_label(&snapshot.topology),
+            media: ovvc_frontend::media_label(&snapshot.topology, snapshot.hub_policy),
             hub: hub_label(snapshot),
             rows: roster_entries(snapshot),
         })
@@ -742,7 +715,7 @@ impl App {
             "VOICE #{} {} {} (not joined)",
             channel.name,
             capacity_hint(snapshot),
-            topology_label(snapshot)
+            ovvc_frontend::topology_label(&snapshot.topology)
         );
         text.push_str(&format!(" {}", hub_label(snapshot)));
         Some(text)
@@ -961,64 +934,23 @@ mod tests {
     }
 
     #[test]
-    fn markers_are_bracketed_and_ordered() {
-        assert_eq!(member_markers(VoiceMemberState::default()), "");
-        assert_eq!(
-            member_markers(VoiceMemberState {
-                speaking: true,
-                ..VoiceMemberState::default()
-            }),
-            "[spk]"
-        );
-        assert_eq!(
-            member_markers(VoiceMemberState {
-                muted: true,
-                ..VoiceMemberState::default()
-            }),
-            "[mute]"
-        );
-        assert_eq!(
-            member_markers(VoiceMemberState {
-                deafened: true,
-                ..VoiceMemberState::default()
-            }),
-            "[deaf]"
-        );
-        assert_eq!(
-            member_markers(VoiceMemberState {
-                push_to_talk: true,
-                ..VoiceMemberState::default()
-            }),
-            "[ptt]"
-        );
-        assert_eq!(
-            member_markers(VoiceMemberState {
-                speaking: true,
-                muted: true,
-                deafened: true,
-                push_to_talk: true,
-                video: true,
-                screen_share: true,
-            }),
-            "[spk] [mute] [deaf] [ptt]"
-        );
-    }
-
-    #[test]
     fn a_star_snapshot_names_the_forwarding_path_and_key_rule() {
         let snapshot = snapshot_with(None);
         assert_eq!(capacity_hint(&snapshot), "2/6");
         // The control plane reports a flat star above two members, and the
         // media path forwards leaf traffic through the elected hub.
-        assert_eq!(topology_label(&snapshot), "star");
+        assert_eq!(ovvc_frontend::topology_label(&snapshot.topology), "star");
         assert_eq!(snapshot.hub, Some(author(1)));
         assert!(matches!(snapshot.topology, CallTopology::Star { .. }));
         assert_eq!(
-            media_label(&snapshot),
+            ovvc_frontend::media_label(&snapshot.topology, snapshot.hub_policy),
             "media star · 1 leaf · keys leaf->hub",
             "the panel must report the star media path, not a pending mesh"
         );
-        assert!(!media_label(&snapshot).contains("forwarding pending"));
+        assert!(
+            !ovvc_frontend::media_label(&snapshot.topology, snapshot.hub_policy)
+                .contains("forwarding pending")
+        );
         let hub = hub_label(&snapshot);
         assert!(hub.contains("hub"));
         assert!(hub.contains("backup"));
@@ -1026,12 +958,14 @@ mod tests {
         let rows = roster_entries(&snapshot);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].author, author(1));
-        assert_eq!(rows[0].markers, "[spk] [hub]");
-        assert!(rows[0].master);
+        assert_eq!(rows[0].markers(false), "[spk]");
+        assert_eq!(rows[0].markers(true), "[spk] [hub]");
+        assert_eq!(rows[0].roles, [RoleMarker::Hub]);
         assert!(rows[0].speaking);
         assert_eq!(rows[1].author, author(2));
-        assert_eq!(rows[1].markers, "[mute] [backup]");
-        assert!(!rows[1].master);
+        assert_eq!(rows[1].markers(false), "[mute]");
+        assert_eq!(rows[1].markers(true), "[mute] [backup]");
+        assert_eq!(rows[1].roles, [RoleMarker::Backup]);
         assert!(!rows[1].speaking);
     }
 

@@ -67,8 +67,12 @@ impl SyncCursor {
         })
     }
 
-    /// The cursor at `event`. Paging backwards returns events strictly older
-    /// than this position.
+    /// The cursor at `event`, used for paging backwards.
+    ///
+    /// This is the same `(lamport, event_id)` position as [`Self::after`]. A
+    /// forward query from it returns events newer than `event`, and a
+    /// backwards query returns events strictly older, so neither direction
+    /// repeats the event itself.
     pub fn at(event: &SignedEvent) -> Result<Self> {
         Self::after(event)
     }
@@ -537,9 +541,20 @@ pub trait Storage: Send {
     fn guild_lamport(&self, guild_id: GuildId) -> Result<u64>;
 
     // --- members ---------------------------------------------------------
-    fn add_member(&mut self, guild_id: GuildId, author: AuthorId, display_name: &str)
-    -> Result<()>;
+    /// Roster members come only from signed `MemberJoined` events, so there
+    /// is no out-of-band add. A backend that indexes events exposes their
+    /// membership; a peer cannot make someone a member by posting.
     fn list_members(&self, guild_id: GuildId) -> Result<Vec<MemberInfo>>;
+
+    /// Whether the latest membership metadata for `author` records a leave.
+    ///
+    /// Backends that do not track membership metadata return `false`. Callers
+    /// use this to avoid undoing a deliberate leave when a later event from
+    /// the same guild arrives.
+    fn has_departed(&self, guild_id: GuildId, author: AuthorId) -> Result<bool> {
+        let _ = (guild_id, author);
+        Ok(false)
+    }
 
     /// Record `identity`'s display name in a guild.
     ///
@@ -583,8 +598,9 @@ pub trait Storage: Send {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
     ) -> Result<SignedEvent> {
-        let _ = (guild_id, identity, about, pronouns, links);
+        let _ = (guild_id, identity, about, pronouns, links, avatar);
         Err(CoreError::InvalidInput(
             "this storage backend does not support profiles".to_string(),
         ))

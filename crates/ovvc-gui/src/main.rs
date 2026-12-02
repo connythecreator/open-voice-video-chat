@@ -5,12 +5,12 @@ mod main {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    use anyhow::{Context, Result};
+    use anyhow::Result;
     use clap::Parser;
     use eframe::egui;
-    use ovvc_config::Config;
     use ovvc_gui::app::App;
-    use ovvc_ipc::{default_data_dir, default_socket_path, read_daemon_info};
+    use ovvc_gui::startup::{Plugins, Startup};
+    use ovvc_ipc::{Endpoint, endpoint_ready};
 
     #[derive(Debug, Parser)]
     #[command(name = "ovvc-gui", version, about = "Desktop client for ovvc")]
@@ -19,9 +19,14 @@ mod main {
         #[arg(long, env = "OVVC_DATA_DIR")]
         data_dir: Option<PathBuf>,
 
-        /// Daemon socket. Defaults to the per-user runtime path.
+        /// Daemon socket. Defaults to the per-user runtime path on Unix.
         #[arg(long, env = "OVVC_SOCKET")]
         socket: Option<PathBuf>,
+
+        /// Daemon endpoint: `unix:/path` or `pipe:\\.\pipe\name`. Overrides
+        /// `--socket` and defaults to the per-user endpoint.
+        #[arg(long, env = "OVVC_ENDPOINT")]
+        endpoint: Option<String>,
 
         /// Read configuration from this file instead of the user config file.
         /// Forwarded to a daemon this process starts.
@@ -47,6 +52,12 @@ mod main {
         /// pixels from external screen capture.
         #[arg(long)]
         screenshot: Option<PathBuf>,
+
+        /// Write one frame of the startup load surface to this PNG, then
+        /// exit. Pair with `--no-spawn-daemon` and a socket that is not
+        /// listening to keep the gate on screen long enough to capture it.
+        #[arg(long, value_name = "FILE", conflicts_with = "screenshot")]
+        screenshot_startup: Option<PathBuf>,
     }
 
     /// Load every configuration layer with this process's explicit overrides.
@@ -54,58 +65,88 @@ mod main {
     /// This runs before the window is created, because the same configuration
     /// chooses the store and socket the window attaches to. A broken config is
     /// reported instead of silently pointing the GUI at the platform default.
-    fn load_effective_config(args: &Args) -> Result<ovvc_config::LoadedConfig> {
-        let paths = ovvc_config::ConfigPaths::discover().context("locating configuration")?;
-        let overrides = ovvc_config::Overrides {
-            config: args.config.clone(),
-            profile: args.profile.clone(),
-            data_dir: args.data_dir.clone(),
-            socket: args.socket.clone(),
-            theme: None,
-        };
-        ovvc_config::load(&paths, overrides).context("loading configuration")
-    }
-
     pub fn run() -> Result<()> {
         let args = Args::parse();
-        let loaded = load_effective_config(&args)?;
+        let loaded = ovvc_frontend::setup::load_config(
+            args.config.clone(),
+            args.profile.clone(),
+            args.data_dir.clone(),
+            args.socket.clone(),
+        )?;
         let config = loaded.config;
         let client_config = Some(config.client.clone());
-        let data_dir = resolve_data_dir(&config)?;
-        let socket = resolve_socket(&config, &data_dir);
+        let plugin_policy = Plugins {
+            allowed: config.plugins.allowed.len(),
+        };
+        let data_dir = ovvc_frontend::setup::data_dir(config.data_dir.as_deref())?;
+        let endpoint = ovvc_frontend::setup::endpoint(
+            args.endpoint.as_deref(),
+            config.socket.as_deref(),
+            &data_dir,
+        )?;
 
         if args.print_paths {
             println!("data_dir={}", data_dir.display());
-            println!("socket={}", socket.display());
+            println!(
+                "socket={}",
+                endpoint
+                    .as_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            );
+            println!("endpoint={endpoint}");
             return Ok(());
         }
 
-        if !args.no_spawn_daemon && !wait_for_socket(&socket, Duration::from_millis(600)) {
+        if !args.no_spawn_daemon && !endpoint_ready(&endpoint, Duration::from_millis(600)) {
             spawn_daemon(
                 &data_dir,
-                &socket,
+                &endpoint,
                 args.config.as_deref(),
                 args.profile.as_deref(),
             );
         }
 
-        let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
+        let screenshot = args.screenshot;
+        let startup_screenshot = args.screenshot_startup;
+        // The load surface is a small borderless window. A main-window
+        // screenshot is a verification path that skips the gate and opens at
+        // the real size; a load-surface screenshot keeps the gate.
+        let loading_window = screenshot.is_none() || startup_screenshot.is_some();
+        let viewport = if loading_window {
+            egui::ViewportBuilder::default()
+                .with_title("ovvc")
+                .with_inner_size([380.0, 244.0])
+                .with_min_inner_size([380.0, 244.0])
+                .with_resizable(true)
+                .with_decorations(false)
+        } else {
+            egui::ViewportBuilder::default()
                 .with_title("ovvc")
                 .with_inner_size([1180.0, 760.0])
-                .with_min_inner_size([760.0, 480.0]),
+                .with_min_inner_size([760.0, 480.0])
+        };
+        let options = eframe::NativeOptions {
+            viewport,
             renderer: eframe::Renderer::Wgpu,
             ..Default::default()
         };
-        let socket_for_app = socket.clone();
-        let screenshot = args.screenshot;
+        let endpoint_for_app = endpoint.clone();
+        let startup = if screenshot.is_some() {
+            Startup::disabled()
+        } else {
+            Startup::new(plugin_policy, Instant::now())
+        };
         eframe::run_native(
             "ovvc",
             options,
             Box::new(move |context| {
-                let mut app = App::new(context, socket_for_app, client_config);
+                let mut app = App::new(context, endpoint_for_app, client_config, startup);
                 if let Some(path) = screenshot {
                     app.screenshot_to(path);
+                }
+                if let Some(path) = startup_screenshot {
+                    app.startup_screenshot_to(path);
                 }
                 Ok(Box::new(app))
             }),
@@ -113,56 +154,28 @@ mod main {
         .map_err(|error| anyhow::anyhow!("eframe: {error}"))
     }
 
-    /// The resolved data directory: explicit override or config value, then the
-    /// platform default.
-    fn resolve_data_dir(config: &Config) -> Result<PathBuf> {
-        if let Some(path) = &config.data_dir {
-            return Ok(path.clone());
-        }
-        default_data_dir().context("could not determine a per-user data directory")
-    }
-
-    /// The resolved control socket: the config value, then the daemon's
-    /// discovery record, then the per-user runtime path.
-    fn resolve_socket(config: &Config, data_dir: &Path) -> PathBuf {
-        config.socket.clone().unwrap_or_else(|| {
-            read_daemon_info(data_dir)
-                .ok()
-                .flatten()
-                .map(|info| PathBuf::from(info.socket))
-                .unwrap_or_else(|| default_socket_path(data_dir))
-        })
-    }
-
-    fn wait_for_socket(socket: &Path, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if std::os::unix::net::UnixStream::connect(socket).is_ok() {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
     /// Start the sibling daemon binary. The GUI stays usable if this fails; it
     /// simply shows the offline onboarding screen instead.
-    fn spawn_daemon(data_dir: &Path, socket: &Path, config: Option<&Path>, profile: Option<&str>) {
-        let sibling = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|parent| parent.join("ovvc-daemon")));
+    fn spawn_daemon(
+        data_dir: &Path,
+        endpoint: &Endpoint,
+        config: Option<&Path>,
+        profile: Option<&str>,
+    ) {
+        let sibling = std::env::current_exe().ok().and_then(|exe| {
+            exe.parent()
+                .map(|parent| parent.join(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX)))
+        });
         let binary = match sibling.filter(|path| path.is_file()) {
             Some(path) => path,
-            None => PathBuf::from("ovvc-daemon"),
+            None => PathBuf::from(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX)),
         };
         let mut command = std::process::Command::new(&binary);
         command
             .arg("--data-dir")
             .arg(data_dir)
-            .arg("--socket")
-            .arg(socket);
+            .arg("--endpoint")
+            .arg(endpoint.to_string());
         // A daemon started from this window reads the same configuration and
         // profile the window was given, so `--config` is not silently lost.
         if let Some(config) = config {
@@ -188,7 +201,7 @@ mod main {
             .spawn()
         {
             Ok(_) => {
-                let _ = wait_for_socket(socket, Duration::from_secs(3));
+                let _ = endpoint_ready(endpoint, Duration::from_secs(3));
             }
             Err(error) => {
                 eprintln!(

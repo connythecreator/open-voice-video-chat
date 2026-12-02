@@ -18,20 +18,26 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 * Report a security problem privately, following [SECURITY.md](SECURITY.md).
   Do not open a public issue for a vulnerability.
 
+## Repositories
+
+This checkout is the development tree and has no git remote. The published
+code lives in a separate checkout, `open-voice-video-chat`
+(https://github.com/connythecreator/open-voice-video-chat), which is a
+different history with its own `origin`. Changes move between the two
+deliberately, by fetching the public ref and cherry-picking the commits, so
+`git pull` here will not bring anything in. Do not assume that a change in one
+checkout exists in the other.
+
 ## Build and test
 
-The workspace needs Rust 1.95+, a C compiler for `ring`, and the GUI libraries
-from the [README](README.md). CMake and pkg-config are only needed for live
-audio.
+The workspace needs Rust 1.95 or newer, pkg-config for the GUI and live-audio
+builds, and the GUI libraries listed in the [README](README.md). No C compiler
+or CMake is needed for the default build.
 
 ```sh
 cargo build --workspace
 cargo test --workspace
 ```
-
-Static musl: install `musl-tools` (`musl` on Arch) and run
-`scripts/build-musl.sh`. The GUI uses `scripts/build-musl-gui.sh` on Alpine and
-cannot be static musl.
 
 The daemon tests start real processes and real libp2p links. Some suites are
 clearer with one test thread:
@@ -80,6 +86,41 @@ not hide a behavioural change.
 * Keep a public comment accurate. If a private note is referenced, move the
   useful content into `docs/` and remove the private reference.
 
+## Cross-platform changes
+
+Windows is a supported target in progress, so every change is considered
+against it, not only the changes that look platform-specific:
+
+* Keep the Windows cross-check green. It compiles every target without a
+  Windows host:
+
+  ```sh
+  CC_x86_64_pc_windows_msvc=clang-cl \
+  AR_x86_64_pc_windows_msvc=/usr/lib/llvm-21/bin/llvm-lib \
+  cargo check --workspace --all-targets --target x86_64-pc-windows-msvc
+  ```
+
+  `cargo xwin build -p ovvc-daemon -p ovvc-cli --target
+  x86_64-pc-windows-msvc` links real executables for a runtime check, and
+  `cargo xwin test` runs the Windows-gated tests under Wine.
+* Build local IPC on `ovvc_ipc::Endpoint`, `resolve_endpoint` and
+  `require_supported`, not on raw socket paths. A new frontend or spawn path
+  goes through the shared resolver so it cannot drift from the others.
+* Prefer portable code over a `#[cfg]` wall. Gate only what is genuinely
+  platform-specific, such as the DBus tray, the PipeWire and ALSA device
+  paths, and process tests that assert Unix socket or signal semantics, and
+  name the reason and the follow-up in a comment.
+* A platform change needs a test at its layer. Where behaviour differs by
+  target, add a Windows-gated test that can run under Wine, and a
+  host-independent unit test for the decision logic.
+* Do not change the Unix path while adding Windows support. The Unix socket
+  permissions, the peer uid check, socket removal and the discovery record are
+  part of the contract, and a cross-platform change should leave them as they
+  were.
+* When a Windows gap closes or opens, update the platform status in
+  [README.md](README.md) and [docs/ROADMAP.md](docs/ROADMAP.md). Do not claim
+  runtime verification that has not run on a Windows host.
+
 ## Wire format changes
 
 ovvc refuses an incompatible peer at the boundary instead of misreading a
@@ -108,6 +149,6 @@ frame. When you change a wire shape:
 ## License
 
 Unless you explicitly state otherwise, any contribution you intentionally
-submit for inclusion in this project is licensed under AGPL-3.0-or-later, as
-described in the [README](README.md) and [LICENSE](LICENSE). You keep the
+submit for inclusion in this project is dual licensed under the MIT and
+Apache-2.0 licenses, as described in the [README](README.md). You keep the
 copyright in your contribution.

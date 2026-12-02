@@ -21,8 +21,8 @@
 //! [`JitterBuffer`]: ovvc_media::jitter::JitterBuffer
 
 use opus_pure::{Application, OpusDecoder as PureDecoder, OpusEncoder as PureEncoder};
+use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::loopback::FrameCodec;
-use ovvc_media::packet::MAX_MEDIA_PAYLOAD;
 use ovvc_media::{MediaError, Result as MediaResult};
 
 use crate::error::{AudioError, Result};
@@ -31,7 +31,7 @@ use crate::error::{AudioError, Result};
 const SAMPLES_PER_MS: usize = 48;
 
 /// Opus packets are at most a few hundred bytes at voice bitrates. The buffer
-/// is deliberately larger than [`MAX_MEDIA_PAYLOAD`] so an unexpectedly large
+/// is deliberately larger than [`MAX_MEDIA_PLAINTEXT_BYTES`] so an unexpectedly large
 /// packet is reported as a codec error instead of a truncated encode.
 const MAX_ENCODED_BYTES: usize = 4_000;
 
@@ -110,6 +110,22 @@ impl OpusDecoder {
     }
 }
 
+/// Reject the settings Opus cannot honour.
+fn validate_settings(sample_rate: u32, frame_ms: u16) -> Result<()> {
+    if sample_rate != 48_000 {
+        return Err(AudioError::Config(format!(
+            "Opus supports 48 kHz only, got {sample_rate} Hz"
+        )));
+    }
+    if !ovvc_media::SUPPORTED_FRAME_MS.contains(&frame_ms) {
+        return Err(AudioError::Config(format!(
+            "unsupported Opus frame size {frame_ms} ms, expected one of {:?}",
+            ovvc_media::SUPPORTED_FRAME_MS
+        )));
+    }
+    Ok(())
+}
+
 /// A stateful Opus encoder for one outgoing voice stream.
 ///
 /// The mesh engine owns one of these. A star hub owns one per listener,
@@ -167,9 +183,9 @@ impl OpusEncoder {
                 "Opus produced an empty packet".to_string(),
             ));
         }
-        if written > MAX_MEDIA_PAYLOAD {
+        if written > MAX_MEDIA_PLAINTEXT_BYTES {
             return Err(AudioError::Codec(format!(
-                "encoded packet is {written} bytes, above the {MAX_MEDIA_PAYLOAD}-byte media limit"
+                "encoded packet is {written} bytes, above the {MAX_MEDIA_PLAINTEXT_BYTES}-byte media limit"
             )));
         }
 
@@ -218,8 +234,8 @@ impl OpusCodec {
 
     /// Decode one payload, treating an empty payload as a lost frame.
     ///
-    /// An empty payload runs Opus loss concealment for one configured frame
-    /// (`opus_decode` with a null packet), which advances the decoder state.
+    /// An empty payload runs Opus loss concealment for one configured frame,
+    /// which advances the decoder state.
     /// A real packet must decode to exactly [`frame_samples`](Self::frame_samples);
     /// a longer packet is a codec error rather than a longer playback step.
     pub fn decode(&mut self, payload: &[u8]) -> Result<Vec<i16>> {
@@ -241,21 +257,6 @@ impl FrameCodec for OpusCodec {
     }
 }
 
-/// Reject the settings Opus cannot honour.
-fn validate_settings(sample_rate: u32, frame_ms: u16) -> Result<()> {
-    if sample_rate != 48_000 {
-        return Err(AudioError::Config(format!(
-            "Opus supports 48 kHz only, got {sample_rate} Hz"
-        )));
-    }
-    if !matches!(frame_ms, 10 | 20 | 40) {
-        return Err(AudioError::Config(format!(
-            "unsupported Opus frame size {frame_ms} ms, expected 10, 20 or 40"
-        )));
-    }
-    Ok(())
-}
-
 /// Reject a bitrate that cannot fit the media payload or means nothing.
 fn validate_bitrate(frame_ms: u16, bitrate_kbps: u16) -> Result<()> {
     if bitrate_kbps == 0 {
@@ -265,11 +266,11 @@ fn validate_bitrate(frame_ms: u16, bitrate_kbps: u16) -> Result<()> {
     }
     // 1200 bytes is 9600 bits, so the packets fit only while
     // bitrate_kbps (bits per millisecond) times frame_ms is below that.
-    let max_bitrate_kbps = (MAX_MEDIA_PAYLOAD * 8) / usize::from(frame_ms);
+    let max_bitrate_kbps = (MAX_MEDIA_PLAINTEXT_BYTES * 8) / usize::from(frame_ms);
     if usize::from(bitrate_kbps) > max_bitrate_kbps {
         return Err(AudioError::Config(format!(
             "{bitrate_kbps} kbps at {frame_ms} ms can exceed the \
-             {MAX_MEDIA_PAYLOAD}-byte media payload (at most {max_bitrate_kbps} kbps)"
+             {MAX_MEDIA_PLAINTEXT_BYTES}-byte media payload (at most {max_bitrate_kbps} kbps)"
         )));
     }
     Ok(())
@@ -313,8 +314,7 @@ mod tests {
     /// Encode one 120 ms frame with the raw crate API, bypassing this module's
     /// 10/20/40 ms validation.
     fn raw_120ms_packet() -> Vec<u8> {
-        let mut encoder =
-            PureEncoder::new(48_000, 1, Application::Voip).expect("encoder");
+        let mut encoder = PureEncoder::new(48_000, 1, Application::Voip).expect("encoder");
         let long_frame = vec![0i16; SAMPLES_PER_MS * 120];
         let mut output = vec![0u8; MAX_ENCODED_BYTES];
         let written = encoder
@@ -330,7 +330,7 @@ mod tests {
         let input = sine(20, 1_000.0);
         let payload = codec.encode(&input).expect("encode");
         assert!(!payload.is_empty());
-        assert!(payload.len() <= MAX_MEDIA_PAYLOAD);
+        assert!(payload.len() <= MAX_MEDIA_PLAINTEXT_BYTES);
 
         let output = codec.decode(&payload).expect("decode");
         assert_eq!(output.len(), input.len());

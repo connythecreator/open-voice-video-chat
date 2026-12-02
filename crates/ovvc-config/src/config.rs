@@ -31,7 +31,7 @@ pub const DEFAULT_PROFILE: &str = "default";
 const AUDIO_PROFILES: [&str; 3] = ["voice-standard", "voice-low", "voice-minimal"];
 
 /// Device backends the daemon understands.
-const AUDIO_BACKENDS: [&str; 3] = ["auto", "pipewire", "null"];
+const AUDIO_BACKENDS: [&str; 4] = ["auto", "pipewire", "alsa", "null"];
 
 /// Sample rates the audio pipeline accepts, in hertz.
 ///
@@ -47,7 +47,7 @@ const AUDIO_ENGINES: [&str; 1] = ["opus"];
 const FRAME_SIZES: [u16; 3] = [10, 20, 40];
 
 /// Media transports the daemon can build.
-const MEDIA_TRANSPORTS: [&str; 2] = ["webrtc", "libp2p"];
+const MEDIA_TRANSPORTS: [&str; 3] = ["webrtc", "libp2p", "udp"];
 
 /// The most ICE servers a single call will be handed.
 const MAX_ICE_SERVERS: usize = 8;
@@ -210,6 +210,9 @@ pub struct NetworkDefaults {
     pub relay: Option<String>,
     pub upnp: bool,
     pub natpmp: bool,
+    /// STUN `host:port` endpoints used to classify this machine's NAT. Empty
+    /// keeps the daemon from sending any classification traffic.
+    pub stun_servers: Vec<String>,
 }
 
 impl NetworkDefaults {
@@ -235,6 +238,20 @@ impl NetworkDefaults {
                 "daemon.network.relay: at most 256 bytes, got {}",
                 relay.len()
             )));
+        }
+        if self.stun_servers.len() > 8 {
+            return Err(ConfigError::Invalid(format!(
+                "daemon.network.stun_servers: at most 8 entries, got {}",
+                self.stun_servers.len()
+            )));
+        }
+        for server in &self.stun_servers {
+            if !(1..=256).contains(&server.len()) {
+                return Err(ConfigError::Invalid(format!(
+                    "daemon.network.stun_servers: each entry must be 1 to 256 bytes, got {}",
+                    server.len()
+                )));
+            }
         }
         Ok(())
     }
@@ -285,19 +302,29 @@ impl ClientConfig {
     }
 }
 
+fn default_device() -> String {
+    "default".to_string()
+}
+
 /// Audio engine selection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
     pub engine: String,
-    /// Device backend: `"auto"`, `"pipewire"` or `"null"`.
+    /// Device backend: `"auto"`, `"pipewire"`, `"alsa"` or `"null"`.
     pub backend: String,
+    /// ALSA capture device. `"default"` follows the desktop server's default
+    /// source, and an explicit name pins one device.
+    #[serde(default = "default_device")]
+    pub capture_device: String,
+    /// ALSA playback device. `"default"` follows the desktop server's default
+    /// sink, and an explicit name pins one device.
+    #[serde(default = "default_device")]
+    pub playback_device: String,
     pub pipeline: Option<PathBuf>,
     pub sample_rate: u32,
     pub frame_ms: u16,
     pub profile: String,
-    pub ptt_only: bool,
-    pub plugins: Vec<String>,
 }
 
 impl Default for AudioConfig {
@@ -305,12 +332,12 @@ impl Default for AudioConfig {
         Self {
             engine: "opus".to_string(),
             backend: "auto".to_string(),
+            capture_device: default_device(),
+            playback_device: default_device(),
             pipeline: None,
             sample_rate: 48_000,
             frame_ms: 20,
             profile: "voice-standard".to_string(),
-            ptt_only: false,
-            plugins: Vec::new(),
         }
     }
 }
@@ -328,6 +355,22 @@ impl AudioConfig {
                 "audio.backend: {:?} is not one of {AUDIO_BACKENDS:?}",
                 self.backend
             )));
+        }
+        for (label, device) in [
+            ("capture_device", &self.capture_device),
+            ("playback_device", &self.playback_device),
+        ] {
+            if device.is_empty() || device.len() > 256 {
+                return Err(ConfigError::Invalid(format!(
+                    "audio.{label}: must be 1 to 256 bytes, got {}",
+                    device.len()
+                )));
+            }
+            if device.contains('\0') {
+                return Err(ConfigError::Invalid(format!(
+                    "audio.{label}: contains a NUL byte"
+                )));
+            }
         }
         if !AUDIO_PROFILES.contains(&self.profile.as_str()) {
             return Err(ConfigError::Invalid(format!(
@@ -352,17 +395,6 @@ impl AudioConfig {
         // directory, which differs when a desktop launcher starts it. A
         // pipeline must be absolute so it means the same file everywhere.
         validate_absolute("audio.pipeline", &self.pipeline)?;
-        if self.ptt_only {
-            return Err(ConfigError::Invalid(
-                "audio.ptt_only is not implemented yet; use /voice ptt with the hold key"
-                    .to_string(),
-            ));
-        }
-        if !self.plugins.is_empty() {
-            return Err(ConfigError::Invalid(
-                "audio.plugins is not implemented yet; the engine loads no plugins".to_string(),
-            ));
-        }
         Ok(())
     }
 }
@@ -437,7 +469,7 @@ impl VideoConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MediaConfig {
-    /// How media is carried: `"webrtc"` or `"libp2p"`.
+    /// How media is carried: `"webrtc"`, `"udp"` or `"libp2p"`.
     pub transport: String,
     /// STUN/TURN URLs handed to the media engine. Empty means host candidates
     /// only.
@@ -645,6 +677,19 @@ mod tests {
     }
 
     #[test]
+    fn stun_servers_are_bounded() {
+        let mut config = Config::default();
+        config.daemon.network.stun_servers = vec!["192.0.2.1:3478".to_string(); 9];
+        assert!(config.validate().is_err(), "more than eight observers");
+
+        config.daemon.network.stun_servers = vec![String::new()];
+        assert!(config.validate().is_err(), "an empty endpoint");
+
+        config.daemon.network.stun_servers = vec!["stun.example.org:3478".to_string(); 2];
+        config.validate().expect("two observers are fine");
+    }
+
+    #[test]
     fn the_tray_is_on_by_default_and_can_be_disabled() {
         let config = Config::default();
         assert!(
@@ -792,9 +837,9 @@ mod tests {
         );
 
         config.audio.pipeline = None;
-        config.audio.backend = "alsa".to_string();
+        config.audio.backend = "jack".to_string();
         assert!(config.validate().is_err());
-        for backend in ["auto", "pipewire", "null"] {
+        for backend in ["auto", "pipewire", "alsa", "null"] {
             config.audio.backend = backend.to_string();
             assert!(config.validate().is_ok(), "{backend} should be accepted");
         }
@@ -805,13 +850,6 @@ mod tests {
             "only the opus engine is implemented"
         );
         config.audio.engine = "opus".to_string();
-
-        config.audio.plugins = vec!["denoise".to_string()];
-        assert!(config.validate().is_err(), "plugins are not loaded");
-        config.audio.plugins.clear();
-
-        config.audio.ptt_only = true;
-        assert!(config.validate().is_err(), "ptt_only is not applied");
     }
 
     #[test]
@@ -885,10 +923,16 @@ mod tests {
         );
 
         config.media.turn_username = Some("alice".to_string());
-        assert!(config.validate().is_err(), "the credential is still missing");
+        assert!(
+            config.validate().is_err(),
+            "the credential is still missing"
+        );
 
         config.media.turn_credential = Some(String::new());
-        assert!(config.validate().is_err(), "an empty credential is not usable");
+        assert!(
+            config.validate().is_err(),
+            "an empty credential is not usable"
+        );
 
         config.media.turn_credential = Some("secret".to_string());
         config.validate().unwrap();
@@ -900,7 +944,10 @@ mod tests {
         config.validate().unwrap();
 
         config.media.turn_credential = Some("x".repeat(MAX_TURN_CREDENTIAL_BYTES + 1));
-        assert!(config.validate().is_err(), "oversized credentials are refused");
+        assert!(
+            config.validate().is_err(),
+            "oversized credentials are refused"
+        );
     }
 
     #[test]

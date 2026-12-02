@@ -4,7 +4,6 @@ description = "Optional relay and coordination server for ovvc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
 keywords.workspace = true
@@ -32,6 +31,7 @@ libp2p = { version = "0.56", features = [
     "ed25519",
 ] }
 ovvc-core = { path = "../ovvc-core" }
+ovvc-net = { path = "../ovvc-net" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 
 [dev-dependencies]

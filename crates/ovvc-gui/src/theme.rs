@@ -1,12 +1,10 @@
-//! A phosphor terminal theme: monospace everywhere, reverse-video selections,
-//! hairline borders and a green-on-black palette. The hierarchy comes from
-//! brightness and box-drawing rules, not from cards and rounded corners.
+//! GUI theme: the phosphor palette, the egui style built from it, and the
+//! preset picker.
 //!
 //! The palette is defined once in `ovvc-theme`, read from `theme.toml` in the
-//! per-user config directory (usually `~/.config/ovvc/theme.toml`), and shared
-//! with the terminal frontend. `OVVC_THEME` points at a different file. A
-//! missing file means the built-in palette, and a malformed one is reported on
-//! stderr without stopping the GUI.
+//! per-user config directory (usually `~/.config/ovvc/theme.toml`). `OVVC_THEME`
+//! points at a different file. A missing file means the built-in palette, and a
+//! malformed one is reported on stderr without stopping the GUI.
 
 use std::path::{Path, PathBuf};
 
@@ -109,15 +107,10 @@ impl Default for Palette {
 
 impl Palette {
     pub fn author_color(&self, seed: &[u8]) -> Color32 {
-        let mut hash = 0x811c_9dc5u32;
-        for byte in seed {
-            hash ^= u32::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0193);
-        }
         if self.authors.is_empty() {
             return self.text;
         }
-        self.authors[(hash as usize) % self.authors.len()]
+        self.authors[(ovvc_theme::author_hash(seed) as usize) % self.authors.len()]
     }
 
     pub fn presence_color(&self, status: ovvc_control::PresenceStatus) -> Color32 {
@@ -189,9 +182,19 @@ impl Palette {
         }
 
         style.visuals = visuals;
+        // The design asks for a deliberate three-second hover before a
+        // tooltip appears, so a moving pointer does not flash help text.
+        style.interaction.tooltip_delay = 3.0;
         style.spacing.item_spacing = egui::vec2(6.0, 3.0);
         style.spacing.button_padding = egui::vec2(5.0, 2.0);
         style.spacing.interact_size = egui::vec2(20.0, 18.0);
+        // A hairline scroll bar matches the terminal rules rather than the
+        // rounded floating bar egui draws by default. egui 0.37 has no
+        // per-palette bar fill or corner radius fields on `ScrollStyle`; the
+        // bar colours come from the widget visuals.
+        style.spacing.scroll.bar_width = 3.0;
+        style.spacing.scroll.bar_inner_margin = 1.0;
+        style.spacing.scroll.floating = false;
         style.text_styles = [
             (
                 TextStyle::Heading,
@@ -243,151 +246,19 @@ pub fn palette(ctx: &egui::Context) -> Palette {
         .unwrap_or_default()
 }
 
-fn preset_id() -> egui::Id {
-    egui::Id::unique("ovvc.preset")
-}
-
-/// Hot-swap the running window to `preset`: build its palette, install it and
-/// ask for a repaint so the change shows without a restart.
-pub fn apply(ctx: &egui::Context, preset: Preset) {
-    install_with(ctx, Palette::from(&Theme::preset(preset)));
-    ctx.data_mut(|data| data.insert_temp(preset_id(), preset));
-    ctx.request_repaint();
-}
-
-/// The preset currently installed on `ctx`.
-///
-/// [`apply`] records the preset directly. For a palette installed through
-/// [`install_with`] instead (the startup path reads the file into a palette),
-/// the colours are compared against each preset, so `preset = "amber"` in
-/// `theme.toml` still shows Amber as selected. A fully custom palette that
-/// matches no preset reports `Phosphor`, the built-in default.
-pub fn active(ctx: &egui::Context) -> Preset {
-    if let Some(preset) = ctx.data(|data| data.get_temp::<Preset>(preset_id())) {
-        return preset;
-    }
-    let palette = palette(ctx);
-    Preset::all()
-        .iter()
-        .copied()
-        .find(|preset| matches_preset(&palette, *preset))
-        .unwrap_or_default()
-}
-
-fn matches_preset(palette: &Palette, preset: Preset) -> bool {
-    let expected = Palette::from(&Theme::preset(preset));
-    // A theme file may override the type scale on top of a preset; the picker
-    // still wants to show that preset as selected, so compare colours only.
-    let mut actual = palette.clone();
-    actual.heading = expected.heading;
-    actual.body = expected.body;
-    actual.monospace = expected.monospace;
-    actual.button = expected.button;
-    actual.small = expected.small;
-    actual.avatar = expected.avatar;
-    actual == expected
-}
-
-/// Persist the chosen preset to the configured `theme.toml`, creating the
-/// config directory if needed. The error is handed back for the caller to
-/// render as a notice.
-pub fn save_preset(preset: Preset) -> Result<()> {
-    ovvc_theme::save_preset(preset)
-        .with_context(|| format!("saving the {} theme preset", preset.name()))
-        .map(|_path| ())
-}
-
-/// Where the theme file lives unless `OVVC_THEME` overrides it.
-pub fn default_path() -> Option<PathBuf> {
-    ovvc_theme::default_path()
-}
-
-pub fn theme_path() -> Option<PathBuf> {
-    ovvc_theme::theme_path()
-}
-
-/// Load the configured theme, falling back to the built-in palette on any
-/// problem. The GUI must still start when the file is missing or malformed.
-pub fn load() -> Palette {
-    let Some(path) = theme_path() else {
-        return Palette::default();
-    };
-    match load_from(&path) {
-        Ok(Some(palette)) => palette,
-        Ok(None) => Palette::default(),
-        Err(error) => {
-            eprintln!("ovvc-gui: {error:#} (using the built-in theme)");
-            Palette::default()
-        }
-    }
-}
-
-/// Parse a preset name, reporting an unknown one but still allowing the
-/// caller to fall back to the legacy `theme.toml` path.
-fn configured_preset(client: Option<&ovvc_config::ClientConfig>) -> Option<Preset> {
-    let name = client?.theme.as_deref()?;
-    match Preset::from_name(name) {
-        Some(preset) => Some(preset),
-        None => {
-            eprintln!("ovvc-gui: unknown client.theme {name:?} (using theme.toml or the built-in theme)");
-            None
-        }
-    }
-}
-
-/// Load the client theme named by the layered configuration.
-///
-/// `client.theme_file` is layered on top of `client.theme`, and a missing or
-/// broken file falls back to the configured preset rather than silently using
-/// the legacy `theme.toml`. With neither key set the `theme.toml`/`OVVC_THEME`
-/// path applies, matching the terminal frontend.
-pub fn load_configured(client: Option<&ovvc_config::ClientConfig>) -> Palette {
-    let preset = configured_preset(client);
-    if let Some(path) = client.and_then(|client| client.theme_file.as_deref()) {
-        let base = preset.map(|preset| preset.theme()).unwrap_or_default();
-        match ovvc_theme::load_from_over(path, base) {
-            Ok(Some(theme)) => return Palette::from(&theme),
-            Ok(None) => {
-                eprintln!(
-                    "ovvc-gui: client.theme_file {} does not exist (using the configured fallback)",
-                    path.display()
-                );
-            }
-            Err(error) => {
-                eprintln!("ovvc-gui: client.theme_file: {error:#} (using the configured fallback)");
-            }
-        }
-        if let Some(preset) = preset {
-            return Palette::from(&preset.theme());
-        }
-        return load();
-    }
-    if let Some(preset) = preset {
-        return Palette::from(&preset.theme());
-    }
-    load()
-}
-
-/// A missing file returns `Ok(None)`; anything else that goes wrong is an
-/// error the caller can report.
-pub fn load_from(path: &Path) -> Result<Option<Palette>> {
-    ovvc_theme::load_from(path)
-        .with_context(|| format!("loading {}", path.display()))
-        .map(|theme| theme.map(|theme| Palette::from(&theme)))
-}
-
-pub fn presence_glyph(status: ovvc_control::PresenceStatus) -> &'static str {
-    match status {
-        ovvc_control::PresenceStatus::Online => "*",
-        ovvc_control::PresenceStatus::Away => "~",
-        ovvc_control::PresenceStatus::DoNotDisturb => "!",
-        ovvc_control::PresenceStatus::Offline => "-",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tooltip_delay_matches_the_design() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).interaction.tooltip_delay,
+            3.0
+        );
+    }
 
     #[test]
     fn an_empty_file_keeps_the_built_in_palette() {
@@ -472,18 +343,13 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_file_is_not_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(load_from(&dir.path().join(THEME_FILE)).unwrap(), None);
-    }
-
-    #[test]
-    fn load_from_reads_a_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(THEME_FILE);
-        std::fs::write(&path, "[colors]\naccent = \"#ff0000\"\n").unwrap();
-        let palette = load_from(&path).unwrap().unwrap();
-        assert_eq!(palette.accent, Color32::RED);
+    fn the_theme_waits_three_seconds_before_a_tooltip() {
+        let ctx = egui::Context::default();
+        install_with(&ctx, Palette::default());
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).interaction.tooltip_delay,
+            3.0
+        );
     }
 
     #[test]
@@ -497,5 +363,105 @@ mod tests {
         install_with(&ctx, custom);
         assert_eq!(palette(&ctx).accent, Color32::RED);
         assert_eq!(palette(&other), Palette::default());
+    }
+}
+
+fn preset_id() -> egui::Id {
+    egui::Id::unique("ovvc.preset")
+}
+
+/// Hot-swap the running window to `preset`: build its palette, install it and
+/// ask for a repaint so the change shows without a restart.
+pub fn apply(ctx: &egui::Context, preset: Preset) {
+    install_with(ctx, Palette::from(&Theme::preset(preset)));
+    ctx.data_mut(|data| data.insert_temp(preset_id(), preset));
+    ctx.request_repaint();
+}
+
+/// The preset currently installed on `ctx`.
+///
+/// [`apply`] records the preset directly. For a palette installed through
+/// [`install_with`] instead (the startup path reads the file into a palette),
+/// the colours are compared against each preset, so `preset = "amber"` in
+/// `theme.toml` still shows Amber as selected. A fully custom palette that
+/// matches no preset reports `Phosphor`, the built-in default.
+pub fn active(ctx: &egui::Context) -> Preset {
+    if let Some(preset) = ctx.data(|data| data.get_temp::<Preset>(preset_id())) {
+        return preset;
+    }
+    let palette = palette(ctx);
+    Preset::all()
+        .iter()
+        .copied()
+        .find(|preset| matches_preset(&palette, *preset))
+        .unwrap_or_default()
+}
+
+fn matches_preset(palette: &Palette, preset: Preset) -> bool {
+    let expected = Palette::from(&Theme::preset(preset));
+    // A theme file may override the type scale on top of a preset; the picker
+    // still wants to show that preset as selected, so compare colours only.
+    let mut actual = palette.clone();
+    actual.heading = expected.heading;
+    actual.body = expected.body;
+    actual.monospace = expected.monospace;
+    actual.button = expected.button;
+    actual.small = expected.small;
+    actual.avatar = expected.avatar;
+    actual == expected
+}
+
+/// Persist the chosen preset to the configured `theme.toml`, creating the
+/// config directory if needed. The error is handed back for the caller to
+/// render as a notice.
+pub fn save_preset(preset: Preset) -> Result<()> {
+    ovvc_theme::save_preset(preset)
+        .with_context(|| format!("saving the {} theme preset", preset.name()))
+        .map(|_path| ())
+}
+
+pub fn theme_path() -> Option<PathBuf> {
+    ovvc_theme::theme_path()
+}
+
+/// Load the configured theme, falling back to the built-in palette on any
+/// problem. The GUI must still start when the file is missing or malformed.
+pub fn load_configured(client: Option<&ovvc_config::ClientConfig>) -> Palette {
+    let theme = ovvc_theme::load_configured(
+        ovvc_theme::ThemeConfig {
+            preset_name: client.and_then(|client| client.theme.as_deref()),
+            theme_file: client.and_then(|client| client.theme_file.as_deref()),
+        },
+        |message| eprintln!("ovvc-gui: {message}"),
+    );
+    Palette::from(&theme)
+}
+
+/// A missing file returns `Ok(None)`; anything else that goes wrong is an
+/// error the caller can report.
+pub fn load_from(path: &Path) -> Result<Option<Palette>> {
+    ovvc_theme::load_from(path)
+        .with_context(|| format!("loading {}", path.display()))
+        .map(|theme| theme.map(|theme| Palette::from(&theme)))
+}
+
+#[cfg(test)]
+mod gui_tests {
+    use super::*;
+    use egui::Color32;
+
+    #[test]
+    fn a_missing_file_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_from(&dir.path().join(THEME_FILE)).unwrap(), None);
+    }
+
+    #[test]
+    fn load_from_reads_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(THEME_FILE);
+        std::fs::write(&path, "[colors]\naccent = \"#ff0000\"\n").unwrap();
+        let palette = load_from(&path).unwrap().unwrap();
+        assert_eq!(palette.accent, Color32::RED);
     }
 }

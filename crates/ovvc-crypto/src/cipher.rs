@@ -10,7 +10,7 @@ use zeroize::Zeroize;
 use crate::error::{CryptoError, Result};
 use crate::keys::PairwiseKeys;
 use crate::replay::ReplayWindow;
-use crate::{HEADER_BYTES, MAX_PLAINTEXT_BYTES, TAG_BYTES};
+use crate::{HEADER_BYTES, MAX_PLAINTEXT_BYTES, MAX_VIDEO_PLAINTEXT_BYTES, TAG_BYTES};
 
 /// Encrypts and decrypts one peer's media in both directions.
 ///
@@ -53,7 +53,19 @@ impl MediaCipher {
     ///
     /// The result is `HEADER_BYTES + plaintext.len() + TAG_BYTES` long.
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        if plaintext.len() > MAX_PLAINTEXT_BYTES {
+        self.encrypt_with_limit(plaintext, MAX_PLAINTEXT_BYTES)
+    }
+
+    /// Encrypt one whole video access unit.
+    ///
+    /// Video frames are much larger than audio packets. The AEAD frame has no
+    /// length field, so the same counter, nonce and tag layout applies.
+    pub fn encrypt_video(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        self.encrypt_with_limit(plaintext, MAX_VIDEO_PLAINTEXT_BYTES)
+    }
+
+    fn encrypt_with_limit(&self, plaintext: &[u8], limit: usize) -> Result<Vec<u8>> {
+        if plaintext.len() > limit {
             return Err(CryptoError::PlaintextTooLarge);
         }
         let counter = self.next_counter()?;
@@ -79,6 +91,15 @@ impl MediaCipher {
     /// Rejects a truncated payload, the wrong epoch, counter zero, an
     /// oversized plaintext, a replay, and any AEAD failure.
     pub fn decrypt(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_with_limit(payload, MAX_PLAINTEXT_BYTES)
+    }
+
+    /// Authenticate and decrypt one whole video access unit.
+    pub fn decrypt_video(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_with_limit(payload, MAX_VIDEO_PLAINTEXT_BYTES)
+    }
+
+    fn decrypt_with_limit(&self, payload: &[u8], limit: usize) -> Result<Vec<u8>> {
         if payload.len() < HEADER_BYTES + TAG_BYTES {
             return Err(CryptoError::Decrypt);
         }
@@ -98,7 +119,7 @@ impl MediaCipher {
             return Err(CryptoError::Decrypt);
         }
         let plaintext_len = payload.len() - HEADER_BYTES - TAG_BYTES;
-        if plaintext_len > MAX_PLAINTEXT_BYTES {
+        if plaintext_len > limit {
             return Err(CryptoError::PlaintextTooLarge);
         }
         let ciphertext = payload.get(HEADER_BYTES..).ok_or(CryptoError::Decrypt)?;
@@ -151,8 +172,7 @@ impl MediaCipher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ovvc_core::AuthorId;
-    use ovvc_media::CallId;
+    use ovvc_core::{AuthorId, CallId};
     use rand::rngs::OsRng;
     use x25519_dalek::{PublicKey, StaticSecret};
 

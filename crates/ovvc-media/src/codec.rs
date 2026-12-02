@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{MediaError, Result};
 
+/// Frame durations the voice codec and the RTC transport accept, in
+/// milliseconds.
+pub const SUPPORTED_FRAME_MS: [u16; 3] = [10, 20, 40];
+
 /// A quality tier of the voice codec. The ordering is by quality, so
 /// `Minimal < Low < Standard`.
 #[derive(
@@ -224,6 +228,17 @@ mod tests {
             set.profiles().collect::<Vec<_>>(),
             vec![VoiceProfile::Standard, VoiceProfile::Low]
         );
+    }
+
+    #[test]
+    fn every_profile_uses_a_supported_frame_size() {
+        for profile in VoiceProfile::ALL {
+            assert!(
+                SUPPORTED_FRAME_MS.contains(&profile.frame_ms()),
+                "{} ms profile frame is not in {SUPPORTED_FRAME_MS:?}",
+                profile.frame_ms()
+            );
+        }
     }
 
     #[test]

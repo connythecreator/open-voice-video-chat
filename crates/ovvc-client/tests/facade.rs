@@ -548,11 +548,18 @@ async fn peers_in_different_guilds_do_not_dial_storm() {
     .unwrap();
 
     // Let the mismatch, the disconnect and any follow-up discovery happen.
+    // Count only connections to the peer this node dialled: mDNS also finds
+    // nodes from other tests, and counting those makes the bound depend on
+    // how many tests happen to run at once.
     let started = std::time::Instant::now();
     let mut connections = 0u32;
     while started.elapsed() < Duration::from_secs(3) {
         match tokio::time::timeout(Duration::from_millis(250), bob_events.recv()).await {
-            Ok(Ok(ClientEvent::PeerConnected { .. })) => connections += 1,
+            Ok(Ok(ClientEvent::PeerConnected {
+                peer: connected, ..
+            })) if connected == peer => {
+                connections += 1;
+            }
             Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                 panic!("event stream closed")
@@ -588,6 +595,7 @@ fn profiles_are_published_and_resolved_through_the_facade() {
             "peer-to-peer chat",
             "she/her",
             &["https://example.com".to_string()],
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -599,9 +607,7 @@ fn profiles_are_published_and_resolved_through_the_facade() {
         }
     );
 
-    let profile = client
-        .member_profile(guild.id, client.author_id())
-        .unwrap();
+    let profile = client.member_profile(guild.id, client.author_id()).unwrap();
     assert_eq!(profile.display_name, "Alice");
     assert_eq!(profile.about, "peer-to-peer chat");
     assert_eq!(profile.pronouns, "she/her");
@@ -614,7 +620,11 @@ fn profiles_are_published_and_resolved_through_the_facade() {
         "only a member has a profile row"
     );
     let too_long = "x".repeat(ovvc_client::MAX_PROFILE_ABOUT_BYTES + 1);
-    assert!(client.set_profile(guild.id, &too_long, "", &[]).is_err());
+    assert!(
+        client
+            .set_profile(guild.id, &too_long, "", &[], None)
+            .is_err()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -625,7 +635,7 @@ async fn profile_updates_are_echoed_on_the_event_stream() {
     let mut events = client.subscribe();
 
     let update = client
-        .set_profile(guild.id, "echoed", "they/them", &[])
+        .set_profile(guild.id, "echoed", "they/them", &[], None)
         .unwrap();
     let echoed = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
         .await
@@ -676,11 +686,7 @@ async fn direct_messages_converge_over_two_nodes() {
         .expect("listener timeout")
     }
 
-    async fn wait_until(
-        mut condition: impl FnMut() -> bool,
-        budget: Duration,
-        what: &str,
-    ) {
+    async fn wait_until(mut condition: impl FnMut() -> bool, budget: Duration, what: &str) {
         let deadline = Instant::now() + budget;
         while !condition() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -779,7 +785,10 @@ async fn direct_messages_converge_over_two_nodes() {
     )
     .await;
 
-    let dm = alice.open_direct_message(guild.id, bob.author_id()).await.unwrap();
+    let dm = alice
+        .open_direct_message(guild.id, bob.author_id())
+        .await
+        .unwrap();
     assert_eq!(dm.id, dm_id);
     assert!(
         alice.direct_peer(guild.id).unwrap().is_none(),
@@ -789,7 +798,11 @@ async fn direct_messages_converge_over_two_nodes() {
     // The recipient learns the guild from the opener's broadcast, joins it,
     // and the join travels back.
     wait_until(
-        || bob.get_guild(dm_id).map(|guild| guild.is_some()).unwrap_or(false),
+        || {
+            bob.get_guild(dm_id)
+                .map(|guild| guild.is_some())
+                .unwrap_or(false)
+        },
         Duration::from_secs(60),
         "the recipient to receive the DM guild",
     )
@@ -865,8 +878,7 @@ async fn direct_messages_converge_over_two_nodes() {
     )
     .await;
 
-    bob.post_message(dm_id, channel.id, "hi alice")
-        .unwrap();
+    bob.post_message(dm_id, channel.id, "hi alice").unwrap();
     wait_until(
         || {
             alice
@@ -886,9 +898,7 @@ async fn direct_messages_converge_over_two_nodes() {
     )
     .await;
 
-    alice
-        .edit_message(dm_id, target, "hello, edited")
-        .unwrap();
+    alice.edit_message(dm_id, target, "hello, edited").unwrap();
     wait_until(
         || {
             bob.history(dm_id, channel.id, 50)
@@ -1004,7 +1014,11 @@ async fn opening_and_receiving_a_direct_message_starts_the_nodes() {
         || {
             alice
                 .list_members(guild.id)
-                .map(|members| members.iter().any(|member| member.author == bob.author_id()))
+                .map(|members| {
+                    members
+                        .iter()
+                        .any(|member| member.author == bob.author_id())
+                })
                 .unwrap_or(false)
         },
         Duration::from_secs(20),
@@ -1035,7 +1049,10 @@ async fn opening_and_receiving_a_direct_message_starts_the_nodes() {
 
     let dm_id = direct_guild_id(&alice.author_id(), &bob.author_id());
     assert!(!alice.is_connected(dm_id) && !bob.is_connected(dm_id));
-    let dm = alice.open_direct_message(guild.id, bob.author_id()).await.unwrap();
+    let dm = alice
+        .open_direct_message(guild.id, bob.author_id())
+        .await
+        .unwrap();
     assert_eq!(dm.id, dm_id);
     assert!(
         alice.is_connected(dm_id),

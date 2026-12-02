@@ -7,8 +7,8 @@
 
 use ovvc_core::error::CoreError;
 use ovvc_core::model::{
-    AuthorId, ChannelId, ChannelKind, ChannelMeta, ChannelView, EventBody, EventId,
-    EventKind, GuildId, GuildMeta, MemberInfo, MemberProfile, SignedEvent, EVENT_VERSION,
+    AuthorId, ChannelId, ChannelKind, ChannelMeta, ChannelView, EVENT_VERSION, EventBody, EventId,
+    EventKind, GuildId, GuildMeta, MemberInfo, MemberProfile, SignedEvent,
 };
 use ovvc_core::{Identity, Storage, SyncCursor};
 
@@ -66,6 +66,19 @@ fn message(seed: u8, lamport: u64, body: &str) -> SignedEvent {
         .unwrap()
 }
 
+impl Stub {
+    /// Seed the fixture's roster. The real trait has no out-of-band add,
+    /// because membership comes from signed `MemberJoined` events.
+    fn add_member(&mut self, guild_id: GuildId, author: AuthorId, display_name: &str) {
+        self.members.push(MemberInfo {
+            guild_id,
+            author,
+            display_name: display_name.to_string(),
+            joined_at: 0,
+        });
+    }
+}
+
 impl Storage for Stub {
     fn create_guild(
         &mut self,
@@ -91,7 +104,10 @@ impl Storage for Stub {
     ) -> ovvc_core::Result<ChannelMeta> {
         assert_eq!(guild_id, GUILD);
         assert_eq!(name, "new");
-        assert_eq!(identity.author_id(), Identity::from_seed([9u8; 32]).author_id());
+        assert_eq!(
+            identity.author_id(),
+            Identity::from_seed([9u8; 32]).author_id()
+        );
         Ok(ChannelMeta {
             id: ChannelId([3u8; 16]),
             guild_id,
@@ -143,7 +159,11 @@ impl Storage for Stub {
     }
 
     fn import_event(&mut self, event: SignedEvent) -> ovvc_core::Result<bool> {
-        if self.events.iter().any(|e| e.id().unwrap() == event.id().unwrap()) {
+        if self
+            .events
+            .iter()
+            .any(|e| e.id().unwrap() == event.id().unwrap())
+        {
             return Ok(false);
         }
         self.events.push(event);
@@ -222,26 +242,20 @@ impl Storage for Stub {
         _guild_id: GuildId,
         event_id: EventId,
     ) -> ovvc_core::Result<Option<SignedEvent>> {
-        Ok(self.events.iter().find(|e| e.id().unwrap() == event_id).cloned())
+        Ok(self
+            .events
+            .iter()
+            .find(|e| e.id().unwrap() == event_id)
+            .cloned())
     }
 
     fn guild_lamport(&self, _guild_id: GuildId) -> ovvc_core::Result<u64> {
-        Ok(self.events.iter().map(|e| e.body.lamport).max().unwrap_or(0))
-    }
-
-    fn add_member(
-        &mut self,
-        guild_id: GuildId,
-        author: AuthorId,
-        display_name: &str,
-    ) -> ovvc_core::Result<()> {
-        self.members.push(MemberInfo {
-            guild_id,
-            author,
-            display_name: display_name.to_string(),
-            joined_at: 0,
-        });
-        Ok(())
+        Ok(self
+            .events
+            .iter()
+            .map(|e| e.body.lamport)
+            .max()
+            .unwrap_or(0))
     }
 
     fn list_members(&self, _guild_id: GuildId) -> ovvc_core::Result<Vec<MemberInfo>> {
@@ -298,7 +312,8 @@ fn unsupported_defaults_report_a_useful_error() {
         "renaming",
     );
     assert_invalid(
-        stub.move_channel(guild, channel, None, &identity).map(|_| ()),
+        stub.move_channel(guild, channel, None, &identity)
+            .map(|_| ()),
         "moving",
     );
     assert_invalid(
@@ -330,14 +345,19 @@ fn unsupported_defaults_report_a_useful_error() {
         stub.mark_read(guild, channel, id, &identity).map(|_| ()),
         "read markers",
     );
-    assert!(stub.unread_counts(guild, identity.author_id()).unwrap().is_empty());
+    assert!(
+        stub.unread_counts(guild, identity.author_id())
+            .unwrap()
+            .is_empty()
+    );
 
     assert_invalid(
-        stub.append_member_joined(guild, "me", &identity).map(|_| ()),
+        stub.append_member_joined(guild, "me", &identity)
+            .map(|_| ()),
         "event-backed membership",
     );
     assert_invalid(
-        stub.set_profile(guild, &identity, "about", "they", &[])
+        stub.set_profile(guild, &identity, "about", "they", &[], None)
             .map(|_| ()),
         "profiles",
     );
@@ -351,13 +371,18 @@ fn unsupported_defaults_report_a_useful_error() {
         "direct messages",
     );
 
-    assert_invalid(stub.put_blob(ovvc_core::AttachmentId([1u8; 32]), b"blob"), "blobs");
     assert_invalid(
-        stub.get_blob(ovvc_core::AttachmentId([1u8; 32])).map(|_| ()),
+        stub.put_blob(ovvc_core::AttachmentId([1u8; 32]), b"blob"),
         "blobs",
     );
     assert_invalid(
-        stub.has_blob(ovvc_core::AttachmentId([1u8; 32])).map(|_| ()),
+        stub.get_blob(ovvc_core::AttachmentId([1u8; 32]))
+            .map(|_| ()),
+        "blobs",
+    );
+    assert_invalid(
+        stub.has_blob(ovvc_core::AttachmentId([1u8; 32]))
+            .map(|_| ()),
         "blobs",
     );
 }
@@ -381,7 +406,9 @@ fn post_message_full_routes_the_empty_case_to_post_message() {
             &identity,
         )
         .unwrap_err();
-    assert!(matches!(error, CoreError::InvalidInput(ref m) if m.contains("replies or attachments")));
+    assert!(
+        matches!(error, CoreError::InvalidInput(ref m) if m.contains("replies or attachments"))
+    );
 }
 
 #[test]
@@ -393,7 +420,10 @@ fn create_channel_in_delegates_plain_text_channels() {
         .unwrap();
     assert_eq!(channel.name, "new");
     assert_eq!(channel.guild_id, GUILD);
-    assert!(event.is_none(), "the default backend records no channel event");
+    assert!(
+        event.is_none(),
+        "the default backend records no channel event"
+    );
 }
 
 #[test]
@@ -500,7 +530,10 @@ fn find_channel_prefers_names_then_prefixes() {
             created_at: 2,
         },
     ];
-    assert_eq!(stub.find_channel(GUILD, "#general").unwrap().name, "general");
+    assert_eq!(
+        stub.find_channel(GUILD, "#general").unwrap().name,
+        "general"
+    );
     assert_eq!(stub.find_channel(GUILD, "32").unwrap().name, "random");
 
     let missing = stub.find_channel(GUILD, "nope").unwrap_err();
@@ -542,14 +575,19 @@ fn sync_cursor_orders_by_lamport_then_event_id() {
 fn stub_default_profiles_and_membership_round_trip() {
     let mut stub = Stub::default();
     let identity = Identity::from_seed([7u8; 32]);
-    stub.add_member(GUILD, identity.author_id(), "me").unwrap();
+    stub.add_member(GUILD, identity.author_id(), "me");
     let members = stub.list_members(GUILD).unwrap();
     assert_eq!(members.len(), 1);
     assert_eq!(members[0].display_name, "me");
-    assert!(stub.set_display_name(GUILD, "you", &identity).unwrap().is_none());
+    assert!(
+        stub.set_display_name(GUILD, "you", &identity)
+            .unwrap()
+            .is_none()
+    );
     assert!(stub.leave_guild(GUILD, &identity).unwrap().is_none());
 
     // The derived profile is an unsupported default, not a stub failure.
-    let profile: ovvc_core::Result<MemberProfile> = stub.member_profile(GUILD, identity.author_id());
+    let profile: ovvc_core::Result<MemberProfile> =
+        stub.member_profile(GUILD, identity.author_id());
     assert!(profile.is_err());
 }

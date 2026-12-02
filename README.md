@@ -11,8 +11,7 @@ other members over libp2p. Voice calls are end-to-end encrypted, use a direct
 pair for two people, a full mesh for small calls, and a flat star with an
 elected hub and per-listener mixing for larger calls.
 
-This tree is the v0.1 development line, available at
-<https://github.com/connythecreator/open-voice-video-chat>. It is not tagged yet.
+This tree is the v0.1 development line. Nothing is tagged or published yet.
 
 ## What v0.1 implements
 
@@ -28,7 +27,7 @@ the network map and star voice.
   the local store, and the next sync fills the gaps.
 * **Peer-to-peer networking.** libp2p over TCP with Noise and Yamux, a
   request-response sync protocol, mDNS, Kademlia discovery, relay and DCUtR
-  hole punching, UPnP and NAT-PMP.
+  hole punching, and explicit port mapping over UPnP, PCP and NAT-PMP.
 * **Text and direct messages.** Communes, categories, text channels, messages,
   replies, mentions, edits, deletes, search, reactions, read markers,
   content-addressed attachments up to 25 MiB, member profiles and one-to-one
@@ -41,8 +40,11 @@ the network map and star voice.
   each leaf once, mixes per listener and re-encrypts a separate downlink. The
   frontends report the real `media star` path and the `keys leaf->hub` key
   rule.
-* **Two media transports.** WebRTC audio through `webrtc-rs` and a libp2p
-  media fallback, both carrying the same encrypted packet.
+* **Three media transports.** WebRTC through `str0m` (audio and video), a
+  custom sealed UDP path that carries audio and video over one socket per peer
+  with per-packet encryption, signed NAT candidate exchange, punching and a
+  predicted-port scan, and a libp2p media fallback. All three carry the same
+  encrypted packet.
 * **One daemon, several frontends.** The daemon owns the store, the identity
   and every network node, and the CLI, TUI and GUI attach over a local Unix
   socket. The GUI starts a daemon when none is running.
@@ -72,28 +74,40 @@ the policy view is read-only.
   event model leave room for both, but the shipped v0.1 replicates the full
   history and does not shard it.
 * **Relay-only mode, hiding your IP, avatars and channel deletion.**
-* **Windows and WSL parity.** The Windows work lives in a separate fork and is
-  parked until after the star media system. Linux is the supported platform
-  for v0.1.
+* **Windows and WSL parity.** The daemon and every frontend cross-check for
+  `x86_64-pc-windows-msvc` and attach over a per-user named pipe on the
+  `windows-parity` branch. WASAPI audio, WGC capture, a Windows tray,
+  packaging and a two-machine Windows test are still open, so Linux remains
+  the supported platform for v0.1.
 * **Mobile and web frontends.**
 
 ## Prerequisites
 
-* **Rust 1.95 or newer.** Install with [rustup](https://rustup.rs/).
-* **A C compiler** for `ring` (WebRTC and libp2p). CMake and pkg-config are
-  not required.
-* **Linux GUI libraries** on Debian or Ubuntu:
+* **Rust 1.95 or newer.** That is the real workspace floor because the locked
+  egui 0.37 and eframe 0.37 stack requires it. Install with
+  [rustup](https://rustup.rs/).
+* **No C compiler or CMake is needed for the default build.** The Opus, Noise,
+  WebRTC and DTLS certificate paths are pure Rust. pkg-config is required by the
+  GUI build and the live audio backend.
+* **Linux GUI development libraries** for the desktop client. On Debian or
+  Ubuntu:
 
   ```sh
-  sudo apt-get install build-essential \
+  sudo apt-get install pkg-config \
     libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev \
     libwayland-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev
   ```
 
-* **A Vulkan driver** for the GUI tests:
-  `sudo apt-get install mesa-vulkan-drivers`.
-* **PipeWire headers and pkg-config** only for live audio.
-  `scripts/audio-dev-env.sh` stages them without root.
+* **A Vulkan driver** for the GUI tests. The software rasteriser is enough:
+
+  ```sh
+  sudo apt-get install mesa-vulkan-drivers
+  ```
+
+* **PipeWire development headers** only if you want the live audio backend.
+  `scripts/audio-dev-env.sh` stages them under `target/` without root, or
+  install `libpipewire-0.3-dev` and `libspa-0.2-dev` with your package
+  manager.
 
 ## Build
 
@@ -111,40 +125,13 @@ The binaries land in `target/release`:
 | `ovvc-daemon` | Local store, IPC server and network node |
 | `ovvc-server` | Optional libp2p relay |
 
-The default build uses the null audio backend. For live PipeWire audio:
+The default build uses the silent null audio backend. Build the daemon with
+the live PipeWire backend when the headers are staged:
 
 ```sh
 source scripts/audio-dev-env.sh
 cargo build --release -p ovvc-daemon --features pipewire
 ```
-
-### Static musl (headless)
-
-```sh
-sudo apt-get install musl-tools
-scripts/build-musl.sh
-```
-
-Builds `ovvc`, `ovvc-tui`, `ovvc-daemon` and `ovvc-server` as static PIE for
-`x86_64-unknown-linux-musl`. A musl C compiler is needed for `ring`. On Arch,
-install `musl`. The GUI is excluded because it loads X11, Wayland and Vulkan at
-runtime.
-
-### musl GUI (Alpine)
-
-A static musl GUI cannot work: it loads X11, Wayland and Vulkan with `dlopen`,
-and a static musl binary has no dynamic loader. Build a dynamic musl binary on
-a musl userland:
-
-```sh
-docker run --rm -v "$PWD:/src" -w /src rust:1.100.0-alpine sh -c '
-  apk add --no-cache bash build-base &&
-  scripts/build-musl-gui.sh'
-```
-
-It runs on Alpine with X11 or Wayland, `libxkbcommon` and a Vulkan driver. It
-does not run on glibc; build the normal GUI there with
-`cargo build --release -p ovvc-gui`.
 
 ## Run
 
@@ -213,6 +200,7 @@ Focused media verification:
 scripts/star-media-verify.sh          # star key rule and three-daemon star media
 scripts/star-media-verify.sh --direct # two-person libp2p and WebRTC calls
 scripts/star-media-verify.sh --all    # the above plus takeover and jitter
+scripts/manual-udp-call.sh            # two isolated GUI clients on the custom UDP path
 ```
 
 Infrastructure tests that need a display, DBus, a pseudo terminal or a Vulkan
@@ -231,6 +219,11 @@ cargo +nightly fuzz run fuzz_event
 
 ## Documentation
 
+Development happens in this checkout, which has no git remote. The published
+tree is a separate `open-voice-video-chat` checkout, and
+[CONTRIBUTING.md](CONTRIBUTING.md#repositories) describes how changes move
+between them.
+
 * [Architecture](docs/ARCHITECTURE.md)
 * [Protocol](docs/PROTOCOL.md)
 * [Media](docs/MEDIA.md)
@@ -241,9 +234,14 @@ cargo +nightly fuzz run fuzz_event
 
 ## License
 
-ovvc is licensed under the GNU Affero General Public License, version 3 or
-later. See [LICENSE](LICENSE).
+Licensed under either of
 
-Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion in this project by you is licensed under the same
-AGPL-3.0-or-later terms, and you keep the copyright in your contribution.
+* Apache License, Version 2.0, see [LICENSE-APACHE](LICENSE-APACHE)
+* MIT license, see [LICENSE-MIT](LICENSE-MIT)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in this project by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.

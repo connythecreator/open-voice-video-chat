@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use egui::{Color32, Sense};
 
-use crate::theme::Palette;
+use crate::theme::{Palette, palette};
 
 /// How long each mask is held, matching the GIF's frame delay.
 pub const FRAME_MS: u64 = 140;
@@ -117,9 +117,8 @@ pub fn inactive_color(palette: &Palette) -> Color32 {
 
 /// Blend two colours in sRGB channel space.
 fn blend(from: Color32, to: Color32, amount: f32) -> Color32 {
-    let channel = |a: u8, b: u8| {
-        (f32::from(a) + (f32::from(b) - f32::from(a)) * amount).round() as u8
-    };
+    let channel =
+        |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * amount).round() as u8;
     Color32::from_rgb(
         channel(from.r(), to.r()),
         channel(from.g(), to.g()),
@@ -197,7 +196,7 @@ pub fn spinner_sized(ui: &mut egui::Ui, cell: f32) -> egui::Response {
 
     // Read the palette on every frame, not once when the widget is created:
     // a live preset change must restyle the grid without a restart.
-    let palette = crate::theme::palette(ui.ctx());
+    let palette = palette(ui.ctx());
     let elapsed_ms = (ui.input(|input| input.time) * 1000.0) as u64;
     let colors = cell_colors(state_at_ms(elapsed_ms), &palette);
 
@@ -261,7 +260,10 @@ mod tests {
         assert_eq!(state_at_ms(FRAME_MS * 7), 7);
         assert_eq!(state_at_ms(FRAME_MS * 8), 0);
         assert_eq!(state_at_ms(FRAME_MS * 8 + FRAME_MS - 1), 0);
-        assert_eq!(state_at_ms(1_000_000), ((1_000_000 / FRAME_MS) % 8) as usize);
+        assert_eq!(
+            state_at_ms(1_000_000),
+            ((1_000_000 / FRAME_MS) % 8) as usize
+        );
     }
 
     #[test]

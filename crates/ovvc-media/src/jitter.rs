@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
+
 use crate::error::{MediaError, Result};
-use crate::packet::MAX_MEDIA_PAYLOAD;
 
 /// How many packets to collect before starting playout.
 pub const DEFAULT_DEPTH: usize = 3;
@@ -93,7 +94,7 @@ impl JitterBuffer {
     }
 
     pub fn push(&mut self, seq: u16, payload: Vec<u8>) -> Result<PushOutcome> {
-        if payload.len() > MAX_MEDIA_PAYLOAD {
+        if payload.len() > MAX_MEDIA_PLAINTEXT_BYTES {
             return Err(MediaError::PacketTooLarge(payload.len()));
         }
 
@@ -365,7 +366,7 @@ mod tests {
     #[test]
     fn refuses_oversized_payloads() {
         let mut buffer = JitterBuffer::new(1);
-        let oversized = vec![0u8; MAX_MEDIA_PAYLOAD + 1];
+        let oversized = vec![0u8; MAX_MEDIA_PLAINTEXT_BYTES + 1];
         assert!(matches!(
             buffer.push(0, oversized),
             Err(MediaError::PacketTooLarge(_))

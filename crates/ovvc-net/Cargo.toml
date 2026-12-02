@@ -4,7 +4,6 @@ description = "Direct libp2p networking for ovvc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
 keywords.workspace = true
@@ -28,14 +27,13 @@ libp2p = { version = "0.56", features = [
     "kad",
     "macros",
     "ed25519",
-    "upnp",
     "relay",
     "dcutr",
 ] }
-natpmp = "0.5"
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
 ovvc-media = { path = "../ovvc-media" }
+ovvc-nat = { path = "../ovvc-nat" }
 postcard.workspace = true
 serde.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! source scripts/audio-dev-env.sh
-//! cargo test -p ovvc-audio --features pipewire --test pipewire_smoke -- --ignored --nocapture
+//! cargo test -p ovvc-audio --features pipewire,probe --test pipewire_smoke -- --ignored --nocapture
 //! ```
 //!
 //! The test runs the probe as a child process, so a panic in the backend would

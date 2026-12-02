@@ -100,7 +100,11 @@ fn config_validate_accepts_defaults_and_rejects_a_bad_frame_size() {
 
     let output = fixture.run(&["config", "validate"]);
     assert!(output.status.success(), "{}", describe(&output));
-    assert!(stdout(&output).contains("configuration ok"), "{}", describe(&output));
+    assert!(
+        stdout(&output).contains("configuration ok"),
+        "{}",
+        describe(&output)
+    );
 
     fixture.write_user("[audio]\nframe_ms = 25\n");
     let output = fixture.run(&["config", "validate"]);
@@ -117,8 +121,7 @@ fn config_show_json_is_valid_json_and_names_the_active_profile() {
     let fixture = Fixture::new();
     let profiles = fixture.config_dir.join("profiles");
     std::fs::create_dir_all(&profiles).expect("profiles dir");
-    std::fs::write(profiles.join("work.toml"), "[client]\ntheme = \"ice\"\n")
-        .expect("profile");
+    std::fs::write(profiles.join("work.toml"), "[client]\ntheme = \"ice\"\n").expect("profile");
 
     let output = fixture.run(&["config", "show", "--json", "--profile", "work"]);
     assert!(output.status.success(), "{}", describe(&output));
@@ -167,12 +170,20 @@ fn config_init_writes_once_and_requires_force_to_replace() {
 
     let output = fixture.run(&["config", "init"]);
     assert!(output.status.success(), "{}", describe(&output));
-    assert!(path.is_file(), "config init did not write {}", path.display());
+    assert!(
+        path.is_file(),
+        "config init did not write {}",
+        path.display()
+    );
     assert!(stdout(&output).contains("wrote"), "{}", describe(&output));
 
     let output = fixture.run(&["config", "init"]);
     assert!(!output.status.success(), "{}", describe(&output));
-    assert!(stderr(&output).contains("already exists"), "{}", describe(&output));
+    assert!(
+        stderr(&output).contains("already exists"),
+        "{}",
+        describe(&output)
+    );
 
     let output = fixture.run(&["config", "init", "--force"]);
     assert!(output.status.success(), "{}", describe(&output));
@@ -207,11 +218,7 @@ fn doctor_json_reports_checks_and_is_ok_without_a_daemon() {
         .collect();
     assert!(names.contains(&"configuration"), "{names:?}");
     assert!(names.contains(&"data-dir"), "{names:?}");
-    assert!(
-        value["config_sources"].is_array(),
-        "{}",
-        describe(&output)
-    );
+    assert!(value["config_sources"].is_array(), "{}", describe(&output));
 }
 
 /// A valid TURN configuration, so `media.turn_credential` is actually in

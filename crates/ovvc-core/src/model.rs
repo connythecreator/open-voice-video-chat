@@ -5,7 +5,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::attachment::Attachment;
+use crate::attachment::{Attachment, AttachmentId};
 use crate::error::{CoreError, Result};
 
 pub const EVENT_VERSION: u8 = 2;
@@ -23,6 +23,12 @@ pub const LEGACY_EVENT_VERSION: u8 = 1;
 pub const fn supported_event_version(version: u8) -> bool {
     matches!(version, LEGACY_EVENT_VERSION | EVENT_VERSION)
 }
+/// Domain separator for event signatures.
+///
+/// The suffix is frozen at `v1` independently of [`EVENT_VERSION`]. A new
+/// event version changes the body encoding; changing this string as well
+/// would invalidate every signature already written to a log, so the domain
+/// stays where it is and only the body under it changes.
 const EVENT_SIGNING_DOMAIN: &[u8] = b"ovvc/event/v1\0";
 
 /// Decode a postcard value only if `bytes` is exactly the encoding this crate
@@ -102,10 +108,31 @@ macro_rules! id_type {
     };
 }
 
+pub(crate) use id_type;
+
 id_type!(GuildId, 32);
 id_type!(ChannelId, 16);
 id_type!(EventId, 32);
 id_type!(AuthorId, 32);
+
+/// Verify a detached ed25519 signature made by `public_key`.
+///
+/// The length check is explicit because ed25519 signatures are always 64
+/// bytes; a malformed length is a rejected signature rather than a parse
+/// failure. Everything else follows the same path for events and invites.
+pub(crate) fn verify_signature(
+    public_key: &[u8; 32],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    if signature.len() != 64 {
+        return Err(CoreError::InvalidSignature);
+    }
+    let signature = Signature::from_slice(signature)?;
+    let key = VerifyingKey::from_bytes(public_key)?;
+    key.verify_strict(message, &signature)
+        .map_err(|_| CoreError::InvalidSignature)
+}
 
 /// Domain separator for the deterministic direct-message guild id.
 ///
@@ -143,16 +170,7 @@ pub fn direct_guild_id(a: &AuthorId, b: &AuthorId) -> GuildId {
 impl AuthorId {
     /// Verify a detached ed25519 signature made by this identity.
     pub fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
-        if signature.len() != 64 {
-            return false;
-        }
-        let Ok(signature) = Signature::from_slice(signature) else {
-            return false;
-        };
-        let Ok(key) = VerifyingKey::from_bytes(&self.0) else {
-            return false;
-        };
-        key.verify_strict(message, &signature).is_ok()
+        verify_signature(&self.0, message, signature).is_ok()
     }
 }
 
@@ -294,6 +312,17 @@ pub enum EventKind {
         pronouns: String,
         links: Vec<String>,
     },
+    /// The same profile update with an image avatar.
+    ///
+    /// The avatar is a content hash in the guild's blob store. The old tag is
+    /// still written when there is no avatar, so a peer that predates this tag
+    /// keeps reading bio, pronouns and links and ignores the avatar.
+    MemberProfileUpdatedV2 {
+        about: String,
+        pronouns: String,
+        links: Vec<String>,
+        avatar: AttachmentId,
+    },
     /// Announces that its author opened a direct-message guild with `peer`.
     ///
     /// The event is appended to a shared guild both people already belong to,
@@ -406,51 +435,64 @@ pub const MAX_PROFILE_LINKS: usize = 5;
 /// Upper bound on one profile link.
 pub const MAX_PROFILE_LINK_BYTES: usize = 512;
 
+/// Generate the grouping accessors from one list per accessor, so a new
+/// message variant is named once and every accessor stays in step with it.
+macro_rules! event_kind_accessors {
+    (
+        messages: [$($message:ident),* $(,)?],
+        bodies: [$($body_variant:ident),* $(,)?],
+        replies: [$($reply_variant:ident),* $(,)?],
+        mentions: [$($mention_variant:ident),* $(,)?],
+        attachments: [$($attachment_variant:ident),* $(,)?] $(,)?
+    ) => {
+        impl EventKind {
+            pub fn is_message(&self) -> bool {
+                matches!(self, $( EventKind::$message { .. } )|*)
+            }
+
+            pub fn message_body(&self) -> Option<&str> {
+                match self {
+                    $( EventKind::$body_variant { body, .. } => Some(body), )*
+                    _ => None,
+                }
+            }
+
+            pub fn reply_to(&self) -> Option<EventId> {
+                match self {
+                    $( EventKind::$reply_variant { reply_to, .. } => *reply_to, )*
+                    _ => None,
+                }
+            }
+
+            pub fn mentions(&self) -> &[AuthorId] {
+                match self {
+                    $( EventKind::$mention_variant { mentions, .. } => mentions, )*
+                    _ => &[],
+                }
+            }
+
+            /// Attachment metadata announced by this message, if it is one
+            /// that can carry files. The bytes are not here: they are blobs
+            /// keyed by [`crate::AttachmentId`] and fetched on demand.
+            pub fn attachments(&self) -> &[Attachment] {
+                match self {
+                    $( EventKind::$attachment_variant { attachments, .. } => attachments, )*
+                    _ => &[],
+                }
+            }
+        }
+    };
+}
+
+event_kind_accessors! {
+    messages: [Message, MessageV2, MessageV3],
+    bodies: [Message, MessageV2, MessageV3],
+    replies: [MessageV2, MessageV3],
+    mentions: [MessageV2, MessageV3],
+    attachments: [MessageV3],
+}
+
 impl EventKind {
-    pub fn is_message(&self) -> bool {
-        matches!(
-            self,
-            EventKind::Message { .. } | EventKind::MessageV2 { .. } | EventKind::MessageV3 { .. }
-        )
-    }
-
-    pub fn message_body(&self) -> Option<&str> {
-        match self {
-            EventKind::Message { body }
-            | EventKind::MessageV2 { body, .. }
-            | EventKind::MessageV3 { body, .. } => Some(body),
-            _ => None,
-        }
-    }
-
-    pub fn reply_to(&self) -> Option<EventId> {
-        match self {
-            EventKind::MessageV2 { reply_to, .. } | EventKind::MessageV3 { reply_to, .. } => {
-                *reply_to
-            }
-            _ => None,
-        }
-    }
-
-    pub fn mentions(&self) -> &[AuthorId] {
-        match self {
-            EventKind::MessageV2 { mentions, .. } | EventKind::MessageV3 { mentions, .. } => {
-                mentions
-            }
-            _ => &[],
-        }
-    }
-
-    /// Attachment metadata announced by this message, if it is one that can
-    /// carry files. The bytes are not here: they are blobs keyed by
-    /// [`crate::AttachmentId`] and fetched on demand.
-    pub fn attachments(&self) -> &[Attachment] {
-        match self {
-            EventKind::MessageV3 { attachments, .. } => attachments,
-            _ => &[],
-        }
-    }
-
     pub fn mentions_author(&self, author: AuthorId) -> bool {
         self.mentions().contains(&author)
     }
@@ -475,372 +517,291 @@ impl EventKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EventBody {
-    pub version: u8,
-    pub guild_id: GuildId,
-    pub channel_id: Option<ChannelId>,
-    pub author: AuthorId,
-    pub seq: u64,
-    pub lamport: u64,
-    pub timestamp: u64,
-    pub prev: Option<EventId>,
-    pub kind: EventKind,
-}
+/// Define [`EventBody`] and its field-driven wire form together.
+///
+/// The struct, the serializer's field list and the deserializer's field list
+/// all come from the same `fields` block, so a new envelope field cannot be
+/// added to the struct while being left out of the wire shape. `kind` is kept
+/// separate because version 1 writes it as one field while version 2 writes a
+/// `(kind_tag, kind_payload)` pair.
+macro_rules! event_body {
+    (
+        version: $version:ident,
+        fields { $( $field:ident : $ty:ty ),* $(,)? }
+        kind: $kind_field:ident : $kind_ty:ty,
+        encode: $encode:path,
+        decode: $decode:path $(,)?
+    ) => {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct EventBody {
+            $( pub $field: $ty, )*
+            pub $kind_field: $kind_ty,
+        }
 
-/// Version-2 wire form: the kind is a numeric tag plus its canonical field
-/// bytes instead of a positional enum variant.
-const KIND_TAG_GUILD_CREATED: u32 = 0;
-const KIND_TAG_CHANNEL_CREATED: u32 = 1;
-const KIND_TAG_MEMBER_JOINED: u32 = 2;
-const KIND_TAG_MESSAGE: u32 = 3;
-const KIND_TAG_MEMBER_LEFT: u32 = 4;
-const KIND_TAG_MEMBER_RENAMED: u32 = 5;
-const KIND_TAG_MESSAGE_EDITED: u32 = 6;
-const KIND_TAG_MESSAGE_DELETED: u32 = 7;
-const KIND_TAG_MESSAGE_V2: u32 = 8;
-const KIND_TAG_REACTION_ADDED: u32 = 9;
-const KIND_TAG_REACTION_REMOVED: u32 = 10;
-const KIND_TAG_READ_UP_TO: u32 = 11;
-const KIND_TAG_MESSAGE_V3: u32 = 12;
-const KIND_TAG_CATEGORY_CREATED: u32 = 13;
-const KIND_TAG_CHANNEL_CREATED_V2: u32 = 14;
-const KIND_TAG_CHANNEL_RENAMED: u32 = 15;
-const KIND_TAG_CHANNEL_MOVED: u32 = 16;
-const KIND_TAG_MEMBER_PROFILE_UPDATED: u32 = 17;
-const KIND_TAG_DIRECT_MESSAGE_OPENED: u32 = 18;
+        impl EventBody {
+            /// The envelope's field names in wire order, followed by both
+            /// version-2 kind fields and the version-1 kind field.
+            const FIELDS: &'static [&'static str] = &[
+                $( stringify!($field), )*
+                stringify!($kind_field),
+                "kind_tag",
+                "kind_payload",
+            ];
+        }
 
-fn encode_kind(kind: &EventKind) -> std::result::Result<(u32, Vec<u8>), postcard::Error> {
-    Ok(match kind {
-        EventKind::GuildCreated { name } => (KIND_TAG_GUILD_CREATED, postcard::to_allocvec(name)?),
-        EventKind::ChannelCreated { name } => {
-            (KIND_TAG_CHANNEL_CREATED, postcard::to_allocvec(name)?)
-        }
-        EventKind::MemberJoined { display_name } => {
-            (KIND_TAG_MEMBER_JOINED, postcard::to_allocvec(display_name)?)
-        }
-        EventKind::Message { body } => (KIND_TAG_MESSAGE, postcard::to_allocvec(body)?),
-        EventKind::MemberLeft => (KIND_TAG_MEMBER_LEFT, Vec::new()),
-        EventKind::MemberRenamed { display_name } => (
-            KIND_TAG_MEMBER_RENAMED,
-            postcard::to_allocvec(display_name)?,
-        ),
-        EventKind::MessageEdited { target, body } => (
-            KIND_TAG_MESSAGE_EDITED,
-            postcard::to_allocvec(&(*target, body))?,
-        ),
-        EventKind::MessageDeleted { target } => {
-            (KIND_TAG_MESSAGE_DELETED, postcard::to_allocvec(target)?)
-        }
-        EventKind::MessageV2 {
-            body,
-            reply_to,
-            mentions,
-        } => (
-            KIND_TAG_MESSAGE_V2,
-            postcard::to_allocvec(&(body, reply_to, mentions))?,
-        ),
-        EventKind::Unknown { tag, payload } => (*tag, payload.clone()),
-        EventKind::ReactionAdded { target, emoji } => (
-            KIND_TAG_REACTION_ADDED,
-            postcard::to_allocvec(&(target, emoji))?,
-        ),
-        EventKind::ReactionRemoved { target, emoji } => (
-            KIND_TAG_REACTION_REMOVED,
-            postcard::to_allocvec(&(target, emoji))?,
-        ),
-        EventKind::ReadUpTo { event_id } => (KIND_TAG_READ_UP_TO, postcard::to_allocvec(event_id)?),
-        EventKind::MessageV3 {
-            body,
-            reply_to,
-            mentions,
-            attachments,
-        } => (
-            KIND_TAG_MESSAGE_V3,
-            postcard::to_allocvec(&(body, reply_to, mentions, attachments))?,
-        ),
-        EventKind::CategoryCreated { name } => {
-            (KIND_TAG_CATEGORY_CREATED, postcard::to_allocvec(name)?)
-        }
-        EventKind::ChannelCreatedV2 { name, kind, parent } => (
-            KIND_TAG_CHANNEL_CREATED_V2,
-            postcard::to_allocvec(&(name, kind, parent))?,
-        ),
-        EventKind::ChannelRenamed { target, name } => (
-            KIND_TAG_CHANNEL_RENAMED,
-            postcard::to_allocvec(&(target, name))?,
-        ),
-        EventKind::ChannelMoved { target, parent } => (
-            KIND_TAG_CHANNEL_MOVED,
-            postcard::to_allocvec(&(target, parent))?,
-        ),
-        EventKind::MemberProfileUpdated {
-            about,
-            pronouns,
-            links,
-        } => (
-            KIND_TAG_MEMBER_PROFILE_UPDATED,
-            postcard::to_allocvec(&(about, pronouns, links))?,
-        ),
-        EventKind::DirectMessageOpened { peer, dm } => (
-            KIND_TAG_DIRECT_MESSAGE_OPENED,
-            postcard::to_allocvec(&(peer, dm))?,
-        ),
-    })
-}
-
-fn decode_kind(tag: u32, payload: &[u8]) -> std::result::Result<EventKind, postcard::Error> {
-    Ok(match tag {
-        KIND_TAG_GUILD_CREATED => EventKind::GuildCreated {
-            name: postcard::from_bytes(payload)?,
-        },
-        KIND_TAG_CHANNEL_CREATED => EventKind::ChannelCreated {
-            name: postcard::from_bytes(payload)?,
-        },
-        KIND_TAG_MEMBER_JOINED => EventKind::MemberJoined {
-            display_name: postcard::from_bytes(payload)?,
-        },
-        KIND_TAG_MESSAGE => EventKind::Message {
-            body: postcard::from_bytes(payload)?,
-        },
-        KIND_TAG_MEMBER_LEFT => EventKind::MemberLeft,
-        KIND_TAG_MEMBER_RENAMED => EventKind::MemberRenamed {
-            display_name: postcard::from_bytes(payload)?,
-        },
-        KIND_TAG_MESSAGE_EDITED => {
-            let (target, body) = postcard::from_bytes(payload)?;
-            EventKind::MessageEdited { target, body }
-        }
-        KIND_TAG_MESSAGE_DELETED => EventKind::MessageDeleted {
-            target: postcard::from_bytes(payload)?,
-        },
-        KIND_TAG_MESSAGE_V2 => {
-            let (body, reply_to, mentions) = postcard::from_bytes(payload)?;
-            EventKind::MessageV2 {
-                body,
-                reply_to,
-                mentions,
-            }
-        }
-        KIND_TAG_REACTION_ADDED => {
-            let (target, emoji) = postcard::from_bytes(payload)?;
-            EventKind::ReactionAdded { target, emoji }
-        }
-        KIND_TAG_REACTION_REMOVED => {
-            let (target, emoji) = postcard::from_bytes(payload)?;
-            EventKind::ReactionRemoved { target, emoji }
-        }
-        KIND_TAG_READ_UP_TO => EventKind::ReadUpTo {
-            event_id: postcard::from_bytes(payload)?,
-        },
-        KIND_TAG_MESSAGE_V3 => {
-            let (body, reply_to, mentions, attachments) = postcard::from_bytes(payload)?;
-            EventKind::MessageV3 {
-                body,
-                reply_to,
-                mentions,
-                attachments,
-            }
-        }
-        KIND_TAG_CATEGORY_CREATED => EventKind::CategoryCreated {
-            name: postcard::from_bytes(payload)?,
-        },
-        KIND_TAG_CHANNEL_CREATED_V2 => {
-            let (name, kind, parent) = postcard::from_bytes(payload)?;
-            EventKind::ChannelCreatedV2 { name, kind, parent }
-        }
-        KIND_TAG_CHANNEL_RENAMED => {
-            let (target, name) = postcard::from_bytes(payload)?;
-            EventKind::ChannelRenamed { target, name }
-        }
-        KIND_TAG_CHANNEL_MOVED => {
-            let (target, parent) = postcard::from_bytes(payload)?;
-            EventKind::ChannelMoved { target, parent }
-        }
-        KIND_TAG_MEMBER_PROFILE_UPDATED => {
-            let (about, pronouns, links) = postcard::from_bytes(payload)?;
-            EventKind::MemberProfileUpdated {
-                about,
-                pronouns,
-                links,
-            }
-        }
-        KIND_TAG_DIRECT_MESSAGE_OPENED => {
-            let (peer, dm) = postcard::from_bytes(payload)?;
-            EventKind::DirectMessageOpened { peer, dm }
-        }
-        _ => EventKind::Unknown {
-            tag,
-            payload: payload.to_vec(),
-        },
-    })
-}
-
-impl Serialize for EventBody {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeStruct;
-
-        // Postcard ignores the declared length, but CBOR (used on the wire)
-        // writes a bounded map and rejects a mismatch, so the count has to be
-        // exact for the layout being produced.
-        let field_count = if self.version == LEGACY_EVENT_VERSION {
-            9
-        } else {
-            10
-        };
-        let mut state = serializer.serialize_struct("EventBody", field_count)?;
-        state.serialize_field("version", &self.version)?;
-        state.serialize_field("guild_id", &self.guild_id)?;
-        state.serialize_field("channel_id", &self.channel_id)?;
-        state.serialize_field("author", &self.author)?;
-        state.serialize_field("seq", &self.seq)?;
-        state.serialize_field("lamport", &self.lamport)?;
-        state.serialize_field("timestamp", &self.timestamp)?;
-        state.serialize_field("prev", &self.prev)?;
-        if self.version == LEGACY_EVENT_VERSION {
-            state.serialize_field("kind", &self.kind)?;
-        } else {
-            let (tag, payload) = encode_kind(&self.kind).map_err(serde::ser::Error::custom)?;
-            state.serialize_field("kind_tag", &tag)?;
-            state.serialize_field("kind_payload", &payload)?;
-        }
-        state.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for EventBody {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use serde::de::{Error as DeError, MapAccess, SeqAccess, Visitor};
-
-        const FIELDS: &[&str] = &[
-            "version",
-            "guild_id",
-            "channel_id",
-            "author",
-            "seq",
-            "lamport",
-            "timestamp",
-            "prev",
-            "kind",
-            "kind_tag",
-            "kind_payload",
-        ];
-
-        struct BodyVisitor;
-
-        impl<'de> Visitor<'de> for BodyVisitor {
-            type Value = EventBody;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an event body")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        impl Serialize for EventBody {
+            fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
             where
-                A: SeqAccess<'de>,
+                S: serde::Serializer,
             {
-                let missing = |index: usize| DeError::invalid_length(index, &self);
-                let version = seq.next_element()?.ok_or_else(|| missing(0))?;
-                let guild_id = seq.next_element()?.ok_or_else(|| missing(1))?;
-                let channel_id = seq.next_element()?.ok_or_else(|| missing(2))?;
-                let author = seq.next_element()?.ok_or_else(|| missing(3))?;
-                let seq_number = seq.next_element()?.ok_or_else(|| missing(4))?;
-                let lamport = seq.next_element()?.ok_or_else(|| missing(5))?;
-                let timestamp = seq.next_element()?.ok_or_else(|| missing(6))?;
-                let prev = seq.next_element()?.ok_or_else(|| missing(7))?;
-                let kind = if version == LEGACY_EVENT_VERSION {
-                    seq.next_element()?.ok_or_else(|| missing(8))?
+                use serde::ser::SerializeStruct;
+
+                // Postcard ignores the declared length, but CBOR (used on the
+                // wire) writes a bounded map and rejects a mismatch, so the
+                // count has to be exact for the layout being produced.
+                let common_fields = [ $( stringify!($field) ),* ].len();
+                let field_count = common_fields
+                    + if self.$version == LEGACY_EVENT_VERSION { 1 } else { 2 };
+                let mut state = serializer.serialize_struct("EventBody", field_count)?;
+                $( state.serialize_field(stringify!($field), &self.$field)?; )*
+                if self.$version == LEGACY_EVENT_VERSION {
+                    state.serialize_field(stringify!($kind_field), &self.$kind_field)?;
                 } else {
-                    let tag: u32 = seq.next_element()?.ok_or_else(|| missing(8))?;
-                    let payload: Vec<u8> = seq.next_element()?.ok_or_else(|| missing(9))?;
-                    decode_kind(tag, &payload).map_err(DeError::custom)?
-                };
-                Ok(EventBody {
-                    version,
-                    guild_id,
-                    channel_id,
-                    author,
-                    seq: seq_number,
-                    lamport,
-                    timestamp,
-                    prev,
-                    kind,
-                })
+                    let (tag, payload) =
+                        $encode(&self.$kind_field).map_err(serde::ser::Error::custom)?;
+                    state.serialize_field("kind_tag", &tag)?;
+                    state.serialize_field("kind_payload", &payload)?;
+                }
+                state.end()
             }
+        }
 
-            /// CBOR (the peer protocol) is self-describing: fields arrive as a
-            /// map keyed by name, in any order.
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        impl<'de> Deserialize<'de> for EventBody {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
             where
-                A: MapAccess<'de>,
+                D: serde::Deserializer<'de>,
             {
-                let missing = |field: &'static str| DeError::missing_field(field);
-                let mut version: Option<u8> = None;
-                let mut guild_id: Option<GuildId> = None;
-                let mut channel_id: Option<Option<ChannelId>> = None;
-                let mut author: Option<AuthorId> = None;
-                let mut seq_number: Option<u64> = None;
-                let mut lamport: Option<u64> = None;
-                let mut timestamp: Option<u64> = None;
-                let mut prev: Option<Option<EventId>> = None;
-                let mut legacy_kind: Option<EventKind> = None;
-                let mut tag: Option<u32> = None;
-                let mut payload: Option<Vec<u8>> = None;
+                use serde::de::{Error as DeError, MapAccess, SeqAccess, Visitor};
 
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "version" => version = Some(map.next_value()?),
-                        "guild_id" => guild_id = Some(map.next_value()?),
-                        "channel_id" => channel_id = Some(map.next_value()?),
-                        "author" => author = Some(map.next_value()?),
-                        "seq" => seq_number = Some(map.next_value()?),
-                        "lamport" => lamport = Some(map.next_value()?),
-                        "timestamp" => timestamp = Some(map.next_value()?),
-                        "prev" => prev = Some(map.next_value()?),
-                        "kind" => legacy_kind = Some(map.next_value()?),
-                        "kind_tag" => tag = Some(map.next_value()?),
-                        "kind_payload" => payload = Some(map.next_value()?),
-                        other => return Err(DeError::unknown_field(other, FIELDS)),
+                struct BodyVisitor;
+
+                impl<'de> Visitor<'de> for BodyVisitor {
+                    type Value = EventBody;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut fmt::Formatter<'_>,
+                    ) -> fmt::Result {
+                        formatter.write_str("an event body")
+                    }
+
+                    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+                    where
+                        A: SeqAccess<'de>,
+                    {
+                        let mut index = 0usize;
+                        $(
+                            let $field = seq
+                                .next_element()?
+                                .ok_or_else(|| DeError::invalid_length(index, &self))?;
+                            index += 1;
+                        )*
+                        let $kind_field = if $version == LEGACY_EVENT_VERSION {
+                            seq.next_element()?
+                                .ok_or_else(|| DeError::invalid_length(index, &self))?
+                        } else {
+                            let tag: u32 = seq
+                                .next_element()?
+                                .ok_or_else(|| DeError::invalid_length(index, &self))?;
+                            index += 1;
+                            let payload: Vec<u8> = seq
+                                .next_element()?
+                                .ok_or_else(|| DeError::invalid_length(index, &self))?;
+                            $decode(tag, &payload).map_err(DeError::custom)?
+                        };
+                        Ok(EventBody { $( $field, )* $kind_field })
+                    }
+
+                    /// CBOR (the peer protocol) is self-describing: fields
+                    /// arrive as a map keyed by name, in any order.
+                    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+                    where
+                        A: MapAccess<'de>,
+                    {
+                        let missing = |field: &'static str| DeError::missing_field(field);
+                        $(
+                            let mut $field: Option<$ty> = None;
+                        )*
+                        let mut $kind_field: Option<$kind_ty> = None;
+                        let mut tag: Option<u32> = None;
+                        let mut payload: Option<Vec<u8>> = None;
+
+                        while let Some(key) = map.next_key::<String>()? {
+                            $(
+                                if key == stringify!($field) {
+                                    $field = Some(map.next_value()?);
+                                    continue;
+                                }
+                            )*
+                            if key == stringify!($kind_field) {
+                                $kind_field = Some(map.next_value()?);
+                                continue;
+                            }
+                            match key.as_str() {
+                                "kind_tag" => tag = Some(map.next_value()?),
+                                "kind_payload" => payload = Some(map.next_value()?),
+                                other => {
+                                    return Err(DeError::unknown_field(other, EventBody::FIELDS));
+                                }
+                            }
+                        }
+
+                        $(
+                            let $field = $field
+                                .ok_or_else(|| missing(stringify!($field)))?;
+                        )*
+                        let $kind_field = if $version == LEGACY_EVENT_VERSION {
+                            $kind_field.ok_or_else(|| missing(stringify!($kind_field)))?
+                        } else {
+                            let tag = tag.ok_or_else(|| missing("kind_tag"))?;
+                            let payload = payload.ok_or_else(|| missing("kind_payload"))?;
+                            $decode(tag, &payload).map_err(DeError::custom)?
+                        };
+                        Ok(EventBody { $( $field, )* $kind_field })
                     }
                 }
 
-                let version = version.ok_or_else(|| missing("version"))?;
-                let guild_id = guild_id.ok_or_else(|| missing("guild_id"))?;
-                let channel_id = channel_id.ok_or_else(|| missing("channel_id"))?;
-                let author = author.ok_or_else(|| missing("author"))?;
-                let seq_number = seq_number.ok_or_else(|| missing("seq"))?;
-                let lamport = lamport.ok_or_else(|| missing("lamport"))?;
-                let timestamp = timestamp.ok_or_else(|| missing("timestamp"))?;
-                let prev = prev.ok_or_else(|| missing("prev"))?;
-                let kind = if version == LEGACY_EVENT_VERSION {
-                    legacy_kind.ok_or_else(|| missing("kind"))?
-                } else {
-                    let tag = tag.ok_or_else(|| missing("kind_tag"))?;
-                    let payload = payload.ok_or_else(|| missing("kind_payload"))?;
-                    decode_kind(tag, &payload).map_err(DeError::custom)?
-                };
-                Ok(EventBody {
-                    version,
-                    guild_id,
-                    channel_id,
-                    author,
-                    seq: seq_number,
-                    lamport,
-                    timestamp,
-                    prev,
-                    kind,
-                })
+                deserializer.deserialize_struct("EventBody", EventBody::FIELDS, BodyVisitor)
+            }
+        }
+    };
+}
+
+event_body! {
+    version: version,
+    fields {
+        version: u8,
+        guild_id: GuildId,
+        channel_id: Option<ChannelId>,
+        author: AuthorId,
+        seq: u64,
+        lamport: u64,
+        timestamp: u64,
+        prev: Option<EventId>,
+    }
+    kind: kind: EventKind,
+    encode: encode_kind,
+    decode: decode_kind,
+}
+
+/// The version-2 wire form of one [`EventKind`] variant: a numeric tag plus
+/// the canonical postcard bytes of its fields. This table is the single source
+/// for the tag, the encoder and the decoder, so the three cannot drift apart.
+macro_rules! event_kind_table {
+    (
+        $(
+            $variant:ident $({ $($field:ident : $ty:ty),* $(,)? })?
+            = $tag:literal
+        ),* $(,)?
+    ) => {
+        impl EventKind {
+            /// Every known kind with its wire tag, for the uniqueness test.
+            pub const TAGS: &'static [(u32, &'static str)] = &[
+                $( ($tag, stringify!($variant)), )*
+            ];
+
+            /// The tag written into a version-2 envelope. [`EventKind::Unknown`]
+            /// carries the tag it was decoded from.
+            pub fn tag(&self) -> u32 {
+                match self {
+                    $( EventKind::$variant $({ $($field: _),* })? => $tag, )*
+                    EventKind::Unknown { tag, .. } => *tag,
+                }
             }
         }
 
-        deserializer.deserialize_struct("EventBody", FIELDS, BodyVisitor)
-    }
+        fn encode_kind(
+            kind: &EventKind,
+        ) -> std::result::Result<(u32, Vec<u8>), postcard::Error> {
+            let tag = kind.tag();
+            let payload = match kind {
+                $(
+                    EventKind::$variant $({ $($field),* })? => {
+                        // In postcard a one-field tuple encodes exactly like
+                        // the bare value, and an empty tuple like nothing.
+                        let fields = ($($($field,)*)?);
+                        postcard::to_allocvec(&fields)?
+                    }
+                )*
+                EventKind::Unknown { payload, .. } => payload.clone(),
+            };
+            Ok((tag, payload))
+        }
+
+        fn decode_kind(
+            tag: u32,
+            payload: &[u8],
+        ) -> std::result::Result<EventKind, postcard::Error> {
+            Ok(match tag {
+                $(
+                    $tag => {
+                        let ($($($field,)*)?) =
+                            postcard::from_bytes::<($($($ty,)*)?)>(payload)?;
+                        EventKind::$variant $({ $($field),* })?
+                    }
+                )*
+                _ => EventKind::Unknown {
+                    tag,
+                    payload: payload.to_vec(),
+                },
+            })
+        }
+    };
+}
+
+event_kind_table! {
+    GuildCreated { name: String } = 0,
+    ChannelCreated { name: String } = 1,
+    MemberJoined { display_name: String } = 2,
+    Message { body: String } = 3,
+    MemberLeft = 4,
+    MemberRenamed { display_name: String } = 5,
+    MessageEdited { target: EventId, body: String } = 6,
+    MessageDeleted { target: EventId } = 7,
+    MessageV2 {
+        body: String,
+        reply_to: Option<EventId>,
+        mentions: Vec<AuthorId>
+    } = 8,
+    ReactionAdded { target: EventId, emoji: String } = 9,
+    ReactionRemoved { target: EventId, emoji: String } = 10,
+    ReadUpTo { event_id: EventId } = 11,
+    MessageV3 {
+        body: String,
+        reply_to: Option<EventId>,
+        mentions: Vec<AuthorId>,
+        attachments: Vec<Attachment>
+    } = 12,
+    CategoryCreated { name: String } = 13,
+    ChannelCreatedV2 {
+        name: String,
+        kind: ChannelKind,
+        parent: Option<ChannelId>
+    } = 14,
+    ChannelRenamed { target: ChannelId, name: String } = 15,
+    ChannelMoved { target: ChannelId, parent: Option<ChannelId> } = 16,
+    MemberProfileUpdated {
+        about: String,
+        pronouns: String,
+        links: Vec<String>
+    } = 17,
+    DirectMessageOpened { peer: AuthorId, dm: GuildId } = 18,
+    MemberProfileUpdatedV2 {
+        about: String,
+        pronouns: String,
+        links: Vec<String>,
+        avatar: AttachmentId
+    } = 19,
 }
 
 impl EventBody {
@@ -889,15 +850,11 @@ impl SignedEvent {
                 self.body.version
             )));
         }
-        if self.signature.len() != 64 {
-            return Err(CoreError::InvalidSignature);
-        }
-        let signature = Signature::from_slice(&self.signature)?;
-        let verifying_key = VerifyingKey::from_bytes(&self.body.author.0)?;
-        let signing_bytes = self.body.signing_bytes()?;
-        verifying_key
-            .verify_strict(&signing_bytes, &signature)
-            .map_err(|_| CoreError::InvalidSignature)?;
+        verify_signature(
+            &self.body.author.0,
+            &self.body.signing_bytes()?,
+            &self.signature,
+        )?;
         self.id()
     }
 
@@ -955,6 +912,8 @@ pub struct MemberProfile {
     pub about: String,
     pub pronouns: String,
     pub links: Vec<String>,
+    /// The image blob for the newest V2 profile, or `None` for the identicon.
+    pub avatar: Option<AttachmentId>,
     pub joined_at: u64,
     /// When the winning profile event was written, or `0` if the member has
     /// never published one.
@@ -995,4 +954,340 @@ pub struct GuildClock {
 pub fn now_unix() -> u64 {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     u64::try_from(now).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Identity;
+
+    /// Every known kind with a sample value, in tag order. `Unknown` is kept
+    /// separate because its tag belongs to a newer peer, not this table.
+    fn sample_kinds() -> Vec<(&'static str, EventKind)> {
+        let target = EventId([8u8; 32]);
+        let peer = AuthorId([9u8; 32]);
+        vec![
+            (
+                "GuildCreated",
+                EventKind::GuildCreated {
+                    name: "council".to_string(),
+                },
+            ),
+            (
+                "ChannelCreated",
+                EventKind::ChannelCreated {
+                    name: "general".to_string(),
+                },
+            ),
+            (
+                "MemberJoined",
+                EventKind::MemberJoined {
+                    display_name: "alice".to_string(),
+                },
+            ),
+            (
+                "Message",
+                EventKind::Message {
+                    body: "hello".to_string(),
+                },
+            ),
+            ("MemberLeft", EventKind::MemberLeft),
+            (
+                "MemberRenamed",
+                EventKind::MemberRenamed {
+                    display_name: "bob".to_string(),
+                },
+            ),
+            (
+                "MessageEdited",
+                EventKind::MessageEdited {
+                    target,
+                    body: "edited".to_string(),
+                },
+            ),
+            ("MessageDeleted", EventKind::MessageDeleted { target }),
+            (
+                "MessageV2",
+                EventKind::MessageV2 {
+                    body: "reply".to_string(),
+                    reply_to: Some(target),
+                    mentions: vec![peer],
+                },
+            ),
+            (
+                "ReactionAdded",
+                EventKind::ReactionAdded {
+                    target,
+                    emoji: "ok".to_string(),
+                },
+            ),
+            (
+                "ReactionRemoved",
+                EventKind::ReactionRemoved {
+                    target,
+                    emoji: "ok".to_string(),
+                },
+            ),
+            ("ReadUpTo", EventKind::ReadUpTo { event_id: target }),
+            (
+                "MessageV3",
+                EventKind::MessageV3 {
+                    body: "files".to_string(),
+                    reply_to: None,
+                    mentions: vec![peer],
+                    attachments: vec![Attachment {
+                        hash: crate::AttachmentId([10u8; 32]),
+                        size: 11,
+                        mime: "text/plain".to_string(),
+                        name: "note.txt".to_string(),
+                    }],
+                },
+            ),
+            (
+                "CategoryCreated",
+                EventKind::CategoryCreated {
+                    name: "projects".to_string(),
+                },
+            ),
+            (
+                "ChannelCreatedV2",
+                EventKind::ChannelCreatedV2 {
+                    name: "standup".to_string(),
+                    kind: ChannelKind::Voice,
+                    parent: Some(ChannelId([11u8; 16])),
+                },
+            ),
+            (
+                "ChannelRenamed",
+                EventKind::ChannelRenamed {
+                    target: ChannelId([12u8; 16]),
+                    name: "daily".to_string(),
+                },
+            ),
+            (
+                "ChannelMoved",
+                EventKind::ChannelMoved {
+                    target: ChannelId([13u8; 16]),
+                    parent: None,
+                },
+            ),
+            (
+                "MemberProfileUpdated",
+                EventKind::MemberProfileUpdated {
+                    about: "builds".to_string(),
+                    pronouns: "they".to_string(),
+                    links: vec!["https://example.com".to_string()],
+                },
+            ),
+            (
+                "DirectMessageOpened",
+                EventKind::DirectMessageOpened {
+                    peer,
+                    dm: GuildId([14u8; 32]),
+                },
+            ),
+            (
+                "MemberProfileUpdatedV2",
+                EventKind::MemberProfileUpdatedV2 {
+                    about: "builds".to_string(),
+                    pronouns: "they".to_string(),
+                    links: vec!["https://example.com".to_string()],
+                    avatar: AttachmentId([9u8; 32]),
+                },
+            ),
+        ]
+    }
+
+    fn golden_body(kind: EventKind) -> EventBody {
+        EventBody {
+            version: EVENT_VERSION,
+            guild_id: GuildId([1u8; 32]),
+            channel_id: Some(ChannelId([2u8; 16])),
+            author: AuthorId([3u8; 32]),
+            seq: 4,
+            lamport: 5,
+            timestamp: 6,
+            prev: Some(EventId([7u8; 32])),
+            kind,
+        }
+    }
+
+    #[test]
+    fn every_event_kind_round_trips_through_its_tag() {
+        for (name, kind) in sample_kinds() {
+            let (tag, payload) = encode_kind(&kind).unwrap();
+            assert_eq!(tag, kind.tag(), "{name}");
+            assert_eq!(decode_kind(tag, &payload).unwrap(), kind, "{name}");
+        }
+
+        let unknown = EventKind::Unknown {
+            tag: 4242,
+            payload: vec![0xAA, 1, 2, 3],
+        };
+        let (tag, payload) = encode_kind(&unknown).unwrap();
+        assert_eq!(tag, 4242);
+        assert_eq!(decode_kind(tag, &payload).unwrap(), unknown);
+    }
+
+    #[test]
+    fn every_event_kind_has_a_unique_tag() {
+        let mut tags = std::collections::BTreeSet::new();
+        for (tag, name) in EventKind::TAGS {
+            assert!(
+                tags.insert(*tag),
+                "tag {tag} is used more than once ({name})"
+            );
+        }
+        // The sample list and the table must describe the same variants.
+        assert_eq!(EventKind::TAGS.len(), sample_kinds().len());
+    }
+
+    /// The full version-2 envelope, pinned for every kind. A change to the
+    /// field order, the tuple encoding or a tag shows up as a byte diff here
+    /// rather than as an unexplained incompatibility with existing logs.
+    #[test]
+    fn event_body_wire_shape_is_pinned() {
+        let expected: &[(&str, &str)] = &[
+            (
+                "GuildCreated",
+                "02010101010101010101010101010101010101010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030303030303030303030303030303030303040506010707070707070707070707070707070707070707070707070707070707070707000807636f756e63696c",
+            ),
+            (
+                "ChannelCreated",
+                "0201010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304050601070707070707070707070707070707070707070707070707070707070707070701080767656e6572616c",
+            ),
+            (
+                "MemberJoined",
+                "02010101010101010101010101010101010101010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030303030303030303030303030303030303040506010707070707070707070707070707070707070707070707070707070707070707020605616c696365",
+            ),
+            (
+                "Message",
+                "0201010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304050601070707070707070707070707070707070707070707070707070707070707070703060568656c6c6f",
+            ),
+            (
+                "MemberLeft",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707070400",
+            ),
+            (
+                "MemberRenamed",
+                "02010101010101010101010101010101010101010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030303030303030303030303030303030303040506010707070707070707070707070707070707070707070707070707070707070707050403626f62",
+            ),
+            (
+                "MessageEdited",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707070627080808080808080808080808080808080808080808080808080808080808080806656469746564",
+            ),
+            (
+                "MessageDeleted",
+                "0201010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304050601070707070707070707070707070707070707070707070707070707070707070707200808080808080808080808080808080808080808080808080808080808080808",
+            ),
+            (
+                "MessageV2",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707070848057265706c79010808080808080808080808080808080808080808080808080808080808080808010909090909090909090909090909090909090909090909090909090909090909",
+            ),
+            (
+                "ReactionAdded",
+                "0201010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304050601070707070707070707070707070707070707070707070707070707070707070709230808080808080808080808080808080808080808080808080808080808080808026f6b",
+            ),
+            (
+                "ReactionRemoved",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707070a230808080808080808080808080808080808080808080808080808080808080808026f6b",
+            ),
+            (
+                "ReadUpTo",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707070b200808080808080808080808080808080808080808080808080808080808080808",
+            ),
+            (
+                "MessageV3",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707070c5e0566696c657300010909090909090909090909090909090909090909090909090909090909090909010a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0b0a746578742f706c61696e086e6f74652e747874",
+            ),
+            (
+                "CategoryCreated",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707070d090870726f6a65637473",
+            ),
+            (
+                "ChannelCreatedV2",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707070e1a077374616e64757002010b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+            ),
+            (
+                "ChannelRenamed",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707070f160c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c056461696c79",
+            ),
+            (
+                "ChannelMoved",
+                "0201010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304050601070707070707070707070707070707070707070707070707070707070707070710110d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d00",
+            ),
+            (
+                "MemberProfileUpdated",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707071121066275696c64730474686579011368747470733a2f2f6578616d706c652e636f6d",
+            ),
+            (
+                "DirectMessageOpened",
+                "02010101010101010101010101010101010101010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030303030303030303030303030303030303040506010707070707070707070707070707070707070707070707070707070707070707124009090909090909090909090909090909090909090909090909090909090909090e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e",
+            ),
+            (
+                "Unknown",
+                "02010101010101010101010101010101010101010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030303030303030303030303030303030303040506010707070707070707070707070707070707070707070707070707070707070707922104aa010203",
+            ),
+        ];
+
+        let kinds = sample_kinds();
+        for (index, (name, expected_hex)) in expected.iter().enumerate() {
+            let kind = if *name == "Unknown" {
+                EventKind::Unknown {
+                    tag: 4242,
+                    payload: vec![0xAA, 1, 2, 3],
+                }
+            } else {
+                assert_eq!(kinds[index].0, *name, "golden vector order");
+                kinds[index].1.clone()
+            };
+            let actual = hex::encode(golden_body(kind).canonical_bytes().unwrap());
+            assert_eq!(&actual, expected_hex, "{name}");
+        }
+
+        assert_eq!(
+            EventBody::FIELDS,
+            [
+                "version",
+                "guild_id",
+                "channel_id",
+                "author",
+                "seq",
+                "lamport",
+                "timestamp",
+                "prev",
+                "kind",
+                "kind_tag",
+                "kind_payload",
+            ]
+            .as_slice()
+        );
+    }
+
+    /// The signing domain is frozen independently of the event version. If
+    /// either the domain or the version-2 body layout changes, this fixed
+    /// signature changes too, and every existing log stops verifying.
+    #[test]
+    fn the_frozen_signing_domain_matches_a_pinned_signature() {
+        let identity = Identity::from_seed([21u8; 32]);
+        let body = EventBody {
+            version: EVENT_VERSION,
+            guild_id: GuildId([1u8; 32]),
+            channel_id: Some(ChannelId([2u8; 16])),
+            author: identity.author_id(),
+            seq: 4,
+            lamport: 5,
+            timestamp: 6,
+            prev: Some(EventId([7u8; 32])),
+            kind: EventKind::Message {
+                body: "hello".to_string(),
+            },
+        };
+        let event = identity.sign_body(body).unwrap();
+        assert_eq!(
+            hex::encode(&event.signature),
+            "b21de480190b1be9ef9c17e8683ed5d4d2857cbe9ee47240a59c19c6b417f13a8f50a53cc67ce34172e54c5216dcb64f0b564761ea4414f50ed781a90e0fba04"
+        );
+        assert!(event.verify().is_ok());
+    }
 }

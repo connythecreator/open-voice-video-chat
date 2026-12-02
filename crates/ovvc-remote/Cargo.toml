@@ -4,7 +4,6 @@ description = "Daemon-attached client shared by the ovvc frontends"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
 keywords.workspace = true
@@ -17,4 +16,8 @@ ovvc-client = { path = "../ovvc-client" }
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
 ovvc-ipc = { path = "../ovvc-ipc" }
+ovvc-media = { path = "../ovvc-media" }
 tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile.workspace = true

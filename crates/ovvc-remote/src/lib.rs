@@ -1,7 +1,7 @@
 //! A daemon-attached frontend client.
 //!
 //! [`RemoteClient`] mirrors the local [`ovvc_client::Client`] surface, but
-//! every call becomes an [`ovvc_ipc::Op`] on the Unix socket. The daemon stays
+//! every call becomes an [`ovvc_ipc::Op`] on the local transport. The daemon stays
 //! the only process that opens redb, so several frontends (CLI, TUI, GUI) can
 //! share one data directory without fighting over the store lock.
 //!
@@ -13,27 +13,40 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::anyhow;
 use ovvc_client::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
     ChannelView, Client, ClientError, ClientEvent, DirectConversation, EventId, EventPage, GuildId,
-    GuildMeta, Invite, MemberInfo, MemberProfile, Multiaddr, NetworkOptions, PeerId, QuietHours,
-    SignedEvent, SyncCursor,
+    GuildMeta, Invite, MemberInfo, MemberProfile, Multiaddr, NetworkOptions, NotificationKind,
+    PeerId, QuietHours, SignedEvent, SyncCursor,
 };
 use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::CoreError;
 use ovvc_ipc::{
-    CAP_CAPABILITIES, DaemonCapabilities, DaemonClient, DaemonEvent, DaemonStatusDto, ErrorKind,
-    IPC_PROTOCOL, NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats, default_socket_path,
-    protocol_major, read_daemon_info,
+    AudioDeviceDto, CAP_AUDIO_DEVICES, CAP_CAPABILITIES, DaemonCapabilities, DaemonClient,
+    DaemonEvent, DaemonStatusDto, Endpoint, ErrorKind, IPC_PROTOCOL, NotificationReason,
+    NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats, endpoint_ready, protocol_major,
 };
+#[cfg(unix)]
+use ovvc_ipc::{default_socket_path, read_daemon_info};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 pub type ClientResult<T> = std::result::Result<T, ClientError>;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The device list and the capture and playback names currently selected.
+///
+/// Both audio device requests return this, so the terminal can show the
+/// refreshed state after a set without a second round trip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceState {
+    pub devices: Vec<AudioDeviceDto>,
+    pub capture_device: String,
+    pub playback_device: String,
+}
 
 /// The slice of the client surface the terminal frontend uses.
 ///
@@ -132,6 +145,15 @@ pub trait Frontend: Send + Sync + 'static {
         guild_id: GuildId,
         channel_id: ChannelId,
     ) -> ClientResult<Option<VoiceAudioStats>>;
+    /// Start camera or screen capture through the daemon's video service.
+    fn start_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: ovvc_ipc::VideoSourceKind,
+    ) -> ClientResult<()>;
+    /// Stop the daemon's video capture for a call.
+    fn stop_video(&self, guild_id: GuildId, channel_id: ChannelId) -> ClientResult<()>;
     /// The guild policy read model: what the guild published, this client's
     /// floor, the effective axes and which axes the floor raised.
     ///
@@ -166,6 +188,7 @@ pub trait Frontend: Send + Sync + 'static {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
     ) -> ClientResult<SignedEvent>;
     /// One member's profile plus the counts derived from the guild log.
     fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> ClientResult<MemberProfile>;
@@ -271,6 +294,14 @@ pub trait Frontend: Send + Sync + 'static {
         options: NetworkOptions,
     ) -> BoxFuture<'a, ClientResult<GuildMeta>>;
     fn disconnect(&self, guild_id: GuildId);
+    /// List the audio devices a picker can offer and the current selection.
+    fn audio_devices(&self) -> ClientResult<AudioDeviceState>;
+    /// Choose the capture and playback devices, returning the refreshed list.
+    fn set_audio_devices(
+        &self,
+        capture_device: &str,
+        playback_device: &str,
+    ) -> ClientResult<AudioDeviceState>;
 }
 
 impl Frontend for RemoteClient {
@@ -413,6 +444,19 @@ impl Frontend for RemoteClient {
         RemoteClient::voice_audio(self, guild_id, channel_id)
     }
 
+    fn start_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: ovvc_ipc::VideoSourceKind,
+    ) -> ClientResult<()> {
+        RemoteClient::start_video(self, guild_id, channel_id, source)
+    }
+
+    fn stop_video(&self, guild_id: GuildId, channel_id: ChannelId) -> ClientResult<()> {
+        RemoteClient::stop_video(self, guild_id, channel_id)
+    }
+
     fn policy(&self, guild_id: GuildId) -> ClientResult<PolicyView> {
         RemoteClient::policy(self, guild_id)
     }
@@ -479,8 +523,9 @@ impl Frontend for RemoteClient {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
     ) -> ClientResult<SignedEvent> {
-        RemoteClient::set_profile(self, guild_id, about, pronouns, links)
+        RemoteClient::set_profile(self, guild_id, about, pronouns, links, avatar)
     }
 
     fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> ClientResult<MemberProfile> {
@@ -644,6 +689,18 @@ impl Frontend for RemoteClient {
 
     fn disconnect(&self, guild_id: GuildId) {
         RemoteClient::disconnect(self, guild_id);
+    }
+
+    fn audio_devices(&self) -> ClientResult<AudioDeviceState> {
+        RemoteClient::audio_devices(self)
+    }
+
+    fn set_audio_devices(
+        &self,
+        capture_device: &str,
+        playback_device: &str,
+    ) -> ClientResult<AudioDeviceState> {
+        RemoteClient::set_audio_devices(self, capture_device, playback_device)
     }
 }
 
@@ -842,6 +899,25 @@ impl Frontend for Client {
         )))
     }
 
+    fn start_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: ovvc_ipc::VideoSourceKind,
+    ) -> ClientResult<()> {
+        let _ = (guild_id, channel_id, source);
+        Err(ClientError::Network(anyhow!(
+            "video capture needs the daemon's video service; attach through ovvc-remote"
+        )))
+    }
+
+    fn stop_video(&self, guild_id: GuildId, channel_id: ChannelId) -> ClientResult<()> {
+        let _ = (guild_id, channel_id);
+        Err(ClientError::Network(anyhow!(
+            "video capture needs the daemon's video service; attach through ovvc-remote"
+        )))
+    }
+
     fn policy(&self, guild_id: GuildId) -> ClientResult<PolicyView> {
         let _ = guild_id;
         Err(ClientError::Network(anyhow!(
@@ -916,8 +992,9 @@ impl Frontend for Client {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
     ) -> ClientResult<SignedEvent> {
-        Client::set_profile(self, guild_id, about, pronouns, links)
+        Client::set_profile(self, guild_id, about, pronouns, links, avatar)
     }
 
     fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> ClientResult<MemberProfile> {
@@ -1101,19 +1178,46 @@ impl Frontend for Client {
     fn disconnect(&self, guild_id: GuildId) {
         Client::disconnect(self, guild_id);
     }
+
+    /// An in-process client has no daemon audio service, so there is no
+    /// device backend to enumerate. The system default is the honest answer,
+    /// and the terminal widget tests only need a well-formed reply.
+    fn audio_devices(&self) -> ClientResult<AudioDeviceState> {
+        Ok(AudioDeviceState {
+            devices: Vec::new(),
+            capture_device: "default".to_string(),
+            playback_device: "default".to_string(),
+        })
+    }
+
+    fn set_audio_devices(
+        &self,
+        capture_device: &str,
+        playback_device: &str,
+    ) -> ClientResult<AudioDeviceState> {
+        Ok(AudioDeviceState {
+            devices: Vec::new(),
+            capture_device: capture_device.to_string(),
+            playback_device: playback_device.to_string(),
+        })
+    }
 }
 
 /// How [`RemoteClient::connect`] reaches the daemon.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// Start `ovvc-daemon` when nothing is listening on the socket.
+    /// Start `ovvc-daemon` when nothing is listening on the endpoint.
     pub spawn_daemon: bool,
     /// Ask a freshly spawned daemon to bring the peer network up (`--online`).
     /// Interactive frontends set this; a one-shot CLI command leaves it off,
     /// because `ovvc history` should not start listening for peers.
     pub online: bool,
-    /// Override socket discovery. By default the record in `daemon.json` is
-    /// used, falling back to the per-user runtime path.
+    /// Override endpoint discovery. By default the record in `daemon.json` is
+    /// used when this platform supports it, falling back to the per-user
+    /// endpoint.
+    pub endpoint: Option<Endpoint>,
+    /// Unix socket override, kept as a path for existing frontends and tests.
+    /// `endpoint` wins when both are set.
     pub socket: Option<PathBuf>,
     /// Configuration file handed to a daemon this frontend spawns. Without
     /// this, `--config` on the frontend would be lost the moment it started
@@ -1131,6 +1235,7 @@ impl Default for ConnectOptions {
         Self {
             spawn_daemon: true,
             online: false,
+            endpoint: None,
             socket: None,
             config: None,
             profile: None,
@@ -1139,7 +1244,7 @@ impl Default for ConnectOptions {
     }
 }
 
-/// A frontend client that talks to the local daemon over its Unix socket.
+/// A frontend client that talks to the local daemon over its transport.
 pub struct RemoteClient {
     client: DaemonClient,
     events: broadcast::Sender<ClientEvent>,
@@ -1148,7 +1253,7 @@ pub struct RemoteClient {
     public_key_hex: String,
     peer_id: Option<String>,
     data_dir: PathBuf,
-    socket: PathBuf,
+    endpoint: Endpoint,
     /// Kept last so it is shut down after the handles above.
     runtime: Option<tokio::runtime::Runtime>,
 }
@@ -1158,19 +1263,25 @@ impl RemoteClient {
     /// needed. Blocks until the handshake completes.
     pub fn attach(data_dir: impl AsRef<Path>, options: ConnectOptions) -> ClientResult<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
-        let socket = options
-            .socket
-            .clone()
-            .unwrap_or_else(|| resolve_socket_path(&data_dir));
+        let endpoint = ovvc_ipc::resolve_endpoint(
+            &data_dir,
+            options.endpoint.clone(),
+            options.socket.as_deref(),
+        );
+        // Refuse the other platform's transport before spawning a daemon that
+        // cannot bind it. Every frontend attaches through here, so this is the
+        // one guard they all get.
+        ovvc_ipc::require_supported(&endpoint)
+            .map_err(|error| ClientError::Network(anyhow!(error)))?;
 
-        if options.spawn_daemon && !socket_ready(&socket, Duration::from_millis(600)) {
+        if options.spawn_daemon && !endpoint_ready(&endpoint, Duration::from_millis(600)) {
             spawn_daemon(
                 &data_dir,
-                &socket,
+                &endpoint,
                 options.online,
                 options.config.as_deref(),
                 options.profile.as_deref(),
-            );
+            )?;
         }
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1183,7 +1294,7 @@ impl RemoteClient {
 
         let client = {
             let _enter = runtime.enter();
-            DaemonClient::new(&socket)
+            DaemonClient::new(endpoint.clone())
         };
         let connection = match drive(&runtime, client.wait_connected(options.timeout)) {
             Ok(connection) => connection,
@@ -1195,8 +1306,7 @@ impl RemoteClient {
                 let state = client.state();
                 let reason = state.last_error.unwrap_or(error.message);
                 return Err(ClientError::Network(anyhow!(
-                    "daemon at {} could not be attached: {reason}",
-                    socket.display()
+                    "daemon at {endpoint} could not be attached: {reason}"
                 )));
             }
         };
@@ -1204,15 +1314,13 @@ impl RemoteClient {
             Some(welcome) => welcome,
             None => {
                 return Err(ClientError::Network(anyhow!(
-                    "daemon at {} did not send a welcome",
-                    socket.display()
+                    "daemon at {endpoint} did not send a welcome"
                 )));
             }
         };
         if protocol_major(&welcome.protocol) != protocol_major(IPC_PROTOCOL) {
             return Err(ClientError::Network(anyhow!(
-                "daemon at {} speaks IPC protocol {:?}, this client speaks {IPC_PROTOCOL}",
-                socket.display(),
+                "daemon at {endpoint} speaks IPC protocol {:?}, this client speaks {IPC_PROTOCOL}",
                 welcome.protocol
             )));
         }
@@ -1225,6 +1333,16 @@ impl RemoteClient {
                 match daemon_events.recv().await {
                     Ok(event) => {
                         if let Some(event) = map_event(event) {
+                            // A disconnected daemon leaves every frontend
+                            // offline. Emit the raw state change and a
+                            // classified error, so a UI that does not render
+                            // `Disconnected` still has something to show.
+                            if let ClientEvent::Disconnected { reason } = &event {
+                                let _ = forward.send(ClientEvent::Error {
+                                    guild_id: None,
+                                    message: format!("daemon disconnected: {reason}"),
+                                });
+                            }
                             let _ = forward.send(event);
                         }
                     }
@@ -1242,7 +1360,7 @@ impl RemoteClient {
             public_key_hex: welcome.public_key_hex,
             peer_id: welcome.peer_id,
             data_dir,
-            socket,
+            endpoint,
             runtime: Some(runtime),
         })
     }
@@ -1280,6 +1398,67 @@ impl RemoteClient {
         }
     }
 
+    /// Whether the daemon advertised `capability` in its `Welcome`.
+    fn supports(&self, capability: &str) -> bool {
+        self.client
+            .state()
+            .capabilities
+            .iter()
+            .any(|name| name == capability)
+    }
+
+    /// The audio devices and the current capture and playback choice.
+    ///
+    /// The handshake decides this, so a daemon that predates the picker is
+    /// never sent an op it cannot decode.
+    pub fn audio_devices(&self) -> ClientResult<AudioDeviceState> {
+        if !self.supports(CAP_AUDIO_DEVICES) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the audio-devices capability"
+            )));
+        }
+        match self.call(Op::ListAudioDevices)? {
+            Reply::AudioDevices {
+                devices,
+                capture_device,
+                playback_device,
+            } => Ok(AudioDeviceState {
+                devices,
+                capture_device,
+                playback_device,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Choose the capture and playback devices and return the refreshed state.
+    pub fn set_audio_devices(
+        &self,
+        capture_device: &str,
+        playback_device: &str,
+    ) -> ClientResult<AudioDeviceState> {
+        if !self.supports(CAP_AUDIO_DEVICES) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the audio-devices capability"
+            )));
+        }
+        match self.call(Op::SetAudioDevices {
+            capture_device: capture_device.to_string(),
+            playback_device: playback_device.to_string(),
+        })? {
+            Reply::AudioDevices {
+                devices,
+                capture_device,
+                playback_device,
+            } => Ok(AudioDeviceState {
+                devices,
+                capture_device,
+                playback_device,
+            }),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub fn public_key_hex(&self) -> &str {
         &self.public_key_hex
     }
@@ -1293,8 +1472,20 @@ impl RemoteClient {
         &self.data_dir
     }
 
+    /// The transport this client attached to.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// The Unix socket path, when the daemon uses the Unix transport.
+    ///
+    /// Kept for the existing Unix frontends and tests; new code should use
+    /// [`Self::endpoint`] so it works on both transports.
+    #[cfg(unix)]
     pub fn socket(&self) -> &Path {
-        &self.socket
+        self.endpoint
+            .as_path()
+            .expect("a Unix remote client has a socket path")
     }
 
     pub fn list_guilds(&self) -> ClientResult<Vec<GuildMeta>> {
@@ -1318,12 +1509,7 @@ impl RemoteClient {
         {
             return Ok(guild);
         }
-        let matches: Vec<_> = self
-            .list_guilds()?
-            .into_iter()
-            .filter(|guild| guild.name == needle || guild.id.to_hex().starts_with(needle))
-            .collect();
-        choose_one(matches, "commune", needle)
+        ovvc_client::find_guild_among(&self.list_guilds()?, needle).map_err(ClientError::Core)
     }
 
     pub fn create_guild(&self, name: &str) -> ClientResult<GuildMeta> {
@@ -1343,30 +1529,13 @@ impl RemoteClient {
     }
 
     pub fn find_channel(&self, guild_id: GuildId, needle: &str) -> ClientResult<ChannelMeta> {
-        let needle = needle.trim().trim_start_matches('#');
-        let channels = self.list_channels(guild_id)?;
-        if let Some(channel) = channels.iter().find(|channel| channel.name == needle) {
-            return Ok(channel.clone());
-        }
-        let matches: Vec<_> = channels
-            .into_iter()
-            .filter(|channel| channel.id.to_hex().starts_with(needle))
-            .collect();
-        choose_one(matches, "channel", needle)
+        ovvc_client::find_channel_among(&self.list_channels(guild_id)?, needle)
+            .map_err(ClientError::Core)
     }
 
     pub fn default_channel(&self, guild_id: GuildId) -> ClientResult<ChannelMeta> {
-        let channels = self.list_channels(guild_id)?;
-        channels
-            .iter()
-            .find(|channel| channel.name == "general")
-            .or_else(|| channels.first())
-            .cloned()
-            .ok_or_else(|| {
-                ClientError::Core(CoreError::NotFound(format!(
-                    "channel in commune {guild_id}"
-                )))
-            })
+        ovvc_client::default_channel_among(&self.list_channels(guild_id)?, guild_id)
+            .map_err(ClientError::Core)
     }
 
     pub fn create_channel(&self, guild_id: GuildId, name: &str) -> ClientResult<ChannelMeta> {
@@ -1604,6 +1773,28 @@ impl RemoteClient {
         }
     }
 
+    /// Start camera or screen capture for the local member's call.
+    pub fn start_video(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: ovvc_ipc::VideoSourceKind,
+    ) -> ClientResult<()> {
+        self.expect_unit(Op::StartVideo {
+            guild_id,
+            channel_id,
+            source,
+        })
+    }
+
+    /// Stop the local member's video capture for a call.
+    pub fn stop_video(&self, guild_id: GuildId, channel_id: ChannelId) -> ClientResult<()> {
+        self.expect_unit(Op::StopVideo {
+            guild_id,
+            channel_id,
+        })
+    }
+
     /// The guild policy read model from the daemon.
     pub fn policy(&self, guild_id: GuildId) -> ClientResult<PolicyView> {
         match self.call(Op::Policy { guild_id })? {
@@ -1688,12 +1879,14 @@ impl RemoteClient {
         about: &str,
         pronouns: &str,
         links: &[String],
+        avatar: Option<AttachmentId>,
     ) -> ClientResult<SignedEvent> {
         match self.call(Op::SetProfile {
             guild_id,
             about: about.to_string(),
             pronouns: pronouns.to_string(),
             links: links.to_vec(),
+            avatar,
         })? {
             Reply::Event(event) => Ok(event),
             other => Err(unexpected(other)),
@@ -1714,11 +1907,10 @@ impl RemoteClient {
     pub fn direct_peer(&self, guild_id: GuildId) -> ClientResult<Option<AuthorId>> {
         // The daemon owns the announcement bookkeeping, so asking it for the
         // full conversation list is the faithful way to answer this remotely.
-        Ok(self
-            .list_direct_messages()?
-            .into_iter()
-            .find(|conversation| conversation.guild.id == guild_id)
-            .map(|conversation| conversation.peer.author))
+        Ok(ovvc_client::direct_peer_among(
+            &self.list_direct_messages()?,
+            guild_id,
+        ))
     }
 
     pub fn list_direct_messages(&self) -> ClientResult<Vec<DirectConversation>> {
@@ -2086,18 +2278,7 @@ fn options_dto(options: &NetworkOptions) -> ovvc_ipc::NetworkOptionsDto {
         relay: options.relay.as_ref().map(ToString::to_string),
         upnp: options.upnp,
         natpmp: options.natpmp,
-    }
-}
-
-fn choose_one<T>(matches: Vec<T>, kind: &str, needle: &str) -> ClientResult<T> {
-    match matches.len() {
-        0 => Err(ClientError::Core(CoreError::NotFound(format!(
-            "{kind} '{needle}'"
-        )))),
-        1 => Ok(matches.into_iter().next().expect("one match")),
-        _ => Err(ClientError::Core(CoreError::InvalidInput(format!(
-            "{kind} '{needle}' is ambiguous"
-        )))),
+        stun_servers: options.stun_servers.clone(),
     }
 }
 
@@ -2107,6 +2288,7 @@ fn choose_one<T>(matches: Vec<T>, kind: &str, needle: &str) -> ClientResult<T> {
 /// explicit `--socket`; otherwise the per-user runtime path derived from the
 /// data directory is used. Frontends call this before spawning a daemon so the
 /// socket they pass to it is the same one they then attach to.
+#[cfg(unix)]
 pub fn resolve_socket_path(data_dir: &Path) -> PathBuf {
     read_daemon_info(data_dir)
         .ok()
@@ -2115,39 +2297,30 @@ pub fn resolve_socket_path(data_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| default_socket_path(data_dir))
 }
 
-fn socket_ready(socket: &Path, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if std::os::unix::net::UnixStream::connect(socket).is_ok() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Start the sibling daemon binary, then wait for its socket.
+/// Start the sibling daemon binary, then wait for its endpoint.
 ///
 /// The frontend's `--config` and `--profile` are forwarded, so a daemon this
-/// process starts reads the same configuration the frontend did. The socket
+/// process starts reads the same configuration the frontend did. The endpoint
 /// and data directory are always passed explicitly, because the frontend may
 /// have chosen them from that same configuration.
+///
+/// A spawn failure is returned instead of discarded: a missing binary used to
+/// surface only as a ten-second handshake timeout. stderr stays attached so a
+/// daemon that starts and exits with a configuration error explains itself.
 fn spawn_daemon(
     data_dir: &Path,
-    socket: &Path,
+    endpoint: &Endpoint,
     online: bool,
     config: Option<&Path>,
     profile: Option<&str>,
-) {
-    let binary = daemon_binary();
+) -> ClientResult<()> {
+    let binary = daemon_binary()?;
     let mut command = std::process::Command::new(&binary);
     command
         .arg("--data-dir")
         .arg(data_dir)
-        .arg("--socket")
-        .arg(socket);
+        .arg("--endpoint")
+        .arg(endpoint.to_string());
     if online {
         command.arg("--online");
     }
@@ -2157,26 +2330,52 @@ fn spawn_daemon(
     if let Some(profile) = profile {
         command.arg("--profile").arg(profile);
     }
-    let _ = command
+    let child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    let _ = socket_ready(socket, Duration::from_secs(5));
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .map_err(|error| {
+            ClientError::Network(anyhow!("could not start {}: {error}", binary.display()))
+        })?;
+    if !endpoint_ready(endpoint, Duration::from_secs(5)) {
+        return Err(ClientError::Network(anyhow!(
+            "daemon {} (pid {}) did not open {endpoint} within 5 s; check its output",
+            binary.display(),
+            child.id()
+        )));
+    }
+    Ok(())
 }
 
-fn daemon_binary() -> PathBuf {
+fn daemon_binary() -> ClientResult<PathBuf> {
     if let Some(path) = std::env::var_os("OVVC_DAEMON") {
-        return PathBuf::from(path);
+        return Ok(PathBuf::from(path));
     }
     if let Some(sibling) = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|parent| parent.join("ovvc-daemon")))
+        .and_then(|exe| {
+            exe.parent()
+                .map(|parent| parent.join(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX)))
+        })
         .filter(|path| path.is_file())
     {
-        return sibling;
+        return Ok(sibling);
     }
-    PathBuf::from("ovvc-daemon")
+    if let Some(found) = find_on_path("ovvc-daemon") {
+        return Ok(found);
+    }
+    Err(ClientError::Network(anyhow!(
+        "could not find ovvc-daemon next to this executable or on PATH; set OVVC_DAEMON to its path"
+    )))
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|directory| directory.join(&file))
+        .find(|candidate| candidate.is_file())
 }
 
 fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
@@ -2273,12 +2472,61 @@ fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
             channel_id,
             stats,
         },
+        DaemonEvent::VideoFrame {
+            guild_id,
+            channel_id,
+            author,
+            source,
+            timestamp_ms,
+            width,
+            height,
+            keyframe,
+            payload,
+        } => ClientEvent::VideoFrame {
+            guild_id,
+            channel_id,
+            author,
+            kind: match source {
+                ovvc_ipc::VideoSourceKind::Camera => ovvc_media::MediaKind::Video,
+                ovvc_ipc::VideoSourceKind::Screen => ovvc_media::MediaKind::Screen,
+            },
+            timestamp_ms,
+            width,
+            height,
+            keyframe,
+            payload,
+        },
         DaemonEvent::Error { guild_id, message } => ClientEvent::Error { guild_id, message },
         DaemonEvent::Diagnostic(diagnostic) => ClientEvent::Diagnostic(diagnostic),
-        DaemonEvent::Connected { .. }
-        | DaemonEvent::Disconnected { .. }
-        | DaemonEvent::ControlState { .. }
-        | DaemonEvent::Notification { .. } => return None,
+        DaemonEvent::Connected {
+            daemon_version,
+            author_id,
+        } => ClientEvent::Connected {
+            daemon_version,
+            author_id,
+        },
+        DaemonEvent::Disconnected { reason } => ClientEvent::Disconnected { reason },
+        DaemonEvent::ControlState { guild_id, snapshot } => {
+            ClientEvent::ControlState { guild_id, snapshot }
+        }
+        DaemonEvent::Notification {
+            guild_id,
+            channel_id,
+            event_id,
+            author,
+            body,
+            reason,
+        } => ClientEvent::Notification {
+            guild_id,
+            channel_id,
+            event_id,
+            author,
+            body,
+            kind: match reason {
+                NotificationReason::Mention => NotificationKind::Mention,
+                NotificationReason::Reply => NotificationKind::Reply,
+            },
+        },
         // `DaemonEvent` is non-exhaustive: a frontend ignores variants its
         // event surface cannot represent, including ones added by a newer
         // daemon.
@@ -2290,6 +2538,73 @@ fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
 mod tests {
     use super::*;
     use ovvc_core::{Diagnostic, ErrorClass, GuildId};
+    use ovvc_ipc::{DaemonInfo, Endpoint, write_daemon_info};
+
+    fn record(dir: &Path, endpoint: Endpoint) {
+        let info = DaemonInfo {
+            version: "0.1.0".to_string(),
+            pid: 1,
+            data_dir: dir.display().to_string(),
+            socket: endpoint.socket_label(),
+            endpoint,
+            started_at: 0,
+        };
+        write_daemon_info(dir, &info).unwrap();
+    }
+
+    #[test]
+    fn attach_refuses_an_endpoint_this_platform_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = if cfg!(windows) {
+            Endpoint::Unix(PathBuf::from("/tmp/ovvc.sock"))
+        } else {
+            Endpoint::named_pipe("ovvc-foreign")
+        };
+        let error = match RemoteClient::attach(
+            dir.path(),
+            ConnectOptions {
+                spawn_daemon: false,
+                endpoint: Some(foreign),
+                timeout: Duration::from_millis(150),
+                ..ConnectOptions::default()
+            },
+        ) {
+            Ok(_) => panic!("an unsupported endpoint must not attach"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("this build cannot use"), "{text}");
+        assert!(text.contains("unix:/path"), "{text}");
+        assert!(text.contains(r"pipe:\\.\pipe\name"), "{text}");
+    }
+
+    #[test]
+    fn a_supported_discovery_endpoint_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = if cfg!(windows) {
+            Endpoint::named_pipe("ovvc-custom")
+        } else {
+            Endpoint::Unix(dir.path().join("custom.sock"))
+        };
+        record(dir.path(), endpoint.clone());
+        assert_eq!(ovvc_ipc::resolve_endpoint(dir.path(), None, None), endpoint);
+    }
+
+    #[test]
+    fn a_discovery_endpoint_for_another_platform_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = if cfg!(windows) {
+            Endpoint::Unix(PathBuf::from("/tmp/ovvc.sock"))
+        } else {
+            Endpoint::named_pipe("ovvc-foreign")
+        };
+        record(dir.path(), foreign);
+        assert_eq!(
+            ovvc_ipc::resolve_endpoint(dir.path(), None, None),
+            ovvc_ipc::default_endpoint(dir.path()),
+            "a record copied from another platform must not be trusted"
+        );
+    }
 
     #[test]
     fn a_diagnostic_event_keeps_its_class_and_log_path() {
@@ -2321,6 +2636,52 @@ mod tests {
                 assert_eq!(message, "peer offline");
             }
             other => panic!("expected a legacy error client event, got {other:?}"),
+        }
+    }
+
+    /// A disconnect must reach the event surface instead of being dropped, or
+    /// a frontend keeps painting a daemon that is no longer there.
+    #[test]
+    fn a_disconnect_is_carried_to_the_frontend() {
+        let reason = "socket closed".to_string();
+        match map_event(DaemonEvent::Disconnected {
+            reason: reason.clone(),
+        }) {
+            Some(ClientEvent::Disconnected { reason: mapped }) => assert_eq!(mapped, reason),
+            other => panic!("expected a disconnect client event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_notification_keeps_its_reason_and_body() {
+        let guild_id = GuildId([7u8; 32]);
+        let channel_id = ChannelId([8u8; 16]);
+        let event_id = EventId([9u8; 32]);
+        let author = AuthorId([10u8; 32]);
+        match map_event(DaemonEvent::Notification {
+            guild_id,
+            channel_id,
+            event_id,
+            author,
+            body: "hello".to_string(),
+            reason: NotificationReason::Reply,
+        }) {
+            Some(ClientEvent::Notification {
+                guild_id: mapped_guild,
+                channel_id: mapped_channel,
+                event_id: mapped_event,
+                author: mapped_author,
+                body,
+                kind,
+            }) => {
+                assert_eq!(mapped_guild, guild_id);
+                assert_eq!(mapped_channel, channel_id);
+                assert_eq!(mapped_event, event_id);
+                assert_eq!(mapped_author, author);
+                assert_eq!(body, "hello");
+                assert_eq!(kind, NotificationKind::Reply);
+            }
+            other => panic!("expected a notification client event, got {other:?}"),
         }
     }
 }

@@ -77,16 +77,21 @@ impl ControlHub {
         self.local_priority = priority;
     }
 
+    /// How often this hub's election expects a heartbeat.
+    ///
+    /// The daemon runs its heartbeat timer at this cadence rather than at the
+    /// one-second control tick, so the lease margin is not eaten by unrelated
+    /// tick work. It is one second by default because each beat is a request
+    /// to every guild peer; the three-second lease still has three beats of
+    /// margin.
+    pub fn heartbeat_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.election_config.heartbeat_ms.max(50))
+    }
+
     /// The capacity sample currently advertised, without a call-size stamp.
     #[cfg(test)]
     pub fn local_priority(&self) -> Priority {
         self.local_priority
-    }
-
-    /// The local capacity with the current call size recorded. The count is
-    /// informational only, so it never changes the ranking.
-    fn local_priority_for_call(&self, call_size: usize) -> Priority {
-        priority_for_call(self.local_priority, call_size)
     }
 
     fn ensure_session(
@@ -211,7 +216,7 @@ impl ControlHub {
             .voice
             .first()
             .map_or(1, |call| call.members.len());
-        let priority = self.local_priority_for_call(call_size);
+        let priority = priority_for_call(self.local_priority, call_size);
         let claim = self.sign(
             guild_id,
             session_id,
@@ -558,9 +563,10 @@ impl ControlHub {
             let role = state.session.role_for(author);
             if state.session.voice_call_size() > 0 && state.session.may_coordinate(author) {
                 // A free function rather than a `&self` helper: `state`
-                // already holds the session map, and borrowing all of `self`
-                // here would conflict. The priority field is copied first.
-                let priority = priority_for_call(self.local_priority, state.session.voice_call_size());
+                // borrows the session map, so a helper taking all of `self`
+                // would conflict. The priority field is copied first.
+                let priority =
+                    priority_for_call(self.local_priority, state.session.voice_call_size());
                 let frame = ControlFrame::sign(
                     &identity,
                     key.0,

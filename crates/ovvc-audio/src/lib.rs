@@ -16,10 +16,12 @@
 //!   broadcast events;
 //! * [`pipeline_config`] — loading the capture and playback graphs from TOML.
 //!
-//! The PipeWire backend sits behind the same [`AudioBackend`] trait and is
-//! compiled only on Linux with the `pipewire` cargo feature, so the default
-//! workspace build needs no device headers. Because it is `!Send`, the service
-//! builds and drives it inside a dedicated OS thread.
+//! The portable ALSA backend sits behind the same [`AudioBackend`] trait. It is
+//! always compiled on Linux and loads `libasound.so.2` at runtime, so the
+//! default build needs no ALSA headers and the binary starts without the
+//! library. The native PipeWire backend is compiled only with the `pipewire`
+//! feature. Both are `!Send`, so the service builds and drives them inside a
+//! dedicated OS thread. `Auto` tries PipeWire, then ALSA, then null.
 //!
 //! [`FrameCodec`]: ovvc_media::loopback::FrameCodec
 
@@ -34,19 +36,26 @@ pub mod service;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod pipewire;
 
+/// The portable ALSA device, loaded from `libasound.so.2` at runtime.
+#[cfg(target_os = "linux")]
+pub mod alsa;
+
 pub use backend::{
-    AudioBackend, BackendKind, BackendStats, EngineConfig, NullBackend, build_backend,
-    compiled_backends, pipewire_compiled, resolved_backend, validate_backend,
+    AudioBackend, AudioDevice, BackendKind, BackendStats, DeviceDirection, EngineConfig,
+    NullBackend, alsa_compiled, backend_candidates, build_backend, build_backend_with_tone,
+    compiled_backends, list_devices, pipewire_compiled, resolved_backend, validate_backend,
 };
 pub use codec::{OpusCodec, OpusDecoder, OpusEncoder};
 pub use engine::{AudioEngine, EngineStats};
 pub use error::{AudioError, Result};
 pub use hub_mixer::{
-    HubMixFrame, HubMixer, HubMixerStats, ListenerFrame, ListenerStats, ReceiveOutcome, SourceStats,
+    HubMixFrame, HubMixer, HubMixerStats, ListenerFrame, ListenerOutcome, ListenerStats,
+    ReceiveOutcome, SourceStats,
 };
 pub use pipeline_config::{PipelineConfig, default_pipelines};
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub use pipewire::PipeWireBackend;
 pub use service::{
-    AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats, spawn,
+    AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
+    SendOutcome, spawn,
 };

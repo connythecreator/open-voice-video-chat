@@ -22,8 +22,7 @@
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -31,14 +30,12 @@ use ovvc_core::{AuthorId, ChannelId, ChannelKind, GuildId};
 use ovvc_ipc::{DaemonClient, DaemonEvent, NetworkOptionsDto, Op, Reply, VoiceAudioStats};
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
 const STARTUP: Duration = Duration::from_secs(15);
 /// WebRTC setup and the one-second stats cadence need a little room; the
 /// convergence repair itself is triggered by the first control frame.
 const BUDGET: Duration = Duration::from_secs(60);
 const SHUTDOWN: Duration = Duration::from_secs(10);
-/// The synthetic source's tone, in hertz. The daemon reads this from the
-/// environment only for tests.
+/// The synthetic source's tone, in hertz, passed to the daemon explicitly.
 const TEST_TONE_HZ: &str = "440";
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -49,53 +46,34 @@ fn serial() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-struct DaemonProcess {
-    child: Child,
-    /// Kept alive so the data directory, config and socket outlive the process.
-    _root: TempDir,
-    socket: PathBuf,
-}
+#[path = "support/mod.rs"]
+mod support;
+use support::DaemonProcess;
 
 impl DaemonProcess {
     fn start() -> Self {
-        let root = tempfile::tempdir().expect("temp dir");
-        let config_dir = root.path().join("config");
-        let data_dir = root.path().join("data");
-        let run_dir = root.path().join("run");
-        let home = root.path().join("home");
-        std::fs::create_dir_all(&config_dir).expect("config dir");
-        std::fs::create_dir_all(&run_dir).expect("run dir");
-        std::fs::create_dir_all(home.join("runtime")).expect("home runtime dir");
-
-        let socket = run_dir.join("daemon.sock");
-        let config_file = root.path().join("daemon.toml");
-        std::fs::write(
-            &config_file,
-            format!(
-                "data_dir = {:?}\nsocket = {:?}\n\
-                 [audio]\n\
-                 backend = \"null\"\n\
-                 sample_rate = 48000\n\
-                 frame_ms = 20\n\
-                 profile = \"voice-standard\"\n\
-                 [media]\n\
-                 transport = \"webrtc\"\n\
-                 ice_servers = []\n\
-                 force_relay = false\n\
-                 allow_loopback_candidates = true\n\
-                 allow_lan_candidates = true\n",
-                data_dir.display().to_string(),
-                socket.display().to_string()
-            ),
+        DaemonProcess::start_with_config(
+            |data_dir, socket| {
+                format!(
+                    "data_dir = {:?}\nsocket = {:?}\n\
+                     [audio]\n\
+                     backend = \"null\"\n\
+                     sample_rate = 48000\n\
+                     frame_ms = 20\n\
+                     profile = \"voice-standard\"\n\
+                     [media]\n\
+                     transport = \"webrtc\"\n\
+                     ice_servers = []\n\
+                     force_relay = false\n\
+                     allow_loopback_candidates = true\n\
+                     allow_lan_candidates = true\n",
+                    data_dir.display().to_string(),
+                    socket.display().to_string()
+                )
+            },
+            &["--audio-test-tone-hz", TEST_TONE_HZ],
+            false,
         )
-        .expect("write config");
-
-        let child = Self::spawn(&root);
-        Self {
-            child,
-            _root: root,
-            socket,
-        }
     }
 
     /// Spawn a daemon for an existing root, config and data directory.
@@ -104,27 +82,14 @@ impl DaemonProcess {
     /// clean shutdown, which is the state that exposed the stale voice-frame
     /// rejections.
     fn spawn(root: &TempDir) -> Child {
-        let config_dir = root.path().join("config");
-        let home = root.path().join("home");
-        let config_file = root.path().join("daemon.toml");
-        Command::new(BIN)
+        let mut command = Command::new(support::BIN);
+        command
             .arg("--config")
-            .arg(&config_file)
-            .env("OVVC_AUDIO_TEST_TONE", TEST_TONE_HZ)
-            .env("OVVC_CONFIG_DIR", &config_dir)
-            .env("OVVC_SYSTEM_CONFIG", config_dir.join("system.toml"))
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", home.join(".local").join("share"))
-            .env("XDG_RUNTIME_DIR", home.join("runtime"))
-            .env_remove("OVVC_DATA_DIR")
-            .env_remove("OVVC_SOCKET")
-            .env_remove("OVVC_PROFILE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ovvc-daemon")
+            .arg(root.path().join("daemon.toml"))
+            .arg("--audio-test-tone-hz")
+            .arg(TEST_TONE_HZ);
+        support::isolate(&mut command, root.path());
+        support::spawn_captured(&mut command)
     }
 
     /// Restart this daemon with the same data directory, identity and config.
@@ -134,54 +99,7 @@ impl DaemonProcess {
             let _ = self.child.wait();
         }
         let _ = std::fs::remove_file(&self.socket);
-        self.child = Self::spawn(&self._root);
-    }
-
-    fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    async fn wait_for_socket(&mut self, budget: Duration) -> bool {
-        let deadline = Instant::now() + budget;
-        loop {
-            if self.socket.exists() {
-                return true;
-            }
-            if let Ok(Some(status)) = self.child.try_wait() {
-                let mut stderr = String::new();
-                if let Some(mut pipe) = self.child.stderr.take() {
-                    use std::io::Read;
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
-                panic!("daemon exited before binding its socket: {status}\n{stderr}");
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    async fn wait_exit(&mut self, budget: Duration) -> bool {
-        let deadline = Instant::now() + budget;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return true,
-                Ok(None) if Instant::now() >= deadline => return false,
-                Ok(None) => {}
-                Err(error) => panic!("waiting for daemon: {error}"),
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-}
-
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        self.child = Self::spawn(&self.dir);
     }
 }
 
@@ -424,7 +342,7 @@ async fn shutdown(mut daemon: DaemonProcess, client: &DaemonClient) {
         matches!(reply, Reply::Unit).then_some(())
     });
     assert!(
-        daemon.wait_exit(SHUTDOWN).await,
+        daemon.wait_exit(SHUTDOWN).await.is_some(),
         "daemon did not exit after ShutdownDaemon"
     );
 }
@@ -688,7 +606,7 @@ async fn a_restart_does_not_surface_stale_voice_control_errors() {
         matches!(reply, Reply::Unit).then_some(())
     });
     assert!(
-        daemon_a.wait_exit(SHUTDOWN).await,
+        daemon_a.wait_exit(SHUTDOWN).await.is_some(),
         "A did not exit before the restart"
     );
     daemon_a.restart().await;

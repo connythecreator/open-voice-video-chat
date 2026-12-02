@@ -100,6 +100,7 @@ async fn hello_after_restart_replaces_the_old_addresses() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         bob_tx,
     )
@@ -120,6 +121,7 @@ async fn hello_after_restart_replaces_the_old_addresses() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         alice_tx,
     )
@@ -167,6 +169,7 @@ async fn hello_after_restart_replaces_the_old_addresses() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         alice_tx,
     )

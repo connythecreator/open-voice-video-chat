@@ -16,6 +16,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
+use crate::model::id_type;
 
 /// The most attachments one message may announce.
 pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
@@ -37,61 +38,13 @@ pub const MAX_ATTACHMENT_MIME_BYTES: usize = 100;
 /// receiver can write it without reassembly.
 pub const BLOB_CHUNK_BYTES: usize = 256 * 1024;
 
-/// The BLAKE3 hash that names one blob.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct AttachmentId(pub [u8; 32]);
+// The BLAKE3 hash that names one blob.
+id_type!(AttachmentId, 32);
 
 impl AttachmentId {
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    pub fn to_hex(&self) -> String {
-        hex::encode(self.0)
-    }
-
-    pub fn short(&self) -> String {
-        self.to_hex()[..8].to_string()
-    }
-
-    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != 32 {
-            return Err(CoreError::InvalidId(format!(
-                "expected 32 bytes, got {}",
-                bytes.len()
-            )));
-        }
-        let mut out = [0u8; 32];
-        out.copy_from_slice(bytes);
-        Ok(Self(out))
-    }
-
     /// True for the all-zero id, which is reserved for "no blob".
     pub fn is_zero(&self) -> bool {
         self.0.iter().all(|byte| *byte == 0)
-    }
-}
-
-impl fmt::Display for AttachmentId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
-    }
-}
-
-impl fmt::Debug for AttachmentId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("AttachmentId").field(&self.to_hex()).finish()
-    }
-}
-
-impl FromStr for AttachmentId {
-    type Err = CoreError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        let s = s.trim();
-        let bytes = hex::decode(s)
-            .map_err(|_| CoreError::InvalidId(format!("invalid hex attachment id: {s}")))?;
-        Self::from_slice(&bytes)
     }
 }
 
@@ -124,22 +77,17 @@ impl Attachment {
                 self.size
             )));
         }
-        if self.name.trim().is_empty() {
-            return Err(CoreError::InvalidInput(
-                "attachment has no display name".to_string(),
-            ));
-        }
-        if self.name.len() > MAX_ATTACHMENT_NAME_BYTES {
-            return Err(CoreError::InvalidInput(format!(
-                "attachment name is {} bytes, over the {MAX_ATTACHMENT_NAME_BYTES} byte limit",
-                self.name.len()
-            )));
-        }
-        if self.name.chars().any(char::is_control) {
-            return Err(CoreError::InvalidInput(
-                "attachment name contains a control character".to_string(),
-            ));
-        }
+        validate_name(&self.name).map_err(|problem| match problem {
+            NameProblem::Empty => {
+                CoreError::InvalidInput("attachment has no display name".to_string())
+            }
+            NameProblem::TooLong(len) => CoreError::InvalidInput(format!(
+                "attachment name is {len} bytes, over the {MAX_ATTACHMENT_NAME_BYTES} byte limit"
+            )),
+            NameProblem::Control => {
+                CoreError::InvalidInput("attachment name contains a control character".to_string())
+            }
+        })?;
         if self.mime.len() > MAX_ATTACHMENT_MIME_BYTES {
             return Err(CoreError::InvalidInput(format!(
                 "attachment media type is {} bytes, over the {MAX_ATTACHMENT_MIME_BYTES} byte limit",
@@ -196,19 +144,15 @@ pub fn attachment_for_file(path: &std::path::Path, bytes: &[u8]) -> Result<Attac
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| CoreError::InvalidInput("the file name is not valid UTF-8".to_string()))?;
-    if name.is_empty() {
-        return Err(CoreError::InvalidInput("the file has no name".to_string()));
-    }
-    if name.len() > MAX_ATTACHMENT_NAME_BYTES {
-        return Err(CoreError::InvalidInput(format!(
+    validate_name(name).map_err(|problem| match problem {
+        NameProblem::Empty => CoreError::InvalidInput("the file has no name".to_string()),
+        NameProblem::TooLong(_) => CoreError::InvalidInput(format!(
             "the file name is longer than {MAX_ATTACHMENT_NAME_BYTES} bytes"
-        )));
-    }
-    if name.chars().any(char::is_control) {
-        return Err(CoreError::InvalidInput(
-            "the file name contains control characters".to_string(),
-        ));
-    }
+        )),
+        NameProblem::Control => {
+            CoreError::InvalidInput("the file name contains control characters".to_string())
+        }
+    })?;
     let mime = mime_for_path(path);
     Ok(Attachment {
         hash: hash_bytes(bytes),
@@ -275,6 +219,30 @@ pub fn human_size(bytes: u64) -> String {
         return format!("{mib:.1} MiB");
     }
     format!("{:.1} GiB", mib / KIB)
+}
+
+/// Why an attachment display name was refused.
+enum NameProblem {
+    Empty,
+    TooLong(usize),
+    Control,
+}
+
+/// The display-name rules shared by a file about to be announced and metadata
+/// that arrived from a peer. The caller maps the problem to its own message,
+/// because "the file has no name" reads differently from "this attachment has
+/// no display name".
+fn validate_name(name: &str) -> std::result::Result<(), NameProblem> {
+    if name.trim().is_empty() {
+        return Err(NameProblem::Empty);
+    }
+    if name.len() > MAX_ATTACHMENT_NAME_BYTES {
+        return Err(NameProblem::TooLong(name.len()));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(NameProblem::Control);
+    }
+    Ok(())
 }
 
 /// A conservative media type check: one `/`, no whitespace or controls, and

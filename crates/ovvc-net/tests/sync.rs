@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ovvc_core::{EventKind, Identity, shared_storage};
 use ovvc_net::node::{NodeConfig, NodeEvent, start};
@@ -41,6 +41,7 @@ async fn two_nodes_sync_signed_messages() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         alice_tx,
     )
@@ -72,6 +73,7 @@ async fn two_nodes_sync_signed_messages() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         bob_tx,
     )
@@ -213,6 +215,7 @@ async fn two_nodes_transfer_a_blob_in_chunks() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         alice_tx,
     )
@@ -243,6 +246,7 @@ async fn two_nodes_transfer_a_blob_in_chunks() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         bob_tx,
     )
@@ -329,6 +333,7 @@ async fn a_blob_fetch_falls_back_to_a_peer_that_has_it() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         alice_tx,
     )
@@ -359,6 +364,7 @@ async fn a_blob_fetch_falls_back_to_a_peer_that_has_it() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         bob_tx,
     )
@@ -376,6 +382,7 @@ async fn a_blob_fetch_falls_back_to_a_peer_that_has_it() {
             relay: None,
             enable_upnp: false,
             enable_natpmp: false,
+            stun_servers: Vec::new(),
         },
         dave_tx,
     )
@@ -432,4 +439,127 @@ async fn a_blob_fetch_falls_back_to_a_peer_that_has_it() {
         alice_store.lock().unwrap().has_blob(id).unwrap(),
         "the fetched blob must be cached on the requester"
     );
+}
+
+/// A live `Deliver` can be lost. The receiver's periodic re-sync is the
+/// recovery path. Writing an event straight into Alice's store, with no
+/// broadcast, leaves nothing for the live path to deliver, so Bob can only
+/// learn about it from the sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_write_after_the_live_sync_is_recovered_by_the_periodic_resync() {
+    let alice = Identity::from_seed([41u8; 32]);
+    let bob = Identity::from_seed([42u8; 32]);
+    let alice_dir = tempdir().unwrap();
+    let bob_dir = tempdir().unwrap();
+    let alice_store = shared_storage(Store::open(alice_dir.path()).unwrap());
+    let bob_store = shared_storage(Store::open(bob_dir.path()).unwrap());
+
+    let created = alice_store
+        .lock()
+        .unwrap()
+        .create_guild("resync", &alice)
+        .unwrap();
+    let guild_id = created.guild.id;
+    let channel_id = created.general.id;
+    alice_store
+        .lock()
+        .unwrap()
+        .post_message(guild_id, channel_id, "before the sync", &alice)
+        .unwrap();
+
+    let (alice_tx, mut alice_rx) = mpsc::unbounded_channel();
+    let alice_node = start(
+        NodeConfig {
+            identity_seed: alice.seed(),
+            guild_id,
+            store: alice_store.clone(),
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            dial: Vec::new(),
+            relay: None,
+            enable_upnp: false,
+            enable_natpmp: false,
+            stun_servers: Vec::new(),
+        },
+        alice_tx,
+    )
+    .await
+    .unwrap();
+    let listen_addr = timeout(Duration::from_secs(5), async {
+        loop {
+            match alice_rx.recv().await {
+                Some(NodeEvent::Listening(address)) => return address,
+                Some(NodeEvent::Error(error)) => panic!("alice network error: {error}"),
+                Some(_) => {}
+                None => panic!("alice node stopped"),
+            }
+        }
+    })
+    .await
+    .expect("alice listener timeout");
+    let dial_addr = listen_addr.with_p2p(alice_node.peer_id).unwrap();
+
+    let (bob_tx, _bob_rx) = mpsc::unbounded_channel();
+    let bob_node = start(
+        NodeConfig {
+            identity_seed: bob.seed(),
+            guild_id,
+            store: bob_store.clone(),
+            listen: Vec::new(),
+            dial: vec![dial_addr],
+            relay: None,
+            enable_upnp: false,
+            enable_natpmp: false,
+            stun_servers: Vec::new(),
+        },
+        bob_tx,
+    )
+    .await
+    .unwrap();
+
+    let messages = |store: &ovvc_core::SharedStorage| -> Vec<String> {
+        store
+            .lock()
+            .unwrap()
+            .history(guild_id, channel_id, 50)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.body.kind {
+                EventKind::Message { body } => Some(body),
+                _ => None,
+            })
+            .collect()
+    };
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if messages(&bob_store).len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("bob did not receive the initial sync");
+
+    // No broadcast: only the periodic sweep can carry this event to Bob.
+    alice_store
+        .lock()
+        .unwrap()
+        .post_message(guild_id, channel_id, "lost live delivery", &alice)
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let seen = messages(&bob_store);
+        if seen.iter().any(|body| body == "lost live delivery") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bob did not recover the event within one resync interval: {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    alice_node.shutdown();
+    bob_node.shutdown();
 }

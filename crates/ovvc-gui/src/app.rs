@@ -7,16 +7,19 @@ use std::time::{Duration, Instant};
 
 use ovvc_control::SessionId;
 #[cfg(test)]
-use ovvc_core::{Attachment, AuthorId};
+use ovvc_core::Attachment;
+use ovvc_core::{AttachmentId, AuthorId};
 use ovvc_core::{ChannelId, EventId, GuildId};
-use ovvc_ipc::{NetworkOptionsDto, Op};
+use ovvc_ipc::{CAP_AUDIO_DEVICES, NetworkOptionsDto, Op, Reply};
 
 use crate::bridge::Bridge;
-use crate::state::{
-    Action, AppState, RequestTag, WizardCommune, WizardStep, address_problem, parse_addresses,
-};
+use crate::startup::{Progress, Startup, StartupAction};
 #[cfg(test)]
-use crate::state::{Message, StagedAttachment};
+use crate::state::StagedAttachment;
+use crate::state::{
+    Action, AppState, Message, RequestTag, ScreenView, SettingsTab, WizardCommune, WizardStep,
+    address_problem, parse_addresses,
+};
 use crate::theme;
 use crate::ui;
 
@@ -60,8 +63,16 @@ pub struct App {
     typing_sent: bool,
     was_connected: bool,
     requested_settings: bool,
+    /// Whether this connection has asked for the audio device picker list.
+    requested_audio_devices: bool,
     /// Whether this connection has asked for the direct conversation list.
     requested_direct_messages: bool,
+    /// Members whose avatar profile has been asked for on this guild.
+    avatar_profiles_requested: HashSet<AuthorId>,
+    /// Avatar blobs whose fetch is in flight.
+    avatar_requested: HashSet<AttachmentId>,
+    /// A PutBlob for an avatar is waiting for its hash.
+    avatar_uploading: bool,
     /// Direct conversations whose unread counts have been asked for once.
     dm_unread_polled: HashSet<GuildId>,
     /// Last time a `ConnectionState` request was sent while the snapshot and
@@ -86,7 +97,24 @@ pub struct App {
     /// Whether the local push-to-talk key is held, so a transition can be
     /// sent once instead of every frame.
     ptt_held: bool,
+    /// The startup gate that owns the small load surface before the main
+    /// window is allowed to draw.
+    startup: Startup,
+    /// Whether the viewport has already been resized from the load surface to
+    /// the main window.
+    startup_transitioned: bool,
+    /// Whether this process really opened the small load window. Test and
+    /// screenshot builds start already open and must not wait for a resize.
+    startup_window: bool,
+    /// The load surface size last requested from the compositor, so a phase or
+    /// details change resizes once rather than every frame.
+    startup_size: [f32; 2],
+    /// A phase resize is being repeated until the compositor holds it, then
+    /// stops so a normal user resize is not fought.
+    startup_resize_pending: bool,
+    startup_resize_started: Option<Instant>,
     screenshot: Option<Screenshot>,
+    startup_screenshot: Option<Screenshot>,
 }
 
 /// A one-shot request for a real framebuffer capture.
@@ -196,8 +224,9 @@ impl Backend for SilentBackend {
 impl App {
     pub fn new(
         context: &eframe::CreationContext<'_>,
-        socket: PathBuf,
+        endpoint: ovvc_ipc::Endpoint,
         client_config: Option<ovvc_config::ClientConfig>,
+        startup: Startup,
     ) -> Self {
         // The palette is shared with the terminal frontend. The layered
         // `client.theme_file` and `client.theme` win, and otherwise
@@ -216,12 +245,14 @@ impl App {
             state.wizard_done = true;
         }
         #[cfg(not(test))]
-        let bridge = Bridge::start(socket, context.egui_ctx.clone());
+        let bridge = Bridge::start(endpoint, context.egui_ctx.clone());
         #[cfg(test)]
         let bridge = {
-            let _ = socket;
+            let _ = endpoint;
             Box::new(SilentBackend) as Box<dyn Backend>
         };
+        let startup_transitioned = startup.can_open(Instant::now());
+        let startup_window = !startup.is_open();
         Self {
             state,
             bridge,
@@ -237,7 +268,11 @@ impl App {
             typing_sent: false,
             was_connected: false,
             requested_settings: false,
+            requested_audio_devices: false,
             requested_direct_messages: false,
+            avatar_profiles_requested: HashSet::new(),
+            avatar_requested: HashSet::new(),
+            avatar_uploading: false,
             dm_unread_polled: HashSet::new(),
             connection_polled_at: None,
             connect_started_at: None,
@@ -248,7 +283,14 @@ impl App {
             first_run_connect_sent: false,
             first_run_invite_sent: false,
             ptt_held: false,
+            startup,
+            startup_transitioned,
+            startup_window,
+            startup_size: [380.0, 244.0],
+            startup_resize_pending: false,
+            startup_resize_started: None,
             screenshot: None,
+            startup_screenshot: None,
         }
     }
 
@@ -273,7 +315,11 @@ impl App {
             typing_sent: false,
             was_connected: false,
             requested_settings: false,
+            requested_audio_devices: false,
             requested_direct_messages: false,
+            avatar_profiles_requested: HashSet::new(),
+            avatar_requested: HashSet::new(),
+            avatar_uploading: false,
             dm_unread_polled: HashSet::new(),
             connection_polled_at: None,
             connect_started_at: None,
@@ -284,7 +330,14 @@ impl App {
             first_run_connect_sent: false,
             first_run_invite_sent: false,
             ptt_held: false,
+            startup: Startup::disabled(),
+            startup_transitioned: true,
+            startup_window: false,
+            startup_size: [380.0, 244.0],
+            startup_resize_pending: false,
+            startup_resize_started: None,
             screenshot: None,
+            startup_screenshot: None,
         }
     }
 
@@ -303,9 +356,116 @@ impl App {
         });
     }
 
+    /// Save one frame of the startup load surface to `path`, then close.
+    /// This keeps the gate, so a run with no listening daemon shows the
+    /// loading or failure surface instead of the main window.
+    pub fn startup_screenshot_to(&mut self, path: PathBuf) {
+        self.startup_screenshot = Some(Screenshot {
+            path,
+            requested: false,
+            started: Instant::now(),
+        });
+    }
+
+    /// Choose one file from the desktop's native picker.
+    ///
+    /// Unit tests build this crate with `cfg(test)`, and the fuzz harness runs
+    /// in-process: a real dialog would block the whole suite on a window no
+    /// one can answer. Tests exercise the action, not the OS picker.
+    #[cfg(not(test))]
+    fn pick_file(&self, images_only: bool) -> Option<PathBuf> {
+        let mut dialog = rfd::FileDialog::new();
+        if images_only {
+            dialog = dialog.add_filter("images", &["png", "jpg", "jpeg", "webp"]);
+        }
+        dialog.pick_file()
+    }
+
+    #[cfg(test)]
+    fn pick_file(&self, _images_only: bool) -> Option<PathBuf> {
+        None
+    }
+
+    /// Draw the separate direct-message window, if it is detached.
+    fn draw_dm_window(&mut self, ui: &mut egui::Ui) {
+        if !self.state.dm.open || !self.state.dm.detached || !self.startup_transitioned {
+            return;
+        }
+        let viewport_id = egui::ViewportId::from_hash_of("ovvc-dm");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("ovvc // dms")
+            .with_inner_size([900.0, 600.0])
+            .with_min_inner_size([320.0, 240.0]);
+        let mut actions = Vec::new();
+        {
+            let state = &mut self.state;
+            ui.ctx()
+                .show_viewport_immediate(viewport_id, builder, |ui, _class| {
+                    crate::dm_window::draw(ui, state, &mut actions);
+                    if ui.ctx().input(|input| input.viewport().close_requested()) {
+                        actions.push(Action::ReattachDmWindow);
+                    }
+                });
+        }
+        if self.state.dm.focus {
+            self.state.dm.focus = false;
+            ui.ctx()
+                .send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
+        }
+        for action in actions {
+            self.handle_action(action);
+        }
+    }
+
     fn frame(&mut self, root: &mut egui::Ui) {
+        let now = Instant::now();
         for message in self.bridge.poll() {
-            self.state.apply_message(message);
+            // The gate sees the reply before the view does, so a failed
+            // startup request can stop the surface even when the view would
+            // simply show an empty state.
+            self.startup.observe(&message, now);
+            match message {
+                // A dropped event means the view may have missed a message or
+                // a control change, so ask for both again rather than leaving
+                // the window stale until the next reconnect.
+                Message::Resync => self.resync(),
+                Message::Reply {
+                    tag:
+                        RequestTag::AvatarUpload {
+                            guild_id,
+                            about,
+                            pronouns,
+                            links,
+                            ..
+                        },
+                    result,
+                } => {
+                    self.avatar_uploading = false;
+                    match result {
+                        Ok(Reply::BlobId(hash)) => {
+                            self.state.pending_avatar = None;
+                            self.bridge.send(
+                                Op::SetProfile {
+                                    guild_id,
+                                    about,
+                                    pronouns,
+                                    links,
+                                    avatar: Some(hash),
+                                },
+                                RequestTag::SetProfile,
+                            );
+                        }
+                        Ok(_) => {
+                            self.state.error = Some(
+                                "the daemon returned an unexpected reply to the avatar upload"
+                                    .to_string(),
+                            );
+                        }
+                        Err(error) => self.state.error = Some(error.message),
+                    }
+                }
+                other => self.state.apply_message(other),
+            }
         }
         if self.state.connected && !self.was_connected {
             // A fresh daemon connection may have new guilds or a new identity.
@@ -317,8 +477,62 @@ impl App {
         }
         self.was_connected = self.state.connected;
 
+        self.startup.tick(
+            Progress {
+                connected: self.state.connected,
+                selected_guild: self.state.selected_guild,
+                channel_count: self.state.channels.len(),
+            },
+            now,
+        );
+        if let Some(path) = self
+            .state
+            .status
+            .as_ref()
+            .map(|status| status.log_path.clone())
+        {
+            self.startup.attach_log_path(&path);
+        }
+
+        // Keep the surface up while a verification capture is pending, so the
+        // capture cannot race the one-second hold and pick up the main window.
+        let screenshot_pending = self.startup_screenshot.is_some();
+        if !self.startup.can_open(now) || screenshot_pending {
+            self.draw_startup(root, now);
+            // The daemon still has to be asked for the data the gate is
+            // waiting on, so the request pass runs while the load surface is
+            // up and the main UI is not drawn.
+            self.sync_requests();
+            self.capture_startup_screenshot(root, now);
+            return;
+        }
+
+        if !self.startup_transitioned {
+            self.startup_transitioned = true;
+            let ctx = root.ctx();
+            // Grow first, then raise the minimum. The compositor applies the
+            // commands after this frame, so keep the loader up until the new
+            // size actually arrives rather than drawing the main UI cramped.
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1180.0, 760.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                760.0, 480.0,
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+        }
+        let resized = root.ctx().input(|input| {
+            input
+                .raw
+                .screen_rect
+                .is_some_and(|rect| rect.width() >= 760.0)
+        });
+        if self.startup_window && !resized {
+            self.draw_startup(root, now);
+            self.sync_requests();
+            root.ctx().request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+
         self.expire_notice();
-        self.sync_requests();
         self.sync_push_to_talk(root.ctx());
 
         let mut actions = Vec::new();
@@ -326,7 +540,90 @@ impl App {
         for action in actions {
             self.handle_action(action);
         }
+        // The request pass runs after the actions so a click that changes the
+        // selection is serviced from that state, not from a flag written at the
+        // call site. Order between drawing and requesting no longer matters.
+        self.sync_requests();
         self.sync_typing();
+    }
+
+    /// Draw the borderless load surface and apply its actions. The surface
+    /// owns its own viewport size, so opening the details log or changing to
+    /// the failure phase resizes the window without a second window.
+    fn draw_startup(&mut self, root: &mut egui::Ui, now: Instant) {
+        // After the transition has started, the loader is only drawn to cover
+        // the compositor's resize; it must not ask for its own size again.
+        let size = self.startup.desired_size(now);
+        if !self.startup_transitioned && size != self.startup_size {
+            self.startup_size = size;
+            self.startup_resize_pending = true;
+            self.startup_resize_started = Some(now);
+            root.ctx().request_repaint();
+        }
+        if !self.startup_transitioned && self.startup_resize_pending {
+            let current = root
+                .ctx()
+                .input(|input| input.raw.screen_rect)
+                .map(|rect| [rect.width(), rect.height()]);
+            let matched = current.is_some_and(|current| {
+                (current[0] - size[0]).abs() <= 0.5 && (current[1] - size[1]).abs() <= 0.5
+            });
+            let expired = self
+                .startup_resize_started
+                .is_some_and(|at| now.saturating_duration_since(at) > Duration::from_secs(1));
+            if matched || expired {
+                self.startup_resize_pending = false;
+            } else {
+                let ctx = root.ctx();
+                // Repeat until the compositor holds the phase size. Keep the
+                // window resizable and move the minimum with the size, or a
+                // Wayland compositor may configure it back to the launch size.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+                    10_000.0, 10_000.0,
+                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                    size[0], size[1],
+                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    size[0], size[1],
+                )));
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
+        let mut actions = Vec::new();
+        crate::startup_ui::draw(root, &mut self.startup, &self.state, &mut actions, now);
+        for action in actions {
+            self.handle_startup_action(action, root.ctx(), now);
+        }
+    }
+
+    fn handle_startup_action(&mut self, action: StartupAction, ctx: &egui::Context, now: Instant) {
+        match action {
+            StartupAction::ToggleDetails => self.startup.toggle_details(),
+            StartupAction::CopyLog => ctx.copy_text(self.startup.log_text()),
+            StartupAction::Retry => {
+                self.startup.retry(self.startup.plugins(), now);
+                self.reset_requests();
+                self.state.members_stale = true;
+                self.state.direct_messages_stale = true;
+            }
+            StartupAction::OpenOffline => {
+                let _ = self.startup.open_offline(now);
+            }
+            StartupAction::Cancel => self.startup.cancel(now),
+            StartupAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    /// Forget what has been requested so the next request pass reloads the
+    /// selected guild's history and control state.
+    fn resync(&mut self) {
+        self.loaded_guild = None;
+        self.requested_history = None;
+        self.requested_control = None;
+        self.requested_policy = None;
+        self.state.members_stale = true;
     }
 
     /// Send a push-to-talk hold transition when the key or the call state
@@ -351,6 +648,54 @@ impl App {
             );
         }
         self.ptt_held = wanted;
+    }
+
+    /// Save the load surface once it has painted a settled frame. The short
+    /// delay lets the spinner and the first log rows appear, so the capture is
+    /// the real surface rather than an empty first pass.
+    fn capture_startup_screenshot(&mut self, ui: &mut egui::Ui, now: Instant) {
+        let Some(pending) = self.startup_screenshot.as_mut() else {
+            return;
+        };
+        // The surface changes size with the phase. A capture requested in the
+        // same frame as a resize would save the previous size, so wait until
+        // the compositor has applied the size the phase asks for.
+        if pending.started.elapsed() > Duration::from_secs(10) {
+            eprintln!("ovvc-gui: startup screenshot timed out");
+            self.startup_screenshot = None;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if pending.requested {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        if pending.started.elapsed() < Duration::from_secs(1) {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+            return;
+        }
+        let wanted = self.startup.desired_size(now);
+        let sized = ui.ctx().input(|input| {
+            input.raw.screen_rect.is_some_and(|rect| {
+                (rect.width() - wanted[0]).abs() < 0.5 && (rect.height() - wanted[1]).abs() < 0.5
+            })
+        });
+        if !sized {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+            return;
+        }
+        pending.requested = true;
+        let path = pending.path.clone();
+        let ctx = ui.ctx().clone();
+        let repaint = ctx.clone();
+        ctx.clone().request_screenshot(move |image| {
+            match save_png(&image, &path) {
+                Ok(()) => eprintln!("ovvc-gui: screenshot written to {}", path.display()),
+                Err(error) => eprintln!("ovvc-gui: could not write {}: {error}", path.display()),
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        });
+        repaint.request_repaint();
     }
 
     fn capture_screenshot(&mut self, ui: &mut egui::Ui) {
@@ -400,7 +745,11 @@ impl App {
         self.requested_guilds = false;
         self.requested_status = false;
         self.requested_settings = false;
+        self.requested_audio_devices = false;
         self.requested_direct_messages = false;
+        self.avatar_profiles_requested.clear();
+        self.avatar_requested.clear();
+        self.avatar_uploading = false;
         self.dm_unread_polled.clear();
         self.loaded_guild = None;
         self.requested_history = None;
@@ -451,6 +800,22 @@ impl App {
             self.bridge
                 .send(Op::NotificationSettings, RequestTag::NotificationSettings);
         }
+        // The device list is only needed by the VoiceVideo tab. Asking when
+        // the tab opens keeps a daemon that never shows it undisturbed, and
+        // the capability check keeps an older daemon from seeing the op.
+        if !self.requested_audio_devices
+            && self.state.screen == ScreenView::Settings
+            && self.state.settings_tab == SettingsTab::VoiceVideo
+            && self
+                .state
+                .capabilities
+                .iter()
+                .any(|name| name == CAP_AUDIO_DEVICES)
+        {
+            self.requested_audio_devices = true;
+            self.bridge
+                .send(Op::ListAudioDevices, RequestTag::AudioDevices);
+        }
 
         // Direct conversations are ordinary guilds in the store, but they get
         // their own sidebar section, so the window keeps a separate list. It is
@@ -469,7 +834,7 @@ impl App {
             .map(|conversation| conversation.guild.id)
             .collect();
         for guild_id in dm_guilds {
-            // The selected DM already gets its counts through `load_guild`'s
+            // The selected DM already gets its counts through `enter_guild`'s
             // ordinary UnreadCounts request.
             if Some(guild_id) == self.state.selected_guild {
                 continue;
@@ -480,6 +845,108 @@ impl App {
                     RequestTag::DmUnread(guild_id),
                 );
             }
+        }
+
+        // A profile message or a reopened conversation selects the page but
+        // cannot send a request from the reply path, so the frame does it.
+        if self.state.dm.open
+            && self.state.dm.channel_requested
+            && let Some(guild_id) = self.state.dm.selected
+        {
+            self.state.dm.channel_requested = false;
+            self.bridge.send(
+                Op::ChannelTree { guild_id },
+                RequestTag::ChannelTree(guild_id),
+            );
+        }
+
+        // A direct call starts or rejoins from the page; the reply cannot send
+        // its follow-up reads, so the frame asks for control, voice and audio.
+        if self.state.dm.call_refresh
+            && let (Some(guild_id), Some(channel_id)) =
+                (self.state.dm.selected, self.state.dm.call_channel)
+        {
+            self.state.dm.call_refresh = false;
+            let session_id = SessionId::for_guild(guild_id);
+            let display_name = self
+                .state
+                .identity
+                .map(|author| self.state.display_name(author))
+                .unwrap_or_else(|| "Member".to_string());
+            self.bridge.send(
+                Op::ControlJoin {
+                    guild_id,
+                    session_id,
+                    display_name,
+                },
+                RequestTag::DmControl {
+                    guild_id,
+                    session_id,
+                },
+            );
+            self.bridge.send(
+                Op::VoiceSnapshot {
+                    guild_id,
+                    channel_id,
+                },
+                RequestTag::DmVoice {
+                    guild_id,
+                    channel_id,
+                },
+            );
+            self.bridge.send(
+                Op::VoiceAudio {
+                    guild_id,
+                    channel_id,
+                },
+                RequestTag::DmVoiceAudio {
+                    guild_id,
+                    channel_id,
+                },
+            );
+            // `StartDmCall` joins with the daemon's default flags. Re-publish
+            // the local mute, deafen and PTT choices so a muted member does
+            // not appear (or record) as unmuted in the direct call.
+            self.bridge.send(
+                Op::SetVoiceState {
+                    guild_id,
+                    channel_id,
+                    muted: self.state.voice.muted,
+                    deafened: self.state.voice.deafened,
+                    push_to_talk: self.state.voice.push_to_talk,
+                    speaking: false,
+                    video: false,
+                    screen_share: false,
+                },
+                RequestTag::DmVoiceState {
+                    guild_id,
+                    channel_id,
+                },
+            );
+        }
+
+        // The DM window has its own transcript. Once its channel tree names a
+        // channel, load that channel without touching the commune window.
+        if self.state.dm.open
+            && let (Some(guild_id), Some(channel_id)) =
+                (self.state.dm.selected, self.state.dm.channel)
+            && self.state.dm.loaded_channel != Some(channel_id)
+            && !self.state.dm.history_loading
+        {
+            self.state.dm.history_loading = true;
+            self.bridge.send(
+                Op::HistoryBefore {
+                    guild_id,
+                    channel_id,
+                    cursor: None,
+                    limit: HISTORY_PAGE,
+                },
+                RequestTag::DmHistory {
+                    guild_id,
+                    channel_id,
+                    cursor: None,
+                },
+            );
         }
 
         // The profile panel refetches only when it was opened or a profile
@@ -512,22 +979,71 @@ impl App {
             );
         }
         if self.loaded_guild != Some(guild_id) {
-            self.loaded_guild = Some(guild_id);
-            // A selection can change twice before this runs (a guild joined and
-            // then switched back), so drop the remembered request and let
-            // `load_guild` ask again rather than leaving the policy tab on "not
-            // loaded yet" with a stale id.
-            self.requested_policy = None;
-            self.load_guild(guild_id);
+            self.enter_guild(guild_id);
         }
         if self.state.members_stale {
             self.state.members_stale = false;
             self.bridge
                 .send(Op::ListMembers { guild_id }, RequestTag::Members(guild_id));
         }
-        // Setup created the first commune. Bring it online on the fixed listen
-        // address and open the invite once the daemon reports a dialable one,
-        // so the next thing the person sees is the code to send a friend.
+        // Avatars live on the profile, so ask once per member, then fetch each
+        // image blob once and let the draw pass decode it.
+        let members = self.state.members.clone();
+        for member in members {
+            if self.avatar_profiles_requested.insert(member.author) {
+                self.bridge.send(
+                    Op::GetMember {
+                        guild_id,
+                        author: member.author,
+                    },
+                    RequestTag::AvatarProfile {
+                        guild_id,
+                        author: member.author,
+                    },
+                );
+            }
+        }
+        for (guild_id, hash) in std::mem::take(&mut self.state.avatar_fetch_queue) {
+            if self.avatar_requested.insert(hash)
+                && !self.state.avatar_bytes.contains_key(&hash)
+                && !self.state.avatar_invalid.contains(&hash)
+            {
+                self.bridge.send(
+                    Op::FetchBlob { guild_id, hash },
+                    RequestTag::AvatarBlob { hash },
+                );
+            }
+        }
+        if let Some((hash, bytes)) = self.state.pending_avatar.clone()
+            && let Some(guild_id) = self.state.selected_guild
+            && self.state.self_profile.is_some()
+            && !self.avatar_uploading
+        {
+            self.avatar_uploading = true;
+            let profile = self.state.self_profile.clone();
+            self.bridge.send(
+                Op::PutBlob { bytes },
+                RequestTag::AvatarUpload {
+                    guild_id,
+                    hash,
+                    about: profile
+                        .as_ref()
+                        .map(|p| p.about.clone())
+                        .unwrap_or_default(),
+                    pronouns: profile
+                        .as_ref()
+                        .map(|p| p.pronouns.clone())
+                        .unwrap_or_default(),
+                    links: profile
+                        .as_ref()
+                        .map(|p| p.links.clone())
+                        .unwrap_or_default(),
+                },
+            );
+        }
+        // Setup created the first commune. Bring it online on the configured
+        // listen address and open the invite once the daemon reports a dialable
+        // one, so the next thing the person sees is the code to send a friend.
         if self.first_run_invite {
             if !self.state.invite_code.is_empty() {
                 self.first_run_invite = false;
@@ -653,7 +1169,30 @@ impl App {
         }
     }
 
-    fn load_guild(&mut self, guild_id: GuildId) {
+    /// Enter a guild: reset the per-guild view, load the guild and request the
+    /// whole set the selected guild needs. Every entry path goes through here,
+    /// so a new path cannot forget one of the requests.
+    fn enter_guild(&mut self, guild_id: GuildId) {
+        // The daemon keeps a call running until it receives a leave frame, so
+        // hang up when the guild actually changes. A resync of the same guild
+        // must not drop a live call.
+        if self
+            .state
+            .voice
+            .guild
+            .is_some_and(|current| current != guild_id)
+        {
+            self.leave_voice_call();
+        }
+        // A selection can change twice before this runs (a guild joined and
+        // then switched back), so this also drops stale per-guild state.
+        self.state.select_guild(guild_id);
+        self.loaded_guild = Some(guild_id);
+        self.requested_history = None;
+        self.requested_control = None;
+        self.requested_policy = None;
+        self.state.members_stale = false;
+
         // Asking for the connection snapshot here counts as this frame's poll,
         // otherwise the poll block below asks for the same snapshot again in
         // the same frame the guild was first loaded.
@@ -670,19 +1209,14 @@ impl App {
             Op::ConnectionState { guild_id },
             RequestTag::Connection(guild_id),
         );
-        if self.requested_policy != Some(guild_id) {
-            self.requested_policy = Some(guild_id);
-            self.bridge.send(
-                Op::Policy { guild_id },
-                RequestTag::Policy(guild_id),
-            );
-        }
+        self.requested_policy = Some(guild_id);
+        self.bridge
+            .send(Op::Policy { guild_id }, RequestTag::Policy(guild_id));
     }
 
     fn request_history(&mut self, guild_id: GuildId, channel_id: ChannelId) {
-        // Record it here rather than at each call site: a click handled after
-        // `sync_requests` has already run must not leave the flag cleared, or
-        // the next frame's sync sends the same page a second time.
+        // Record that this pair has been asked for, so the next request pass
+        // does not send the same page again.
         self.requested_history = Some((guild_id, channel_id));
         self.bridge.send(
             Op::HistoryBefore {
@@ -748,6 +1282,7 @@ impl App {
             },
             upnp: false,
             natpmp: false,
+            stun_servers: Vec::new(),
         }
     }
 
@@ -759,9 +1294,7 @@ impl App {
         address_problem(&self.state.network_listen)
             .or_else(|| address_problem(&self.state.network_dial))
             .or_else(|| single_address_problem(&self.state.network_relay, "relay address"))
-            .or_else(|| {
-                single_address_problem(&self.state.network_public, "public invite address")
-            })
+            .or_else(|| single_address_problem(&self.state.network_public, "public invite address"))
     }
 
     /// Take any guild other than `keep` offline, so only one guild node binds
@@ -777,6 +1310,34 @@ impl App {
         self.bridge.send(
             Op::Disconnect { guild_id: online },
             RequestTag::Disconnect(online),
+        );
+    }
+
+    /// Publish the three call flags after the application has written them.
+    /// Before a join there is nothing to publish: the flags are remembered and
+    /// sent with `VoiceJoin`.
+    fn publish_voice_state(&self, guild_id: GuildId, channel_id: ChannelId) {
+        if self.state.voice.channel != Some(channel_id) {
+            return;
+        }
+        let author = self.state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
+        let previous = self.state.voice.local_state(author);
+        let state = self.state.voice.member_state(previous);
+        self.bridge.send(
+            Op::SetVoiceState {
+                guild_id,
+                channel_id,
+                muted: state.muted,
+                deafened: state.deafened,
+                push_to_talk: state.push_to_talk,
+                speaking: state.speaking,
+                video: state.video,
+                screen_share: state.screen_share,
+            },
+            RequestTag::SetVoiceState {
+                guild_id,
+                channel_id,
+            },
         );
     }
 
@@ -828,12 +1389,7 @@ impl App {
                 {
                     return;
                 }
-                self.leave_voice_call();
-                self.state.select_guild(guild_id);
-                self.loaded_guild = Some(guild_id);
-                self.requested_history = None;
-                self.requested_control = None;
-                self.load_guild(guild_id);
+                self.enter_guild(guild_id);
             }
             Action::SelectChannel {
                 guild_id,
@@ -848,7 +1404,6 @@ impl App {
                     return;
                 }
                 self.state.select_channel(Some(channel_id));
-                self.request_history(guild_id, channel_id);
             }
             Action::OpenSearchHit {
                 guild_id,
@@ -859,14 +1414,9 @@ impl App {
                 // going through the same switch as a guild click keeps the
                 // loaded-guild bookkeeping in one shape if it ever can.
                 if self.state.selected_guild != Some(guild_id) {
-                    self.leave_voice_call();
-                    self.state.select_guild(guild_id);
-                    self.loaded_guild = Some(guild_id);
-                    self.requested_control = None;
-                    self.load_guild(guild_id);
+                    self.enter_guild(guild_id);
                 }
                 self.state.open_search_hit(channel_id, event_id);
-                self.request_history(guild_id, channel_id);
             }
             Action::CreateGuild { name } => {
                 // The reply selects the new guild, so hang up the old call now
@@ -874,12 +1424,6 @@ impl App {
                 self.leave_voice_call();
                 self.bridge
                     .send(Op::CreateGuild { name }, RequestTag::CreateGuild);
-            }
-            Action::CreateChannel { guild_id, name } => {
-                self.bridge.send(
-                    Op::CreateChannel { guild_id, name },
-                    RequestTag::CreateChannel(guild_id),
-                );
             }
             Action::CreateChannelIn {
                 guild_id,
@@ -988,13 +1532,6 @@ impl App {
                     RequestTag::SetNotificationSettings,
                 );
             }
-            Action::SetGuildMuted { guild_id, muted } => {
-                self.state.set_guild_muted(guild_id, muted);
-                self.bridge.send(
-                    Op::SetGuildMuted { guild_id, muted },
-                    RequestTag::SetNotificationSettings,
-                );
-            }
             Action::FinishWizard => {
                 self.state.wizard_done = true;
                 self.state.wizard_step = None;
@@ -1011,14 +1548,12 @@ impl App {
                             // The first commune is created here rather than
                             // left for the person to find. Once the reply
                             // selects it, sync_requests brings it online on the
-                            // fixed port and opens the invite.
+                            // configured listen address and opens the invite.
                             self.first_run_invite = true;
                             self.first_run_connect_sent = false;
                             self.first_run_invite_sent = false;
-                            self.bridge.send(
-                                Op::CreateGuild { name: commune },
-                                RequestTag::CreateGuild,
-                            );
+                            self.bridge
+                                .send(Op::CreateGuild { name: commune }, RequestTag::CreateGuild);
                         }
                     }
                     WizardCommune::Join => {
@@ -1077,7 +1612,6 @@ impl App {
                 );
             }
             Action::SendRichMessage {
-                send_id,
                 guild_id,
                 channel_id,
                 body,
@@ -1085,6 +1619,15 @@ impl App {
                 mentions,
                 attachments,
             } => {
+                // The send id and the in-flight copy belong to the application,
+                // not the composer, so every constructor of this action gets
+                // the same bookkeeping and two sends cannot clear each other's
+                // chips.
+                let send_id = self.state.next_send_id;
+                self.state.next_send_id = self.state.next_send_id.wrapping_add(1);
+                self.state
+                    .pending_attachments
+                    .insert(send_id, attachments.clone());
                 self.bridge.send_rich(
                     guild_id,
                     channel_id,
@@ -1167,23 +1710,6 @@ impl App {
                 };
                 self.bridge.send(op, RequestTag::Reaction);
             }
-            Action::MarkRead {
-                guild_id,
-                channel_id,
-                event_id,
-            } => {
-                self.marked_read.insert(channel_id, event_id);
-                self.state.unread.insert(channel_id, 0);
-                self.state.mark_dm_read(guild_id);
-                self.bridge.send(
-                    Op::MarkRead {
-                        guild_id,
-                        channel_id,
-                        event_id,
-                    },
-                    RequestTag::MarkRead,
-                );
-            }
             Action::Search { guild_id, query } => {
                 self.state.searching = true;
                 self.state.searched_query = Some(query.clone());
@@ -1221,23 +1747,6 @@ impl App {
                     },
                 );
             }
-            Action::JoinControl {
-                guild_id,
-                session_id,
-                display_name,
-            } => {
-                self.bridge.send(
-                    Op::ControlJoin {
-                        guild_id,
-                        session_id,
-                        display_name,
-                    },
-                    RequestTag::JoinControl {
-                        guild_id,
-                        session_id,
-                    },
-                );
-            }
             Action::VoiceJoin {
                 guild_id,
                 channel_id,
@@ -1263,6 +1772,23 @@ impl App {
                         },
                     );
                     self.state.voice.clear_call();
+                }
+                // A direct call is a call too; only one audio service runs.
+                if let (Some(dm_guild), Some(dm_channel)) =
+                    (self.state.dm.selected, self.state.dm.call_channel)
+                {
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: dm_guild,
+                            channel_id: dm_channel,
+                        },
+                        RequestTag::DmVoiceLeave {
+                            guild_id: dm_guild,
+                            channel_id: dm_channel,
+                        },
+                    );
+                    self.state.dm.call_voice = None;
+                    self.state.dm.call_channel = None;
                 }
                 self.state.voice.muted = muted;
                 self.state.voice.deafened = deafened;
@@ -1306,29 +1832,58 @@ impl App {
                 self.state.voice.muted = muted;
                 self.state.voice.deafened = deafened;
                 self.state.voice.push_to_talk = push_to_talk;
-                // Before a join there is nothing to publish: the flags are
-                // remembered and sent with `VoiceJoin`.
-                if self.state.voice.channel == Some(channel_id) {
-                    let author = self.state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
-                    let previous = self.state.voice.local_state(author);
-                    let state = self.state.voice.member_state(previous);
+                self.publish_voice_state(guild_id, channel_id);
+            }
+            Action::ToggleVideo {
+                guild_id,
+                channel_id,
+                source,
+                on,
+            } => {
+                let tag = RequestTag::Video {
+                    guild_id,
+                    channel_id,
+                    source,
+                    on,
+                };
+                if on {
                     self.bridge.send(
-                        Op::SetVoiceState {
+                        Op::StartVideo {
                             guild_id,
                             channel_id,
-                            muted: state.muted,
-                            deafened: state.deafened,
-                            push_to_talk: state.push_to_talk,
-                            speaking: state.speaking,
-                            video: state.video,
-                            screen_share: state.screen_share,
+                            source,
                         },
-                        RequestTag::SetVoiceState {
+                        tag,
+                    );
+                } else {
+                    self.bridge.send(
+                        Op::StopVideo {
                             guild_id,
                             channel_id,
                         },
+                        tag,
                     );
                 }
+            }
+            Action::SetPushToTalk(push_to_talk) => {
+                self.state.voice.push_to_talk = push_to_talk;
+                if let (Some(guild_id), Some(channel_id)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.publish_voice_state(guild_id, channel_id);
+                }
+            }
+            Action::SetAudioDevices {
+                capture_device,
+                playback_device,
+            } => {
+                self.bridge.send(
+                    Op::SetAudioDevices {
+                        capture_device,
+                        playback_device,
+                    },
+                    RequestTag::AudioDevices,
+                );
             }
             Action::SetDisplayName {
                 guild_id,
@@ -1359,6 +1914,7 @@ impl App {
                 about,
                 pronouns,
                 links,
+                avatar,
             } => {
                 self.state.profile_saving = true;
                 self.bridge.send(
@@ -1367,9 +1923,116 @@ impl App {
                         about,
                         pronouns,
                         links,
+                        avatar,
                     },
                     RequestTag::SetProfile,
                 );
+            }
+            Action::LoadAttachmentPreview { guild_id, hash } => {
+                if self.state.attachment_preview_fetching.insert(hash) {
+                    self.bridge.send(
+                        Op::FetchBlob { guild_id, hash },
+                        RequestTag::AttachmentPreview { hash },
+                    );
+                }
+            }
+            Action::PickAttachment => {
+                if let Some(path) = self.pick_file(false) {
+                    self.handle_action(Action::StageAttachment { path });
+                }
+            }
+            Action::PickAvatar => {
+                if let Some(path) = self.pick_file(true) {
+                    self.handle_action(Action::SetAvatar { path });
+                }
+            }
+            Action::SetAvatar { path } => {
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.state.error = Some(format!("could not read the avatar: {error}"));
+                        return;
+                    }
+                };
+                if bytes.len() > 2 * 1024 * 1024 {
+                    self.state.error = Some("the avatar image must be at most 2 MiB".to_string());
+                    return;
+                }
+                let image = match image::load_from_memory(&bytes) {
+                    Ok(image) => image,
+                    Err(_) => {
+                        self.state.error =
+                            Some("the avatar must be a PNG, JPEG or WebP image".to_string());
+                        return;
+                    }
+                };
+                if image.width() > 2048 || image.height() > 2048 {
+                    self.state.error = Some("the avatar must be at most 2048 pixels".to_string());
+                    return;
+                }
+                let hash = ovvc_core::hash_bytes(&bytes);
+                self.state.avatar_bytes.insert(hash, bytes.clone());
+                if let Some(identity) = self.state.identity {
+                    self.state.avatar_hashes.insert(identity, hash);
+                }
+                let profile = self.state.self_profile.clone();
+                let about = profile
+                    .as_ref()
+                    .map(|p| p.about.clone())
+                    .unwrap_or_default();
+                let pronouns = profile
+                    .as_ref()
+                    .map(|p| p.pronouns.clone())
+                    .unwrap_or_default();
+                let links = profile
+                    .as_ref()
+                    .map(|p| p.links.clone())
+                    .unwrap_or_default();
+                if let Some(guild_id) = self.state.selected_guild
+                    && self.state.self_profile.is_some()
+                {
+                    self.avatar_uploading = true;
+                    self.bridge.send(
+                        Op::PutBlob { bytes },
+                        RequestTag::AvatarUpload {
+                            guild_id,
+                            hash,
+                            about,
+                            pronouns,
+                            links,
+                        },
+                    );
+                } else {
+                    // The profile read that preserves the other fields has not
+                    // answered yet. Keep the image and publish it from the
+                    // request pass once the profile is known.
+                    self.state.pending_avatar = Some((hash, bytes));
+                }
+            }
+            Action::ClearAvatar { guild_id } => {
+                let profile = self.state.self_profile.clone();
+                self.bridge.send(
+                    Op::SetProfile {
+                        guild_id,
+                        about: profile
+                            .as_ref()
+                            .map(|p| p.about.clone())
+                            .unwrap_or_default(),
+                        pronouns: profile
+                            .as_ref()
+                            .map(|p| p.pronouns.clone())
+                            .unwrap_or_default(),
+                        links: profile
+                            .as_ref()
+                            .map(|p| p.links.clone())
+                            .unwrap_or_default(),
+                        avatar: None,
+                    },
+                    RequestTag::SetProfile,
+                );
+                if let Some(identity) = self.state.identity {
+                    self.state.avatar_hashes.remove(&identity);
+                }
             }
             Action::OpenDirectMessage { context, peer } => {
                 self.state.dm_opening = Some(peer);
@@ -1377,6 +2040,205 @@ impl App {
                     Op::OpenDirectMessage { context, peer },
                     RequestTag::OpenDirectMessage { peer },
                 );
+            }
+            Action::OpenDmWindow => {
+                self.state.dm.open_window();
+                self.bridge
+                    .send(Op::ListDirectMessages, RequestTag::DmConversations);
+            }
+            Action::DetachDmWindow => self.state.dm.detach(),
+            Action::ReattachDmWindow => self.state.dm.reattach(),
+            Action::CloseDmWindow => self.state.dm.close_window(),
+            Action::SelectDm { guild_id } => {
+                // Switching conversation while in a direct call would hide the
+                // leave control while the daemon kept the call running.
+                if let (Some(previous), Some(channel_id)) =
+                    (self.state.dm.selected, self.state.dm.call_channel)
+                    && previous != guild_id
+                {
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: previous,
+                            channel_id,
+                        },
+                        RequestTag::DmVoiceLeave {
+                            guild_id: previous,
+                            channel_id,
+                        },
+                    );
+                }
+                self.state.dm.select(guild_id);
+                self.bridge.send(
+                    Op::ChannelTree { guild_id },
+                    RequestTag::ChannelTree(guild_id),
+                );
+            }
+            Action::ToggleDmSearch => self.state.dm.search_open = !self.state.dm.search_open,
+            Action::SearchDm { guild_id, query } => {
+                self.state.dm.searching = true;
+                self.state.dm.searched_query = Some(query.clone());
+                self.bridge.send(
+                    Op::Search {
+                        guild_id,
+                        query,
+                        limit: 50,
+                    },
+                    RequestTag::DmSearch { guild_id },
+                );
+            }
+            Action::OpenDmSearchHit { event_id } => {
+                let Some(channel_id) = self
+                    .state
+                    .dm
+                    .search_hits
+                    .iter()
+                    .find(|hit| hit.event.id().ok() == Some(event_id))
+                    .map(|hit| hit.channel_id)
+                else {
+                    return;
+                };
+                self.state.dm.search_open = false;
+                self.state.dm.jump_to = Some(event_id);
+                if self.state.dm.channel != Some(channel_id) {
+                    self.state.dm.channel = Some(channel_id);
+                    self.state.dm.loaded_channel = None;
+                    self.state.dm.history_loading = false;
+                }
+            }
+            Action::StartDmCall { guild_id } => {
+                // Only one call at a time: hang up a commune call first.
+                if let (Some(previous_guild), Some(previous_channel)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous_channel,
+                        },
+                        RequestTag::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous_channel,
+                        },
+                    );
+                    self.state.voice.clear_call();
+                }
+                self.state.dm.call_error = None;
+                self.bridge.send(
+                    Op::StartDmCall { guild_id },
+                    RequestTag::DmCall { guild_id },
+                );
+            }
+            Action::DmVoiceJoin {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+            } => {
+                // Only one call at a time: hang up a commune call first.
+                if let (Some(previous_guild), Some(previous_channel)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous_channel,
+                        },
+                        RequestTag::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous_channel,
+                        },
+                    );
+                    self.state.voice.clear_call();
+                }
+                self.state.voice.muted = muted;
+                self.state.voice.deafened = deafened;
+                self.state.voice.push_to_talk = push_to_talk;
+                self.bridge.send(
+                    Op::VoiceJoin {
+                        guild_id,
+                        channel_id,
+                        muted,
+                        deafened,
+                        push_to_talk,
+                    },
+                    RequestTag::DmVoiceJoin {
+                        guild_id,
+                        channel_id,
+                    },
+                );
+            }
+            Action::DmVoiceLeave {
+                guild_id,
+                channel_id,
+            } => {
+                self.bridge.send(
+                    Op::VoiceLeave {
+                        guild_id,
+                        channel_id,
+                    },
+                    RequestTag::DmVoiceLeave {
+                        guild_id,
+                        channel_id,
+                    },
+                );
+            }
+            Action::DmSetVoiceState {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+            } => {
+                self.state.voice.muted = muted;
+                self.state.voice.deafened = deafened;
+                self.state.voice.push_to_talk = push_to_talk;
+                self.bridge.send(
+                    Op::SetVoiceState {
+                        guild_id,
+                        channel_id,
+                        muted,
+                        deafened,
+                        push_to_talk,
+                        speaking: false,
+                        video: false,
+                        screen_share: false,
+                    },
+                    RequestTag::DmVoiceState {
+                        guild_id,
+                        channel_id,
+                    },
+                );
+            }
+            Action::OpenDmConversation { peer } => {
+                let context = self.state.dm.selected.or(self.state.selected_guild);
+                match context {
+                    Some(context) => self.bridge.send(
+                        Op::OpenDirectMessage { context, peer },
+                        RequestTag::DmOpen { peer },
+                    ),
+                    None => {
+                        self.state.error =
+                            Some("open a commune before starting a direct message".to_string());
+                    }
+                }
+            }
+            Action::SendDmMessage {
+                guild_id,
+                channel_id,
+                body,
+            } => {
+                let body = body.trim().to_string();
+                if !body.is_empty() {
+                    self.bridge.send(
+                        Op::PostMessage {
+                            guild_id,
+                            channel_id,
+                            body,
+                        },
+                        RequestTag::DmSend,
+                    );
+                }
             }
             Action::CreateInvite { guild_id } => {
                 let addresses = self.state.invite_addresses();
@@ -1417,10 +2279,6 @@ impl App {
                     RequestTag::JoinGuild,
                 );
             }
-            Action::RefreshMembers(guild_id) => {
-                self.bridge
-                    .send(Op::ListMembers { guild_id }, RequestTag::Members(guild_id));
-            }
             Action::Connect { guild_id } => {
                 if let Some(problem) = self.network_address_problem() {
                     self.state.error = Some(problem);
@@ -1455,6 +2313,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
+        self.draw_dm_window(ui);
         self.capture_screenshot(ui);
         if self.state.connected {
             // Events wake the UI immediately; this keeps relative timestamps

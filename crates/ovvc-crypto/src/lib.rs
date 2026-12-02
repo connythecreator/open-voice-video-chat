@@ -42,6 +42,7 @@ mod error;
 mod keyring;
 mod keys;
 mod replay;
+mod stream;
 mod topology;
 
 pub use cipher::MediaCipher;
@@ -49,6 +50,9 @@ pub use error::{CryptoError, Result};
 pub use keyring::MediaKeyring;
 pub use keys::{MediaKeypair, PairwiseKeys, derive_pairwise};
 pub use replay::{REPLAY_WINDOW_BITS, ReplayWindow};
+pub use stream::{
+    PacketReplay, STREAM_KEY_BYTES, STREAM_NONCE_BYTES, STREAM_TAG_BYTES, StreamSealer,
+};
 pub use topology::KeyTopology;
 
 /// Version of the media key schedule and wire format.
@@ -71,10 +75,18 @@ pub const WIRE_OVERHEAD_BYTES: usize = HEADER_BYTES + TAG_BYTES;
 
 /// Largest plaintext a single media frame may carry.
 ///
-/// This is derived from the media packet's payload cap rather than equalling
-/// it: the sealed payload is [`MAX_CIPHERTEXT_BYTES`], which must still fit in
-/// one [`ovvc_media::MAX_MEDIA_PAYLOAD`]-sized packet on the libp2p path.
-pub const MAX_PLAINTEXT_BYTES: usize = ovvc_media::MAX_MEDIA_PAYLOAD - WIRE_OVERHEAD_BYTES;
+/// The limit is the one the encoder and the RTC transport enforce, so a frame
+/// they accept is never refused here. The sealed payload is
+/// [`MAX_CIPHERTEXT_BYTES`], which must still fit in one `MediaPacket` on the
+/// libp2p path.
+pub const MAX_PLAINTEXT_BYTES: usize = ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
+
+/// Largest plaintext a single **video** access unit may carry.
+///
+/// A video access unit is a whole frame, far larger than an audio packet, and
+/// the RTC path lets str0m fragment it into RTP packets. Audio keeps the
+/// smaller [`MAX_PLAINTEXT_BYTES`] bound.
+pub const MAX_VIDEO_PLAINTEXT_BYTES: usize = 1024 * 1024;
 
 /// Largest complete wire payload: `HEADER_BYTES + MAX_PLAINTEXT_BYTES + TAG_BYTES`.
 pub const MAX_CIPHERTEXT_BYTES: usize = HEADER_BYTES + MAX_PLAINTEXT_BYTES + TAG_BYTES;
@@ -84,7 +96,6 @@ const _: () = assert!(NONCE_BYTES == HEADER_BYTES);
 const _: () = assert!(MEDIA_KEY_VERSION == 1);
 const _: () = assert!(NONCE_BYTES == 12);
 const _: () = assert!(TAG_BYTES == 16);
-const _: () = assert!(MAX_PLAINTEXT_BYTES == 1172);
-const _: () = assert!(WIRE_OVERHEAD_BYTES == 28);
-const _: () = assert!(MAX_CIPHERTEXT_BYTES == 1200);
-const _: () = assert!(MAX_CIPHERTEXT_BYTES == ovvc_media::MAX_MEDIA_PAYLOAD);
+const _: () = assert!(MAX_PLAINTEXT_BYTES == 1200);
+const _: () = assert!(WIRE_OVERHEAD_BYTES == ovvc_core::MEDIA_WIRE_OVERHEAD_BYTES);
+const _: () = assert!(MAX_CIPHERTEXT_BYTES == ovvc_core::MAX_MEDIA_PACKET_BYTES);

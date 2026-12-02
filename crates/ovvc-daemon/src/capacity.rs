@@ -137,7 +137,18 @@ pub struct SampleInput {
     pub failures: u64,
     /// Wall-clock age of this daemon, in seconds.
     pub uptime_secs: u64,
+    /// Call members this daemon measured, excluding itself.
+    pub member_count: u8,
+    /// Whether any transport peer is live at all.
+    pub connected: bool,
+    /// Remaining cooldown after this daemon stopped serving as the hub.
+    pub hub_cooldown_ms: u32,
 }
+
+/// How fast the peak RTT is forgotten, in milliseconds per sample. A single
+/// spike should hold the health signal long enough for the election to notice,
+/// but not keep a recovered link ineligible forever.
+const RTT_PEAK_DECAY_MS: u32 = 25;
 
 /// The capacity sampler. Owns the previous sample so it can turn cumulative
 /// counters into rates and a loss percentage.
@@ -162,6 +173,7 @@ pub struct CapacitySampler {
     upload_kbps: u32,
     download_kbps: u32,
     rtt_ms: u32,
+    /// Peak RTT seen while the previous samples decay away.
     worst_rtt_ms: u32,
     loss_pct: u8,
 }
@@ -285,16 +297,36 @@ impl CapacitySampler {
         }
 
         self.rtt_ms = transport.rtt_ms;
-        self.worst_rtt_ms = transport.rtt_ms;
+        // Keep a peak over the recent window rather than copying the current
+        // sample into a field named "worst". A sustained bad link stays at its
+        // own value; a single spike decays by `RTT_PEAK_DECAY_MS` per sample
+        // once it is over. The election also compares the current `rtt_ms`,
+        // so decay never hides a live problem.
+        self.worst_rtt_ms = transport
+            .rtt_ms
+            .max(self.worst_rtt_ms.saturating_sub(RTT_PEAK_DECAY_MS));
         let failures = input
             .failures
             .saturating_sub(self.previous_failures)
             .min(u8::MAX as u64) as u8;
         self.previous_failures = input.failures;
+        // A reachability score below the dead master's last sample would rank
+        // a live survivor under it and block the takeover the election exists
+        // to perform. A daemon with any live transport peer is reachable; one
+        // with none, or with no call at all, still advertises the neutral
+        // score rather than a zero that would remove it from the election.
+        // The transport exposes liveness, not a confirmed unreachable set, so
+        // no confirmed unreachable member is claimed either.
+        let unreachable_members = 0;
+        let reachability = if input.connected || input.member_count == 0 {
+            2
+        } else {
+            1
+        };
 
         Priority {
-            trust_tier: 1,
-            reachability: 2,
+            trust_tier: ovvc_core::policy::TRUST_TIER,
+            reachability,
             rtt_ms: self.rtt_ms,
             upload_kbps: self.upload_kbps,
             battery_pct: read_battery_pct().unwrap_or(100),
@@ -306,14 +338,16 @@ impl CapacitySampler {
             cores: std::thread::available_parallelism()
                 .map(|cores| cores.get().min(u8::MAX as usize) as u8)
                 .unwrap_or(4),
+            // The audio engine has no hardware codec path, so false is the
+            // truthful value rather than an optimistic default.
             hardware_encode: false,
             hardware_decode: false,
             active_calls: input.active_calls,
-            hub_cooldown_ms: 0,
+            hub_cooldown_ms: input.hub_cooldown_ms,
             worst_rtt_ms: self.worst_rtt_ms,
             loss_pct: self.loss_pct,
-            unreachable_members: 0,
-            member_count: 1,
+            unreachable_members,
+            member_count: input.member_count.max(1),
         }
     }
 }
@@ -337,14 +371,33 @@ pub fn read_meminfo() -> Option<(u64, u64)> {
         .and_then(|text| parse_meminfo(&text))
 }
 
-/// The lowest battery percentage reported by any power supply, if the host
-/// exposes one. Mains-powered hosts report `None`, which the sampler maps to
-/// 100.
+/// The lowest system battery percentage, if the host has one. Mains-powered
+/// hosts report `None`, which the sampler maps to 100.
 pub fn read_battery_pct() -> Option<u8> {
-    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+    lowest_system_battery_pct(std::path::Path::new("/sys/class/power_supply"))
+}
+
+/// The lowest percentage among supplies that describe the host itself.
+///
+/// Only a supply whose `type` is `Battery` and whose `scope` (when present) is
+/// `System` counts. A wireless mouse or keyboard also exposes a `Battery`
+/// type with a device scope, and a nearly flat peripheral must not make the
+/// machine look like it is about to lose power.
+fn lowest_system_battery_pct(root: &std::path::Path) -> Option<u8> {
+    let entries = std::fs::read_dir(root).ok()?;
     let mut lowest = None;
     for entry in entries.flatten() {
         let path = entry.path();
+        let Ok(kind) = std::fs::read_to_string(path.join("type")) else {
+            continue;
+        };
+        if kind.trim() != "Battery" {
+            continue;
+        }
+        let scope = std::fs::read_to_string(path.join("scope")).unwrap_or_default();
+        if !scope.trim().is_empty() && scope.trim() != "System" {
+            continue;
+        }
         if let Ok(text) = std::fs::read_to_string(path.join("capacity"))
             && let Ok(value) = text.trim().parse::<u8>()
         {
@@ -455,6 +508,7 @@ mod tests {
                 active_calls: 1,
                 failures: 2,
                 uptime_secs: 300,
+                ..SampleInput::default()
             },
             None,
             None,
@@ -494,6 +548,7 @@ mod tests {
                 active_calls: 3,
                 failures: 9,
                 uptime_secs: 10,
+                ..SampleInput::default()
             },
             Some(second),
             Some((10_000, 300)),
@@ -522,5 +577,84 @@ mod tests {
         assert_eq!(counter.total(), 4);
         counter.record_many(0);
         assert_eq!(counter.total(), 4);
+    }
+
+    #[test]
+    fn only_a_system_battery_deprioritises_the_host() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let write = |name: &str, kind: &str, scope: Option<&str>, capacity: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).expect("supply dir");
+            std::fs::write(path.join("type"), kind).expect("type");
+            if let Some(scope) = scope {
+                std::fs::write(path.join("scope"), scope).expect("scope");
+            }
+            std::fs::write(path.join("capacity"), capacity).expect("capacity");
+        };
+        write("BAT0", "Battery", Some("System"), "80");
+        write("hidpp_battery_0", "Battery", Some("Device"), "5");
+        write("AC", "Mains", None, "0");
+
+        assert_eq!(
+            lowest_system_battery_pct(dir.path()),
+            Some(80),
+            "a peripheral battery must not deprioritise the host"
+        );
+
+        let empty = tempfile::tempdir().expect("temp dir");
+        assert_eq!(lowest_system_battery_pct(empty.path()), None);
+    }
+
+    #[test]
+    fn worst_rtt_is_a_decaying_peak_not_a_copy_of_the_current_sample() {
+        let mut sampler = CapacitySampler::new();
+        let at = |rtt| SampleInput {
+            transport: TransportSample {
+                rtt_ms: rtt,
+                ..TransportSample::default()
+            },
+            ..SampleInput::default()
+        };
+        let spike = sampler.sample_from(1_000, at(400), None, None);
+        assert_eq!(spike.rtt_ms, 400);
+        assert_eq!(spike.worst_rtt_ms, 400);
+
+        let recovered = sampler.sample_from(2_000, at(20), None, None);
+        assert_eq!(recovered.rtt_ms, 20, "the current RTT is the real sample");
+        assert!(
+            recovered.worst_rtt_ms > recovered.rtt_ms,
+            "the peak must outlive the spike briefly"
+        );
+        assert!(
+            recovered.worst_rtt_ms < spike.worst_rtt_ms,
+            "the peak must decay once the spike is over"
+        );
+    }
+
+    #[test]
+    fn reachability_comes_from_the_sampled_transport() {
+        let mut sampler = CapacitySampler::new();
+        let with = |members, connected| SampleInput {
+            member_count: members,
+            connected,
+            ..SampleInput::default()
+        };
+
+        let connected = sampler.sample_from(1_000, with(3, true), None, None);
+        assert_eq!(connected.reachability, 2);
+        assert_eq!(connected.member_count, 3);
+
+        let isolated = sampler.sample_from(2_000, with(3, false), None, None);
+        assert_eq!(isolated.reachability, 1);
+        // A missing peer is not a confirmed unreachable member: the roster
+        // lease outlives the transport.
+        assert_eq!(isolated.unreachable_members, 0);
+        assert!(
+            isolated.is_eligible(&ovvc_control::ElectionConfig::default()),
+            "a survivor with no live peer must remain eligible to take over"
+        );
+
+        let no_call = sampler.sample_from(3_000, with(0, false), None, None);
+        assert_eq!(no_call.reachability, 2);
     }
 }

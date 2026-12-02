@@ -17,8 +17,8 @@ development line and noted in the changelog.
 
 Please do not open a public issue, a public pull request or a public discussion
 for a security problem. Report it privately through the repository's security
-advisory feature:
-<https://github.com/connythecreator/open-voice-video-chat/security/advisories/new>.
+advisory feature on the hosting platform, or by contacting the maintainer
+through the private contact method listed on the repository profile.
 
 Include:
 
