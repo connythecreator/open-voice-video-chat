@@ -445,6 +445,58 @@ async fn two_managers_carry_an_opus_payload_over_rtp() {
     );
 }
 
+async fn wait_for_video(rx: &mut mpsc::Receiver<RtcEvent>) -> Option<(bool, Vec<u8>)> {
+    for _ in 0..100 {
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                RtcEvent::Video {
+                    keyframe, payload, ..
+                } => return Some((keyframe, payload)),
+                RtcEvent::Error(message) => panic!("video error: {message}"),
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    None
+}
+
+#[tokio::test]
+async fn two_managers_carry_a_sealed_vp9_frame_over_rtp() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([9; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(64);
+    let (high_tx, mut high_rx) = mpsc::channel(64);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    // A minimal real VP9 keyframe. The seal replaces the first byte with a
+    // synthetic header and encrypts these bytes as they are.
+    let access_unit = [0x82u8, 0x49, 0x83, 0x42, 0x01, 0x02, 0x03];
+    low_manager
+        .send_video_to(&access_unit, true, 90_000, &[high])
+        .await
+        .expect("send video");
+
+    let (keyframe, payload) = wait_for_video(&mut high_rx).await.expect("frame");
+    assert!(keyframe);
+    assert_eq!(payload, access_unit);
+}
+
 #[tokio::test]
 async fn a_peer_without_a_key_receives_no_media_and_the_sender_reports_once() {
     let low = author(1);

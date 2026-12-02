@@ -12,9 +12,7 @@
 //! packetiser that removes even that byte.
 
 use ovvc_core::AuthorId;
-use ovvc_crypto::MediaKeyring;
-
-use crate::error::{Result, RtcError};
+use ovvc_crypto::{CryptoError, MediaKeyring};
 
 /// Synthetic VP9 keyframe header byte: marker `0b10`, profile 0, keyframe.
 pub const KEYFRAME_HEADER: u8 = 0x82;
@@ -27,13 +25,8 @@ pub fn seal(
     remote: AuthorId,
     access_unit: &[u8],
     keyframe: bool,
-) -> Result<Vec<u8>> {
-    if access_unit.is_empty() {
-        return Err(RtcError::Packet("empty video access unit".to_string()));
-    }
-    let ciphertext = keys
-        .encrypt_for(remote, access_unit)
-        .map_err(|error| RtcError::Crypto(error.to_string()))?;
+) -> Result<Vec<u8>, CryptoError> {
+    let ciphertext = keys.encrypt_for(remote, access_unit)?;
     let mut sealed = Vec::with_capacity(ciphertext.len() + 1);
     sealed.push(if keyframe {
         KEYFRAME_HEADER
@@ -46,23 +39,23 @@ pub fn seal(
 
 /// Open a sample from `from`.
 ///
-/// Returns whether the sample was a keyframe and the original access unit.
-/// A sample without a valid synthetic profile-0 header, or one that fails
-/// authentication, is refused rather than decoded.
-pub fn open(keys: &MediaKeyring, from: AuthorId, sample: &[u8]) -> Result<(bool, Vec<u8>)> {
+/// Returns `None` when the sample does not start with a synthetic profile-0
+/// header, so the caller can drop it without treating it as a decryption
+/// failure. Returns the keyframe flag and the original access unit otherwise.
+pub fn open(
+    keys: &MediaKeyring,
+    from: AuthorId,
+    sample: &[u8],
+) -> Result<Option<(bool, Vec<u8>)>, CryptoError> {
     let Some((header, ciphertext)) = sample.split_first() else {
-        return Err(RtcError::Packet("empty video sample".to_string()));
+        return Ok(None);
     };
     if header >> 6 != 0b10 || header & 0x08 != 0 {
-        return Err(RtcError::Packet(
-            "video sample does not start with a synthetic VP9 header".to_string(),
-        ));
+        return Ok(None);
     }
     let keyframe = header & 0x04 == 0;
-    let access_unit = keys
-        .decrypt_from(from, ciphertext)
-        .map_err(|error| RtcError::Crypto(error.to_string()))?;
-    Ok((keyframe, access_unit))
+    let access_unit = keys.decrypt_from(from, ciphertext)?;
+    Ok(Some((keyframe, access_unit)))
 }
 
 #[cfg(test)]
@@ -99,7 +92,9 @@ mod tests {
             "the real VP9 header must not appear in the sample"
         );
 
-        let (keyframe, opened) = open(&ring_b, a, &sample).expect("open");
+        let (keyframe, opened) = open(&ring_b, a, &sample)
+            .expect("crypto")
+            .expect("synthetic header");
         assert!(keyframe);
         assert_eq!(opened, access_unit);
     }
@@ -109,7 +104,9 @@ mod tests {
         let (ring_a, ring_b, a, b) = pair();
         let sample = seal(&ring_a, b, b"payload", false).expect("seal");
         assert_eq!(sample[0], INTERFRAME_HEADER);
-        let (keyframe, opened) = open(&ring_b, a, &sample).expect("open");
+        let (keyframe, opened) = open(&ring_b, a, &sample)
+            .expect("crypto")
+            .expect("synthetic header");
         assert!(!keyframe);
         assert_eq!(opened, b"payload");
     }
@@ -117,10 +114,12 @@ mod tests {
     #[test]
     fn a_sample_without_the_synthetic_header_is_refused() {
         let (_, ring_b, a, _) = pair();
-        let error = open(&ring_b, a, &[0x00, 0x01, 0x02]).expect_err("bad header");
-        assert!(error.to_string().contains("synthetic VP9 header"));
-        let error = open(&ring_b, a, &[]).expect_err("empty");
-        assert!(error.to_string().contains("empty video sample"));
+        assert!(
+            open(&ring_b, a, &[0x00, 0x01, 0x02])
+                .expect("crypto")
+                .is_none()
+        );
+        assert!(open(&ring_b, a, &[]).expect("crypto").is_none());
     }
 
     #[test]

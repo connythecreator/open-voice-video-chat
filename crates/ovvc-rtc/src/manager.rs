@@ -28,6 +28,11 @@ const NEGOTIATION_MAX_DOUBLINGS: u32 = 3;
 /// Bound on candidates buffered for an author with no peer yet.
 const MAX_PENDING_CANDIDATES: usize = 32;
 
+/// The largest video access unit accepted for RTP. Video samples are whole
+/// frames, far larger than an audio payload; this still bounds what a caller
+/// can make the manager queue.
+pub const MAX_VIDEO_PLAINTEXT_BYTES: usize = 1024 * 1024;
+
 /// A length and digest of the last RTP payload read from a peer.
 ///
 /// The live path must not copy every audio frame just for diagnostics, so it
@@ -63,6 +68,13 @@ pub enum RtcEvent {
     Signal { to: AuthorId, signal: RtcSignal },
     /// An Opus payload received from `from`.
     Media { from: AuthorId, packet: MediaPacket },
+    /// A decrypted VP9 access unit received from `from`.
+    Video {
+        from: AuthorId,
+        timestamp_ms: u64,
+        keyframe: bool,
+        payload: Vec<u8>,
+    },
     /// A snapshot requested by the audio service.
     Stats(RtcStats),
     /// A peer-level failure. The affected peer is removed; other peers are
@@ -506,6 +518,59 @@ impl RtcManager {
         Ok(())
     }
 
+    /// Seal and write one VP9 access unit to `targets`.
+    ///
+    /// The whole real access unit is encrypted under a synthetic VP9 header,
+    /// because str0m's payloader reads the first byte to mark keyframes. See
+    /// [`crate::video_e2ee`].
+    pub async fn send_video_to(
+        &self,
+        access_unit: &[u8],
+        keyframe: bool,
+        timestamp_90k: u64,
+        targets: &[AuthorId],
+    ) -> Result<()> {
+        if access_unit.is_empty() {
+            return Err(RtcError::Packet("empty video access unit".to_owned()));
+        }
+        if access_unit.len() > MAX_VIDEO_PLAINTEXT_BYTES {
+            return Err(RtcError::Packet(format!(
+                "video access unit is {} bytes, at most {MAX_VIDEO_PLAINTEXT_BYTES} are accepted",
+                access_unit.len()
+            )));
+        }
+        for remote in targets {
+            let Some(handle) = self.peers.get(remote) else {
+                continue;
+            };
+            if handle.failed() || handle.state() != PeerState::Connected {
+                continue;
+            }
+            // The keyring guard must not live across the write's await.
+            let sealed = {
+                let keys = match self.keys.read() {
+                    Ok(keys) => keys,
+                    Err(_) => {
+                        self.report_send_key_error(*remote, CryptoError::NoPeerKey);
+                        continue;
+                    }
+                };
+                crate::video_e2ee::seal(&keys, *remote, access_unit, keyframe)
+            };
+            let sealed = match sealed {
+                Ok(sealed) => sealed,
+                Err(err) => {
+                    self.report_send_key_error(*remote, err);
+                    continue;
+                }
+            };
+            if let Err(err) = handle.write_video(sealed, timestamp_90k).await {
+                self.emit_error(format!("peer {} video send failed: {err}", remote.short()));
+            }
+        }
+        Ok(())
+    }
+
     /// Seal one Opus payload for `remote`, or explain why it cannot be sealed.
     fn encrypt_for_peer(
         &self,
@@ -601,6 +666,7 @@ impl RtcManager {
             seq,
             timestamp_ms,
             payload,
+            false,
             &self.event_tx,
         );
         Ok(())

@@ -69,7 +69,14 @@ pub(crate) enum PeerCommand {
     ApplyOffer(SdpOffer),
     ApplyAnswer(SdpAnswer),
     AddCandidate(Candidate),
-    WriteMedia { payload: Vec<u8>, frame_ms: u16 },
+    WriteMedia {
+        payload: Vec<u8>,
+        frame_ms: u16,
+    },
+    WriteVideo {
+        payload: Vec<u8>,
+        timestamp_90k: u64,
+    },
     Stats(oneshot::Sender<RtcPeerStats>),
     Close(oneshot::Sender<()>),
 }
@@ -237,6 +244,14 @@ impl PeerHandle {
             .await
     }
 
+    pub(crate) async fn write_video(&self, payload: Vec<u8>, timestamp_90k: u64) -> Result<()> {
+        self.send(PeerCommand::WriteVideo {
+            payload,
+            timestamp_90k,
+        })
+        .await
+    }
+
     pub(crate) async fn stats(&self) -> Result<RtcPeerStats> {
         let (tx, rx) = oneshot::channel();
         self.send(PeerCommand::Stats(tx)).await?;
@@ -390,7 +405,8 @@ async fn driver_loop(
     crypto: MediaCrypto,
 ) {
     let mut pending_offer: Option<SdpPendingOffer> = None;
-    let mut mid: Option<Mid> = None;
+    let mut audio_mid: Option<Mid> = None;
+    let mut video_mid: Option<Mid> = None;
     let mut rtp_time = MediaTime::new(0, Frequency::FORTY_EIGHT_KHZ);
     let mut remote_applied = false;
     let mut pending_candidates: Vec<Candidate> = Vec::new();
@@ -418,8 +434,15 @@ async fn driver_loop(
                 match command {
                     PeerCommand::CreateOffer => {
                         let mut change = rtc.sdp_api();
-                        let new_mid = change.add_media(
+                        let new_audio_mid = change.add_media(
                             MediaKind::Audio,
+                            Direction::SendRecv,
+                            None,
+                            None,
+                            None,
+                        );
+                        let new_video_mid = change.add_media(
+                            MediaKind::Video,
                             Direction::SendRecv,
                             None,
                             None,
@@ -428,7 +451,8 @@ async fn driver_loop(
                         match change.apply() {
                             Some((offer, pending)) => {
                                 pending_offer = Some(pending);
-                                mid = Some(new_mid);
+                                audio_mid = Some(new_audio_mid);
+                                video_mid = Some(new_video_mid);
                                 let signal = RtcSignal::Offer {
                                     sdp: offer.to_sdp_string(),
                                 };
@@ -443,13 +467,26 @@ async fn driver_loop(
                         }
                     }
                     PeerCommand::ApplyOffer(offer) => {
-                        let offered_mid = offer
-                            .media_lines
-                            .first()
-                            .map(|line| line.mid());
+                        // The answerer did not create the lines, so map each
+                        // offered line by its codecs: a video line carries a
+                        // video payload type, everything else is audio.
+                        let mut offered_audio = None;
+                        let mut offered_video = None;
+                        for line in &offer.media_lines {
+                            let is_video = line
+                                .rtp_params()
+                                .iter()
+                                .any(|params| params.spec().codec.is_video());
+                            if is_video {
+                                offered_video = Some(line.mid());
+                            } else {
+                                offered_audio = Some(line.mid());
+                            }
+                        }
                         match rtc.sdp_api().accept_offer(offer) {
                             Ok(answer) => {
-                                mid = offered_mid;
+                                audio_mid = offered_audio;
+                                video_mid = offered_video;
                                 remote_applied = true;
                                 shared.mark_remote_applied();
                                 for candidate in pending_candidates.drain(..) {
@@ -497,7 +534,7 @@ async fn driver_loop(
                         }
                     }
                     PeerCommand::WriteMedia { payload, frame_ms } => {
-                        let Some(mid) = mid else {
+                        let Some(mid) = audio_mid else {
                             let _ = event_tx.try_send(RtcEvent::Error(format!(
                                 "peer {} has no negotiated audio media yet",
                                 remote.short()
@@ -534,6 +571,41 @@ async fn driver_loop(
                                 remote,
                                 format!("media write: {err}"),
                             );
+                            return;
+                        }
+                    }
+                    PeerCommand::WriteVideo {
+                        payload,
+                        timestamp_90k,
+                    } => {
+                        let Some(mid) = video_mid else {
+                            let _ = event_tx.try_send(RtcEvent::Error(format!(
+                                "peer {} has no negotiated video media yet",
+                                remote.short()
+                            )));
+                            continue;
+                        };
+                        let Some(writer) = rtc.writer(mid) else {
+                            let _ = event_tx.try_send(RtcEvent::Error(format!(
+                                "peer {} has no writer for the video media",
+                                remote.short()
+                            )));
+                            continue;
+                        };
+                        let Some(pt) = writer
+                            .payload_params()
+                            .find(|params| params.spec().codec == Codec::Vp9)
+                            .map(|params| params.pt())
+                        else {
+                            let _ = event_tx.try_send(RtcEvent::Error(format!(
+                                "peer {} has no negotiated VP9 payload type",
+                                remote.short()
+                            )));
+                            continue;
+                        };
+                        let media_time = MediaTime::new(timestamp_90k, Frequency::NINETY_KHZ);
+                        if let Err(err) = writer.write(pt, Instant::now(), media_time, payload) {
+                            fail(&shared, &event_tx, remote, format!("video write: {err}"));
                             return;
                         }
                     }
@@ -616,6 +688,7 @@ async fn drain_output(
                 Event::MediaData(data) => {
                     let seq = **data.seq_range.start() as u16;
                     let timestamp_ms = data.time.numer() * 1_000 / u64::from(data.time.denom());
+                    let video = data.params.spec().codec.is_video();
                     let _ = crate::media::deliver_media(
                         crypto,
                         shared,
@@ -624,6 +697,7 @@ async fn drain_output(
                         seq,
                         timestamp_ms,
                         data.data.as_ref(),
+                        video,
                         event_tx,
                     );
                 }

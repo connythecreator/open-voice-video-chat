@@ -33,35 +33,59 @@ pub(crate) fn deliver_media(
     seq: u16,
     timestamp_ms: u64,
     payload: &[u8],
+    video: bool,
     event_tx: &Sender<RtcEvent>,
 ) -> DeliverOutcome {
     shared.record_wire_payload(payload);
 
-    let plaintext = match crypto.keys.read() {
-        Ok(keys) => keys.decrypt_from(from, payload),
-        Err(_) => return drop_frame(shared),
-    };
-    let plaintext = match plaintext {
-        Ok(plaintext) => plaintext,
-        Err(_) => return drop_frame(shared),
-    };
-    let packet = match MediaPacket::new(
-        MediaKind::Audio,
-        call_id,
-        from,
-        seq,
-        timestamp_ms,
-        plaintext,
-    ) {
-        Ok(packet) => packet,
-        Err(_) => return drop_frame(shared),
-    };
+    if video {
+        let keys = match crypto.keys.read() {
+            Ok(keys) => keys,
+            Err(_) => return drop_frame(shared),
+        };
+        match crate::video_e2ee::open(&keys, from, payload) {
+            Ok(Some((keyframe, access_unit))) => {
+                match event_tx.try_send(RtcEvent::Video {
+                    from,
+                    timestamp_ms,
+                    keyframe,
+                    payload: access_unit,
+                }) {
+                    Ok(()) | Err(TrySendError::Full(_)) => DeliverOutcome::Delivered,
+                    Err(TrySendError::Closed(_)) => DeliverOutcome::Closed,
+                }
+            }
+            // A sample without the synthetic header, or one that fails
+            // authentication, is dropped and counted like any other bad frame.
+            Ok(None) | Err(_) => drop_frame(shared),
+        }
+    } else {
+        let plaintext = match crypto.keys.read() {
+            Ok(keys) => keys.decrypt_from(from, payload),
+            Err(_) => return drop_frame(shared),
+        };
+        let plaintext = match plaintext {
+            Ok(plaintext) => plaintext,
+            Err(_) => return drop_frame(shared),
+        };
+        let packet = match MediaPacket::new(
+            MediaKind::Audio,
+            call_id,
+            from,
+            seq,
+            timestamp_ms,
+            plaintext,
+        ) {
+            Ok(packet) => packet,
+            Err(_) => return drop_frame(shared),
+        };
 
-    // Media is lossy and replaces itself: drop the frame when the daemon is
-    // behind rather than growing an unbounded queue.
-    match event_tx.try_send(RtcEvent::Media { from, packet }) {
-        Ok(()) | Err(TrySendError::Full(_)) => DeliverOutcome::Delivered,
-        Err(TrySendError::Closed(_)) => DeliverOutcome::Closed,
+        // Media is lossy and replaces itself: drop the frame when the daemon is
+        // behind rather than growing an unbounded queue.
+        match event_tx.try_send(RtcEvent::Media { from, packet }) {
+            Ok(()) | Err(TrySendError::Full(_)) => DeliverOutcome::Delivered,
+            Err(TrySendError::Closed(_)) => DeliverOutcome::Closed,
+        }
     }
 }
 
