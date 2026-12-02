@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use ovvc_crypto::{PacketReplay, STREAM_TAG_BYTES, StreamSealer};
 use ovvc_media::rtp::{
-    CompletedFrame, RTP_HEADER_BYTES, RtpDepacketiser, RtpHeader, RtpPacket, RtpPacketiser,
+    CompletedFrame, FrameMeta, RTP_HEADER_BYTES, RtpDepacketiser, RtpHeader, RtpPacket,
+    RtpPacketiser,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -43,6 +44,7 @@ pub struct UdpMediaConfig {
 pub struct OutgoingFrame {
     pub timestamp_90k: u32,
     pub keyframe: bool,
+    pub meta: FrameMeta,
     pub payload: Vec<u8>,
 }
 
@@ -160,6 +162,7 @@ async fn send_frame(
     let Ok(packets) = packetiser.packetise(
         frame.timestamp_90k,
         frame.keyframe,
+        frame.meta,
         &frame.payload,
         // The packetiser sizes the plaintext fragment; leave room for the
         // AEAD tag so the complete datagram stays inside the MTU.
@@ -212,6 +215,7 @@ mod tests {
     use std::sync::Arc;
 
     use ovvc_crypto::{STREAM_KEY_BYTES, StreamSealer};
+    use ovvc_media::rtp::{FrameMeta, FrameSource};
     use tokio::net::UdpSocket;
     use tokio::sync::mpsc;
     use tokio::time::{Duration, timeout};
@@ -266,9 +270,16 @@ mod tests {
         );
 
         let data = frame(3_000);
+        let meta = FrameMeta {
+            author: ovvc_core::AuthorId([1; 32]),
+            source: FrameSource::Camera,
+            width: 160,
+            height: 120,
+        };
         a.send_frame(OutgoingFrame {
             timestamp_90k: 90_000,
             keyframe: true,
+            meta,
             payload: data.clone(),
         })
         .await
@@ -279,6 +290,7 @@ mod tests {
             .expect("a frame arrives")
             .expect("a frame");
         assert!(completed.keyframe);
+        assert_eq!(completed.meta, meta);
         assert_eq!(completed.payload, data);
         assert_eq!(completed.timestamp, 90_000);
     }

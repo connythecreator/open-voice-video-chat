@@ -5,7 +5,7 @@
 //! of order, and each one authenticates on its own.
 
 use ovvc_crypto::{PacketReplay, STREAM_KEY_BYTES, StreamSealer};
-use ovvc_media::rtp::{RtpDepacketiser, RtpPacket, RtpPacketiser};
+use ovvc_media::rtp::{FrameMeta, FrameSource, RtpDepacketiser, RtpPacket, RtpPacketiser};
 
 const SSRC: u32 = 0xAABB_CCDD;
 
@@ -17,9 +17,15 @@ fn frame(len: usize) -> Vec<u8> {
 fn sealed_packets_reassemble_out_of_order() {
     let sealer = StreamSealer::new([9u8; STREAM_KEY_BYTES]);
     let data = frame(3_000);
+    let meta = FrameMeta {
+        author: ovvc_core::AuthorId([4; 32]),
+        source: FrameSource::Screen,
+        width: 1920,
+        height: 1080,
+    };
     let mut packetiser = RtpPacketiser::new(SSRC, 96, 1);
     let packets = packetiser
-        .packetise(90_000, true, &data, 500)
+        .packetise(90_000, true, meta, &data, 500)
         .expect("packetise");
     assert!(packets.len() > 1);
 
@@ -52,6 +58,7 @@ fn sealed_packets_reassemble_out_of_order() {
     }
     let completed = completed.expect("a complete keyframe");
     assert!(completed.keyframe);
+    assert_eq!(completed.meta, meta);
     assert_eq!(completed.payload, data);
 }
 

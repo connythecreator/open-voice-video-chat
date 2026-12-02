@@ -21,12 +21,74 @@ use crate::{MediaError, Result};
 pub const RTP_HEADER_BYTES: usize = 12;
 /// The VP9 payload descriptor length for a single-layer frame.
 pub const VP9_DESCRIPTOR_BYTES: usize = 1;
+/// Metadata carried in the first packet of every access unit:
+/// origin author (32) + source (1) + width (2) + height (2).
+pub const FRAME_META_BYTES: usize = 32 + 1 + 2 + 2;
 /// Pending incomplete frames retained before the table is reset.
 const MAX_PENDING_FRAMES: usize = 64;
 
 const VP9_P: u8 = 0x40;
 const VP9_B: u8 = 0x08;
 const VP9_E: u8 = 0x04;
+
+/// Which capture produced an access unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameSource {
+    Camera,
+    Screen,
+}
+
+impl FrameSource {
+    fn wire(self) -> u8 {
+        match self {
+            Self::Camera => 0,
+            Self::Screen => 1,
+        }
+    }
+
+    fn from_wire(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Camera),
+            1 => Some(Self::Screen),
+            _ => None,
+        }
+    }
+}
+
+/// The non-secret, authenticated metadata carried with a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameMeta {
+    /// The author who captured the frame, kept across hub forwarding.
+    pub author: ovvc_core::AuthorId,
+    pub source: FrameSource,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl FrameMeta {
+    fn encode(self) -> [u8; FRAME_META_BYTES] {
+        let mut bytes = [0u8; FRAME_META_BYTES];
+        bytes[0..32].copy_from_slice(self.author.as_bytes());
+        bytes[32] = self.source.wire();
+        bytes[33..35].copy_from_slice(&self.width.to_be_bytes());
+        bytes[35..37].copy_from_slice(&self.height.to_be_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < FRAME_META_BYTES {
+            return None;
+        }
+        let mut author = [0u8; 32];
+        author.copy_from_slice(&bytes[0..32]);
+        Some(Self {
+            author: ovvc_core::AuthorId(author),
+            source: FrameSource::from_wire(bytes[32])?,
+            width: u16::from_be_bytes([bytes[33], bytes[34]]),
+            height: u16::from_be_bytes([bytes[35], bytes[36]]),
+        })
+    }
+}
 
 /// The fixed RTP header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,12 +161,14 @@ impl RtpPacketiser {
     /// Packetise one VP9 access unit.
     ///
     /// `mtu` bounds the complete wire packet, so the fragment size leaves room
-    /// for the RTP header and the descriptor. An empty frame or an MTU that
-    /// leaves no room for one payload byte is refused.
+    /// for the RTP header, the descriptor and (on the first packet) the five
+    /// metadata bytes. An empty frame, or an MTU too small for one payload
+    /// byte, is refused.
     pub fn packetise(
         &mut self,
         timestamp_90k: u32,
         keyframe: bool,
+        meta: FrameMeta,
         frame: &[u8],
         mtu: usize,
     ) -> Result<Vec<RtpPacket>> {
@@ -112,25 +176,39 @@ impl RtpPacketiser {
             return Err(MediaError::Malformed("empty video access unit".to_string()));
         }
         let max_fragment = mtu.saturating_sub(RTP_HEADER_BYTES + VP9_DESCRIPTOR_BYTES);
-        if max_fragment == 0 {
+        let first_capacity = max_fragment.saturating_sub(FRAME_META_BYTES);
+        if max_fragment == 0 || first_capacity == 0 {
             return Err(MediaError::Malformed(format!(
                 "an MTU of {mtu} leaves no room for a video payload"
             )));
         }
 
-        let fragments: Vec<&[u8]> = frame.chunks(max_fragment).collect();
-        let last = fragments.len() - 1;
-        let mut packets = Vec::with_capacity(fragments.len());
-        for (index, fragment) in fragments.iter().enumerate() {
+        let mut parts: Vec<(&[u8], bool)> = Vec::new();
+        let first_len = frame.len().min(first_capacity);
+        parts.push((&frame[..first_len], true));
+        let mut offset = first_len;
+        while offset < frame.len() {
+            let end = (offset + max_fragment).min(frame.len());
+            parts.push((&frame[offset..end], false));
+            offset = end;
+        }
+
+        let last = parts.len() - 1;
+        let mut packets = Vec::with_capacity(parts.len());
+        for (index, (fragment, is_first)) in parts.into_iter().enumerate() {
             let mut descriptor = if keyframe { 0 } else { VP9_P };
-            if index == 0 {
+            if is_first {
                 descriptor |= VP9_B;
             }
             if index == last {
                 descriptor |= VP9_E;
             }
-            let mut payload = Vec::with_capacity(VP9_DESCRIPTOR_BYTES + fragment.len());
+            let mut payload =
+                Vec::with_capacity(VP9_DESCRIPTOR_BYTES + FRAME_META_BYTES + fragment.len());
             payload.push(descriptor);
+            if is_first {
+                payload.extend_from_slice(&meta.encode());
+            }
             payload.extend_from_slice(fragment);
 
             let sequence = self.next_sequence;
@@ -156,6 +234,7 @@ pub struct CompletedFrame {
     pub ssrc: u32,
     pub timestamp: u32,
     pub keyframe: bool,
+    pub meta: FrameMeta,
     pub payload: Vec<u8>,
 }
 
@@ -164,6 +243,7 @@ struct Assembly {
     last: Option<u16>,
     fragments: BTreeMap<u16, Vec<u8>>,
     keyframe: bool,
+    meta: Option<FrameMeta>,
 }
 
 /// Reassembles access units by SSRC and timestamp.
@@ -196,12 +276,23 @@ impl RtpDepacketiser {
             self.frames.clear();
         }
         let keyframe = descriptor & VP9_P == 0;
+        let mut fragment = fragment;
+        let mut meta = None;
+        if descriptor & VP9_B != 0 {
+            let parsed = FrameMeta::decode(fragment)?;
+            meta = Some(parsed);
+            fragment = &fragment[FRAME_META_BYTES..];
+        }
         let assembly = self.frames.entry(key).or_insert_with(|| Assembly {
             first: None,
             last: None,
             fragments: BTreeMap::new(),
             keyframe,
+            meta: None,
         });
+        if meta.is_some() {
+            assembly.meta = meta;
+        }
         if descriptor & VP9_B != 0 {
             assembly.first = Some(packet.header.sequence);
         }
@@ -224,11 +315,12 @@ impl RtpDepacketiser {
             }
             sequence = sequence.wrapping_add(1);
         }
-        let Assembly { keyframe, .. } = self.frames.remove(&key)?;
+        let Assembly { keyframe, meta, .. } = self.frames.remove(&key)?;
         Some(CompletedFrame {
             ssrc: key.0,
             timestamp: key.1,
             keyframe,
+            meta: meta?,
             payload,
         })
     }
@@ -240,6 +332,15 @@ mod tests {
 
     fn frame(len: usize) -> Vec<u8> {
         (0..len).map(|index| (index % 251) as u8).collect()
+    }
+
+    fn meta() -> super::FrameMeta {
+        super::FrameMeta {
+            author: ovvc_core::AuthorId([7; 32]),
+            source: super::FrameSource::Camera,
+            width: 640,
+            height: 480,
+        }
     }
 
     #[test]
@@ -265,7 +366,7 @@ mod tests {
         let data = frame(2_000);
         let mut packetiser = RtpPacketiser::new(7, 96, 1_000);
         let packets = packetiser
-            .packetise(90_000, true, &data, 500)
+            .packetise(90_000, true, meta(), &data, 500)
             .expect("packetise");
         assert!(packets.len() > 1);
         assert!(packets.last().expect("last").header.marker);
@@ -278,6 +379,7 @@ mod tests {
         }
         let completed = completed.expect("a complete keyframe");
         assert!(completed.keyframe);
+        assert_eq!(completed.meta, meta());
         assert_eq!(completed.payload, data);
         assert_eq!(completed.timestamp, 90_000);
         assert_eq!(completed.ssrc, 7);
@@ -288,7 +390,7 @@ mod tests {
         let data = frame(1_000);
         let mut packetiser = RtpPacketiser::new(9, 96, 1);
         let mut packets = packetiser
-            .packetise(1_800, false, &data, 300)
+            .packetise(1_800, false, meta(), &data, 300)
             .expect("packetise");
         packets.reverse();
         let mut depacketiser = RtpDepacketiser::new();
@@ -298,6 +400,7 @@ mod tests {
         }
         let completed = completed.expect("a complete inter-frame");
         assert!(!completed.keyframe);
+        assert_eq!(completed.meta, meta());
         assert_eq!(completed.payload, data);
     }
 
@@ -306,7 +409,7 @@ mod tests {
         let data = frame(1_000);
         let mut packetiser = RtpPacketiser::new(9, 96, 1);
         let mut packets = packetiser
-            .packetise(1_800, true, &data, 300)
+            .packetise(1_800, true, meta(), &data, 300)
             .expect("packetise");
         let dropped = packets.remove(1);
         assert!(dropped.header.sequence > 1);
@@ -322,7 +425,7 @@ mod tests {
     #[test]
     fn an_empty_frame_or_too_small_mtu_is_refused() {
         let mut packetiser = RtpPacketiser::new(1, 96, 0);
-        assert!(packetiser.packetise(0, true, &[], 500).is_err());
-        assert!(packetiser.packetise(0, true, b"frame", 12).is_err());
+        assert!(packetiser.packetise(0, true, meta(), &[], 500).is_err());
+        assert!(packetiser.packetise(0, true, meta(), b"frame", 12).is_err());
     }
 }
