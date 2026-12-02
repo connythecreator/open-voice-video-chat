@@ -39,7 +39,7 @@ pub struct Punch {
 }
 
 /// Where and how one UDP media peer runs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct UdpMediaConfig {
     /// The peer's public UDP endpoint, learned from the candidate exchange.
     pub remote: SocketAddr,
@@ -56,6 +56,9 @@ pub struct UdpMediaConfig {
     pub start_counter: u64,
     /// Punch the endpoint before carrying media.
     pub punch: Option<Punch>,
+    /// Endpoints the peer predicted for its NAT towards us, scanned when the
+    /// punch fails.
+    pub scan_targets: Vec<SocketAddr>,
 }
 
 /// The first non-loopback IPv4 address, or loopback when there is none.
@@ -165,6 +168,7 @@ async fn run(
     events: mpsc::Sender<UdpMediaEvent>,
     mut commands: mpsc::Receiver<Command>,
 ) {
+    let mut remote = config.remote;
     let mut video_counter = config.start_counter;
     let mut audio_counter = config.start_counter;
     let mut video_replay = PacketReplay::new();
@@ -183,9 +187,30 @@ async fn run(
 
     if let Some(punch) = config.punch {
         // Both peers send the same nonce, so each side's first reply proves
-        // the mapping. A failed punch is not fatal: the first media frame may
-        // still traverse an endpoint that is reachable already.
-        let _ = crate::nat_punch::punch(&socket, config.remote, &punch.nonce, punch.wait).await;
+        // the mapping. When that fails, scan the peer's predicted ports: a
+        // symmetric NAT allocates one of them for the send that created the
+        // mapping, and the scan's nonce finds it.
+        let punched = crate::nat_punch::punch(&socket, remote, &punch.nonce, punch.wait)
+            .await
+            .is_ok();
+        if !punched && !config.scan_targets.is_empty() {
+            let ports: Vec<u16> = config
+                .scan_targets
+                .iter()
+                .map(|target| target.port())
+                .collect();
+            if let Ok(Some(source)) = ovvc_nat::birthday_scan(
+                &socket,
+                remote.ip(),
+                ports,
+                &punch.nonce,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            {
+                remote = source;
+            }
+        }
     }
 
     loop {
@@ -193,10 +218,10 @@ async fn run(
             command = commands.recv() => {
                 match command {
                     Some(Command::Video(frame)) => {
-                        send_video(&socket, &config, &video_send, &frame, &mut video_counter).await;
+                        send_video(&socket, &config, remote, &video_send, &frame, &mut video_counter).await;
                     }
                     Some(Command::Audio { timestamp_48k, payload }) => {
-                        send_audio(&socket, &config, &audio_send, timestamp_48k, &payload, &mut audio_counter).await;
+                        send_audio(&socket, &config, remote, &audio_send, timestamp_48k, &payload, &mut audio_counter).await;
                     }
                     Some(Command::Close) | None => return,
                 }
@@ -205,7 +230,7 @@ async fn run(
                 let Ok((length, from)) = received else {
                     return;
                 };
-                if from != config.remote || length <= RTP_HEADER_BYTES {
+                if from != remote || length <= RTP_HEADER_BYTES {
                     continue;
                 }
                 let Some(header) = RtpHeader::decode(&buffer[..length]) else {
@@ -247,6 +272,7 @@ async fn run(
 async fn send_video(
     socket: &UdpSocket,
     config: &UdpMediaConfig,
+    remote: SocketAddr,
     sealer: &StreamSealer,
     frame: &OutgoingFrame,
     counter: &mut u64,
@@ -274,7 +300,7 @@ async fn send_video(
         datagram.clear();
         datagram.extend_from_slice(&packet.header.encode());
         datagram.extend_from_slice(&sealed);
-        if socket.send_to(&datagram, config.remote).await.is_err() {
+        if socket.send_to(&datagram, remote).await.is_err() {
             return;
         }
         *counter = counter.saturating_add(1);
@@ -284,6 +310,7 @@ async fn send_video(
 async fn send_audio(
     socket: &UdpSocket,
     config: &UdpMediaConfig,
+    remote: SocketAddr,
     sealer: &StreamSealer,
     timestamp_48k: u32,
     payload: &[u8],
@@ -303,7 +330,7 @@ async fn send_audio(
     let mut datagram = Vec::with_capacity(RTP_HEADER_BYTES + sealed.len());
     datagram.extend_from_slice(&packet.header.encode());
     datagram.extend_from_slice(&sealed);
-    if socket.send_to(&datagram, config.remote).await.is_ok() {
+    if socket.send_to(&datagram, remote).await.is_ok() {
         *counter = counter.saturating_add(1);
     }
 }
@@ -366,6 +393,7 @@ mod tests {
             audio_mtu: DEFAULT_AUDIO_MTU,
             start_counter,
             punch: None,
+            scan_targets: Vec::new(),
         }
     }
 

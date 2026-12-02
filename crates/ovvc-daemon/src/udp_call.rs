@@ -22,6 +22,8 @@ pub struct UdpPeer {
     pub handle: Option<UdpMediaHandle>,
     /// This member's RTP stream id, used in the stream-key label.
     pub ssrc: u32,
+    /// Ports the peer predicted for its NAT, scanned when the punch fails.
+    pub predicted: Vec<u16>,
 }
 
 /// Every UDP media peer in one call.

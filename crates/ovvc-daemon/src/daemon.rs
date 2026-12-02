@@ -2325,11 +2325,12 @@ impl Daemon {
                         p.handle.is_some(),
                         p.endpoint.clone(),
                         p.ssrc,
+                        p.predicted.clone(),
                         call.started_at,
                     )
                 })
             });
-            if let Some((has_handle, endpoint, ssrc, started_at)) = existing {
+            if let Some((has_handle, endpoint, ssrc, predicted, started_at)) = existing {
                 // A candidate can race the peer's VoiceJoin and be refused as
                 // outside the call. Both sides resend for a short window so a
                 // lost first frame is recovered, then stop once actors exist.
@@ -2338,7 +2339,7 @@ impl Daemon {
                     return;
                 }
                 drop(udp);
-                self.send_nat_candidate(guild_id, channel_id, peer, endpoint, ssrc)
+                self.send_nat_candidate(guild_id, channel_id, peer, endpoint, ssrc, predicted)
                     .await;
                 return;
             }
@@ -2362,7 +2363,8 @@ impl Daemon {
         // With STUN configured, publish the public mapping the router gave
         // this socket. Without it, a host address is the only candidate, which
         // works on a LAN and not across a NAT.
-        let endpoint = match self.observe_media_endpoint(&socket).await {
+        let (external, predicted) = self.observe_media(&socket).await;
+        let endpoint = match external {
             Some(external) => external.to_string(),
             None => format!("{}:{port}", primary_ipv4()),
         };
@@ -2383,22 +2385,24 @@ impl Daemon {
                     remote: None,
                     handle: None,
                     ssrc,
+                    predicted: predicted.clone(),
                 },
             );
         }
-        self.send_nat_candidate(guild_id, channel_id, peer, endpoint, ssrc)
+        self.send_nat_candidate(guild_id, channel_id, peer, endpoint, ssrc, predicted)
             .await;
     }
 
-    /// The public endpoint of one media socket, observed through the
-    /// configured STUN servers. `None` when none are configured or none answer.
-    async fn observe_media_endpoint(
+    /// The public endpoint and predicted ports of one media socket, observed
+    /// through the configured STUN servers. Both are empty when none are
+    /// configured or none answer.
+    async fn observe_media(
         &self,
         socket: &tokio::net::UdpSocket,
-    ) -> Option<std::net::SocketAddr> {
+    ) -> (Option<std::net::SocketAddr>, Vec<u16>) {
         let servers = &self.config.daemon.network.stun_servers;
         if servers.is_empty() {
-            return None;
+            return (None, Vec::new());
         }
         let mut observers = Vec::new();
         for server in servers {
@@ -2409,16 +2413,27 @@ impl Daemon {
             }
         }
         if observers.len() < 2 {
-            return None;
+            return (None, Vec::new());
         }
-        let observations = tokio::time::timeout(
+        let Ok(Ok(observations)) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             ovvc_nat::observe(socket, &observers, std::time::Duration::from_secs(1)),
         )
         .await
-        .ok()?
-        .ok()?;
-        Some(observations.first()?.external)
+        else {
+            return (None, Vec::new());
+        };
+        let profile = ovvc_nat::classify(&observations);
+        let predicted = ovvc_nat::predict(
+            &profile,
+            &observations,
+            std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            32,
+        );
+        (
+            observations.first().map(|observation| observation.external),
+            predicted,
+        )
     }
 
     async fn send_nat_candidate(
@@ -2428,13 +2443,14 @@ impl Daemon {
         to: AuthorId,
         endpoint: String,
         ssrc: u32,
+        predicted: Vec<u16>,
     ) {
         let members = self.members(guild_id);
         let kind = ControlKind::NatCandidate {
             channel_id,
             to,
             endpoint,
-            predicted: Vec::new(),
+            predicted,
             ssrc,
         };
         let outcome = {
@@ -2463,7 +2479,13 @@ impl Daemon {
         if to != self.client.author_id() {
             return;
         }
-        let ControlKind::NatCandidate { endpoint, ssrc, .. } = &frame.kind else {
+        let ControlKind::NatCandidate {
+            endpoint,
+            ssrc,
+            predicted,
+            ..
+        } = &frame.kind
+        else {
             return;
         };
         let Ok(remote) = endpoint.parse::<std::net::SocketAddr>() else {
@@ -2475,12 +2497,15 @@ impl Daemon {
             );
             return;
         };
-        eprintln!(
-            "udp: nat control from {:?} remote {remote} ssrc={ssrc}",
-            frame.from
-        );
-        self.handle_nat_candidate(guild_id, channel_id, frame.from, remote, *ssrc)
-            .await;
+        self.handle_nat_candidate(
+            guild_id,
+            channel_id,
+            frame.from,
+            remote,
+            *ssrc,
+            predicted.clone(),
+        )
+        .await;
     }
 
     async fn handle_nat_candidate(
@@ -2490,17 +2515,24 @@ impl Daemon {
         from: AuthorId,
         remote: std::net::SocketAddr,
         peer_ssrc: u32,
+        predicted: Vec<u16>,
     ) {
         self.ensure_udp_peer(guild_id, channel_id, from).await;
+        let scan_targets: Vec<std::net::SocketAddr> = predicted
+            .iter()
+            .filter(|port| **port != remote.port())
+            .map(|port| std::net::SocketAddr::new(remote.ip(), *port))
+            .collect();
         let (socket, our_ssrc) = {
-            let udp = self.udp.lock().await;
+            let mut udp = self.udp.lock().await;
             let Some(peer) = udp
-                .get(&(guild_id, channel_id))
-                .and_then(|call| call.peers.get(&from))
+                .get_mut(&(guild_id, channel_id))
+                .and_then(|call| call.peers.get_mut(&from))
             else {
                 return;
             };
             if peer.handle.is_some() {
+                peer.predicted = predicted.clone();
                 return;
             }
             (Arc::clone(&peer.socket), peer.ssrc)
@@ -2564,6 +2596,7 @@ impl Daemon {
                     nonce,
                     wait: std::time::Duration::from_secs(3),
                 }),
+                scan_targets: scan_targets.clone(),
             },
             video_send,
             video_recv,
@@ -2578,6 +2611,7 @@ impl Daemon {
         {
             peer.remote = Some(remote);
             peer.handle = Some(handle);
+            peer.predicted = predicted;
         }
     }
 
