@@ -27,7 +27,7 @@ the network map and star voice.
   the local store, and the next sync fills the gaps.
 * **Peer-to-peer networking.** libp2p over TCP with Noise and Yamux, a
   request-response sync protocol, mDNS, Kademlia discovery, relay and DCUtR
-  hole punching, UPnP and NAT-PMP.
+  hole punching, and explicit port mapping over UPnP, PCP and NAT-PMP.
 * **Text and direct messages.** Communes, categories, text channels, messages,
   replies, mentions, edits, deletes, search, reactions, read markers,
   content-addressed attachments up to 25 MiB, member profiles and one-to-one

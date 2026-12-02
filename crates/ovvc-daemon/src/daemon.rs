@@ -16,7 +16,9 @@ use ovvc_audio::{
     BackendKind, EngineConfig, HubMixer, ListenerFrame, ListenerOutcome, SendOutcome,
 };
 use ovvc_client::{Client, ClientError, ClientEvent, Invite, NetworkOptions};
-use ovvc_control::{ControlFrame, ControlKind, Priority, SessionId, VoiceSnapshot, now_ms};
+use ovvc_control::{
+    ControlFrame, ControlKind, Priority, SessionId, VoiceChange, VoiceSnapshot, now_ms,
+};
 use ovvc_core::model::now_unix;
 use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, Diagnostic, ErrorClass, EventKind, GuildId, GuildPolicy,
@@ -1717,7 +1719,7 @@ impl Daemon {
                 Err(_) => return,
             }
         };
-        self.broadcast_outcome(outcome);
+        self.broadcast_outcome(outcome).await;
     }
 
     /// Stop every call running in a guild, for disconnect and leaving.
@@ -1865,7 +1867,7 @@ impl Daemon {
         };
         match outcome {
             Ok(outcome) => {
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 if let Some(entry) = self.crypto.lock().await.get_mut(&(guild_id, channel_id)) {
                     let still_current = match entry.keyring.read() {
                         Ok(keys) => keys.epoch() == epoch && keys.public_key() == public_key,
@@ -2730,7 +2732,7 @@ impl Daemon {
             hub.rtc_signal(guild_id, channel_id, &members, kind, now_ms())
         };
         match outcome {
-            Ok(outcome) => self.broadcast_outcome(outcome),
+            Ok(outcome) => self.broadcast_outcome(outcome).await,
             Err(error) => self.report(
                 ErrorClass::Operational,
                 Some(guild_id),
@@ -3042,7 +3044,7 @@ impl Daemon {
             hub.set_voice_state(guild_id, channel_id, &members, state, now_ms())
         };
         match outcome {
-            Ok(outcome) => self.broadcast_outcome(outcome),
+            Ok(outcome) => self.broadcast_outcome(outcome).await,
             Err(error) => self.report(
                 ErrorClass::Operational,
                 Some(guild_id),
@@ -4048,7 +4050,7 @@ impl Daemon {
                     )
                     .map_err(control_error)?
                 };
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 Ok(Reply::Unit)
             }
             Op::SetPresence { guild_id, status } => {
@@ -4064,7 +4066,7 @@ impl Daemon {
                     )
                     .map_err(control_error)?
                 };
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 Ok(Reply::Unit)
             }
             Op::ControlSnapshot {
@@ -4092,7 +4094,7 @@ impl Daemon {
                         .map_err(control_error)?
                 };
                 let snapshot = outcome.snapshot.clone();
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 Ok(Reply::Control(snapshot))
             }
             Op::ControlLeave {
@@ -4106,7 +4108,7 @@ impl Daemon {
                         .map_err(control_error)?
                 };
                 let snapshot = outcome.snapshot.clone();
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 Ok(Reply::Control(snapshot))
             }
             Op::VoiceJoin {
@@ -4115,64 +4117,22 @@ impl Daemon {
                 muted,
                 deafened,
                 push_to_talk,
-            } => {
-                if !self.is_voice_channel(guild_id, channel_id)? {
-                    return Err(IpcError::invalid("not a voice channel"));
-                }
-                let members = self.members(guild_id);
-                let local = self.client.author_id();
-                let (outcome, added) = {
-                    let mut hub = self.control.lock().await;
-                    // Only undo the control join below when this request
-                    // actually added the local member. A concurrent join that
-                    // lost the start_audio race must not tear down the call the
-                    // winning request just reported as joined.
-                    let added = voice_call(
-                        &hub.voice_snapshot(guild_id, channel_id, &members, now_ms()),
-                        channel_id,
-                    )
-                    .map(|call| !call.members.iter().any(|member| member.author == local))
-                    .unwrap_or(true);
-                    let outcome = hub
-                        .voice_join(
-                            guild_id,
-                            channel_id,
-                            &members,
-                            muted,
-                            deafened,
-                            push_to_talk,
-                            now_ms(),
-                        )
-                        .map_err(control_error)?;
-                    (outcome, added)
-                };
-                let snapshot = voice_call(&outcome.snapshot, channel_id);
-                self.broadcast_outcome(outcome);
-                // Create the call's keyring, publish its first epoch and start
-                // every per-call resource before any media can flow. The join
-                // forces a rotation, so the first published epoch is tied to
-                // the roster the join produced. A failure means the call would
-                // have no audio, so undo the control membership and return the
-                // reason rather than leaving a silent call behind.
-                if let Err(error) = self
-                    .start_call(guild_id, channel_id, muted, deafened, push_to_talk)
-                    .await
-                {
-                    if added {
-                        let members = self.members(guild_id);
-                        let rolled_back = {
-                            let mut hub = self.control.lock().await;
-                            hub.voice_leave(guild_id, channel_id, &members, now_ms())
-                        };
-                        if let Ok(outcome) = rolled_back {
-                            self.broadcast_outcome(outcome);
-                        }
-                    }
-                    return Err(IpcError::unsupported(format!(
-                        "the call would have no audio and was not joined: {error}"
-                    )));
-                }
-                Ok(Reply::Voice(snapshot))
+            } => self
+                .join_voice_call(guild_id, channel_id, muted, deafened, push_to_talk)
+                .await
+                .map(Reply::Voice),
+            Op::StartDmCall { guild_id } => {
+                let channel_id = self.ensure_dm_call_channel(guild_id)?;
+                let snapshot = self
+                    .join_voice_call(guild_id, channel_id, false, false, false)
+                    .await?
+                    .ok_or_else(|| {
+                        IpcError::unsupported("the direct call produced no snapshot".to_string())
+                    })?;
+                Ok(Reply::DmCall {
+                    channel_id,
+                    snapshot,
+                })
             }
             Op::VoiceLeave {
                 guild_id,
@@ -4188,7 +4148,7 @@ impl Daemon {
                         .map_err(control_error)?
                 };
                 let snapshot = voice_call(&outcome.snapshot, channel_id);
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 self.stop_call(guild_id, channel_id).await;
                 Ok(Reply::Voice(snapshot))
             }
@@ -4220,7 +4180,7 @@ impl Daemon {
                         .map_err(control_error)?
                 };
                 let snapshot = voice_call(&outcome.snapshot, channel_id);
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 self.set_audio_state(guild_id, channel_id, muted, deafened, push_to_talk)
                     .await;
                 Ok(Reply::Voice(snapshot))
@@ -4503,6 +4463,103 @@ impl Daemon {
     /// Whether `channel_id` is a voice channel in this guild. Voice ops refuse
     /// a text channel rather than creating a control session that can never
     /// carry audio.
+    /// Find or create the one-to-one call channel in a direct-message guild.
+    ///
+    /// Direct guilds start with only a text channel, so the first call creates
+    /// a `call` voice channel on the shared log. Later calls on either side
+    /// find the same one, which is what makes both peers join one session.
+    fn ensure_dm_call_channel(&self, guild_id: GuildId) -> Result<ChannelId, IpcError> {
+        let views = self.client.list_channel_views(guild_id).map_err(to_ipc)?;
+        if let Some(view) = views
+            .iter()
+            .filter(|view| view.kind == ChannelKind::Voice && view.name == "call")
+            // Two peers can press call at the same time and create a channel
+            // each. Picking the lowest id is the same choice on both sides, so
+            // once the logs converge later joins use one channel instead of
+            // splitting by list order.
+            .min_by_key(|view| view.id)
+        {
+            return Ok(view.id);
+        }
+        Ok(self
+            .client
+            .create_channel_in(guild_id, "call", ChannelKind::Voice, None)
+            .map_err(to_ipc)?
+            .id)
+    }
+
+    /// Join one voice channel and start its media resources.
+    ///
+    /// Shared by [`Op::VoiceJoin`] and [`Op::StartDmCall`], so a direct call
+    /// takes exactly the same control, keyring, election and audio path as a
+    /// commune call.
+    async fn join_voice_call(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    ) -> Result<Option<VoiceSnapshot>, IpcError> {
+        if !self.is_voice_channel(guild_id, channel_id)? {
+            return Err(IpcError::invalid("not a voice channel"));
+        }
+        let members = self.members(guild_id);
+        let local = self.client.author_id();
+        let (outcome, added) = {
+            let mut hub = self.control.lock().await;
+            // Only undo the control join below when this request actually
+            // added the local member. A concurrent join that lost the
+            // start_audio race must not tear down the call the winning request
+            // just reported as joined.
+            let added = voice_call(
+                &hub.voice_snapshot(guild_id, channel_id, &members, now_ms()),
+                channel_id,
+            )
+            .map(|call| !call.members.iter().any(|member| member.author == local))
+            .unwrap_or(true);
+            let outcome = hub
+                .voice_join(
+                    guild_id,
+                    channel_id,
+                    &members,
+                    muted,
+                    deafened,
+                    push_to_talk,
+                    now_ms(),
+                )
+                .map_err(control_error)?;
+            (outcome, added)
+        };
+        let snapshot = voice_call(&outcome.snapshot, channel_id);
+        self.broadcast_outcome(outcome).await;
+        // Create the call's keyring, publish its first epoch and start every
+        // per-call resource before any media can flow. The join forces a
+        // rotation, so the first published epoch is tied to the roster the join
+        // produced. A failure means the call would have no audio, so undo the
+        // control membership and return the reason rather than leaving a silent
+        // call behind.
+        if let Err(error) = self
+            .start_call(guild_id, channel_id, muted, deafened, push_to_talk)
+            .await
+        {
+            if added {
+                let members = self.members(guild_id);
+                let rolled_back = {
+                    let mut hub = self.control.lock().await;
+                    hub.voice_leave(guild_id, channel_id, &members, now_ms())
+                };
+                if let Ok(outcome) = rolled_back {
+                    self.broadcast_outcome(outcome).await;
+                }
+            }
+            return Err(IpcError::unsupported(format!(
+                "the call would have no audio and was not joined: {error}"
+            )));
+        }
+        Ok(snapshot)
+    }
+
     fn is_voice_channel(&self, guild_id: GuildId, channel_id: ChannelId) -> Result<bool, IpcError> {
         Ok(self
             .client
@@ -4881,7 +4938,7 @@ impl Daemon {
             hub.reannounce_voice_join(guild_id, channel_id, &members, now_ms())
         };
         match outcome {
-            Ok(Some(outcome)) => self.broadcast_outcome(outcome),
+            Ok(Some(outcome)) => self.broadcast_outcome(outcome).await,
             Ok(None) => return,
             Err(error) => {
                 self.report(
@@ -4908,7 +4965,7 @@ impl Daemon {
             hub.voice_sync_request(guild_id, channel_id, &members, now_ms())
         };
         match outcome {
-            Ok(outcome) => self.broadcast_outcome(outcome),
+            Ok(outcome) => self.broadcast_outcome(outcome).await,
             Err(error) => self.report(
                 ErrorClass::Operational,
                 Some(guild_id),
@@ -4956,7 +5013,7 @@ impl Daemon {
         };
         match outcome {
             Ok(outcome) => {
-                self.broadcast_outcome(outcome);
+                self.broadcast_outcome(outcome).await;
                 // The hub verified the frame, so an RTC signal is authentic
                 // and may be handed to the media transport. A media key is
                 // installed before the roster reconcile so the new epoch is
@@ -5145,8 +5202,21 @@ impl Daemon {
         }
     }
 
-    fn broadcast_outcome(&self, outcome: HubOutcome) {
+    async fn broadcast_outcome(&self, outcome: HubOutcome) {
         for event in outcome.events {
+            // A peer that just joined cannot decode video until a keyframe
+            // arrives. Ask the local capture services for one now instead of
+            // waiting up to a whole interval.
+            if let DaemonEvent::Voice {
+                guild_id,
+                channel_id,
+                change,
+                ..
+            } = &event
+                && matches!(change, VoiceChange::Joined(_))
+            {
+                self.request_video_keyframe(*guild_id, *channel_id).await;
+            }
             self.emit(event);
         }
         for frame in outcome.outgoing {
@@ -5164,6 +5234,14 @@ impl Daemon {
                     format!("could not send control frame: {error}"),
                 );
             }
+        }
+    }
+
+    /// Ask every local video service on this call to key its next frame.
+    async fn request_video_keyframe(&self, guild_id: GuildId, channel_id: ChannelId) {
+        let video = self.video.lock().await;
+        if let Some(call) = video.get(&(guild_id, channel_id)) {
+            call.handle.request_keyframe();
         }
     }
 }

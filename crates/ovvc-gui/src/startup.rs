@@ -158,6 +158,8 @@ pub struct Startup {
     unread_seen: HashSet<GuildId>,
     dm_unread_logged: bool,
     /// Set by the settings stage; kept so a retry can re-evaluate plugins.
+    /// The last channel count the window reported, used by the details header.
+    channel_count: usize,
     settings_ready: bool,
 }
 
@@ -189,6 +191,7 @@ impl Startup {
             dm_unread: HashSet::new(),
             unread_seen: HashSet::new(),
             dm_unread_logged: false,
+            channel_count: 0,
             settings_ready: true,
         };
         startup.log_ok("settings", "loaded profile, theme, audio and network");
@@ -236,6 +239,11 @@ impl Startup {
 
     pub fn details_open(&self) -> bool {
         self.details
+    }
+
+    /// The last channel count the window reported.
+    pub fn channel_count(&self) -> usize {
+        self.channel_count
     }
 
     pub fn set_details(&mut self, open: bool) {
@@ -464,6 +472,7 @@ impl Startup {
     /// Advance the gate from the window snapshot. This runs after the bridge
     /// messages have been applied, so the reply flags and the view agree.
     pub fn tick(&mut self, progress: Progress, now: Instant) {
+        self.channel_count = progress.channel_count;
         if self.failure.is_some() || self.offline || self.gate_ready() {
             return;
         }

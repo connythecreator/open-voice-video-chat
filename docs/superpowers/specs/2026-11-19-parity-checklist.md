@@ -243,3 +243,38 @@ open conversation and moved the top-bar find field to the design's compact
 right-hand position. The avatar style is still the existing identicon; the
 design frames show letter initials, so that cross-cutting choice is left for
 the user to direct.
+
+## Update, 2026-12-02
+
+The deferred direct-message items are implemented on `feat/nat-and-dm-tasks`:
+
+- The DM page is the primary surface in the main window. `[o] window` moves the
+  same drawing into a second viewport; closing it returns to the page. A
+  profile `[ message ]` opens the page without switching the commune.
+- DM search has its own query, hits and transcript jump, kept apart from the
+  commune search.
+- A one-to-one call starts from the page (`[call]`), finds or creates the `call`
+  voice channel in the direct guild, and joins through the same path as
+  `VoiceJoin`. The page shows its own call bar, roster and media counters.
+- A real two-daemon test proves both members land in the same channel with a
+  live audio service.
+
+The avatar default is the identicon, as the user directed; uploaded images
+replace it per member. That closes the earlier "letter initials vs identicon"
+question in favour of the identicon.
+
+Still deferred, not blocking:
+
+- The remaining per-frame geometry and typography differences listed above.
+- The real DM viewport capture on this compositor; the page, window, search and
+  call bar are render-tested and the call has a real two-daemon test.
+
+The startup copy was checked against the live OpenPencil document on
+2026-12-02 and aligned: the current-action line names the selected channel
+(`syncing commune #general`) and appends the channel count only in the details
+frame, and a stage that never ran because an earlier one failed reads
+`not started` rather than `waiting`.
+
+The DM call control is gated on the new `dm-call` daemon capability, and an
+incoming direct call sets the conversation's call bar and raises a one-time
+notice even when the page is closed.

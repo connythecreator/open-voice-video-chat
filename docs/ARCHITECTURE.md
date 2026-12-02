@@ -60,7 +60,7 @@ can each be replaced without dragging the others along.
 | `ovvc-audio` | Opus 48 kHz mono, device backends, the mesh audio engine, the star hub mixer and the call service |
 | `ovvc-rtc` | WebRTC audio transport, SDP/ICE signalling values and per-peer RTP sample handling |
 | `ovvc-control` | Signed ephemeral control plane: roster, presence, typing, voice signalling, RTC signalling and the media election |
-| `ovvc-net` | libp2p transport, sync protocol, mDNS, Kademlia, relay/DCUtR, UPnP and NAT-PMP |
+| `ovvc-net` | libp2p transport, sync protocol, mDNS, Kademlia, relay/DCUtR, and port mapping through `ovvc-nat` |
 | `ovvc-client` | Frontend facade composing `ovvc-core`, `ovvc-store` and `ovvc-net` |
 | `ovvc-ipc` | Local daemon/client protocol and its Unix socket transport |
 | `ovvc-remote` | Daemon-attached facade shared by the three frontends |
@@ -114,7 +114,8 @@ through `ovvc-client`.
 `ovvc-net` builds one libp2p node per connected commune. The node uses TCP with
 Noise encryption and Yamux multiplexing, a request-response behaviour for the
 sync protocol, mDNS for local discovery, Kademlia for wider discovery, relay
-and DCUtR for NAT traversal, and UPnP and NAT-PMP for port mapping.
+and DCUtR for NAT traversal, and `ovvc-nat` for explicit port mapping over
+UPnP, PCP and NAT-PMP.
 
 Connections are deliberately conservative. Every dial is pinned to an expected
 peer id, a connected or dialling peer is never dialled again, addresses are

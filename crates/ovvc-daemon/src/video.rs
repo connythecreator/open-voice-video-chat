@@ -63,6 +63,7 @@ pub struct VideoEventEnvelope {
 /// Stops a running capture thread from another thread.
 pub struct VideoHandle {
     stop: Arc<AtomicBool>,
+    keyframe: Arc<AtomicBool>,
     stopper: Arc<Mutex<Option<ScreenStopper>>>,
 }
 
@@ -75,6 +76,14 @@ impl VideoHandle {
             stopper.stop();
         }
     }
+
+    /// Ask the capture thread to key its next frame.
+    ///
+    /// A peer that just joined cannot decode until a keyframe arrives, so the
+    /// daemon requests one instead of waiting for the interval.
+    pub fn request_keyframe(&self) {
+        self.keyframe.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Spawn the capture thread. The source opens inside the thread, so a portal
@@ -84,15 +93,17 @@ pub fn spawn(
     events: tokio::sync::mpsc::Sender<VideoEventEnvelope>,
 ) -> Result<(VideoHandle, JoinHandle<()>), String> {
     let stop = Arc::new(AtomicBool::new(false));
+    let keyframe = Arc::new(AtomicBool::new(false));
     let stopper = Arc::new(Mutex::new(None));
     let handle = VideoHandle {
         stop: stop.clone(),
+        keyframe: keyframe.clone(),
         stopper: stopper.clone(),
     };
     let thread = thread::Builder::new()
         .name("ovvc-video-service".to_string())
         .spawn(move || {
-            let result = run(&config, &events, &stop, &stopper);
+            let result = run(&config, &events, &stop, &keyframe, &stopper);
             if let Err(error) = &result {
                 let _ = send(&events, &config, VideoServiceEvent::Error(error.clone()));
             }
@@ -106,6 +117,7 @@ fn run(
     config: &VideoServiceConfig,
     events: &tokio::sync::mpsc::Sender<VideoEventEnvelope>,
     stop: &AtomicBool,
+    keyframe: &AtomicBool,
     stopper_slot: &Mutex<Option<ScreenStopper>>,
 ) -> Result<(), String> {
     let (source, stopper) = open_source(config)?;
@@ -136,6 +148,9 @@ fn run(
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        if keyframe.swap(false, Ordering::Relaxed) {
+            pipeline.force_keyframe();
         }
         match pipeline.next_packet() {
             Ok(Some(packet)) => {

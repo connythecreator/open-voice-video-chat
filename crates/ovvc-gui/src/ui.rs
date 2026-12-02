@@ -212,6 +212,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             return;
         }
     }
+    // The direct-message page owns the main window when it is open and not
+    // detached. Drawing the commune chrome behind it would give the transcript
+    // two homes and leave a second [dms] entry on screen.
+    if state.dm.open && !state.dm.detached {
+        close_underlying_dialogs(state);
+        crate::dm_window::draw(ui, state, actions);
+        return;
+    }
     draw_top_bar(ui, state, actions, &t);
     draw_alerts(ui, state, &t);
     draw_guild_tabs(ui, state, actions, &t);
@@ -1622,7 +1630,7 @@ fn preview_texture(
     preview.texture.clone()
 }
 
-fn draw_call_stage(
+pub(crate) fn draw_call_stage(
     ui: &mut egui::Ui,
     state: &mut AppState,
     snapshot: Option<&VoiceSnapshot>,

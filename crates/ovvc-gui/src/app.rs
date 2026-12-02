@@ -367,9 +367,28 @@ impl App {
         });
     }
 
-    /// Draw the separate direct-message window, if it is open.
+    /// Choose one file from the desktop's native picker.
+    ///
+    /// Unit tests build this crate with `cfg(test)`, and the fuzz harness runs
+    /// in-process: a real dialog would block the whole suite on a window no
+    /// one can answer. Tests exercise the action, not the OS picker.
+    #[cfg(not(test))]
+    fn pick_file(&self, images_only: bool) -> Option<PathBuf> {
+        let mut dialog = rfd::FileDialog::new();
+        if images_only {
+            dialog = dialog.add_filter("images", &["png", "jpg", "jpeg", "webp"]);
+        }
+        dialog.pick_file()
+    }
+
+    #[cfg(test)]
+    fn pick_file(&self, _images_only: bool) -> Option<PathBuf> {
+        None
+    }
+
+    /// Draw the separate direct-message window, if it is detached.
     fn draw_dm_window(&mut self, ui: &mut egui::Ui) {
-        if !self.state.dm.open || !self.startup_transitioned {
+        if !self.state.dm.open || !self.state.dm.detached || !self.startup_transitioned {
             return;
         }
         let viewport_id = egui::ViewportId::from_hash_of("ovvc-dm");
@@ -384,7 +403,7 @@ impl App {
                 .show_viewport_immediate(viewport_id, builder, |ui, _class| {
                     crate::dm_window::draw(ui, state, &mut actions);
                     if ui.ctx().input(|input| input.viewport().close_requested()) {
-                        actions.push(Action::CloseDmWindow);
+                        actions.push(Action::ReattachDmWindow);
                     }
                 });
         }
@@ -826,6 +845,84 @@ impl App {
                     RequestTag::DmUnread(guild_id),
                 );
             }
+        }
+
+        // A profile message or a reopened conversation selects the page but
+        // cannot send a request from the reply path, so the frame does it.
+        if self.state.dm.open
+            && self.state.dm.channel_requested
+            && let Some(guild_id) = self.state.dm.selected
+        {
+            self.state.dm.channel_requested = false;
+            self.bridge.send(
+                Op::ChannelTree { guild_id },
+                RequestTag::ChannelTree(guild_id),
+            );
+        }
+
+        // A direct call starts or rejoins from the page; the reply cannot send
+        // its follow-up reads, so the frame asks for control, voice and audio.
+        if self.state.dm.call_refresh
+            && let (Some(guild_id), Some(channel_id)) =
+                (self.state.dm.selected, self.state.dm.call_channel)
+        {
+            self.state.dm.call_refresh = false;
+            let session_id = SessionId::for_guild(guild_id);
+            let display_name = self
+                .state
+                .identity
+                .map(|author| self.state.display_name(author))
+                .unwrap_or_else(|| "Member".to_string());
+            self.bridge.send(
+                Op::ControlJoin {
+                    guild_id,
+                    session_id,
+                    display_name,
+                },
+                RequestTag::DmControl {
+                    guild_id,
+                    session_id,
+                },
+            );
+            self.bridge.send(
+                Op::VoiceSnapshot {
+                    guild_id,
+                    channel_id,
+                },
+                RequestTag::DmVoice {
+                    guild_id,
+                    channel_id,
+                },
+            );
+            self.bridge.send(
+                Op::VoiceAudio {
+                    guild_id,
+                    channel_id,
+                },
+                RequestTag::DmVoiceAudio {
+                    guild_id,
+                    channel_id,
+                },
+            );
+            // `StartDmCall` joins with the daemon's default flags. Re-publish
+            // the local mute, deafen and PTT choices so a muted member does
+            // not appear (or record) as unmuted in the direct call.
+            self.bridge.send(
+                Op::SetVoiceState {
+                    guild_id,
+                    channel_id,
+                    muted: self.state.voice.muted,
+                    deafened: self.state.voice.deafened,
+                    push_to_talk: self.state.voice.push_to_talk,
+                    speaking: false,
+                    video: false,
+                    screen_share: false,
+                },
+                RequestTag::DmVoiceState {
+                    guild_id,
+                    channel_id,
+                },
+            );
         }
 
         // The DM window has its own transcript. Once its channel tree names a
@@ -1675,6 +1772,23 @@ impl App {
                     );
                     self.state.voice.clear_call();
                 }
+                // A direct call is a call too; only one audio service runs.
+                if let (Some(dm_guild), Some(dm_channel)) =
+                    (self.state.dm.selected, self.state.dm.call_channel)
+                {
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: dm_guild,
+                            channel_id: dm_channel,
+                        },
+                        RequestTag::DmVoiceLeave {
+                            guild_id: dm_guild,
+                            channel_id: dm_channel,
+                        },
+                    );
+                    self.state.dm.call_voice = None;
+                    self.state.dm.call_channel = None;
+                }
                 self.state.voice.muted = muted;
                 self.state.voice.deafened = deafened;
                 self.state.voice.push_to_talk = push_to_talk;
@@ -1822,15 +1936,12 @@ impl App {
                 }
             }
             Action::PickAttachment => {
-                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                if let Some(path) = self.pick_file(false) {
                     self.handle_action(Action::StageAttachment { path });
                 }
             }
             Action::PickAvatar => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("images", &["png", "jpg", "jpeg", "webp"])
-                    .pick_file()
-                {
+                if let Some(path) = self.pick_file(true) {
                     self.handle_action(Action::SetAvatar { path });
                 }
             }
@@ -1934,12 +2045,168 @@ impl App {
                 self.bridge
                     .send(Op::ListDirectMessages, RequestTag::DmConversations);
             }
+            Action::DetachDmWindow => self.state.dm.detach(),
+            Action::ReattachDmWindow => self.state.dm.reattach(),
             Action::CloseDmWindow => self.state.dm.close_window(),
             Action::SelectDm { guild_id } => {
+                // Switching conversation while in a direct call would hide the
+                // leave control while the daemon kept the call running.
+                if let (Some(previous), Some(channel_id)) =
+                    (self.state.dm.selected, self.state.dm.call_channel)
+                    && previous != guild_id
+                {
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: previous,
+                            channel_id,
+                        },
+                        RequestTag::DmVoiceLeave {
+                            guild_id: previous,
+                            channel_id,
+                        },
+                    );
+                }
                 self.state.dm.select(guild_id);
                 self.bridge.send(
                     Op::ChannelTree { guild_id },
                     RequestTag::ChannelTree(guild_id),
+                );
+            }
+            Action::ToggleDmSearch => self.state.dm.search_open = !self.state.dm.search_open,
+            Action::SearchDm { guild_id, query } => {
+                self.state.dm.searching = true;
+                self.state.dm.searched_query = Some(query.clone());
+                self.bridge.send(
+                    Op::Search {
+                        guild_id,
+                        query,
+                        limit: 50,
+                    },
+                    RequestTag::DmSearch { guild_id },
+                );
+            }
+            Action::OpenDmSearchHit { event_id } => {
+                let Some(channel_id) = self
+                    .state
+                    .dm
+                    .search_hits
+                    .iter()
+                    .find(|hit| hit.event.id().ok() == Some(event_id))
+                    .map(|hit| hit.channel_id)
+                else {
+                    return;
+                };
+                self.state.dm.search_open = false;
+                self.state.dm.jump_to = Some(event_id);
+                if self.state.dm.channel != Some(channel_id) {
+                    self.state.dm.channel = Some(channel_id);
+                    self.state.dm.loaded_channel = None;
+                    self.state.dm.history_loading = false;
+                }
+            }
+            Action::StartDmCall { guild_id } => {
+                // Only one call at a time: hang up a commune call first.
+                if let (Some(previous_guild), Some(previous_channel)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous_channel,
+                        },
+                        RequestTag::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous_channel,
+                        },
+                    );
+                    self.state.voice.clear_call();
+                }
+                self.state.dm.call_error = None;
+                self.bridge.send(
+                    Op::StartDmCall { guild_id },
+                    RequestTag::DmCall { guild_id },
+                );
+            }
+            Action::DmVoiceJoin {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+            } => {
+                // Only one call at a time: hang up a commune call first.
+                if let (Some(previous_guild), Some(previous_channel)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.bridge.send(
+                        Op::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous_channel,
+                        },
+                        RequestTag::VoiceLeave {
+                            guild_id: previous_guild,
+                            channel_id: previous_channel,
+                        },
+                    );
+                    self.state.voice.clear_call();
+                }
+                self.state.voice.muted = muted;
+                self.state.voice.deafened = deafened;
+                self.state.voice.push_to_talk = push_to_talk;
+                self.bridge.send(
+                    Op::VoiceJoin {
+                        guild_id,
+                        channel_id,
+                        muted,
+                        deafened,
+                        push_to_talk,
+                    },
+                    RequestTag::DmVoiceJoin {
+                        guild_id,
+                        channel_id,
+                    },
+                );
+            }
+            Action::DmVoiceLeave {
+                guild_id,
+                channel_id,
+            } => {
+                self.bridge.send(
+                    Op::VoiceLeave {
+                        guild_id,
+                        channel_id,
+                    },
+                    RequestTag::DmVoiceLeave {
+                        guild_id,
+                        channel_id,
+                    },
+                );
+            }
+            Action::DmSetVoiceState {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+            } => {
+                self.state.voice.muted = muted;
+                self.state.voice.deafened = deafened;
+                self.state.voice.push_to_talk = push_to_talk;
+                self.bridge.send(
+                    Op::SetVoiceState {
+                        guild_id,
+                        channel_id,
+                        muted,
+                        deafened,
+                        push_to_talk,
+                        speaking: false,
+                        video: false,
+                        screen_share: false,
+                    },
+                    RequestTag::DmVoiceState {
+                        guild_id,
+                        channel_id,
+                    },
                 );
             }
             Action::OpenDmConversation { peer } => {
