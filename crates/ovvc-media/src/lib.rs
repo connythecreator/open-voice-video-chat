@@ -23,6 +23,7 @@ pub mod level;
 pub mod loopback;
 pub mod packet;
 pub mod pipeline;
+pub mod rtp;
 pub mod video;
 
 pub use call::{
