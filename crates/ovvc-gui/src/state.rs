@@ -1760,6 +1760,11 @@ impl AppState {
             .any(|conversation| conversation.guild.id == guild_id)
     }
 
+    /// Whether the connected daemon advertised `capability` at the handshake.
+    pub fn supports_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|item| item == capability)
+    }
+
     /// The direct conversation currently selected, if it is one.
     pub fn selected_dm(&self) -> Option<&DirectConversation> {
         let guild_id = self.selected_guild?;
@@ -2859,6 +2864,36 @@ impl AppState {
                 snapshot,
                 ..
             } => {
+                // An incoming direct call should reach the page even when the
+                // conversation is not the one on screen. The first snapshot
+                // for a new channel is the prompt; later updates are silent.
+                let is_direct = self.is_direct_guild(guild_id)
+                    || self
+                        .dm
+                        .conversations
+                        .iter()
+                        .any(|conversation| conversation.guild.id == guild_id);
+                if let Some(snapshot) = &snapshot
+                    && is_direct
+                    && self.dm.call_channel != Some(channel_id)
+                    && snapshot
+                        .members
+                        .iter()
+                        .any(|member| Some(member.author) != self.identity)
+                {
+                    self.dm.call_channel = Some(channel_id);
+                    self.dm.call_voice = Some(snapshot.clone());
+                    if !(self.dm.open && self.dm.selected == Some(guild_id)) {
+                        let who = snapshot
+                            .members
+                            .iter()
+                            .find(|member| Some(member.author) != self.identity)
+                            .map(|member| self.display_name(member.author));
+                        if let Some(who) = who {
+                            self.notice = Some(format!("{who} started a call"));
+                        }
+                    }
+                }
                 // A direct call has its own state; the commune panel must not
                 // claim it and the direct page must see its own updates.
                 if self.dm.open
@@ -5467,6 +5502,59 @@ mod tests {
             Some(20)
         );
         assert!(state.voice.audio.is_none());
+    }
+
+    #[test]
+    fn an_incoming_direct_call_sets_the_bar_and_notifies_once() {
+        let dm_guild = GuildId([2; 32]);
+        let channel = ChannelId([4; 16]);
+        let peer = Identity::from_seed([9u8; 32]).author_id();
+        let mut state = AppState::new();
+        state.dm.conversations.push(DirectConversation {
+            guild: GuildMeta {
+                id: dm_guild,
+                name: "ada, conleth".to_string(),
+                founder: peer,
+                created_at: 0,
+            },
+            peer: MemberInfo {
+                guild_id: dm_guild,
+                author: peer,
+                display_name: "Ada".to_string(),
+                joined_at: 0,
+            },
+        });
+        let snapshot = voice_call(channel, peer, VoiceMemberState::default());
+
+        state.apply_event(DaemonEvent::Voice {
+            guild_id: dm_guild,
+            channel_id: channel,
+            change: ovvc_control::VoiceChange::Joined(peer),
+            snapshot: Some(snapshot.clone()),
+        });
+
+        assert_eq!(state.dm.call_channel, Some(channel));
+        assert!(state.dm.call_voice.is_some());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("started a call")),
+            "the incoming call was not announced: {:?}",
+            state.notice
+        );
+
+        state.notice = None;
+        state.apply_event(DaemonEvent::Voice {
+            guild_id: dm_guild,
+            channel_id: channel,
+            change: ovvc_control::VoiceChange::Updated(peer),
+            snapshot: Some(snapshot),
+        });
+        assert!(
+            state.notice.is_none(),
+            "a repeated snapshot must not announce the same call again"
+        );
     }
 
     #[test]

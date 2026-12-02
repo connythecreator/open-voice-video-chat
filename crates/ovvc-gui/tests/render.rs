@@ -2856,9 +2856,23 @@ fn dm_voice_snapshot(channel: ChannelId, author: Identity) -> VoiceSnapshot {
 }
 
 #[test]
-fn the_dm_page_offers_a_call_and_shows_the_bar_only_with_a_call() {
-    // No call at all: the page offers to start one.
+fn the_dm_page_hides_the_call_control_without_the_capability() {
     let mut harness = harness_with(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        !texts.iter().any(|text| text.contains("[call]")),
+        "a daemon without dm-call must not show the control: {texts:?}"
+    );
+}
+
+#[test]
+fn the_dm_page_offers_a_call_and_shows_the_bar_only_with_a_call() {
+    // No call at all: the page offers to start one, but only when the daemon
+    // advertised the capability.
+    let mut state = dm_window_state();
+    state.capabilities = vec![ovvc_ipc::CAP_DM_CALL.to_string()];
+    let mut harness = harness_with(state, [1180.0, 760.0]);
     harness.run();
     let texts = visible_texts(&harness);
     assert!(

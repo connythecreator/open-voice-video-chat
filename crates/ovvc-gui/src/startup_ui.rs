@@ -261,7 +261,16 @@ fn stage_row(stage: Stage, startup: &Startup) -> (&'static str, String, StageTon
     match startup.stage(stage) {
         StageState::Done(status) => ("[x]", status.clone(), StageTone::Done),
         StageState::Active => ("[>]", "syncing".to_string(), StageTone::Active),
-        StageState::Pending => ("[ ]", "waiting".to_string(), StageTone::Pending),
+        StageState::Pending => {
+            // A stage that never ran because an earlier one failed is not
+            // "waiting"; the design names it "not started".
+            let status = if startup.failure().is_some() {
+                "not started"
+            } else {
+                "waiting"
+            };
+            ("[ ]", status.to_string(), StageTone::Pending)
+        }
         StageState::Failed(reason) => ("[!]", reason.clone(), StageTone::Failed),
     }
 }
@@ -440,13 +449,25 @@ fn current_action(startup: &Startup, state: &AppState) -> String {
     }
     match startup.stage(Stage::Commune) {
         StageState::Active => {
-            if let Some(guild) = state
+            let channel = state
+                .selected_channel
+                .and_then(|id| state.channels.iter().find(|channel| channel.id == id));
+            let base = if let Some(channel) = channel {
+                format!("syncing commune #{}", channel.name)
+            } else if let Some(guild) = state
                 .selected_guild
                 .and_then(|id| state.guilds.iter().find(|guild| guild.id == id))
             {
                 format!("syncing commune {}", guild.name)
             } else {
                 "attaching to the daemon".to_string()
+            };
+            // The expanded frame names the channel count; the compact frame
+            // leaves it out, matching the design.
+            if startup.details_open() && startup.channel_count() > 0 {
+                format!("{base}, {} channels", startup.channel_count())
+            } else {
+                base
             }
         }
         StageState::Done(_) => "syncing direct messages".to_string(),
@@ -467,6 +488,7 @@ fn failure_title(failure: &Failure) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::startup::{Plugins, Progress, TIMEOUT};
 
     #[test]
     fn the_log_pane_fits_between_the_stage_rule_and_the_footer() {
@@ -490,5 +512,55 @@ mod tests {
     fn the_failure_stages_sit_below_the_failure_header() {
         assert!(stage_top(Phase::Failure) > 102.0);
         assert!(stage_top(Phase::Failure) > stage_top(Phase::Loading));
+    }
+
+    #[test]
+    fn the_current_action_names_the_channel_and_count_when_details_are_open() {
+        use ovvc_core::{ChannelId, ChannelKind, ChannelView, GuildId, Identity};
+
+        let now = Instant::now();
+        let mut startup = Startup::new(Plugins { allowed: 0 }, now);
+        let guild_id = GuildId([1; 32]);
+        let channel_id = ChannelId([2; 16]);
+        let mut state = AppState::new();
+        state.channels = vec![ChannelView {
+            id: channel_id,
+            guild_id,
+            name: "general".to_string(),
+            created_by: Identity::from_seed([7; 32]).author_id(),
+            created_at: 0,
+            kind: ChannelKind::Text,
+            parent: None,
+        }];
+        state.selected_channel = Some(channel_id);
+        startup.tick(
+            Progress {
+                channel_count: 3,
+                ..Progress::default()
+            },
+            now,
+        );
+
+        assert_eq!(current_action(&startup, &state), "syncing commune #general");
+        startup.set_details(true);
+        assert_eq!(
+            current_action(&startup, &state),
+            "syncing commune #general, 3 channels"
+        );
+    }
+
+    #[test]
+    fn a_failure_marks_later_stages_not_started() {
+        let now = Instant::now();
+        let mut startup = Startup::new(Plugins { allowed: 0 }, now);
+        startup.tick(Progress::default(), now + TIMEOUT);
+        assert!(startup.failure().is_some());
+        let (marker, status, _) = stage_row(Stage::Dms, &startup);
+        assert_eq!(marker, "[ ]");
+        assert_eq!(status, "not started");
+
+        let fresh = Startup::new(Plugins { allowed: 0 }, now);
+        let (_, status, _) = stage_row(Stage::Dms, &fresh);
+        assert_eq!(status, "waiting");
     }
 }

@@ -171,6 +171,11 @@ pub const CAP_PRESENCE: &str = "presence";
 pub const CAP_TYPING: &str = "typing";
 /// Direct conversations.
 pub const CAP_DM: &str = "dm";
+/// A one-to-one call can be started from the direct-message page.
+///
+/// A frontend checks this before sending [`Op::StartDmCall`], so an older
+/// daemon is never asked for an op it cannot decode.
+pub const CAP_DM_CALL: &str = "dm-call";
 /// Attachment upload, fetch and caching.
 pub const CAP_ATTACHMENTS: &str = "attachments";
 /// Notification settings and notification events.
@@ -204,6 +209,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_PRESENCE,
     CAP_TYPING,
     CAP_DM,
+    CAP_DM_CALL,
     CAP_ATTACHMENTS,
     CAP_NOTIFICATIONS,
     CAP_POLICY,
@@ -225,6 +231,7 @@ pub const CLIENT_CAPABILITIES: &[&str] = &[
     CAP_PRESENCE,
     CAP_TYPING,
     CAP_DM,
+    CAP_DM_CALL,
     CAP_ATTACHMENTS,
     CAP_NOTIFICATIONS,
     CAP_POLICY,

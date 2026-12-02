@@ -65,6 +65,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             }
             if selected.is_some()
                 && state.dm.call_channel.is_none()
+                && state.supports_capability(ovvc_ipc::CAP_DM_CALL)
                 && ui
                     .add(egui::Button::new(
                         egui::RichText::new("[call]").size(11.0).color(t.muted),

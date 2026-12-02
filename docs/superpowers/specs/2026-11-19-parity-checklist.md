@@ -265,10 +265,16 @@ question in favour of the identicon.
 
 Still deferred, not blocking:
 
-- The exact startup stage status copy for states the current fixtures do not
-  reach. The OpenPencil desktop app was not running in this session, so the
-  live design source could not be compared; the existing copy is unchanged
-  rather than guessed.
 - The remaining per-frame geometry and typography differences listed above.
 - The real DM viewport capture on this compositor; the page, window, search and
   call bar are render-tested and the call has a real two-daemon test.
+
+The startup copy was checked against the live OpenPencil document on
+2026-12-02 and aligned: the current-action line names the selected channel
+(`syncing commune #general`) and appends the channel count only in the details
+frame, and a stage that never ran because an earlier one failed reads
+`not started` rather than `waiting`.
+
+The DM call control is gated on the new `dm-call` daemon capability, and an
+incoming direct call sets the conversation's call bar and raises a one-time
+notice even when the page is closed.

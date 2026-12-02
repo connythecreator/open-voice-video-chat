@@ -18,7 +18,7 @@ thiserror.workspace = true
 time.workspace = true
 toml.workspace = true
 tokio.workspace = true
-clap.workspace = true
+clap = { workspace = true, optional = true }
 # The pure-Rust Opus implementation. There is no C dependency, so the build
 # needs neither CMake, pkg-config nor the system libopus.
 opus-pure = "0.2.3"
@@ -39,6 +39,10 @@ libc.workspace = true
 # `--features pipewire` after staging the headers with
 # `source scripts/audio-dev-env.sh`.
 pipewire = ["dep:pipewire"]
+# The diagnostic probe is not a shipped binary. Its bin and tests need this
+# feature so `cargo build --release` and the default test run do not emit or
+# run it.
+probe = ["dep:clap"]
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -46,3 +50,12 @@ tempfile.workspace = true
 [[bin]]
 name = "ovvc-audio-probe"
 path = "src/bin/ovvc-audio-probe.rs"
+required-features = ["probe"]
+
+[[test]]
+name = "null_backend"
+required-features = ["probe"]
+
+[[test]]
+name = "pipewire_smoke"
+required-features = ["probe", "pipewire"]

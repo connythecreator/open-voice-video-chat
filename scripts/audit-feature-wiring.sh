@@ -74,7 +74,7 @@ step "lean daemon build"
 if cargo check -p ovvc-daemon --no-default-features; then ok "lean daemon"; else bad "lean daemon"; fi
 
 step "audio probe, null backend"
-if cargo run -q -p ovvc-audio --bin ovvc-audio-probe -- --backend null --seconds 1; then
+if cargo run -q -p ovvc-audio --features probe --bin ovvc-audio-probe -- --backend null --seconds 1; then
     ok "null audio probe"
 else
     bad "null audio probe"
@@ -109,7 +109,7 @@ if command -v pw-cli >/dev/null 2>&1; then
     else
         bad "daemon pipewire feature build"
     fi
-    if cargo run -q -p ovvc-audio --features pipewire --bin ovvc-audio-probe -- \
+    if cargo run -q -p ovvc-audio --features pipewire,probe --bin ovvc-audio-probe -- \
         --backend pipewire --seconds 1 --play
     then
         ok "live PipeWire probe"
