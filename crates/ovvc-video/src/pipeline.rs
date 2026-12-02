@@ -126,6 +126,8 @@ pub struct VideoPipeline<S, E> {
     encoder: E,
     frames: u64,
     keyframe_interval: u64,
+    /// A caller asked for the next source frame to be keyed.
+    force_next: bool,
     pending: VecDeque<VideoPacket>,
     finished: bool,
     last_frame: Option<VideoFrame>,
@@ -138,6 +140,7 @@ impl<S: VideoSource, E: VideoEncoder> VideoPipeline<S, E> {
             encoder,
             frames: 0,
             keyframe_interval: 60,
+            force_next: false,
             pending: VecDeque::new(),
             finished: false,
             last_frame: None,
@@ -148,6 +151,14 @@ impl<S: VideoSource, E: VideoEncoder> VideoPipeline<S, E> {
     pub fn with_keyframe_interval(mut self, interval: u64) -> Self {
         self.keyframe_interval = interval.max(1);
         self
+    }
+
+    /// Key the next frame the source produces, regardless of the interval.
+    ///
+    /// Used when a peer joins and needs a decodable start point immediately,
+    /// instead of waiting up to a whole interval.
+    pub fn force_keyframe(&mut self) {
+        self.force_next = true;
     }
 
     pub fn encoder(&self) -> &E {
@@ -169,7 +180,9 @@ impl<S: VideoSource, E: VideoEncoder> VideoPipeline<S, E> {
             }
             if let Some(frame) = self.source.next_frame()? {
                 let i420 = frame.to_i420()?;
-                let keyframe = self.frames.is_multiple_of(self.keyframe_interval);
+                let keyframe =
+                    self.force_next || self.frames.is_multiple_of(self.keyframe_interval);
+                self.force_next = false;
                 let units = self.encoder.encode(&i420, keyframe)?;
                 let dimensions = (i420.width, i420.height);
                 self.last_frame = Some(i420);
@@ -329,6 +342,27 @@ mod tests {
             })
             .collect();
         assert_eq!(flags, vec![true, false, true, false, true]);
+    }
+
+    #[test]
+    fn a_requested_keyframe_keys_only_the_next_frame() {
+        let source = SyntheticSource::camera(2, 2).with_frames(4);
+        let mut pipeline =
+            VideoPipeline::new(source, PassthroughEncoder).with_keyframe_interval(10);
+        // The first frame is keyed by the interval, so consume it and the next
+        // ordinary frame before asking for a key.
+        assert!(pipeline.next_packet().unwrap().unwrap().keyframe);
+        assert!(!pipeline.next_packet().unwrap().unwrap().keyframe);
+
+        pipeline.force_keyframe();
+        assert!(
+            pipeline.next_packet().unwrap().unwrap().keyframe,
+            "the requested frame must be keyed"
+        );
+        assert!(
+            !pipeline.next_packet().unwrap().unwrap().keyframe,
+            "the request must not key every later frame"
+        );
     }
 
     #[test]
