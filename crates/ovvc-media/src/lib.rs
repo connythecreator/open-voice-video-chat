@@ -23,6 +23,7 @@ pub mod level;
 pub mod loopback;
 pub mod packet;
 pub mod pipeline;
+pub mod quality;
 pub mod rtp;
 pub mod video;
 
@@ -48,6 +49,10 @@ pub use packet::{MAX_MEDIA_PAYLOAD, MEDIA_VERSION, MediaKind, MediaPacket};
 pub use pipeline::{
     AudioNode, AudioNodeKind, AudioPipeline, MAX_ID_LEN, MAX_INPUTS, MAX_NODES, MAX_SOURCES,
     PipelineError, PipelineRole,
+};
+pub use quality::{
+    MAX_QUALITY_SEQUENCES, PeerQuality, PeerQualityReport, QUALITY_WINDOW_SEQUENCES,
+    ReceiveQuality, ReceiveQualitySet,
 };
 pub use video::{
     DEFAULT_MAX_PARTIAL_FRAMES, DEFAULT_PARTIAL_TIMEOUT, MAX_VIDEO_FRAGMENT_BYTES,
