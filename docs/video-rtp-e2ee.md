@@ -65,11 +65,34 @@ retained per `(author, source)`.
   both together and pass, but per-stream counters are part of the custom
   packetiser work below.
 
-## Future: a custom packetiser with custom encryption
+## Custom packetiser, in progress
 
-The synthetic-header trick exists only because str0m owns packetisation. The
-right long-term design is our own RTP packetiser and depacketiser with the seal
-below it:
+The packetisation foundation is implemented:
+
+- `ovvc_media::rtp` packetises a single-layer VP9 access unit into a 12-byte
+  RTP header plus a one-byte descriptor, with B/E/P bits, MTU fragmentation and
+  per-stream sequence state. `RtpDepacketiser` reassembles by SSRC and
+  timestamp and tolerates reordering; a missing fragment leaves the assembly
+  pending.
+- `ovvc_crypto::StreamSealer` seals each packet body with ChaCha20-Poly1305
+  under a nonce of SSRC plus an extended 64-bit counter, so two streams never
+  share a nonce and a packet authenticates on its own. `PacketReplay` accepts a
+  counter only after the tag verifies.
+- `crates/ovvc-rtc/tests/rtp_packetiser.rs` carries a sealed multi-packet
+  keyframe out of order and recovers it.
+
+Still to do:
+
+- Derive the per-stream key from the call's pairwise keyring (HKDF with a
+  stream label and SSRC), so the transport does not need an external key.
+- A UDP transport per peer with the signed candidate exchange over the control
+  plane, and `ovvc_nat` punch/birthday-scan on the same sockets.
+- Wire it as a media transport option and retire the synthetic header for that
+  path.
+
+The design below remains the target. It removes the one-byte leak, gives
+per-packet authentication, and lets the receiver start decoding from any
+keyframe without a side channel.
 
 - Packetise the real VP9 access unit first, including keyframe and layer bits.
 - Seal **each RTP packet body** with the call keyring, using a nonce derived

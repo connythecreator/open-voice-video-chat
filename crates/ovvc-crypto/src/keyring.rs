@@ -167,6 +167,48 @@ impl MediaKeyring {
         lock_cipher(&peer.cipher).decrypt_video(payload)
     }
 
+    /// Derive the 32-byte key for packets this member sends to `author` on
+    /// one stream.
+    ///
+    /// `label` names the stream (codec and SSRC), so each stream gets its own
+    /// key and counter space. The peer derives the matching receive key from
+    /// the same pairwise secret.
+    pub fn stream_send_key(&self, author: AuthorId, label: &[u8]) -> Result<[u8; 32]> {
+        self.stream_key(author, label, true)
+    }
+
+    /// Derive the 32-byte key for packets received from `author` on one
+    /// stream.
+    pub fn stream_recv_key(&self, author: AuthorId, label: &[u8]) -> Result<[u8; 32]> {
+        self.stream_key(author, label, false)
+    }
+
+    fn stream_key(&self, author: AuthorId, label: &[u8], send: bool) -> Result<[u8; 32]> {
+        let peer = self.peers.get(&author).ok_or(CryptoError::NoPeerKey)?;
+        if peer.epoch != self.epoch {
+            return Err(CryptoError::WrongEpoch);
+        }
+        let keys = derive_pairwise(
+            self.local_author,
+            author,
+            &self.secret,
+            peer.public,
+            self.call_id,
+            self.epoch,
+        )?;
+        let (mut send_key, mut recv_key) = keys.into_keys();
+        let mut direction = if send { send_key } else { recv_key };
+        let mut hasher = blake3::Hasher::new_keyed(&direction);
+        hasher.update(b"ovvc/rtp/stream/v1");
+        hasher.update(label);
+        let mut key = [0u8; 32];
+        key.copy_from_slice(hasher.finalize().as_bytes());
+        direction.zeroize();
+        send_key.zeroize();
+        recv_key.zeroize();
+        Ok(key)
+    }
+
     /// Adopt the hub and epoch the control plane names.
     ///
     /// The control plane advances the key epoch when the roster or the hub
@@ -245,6 +287,31 @@ mod tests {
         assert_eq!(ring.epoch(), 2);
         assert!(!ring.has_peer(peer), "old epoch ciphers must be gone");
         assert_ne!(ring.public_key(), old_public, "a new epoch has a new key");
+    }
+
+    #[test]
+    fn two_members_derive_matching_stream_keys() {
+        let me = author(1);
+        let peer = author(2);
+        let mut a = MediaKeyring::generate(me, call_id());
+        let mut b = MediaKeyring::generate(peer, call_id());
+        let b_public = b.public_key();
+        let a_public = a.public_key();
+        a.install_peer(peer, 1, b_public).expect("a knows b");
+        b.install_peer(me, 1, a_public).expect("b knows a");
+
+        let label = b"video/0xAABBCCDD";
+        let a_sends = a.stream_send_key(peer, label).expect("a send");
+        let b_receives = b.stream_recv_key(me, label).expect("b recv");
+        assert_eq!(a_sends, b_receives, "one side's send is the other's recv");
+
+        let b_sends = b.stream_send_key(me, label).expect("b send");
+        let a_receives = a.stream_recv_key(peer, label).expect("a recv");
+        assert_eq!(b_sends, a_receives);
+        assert_ne!(a_sends, b_sends, "directions derive different keys");
+
+        let other_stream = a.stream_send_key(peer, b"video/other").expect("stream");
+        assert_ne!(a_sends, other_stream, "each stream gets its own key");
     }
 
     #[test]
