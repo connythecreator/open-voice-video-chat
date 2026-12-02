@@ -58,6 +58,7 @@ pub mod manager;
 mod media;
 mod peer;
 pub mod signal;
+pub mod video_e2ee;
 
 pub use config::{
     ALLOWED_FRAME_MS, MAX_BITRATE_KBPS, MAX_ICE_URL_BYTES, MIN_BITRATE_KBPS, RtcConfig,
