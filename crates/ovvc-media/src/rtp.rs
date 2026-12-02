@@ -158,6 +158,41 @@ impl RtpPacketiser {
         }
     }
 
+    /// Packetise one Opus frame.
+    ///
+    /// Audio has no payload descriptor or metadata: the payload is the Opus
+    /// packet as the codec produced it. An Opus packet is small enough for one
+    /// datagram at the audio MTU, so a frame that does not fit is refused
+    /// rather than fragmented.
+    pub fn packetise_audio(
+        &mut self,
+        timestamp_48k: u32,
+        payload: &[u8],
+        mtu: usize,
+    ) -> Result<RtpPacket> {
+        if payload.is_empty() {
+            return Err(MediaError::Malformed("empty Opus frame".to_string()));
+        }
+        if RTP_HEADER_BYTES + payload.len() > mtu {
+            return Err(MediaError::Malformed(format!(
+                "an Opus frame of {} bytes does not fit the {mtu}-byte MTU",
+                payload.len()
+            )));
+        }
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        Ok(RtpPacket {
+            header: RtpHeader {
+                marker: true,
+                payload_type: self.payload_type,
+                sequence,
+                timestamp: timestamp_48k,
+                ssrc: self.ssrc,
+            },
+            payload: payload.to_vec(),
+        })
+    }
+
     /// Packetise one VP9 access unit.
     ///
     /// `mtu` bounds the complete wire packet, so the fragment size leaves room

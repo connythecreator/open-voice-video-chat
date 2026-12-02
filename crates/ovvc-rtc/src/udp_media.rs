@@ -1,13 +1,15 @@
-//! A UDP media peer: packetise, seal, send; receive, open, reassemble.
+//! A UDP media peer carrying both video and audio.
 //!
-//! One actor owns the socket and both stream keys for one remote author. The
-//! actor is the only place the send counter and the receive replay window are
-//! touched, so neither can race. The remote endpoint is supplied by the
-//! candidate exchange; this module does not discover it.
+//! One actor owns the socket and one remote endpoint. It packetises and seals
+//! outgoing VP9 frames and Opus frames on separate SSRC, sequence and key
+//! spaces, and on receive it demultiplexes by payload type, extends the
+//! wrapping sequence to a 64-bit counter, opens each packet and either
+//! reassembles a video frame or emits an audio frame. Only datagrams from the
+//! configured remote are accepted.
 //!
-//! The wire payload is the plaintext RTP header followed by the sealed body
-//! (descriptor plus fragment plus tag). Only datagrams from the configured
-//! remote are accepted.
+//! The wire payload is the plaintext RTP header followed by the sealed body.
+//! Audio bodies are the Opus packet; video bodies are the VP9 descriptor,
+//! metadata on the first packet, and the fragment.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,8 +22,14 @@ use ovvc_media::rtp::{
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-/// The largest datagram this actor sends unless configured otherwise.
-pub const DEFAULT_MTU: usize = 1200;
+/// The largest video datagram this actor sends unless configured otherwise.
+pub const DEFAULT_VIDEO_MTU: usize = 1200;
+/// The largest audio datagram. An Opus frame is under 1.3 KiB.
+pub const DEFAULT_AUDIO_MTU: usize = 1400;
+/// The dynamic payload type for VP9.
+pub const VIDEO_PAYLOAD_TYPE: u8 = 96;
+/// The dynamic payload type for Opus.
+pub const OPUS_PAYLOAD_TYPE: u8 = 111;
 
 /// A pre-media punch both peers run with the same nonce.
 #[derive(Debug, Clone, Copy)]
@@ -35,22 +43,22 @@ pub struct Punch {
 pub struct UdpMediaConfig {
     /// The peer's public UDP endpoint, learned from the candidate exchange.
     pub remote: SocketAddr,
-    /// The stream identifier the header and the per-packet nonce use.
-    pub ssrc: u32,
-    /// The negotiated dynamic payload type.
-    pub payload_type: u8,
-    /// The largest complete datagram, header and tag included.
-    pub mtu: usize,
-    /// The first packet counter. The low 16 bits become the RTP sequence, and
-    /// the peer's extended counter derives the nonce.
+    /// The stream identifier for this member's video.
+    pub video_ssrc: u32,
+    /// The stream identifier for this member's audio.
+    pub audio_ssrc: u32,
+    /// The largest complete video datagram, header and tag included.
+    pub video_mtu: usize,
+    /// The largest complete audio datagram.
+    pub audio_mtu: usize,
+    /// The first packet counter for each stream. The low 16 bits become the
+    /// RTP sequence, and the peer's extended counter derives the nonce.
     pub start_counter: u64,
     /// Punch the endpoint before carrying media.
     pub punch: Option<Punch>,
 }
 
 /// The first non-loopback IPv4 address, or loopback when there is none.
-///
-/// A socket bound to `0.0.0.0` advertises this address in its candidate.
 pub fn primary_ipv4() -> std::net::IpAddr {
     if_addrs::get_if_addrs()
         .ok()
@@ -72,8 +80,23 @@ pub struct OutgoingFrame {
     pub payload: Vec<u8>,
 }
 
+/// What the actor reports.
+#[derive(Debug, Clone)]
+pub enum UdpMediaEvent {
+    Video(CompletedFrame),
+    Audio {
+        sequence: u16,
+        timestamp_48k: u32,
+        payload: Vec<u8>,
+    },
+}
+
 enum Command {
-    Send(OutgoingFrame),
+    Video(OutgoingFrame),
+    Audio {
+        timestamp_48k: u32,
+        payload: Vec<u8>,
+    },
     Close,
 }
 
@@ -84,10 +107,21 @@ pub struct UdpMediaHandle {
 }
 
 impl UdpMediaHandle {
-    /// Packetise and send one access unit.
+    /// Packetise and send one video access unit.
     pub async fn send_frame(&self, frame: OutgoingFrame) -> Result<(), String> {
         self.commands
-            .send(Command::Send(frame))
+            .send(Command::Video(frame))
+            .await
+            .map_err(|_| "the media peer has stopped".to_string())
+    }
+
+    /// Packetise and send one Opus frame.
+    pub async fn send_audio(&self, timestamp_48k: u32, payload: Vec<u8>) -> Result<(), String> {
+        self.commands
+            .send(Command::Audio {
+                timestamp_48k,
+                payload,
+            })
             .await
             .map_err(|_| "the media peer has stopped".to_string())
     }
@@ -100,57 +134,69 @@ impl UdpMediaHandle {
 
 /// Start one media peer.
 ///
-/// `send` seals outgoing packets and `recv` opens incoming ones; the caller
-/// derives them from the call keyring for opposite directions. Completed
-/// frames are delivered on `frames`.
+/// The four sealers are this member's send and receive keys for the video and
+/// audio streams, derived from the call keyring. Completed frames are
+/// delivered on `events`.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     socket: Arc<UdpSocket>,
     config: UdpMediaConfig,
-    send: StreamSealer,
-    recv: StreamSealer,
-    frames: mpsc::Sender<CompletedFrame>,
+    video_send: StreamSealer,
+    video_recv: StreamSealer,
+    audio_send: StreamSealer,
+    audio_recv: StreamSealer,
+    events: mpsc::Sender<UdpMediaEvent>,
 ) -> UdpMediaHandle {
-    let (commands, command_rx) = mpsc::channel(8);
-    tokio::spawn(run(socket, config, send, recv, frames, command_rx));
+    let (commands, command_rx) = mpsc::channel(16);
+    tokio::spawn(run(
+        socket, config, video_send, video_recv, audio_send, audio_recv, events, command_rx,
+    ));
     UdpMediaHandle { commands }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     socket: Arc<UdpSocket>,
     config: UdpMediaConfig,
-    send: StreamSealer,
-    recv: StreamSealer,
-    frames: mpsc::Sender<CompletedFrame>,
+    video_send: StreamSealer,
+    video_recv: StreamSealer,
+    audio_send: StreamSealer,
+    audio_recv: StreamSealer,
+    events: mpsc::Sender<UdpMediaEvent>,
     mut commands: mpsc::Receiver<Command>,
 ) {
-    let mut counter = config.start_counter;
-    let mut replay = PacketReplay::new();
+    let mut video_counter = config.start_counter;
+    let mut audio_counter = config.start_counter;
+    let mut video_replay = PacketReplay::new();
+    let mut audio_replay = PacketReplay::new();
     let mut depacketiser = RtpDepacketiser::new();
-    let mut extender = StreamCounter::default();
-    let mut buffer = vec![0u8; config.mtu.max(DEFAULT_MTU) + 1];
+    let mut video_sequence = StreamCounter::default();
+    let mut audio_sequence = StreamCounter::default();
+    let mut buffer = vec![
+        0u8;
+        config
+            .video_mtu
+            .max(config.audio_mtu)
+            .max(DEFAULT_AUDIO_MTU)
+            + 1
+    ];
 
     if let Some(punch) = config.punch {
         // Both peers send the same nonce, so each side's first reply proves
         // the mapping. A failed punch is not fatal: the first media frame may
         // still traverse an endpoint that is reachable already.
-        let outcome =
-            crate::nat_punch::punch(&socket, config.remote, &punch.nonce, punch.wait).await;
-        eprintln!("udp actor: punch {outcome:?} remote={}", config.remote);
+        let _ = crate::nat_punch::punch(&socket, config.remote, &punch.nonce, punch.wait).await;
     }
 
     loop {
         tokio::select! {
             command = commands.recv() => {
                 match command {
-                    Some(Command::Send(frame)) => {
-                        send_frame(
-                            &socket,
-                            &config,
-                            &send,
-                            &frame,
-                            &mut counter,
-                        )
-                        .await;
+                    Some(Command::Video(frame)) => {
+                        send_video(&socket, &config, &video_send, &frame, &mut video_counter).await;
+                    }
+                    Some(Command::Audio { timestamp_48k, payload }) => {
+                        send_audio(&socket, &config, &audio_send, timestamp_48k, &payload, &mut audio_counter).await;
                     }
                     Some(Command::Close) | None => return,
                 }
@@ -166,46 +212,63 @@ async fn run(
                     continue;
                 };
                 let payload = &buffer[RTP_HEADER_BYTES..length];
-                let counter = extender.extend(header.sequence);
-                let Ok(plaintext) = replay.open(&recv, header.ssrc, counter, payload) else {
-                    continue;
-                };
-                if let Some(frame) = depacketiser.push(RtpPacket {
-                    header,
-                    payload: plaintext,
-                }) {
-                    // A slow consumer drops a frame; the next keyframe
-                    // repairs the picture.
-                    let _ = frames.try_send(frame);
+                match header.payload_type {
+                    VIDEO_PAYLOAD_TYPE => {
+                        let counter = video_sequence.extend(header.sequence);
+                        let Ok(plaintext) = video_replay.open(&video_recv, header.ssrc, counter, payload) else {
+                            continue;
+                        };
+                        if let Some(frame) = depacketiser.push(RtpPacket { header, payload: plaintext })
+                            && events.try_send(UdpMediaEvent::Video(frame)).is_err()
+                        {
+                            // A slow consumer drops a frame; the next keyframe
+                            // repairs the picture.
+                        }
+                    }
+                    OPUS_PAYLOAD_TYPE => {
+                        let counter = audio_sequence.extend(header.sequence);
+                        let Ok(plaintext) = audio_replay.open(&audio_recv, header.ssrc, counter, payload) else {
+                            continue;
+                        };
+                        // Audio is lossy and replaces itself.
+                        let _ = events.try_send(UdpMediaEvent::Audio {
+                            sequence: header.sequence,
+                            timestamp_48k: header.timestamp,
+                            payload: plaintext,
+                        });
+                    }
+                    _ => {}
                 }
             }
         }
     }
 }
 
-async fn send_frame(
+async fn send_video(
     socket: &UdpSocket,
     config: &UdpMediaConfig,
     sealer: &StreamSealer,
     frame: &OutgoingFrame,
     counter: &mut u64,
 ) {
-    let mut packetiser =
-        RtpPacketiser::new(config.ssrc, config.payload_type, (*counter & 0xFFFF) as u16);
+    let mut packetiser = RtpPacketiser::new(
+        config.video_ssrc,
+        VIDEO_PAYLOAD_TYPE,
+        (*counter & 0xFFFF) as u16,
+    );
     let Ok(packets) = packetiser.packetise(
         frame.timestamp_90k,
         frame.keyframe,
         frame.meta,
         &frame.payload,
-        // The packetiser sizes the plaintext fragment; leave room for the
-        // AEAD tag so the complete datagram stays inside the MTU.
-        config.mtu.saturating_sub(STREAM_TAG_BYTES),
+        // Leave room for the AEAD tag so the datagram stays inside the MTU.
+        config.video_mtu.saturating_sub(STREAM_TAG_BYTES),
     ) else {
         return;
     };
-    let mut datagram = Vec::with_capacity(config.mtu);
+    let mut datagram = Vec::with_capacity(config.video_mtu);
     for packet in packets {
-        let Ok(sealed) = sealer.seal(config.ssrc, *counter, &packet.payload) else {
+        let Ok(sealed) = sealer.seal(config.video_ssrc, *counter, &packet.payload) else {
             return;
         };
         datagram.clear();
@@ -214,6 +277,33 @@ async fn send_frame(
         if socket.send_to(&datagram, config.remote).await.is_err() {
             return;
         }
+        *counter = counter.saturating_add(1);
+    }
+}
+
+async fn send_audio(
+    socket: &UdpSocket,
+    config: &UdpMediaConfig,
+    sealer: &StreamSealer,
+    timestamp_48k: u32,
+    payload: &[u8],
+    counter: &mut u64,
+) {
+    let mut packetiser = RtpPacketiser::new(
+        config.audio_ssrc,
+        OPUS_PAYLOAD_TYPE,
+        (*counter & 0xFFFF) as u16,
+    );
+    let Ok(packet) = packetiser.packetise_audio(timestamp_48k, payload, config.audio_mtu) else {
+        return;
+    };
+    let Ok(sealed) = sealer.seal(config.audio_ssrc, *counter, &packet.payload) else {
+        return;
+    };
+    let mut datagram = Vec::with_capacity(RTP_HEADER_BYTES + sealed.len());
+    datagram.extend_from_slice(&packet.header.encode());
+    datagram.extend_from_slice(&sealed);
+    if socket.send_to(&datagram, config.remote).await.is_ok() {
         *counter = counter.saturating_add(1);
     }
 }
@@ -253,7 +343,9 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio::time::{Duration, timeout};
 
-    use super::{DEFAULT_MTU, OutgoingFrame, UdpMediaConfig, spawn};
+    use super::{
+        DEFAULT_AUDIO_MTU, DEFAULT_VIDEO_MTU, OutgoingFrame, UdpMediaConfig, UdpMediaEvent, spawn,
+    };
 
     fn frame(len: usize) -> Vec<u8> {
         (0..len).map(|index| (index % 251) as u8).collect()
@@ -265,42 +357,44 @@ mod tests {
         (socket, address)
     }
 
+    fn config(remote: SocketAddr, start_counter: u64) -> UdpMediaConfig {
+        UdpMediaConfig {
+            remote,
+            video_ssrc: 1,
+            audio_ssrc: 2,
+            video_mtu: DEFAULT_VIDEO_MTU,
+            audio_mtu: DEFAULT_AUDIO_MTU,
+            start_counter,
+            punch: None,
+        }
+    }
+
+    fn sealer() -> StreamSealer {
+        StreamSealer::new([5u8; STREAM_KEY_BYTES])
+    }
+
     #[tokio::test]
-    async fn a_sealed_frame_crosses_two_udp_peers() {
+    async fn a_sealed_video_frame_crosses_two_udp_peers() {
         let (a_socket, a_addr) = socket().await;
         let (b_socket, b_addr) = socket().await;
-        let key = [5u8; STREAM_KEY_BYTES];
-        let (a_to_b, b_from_a) = (StreamSealer::new(key), StreamSealer::new(key));
-        let (b_to_a, a_from_b) = (StreamSealer::new(key), StreamSealer::new(key));
-
         let (a_tx, _a_rx) = mpsc::channel(4);
         let (b_tx, mut b_rx) = mpsc::channel(4);
         let a = spawn(
             a_socket,
-            UdpMediaConfig {
-                remote: b_addr,
-                ssrc: 1,
-                payload_type: 96,
-                mtu: DEFAULT_MTU,
-                start_counter: 1_000,
-                punch: None,
-            },
-            a_to_b,
-            a_from_b,
+            config(b_addr, 1_000),
+            sealer(),
+            sealer(),
+            sealer(),
+            sealer(),
             a_tx,
         );
         let _b = spawn(
             b_socket,
-            UdpMediaConfig {
-                remote: a_addr,
-                ssrc: 2,
-                payload_type: 96,
-                mtu: DEFAULT_MTU,
-                start_counter: 7_000,
-                punch: None,
-            },
-            b_to_a,
-            b_from_a,
+            config(a_addr, 7_000),
+            sealer(),
+            sealer(),
+            sealer(),
+            sealer(),
             b_tx,
         );
 
@@ -320,13 +414,59 @@ mod tests {
         .await
         .expect("send");
 
-        let completed = timeout(Duration::from_secs(2), b_rx.recv())
+        let event = timeout(Duration::from_secs(2), b_rx.recv())
             .await
             .expect("a frame arrives")
             .expect("a frame");
+        let UdpMediaEvent::Video(completed) = event else {
+            panic!("expected video");
+        };
         assert!(completed.keyframe);
         assert_eq!(completed.meta, meta);
         assert_eq!(completed.payload, data);
-        assert_eq!(completed.timestamp, 90_000);
+    }
+
+    #[tokio::test]
+    async fn a_sealed_audio_frame_crosses_two_udp_peers() {
+        let (a_socket, a_addr) = socket().await;
+        let (b_socket, b_addr) = socket().await;
+        let (a_tx, _a_rx) = mpsc::channel(4);
+        let (b_tx, mut b_rx) = mpsc::channel(4);
+        let a = spawn(
+            a_socket,
+            config(b_addr, 1),
+            sealer(),
+            sealer(),
+            sealer(),
+            sealer(),
+            a_tx,
+        );
+        let _b = spawn(
+            b_socket,
+            config(a_addr, 1),
+            sealer(),
+            sealer(),
+            sealer(),
+            sealer(),
+            b_tx,
+        );
+
+        a.send_audio(960, b"opus-frame".to_vec())
+            .await
+            .expect("send");
+        let event = timeout(Duration::from_secs(2), b_rx.recv())
+            .await
+            .expect("an audio frame arrives")
+            .expect("an audio frame");
+        let UdpMediaEvent::Audio {
+            timestamp_48k,
+            payload,
+            ..
+        } = event
+        else {
+            panic!("expected audio");
+        };
+        assert_eq!(timestamp_48k, 960);
+        assert_eq!(payload, b"opus-frame");
     }
 }

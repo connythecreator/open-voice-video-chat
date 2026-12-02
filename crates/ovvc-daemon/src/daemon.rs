@@ -36,14 +36,17 @@ use ovvc_media::rtp::{FrameMeta, FrameSource};
 use ovvc_media::{CallTopology, MediaKind, MediaPacket, VideoReassembler};
 use ovvc_rtc::nat_punch::punch_nonce;
 use ovvc_rtc::udp_media::{
-    OutgoingFrame, Punch, UdpMediaConfig, primary_ipv4, spawn as spawn_udp_media,
+    DEFAULT_AUDIO_MTU, DEFAULT_VIDEO_MTU, OutgoingFrame, Punch, UdpMediaConfig, UdpMediaEvent,
+    primary_ipv4, spawn as spawn_udp_media,
 };
 use ovvc_rtc::{
     RtcEvent, RtcManager, RtcSignal, RtcStats,
     video_e2ee::{VideoFrameMeta, VideoSource},
 };
 
-use crate::udp_call::{UdpCall, UdpFrameEvent, UdpPeer, stream_label, stream_ssrc};
+use crate::udp_call::{
+    UdpCall, UdpFrameEvent, UdpPeer, audio_label, audio_ssrc, stream_label, stream_ssrc,
+};
 use ovvc_video::{FfmpegSettings, ScreenSettings};
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -2316,10 +2319,27 @@ impl Daemon {
     async fn ensure_udp_peer(&self, guild_id: GuildId, channel_id: ChannelId, peer: AuthorId) {
         {
             let udp = self.udp.lock().await;
-            if udp
-                .get(&(guild_id, channel_id))
-                .is_some_and(|call| call.peers.contains_key(&peer))
-            {
+            let existing = udp.get(&(guild_id, channel_id)).and_then(|call| {
+                call.peers.get(&peer).map(|p| {
+                    (
+                        p.handle.is_some(),
+                        p.endpoint.clone(),
+                        p.ssrc,
+                        call.started_at,
+                    )
+                })
+            });
+            if let Some((has_handle, endpoint, ssrc, started_at)) = existing {
+                // A candidate can race the peer's VoiceJoin and be refused as
+                // outside the call. Both sides resend for a short window so a
+                // lost first frame is recovered, then stop once actors exist.
+                const RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+                if has_handle && started_at.elapsed() >= RETRY {
+                    return;
+                }
+                drop(udp);
+                self.send_nat_candidate(guild_id, channel_id, peer, endpoint, ssrc)
+                    .await;
                 return;
             }
         }
@@ -2353,11 +2373,13 @@ impl Daemon {
                 .entry((guild_id, channel_id))
                 .or_insert_with(|| UdpCall {
                     peers: HashMap::new(),
+                    started_at: std::time::Instant::now(),
                 });
             call.peers.insert(
                 peer,
                 UdpPeer {
                     socket: Arc::new(socket),
+                    endpoint: endpoint.clone(),
                     remote: None,
                     handle: None,
                     ssrc,
@@ -2486,12 +2508,21 @@ impl Daemon {
         let Some(keys) = self.call_keyring(guild_id, channel_id).await else {
             return;
         };
-        let (send, recv) = {
+        let our_audio = audio_ssrc(our_ssrc);
+        let peer_audio = audio_ssrc(peer_ssrc);
+        let (video_send, video_recv, audio_send, audio_recv) = {
             let keys = keys.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let send = keys.stream_send_key(from, stream_label(our_ssrc).as_bytes());
-            let recv = keys.stream_recv_key(from, stream_label(peer_ssrc).as_bytes());
-            match (send, recv) {
-                (Ok(send), Ok(recv)) => (StreamSealer::new(send), StreamSealer::new(recv)),
+            let video_send = keys.stream_send_key(from, stream_label(our_ssrc).as_bytes());
+            let video_recv = keys.stream_recv_key(from, stream_label(peer_ssrc).as_bytes());
+            let audio_send = keys.stream_send_key(from, audio_label(our_audio).as_bytes());
+            let audio_recv = keys.stream_recv_key(from, audio_label(peer_audio).as_bytes());
+            match (video_send, video_recv, audio_send, audio_recv) {
+                (Ok(vs), Ok(vr), Ok(asend), Ok(arecv)) => (
+                    StreamSealer::new(vs),
+                    StreamSealer::new(vr),
+                    StreamSealer::new(asend),
+                    StreamSealer::new(arecv),
+                ),
                 _ => {
                     self.report(
                         ErrorClass::Operational,
@@ -2508,14 +2539,14 @@ impl Daemon {
         let (frame_tx, mut frame_rx) = mpsc::channel(8);
         let events = self.udp_frames.clone();
         tokio::spawn(async move {
-            while let Some(frame) = frame_rx.recv().await {
-                let event = UdpFrameEvent {
+            while let Some(event) = frame_rx.recv().await {
+                let envelope = UdpFrameEvent {
                     guild_id,
                     channel_id,
                     from,
-                    frame,
+                    event,
                 };
-                if events.send(event).await.is_err() {
+                if events.send(envelope).await.is_err() {
                     return;
                 }
             }
@@ -2524,17 +2555,20 @@ impl Daemon {
             socket,
             UdpMediaConfig {
                 remote,
-                ssrc: our_ssrc,
-                payload_type: 96,
-                mtu: ovvc_rtc::udp_media::DEFAULT_MTU,
+                video_ssrc: our_ssrc,
+                audio_ssrc: our_audio,
+                video_mtu: DEFAULT_VIDEO_MTU,
+                audio_mtu: DEFAULT_AUDIO_MTU,
                 start_counter: 1,
                 punch: Some(Punch {
                     nonce,
                     wait: std::time::Duration::from_secs(3),
                 }),
             },
-            send,
-            recv,
+            video_send,
+            video_recv,
+            audio_send,
+            audio_recv,
             frame_tx,
         );
         let mut udp = self.udp.lock().await;
@@ -2596,64 +2630,96 @@ impl Daemon {
     }
 
     /// Display a completed UDP frame and forward it when this daemon is the hub.
-    pub async fn handle_udp_frame(&self, event: UdpFrameEvent) {
+    pub async fn handle_udp_frame(&self, envelope: UdpFrameEvent) {
         let local = self.client.author_id();
-        let Some(call) = self.call_snapshot(event.guild_id, event.channel_id).await else {
+        let Some(call) = self
+            .call_snapshot(envelope.guild_id, envelope.channel_id)
+            .await
+        else {
             return;
         };
-        if !media_peers(&call, local).contains(&event.from) {
+        if !media_peers(&call, local).contains(&envelope.from) {
             return;
         }
-        if !call
-            .members
-            .iter()
-            .any(|member| member.author == event.frame.meta.author)
-        {
-            return;
-        }
-        // Only the hub may relay another author's frame.
-        if event.frame.meta.author != event.from && call.hub != Some(event.from) {
-            return;
-        }
-        let source = match event.frame.meta.source {
-            FrameSource::Camera => VideoSourceKind::Camera,
-            FrameSource::Screen => VideoSourceKind::Screen,
-        };
-        let timestamp_ms = u64::from(event.frame.timestamp).saturating_mul(1_000) / 90_000;
-        if local_is_hub(&call, local) && event.frame.meta.author != local {
-            let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
-                let udp = self.udp.lock().await;
-                udp.get(&(event.guild_id, event.channel_id))
-                    .map(|call| {
-                        call.peers
-                            .iter()
-                            .filter(|(author, _)| **author != event.from)
-                            .filter_map(|(_, peer)| peer.handle.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let outgoing = OutgoingFrame {
-                timestamp_90k: event.frame.timestamp,
-                keyframe: event.frame.keyframe,
-                meta: event.frame.meta,
-                payload: event.frame.payload.clone(),
-            };
-            for handle in handles {
-                let _ = handle.send_frame(outgoing.clone()).await;
+        match envelope.event {
+            UdpMediaEvent::Video(frame) => {
+                if !call
+                    .members
+                    .iter()
+                    .any(|member| member.author == frame.meta.author)
+                {
+                    return;
+                }
+                // Only the hub may relay another author's frame.
+                if frame.meta.author != envelope.from && call.hub != Some(envelope.from) {
+                    return;
+                }
+                let source = match frame.meta.source {
+                    FrameSource::Camera => VideoSourceKind::Camera,
+                    FrameSource::Screen => VideoSourceKind::Screen,
+                };
+                let timestamp_ms = u64::from(frame.timestamp).saturating_mul(1_000) / 90_000;
+                if local_is_hub(&call, local) && frame.meta.author != local {
+                    let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
+                        let udp = self.udp.lock().await;
+                        udp.get(&(envelope.guild_id, envelope.channel_id))
+                            .map(|call| {
+                                call.peers
+                                    .iter()
+                                    .filter(|(author, _)| **author != envelope.from)
+                                    .filter_map(|(_, peer)| peer.handle.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let outgoing = OutgoingFrame {
+                        timestamp_90k: frame.timestamp,
+                        keyframe: frame.keyframe,
+                        meta: frame.meta,
+                        payload: frame.payload.clone(),
+                    };
+                    for handle in handles {
+                        let _ = handle.send_frame(outgoing.clone()).await;
+                    }
+                }
+                self.emit_video_frame(
+                    envelope.guild_id,
+                    envelope.channel_id,
+                    frame.meta.author,
+                    source,
+                    timestamp_ms,
+                    u32::from(frame.meta.width),
+                    u32::from(frame.meta.height),
+                    frame.keyframe,
+                    frame.payload,
+                );
+            }
+            UdpMediaEvent::Audio {
+                sequence,
+                timestamp_48k,
+                payload,
+            } => {
+                let timestamp_ms = u64::from(timestamp_48k).saturating_mul(1_000) / 48_000;
+                let Ok(packet) = ovvc_media::MediaPacket::new(
+                    MediaKind::Audio,
+                    CallId::for_channel(envelope.channel_id),
+                    envelope.from,
+                    sequence,
+                    timestamp_ms,
+                    payload,
+                ) else {
+                    return;
+                };
+                self.route_media(
+                    envelope.guild_id,
+                    envelope.channel_id,
+                    packet,
+                    MediaDirection::IncomingRtc,
+                    &call,
+                )
+                .await;
             }
         }
-        self.emit_video_frame(
-            event.guild_id,
-            event.channel_id,
-            event.frame.meta.author,
-            source,
-            timestamp_ms,
-            u32::from(event.frame.meta.width),
-            u32::from(event.frame.meta.height),
-            event.frame.keyframe,
-            event.frame.payload,
-        );
     }
 
     /// Close every UDP media actor for a call.
@@ -3286,6 +3352,9 @@ impl Daemon {
             return;
         }
         match direction {
+            MediaDirection::Outgoing if self.udp_enabled() => {
+                self.send_udp_audio(guild_id, channel_id, &packet).await;
+            }
             MediaDirection::Outgoing if self.rtc_enabled() => {
                 self.send_rtc_audio(guild_id, channel_id, packet).await;
             }
@@ -4117,13 +4186,69 @@ impl Daemon {
         }
 
         for (listener, packet) in outputs {
-            if self.rtc_enabled() {
+            if self.udp_enabled() {
+                self.send_udp_audio_to(guild_id, channel_id, &packet, listener)
+                    .await;
+            } else if self.rtc_enabled() {
                 self.send_rtc_media_to(guild_id, channel_id, &packet, listener)
                     .await;
             } else {
                 self.send_sealed_media_to(guild_id, channel_id, &packet, listener)
                     .await;
             }
+        }
+    }
+
+    /// Send one encoded audio packet to every UDP media peer in a call.
+    async fn send_udp_audio(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: &ovvc_media::MediaPacket,
+    ) {
+        let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
+            let udp = self.udp.lock().await;
+            udp.get(&(guild_id, channel_id))
+                .map(|call| {
+                    call.peers
+                        .values()
+                        .filter_map(|peer| peer.handle.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let timestamp_48k = packet.timestamp_ms.saturating_mul(48) as u32;
+        eprintln!(
+            "udp audio: {} handles, {} bytes",
+            handles.len(),
+            packet.payload.len()
+        );
+        for handle in handles {
+            let _ = handle
+                .send_audio(timestamp_48k, packet.payload.clone())
+                .await;
+        }
+    }
+
+    /// Send one encoded audio packet to one UDP media peer.
+    async fn send_udp_audio_to(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        packet: &ovvc_media::MediaPacket,
+        target: AuthorId,
+    ) {
+        let handle = {
+            let udp = self.udp.lock().await;
+            udp.get(&(guild_id, channel_id))
+                .and_then(|call| call.peers.get(&target))
+                .and_then(|peer| peer.handle.clone())
+        };
+        if let Some(handle) = handle {
+            let timestamp_48k = packet.timestamp_ms.saturating_mul(48) as u32;
+            let _ = handle
+                .send_audio(timestamp_48k, packet.payload.clone())
+                .await;
         }
     }
 
@@ -5666,6 +5791,20 @@ impl Daemon {
                     // Only a join or leave changes the peer set; heartbeats and
                     // state updates arrive every second and need no redial.
                     self.reconcile_rtc(guild_id, channel_id).await;
+                }
+                // Candidate frames can race a peer's VoiceJoin, so retry the
+                // exchange on the call's one-second traffic until the actor
+                // exists. `ensure_udp_peer` stops resending once it does.
+                if self.udp_enabled()
+                    && matches!(
+                        frame.kind,
+                        ControlKind::VoiceJoin { .. }
+                            | ControlKind::VoiceLeave { .. }
+                            | ControlKind::VoiceHeartbeat { .. }
+                            | ControlKind::VoiceState { .. }
+                    )
+                    && let Some(channel_id) = frame.kind.voice_channel()
+                {
                     self.start_udp_call(guild_id, channel_id).await;
                 }
                 if let Some(due) = resync
