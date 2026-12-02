@@ -5396,12 +5396,29 @@ name = "ovvc-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ovvc-client-api",
  "ovvc-control",
  "ovvc-core",
+ "ovvc-ipc",
  "ovvc-media",
  "ovvc-net",
  "ovvc-store",
  "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "ovvc-client-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libp2p-identity",
+ "multiaddr",
+ "ovvc-control",
+ "ovvc-core",
+ "ovvc-ipc",
+ "ovvc-media",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -5595,7 +5612,7 @@ name = "ovvc-remote"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ovvc-client",
+ "ovvc-client-api",
  "ovvc-control",
  "ovvc-core",
  "ovvc-ipc",

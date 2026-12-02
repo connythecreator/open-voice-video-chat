@@ -18,8 +18,10 @@ store = ["dep:ovvc-store"]
 
 [dependencies]
 anyhow.workspace = true
+ovvc-client-api = { path = "../ovvc-client-api" }
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
+ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-media = { path = "../ovvc-media" }
 ovvc-net = { path = "../ovvc-net" }
 ovvc-store = { path = "../ovvc-store", optional = true }
