@@ -1,12 +1,14 @@
 # Video RTP and end-to-end encryption
 
 Status: 2026-12-02. The VP9 encoder, the synthetic-header seal
-(`crates/ovvc-rtc/src/video_e2ee.rs`), and the RTC video media line are
-implemented. The offer carries audio and video, a sealed VP9 sample is written
-as a 90 kHz RTP sample, and an incoming `MediaData` is routed by codec into
-`RtcEvent::Video` after decryption. A loopback test carries a sealed VP9 frame
-between two managers. The daemon wiring and the resolution/keyframe metadata
-beside RTP are next.
+(`crates/ovvc-rtc/src/video_e2ee.rs`), the RTC video media line, and the daemon
+wiring are implemented. With `media.transport = "webrtc"` (the default), local
+capture is sealed with its metadata envelope and written as VP9 RTP samples;
+incoming video is displayed as the original author and forwarded by the star
+hub with the origin preserved; `media.transport = "libp2p"` keeps the reliable
+fragment path. The two-daemon camera test runs both transports and the RTC
+variant passes with real capture. The future custom packetiser below remains
+the clean long-term shape.
 
 ## Why video RTP needs a different seal than audio
 
@@ -57,6 +59,11 @@ retained per `(author, source)`.
 - A hardware encoder that emits multiple spatial layers in one sample needs
   the synthetic header to describe the layer structure. Single-layer VP9 is
   the supported case now.
+- Audio and video share the pairwise cipher's counter sequence per direction.
+  RTP carries them on separate streams, so heavy reordering between the two
+  could look like a replay to the shared window. The current call tests run
+  both together and pass, but per-stream counters are part of the custom
+  packetiser work below.
 
 ## Future: a custom packetiser with custom encryption
 
