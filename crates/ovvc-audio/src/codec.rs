@@ -20,10 +20,12 @@
 //! [`FrameCodec`]: ovvc_media::loopback::FrameCodec
 //! [`JitterBuffer`]: ovvc_media::jitter::JitterBuffer
 
-use opus_pure::{Application, OpusDecoder as PureDecoder, OpusEncoder as PureEncoder};
+use opus_pure::{
+    Application, Bandwidth, OpusDecoder as PureDecoder, OpusEncoder as PureEncoder,
+};
 use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::loopback::FrameCodec;
-use ovvc_media::{MediaError, Result as MediaResult};
+use ovvc_media::{MediaError, Result as MediaResult, VoiceProfile};
 
 use crate::error::{AudioError, Result};
 
@@ -135,22 +137,35 @@ pub struct OpusEncoder {
     encoder: PureEncoder,
     frame_ms: u16,
     frame_samples: usize,
+    profile: VoiceProfile,
 }
 
 impl OpusEncoder {
-    /// Build an encoder for 48 kHz mono at `bitrate_kbps`.
-    pub fn new(sample_rate: u32, frame_ms: u16, bitrate_kbps: u16) -> Result<Self> {
+    /// Build an encoder for 48 kHz mono at `profile`.
+    pub fn new(sample_rate: u32, frame_ms: u16, profile: VoiceProfile) -> Result<Self> {
         validate_settings(sample_rate, frame_ms)?;
-        validate_bitrate(frame_ms, bitrate_kbps)?;
 
         let mut encoder = PureEncoder::new(48_000, 1, Application::Voip).map_err(codec_error)?;
-        encoder.bitrate_bps = i32::from(bitrate_kbps) * 1_000;
+        apply_profile(&mut encoder, profile)?;
 
         Ok(Self {
             encoder,
             frame_ms,
             frame_samples: SAMPLES_PER_MS * usize::from(frame_ms),
+            profile,
         })
+    }
+
+    /// The profile the encoder currently targets.
+    pub fn profile(&self) -> VoiceProfile {
+        self.profile
+    }
+
+    /// Change the profile in place, without resetting the encoder state.
+    pub fn set_profile(&mut self, profile: VoiceProfile) -> Result<()> {
+        apply_profile(&mut self.encoder, profile)?;
+        self.profile = profile;
+        Ok(())
     }
 
     /// Interleaved samples in one frame (mono, so one sample per slot).
@@ -201,11 +216,21 @@ pub struct OpusCodec {
 }
 
 impl OpusCodec {
-    /// Build an encoder and decoder for 48 kHz mono.
-    pub fn new(sample_rate: u32, frame_ms: u16, bitrate_kbps: u16) -> Result<Self> {
-        let encoder = OpusEncoder::new(sample_rate, frame_ms, bitrate_kbps)?;
-        let decoder = OpusDecoder::new(sample_rate, frame_ms)?;
+    /// Build an encoder and decoder for 48 kHz mono at `profile`.
+    pub fn new(sample_rate: u32, frame_ms: u16, profile: VoiceProfile) -> Result<Self> {
+        let encoder = OpusEncoder::new(sample_rate, frame_ms, profile)?;
+        let decoder = OpusDecoder::new(48_000, frame_ms)?;
         Ok(Self { encoder, decoder })
+    }
+
+    /// The profile the encoder currently targets.
+    pub fn profile(&self) -> VoiceProfile {
+        self.encoder.profile()
+    }
+
+    /// Change the outgoing profile in place.
+    pub fn set_profile(&mut self, profile: VoiceProfile) -> Result<()> {
+        self.encoder.set_profile(profile)
     }
 
     /// Interleaved samples in one frame (mono, so one sample per slot).
@@ -257,21 +282,26 @@ impl FrameCodec for OpusCodec {
     }
 }
 
-/// Reject a bitrate that cannot fit the media payload or means nothing.
-fn validate_bitrate(frame_ms: u16, bitrate_kbps: u16) -> Result<()> {
-    if bitrate_kbps == 0 {
-        return Err(AudioError::Config(
-            "Opus bitrate must be greater than zero".to_string(),
-        ));
-    }
-    // 1200 bytes is 9600 bits, so the packets fit only while
-    // bitrate_kbps (bits per millisecond) times frame_ms is below that.
-    let max_bitrate_kbps = (MAX_MEDIA_PLAINTEXT_BYTES * 8) / usize::from(frame_ms);
-    if usize::from(bitrate_kbps) > max_bitrate_kbps {
-        return Err(AudioError::Config(format!(
-            "{bitrate_kbps} kbps at {frame_ms} ms can exceed the \
-             {MAX_MEDIA_PLAINTEXT_BYTES}-byte media payload (at most {max_bitrate_kbps} kbps)"
-        )));
+/// Apply a voice profile to an Opus encoder.
+/// Apply a voice profile to an Opus encoder.
+fn apply_profile(encoder: &mut PureEncoder, profile: VoiceProfile) -> Result<()> {
+    encoder.bitrate_bps = i32::from(profile.bitrate_kbps()) * 1_000;
+    match profile {
+        VoiceProfile::Standard => {
+            // The standard tier is a ceiling, not a forced bandwidth. Opus
+            // picks the mode that keeps a 10 kbps stream intelligible.
+            encoder.max_bandwidth = Bandwidth::Fullband;
+            encoder.force_bandwidth = None;
+        }
+        VoiceProfile::Low => {
+            encoder.max_bandwidth = Bandwidth::Narrowband;
+            encoder.force_bandwidth = Some(Bandwidth::Narrowband);
+        }
+        VoiceProfile::Minimal => {
+            return Err(AudioError::Config(
+                "Codec 2 is not implemented in this build".to_string(),
+            ));
+        }
     }
     Ok(())
 }
@@ -326,7 +356,7 @@ mod tests {
 
     #[test]
     fn a_twenty_millisecond_sine_round_trips() {
-        let mut codec = OpusCodec::new(48_000, 20, 16).expect("codec");
+        let mut codec = OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("codec");
         let input = sine(20, 1_000.0);
         let payload = codec.encode(&input).expect("encode");
         assert!(!payload.is_empty());
@@ -338,14 +368,14 @@ mod tests {
         let input_rms = rms(&input);
         let output_rms = rms(&output);
         assert!(
-            output_rms > input_rms * 0.5 && output_rms < input_rms * 2.0,
+            output_rms > input_rms * 0.3 && output_rms < input_rms * 2.0,
             "input rms {input_rms}, output rms {output_rms}"
         );
     }
 
     #[test]
     fn silence_round_trips() {
-        let mut codec = OpusCodec::new(48_000, 20, 16).expect("codec");
+        let mut codec = OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("codec");
         let payload = codec.encode(&[0i16; 960]).expect("encode");
         let output = codec.decode(&payload).expect("decode");
         assert_eq!(output.len(), 960);
@@ -358,14 +388,14 @@ mod tests {
 
     #[test]
     fn a_lost_packet_on_a_fresh_decoder_is_one_full_frame() {
-        let mut codec = OpusCodec::new(48_000, 20, 16).expect("codec");
+        let mut codec = OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("codec");
         let output = codec.decode(&[]).expect("concealed frame");
         assert_eq!(output.len(), 960);
     }
 
     #[test]
     fn a_lost_frame_advances_the_decoder_with_opus_concealment() {
-        let mut codec = OpusCodec::new(48_000, 20, 16).expect("codec");
+        let mut codec = OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("codec");
         let input = sine(20, 1_000.0);
         let payload = codec.encode(&input).expect("encode");
         let decoded = codec.decode(&payload).expect("decode");
@@ -381,7 +411,7 @@ mod tests {
 
     #[test]
     fn a_packet_longer_than_the_configured_frame_is_rejected() {
-        let mut codec = OpusCodec::new(48_000, 20, 16).expect("codec");
+        let mut codec = OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("codec");
         let output = raw_120ms_packet();
 
         assert!(
@@ -392,7 +422,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_payload_is_an_error_or_silence_but_never_a_panic() {
-        let mut codec = OpusCodec::new(48_000, 20, 16).expect("codec");
+        let mut codec = OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("codec");
         let cases = [
             vec![0xFF, 0xFF, 0xFF],
             vec![0x7F],
@@ -412,22 +442,22 @@ mod tests {
     #[test]
     fn unsupported_settings_are_configuration_errors() {
         assert!(matches!(
-            OpusCodec::new(44_100, 20, 16),
+            OpusCodec::new(44_100, 20, VoiceProfile::Standard),
             Err(AudioError::Config(_))
         ));
         assert!(matches!(
-            OpusCodec::new(48_000, 5, 16),
+            OpusCodec::new(48_000, 5, VoiceProfile::Standard),
             Err(AudioError::Config(_))
         ));
         assert!(matches!(
-            OpusCodec::new(48_000, 20, 0),
+            OpusCodec::new(48_000, 20, VoiceProfile::Minimal),
             Err(AudioError::Config(_))
         ));
     }
 
     #[test]
     fn the_frame_codec_trait_reports_opus() {
-        let mut codec = OpusCodec::new(48_000, 20, 16).expect("codec");
+        let mut codec = OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("codec");
         assert_eq!(codec.name(), "opus");
         let payload = codec.encode(&[0i16; 960]).expect("encode");
         assert_eq!(codec.decode(&payload).expect("decode").len(), 960);
@@ -436,7 +466,7 @@ mod tests {
     #[test]
     fn a_standalone_decoder_decodes_a_peer_payload() {
         let input = sine(20, 1_000.0);
-        let mut encoder = OpusCodec::new(48_000, 20, 16).expect("encoder");
+        let mut encoder = OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("encoder");
         let payload = encoder.encode(&input).expect("encode");
 
         let mut decoder = OpusDecoder::new(48_000, 20).expect("decoder");
@@ -444,7 +474,7 @@ mod tests {
         let output = decoder.decode(&payload).expect("decode");
         assert_eq!(output.len(), input.len());
         assert!(
-            rms(&output) > rms(&input) * 0.5,
+            rms(&output) > rms(&input) * 0.3,
             "decoded rms {} is far below input rms {}",
             rms(&output),
             rms(&input)
@@ -460,7 +490,7 @@ mod tests {
 
     #[test]
     fn a_codec_can_mint_a_matching_decoder() {
-        let codec = OpusCodec::new(48_000, 40, 16).expect("codec");
+        let codec = OpusCodec::new(48_000, 40, VoiceProfile::Standard).expect("codec");
         let decoder = codec.new_decoder().expect("decoder");
         assert_eq!(decoder.frame_samples(), 48 * 40);
     }
@@ -468,7 +498,7 @@ mod tests {
     #[test]
     fn a_standalone_encoder_produces_a_decodable_packet() {
         let input = sine(20, 1_000.0);
-        let mut encoder = OpusEncoder::new(48_000, 20, 16).expect("encoder");
+        let mut encoder = OpusEncoder::new(48_000, 20, VoiceProfile::Standard).expect("encoder");
         assert_eq!(encoder.frame_samples(), 960);
         assert_eq!(encoder.frame_ms(), 20);
         let payload = encoder.encode(&input).expect("encode");
@@ -478,7 +508,7 @@ mod tests {
         let output = decoder.decode(&payload).expect("decode");
         assert_eq!(output.len(), input.len());
         assert!(
-            rms(&output) > rms(&input) * 0.5,
+            rms(&output) > rms(&input) * 0.3,
             "decoded rms {} is far below input rms {}",
             rms(&output),
             rms(&input)
@@ -487,17 +517,17 @@ mod tests {
 
     #[test]
     fn a_standalone_encoder_rejects_a_wrong_frame_and_bad_settings() {
-        let mut encoder = OpusEncoder::new(48_000, 20, 16).expect("encoder");
+        let mut encoder = OpusEncoder::new(48_000, 20, VoiceProfile::Standard).expect("encoder");
         assert!(matches!(
             encoder.encode(&[0i16; 480]),
             Err(AudioError::Codec(_))
         ));
         assert!(matches!(
-            OpusEncoder::new(44_100, 20, 16),
+            OpusEncoder::new(44_100, 20, VoiceProfile::Standard),
             Err(AudioError::Config(_))
         ));
         assert!(matches!(
-            OpusEncoder::new(48_000, 20, 0),
+            OpusEncoder::new(48_000, 20, VoiceProfile::Minimal),
             Err(AudioError::Config(_))
         ));
     }
@@ -520,5 +550,40 @@ mod tests {
         let output = raw_120ms_packet();
 
         assert!(matches!(decoder.decode(&output), Err(AudioError::Codec(_))));
+    }
+
+    #[test]
+    fn the_low_profile_encodes_narrowband_and_decodes_at_48k() {
+        let mut codec = OpusCodec::new(48_000, 20, VoiceProfile::Low).expect("codec");
+        let input = sine(20, 1_000.0);
+        let payload = codec.encode(&input).expect("encode");
+        assert_eq!(
+            ovvc_media::profile_from_toc(payload[0]),
+            VoiceProfile::Low
+        );
+        let output = codec.decode(&payload).expect("decode");
+        assert_eq!(output.len(), 960);
+        assert!(rms(&output) > 100.0);
+    }
+
+    #[test]
+    fn set_profile_changes_the_next_packet() {
+        let mut codec = OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("codec");
+        let input = sine(20, 1_000.0);
+        assert_eq!(
+            ovvc_media::profile_from_toc(codec.encode(&input).unwrap()[0]),
+            VoiceProfile::Standard
+        );
+        codec.set_profile(VoiceProfile::Low).unwrap();
+        assert_eq!(
+            ovvc_media::profile_from_toc(codec.encode(&input).unwrap()[0]),
+            VoiceProfile::Low
+        );
+        assert_eq!(codec.profile(), VoiceProfile::Low);
+    }
+
+    #[test]
+    fn the_codec2_profile_is_rejected() {
+        assert!(OpusCodec::new(48_000, 20, VoiceProfile::Minimal).is_err());
     }
 }

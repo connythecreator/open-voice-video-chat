@@ -216,12 +216,13 @@ pub fn common_profiles(profiles: impl IntoIterator<Item = ProfileSet>) -> Profil
 
 /// Read the profile a received Opus packet was encoded at.
 ///
-/// The TOC configuration names the audio bandwidth. Narrowband, mediumband
-/// and wideband map to [`VoiceProfile::Low`]. Superwideband and fullband map
-/// to [`VoiceProfile::Standard`].
+/// The TOC configuration names the audio bandwidth. Narrowband maps to
+/// [`VoiceProfile::Low`]. Every wider mode maps to [`VoiceProfile::Standard`],
+/// because the standard tier lets the encoder choose its own mode and it is
+/// not forced to fullband.
 pub fn profile_from_toc(toc: u8) -> VoiceProfile {
     match toc >> 3 {
-        0..=11 | 16..=23 => VoiceProfile::Low,
+        0..=3 | 16..=19 => VoiceProfile::Low,
         _ => VoiceProfile::Standard,
     }
 }
@@ -356,6 +357,6 @@ mod tests {
         assert_eq!(profile_from_toc(0x00), VoiceProfile::Low);
         assert_eq!(profile_from_toc(0x78), VoiceProfile::Standard);
         assert_eq!(profile_from_toc(0xE0), VoiceProfile::Standard);
-        assert_eq!(profile_from_toc(0x40), VoiceProfile::Low);
+        assert_eq!(profile_from_toc(0x40), VoiceProfile::Standard);
     }
 }

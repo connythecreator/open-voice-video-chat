@@ -1018,7 +1018,7 @@ fn engine_config(config: &ovvc_config::Config) -> Result<EngineConfig, String> {
         sample_rate: settings.sample_rate,
         frame_ms: settings.frame_ms,
         channels: 1,
-        bitrate_kbps: profile.bitrate_kbps(),
+        profile_ceiling: profile,
         jitter_depth: DEFAULT_JITTER_DEPTH,
         capture_pipeline: pipelines.capture,
         playback_pipeline: pipelines.playback,
@@ -2865,7 +2865,7 @@ impl Daemon {
             allow_loopback_candidates: self.config.media.allow_loopback_candidates,
             allow_lan_candidates: self.config.media.allow_lan_candidates,
             audio_frame_ms: audio.frame_ms,
-            audio_bitrate_kbps: audio.bitrate_kbps,
+            audio_bitrate_kbps: audio.profile_ceiling.bitrate_kbps(),
             negotiation_timeout_ms: 5_000,
         };
         let generation = self.rtc_generation.fetch_add(1, Ordering::Relaxed) + 1;

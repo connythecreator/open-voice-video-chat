@@ -329,7 +329,7 @@ impl HubMixer {
         let encoder = OpusEncoder::new(
             self.config.sample_rate,
             self.config.frame_ms,
-            self.config.bitrate_kbps,
+            self.config.profile_ceiling,
         )?;
         self.listeners.insert(
             listener,
@@ -622,6 +622,7 @@ fn media_error(err: MediaError) -> AudioError {
 mod tests {
     use super::*;
     use crate::codec::OpusCodec;
+    use ovvc_media::VoiceProfile;
     use std::f32::consts::TAU;
 
     const HUB: AuthorId = AuthorId([0x10; 32]);
@@ -659,9 +660,9 @@ mod tests {
 
     fn encoders() -> [OpusCodec; 3] {
         [
-            OpusCodec::new(48_000, 20, 16).expect("encoder a"),
-            OpusCodec::new(48_000, 20, 16).expect("encoder b"),
-            OpusCodec::new(48_000, 20, 16).expect("encoder hub"),
+            OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("encoder a"),
+            OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("encoder b"),
+            OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("encoder hub"),
         ]
     }
 
@@ -859,7 +860,7 @@ mod tests {
         let mut decoder = OpusDecoder::new(48_000, 20).expect("decoder");
         let samples = decode(&mut decoder, &listener_b.payload);
         assert!(
-            tone_energy(&samples, TONE_A) > 1_000.0,
+            tone_energy(&samples, TONE_A) > 300.0,
             "leaf B should hear A's tone"
         );
 

@@ -131,7 +131,7 @@ impl AudioEngine {
     ) -> Result<Self> {
         config.validate()?;
 
-        let encoder = OpusCodec::new(config.sample_rate, config.frame_ms, config.bitrate_kbps)?;
+        let encoder = OpusCodec::new(config.sample_rate, config.frame_ms, config.profile_ceiling)?;
 
         let mut backend = backend;
         backend.start(&config)?;
@@ -621,6 +621,7 @@ fn media_error(err: MediaError) -> AudioError {
 mod tests {
     use super::*;
     use crate::backend::NullBackend;
+    use ovvc_media::VoiceProfile;
     use ovvc_media::packet::MediaKind;
 
     const CALL: CallId = CallId([0x6f; 16]);
@@ -631,7 +632,7 @@ mod tests {
             sample_rate: 48_000,
             frame_ms: 20,
             channels: 1,
-            bitrate_kbps: 16,
+            profile_ceiling: VoiceProfile::Standard,
             // A depth of one lets each packet play as soon as it arrives, so
             // the counter assertions are about the loop, not priming.
             jitter_depth: 1,
@@ -926,7 +927,7 @@ mod tests {
         const PEER_A: AuthorId = AuthorId([0x21; 32]);
         const PEER_B: AuthorId = AuthorId([0x22; 32]);
 
-        let mut encoder = OpusCodec::new(48_000, 20, 16).expect("encoder");
+        let mut encoder = OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("encoder");
         let mut tone_a = Vec::with_capacity(FRAMES);
         let mut tone_b = Vec::with_capacity(FRAMES);
         for _ in 0..FRAMES {
@@ -979,7 +980,7 @@ mod tests {
         const PEER_A: AuthorId = AuthorId([0x31; 32]);
         const PEER_B: AuthorId = AuthorId([0x32; 32]);
 
-        let mut encoder = OpusCodec::new(48_000, 20, 16).expect("encoder");
+        let mut encoder = OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("encoder");
         let good = encoder.encode(&sine(20, 1_000.0)).expect("encode");
 
         let mut engine = self::engine(NullBackend::silent(config()));
@@ -1007,7 +1008,7 @@ mod tests {
 
     #[test]
     fn peers_beyond_the_source_limit_are_dropped_without_an_error() {
-        let mut encoder = OpusCodec::new(48_000, 20, 16).expect("encoder");
+        let mut encoder = OpusCodec::new(48_000, 20, VoiceProfile::Standard).expect("encoder");
         let payload = encoder.encode(&sine(20, 1_000.0)).expect("encode");
 
         let mut engine = self::engine(NullBackend::silent(config()));
