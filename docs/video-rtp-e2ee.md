@@ -80,13 +80,20 @@ The packetisation foundation is implemented:
   counter only after the tag verifies.
 - `crates/ovvc-rtc/tests/rtp_packetiser.rs` carries a sealed multi-packet
   keyframe out of order and recovers it.
+- `ovvc_rtc::udp_media` runs one actor per peer over a real UDP socket: it
+  packetises and seals outgoing packets, accepts only datagrams from the
+  configured remote, extends the wrapping sequence to a 64-bit counter, opens
+  each packet and reassembles frames. A loopback test carries a sealed
+  multi-packet keyframe between two actors.
+- `MediaKeyring::stream_send_key` / `stream_recv_key` derive a per-stream key
+  from the pairwise secret, so one member's send key is the peer's receive key.
 
 Still to do:
 
-- Derive the per-stream key from the call's pairwise keyring (HKDF with a
-  stream label and SSRC), so the transport does not need an external key.
-- A UDP transport per peer with the signed candidate exchange over the control
-  plane, and `ovvc_nat` punch/birthday-scan on the same sockets.
+- A signed candidate exchange over the control plane: each member publishes its
+  UDP media endpoint (observed or mapped) and any `ovvc_nat` predictions, so a
+  peer can run `punch`/`respond` and hand the resulting endpoint to
+  `udp_media`.
 - Wire it as a media transport option and retire the synthetic header for that
   path.
 
