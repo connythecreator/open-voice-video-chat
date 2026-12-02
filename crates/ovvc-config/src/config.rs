@@ -378,6 +378,12 @@ impl AudioConfig {
                 self.profile
             )));
         }
+        if self.profile == "voice-minimal" {
+            return Err(ConfigError::Invalid(
+                "audio.profile: voice-minimal needs the Codec 2 backend, which this build does not implement"
+                    .to_string(),
+            ));
+        }
         if !SAMPLE_RATES.contains(&self.sample_rate) {
             return Err(ConfigError::Invalid(format!(
                 "audio.sample_rate: {} is not one of {SAMPLE_RATES:?}",
@@ -971,5 +977,20 @@ mod tests {
 
         config.media.ice_servers = vec!["stun:x".to_string(); MAX_ICE_SERVERS + 1];
         assert!(config.validate().is_err(), "at most eight servers");
+    }
+
+    #[test]
+    fn voice_minimal_is_rejected_with_the_codec2_message() {
+        let mut config = Config::default();
+        config.audio.profile = "voice-minimal".to_string();
+        let error = config.validate().expect_err("minimal has no backend");
+        assert!(error.to_string().contains("Codec 2"), "{error}");
+    }
+
+    #[test]
+    fn voice_low_is_accepted_as_a_ceiling() {
+        let mut config = Config::default();
+        config.audio.profile = "voice-low".to_string();
+        assert!(config.validate().is_ok());
     }
 }
