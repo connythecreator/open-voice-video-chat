@@ -90,6 +90,8 @@ use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::MediaError;
 use ovvc_media::jitter::{JitterBuffer, PushOutcome};
 use ovvc_media::pipeline::MAX_SOURCES;
+use ovvc_media::quality::{PeerQuality, ProfileController, ProfilePolicy, ReceiveQualitySet};
+use ovvc_media::{ProfileSet, VoiceProfile};
 
 use crate::backend::EngineConfig;
 use crate::codec::{OpusDecoder, OpusEncoder};
@@ -149,6 +151,8 @@ struct SourceStream {
 /// because every listener receives a different mix.
 struct ListenerSink {
     encoder: OpusEncoder,
+    controller: ProfileController,
+    profile: VoiceProfile,
     frames_encoded: u64,
     bytes_encoded: u64,
     source_frames: u64,
@@ -195,6 +199,8 @@ pub struct ListenerStats {
     pub peak: i16,
     /// RMS of every sample in every mix sent to this listener.
     pub rms: f32,
+    /// The profile this listener's downlink encoder targets.
+    pub profile: VoiceProfile,
 }
 
 /// A whole-mixer snapshot.
@@ -269,6 +275,7 @@ pub struct HubMixer {
     local_sum_squares: f64,
     local_samples: u64,
     rejected: u64,
+    quality: ReceiveQualitySet,
 }
 
 impl HubMixer {
@@ -292,6 +299,7 @@ impl HubMixer {
             local_sum_squares: 0.0,
             local_samples: 0,
             rejected: 0,
+            quality: ReceiveQualitySet::default(),
         })
     }
 
@@ -326,15 +334,21 @@ impl HubMixer {
         if self.listeners.len() >= MAX_SOURCES {
             return Ok(ListenerOutcome::AtCapacity);
         }
-        let encoder = OpusEncoder::new(
-            self.config.sample_rate,
-            self.config.frame_ms,
+        let controller = ProfileController::new(
+            self.config.allowed_profiles.intersection(ProfileSet::OPUS),
             self.config.profile_ceiling,
-        )?;
+            ProfilePolicy::default(),
+            0,
+        )
+        .map_err(|error| AudioError::Config(error.to_string()))?;
+        let profile = controller.current();
+        let encoder = OpusEncoder::new(self.config.sample_rate, self.config.frame_ms, profile)?;
         self.listeners.insert(
             listener,
             ListenerSink {
                 encoder,
+                controller,
+                profile,
                 frames_encoded: 0,
                 bytes_encoded: 0,
                 source_frames: 0,
@@ -349,6 +363,54 @@ impl HubMixer {
     /// Stop sending a mix to `listener`. Returns `true` when it was registered.
     pub fn remove_listener(&mut self, listener: AuthorId) -> bool {
         self.listeners.remove(&listener).is_some()
+    }
+
+    /// Feed one report about this listener's downlink and apply any change.
+    ///
+    /// Returns the listener's profile, or `None` when it is not registered.
+    pub fn observe_listener_quality(
+        &mut self,
+        listener: AuthorId,
+        report: &PeerQuality,
+        now_ms: u64,
+    ) -> Result<Option<VoiceProfile>> {
+        let Some(sink) = self.listeners.get_mut(&listener) else {
+            return Ok(None);
+        };
+        let profile = sink
+            .controller
+            .observe(std::slice::from_ref(report), now_ms);
+        if profile != sink.profile {
+            sink.encoder.set_profile(profile)?;
+            sink.profile = profile;
+        }
+        Ok(Some(profile))
+    }
+
+    /// Replace the allowed profile set and ceiling for every listener.
+    pub fn set_allowed_profiles(
+        &mut self,
+        allowed: ProfileSet,
+        ceiling: VoiceProfile,
+        now_ms: u64,
+    ) -> Result<()> {
+        let allowed = allowed.intersection(ProfileSet::OPUS);
+        for sink in self.listeners.values_mut() {
+            sink.controller
+                .set_allowed(allowed, ceiling, now_ms)
+                .map_err(|error| AudioError::Config(error.to_string()))?;
+            let profile = sink.controller.current();
+            if profile != sink.profile {
+                sink.encoder.set_profile(profile)?;
+                sink.profile = profile;
+            }
+        }
+        Ok(())
+    }
+
+    /// The receive-quality sample for every source this mixer hears.
+    pub fn quality_reports(&self) -> Vec<PeerQuality> {
+        self.quality.reports()
     }
 
     /// The listeners currently registered, in author order.
@@ -409,6 +471,7 @@ impl HubMixer {
             .sources
             .get_mut(&author)
             .expect("the source was inserted above");
+        self.quality.observe(author, seq);
         let outcome = source.jitter.push(seq, payload).map_err(media_error)?;
         Ok(match outcome {
             PushOutcome::Accepted => ReceiveOutcome::Accepted,
@@ -535,6 +598,7 @@ impl HubMixer {
             source_frames: sink.source_frames,
             peak: sink.peak,
             rms: rms_of(sink.sum_squares, sink.samples as usize),
+            profile: sink.profile,
         })
     }
 
@@ -622,6 +686,7 @@ fn media_error(err: MediaError) -> AudioError {
 mod tests {
     use super::*;
     use crate::codec::OpusCodec;
+    use ovvc_media::PeerQuality;
     use ovvc_media::VoiceProfile;
     use std::f32::consts::TAU;
 
@@ -1211,6 +1276,79 @@ mod tests {
         assert_eq!(
             halved_mix.rms, unity_mix.rms,
             "the hub must not scale a listener mix by its own playback gain"
+        );
+    }
+
+    #[test]
+    fn one_weak_listener_moves_only_that_encoder() {
+        let mut mixer = mixer();
+        mixer.add_listener(LEAF_A).unwrap();
+        mixer.add_listener(LEAF_B).unwrap();
+        assert_eq!(
+            mixer.listener_stats(LEAF_A).unwrap().profile,
+            VoiceProfile::Standard
+        );
+        let report = PeerQuality {
+            sender: HUB,
+            loss_permille: 80,
+            received: 9,
+            expected: 10,
+        };
+        assert_eq!(
+            mixer.observe_listener_quality(LEAF_A, &report, 0).unwrap(),
+            Some(VoiceProfile::Standard)
+        );
+        assert_eq!(
+            mixer
+                .observe_listener_quality(LEAF_A, &report, 4_000)
+                .unwrap(),
+            Some(VoiceProfile::Low)
+        );
+        assert_eq!(
+            mixer.listener_stats(LEAF_A).unwrap().profile,
+            VoiceProfile::Low
+        );
+        assert_eq!(
+            mixer.listener_stats(LEAF_B).unwrap().profile,
+            VoiceProfile::Standard
+        );
+    }
+
+    #[test]
+    fn the_hub_quality_window_reports_leaf_loss() {
+        let mut mixer = mixer();
+        for seq in [0, 2, 3] {
+            mixer.receive(LEAF_A, seq, vec![1, 2, 3]).unwrap();
+        }
+        let reports = mixer.quality_reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].expected, 4);
+        assert_eq!(reports[0].received, 3);
+    }
+
+    #[test]
+    fn a_removed_listener_returns_at_the_default_profile() {
+        let mut mixer = mixer();
+        mixer.add_listener(LEAF_A).unwrap();
+        let report = PeerQuality {
+            sender: HUB,
+            loss_permille: 80,
+            received: 9,
+            expected: 10,
+        };
+        mixer.observe_listener_quality(LEAF_A, &report, 0).unwrap();
+        mixer
+            .observe_listener_quality(LEAF_A, &report, 4_000)
+            .unwrap();
+        assert_eq!(
+            mixer.listener_stats(LEAF_A).unwrap().profile,
+            VoiceProfile::Low
+        );
+        assert!(mixer.remove_listener(LEAF_A));
+        mixer.add_listener(LEAF_A).unwrap();
+        assert_eq!(
+            mixer.listener_stats(LEAF_A).unwrap().profile,
+            VoiceProfile::Standard
         );
     }
 }
