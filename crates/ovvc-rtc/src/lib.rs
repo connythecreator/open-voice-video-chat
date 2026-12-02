@@ -58,6 +58,7 @@ pub mod manager;
 mod media;
 mod peer;
 pub mod signal;
+pub mod udp_media;
 pub mod video_e2ee;
 
 pub use config::{
