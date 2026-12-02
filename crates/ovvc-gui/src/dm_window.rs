@@ -64,6 +64,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 actions.push(Action::DetachDmWindow);
             }
             if selected.is_some()
+                && state.dm.call_channel.is_none()
+                && ui
+                    .add(egui::Button::new(
+                        egui::RichText::new("[call]").size(11.0).color(t.muted),
+                    ))
+                    .on_hover_text("Start a call in this conversation")
+                    .clicked()
+                && let Some(guild_id) = state.dm.selected
+            {
+                actions.push(Action::StartDmCall { guild_id });
+            }
+            if selected.is_some()
                 && ui
                     .add(egui::Button::new(
                         egui::RichText::new("[search]").size(11.0).color(t.muted),
@@ -187,8 +199,127 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             }
         });
 
-    egui::Panel::left("dm-conversations")
-        .exact_size(220.0)
+    if let Some(channel_id) = state.dm.call_channel
+        && let Some(guild_id) = state.dm.selected
+    {
+        let joined = state.dm.call_voice.as_ref().is_some_and(|snapshot| {
+            state
+                .identity
+                .is_some_and(|author| snapshot.members.iter().any(|member| member.author == author))
+        });
+        let muted = state.voice.muted;
+        let deafened = state.voice.deafened;
+        let push_to_talk = state.voice.push_to_talk;
+        egui::Panel::bottom("dm-call")
+            .exact_size(54.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(t.panel)
+                    .stroke(egui::Stroke::new(1.0, t.border))
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if joined {
+                        if ui
+                            .add(egui::Button::new(
+                                egui::RichText::new("[x] leave call")
+                                    .size(11.0)
+                                    .color(t.select_fg),
+                            ))
+                            .clicked()
+                        {
+                            actions.push(Action::DmVoiceLeave {
+                                guild_id,
+                                channel_id,
+                            });
+                        }
+                    } else if ui
+                        .add(egui::Button::new(
+                            egui::RichText::new("[ join call ]")
+                                .size(11.0)
+                                .color(t.select_fg),
+                        ))
+                        .clicked()
+                    {
+                        actions.push(Action::DmVoiceJoin {
+                            guild_id,
+                            channel_id,
+                            muted,
+                            deafened,
+                            push_to_talk,
+                        });
+                    }
+                    let set_flag = |actions: &mut Vec<Action>, muted, deafened, push_to_talk| {
+                        actions.push(Action::DmSetVoiceState {
+                            guild_id,
+                            channel_id,
+                            muted,
+                            deafened,
+                            push_to_talk,
+                        });
+                    };
+                    if ui
+                        .add(egui::Button::new(
+                            egui::RichText::new(if muted { "[muted]" } else { "[mute]" })
+                                .size(10.0)
+                                .color(if muted { t.yellow } else { t.muted }),
+                        ))
+                        .clicked()
+                    {
+                        set_flag(actions, !muted, deafened, push_to_talk);
+                    }
+                    if ui
+                        .add(egui::Button::new(
+                            egui::RichText::new(if deafened {
+                                "[deafened]"
+                            } else {
+                                "[deafen]"
+                            })
+                            .size(10.0)
+                            .color(if deafened { t.yellow } else { t.muted }),
+                        ))
+                        .clicked()
+                    {
+                        set_flag(actions, muted, !deafened, push_to_talk);
+                    }
+                    if ui
+                        .add(egui::Button::new(
+                            egui::RichText::new(if push_to_talk { "[ptt on]" } else { "[ptt]" })
+                                .size(10.0)
+                                .color(if push_to_talk { t.green } else { t.muted }),
+                        ))
+                        .clicked()
+                    {
+                        set_flag(actions, muted, deafened, !push_to_talk);
+                    }
+                    if let Some(snapshot) = &state.dm.call_voice {
+                        let names: Vec<String> = snapshot
+                            .members
+                            .iter()
+                            .map(|member| state.display_name(member.author))
+                            .collect();
+                        ui.label(
+                            egui::RichText::new(names.join(", "))
+                                .size(10.0)
+                                .color(t.muted),
+                        );
+                    }
+                    if let Some(audio) = &state.dm.call_audio {
+                        ui.label(
+                            egui::RichText::new(format!("{} packets", audio.packets))
+                                .size(10.0)
+                                .color(t.faint),
+                        );
+                    }
+                    if let Some(error) = &state.dm.call_error {
+                        ui.label(egui::RichText::new(error).size(10.0).color(t.red));
+                    }
+                });
+            });
+    }
+
+    egui::Panel::left("dm-conversations")        .exact_size(220.0)
         .resizable(false)
         .show(ui, |ui| {
             ui.label(
@@ -347,6 +478,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         if jump_rect.is_some() {
             state.dm.jump_to = None;
         }
+        let call_snapshot = state.dm.call_voice.clone();
+        crate::ui::draw_call_stage(ui, state, call_snapshot.as_ref(), &t);
     });
 }
 

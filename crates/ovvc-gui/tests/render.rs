@@ -2830,6 +2830,68 @@ fn detaching_the_page_requests_the_window() {
     );
 }
 
+fn dm_voice_snapshot(channel: ChannelId, author: Identity) -> VoiceSnapshot {
+    VoiceSnapshot {
+        channel_id: channel,
+        call_id: CallId::for_channel(channel),
+        members: vec![VoiceMember {
+            author: author.author_id(),
+            joined_at_ms: 10,
+            last_seen_ms: 20,
+            state: VoiceMemberState::default(),
+            profiles: ovvc_media::ProfileSet::STANDARD,
+        }],
+        topology: CallTopology::Mesh,
+        hub: None,
+        scope: ovvc_core::CallScope::Auto,
+        hub_policy: ovvc_core::HubPolicy::default(),
+        key_epoch: 0,
+        codec: None,
+        started_at_ms: 10,
+        updated_at_ms: 20,
+        master: Some(author.author_id()),
+        backup: None,
+        term: 1,
+    }
+}
+
+#[test]
+fn the_dm_page_offers_a_call_and_shows_the_bar_only_with_a_call() {
+    // No call at all: the page offers to start one.
+    let mut harness = harness_with(dm_window_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("[call]")),
+        "the dm page has no call control: {texts:?}"
+    );
+
+    // A call exists but the local member is not in it: idle join.
+    let dm_channel = ChannelId([7; 16]);
+    let mut state = dm_window_state();
+    state.dm.call_channel = Some(dm_channel);
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("[ join call ]")),
+        "the dm call bar did not offer a join: {texts:?}"
+    );
+
+    // Joined: leave and the roster are shown, and no call state is invented
+    // without the snapshot.
+    let mut state = dm_window_state();
+    state.dm.call_channel = Some(dm_channel);
+    state.dm.call_voice = Some(dm_voice_snapshot(dm_channel, me()));
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("leave call")),
+        "the joined dm call bar has no leave control: {texts:?}"
+    );
+}
+
 #[test]
 fn the_dm_window_renders_its_list_transcript_and_profile() {
     let mut harness = dm_harness(dm_window_state(), [1180.0, 760.0]);

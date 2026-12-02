@@ -4115,64 +4115,24 @@ impl Daemon {
                 muted,
                 deafened,
                 push_to_talk,
-            } => {
-                if !self.is_voice_channel(guild_id, channel_id)? {
-                    return Err(IpcError::invalid("not a voice channel"));
-                }
-                let members = self.members(guild_id);
-                let local = self.client.author_id();
-                let (outcome, added) = {
-                    let mut hub = self.control.lock().await;
-                    // Only undo the control join below when this request
-                    // actually added the local member. A concurrent join that
-                    // lost the start_audio race must not tear down the call the
-                    // winning request just reported as joined.
-                    let added = voice_call(
-                        &hub.voice_snapshot(guild_id, channel_id, &members, now_ms()),
-                        channel_id,
-                    )
-                    .map(|call| !call.members.iter().any(|member| member.author == local))
-                    .unwrap_or(true);
-                    let outcome = hub
-                        .voice_join(
-                            guild_id,
-                            channel_id,
-                            &members,
-                            muted,
-                            deafened,
-                            push_to_talk,
-                            now_ms(),
+            } => self
+                .join_voice_call(guild_id, channel_id, muted, deafened, push_to_talk)
+                .await
+                .map(Reply::Voice),
+            Op::StartDmCall { guild_id } => {
+                let channel_id = self.ensure_dm_call_channel(guild_id)?;
+                let snapshot = self
+                    .join_voice_call(guild_id, channel_id, false, false, false)
+                    .await?
+                    .ok_or_else(|| {
+                        IpcError::unsupported(
+                            "the direct call produced no snapshot".to_string(),
                         )
-                        .map_err(control_error)?;
-                    (outcome, added)
-                };
-                let snapshot = voice_call(&outcome.snapshot, channel_id);
-                self.broadcast_outcome(outcome);
-                // Create the call's keyring, publish its first epoch and start
-                // every per-call resource before any media can flow. The join
-                // forces a rotation, so the first published epoch is tied to
-                // the roster the join produced. A failure means the call would
-                // have no audio, so undo the control membership and return the
-                // reason rather than leaving a silent call behind.
-                if let Err(error) = self
-                    .start_call(guild_id, channel_id, muted, deafened, push_to_talk)
-                    .await
-                {
-                    if added {
-                        let members = self.members(guild_id);
-                        let rolled_back = {
-                            let mut hub = self.control.lock().await;
-                            hub.voice_leave(guild_id, channel_id, &members, now_ms())
-                        };
-                        if let Ok(outcome) = rolled_back {
-                            self.broadcast_outcome(outcome);
-                        }
-                    }
-                    return Err(IpcError::unsupported(format!(
-                        "the call would have no audio and was not joined: {error}"
-                    )));
-                }
-                Ok(Reply::Voice(snapshot))
+                    })?;
+                Ok(Reply::DmCall {
+                    channel_id,
+                    snapshot,
+                })
             }
             Op::VoiceLeave {
                 guild_id,
@@ -4503,6 +4463,98 @@ impl Daemon {
     /// Whether `channel_id` is a voice channel in this guild. Voice ops refuse
     /// a text channel rather than creating a control session that can never
     /// carry audio.
+    /// Find or create the one-to-one call channel in a direct-message guild.
+    ///
+    /// Direct guilds start with only a text channel, so the first call creates
+    /// a `call` voice channel on the shared log. Later calls on either side
+    /// find the same one, which is what makes both peers join one session.
+    fn ensure_dm_call_channel(&self, guild_id: GuildId) -> Result<ChannelId, IpcError> {
+        let views = self.client.list_channel_views(guild_id).map_err(to_ipc)?;
+        if let Some(view) = views
+            .iter()
+            .find(|view| view.kind == ChannelKind::Voice && view.name == "call")
+        {
+            return Ok(view.id);
+        }
+        Ok(self
+            .client
+            .create_channel_in(guild_id, "call", ChannelKind::Voice, None)
+            .map_err(to_ipc)?
+            .id)
+    }
+
+    /// Join one voice channel and start its media resources.
+    ///
+    /// Shared by [`Op::VoiceJoin`] and [`Op::StartDmCall`], so a direct call
+    /// takes exactly the same control, keyring, election and audio path as a
+    /// commune call.
+    async fn join_voice_call(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    ) -> Result<Option<VoiceSnapshot>, IpcError> {
+        if !self.is_voice_channel(guild_id, channel_id)? {
+            return Err(IpcError::invalid("not a voice channel"));
+        }
+        let members = self.members(guild_id);
+        let local = self.client.author_id();
+        let (outcome, added) = {
+            let mut hub = self.control.lock().await;
+            // Only undo the control join below when this request actually
+            // added the local member. A concurrent join that lost the
+            // start_audio race must not tear down the call the winning request
+            // just reported as joined.
+            let added = voice_call(
+                &hub.voice_snapshot(guild_id, channel_id, &members, now_ms()),
+                channel_id,
+            )
+            .map(|call| !call.members.iter().any(|member| member.author == local))
+            .unwrap_or(true);
+            let outcome = hub
+                .voice_join(
+                    guild_id,
+                    channel_id,
+                    &members,
+                    muted,
+                    deafened,
+                    push_to_talk,
+                    now_ms(),
+                )
+                .map_err(control_error)?;
+            (outcome, added)
+        };
+        let snapshot = voice_call(&outcome.snapshot, channel_id);
+        self.broadcast_outcome(outcome);
+        // Create the call's keyring, publish its first epoch and start every
+        // per-call resource before any media can flow. The join forces a
+        // rotation, so the first published epoch is tied to the roster the join
+        // produced. A failure means the call would have no audio, so undo the
+        // control membership and return the reason rather than leaving a silent
+        // call behind.
+        if let Err(error) = self
+            .start_call(guild_id, channel_id, muted, deafened, push_to_talk)
+            .await
+        {
+            if added {
+                let members = self.members(guild_id);
+                let rolled_back = {
+                    let mut hub = self.control.lock().await;
+                    hub.voice_leave(guild_id, channel_id, &members, now_ms())
+                };
+                if let Ok(outcome) = rolled_back {
+                    self.broadcast_outcome(outcome);
+                }
+            }
+            return Err(IpcError::unsupported(format!(
+                "the call would have no audio and was not joined: {error}"
+            )));
+        }
+        Ok(snapshot)
+    }
+
     fn is_voice_channel(&self, guild_id: GuildId, channel_id: ChannelId) -> Result<bool, IpcError> {
         Ok(self
             .client

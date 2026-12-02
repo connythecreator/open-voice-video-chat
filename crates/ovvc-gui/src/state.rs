@@ -115,6 +115,40 @@ pub enum RequestTag {
     DmSearch {
         guild_id: GuildId,
     },
+    /// Start or rejoin the one-to-one call from the DM page.
+    DmCall {
+        guild_id: GuildId,
+    },
+    /// The DM call's control snapshot.
+    DmControl {
+        guild_id: GuildId,
+        session_id: SessionId,
+    },
+    /// The DM call's voice snapshot.
+    DmVoice {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// The DM call's audio counters.
+    DmVoiceAudio {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// A join from the DM page.
+    DmVoiceJoin {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// A leave from the DM page.
+    DmVoiceLeave {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// A mute/deafen/PTT change from the DM page.
+    DmVoiceState {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
     /// One member's profile, fetched only to learn their avatar hash.
     AvatarProfile {
         guild_id: GuildId,
@@ -377,6 +411,31 @@ pub enum Action {
     /// Jump to one direct-conversation search hit in the DM transcript.
     OpenDmSearchHit {
         event_id: EventId,
+    },
+    /// Start or rejoin the one-to-one call from the DM page.
+    StartDmCall {
+        guild_id: GuildId,
+    },
+    /// Join the existing one-to-one call channel.
+    DmVoiceJoin {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
+    },
+    /// Leave the one-to-one call.
+    DmVoiceLeave {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// Publish the local mute/deafen/PTT flags in the one-to-one call.
+    DmSetVoiceState {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+        push_to_talk: bool,
     },
     /// Open or reopen a direct conversation from the DM window.
     OpenDmConversation {
@@ -969,6 +1028,15 @@ pub struct DmWindowState {
     pub search_hits: Vec<SearchHit>,
     /// A hit the page asked to open, scrolled to once the transcript draws.
     pub jump_to: Option<EventId>,
+    /// The one-to-one call started from the page, kept apart from the
+    /// commune's `voice` state so neither can overwrite the other.
+    pub call_channel: Option<ChannelId>,
+    pub call_voice: Option<VoiceSnapshot>,
+    pub call_control: Option<ControlSnapshot>,
+    pub call_audio: Option<VoiceAudioStats>,
+    pub call_error: Option<String>,
+    /// Ask the app for the call's control, voice and audio after a start.
+    pub call_refresh: bool,
     /// The selected conversation's event window, so edits and reactions fold
     /// the same way they do in a channel.
     pub events: Vec<SignedEvent>,
@@ -1018,6 +1086,12 @@ impl DmWindowState {
         self.searching = false;
         self.searched_query = None;
         self.jump_to = None;
+        self.call_channel = None;
+        self.call_voice = None;
+        self.call_control = None;
+        self.call_audio = None;
+        self.call_error = None;
+        self.call_refresh = false;
     }
 }
 
@@ -1847,6 +1921,19 @@ impl AppState {
                 if matches!(&tag, RequestTag::DmSearch { .. }) {
                     self.dm.searching = false;
                 }
+                if matches!(
+                    &tag,
+                    RequestTag::DmCall { .. }
+                        | RequestTag::DmControl { .. }
+                        | RequestTag::DmVoice { .. }
+                        | RequestTag::DmVoiceAudio { .. }
+                        | RequestTag::DmVoiceJoin { .. }
+                        | RequestTag::DmVoiceLeave { .. }
+                        | RequestTag::DmVoiceState { .. }
+                ) {
+                    self.dm.call_error = Some(error.message.clone());
+                    self.dm.call_refresh = false;
+                }
                 // A refused capture (no camera backend, a cancelled portal, a
                 // missing ffmpeg) belongs on the voice panel, not only in the
                 // window's general error line.
@@ -2025,6 +2112,64 @@ impl AppState {
                 if self.dm.selected == Some(guild_id) {
                     self.dm.searching = false;
                     self.dm.search_hits = hits;
+                }
+            }
+            (RequestTag::DmCall { guild_id }, Reply::DmCall { channel_id, snapshot }) => {
+                if self.dm.selected == Some(guild_id) {
+                    self.dm.call_channel = Some(channel_id);
+                    self.dm.call_voice = Some(snapshot);
+                    self.dm.call_error = None;
+                    self.dm.call_refresh = true;
+                }
+            }
+            (
+                RequestTag::DmVoice {
+                    guild_id,
+                    channel_id,
+                },
+                Reply::Voice(snapshot),
+            )
+            | (
+                RequestTag::DmVoiceJoin {
+                    guild_id,
+                    channel_id,
+                },
+                Reply::Voice(snapshot),
+            )
+            | (
+                RequestTag::DmVoiceLeave {
+                    guild_id,
+                    channel_id,
+                },
+                Reply::Voice(snapshot),
+            )
+            | (
+                RequestTag::DmVoiceState {
+                    guild_id,
+                    channel_id,
+                },
+                Reply::Voice(snapshot),
+            ) => {
+                if self.dm.selected == Some(guild_id) {
+                    self.dm.call_channel = Some(channel_id);
+                    self.dm.call_voice = snapshot;
+                    self.dm.call_error = None;
+                }
+            }
+            (
+                RequestTag::DmVoiceAudio {
+                    guild_id,
+                    channel_id,
+                },
+                Reply::VoiceAudio(stats),
+            ) => {
+                if self.dm.selected == Some(guild_id) && self.dm.call_channel == Some(channel_id) {
+                    self.dm.call_audio = stats;
+                }
+            }
+            (RequestTag::DmControl { guild_id, .. }, Reply::Control(snapshot)) => {
+                if self.dm.selected == Some(guild_id) {
+                    self.dm.call_control = Some(snapshot);
                 }
             }
             (
@@ -2708,6 +2853,14 @@ impl AppState {
                 snapshot,
                 ..
             } => {
+                // A direct call has its own state; the commune panel must not
+                // claim it and the direct page must see its own updates.
+                if self.dm.open
+                    && self.dm.selected == Some(guild_id)
+                    && self.dm.call_channel == Some(channel_id)
+                {
+                    self.dm.call_voice = snapshot.clone();
+                }
                 // Another guild's call cannot belong to this window; the
                 // selected guild's snapshot fills in when it is selected.
                 if self.selected_guild == Some(guild_id) {
@@ -2748,6 +2901,12 @@ impl AppState {
                 channel_id,
                 stats,
             } => {
+                if self.dm.open
+                    && self.dm.selected == Some(guild_id)
+                    && self.dm.call_channel == Some(channel_id)
+                {
+                    self.dm.call_audio = Some(stats.clone());
+                }
                 // The counters describe the daemon's device for the local
                 // member, so they only apply to the call this window joined.
                 if self.selected_guild == Some(guild_id) && self.voice.channel == Some(channel_id) {
@@ -5229,6 +5388,79 @@ mod tests {
         assert_eq!(state.search_hits.len(), 1);
         assert_eq!(state.searched_query.as_deref(), Some("commune"));
         assert!(state.dm.search_hits.is_empty());
+    }
+
+    #[test]
+    fn a_dm_call_reply_records_the_channel_and_snapshot() {
+        let dm_guild = GuildId([2; 32]);
+        let channel = ChannelId([4; 16]);
+        let author = identity().author_id();
+        let mut state = AppState::new();
+        state.dm.open_window();
+        state.dm.select(dm_guild);
+        let snapshot = voice_call(channel, author, VoiceMemberState::default());
+
+        state.apply_reply(
+            RequestTag::DmCall { guild_id: dm_guild },
+            Ok(Reply::DmCall {
+                channel_id: channel,
+                snapshot: snapshot.clone(),
+            }),
+        );
+
+        assert_eq!(state.dm.call_channel, Some(channel));
+        assert_eq!(
+            state.dm.call_voice.as_ref().map(|voice| voice.channel_id),
+            Some(channel)
+        );
+        assert!(state.dm.call_error.is_none());
+    }
+
+    #[test]
+    fn a_dm_voice_reply_does_not_touch_the_commune_call() {
+        let dm_guild = GuildId([2; 32]);
+        let channel = ChannelId([4; 16]);
+        let author = identity().author_id();
+        let mut state = AppState::new();
+        state.dm.open_window();
+        state.dm.select(dm_guild);
+        let snapshot = voice_call(channel, author, VoiceMemberState::default());
+
+        state.apply_reply(
+            RequestTag::DmVoice {
+                guild_id: dm_guild,
+                channel_id: channel,
+            },
+            Ok(Reply::Voice(Some(snapshot))),
+        );
+
+        assert!(state.dm.call_voice.is_some());
+        assert!(state.voice.snapshots.is_empty());
+        assert_ne!(state.voice.channel, Some(channel));
+    }
+
+    #[test]
+    fn a_dm_voice_audio_reply_fills_only_the_dm_counters() {
+        let dm_guild = GuildId([2; 32]);
+        let channel = ChannelId([4; 16]);
+        let mut state = AppState::new();
+        state.dm.open_window();
+        state.dm.select(dm_guild);
+        state.dm.call_channel = Some(channel);
+
+        state.apply_reply(
+            RequestTag::DmVoiceAudio {
+                guild_id: dm_guild,
+                channel_id: channel,
+            },
+            Ok(Reply::VoiceAudio(Some(audio_stats(20)))),
+        );
+
+        assert_eq!(
+            state.dm.call_audio.as_ref().map(|stats| stats.latency_ms),
+            Some(20)
+        );
+        assert!(state.voice.audio.is_none());
     }
 
     #[test]

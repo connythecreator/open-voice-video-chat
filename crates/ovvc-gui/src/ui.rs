@@ -1630,7 +1630,7 @@ fn preview_texture(
     preview.texture.clone()
 }
 
-fn draw_call_stage(
+pub(crate) fn draw_call_stage(
     ui: &mut egui::Ui,
     state: &mut AppState,
     snapshot: Option<&VoiceSnapshot>,

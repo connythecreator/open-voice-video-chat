@@ -52,7 +52,7 @@ use crate::transport::Endpoint;
 ///
 /// Compatibility is decided on the major number alone, so a 9.x client and a
 /// 9.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "9.3";
+pub const IPC_PROTOCOL: &str = "9.4";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -133,7 +133,10 @@ pub const IPC_PROTOCOL: &str = "9.3";
 ///    and the profile event can carry the image hash. This is a postcard
 ///    shape change, so the major number stays at 9 because the field is
 ///    appended and a 9.2 frontend never sends it.
-pub const IPC_VERSION: u16 = 23;
+/// 24: protocol 9.4. `Op::StartDmCall` and `Reply::DmCall` add a one-to-one
+///    call started from the direct-message page. Both variants are appended,
+///    so no earlier discriminant moves.
+pub const IPC_VERSION: u16 = 24;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -801,6 +804,14 @@ pub enum Op {
         capture_device: String,
         playback_device: String,
     },
+    /// Start or join the one-to-one voice call in a direct-message guild.
+    ///
+    /// Appended after the audio device ops so no earlier variant index moves.
+    /// The daemon finds or creates the `call` voice channel in the direct
+    /// guild and joins it through the same path as [`Op::VoiceJoin`].
+    StartDmCall {
+        guild_id: GuildId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -855,6 +866,12 @@ pub enum Reply {
         devices: Vec<AudioDeviceDto>,
         capture_device: String,
         playback_device: String,
+    },
+    /// The direct-message call channel and its snapshot after
+    /// [`Op::StartDmCall`]. Appended after [`Reply::AudioDevices`].
+    DmCall {
+        channel_id: ChannelId,
+        snapshot: ovvc_control::VoiceSnapshot,
     },
 }
 
@@ -1218,8 +1235,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "9.3");
-        assert_eq!(IPC_VERSION, 23);
+        assert_eq!(IPC_PROTOCOL, "9.4");
+        assert_eq!(IPC_VERSION, 24);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(9));
         // An 8.x daemon has a string `socket` where this build expects a typed
         // endpoint, so both the control snapshot and the welcome are unsafe to
@@ -1235,6 +1252,7 @@ mod tests {
         // A 9.0 client and a 9.y daemon share a major and keep talking.
         assert_eq!(protocol_major("9.0"), protocol_major(IPC_PROTOCOL));
         assert_eq!(protocol_major("9.3"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(protocol_major("9.4"), protocol_major(IPC_PROTOCOL));
     }
 
     #[test]

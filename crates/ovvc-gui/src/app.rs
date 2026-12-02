@@ -860,6 +860,52 @@ impl App {
             );
         }
 
+        // A direct call starts or rejoins from the page; the reply cannot send
+        // its follow-up reads, so the frame asks for control, voice and audio.
+        if self.state.dm.call_refresh
+            && let (Some(guild_id), Some(channel_id)) =
+                (self.state.dm.selected, self.state.dm.call_channel)
+        {
+            self.state.dm.call_refresh = false;
+            let session_id = SessionId::for_guild(guild_id);
+            let display_name = self
+                .state
+                .identity
+                .map(|author| self.state.display_name(author))
+                .unwrap_or_else(|| "Member".to_string());
+            self.bridge.send(
+                Op::ControlJoin {
+                    guild_id,
+                    session_id,
+                    display_name,
+                },
+                RequestTag::DmControl {
+                    guild_id,
+                    session_id,
+                },
+            );
+            self.bridge.send(
+                Op::VoiceSnapshot {
+                    guild_id,
+                    channel_id,
+                },
+                RequestTag::DmVoice {
+                    guild_id,
+                    channel_id,
+                },
+            );
+            self.bridge.send(
+                Op::VoiceAudio {
+                    guild_id,
+                    channel_id,
+                },
+                RequestTag::DmVoiceAudio {
+                    guild_id,
+                    channel_id,
+                },
+            );
+        }
+
         // The DM window has its own transcript. Once its channel tree names a
         // channel, load that channel without touching the commune window.
         if self.state.dm.open
@@ -1986,8 +2032,7 @@ impl App {
                     RequestTag::DmSearch { guild_id },
                 );
             }
-            Action::OpenDmSearchHit { event_id } => {
-                let Some(channel_id) = self
+            Action::OpenDmSearchHit { event_id } => {                let Some(channel_id) = self
                     .state
                     .dm
                     .search_hits
@@ -2004,6 +2049,79 @@ impl App {
                     self.state.dm.loaded_channel = None;
                     self.state.dm.history_loading = false;
                 }
+            }
+            Action::StartDmCall { guild_id } => {
+                self.state.dm.call_error = None;
+                self.bridge.send(
+                    Op::StartDmCall { guild_id },
+                    RequestTag::DmCall { guild_id },
+                );
+            }
+            Action::DmVoiceJoin {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+            } => {
+                self.state.voice.muted = muted;
+                self.state.voice.deafened = deafened;
+                self.state.voice.push_to_talk = push_to_talk;
+                self.bridge.send(
+                    Op::VoiceJoin {
+                        guild_id,
+                        channel_id,
+                        muted,
+                        deafened,
+                        push_to_talk,
+                    },
+                    RequestTag::DmVoiceJoin {
+                        guild_id,
+                        channel_id,
+                    },
+                );
+            }
+            Action::DmVoiceLeave {
+                guild_id,
+                channel_id,
+            } => {
+                self.bridge.send(
+                    Op::VoiceLeave {
+                        guild_id,
+                        channel_id,
+                    },
+                    RequestTag::DmVoiceLeave {
+                        guild_id,
+                        channel_id,
+                    },
+                );
+            }
+            Action::DmSetVoiceState {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+                push_to_talk,
+            } => {
+                self.state.voice.muted = muted;
+                self.state.voice.deafened = deafened;
+                self.state.voice.push_to_talk = push_to_talk;
+                self.bridge.send(
+                    Op::SetVoiceState {
+                        guild_id,
+                        channel_id,
+                        muted,
+                        deafened,
+                        push_to_talk,
+                        speaking: false,
+                        video: false,
+                        screen_share: false,
+                    },
+                    RequestTag::DmVoiceState {
+                        guild_id,
+                        channel_id,
+                    },
+                );
             }
             Action::OpenDmConversation { peer } => {
                 let context = self.state.dm.selected.or(self.state.selected_guild);
