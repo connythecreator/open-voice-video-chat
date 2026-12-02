@@ -89,12 +89,20 @@ The packetisation foundation is implemented:
 - `MediaKeyring::stream_send_key` / `stream_recv_key` derive a per-stream key
   from the pairwise secret, so one member's send key is the peer's receive key.
 
+The candidate also carries the ports `ovvc_nat::predict` computes for the
+media socket. If the punch fails, the actor runs a bounded `birthday_scan` on
+the peer's predicted ports with the same nonce and adopts the source that
+answers, which is the symmetric-NAT path.
+
+Audio now uses the same path when `media.transport = "udp"`: Opus frames have
+their own SSRC, sequence counter, replay window and per-stream key, and one
+UDP actor per peer carries both media kinds. A two-daemon test proves Opus
+crosses with real energy.
+
 Still to do:
 
-- Fill `predicted` in the candidate frame with `ovvc_nat::classify::predict`
-  results and run a bounded birthday scan when the punch fails.
-- Move audio onto the same packetiser, and decide whether the str0m video path
-  (and its synthetic header) is retired or kept as a transport option.
+- Decide whether the str0m video path (and its synthetic header) is retired or
+  kept as a `media.transport = "webrtc"` option.
 
 The design below remains the target. It removes the one-byte leak, gives
 per-packet authentication, and lets the receiver start decoding from any
