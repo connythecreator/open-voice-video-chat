@@ -5,9 +5,11 @@ Status: 2026-12-02. The custom packet path is wired end to end. With
 published as a signed `NatCandidate`, both peers punch, and `ovvc_rtc::udp_media`
 carries VP9 frames sealed per packet with per-stream keys. Completed frames are
 displayed as the origin author, and the star hub forwards them to the other
-leaves. The two-daemon camera test runs libp2p, WebRTC and UDP, and all four
-video tests pass. The str0m path remains for `media.transport = "webrtc"` and
-still uses the synthetic header described below.
+leaves. When `network.stun_servers` is configured, the published endpoint is
+the media socket's observed public mapping; without it, the host address is the
+candidate and the path works on a LAN only. The two-daemon camera test runs
+libp2p, WebRTC and UDP, and all four video tests pass. The str0m path remains
+for `media.transport = "webrtc"` and still uses the synthetic header below.
 
 ## Why video RTP needs a different seal than audio
 
