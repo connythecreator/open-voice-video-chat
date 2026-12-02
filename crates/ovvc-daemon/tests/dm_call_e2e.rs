@@ -408,12 +408,14 @@ async fn a_direct_message_call_joins_both_sides_on_one_channel() {
     assert_eq!(both.channel_id, channel);
     assert!(both.members.iter().any(|member| member.author == author_a));
     assert!(both.members.iter().any(|member| member.author == author_b));
-    assert!(
+    // B's own hub can lag A's by a control frame under load, so wait for it
+    // rather than reading it once.
+    wait_for(BUDGET, "B to see the two-member call", || async {
         voice_snapshot(&client_b, dm_id, channel)
             .await
-            .is_some_and(|snapshot| snapshot.members.len() == 2),
-        "B does not see the two-member call"
-    );
+            .filter(|snapshot| snapshot.members.len() == 2)
+    })
+    .await;
 
     // The call has a real audio service on both sides and the counters move.
     wait_for(BUDGET, "A's direct-call audio counters", || async {
