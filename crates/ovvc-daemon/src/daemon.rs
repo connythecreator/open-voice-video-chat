@@ -2716,6 +2716,11 @@ impl Daemon {
         {
             return;
         }
+        // Only the hub may relay another author's frame. A direct peer that
+        // claims a different origin is impersonating that author.
+        if meta.author != from && call.hub != Some(from) {
+            return;
+        }
         let source = match meta.source {
             VideoSource::Camera => VideoSourceKind::Camera,
             VideoSource::Screen => VideoSourceKind::Screen,

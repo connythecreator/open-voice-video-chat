@@ -532,10 +532,11 @@ impl RtcManager {
         if access_unit.is_empty() {
             return Err(RtcError::Packet("empty video access unit".to_owned()));
         }
-        if access_unit.len() > MAX_VIDEO_PLAINTEXT_BYTES {
+        if access_unit.len() > MAX_VIDEO_PLAINTEXT_BYTES - crate::video_e2ee::META_LEN {
             return Err(RtcError::Packet(format!(
-                "video access unit is {} bytes, at most {MAX_VIDEO_PLAINTEXT_BYTES} are accepted",
-                access_unit.len()
+                "video access unit is {} bytes, at most {} are accepted",
+                access_unit.len(),
+                MAX_VIDEO_PLAINTEXT_BYTES - crate::video_e2ee::META_LEN
             )));
         }
         for remote in targets {

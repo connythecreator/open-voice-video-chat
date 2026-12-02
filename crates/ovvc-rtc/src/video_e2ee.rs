@@ -59,7 +59,7 @@ pub struct VideoFrameMeta {
 }
 
 /// author (32) + source (1) + timestamp (8) + width (4) + height (4) + key (1).
-const META_LEN: usize = 32 + 1 + 8 + 4 + 4 + 1;
+pub const META_LEN: usize = 32 + 1 + 8 + 4 + 4 + 1;
 
 fn encode_meta(meta: &VideoFrameMeta) -> [u8; META_LEN] {
     let mut bytes = [0u8; META_LEN];
