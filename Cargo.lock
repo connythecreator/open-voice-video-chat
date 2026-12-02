@@ -5606,10 +5606,12 @@ dependencies = [
 name = "ovvc-rtc"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "if-addrs",
  "ovvc-core",
  "ovvc-crypto",
  "ovvc-media",
+ "ovvc-nat",
  "p256",
  "rand 0.8.8",
  "rcgen 0.14.10",

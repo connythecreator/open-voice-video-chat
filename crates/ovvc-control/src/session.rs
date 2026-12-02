@@ -278,7 +278,8 @@ impl ControlSession {
                 ControlKind::RtcOffer { .. }
                 | ControlKind::RtcAnswer { .. }
                 | ControlKind::RtcCandidate { .. }
-                | ControlKind::RtcBye { .. } => return Err(ControlError::RtcOutsideCall),
+                | ControlKind::RtcBye { .. }
+                | ControlKind::NatCandidate { .. } => return Err(ControlError::RtcOutsideCall),
                 ControlKind::VoiceKey { .. } => {
                     return Err(ControlError::OutsideCall("voice key"));
                 }
@@ -480,7 +481,8 @@ impl ControlSession {
             ControlKind::RtcOffer { .. }
             | ControlKind::RtcAnswer { .. }
             | ControlKind::RtcCandidate { .. }
-            | ControlKind::RtcBye { .. } => {}
+            | ControlKind::RtcBye { .. }
+            | ControlKind::NatCandidate { .. } => {}
             // A media key is broadcast to the call, verified and passed on.
             // The media plane owns the keyring; the session records only the
             // newest announced epoch so every snapshot can show it. A rejoin

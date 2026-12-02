@@ -10,8 +10,9 @@ use crate::error::{ControlError, Result};
 
 /// Version 7 extends `Priority` with the memory and recent-failure samples
 /// the daemon feeds into the election. Version 8 removes the unused `State`
-/// kind, which shifts the postcard variant indices that follow it.
-pub const CONTROL_VERSION: u16 = 8;
+/// kind, which shifts the postcard variant indices that follow it. Version 9
+/// appends `NatCandidate`, a signed UDP media endpoint for NAT traversal.
+pub const CONTROL_VERSION: u16 = 9;
 /// Control frames carry a roster, a codec decision, a typing marker or an
 /// SDP/ICE signal, never media itself. A frame larger than this is a protocol
 /// error, not a big payload.
@@ -297,6 +298,20 @@ pub enum ControlKind {
     VoiceSyncRequest {
         channel_id: ChannelId,
     },
+    /// A call member's UDP media endpoint for NAT traversal, addressed to one
+    /// peer.
+    ///
+    /// `endpoint` is an `ip:port` the sender believes the peer can reach.
+    /// `predicted` lists ports the sender's NAT is expected to allocate for
+    /// this peer, so the receiver can scan them when a direct endpoint fails.
+    /// The frame is signed, so the endpoint and predictions are authenticated
+    /// by the sender's identity.
+    NatCandidate {
+        channel_id: ChannelId,
+        to: AuthorId,
+        endpoint: String,
+        predicted: Vec<u16>,
+    },
 }
 
 impl ControlKind {
@@ -315,7 +330,8 @@ impl ControlKind {
             | ControlKind::RtcCandidate { channel_id, .. }
             | ControlKind::RtcBye { channel_id, .. }
             | ControlKind::VoiceKey { channel_id, .. }
-            | ControlKind::VoiceSyncRequest { channel_id } => Some(*channel_id),
+            | ControlKind::VoiceSyncRequest { channel_id }
+            | ControlKind::NatCandidate { channel_id, .. } => Some(*channel_id),
             _ => None,
         }
     }
@@ -330,6 +346,14 @@ impl ControlKind {
             | ControlKind::RtcAnswer { channel_id, to, .. }
             | ControlKind::RtcCandidate { channel_id, to, .. }
             | ControlKind::RtcBye { channel_id, to } => Some((*channel_id, *to)),
+            _ => None,
+        }
+    }
+
+    /// The call and peer a NAT candidate is addressed to, if this is one.
+    pub fn nat_target(&self) -> Option<(ChannelId, AuthorId)> {
+        match self {
+            ControlKind::NatCandidate { channel_id, to, .. } => Some((*channel_id, *to)),
             _ => None,
         }
     }
@@ -836,5 +860,30 @@ mod tests {
             public_key: [0; 32],
         };
         assert!(matches!(sign(zero_key), Err(ControlError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_nat_candidate_frame_signs_and_routes_to_one_peer() {
+        let identity = Identity::generate();
+        let peer = AuthorId([3; 32]);
+        let channel = ChannelId([2; 16]);
+        let frame = ControlFrame::sign(
+            &identity,
+            guild(),
+            SessionId::for_guild(guild()),
+            0,
+            ControlKind::NatCandidate {
+                channel_id: channel,
+                to: peer,
+                endpoint: "198.51.100.7:5000".to_string(),
+                predicted: vec![5001, 5002],
+            },
+            1,
+        )
+        .expect("sign");
+        frame.verify().expect("verify");
+        assert_eq!(frame.kind.voice_channel(), Some(channel));
+        assert_eq!(frame.kind.nat_target(), Some((channel, peer)));
+        assert_eq!(frame.kind.rtc_target(), None);
     }
 }

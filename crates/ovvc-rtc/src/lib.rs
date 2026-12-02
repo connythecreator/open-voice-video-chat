@@ -56,6 +56,7 @@ mod dtls;
 pub mod error;
 pub mod manager;
 mod media;
+pub mod nat_punch;
 mod peer;
 pub mod signal;
 pub mod udp_media;
