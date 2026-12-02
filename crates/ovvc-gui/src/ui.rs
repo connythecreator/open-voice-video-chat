@@ -1488,13 +1488,7 @@ fn draw_voice_panel(
                     .color(t.muted),
                 );
                 let link = voice_link_line(audio);
-                let color = if audio.transport != "webrtc" {
-                    t.muted
-                } else if audio.relayed {
-                    t.yellow
-                } else {
-                    t.green
-                };
+                let color = transport_colour(audio, t);
                 ui.label(RichText::new(link).size(10.0).color(color));
                 let e2ee = voice_e2ee_line(audio);
                 let e2ee_color = if audio.e2ee && audio.epoch > 0 {
@@ -1516,13 +1510,7 @@ fn draw_voice_panel(
                 // transport internals: the link line is the one transport
                 // datum they show, and the compact E2EE state stays visible.
                 let link = voice_link_line(audio);
-                let color = if audio.transport != "webrtc" {
-                    t.muted
-                } else if audio.relayed {
-                    t.yellow
-                } else {
-                    t.green
-                };
+                let color = transport_colour(audio, t);
                 ui.label(RichText::new(link).size(10.0).color(color));
                 let active = audio.e2ee && audio.epoch > 0;
                 ui.label(
@@ -1772,16 +1760,34 @@ fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
 /// belong to the WebRTC transport, so the libp2p fallback marks them as
 /// unavailable rather than showing zeroes that were never measured.
 fn voice_link_line(audio: &VoiceAudioStats) -> String {
-    if audio.transport == "webrtc" {
-        let link = if audio.relayed { "relayed" } else { "direct" };
-        format!(
-            "link: webrtc  rtt={}ms  lost={}  {link}",
-            audio.rtt_ms, audio.packets_lost
-        )
+    match audio.transport.as_str() {
+        "webrtc" => {
+            let link = if audio.relayed { "relayed" } else { "direct" };
+            format!(
+                "link: webrtc  rtt={}ms  lost={}  {link}",
+                audio.rtt_ms, audio.packets_lost
+            )
+        }
+        // The custom UDP path seals each packet but does not measure RTT,
+        // loss or relay state, so it must not invent them.
+        "udp" => "link: udp  sealed per packet  rtt=-  lost=-  relay=-".to_string(),
+        _ => {
+            // The libp2p fallback never measures relay state, so it must not
+            // claim the link is direct.
+            format!("link: {}  rtt=-  lost=-  relay=unknown", audio.transport)
+        }
+    }
+}
+
+/// The colour for the link line: a measured WebRTC relay is a warning, the
+/// two first-class transports are healthy, anything else is a muted fallback.
+fn transport_colour(audio: &VoiceAudioStats, t: &theme::Palette) -> Color32 {
+    if audio.transport == "webrtc" && audio.relayed {
+        t.yellow
+    } else if audio.transport == "webrtc" || audio.transport == "udp" {
+        t.green
     } else {
-        // The libp2p fallback never measures relay state, so it must not
-        // claim the link is direct.
-        format!("link: {}  rtt=-  lost=-  relay=unknown", audio.transport)
+        t.muted
     }
 }
 

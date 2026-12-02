@@ -5154,7 +5154,11 @@ impl Daemon {
                 .collect(),
             audio_backend_selected: ovvc_audio::resolved_backend(requested).to_string(),
             audio_codecs: vec!["opus".to_string()],
-            media_transports_compiled: vec!["webrtc".to_string(), "libp2p".to_string()],
+            media_transports_compiled: vec![
+                "webrtc".to_string(),
+                "udp".to_string(),
+                "libp2p".to_string(),
+            ],
             media_transport_selected: self.config.media.transport.clone(),
             features,
             video_descriptor_only: false,

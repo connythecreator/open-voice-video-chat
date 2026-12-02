@@ -58,7 +58,7 @@ can each be replaced without dragging the others along.
 | `ovvc-crypto` | Per-call X25519 key agreement, ChaCha20-Poly1305 media sealing, key epochs and key topology |
 | `ovvc-media` | Transport-free call state, topology, codec profiles, media packet, jitter buffer, level detection, loopback harness and audio pipelines |
 | `ovvc-audio` | Opus 48 kHz mono, device backends, the mesh audio engine, the star hub mixer and the call service |
-| `ovvc-rtc` | WebRTC audio transport, SDP/ICE signalling values and per-peer RTP sample handling |
+| `ovvc-rtc` | WebRTC audio/video transport and the custom sealed UDP media path (RTP, candidate exchange, punch and scan) |
 | `ovvc-control` | Signed ephemeral control plane: roster, presence, typing, voice signalling, RTC signalling and the media election |
 | `ovvc-net` | libp2p transport, sync protocol, mDNS, Kademlia, relay/DCUtR, and port mapping through `ovvc-nat` |
 | `ovvc-client` | Frontend facade composing `ovvc-core`, `ovvc-store` and `ovvc-net` |
@@ -159,7 +159,7 @@ reaches a peer, and `ovvc-control` decides what it means.
 Voice is described in detail in [MEDIA.md](MEDIA.md). The short version is that
 `ovvc-media` owns the transport-free call state, `ovvc-crypto` owns the
 pairwise sealing, `ovvc-audio` owns Opus and the devices, and `ovvc-rtc` owns
-the WebRTC transport. The daemon wires them into one call.
+the WebRTC and custom UDP media transports. The daemon wires them into one call.
 
 A two-member call is always a direct pair. An `Auto` scope keeps a mesh up to
 six members, then moves to a flat star, and an explicit `Star` scope moves as

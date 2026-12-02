@@ -469,7 +469,7 @@ impl VideoConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MediaConfig {
-    /// How media is carried: `"webrtc"` or `"libp2p"`.
+    /// How media is carried: `"webrtc"`, `"udp"` or `"libp2p"`.
     pub transport: String,
     /// STUN/TURN URLs handed to the media engine. Empty means host candidates
     /// only.

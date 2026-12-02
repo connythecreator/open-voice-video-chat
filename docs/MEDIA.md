@@ -161,7 +161,7 @@ a leaf can decrypt only its own mix.
 
 ## Transports
 
-Two transports carry the same encrypted packet.
+Three transports carry the same encrypted packet.
 
 **WebRTC.** `ovvc-rtc` uses `str0m` 0.25 with its pure-Rust `rust-crypto`
 backend. Each remote author gets a sans-IO driver task with one UDP socket per
@@ -177,6 +177,19 @@ signer, so neither aws-lc nor CMake is required. This phase gathers host and
 loopback candidates only, rejects a non-empty `ice_servers` or `force_relay` in
 `RtcConfig::validate`, and does not gather IPv6 candidates. STUN and TURN are a
 follow-up design.
+
+**Custom UDP.** `media.transport = "udp"` uses `ovvc-rtc`'s own packet path.
+`ovvc-media::rtp` packetises VP9 into RTP fragments and Opus into single RTP
+frames; `ovvc-crypto::StreamSealer` seals each packet with a nonce of SSRC and
+an extended counter, so packets authenticate independently and audio and video
+have separate counters. Frame metadata (origin author, source, dimensions) is
+sealed inside the first video packet. Each media peer gets one UDP socket; its
+endpoint is published in a signed `NatCandidate` control frame, both sides
+punch with a nonce derived from the call and the author pair, and a failed
+punch scans the peer's predicted ports. A star hub forwards both media kinds
+with the origin preserved. With `daemon.network.stun_servers` set, the endpoint
+is the socket's observed public mapping; without it, the host address is the
+candidate and the path works on a LAN only.
 
 **libp2p fallback.** The same `MediaPacket` can travel directly over the libp2p
 request-response path. The payload is sealed with the same keyring, so the

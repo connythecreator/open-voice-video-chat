@@ -40,8 +40,11 @@ the network map and star voice.
   each leaf once, mixes per listener and re-encrypts a separate downlink. The
   frontends report the real `media star` path and the `keys leaf->hub` key
   rule.
-* **Two media transports.** WebRTC audio through `webrtc-rs` and a libp2p
-  media fallback, both carrying the same encrypted packet.
+* **Three media transports.** WebRTC through `str0m` (audio and video), a
+  custom sealed UDP path that carries audio and video over one socket per peer
+  with per-packet encryption, signed NAT candidate exchange, punching and a
+  predicted-port scan, and a libp2p media fallback. All three carry the same
+  encrypted packet.
 * **One daemon, several frontends.** The daemon owns the store, the identity
   and every network node, and the CLI, TUI and GUI attach over a local Unix
   socket. The GUI starts a daemon when none is running.
@@ -197,6 +200,7 @@ Focused media verification:
 scripts/star-media-verify.sh          # star key rule and three-daemon star media
 scripts/star-media-verify.sh --direct # two-person libp2p and WebRTC calls
 scripts/star-media-verify.sh --all    # the above plus takeover and jitter
+scripts/manual-udp-call.sh            # two isolated GUI clients on the custom UDP path
 ```
 
 Infrastructure tests that need a display, DBus, a pseudo terminal or a Vulkan
