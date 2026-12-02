@@ -6,9 +6,9 @@ frame is latency-sensitive and worthless once stale. It is also separate from
 the control plane, which carries the signed signalling that tells a peer where
 to send media and which key to use.
 
-This document describes the shipped v0.1 path. Video and screen sharing are
-not implemented, even where the packet format or a negotiated codec name has a
-place for them.
+This document describes the shipped v0.1 path, which carries voice and video
+over the same encrypted media transports. Camera and screen capture feed a
+realtime VP9 encoder, and a late joiner asks for a fresh keyframe.
 
 ## Call state and topology
 
@@ -257,8 +257,10 @@ playback side without tearing down audio state.
 
 ## Limits
 
-* No video capture, video track, screen share or live video codec path. Video
-  is a descriptor and a negotiated name only.
+* Video is single-layer VP9. An encoder that emits several spatial layers in
+  one access unit is not supported. Camera capture on Linux needs the daemon
+  built with the `v4l2` feature, and screen capture uses the desktop portal or
+  FFmpeg.
 * No live Codec 2 or 8 kHz path. The lower voice profiles are types for future
   work, not a shipped backend.
 * No per-message ratchet and no explicit key confirmation. An install of the

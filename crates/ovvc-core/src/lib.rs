@@ -22,7 +22,8 @@ pub use error::{CoreError, Result};
 pub use identity::Identity;
 pub use invite::{Invite, InviteBody};
 pub use media::{
-    CallId, MAX_MEDIA_PACKET_BYTES, MAX_MEDIA_PLAINTEXT_BYTES, MEDIA_WIRE_OVERHEAD_BYTES,
+    CallId, MAX_MEDIA_PACKET_BYTES, MAX_MEDIA_PLAINTEXT_BYTES, MAX_VIDEO_FRAME_BYTES,
+    MEDIA_WIRE_OVERHEAD_BYTES,
 };
 pub use mentions::{has_mention_syntax, parse_mentions};
 pub use model::{

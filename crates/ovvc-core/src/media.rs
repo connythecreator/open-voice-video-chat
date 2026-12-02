@@ -72,6 +72,14 @@ pub const MEDIA_WIRE_OVERHEAD_BYTES: usize = 28;
 /// plaintext limit.
 pub const MAX_MEDIA_PACKET_BYTES: usize = MAX_MEDIA_PLAINTEXT_BYTES + MEDIA_WIRE_OVERHEAD_BYTES;
 
+/// Largest plaintext one video access unit may carry.
+///
+/// A video access unit is a whole frame, far larger than an audio packet.
+/// The custom packetiser fragments it into RTP packets, and the depacketiser
+/// enforces this limit so a peer cannot make the daemon retain an unbounded
+/// assembly.
+pub const MAX_VIDEO_FRAME_BYTES: usize = 1024 * 1024;
+
 #[cfg(test)]
 mod tests {
     use super::*;

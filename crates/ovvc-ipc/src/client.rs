@@ -245,8 +245,36 @@ async fn supervisor(
                     terminal: false,
                 });
                 let _ = events.send(DaemonEvent::Disconnected { reason });
-                tokio::time::sleep(backoff).await;
+                if !wait_for_backoff(backoff, &mut commands).await {
+                    return;
+                }
                 backoff = (backoff * 2).min(RECONNECT_MAX);
+            }
+        }
+    }
+}
+
+/// Wait out the reconnect backoff, answering queued calls at once.
+///
+/// The sleep used to leave a request waiting until the retry woke up, even
+/// though the daemon was already known to be unreachable.
+///
+/// Returns false when the client is shutting down.
+async fn wait_for_backoff(
+    backoff: Duration,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + backoff;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return true,
+            command = commands.recv() => match command {
+                Some(Command::Call { reply, .. }) => {
+                    let _ = reply.send(Err(IpcError::not_connected(
+                        "daemon is not reachable; is `ovvc-daemon` running?",
+                    )));
+                }
+                Some(Command::Shutdown) | None => return false,
             }
         }
     }
@@ -571,6 +599,30 @@ mod tests {
             .await
             .unwrap()
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_during_backoff_is_answered_without_waiting_for_the_sleep() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DaemonClient::new(dir.path().join("missing.sock"));
+        for _ in 0..200 {
+            let state = client.state();
+            if state.reconnect_attempts >= 1 && !state.connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_millis(100), client.call(Op::Identity))
+            .await
+            .expect("the request must not wait out the reconnect sleep")
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotConnected);
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "waited {:?}",
+            started.elapsed()
         );
     }
 

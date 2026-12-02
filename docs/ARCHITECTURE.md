@@ -207,8 +207,9 @@ channel-deletion controls, and the policy view is read-only.
 
 v0.1 replicates the full history of a commune and does not shard it. Guild
 policy is a read model, so the axes are signed and visible but not yet
-enforced. Video is a descriptor and a negotiated name only, with no capture or
-codec path, and the frontends hide the video and screen-share controls. There
+enforced. Video is single-layer VP9 over the same media transports as voice,
+the GUI exposes camera and screen-share controls, and the TUI does not yet.
+Camera capture needs the `v4l2` feature. There
 is no plugin loader or sandbox, no server-authoritative mode and no relay-only
 path, and the frontends hide those controls as well. Media keys rotate per
 epoch, not per message, so there is forward secrecy for an old epoch but no

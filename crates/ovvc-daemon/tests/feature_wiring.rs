@@ -127,8 +127,12 @@ async fn a_default_build_reports_null_and_a_pipewire_build_reports_auto() {
     );
     assert_eq!(
         report.media_transports_compiled,
-        vec!["webrtc".to_string(), "libp2p".to_string()],
-        "both media transports must be reported"
+        vec![
+            "webrtc".to_string(),
+            "udp".to_string(),
+            "libp2p".to_string()
+        ],
+        "all three media transports must be reported"
     );
     assert_eq!(report.media_transport_selected, "webrtc");
     assert!(

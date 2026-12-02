@@ -443,6 +443,9 @@ pub struct Daemon {
     /// Completed UDP frames, drained by the UDP pump.
     udp_frames: mpsc::Sender<UdpFrameEvent>,
     udp_frame_rx: tokio::sync::Mutex<Option<mpsc::Receiver<UdpFrameEvent>>>,
+    /// The configured STUN observers, resolved once so a call join does not
+    /// repeat DNS per media peer.
+    stun_observers: tokio::sync::OnceCell<Vec<std::net::SocketAddr>>,
     /// Incoming fragment reassembly per call.
     video_reassembly: Mutex<HashMap<(GuildId, ChannelId), VideoReassembler>>,
     /// Outgoing fragment ids and sequence numbers per call.
@@ -540,6 +543,7 @@ impl Daemon {
             udp: tokio::sync::Mutex::new(HashMap::new()),
             udp_frames,
             udp_frame_rx: tokio::sync::Mutex::new(Some(udp_frame_rx)),
+            stun_observers: tokio::sync::OnceCell::new(),
             video_reassembly: Mutex::new(HashMap::new()),
             video_counters: Mutex::new(HashMap::new()),
             crypto: tokio::sync::Mutex::new(HashMap::new()),
@@ -1592,6 +1596,7 @@ impl Daemon {
             self.send_udp_video(
                 guild_id,
                 channel_id,
+                &call,
                 local,
                 source,
                 timestamp_ms,
@@ -2310,9 +2315,13 @@ impl Daemon {
         };
         let local = self.client.author_id();
         let peers = media_peers(&call, local);
-        for peer in peers {
-            self.ensure_udp_peer(guild_id, channel_id, peer).await;
-        }
+        // One socket per peer still observes separately, but the observations
+        // do not need to run one after another. A dead STUN server must not
+        // delay signalling for every other peer in the call.
+        let setups = peers
+            .into_iter()
+            .map(|peer| self.ensure_udp_peer(guild_id, channel_id, peer));
+        futures::future::join_all(setups).await;
     }
 
     /// Bind one peer's socket and publish this member's candidate for it.
@@ -2333,9 +2342,10 @@ impl Daemon {
             if let Some((has_handle, endpoint, ssrc, predicted, started_at)) = existing {
                 // A candidate can race the peer's VoiceJoin and be refused as
                 // outside the call. Both sides resend for a short window so a
-                // lost first frame is recovered, then stop once actors exist.
-                const RETRY: std::time::Duration = std::time::Duration::from_secs(10);
-                if has_handle && started_at.elapsed() >= RETRY {
+                // lost first frame is recovered. Once the peer's actor exists,
+                // its candidate already triggered this side's send, so no
+                // further retry can change anything.
+                if !candidate_retry_due(has_handle, started_at.elapsed()) {
                     return;
                 }
                 drop(udp);
@@ -2393,6 +2403,28 @@ impl Daemon {
             .await;
     }
 
+    /// The configured STUN servers, resolved once for the process.
+    ///
+    /// A call join used to resolve every server again for every media peer,
+    /// with DNS outside the observation timeout, so a slow resolver could
+    /// stall the control pump.
+    async fn stun_observers(&self) -> &[std::net::SocketAddr] {
+        self.stun_observers
+            .get_or_init(|| async {
+                let mut observers = Vec::new();
+                for server in &self.config.daemon.network.stun_servers {
+                    if let Ok(addresses) = tokio::net::lookup_host(server.as_str()).await
+                        && let Some(address) =
+                            addresses.into_iter().find(|address| address.is_ipv4())
+                    {
+                        observers.push(address);
+                    }
+                }
+                observers
+            })
+            .await
+    }
+
     /// The public endpoint and predicted ports of one media socket, observed
     /// through the configured STUN servers. Both are empty when none are
     /// configured or none answer.
@@ -2400,36 +2432,23 @@ impl Daemon {
         &self,
         socket: &tokio::net::UdpSocket,
     ) -> (Option<std::net::SocketAddr>, Vec<u16>) {
-        let servers = &self.config.daemon.network.stun_servers;
-        if servers.is_empty() {
+        if self.config.daemon.network.stun_servers.is_empty() {
             return (None, Vec::new());
         }
-        let mut observers = Vec::new();
-        for server in servers {
-            if let Ok(addresses) = tokio::net::lookup_host(server.as_str()).await
-                && let Some(address) = addresses.into_iter().find(|address| address.is_ipv4())
-            {
-                observers.push(address);
-            }
-        }
+        let observers = self.stun_observers().await;
         if observers.len() < 2 {
             return (None, Vec::new());
         }
         let Ok(Ok(observations)) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            ovvc_nat::observe(socket, &observers, std::time::Duration::from_secs(1)),
+            ovvc_nat::observe(socket, observers, std::time::Duration::from_secs(1)),
         )
         .await
         else {
             return (None, Vec::new());
         };
         let profile = ovvc_nat::classify(&observations);
-        let predicted = ovvc_nat::predict(
-            &profile,
-            &observations,
-            std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-            32,
-        );
+        let predicted = ovvc_nat::predict(&profile, &observations, 32);
         (
             observations.first().map(|observation| observation.external),
             predicted,
@@ -2479,6 +2498,17 @@ impl Daemon {
         if to != self.client.author_id() {
             return;
         }
+        // Only a current media neighbour may advertise an endpoint. Without
+        // this a stale mesh peer or a leaf in a star could open a direct path
+        // the topology does not allow, and could point the punch or scan at an
+        // address of its choosing.
+        let local = self.client.author_id();
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return;
+        };
+        if !media_peers(&call, local).contains(&frame.from) {
+            return;
+        }
         let ControlKind::NatCandidate {
             endpoint,
             ssrc,
@@ -2517,6 +2547,12 @@ impl Daemon {
         peer_ssrc: u32,
         predicted: Vec<u16>,
     ) {
+        // The control frame is already validated, but cap again here so a
+        // directly constructed call cannot hand the scan an unbounded list.
+        let predicted: Vec<u16> = predicted
+            .into_iter()
+            .take(ovvc_control::MAX_NAT_PREDICTED_PORTS)
+            .collect();
         self.ensure_udp_peer(guild_id, channel_id, from).await;
         let scan_targets: Vec<std::net::SocketAddr> = predicted
             .iter()
@@ -2622,6 +2658,7 @@ impl Daemon {
         &self,
         guild_id: GuildId,
         channel_id: ChannelId,
+        call: &VoiceSnapshot,
         local: AuthorId,
         source: VideoSourceKind,
         timestamp_ms: u64,
@@ -2642,13 +2679,16 @@ impl Daemon {
             width: width16,
             height: height16,
         };
+        let allowed: HashSet<AuthorId> = media_peers(call, local).into_iter().collect();
         let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
             let udp = self.udp.lock().await;
             udp.get(&(guild_id, channel_id))
-                .map(|call| {
-                    call.peers
-                        .values()
-                        .filter_map(|peer| peer.handle.clone())
+                .map(|udp_call| {
+                    udp_call
+                        .peers
+                        .iter()
+                        .filter(|(author, peer)| allowed.contains(author) && peer.handle.is_some())
+                        .filter_map(|(_, peer)| peer.handle.clone())
                         .collect()
                 })
                 .unwrap_or_default()
@@ -2657,10 +2697,10 @@ impl Daemon {
             timestamp_90k: (timestamp_ms.saturating_mul(90) & u64::from(u32::MAX)) as u32,
             keyframe,
             meta,
-            payload: payload.to_vec(),
+            payload: Arc::from(payload),
         };
         for handle in handles {
-            let _ = handle.send_frame(frame.clone()).await;
+            let _ = handle.try_send_frame(frame.clone());
         }
     }
 
@@ -2695,13 +2735,20 @@ impl Daemon {
                 };
                 let timestamp_ms = u64::from(frame.timestamp).saturating_mul(1_000) / 90_000;
                 if local_is_hub(&call, local) && frame.meta.author != local {
+                    let allowed: HashSet<AuthorId> =
+                        media_peers(&call, local).into_iter().collect();
                     let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
                         let udp = self.udp.lock().await;
                         udp.get(&(envelope.guild_id, envelope.channel_id))
-                            .map(|call| {
-                                call.peers
+                            .map(|udp_call| {
+                                udp_call
+                                    .peers
                                     .iter()
-                                    .filter(|(author, _)| **author != envelope.from)
+                                    .filter(|(author, peer)| {
+                                        **author != envelope.from
+                                            && allowed.contains(author)
+                                            && peer.handle.is_some()
+                                    })
                                     .filter_map(|(_, peer)| peer.handle.clone())
                                     .collect()
                             })
@@ -2711,10 +2758,10 @@ impl Daemon {
                         timestamp_90k: frame.timestamp,
                         keyframe: frame.keyframe,
                         meta: frame.meta,
-                        payload: frame.payload.clone(),
+                        payload: Arc::from(frame.payload.as_slice()),
                     };
                     for handle in handles {
-                        let _ = handle.send_frame(outgoing.clone()).await;
+                        let _ = handle.try_send_frame(outgoing.clone());
                     }
                 }
                 self.emit_video_frame(
@@ -2917,6 +2964,39 @@ impl Daemon {
         }
     }
 
+    /// Close UDP actors whose authors are no longer media neighbours.
+    ///
+    /// A call that grows from a mesh into a star, or elects a new hub, changes
+    /// the set every member may send to. The actors for the old set would
+    /// otherwise keep receiving this member's audio and video.
+    async fn reconcile_udp(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        allowed: &HashSet<AuthorId>,
+    ) {
+        if !self.udp_enabled() {
+            return;
+        }
+        let mut udp = self.udp.lock().await;
+        let Some(call) = udp.get_mut(&(guild_id, channel_id)) else {
+            return;
+        };
+        let stale: Vec<AuthorId> = call
+            .peers
+            .keys()
+            .copied()
+            .filter(|author| !allowed.contains(author))
+            .collect();
+        for author in stale {
+            if let Some(peer) = call.peers.remove(&author)
+                && let Some(handle) = peer.handle
+            {
+                handle.close();
+            }
+        }
+    }
+
     /// Align the call's peer connections with its current voice roster.
     ///
     /// The lower author offers, which [`RtcManager::ensure_peer`] handles. A
@@ -2934,9 +3014,6 @@ impl Daemon {
                 "media key",
                 format!("could not refresh the call key: {error}"),
             );
-            return;
-        }
-        if !self.rtc_enabled() {
             return;
         }
         let local_author = self.client.author_id();
@@ -2964,6 +3041,10 @@ impl Daemon {
         // other member. This is the media-peer half of the topology; the key
         // set is narrowed separately in `handle_remote_voice_key`.
         let remotes: HashSet<AuthorId> = media_peers(&call, local_author).into_iter().collect();
+        // The custom UDP transport keeps one actor per peer. Close the ones the
+        // current topology no longer names before the hub mixer and RTC pass
+        // look at the call.
+        self.reconcile_udp(guild_id, channel_id, &remotes).await;
         // Keep the hub mixer's listener set equal to the current leaves, and
         // drop the mixer entirely when this daemon is not the hub.
         self.reconcile_hub_mixer(guild_id, &call, local_author);
@@ -3388,7 +3469,8 @@ impl Daemon {
         }
         match direction {
             MediaDirection::Outgoing if self.udp_enabled() => {
-                self.send_udp_audio(guild_id, channel_id, &packet).await;
+                self.send_udp_audio(guild_id, channel_id, call, &packet)
+                    .await;
             }
             MediaDirection::Outgoing if self.rtc_enabled() => {
                 self.send_rtc_audio(guild_id, channel_id, packet).await;
@@ -4234,34 +4316,32 @@ impl Daemon {
         }
     }
 
-    /// Send one encoded audio packet to every UDP media peer in a call.
+    /// Send one encoded audio packet to every current UDP media peer.
     async fn send_udp_audio(
         &self,
         guild_id: GuildId,
         channel_id: ChannelId,
+        call: &VoiceSnapshot,
         packet: &ovvc_media::MediaPacket,
     ) {
+        let local = self.client.author_id();
+        let allowed: HashSet<AuthorId> = media_peers(call, local).into_iter().collect();
         let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
             let udp = self.udp.lock().await;
             udp.get(&(guild_id, channel_id))
-                .map(|call| {
-                    call.peers
-                        .values()
-                        .filter_map(|peer| peer.handle.clone())
+                .map(|udp_call| {
+                    udp_call
+                        .peers
+                        .iter()
+                        .filter(|(author, peer)| allowed.contains(author) && peer.handle.is_some())
+                        .filter_map(|(_, peer)| peer.handle.clone())
                         .collect()
                 })
                 .unwrap_or_default()
         };
         let timestamp_48k = packet.timestamp_ms.saturating_mul(48) as u32;
-        eprintln!(
-            "udp audio: {} handles, {} bytes",
-            handles.len(),
-            packet.payload.len()
-        );
         for handle in handles {
-            let _ = handle
-                .send_audio(timestamp_48k, packet.payload.clone())
-                .await;
+            let _ = handle.try_send_audio(timestamp_48k, packet.payload.clone());
         }
     }
 
@@ -4281,9 +4361,7 @@ impl Daemon {
         };
         if let Some(handle) = handle {
             let timestamp_48k = packet.timestamp_ms.saturating_mul(48) as u32;
-            let _ = handle
-                .send_audio(timestamp_48k, packet.payload.clone())
-                .await;
+            let _ = handle.try_send_audio(timestamp_48k, packet.payload.clone());
         }
     }
 
@@ -6092,6 +6170,14 @@ fn local_is_hub(call: &VoiceSnapshot, local: AuthorId) -> bool {
     call.topology.is_star() && call.hub == Some(local)
 }
 
+/// How long a candidate is retried while the peer has no media actor.
+const CANDIDATE_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether this daemon should resend its candidate for one peer.
+fn candidate_retry_due(has_handle: bool, elapsed: std::time::Duration) -> bool {
+    !has_handle && elapsed < CANDIDATE_RETRY
+}
+
 /// Whether a rejected voice frame is a stale local call view rather than a
 /// frame a person should see as an error.
 ///
@@ -7343,6 +7429,63 @@ mod tests {
         assert_eq!(media_peers(&direct, a), vec![b]);
         assert_eq!(media_peers(&direct, b), vec![a]);
         assert!(!local_is_hub(&direct, a), "a direct pair is not a star");
+    }
+
+    #[tokio::test]
+    async fn a_udp_actor_is_removed_when_it_leaves_the_media_peers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = ovvc_config::Config::default();
+        config.media.transport = "udp".to_string();
+        let daemon = test_daemon_with_config(dir.path(), config);
+        let guild_id = GuildId([4; 32]);
+        let channel_id = ChannelId([10; 16]);
+        let (keep, stale) = (author(1), author(2));
+        let socket = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("socket"),
+        );
+        let peer = |ssrc| UdpPeer {
+            socket: Arc::clone(&socket),
+            endpoint: String::new(),
+            remote: None,
+            handle: None,
+            ssrc,
+            predicted: Vec::new(),
+        };
+        daemon.udp.lock().await.insert(
+            (guild_id, channel_id),
+            UdpCall {
+                peers: HashMap::from([(keep, peer(1)), (stale, peer(2))]),
+                started_at: std::time::Instant::now(),
+            },
+        );
+
+        let allowed: HashSet<AuthorId> = [keep].into_iter().collect();
+        daemon.reconcile_udp(guild_id, channel_id, &allowed).await;
+
+        let udp = daemon.udp.lock().await;
+        let peers = &udp
+            .get(&(guild_id, channel_id))
+            .expect("the call remains")
+            .peers;
+        assert!(peers.contains_key(&keep));
+        assert!(
+            !peers.contains_key(&stale),
+            "a peer outside the current topology must be closed"
+        );
+    }
+
+    #[test]
+    fn a_candidate_is_not_resent_once_the_peer_actor_exists() {
+        use std::time::Duration;
+        assert!(candidate_retry_due(false, Duration::ZERO));
+        assert!(candidate_retry_due(
+            false,
+            CANDIDATE_RETRY - Duration::from_millis(1)
+        ));
+        assert!(!candidate_retry_due(false, CANDIDATE_RETRY));
+        assert!(!candidate_retry_due(true, Duration::ZERO));
     }
 
     #[test]

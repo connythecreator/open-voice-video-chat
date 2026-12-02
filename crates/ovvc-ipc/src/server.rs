@@ -13,14 +13,20 @@ pub async fn bind_socket(path: &Path) -> std::io::Result<tokio::net::UnixListene
     use std::os::unix::fs::PermissionsExt;
 
     if let Some(parent) = path.parent() {
+        let existed = parent.exists();
         std::fs::create_dir_all(parent)?;
-        // The socket lives in a per-user directory whenever possible.
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        // Only restrict a directory this daemon created. The fallback socket
+        // lives directly in /tmp, and changing that shared directory to 0700
+        // would cut every other user off from it.
+        if !existed {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     if path.exists() {
         // A live daemon keeps the socket connectable. A stale one does not, and
         // refusing to start because a previous crash left a file behind would
-        // be worse than removing it.
+        // be worse than removing it. Only "refused" and "gone" mean stale: a
+        // permission or file-descriptor error must not unlink a live socket.
         match tokio::net::UnixStream::connect(path).await {
             Ok(_) => {
                 return Err(std::io::Error::new(
@@ -28,8 +34,20 @@ pub async fn bind_socket(path: &Path) -> std::io::Result<tokio::net::UnixListene
                     format!("another ovvc daemon is listening on {}", path.display()),
                 ));
             }
-            Err(_) => {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ConnectionRefused
+                    || error.kind() == std::io::ErrorKind::NotFound =>
+            {
                 let _ = std::fs::remove_file(path);
+            }
+            Err(error) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!(
+                        "could not determine whether {} is stale: {error}",
+                        path.display()
+                    ),
+                ));
             }
         }
     }
@@ -74,4 +92,34 @@ pub fn unsupported() -> std::io::Error {
         std::io::ErrorKind::Unsupported,
         "the ovvc daemon IPC transport is Unix-only",
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_live_socket_is_not_removed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("daemon.sock");
+        let _listener = bind_socket(&path).await.expect("first bind");
+        let error = bind_socket(&path).await.expect_err("second bind must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(path.exists(), "the live socket must survive");
+    }
+
+    #[tokio::test]
+    async fn an_existing_directory_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let path = dir.path().join("daemon.sock");
+        let _listener = bind_socket(&path).await.expect("bind");
+        let mode = std::fs::metadata(dir.path())
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "an existing directory must keep its mode");
+    }
 }

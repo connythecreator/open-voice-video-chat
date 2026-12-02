@@ -23,6 +23,10 @@ pub const MAX_SDP_BYTES: usize = 48 * 1024;
 /// An ICE candidate line (and any trailing attributes) is far smaller than an
 /// SDP body.
 pub const MAX_CANDIDATE_BYTES: usize = 2 * 1024;
+/// Most ports one NAT candidate may predict. The daemon predicts 32, so this
+/// leaves room for a peer with a slightly wider window without letting one
+/// frame start an unbounded UDP scan.
+pub const MAX_NAT_PREDICTED_PORTS: usize = 64;
 /// The media stream identification tag from the SDP.
 pub const MAX_RTC_MID_BYTES: usize = 64;
 /// Frames older or newer than this window are refused. A correct clock is not
@@ -579,6 +583,25 @@ fn validate_kind(kind: &ControlKind) -> Result<()> {
             }
         }
         ControlKind::RtcBye { to, .. } => validate_rtc_target(to)?,
+        ControlKind::NatCandidate {
+            to,
+            endpoint,
+            predicted,
+            ..
+        } => {
+            validate_rtc_target(to)?;
+            if endpoint.parse::<std::net::SocketAddr>().is_err() {
+                return Err(ControlError::Invalid(
+                    "nat candidate endpoint must be an IP address and a port".to_string(),
+                ));
+            }
+            if predicted.len() > MAX_NAT_PREDICTED_PORTS {
+                return Err(ControlError::Invalid(format!(
+                    "nat candidate predicts too many ports: {} (at most {MAX_NAT_PREDICTED_PORTS})",
+                    predicted.len()
+                )));
+            }
+        }
         ControlKind::VoiceKey {
             epoch, public_key, ..
         } => {
@@ -889,5 +912,47 @@ mod tests {
         assert_eq!(frame.kind.voice_channel(), Some(channel));
         assert_eq!(frame.kind.nat_target(), Some((channel, peer)));
         assert_eq!(frame.kind.rtc_target(), None);
+    }
+
+    #[test]
+    fn a_nat_candidate_is_bounded_and_names_an_address() {
+        let identity = Identity::generate();
+        let too_many = ControlKind::NatCandidate {
+            channel_id: ChannelId([2; 16]),
+            to: AuthorId([3; 32]),
+            endpoint: "198.51.100.7:5000".to_string(),
+            predicted: vec![5001; MAX_NAT_PREDICTED_PORTS + 1],
+            ssrc: 1,
+        };
+        assert!(matches!(
+            ControlFrame::sign(
+                &identity,
+                guild(),
+                SessionId::for_guild(guild()),
+                0,
+                too_many,
+                1
+            ),
+            Err(ControlError::Invalid(_))
+        ));
+
+        let bad_endpoint = ControlKind::NatCandidate {
+            channel_id: ChannelId([2; 16]),
+            to: AuthorId([3; 32]),
+            endpoint: "not an address".to_string(),
+            predicted: vec![5001],
+            ssrc: 1,
+        };
+        assert!(matches!(
+            ControlFrame::sign(
+                &identity,
+                guild(),
+                SessionId::for_guild(guild()),
+                0,
+                bad_endpoint,
+                1
+            ),
+            Err(ControlError::Invalid(_))
+        ));
     }
 }

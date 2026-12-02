@@ -15,6 +15,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use ovvc_core::MAX_VIDEO_FRAME_BYTES;
+
 use crate::{MediaError, Result};
 
 /// The fixed RTP header this layer writes and reads.
@@ -26,6 +28,10 @@ pub const VP9_DESCRIPTOR_BYTES: usize = 1;
 pub const FRAME_META_BYTES: usize = 32 + 1 + 2 + 2;
 /// Pending incomplete frames retained before the table is reset.
 const MAX_PENDING_FRAMES: usize = 64;
+/// Most fragments one access unit may hold.
+const MAX_FRAGMENTS_PER_FRAME: usize = 4096;
+/// Most bytes every pending access unit may hold together.
+const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 
 const VP9_P: u8 = 0x40;
 const VP9_B: u8 = 0x08;
@@ -279,11 +285,13 @@ struct Assembly {
     fragments: BTreeMap<u16, Vec<u8>>,
     keyframe: bool,
     meta: Option<FrameMeta>,
+    bytes: usize,
 }
 
 /// Reassembles access units by SSRC and timestamp.
 pub struct RtpDepacketiser {
     frames: HashMap<(u32, u32), Assembly>,
+    pending_bytes: usize,
 }
 
 impl Default for RtpDepacketiser {
@@ -296,6 +304,7 @@ impl RtpDepacketiser {
     pub fn new() -> Self {
         Self {
             frames: HashMap::new(),
+            pending_bytes: 0,
         }
     }
 
@@ -309,6 +318,7 @@ impl RtpDepacketiser {
         let key = (packet.header.ssrc, packet.header.timestamp);
         if self.frames.len() >= MAX_PENDING_FRAMES && !self.frames.contains_key(&key) {
             self.frames.clear();
+            self.pending_bytes = 0;
         }
         let keyframe = descriptor & VP9_P == 0;
         let mut fragment = fragment;
@@ -318,39 +328,74 @@ impl RtpDepacketiser {
             meta = Some(parsed);
             fragment = &fragment[FRAME_META_BYTES..];
         }
-        let assembly = self.frames.entry(key).or_insert_with(|| Assembly {
-            first: None,
-            last: None,
-            fragments: BTreeMap::new(),
-            keyframe,
-            meta: None,
-        });
-        if meta.is_some() {
-            assembly.meta = meta;
-        }
-        if descriptor & VP9_B != 0 {
-            assembly.first = Some(packet.header.sequence);
-        }
-        if descriptor & VP9_E != 0 {
-            assembly.last = Some(packet.header.sequence);
-        }
-        assembly
-            .fragments
-            .insert(packet.header.sequence, fragment.to_vec());
-
-        let (Some(first), Some(last)) = (assembly.first, assembly.last) else {
+        let over_limit = {
+            let assembly = self.frames.entry(key).or_insert_with(|| Assembly {
+                first: None,
+                last: None,
+                fragments: BTreeMap::new(),
+                keyframe,
+                meta: None,
+                bytes: 0,
+            });
+            if meta.is_some() {
+                assembly.meta = meta;
+            }
+            if descriptor & VP9_B != 0 {
+                assembly.first = Some(packet.header.sequence);
+            }
+            if descriptor & VP9_E != 0 {
+                assembly.last = Some(packet.header.sequence);
+            }
+            let replaced = assembly
+                .fragments
+                .insert(packet.header.sequence, fragment.to_vec());
+            let replaced_bytes = replaced.map_or(0, |old| old.len());
+            assembly.bytes = assembly
+                .bytes
+                .saturating_sub(replaced_bytes)
+                .saturating_add(fragment.len());
+            self.pending_bytes = self
+                .pending_bytes
+                .saturating_sub(replaced_bytes)
+                .saturating_add(fragment.len());
+            assembly.bytes > MAX_VIDEO_FRAME_BYTES + FRAME_META_BYTES
+                || assembly.fragments.len() > MAX_FRAGMENTS_PER_FRAME
+        };
+        // A peer that never sends the end bit, or sends an endless run of
+        // fragments, must not grow this table without bound.
+        if over_limit {
+            if let Some(assembly) = self.frames.remove(&key) {
+                self.pending_bytes = self.pending_bytes.saturating_sub(assembly.bytes);
+            }
             return None;
+        }
+        if self.pending_bytes > MAX_PENDING_BYTES {
+            self.frames.clear();
+            self.pending_bytes = 0;
+            return None;
+        }
+
+        let (first, last) = {
+            let assembly = self.frames.get(&key)?;
+            (assembly.first?, assembly.last?)
         };
         let mut payload = Vec::new();
         let mut sequence = first;
         loop {
-            payload.extend_from_slice(assembly.fragments.get(&sequence)?);
+            let fragment = self.frames.get(&key)?.fragments.get(&sequence)?;
+            payload.extend_from_slice(fragment);
             if sequence == last {
                 break;
             }
             sequence = sequence.wrapping_add(1);
         }
-        let Assembly { keyframe, meta, .. } = self.frames.remove(&key)?;
+        let Assembly {
+            keyframe,
+            meta,
+            bytes,
+            ..
+        } = self.frames.remove(&key)?;
+        self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
         Some(CompletedFrame {
             ssrc: key.0,
             timestamp: key.1,
@@ -359,11 +404,18 @@ impl RtpDepacketiser {
             payload,
         })
     }
+
+    /// Bytes held by every pending assembly. Test-only, used to prove the
+    /// bounds hold under a fragment flood.
+    #[cfg(test)]
+    fn pending_bytes(&self) -> usize {
+        self.pending_bytes
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RTP_HEADER_BYTES, RtpDepacketiser, RtpHeader, RtpPacketiser};
+    use super::{RTP_HEADER_BYTES, RtpDepacketiser, RtpHeader, RtpPacket, RtpPacketiser};
 
     fn frame(len: usize) -> Vec<u8> {
         (0..len).map(|index| (index % 251) as u8).collect()
@@ -455,6 +507,36 @@ mod tests {
                 "a frame with a hole must not complete"
             );
         }
+    }
+
+    #[test]
+    fn a_fragment_flood_stays_bounded() {
+        let meta = meta();
+        let mut depacketiser = RtpDepacketiser::new();
+        let mut completed = false;
+        for index in 0..20_000u32 {
+            let sequence = index as u16;
+            let mut payload = vec![0u8; 1_100];
+            if index == 0 {
+                payload[0] = 0x08;
+                payload[1..1 + super::FRAME_META_BYTES].copy_from_slice(&meta.encode());
+            }
+            completed |= depacketiser
+                .push(RtpPacket {
+                    header: RtpHeader {
+                        marker: false,
+                        payload_type: 96,
+                        sequence,
+                        timestamp: 1,
+                        ssrc: 1,
+                    },
+                    payload,
+                })
+                .is_some();
+        }
+        assert!(!completed, "a frame with no end bit must never complete");
+        assert!(depacketiser.pending_bytes() <= 8 * 1024 * 1024);
+        assert!(depacketiser.frames.len() <= 64);
     }
 
     #[test]

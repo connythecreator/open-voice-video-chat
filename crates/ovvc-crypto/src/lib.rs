@@ -85,8 +85,9 @@ pub const MAX_PLAINTEXT_BYTES: usize = ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 ///
 /// A video access unit is a whole frame, far larger than an audio packet, and
 /// the RTC path lets str0m fragment it into RTP packets. Audio keeps the
-/// smaller [`MAX_PLAINTEXT_BYTES`] bound.
-pub const MAX_VIDEO_PLAINTEXT_BYTES: usize = 1024 * 1024;
+/// smaller [`MAX_PLAINTEXT_BYTES`] bound. The limit is owned by core so the
+/// custom packetiser's reassembler enforces the same one.
+pub const MAX_VIDEO_PLAINTEXT_BYTES: usize = ovvc_core::MAX_VIDEO_FRAME_BYTES;
 
 /// Largest complete wire payload: `HEADER_BYTES + MAX_PLAINTEXT_BYTES + TAG_BYTES`.
 pub const MAX_CIPHERTEXT_BYTES: usize = HEADER_BYTES + MAX_PLAINTEXT_BYTES + TAG_BYTES;

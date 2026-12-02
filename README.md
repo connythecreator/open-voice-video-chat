@@ -40,6 +40,13 @@ the network map and star voice.
   each leaf once, mixes per listener and re-encrypts a separate downlink. The
   frontends report the real `media star` path and the `keys leaf->hub` key
   rule.
+* **Video and screen sharing.** Camera and screen capture feed a realtime VP9
+  encoder, and the access units travel over the same encrypted media
+  transports as voice. The GUI exposes `[camera]` and `[screen]` controls in a
+  call, a late joiner asks the capture service for a fresh keyframe, and the
+  star hub forwards the origin author's frame to the other leaves. Camera
+  capture on Linux needs the daemon built with the `v4l2` feature, and screen
+  capture uses the desktop portal or FFmpeg.
 * **Three media transports.** WebRTC through `str0m` (audio and video), a
   custom sealed UDP path that carries audio and video over one socket per peer
   with per-packet encryption, signed NAT candidate exchange, punching and a
@@ -59,13 +66,13 @@ the network map and star voice.
 
 ## What v0.1 does not implement
 
-The GUI and TUI do not expose video, camera, screen share, relay-only,
-hide-my-IP, plugin, sandbox, avatar-picking or channel-deletion controls, and
-the policy view is read-only.
+The TUI does not expose video, camera or screen-share controls yet, and both
+frontends hide relay-only, hide-my-IP, plugin, sandbox, avatar-picking and
+channel-deletion controls. The policy view is read-only.
 
-* **Video and screen sharing.** Video is a descriptor and a negotiated codec
-  name only. There is no camera capture, screen-share operation, video track or
-  live video codec path.
+* **Video in the TUI.** The GUI carries camera and screen share, the TUI does
+  not. Video is single-layer VP9, and a hardware encoder that emits several
+  spatial layers in one access unit is not supported.
 * **Plugins.** There is no plugin loader, sandbox or directory browser.
 * **Policy enforcement.** Guild policy is a signed, versioned read model. The
   settings and policy views are read-only, and enforcement, signed policy
@@ -75,10 +82,10 @@ the policy view is read-only.
   history and does not shard it.
 * **Relay-only mode, hiding your IP, avatars and channel deletion.**
 * **Windows and WSL parity.** The daemon and every frontend cross-check for
-  `x86_64-pc-windows-msvc` and attach over a per-user named pipe on the
-  `windows-parity` branch. WASAPI audio, WGC capture, a Windows tray,
-  packaging and a two-machine Windows test are still open, so Linux remains
-  the supported platform for v0.1.
+  `x86_64-pc-windows-msvc` and attach over a per-user named pipe in this tree.
+  WASAPI audio, WGC capture, a Windows tray, packaging and a two-machine
+  Windows test are still open, so Linux remains the supported platform for
+  v0.1.
 * **Mobile and web frontends.**
 
 ## Prerequisites

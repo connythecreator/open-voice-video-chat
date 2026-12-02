@@ -92,8 +92,22 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test
-        run: cargo test --workspace --locked
+      - name: Test (workspace without the daemon end-to-end suites)
+        run: cargo test --workspace --locked --exclude ovvc-daemon
+
+      - name: Daemon unit tests
+        run: cargo test -p ovvc-daemon --bins --locked
+
+      # The daemon E2E suites start real daemons and share ports and the
+      # camera. Run each file on one thread, as scripts/star-media-verify.sh
+      # does, so a loaded runner cannot make them fail for reasons the code
+      # does not have.
+      - name: Daemon end-to-end suites
+        run: |
+          for test in crates/ovvc-daemon/tests/*.rs; do
+            name=$(basename "$test" .rs)
+            cargo test -p ovvc-daemon --test "$name" --locked -- --test-threads=1
+          done
 
       # The diagnostic probe is not a shipped binary; its bin and tests are
       # behind the probe feature, so the default test run skips them. Keep the

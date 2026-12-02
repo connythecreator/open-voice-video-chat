@@ -37,6 +37,7 @@ v4l2 = ["ovvc-video/v4l2"]
 anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
+futures = "0.3"
 notify-rust = { workspace = true, optional = true }
 ovvc-audio = { path = "../ovvc-audio" }
 ovvc-client = { path = "../ovvc-client" }

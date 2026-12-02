@@ -140,17 +140,17 @@ fn classify_allocation(observations: &[Observation]) -> AllocationFunction {
     AllocationFunction::Random
 }
 
-/// The next external ports the NAT is likely to allocate towards
-/// `_destination`, at most `window` of them.
+/// The next external ports the NAT is likely to allocate, at most `window`
+/// of them.
+///
+/// The prediction comes from the observed allocation sequence. The NAT
+/// allocates per destination, so the caller should treat the result as the
+/// next ports the allocator is likely to hand out, not as a mapping that is
+/// already known to work towards a particular peer.
 ///
 /// An empty result means the profile does not justify a prediction, so the
 /// caller should not waste probes on it.
-pub fn predict(
-    profile: &NatProfile,
-    observations: &[Observation],
-    _destination: SocketAddr,
-    window: usize,
-) -> Vec<u16> {
+pub fn predict(profile: &NatProfile, observations: &[Observation], window: usize) -> Vec<u16> {
     if window == 0 {
         return Vec::new();
     }
@@ -365,7 +365,7 @@ mod tests {
             },
         ];
         let profile = classify(&observations);
-        let ports = predict(&profile, &observations, observer([10, 0, 0, 9], 3478), 3);
+        let ports = predict(&profile, &observations, 3);
         assert_eq!(ports, vec![5000]);
     }
 
@@ -377,7 +377,7 @@ mod tests {
         }];
         let profile = classify(&observations);
         assert!(
-            predict(&profile, &observations, observer([10, 0, 0, 9], 3478), 3).is_empty(),
+            predict(&profile, &observations, 3).is_empty(),
             "one sample cannot justify a prediction"
         );
     }
@@ -399,7 +399,7 @@ mod tests {
             },
         ];
         let profile = classify(&observations);
-        let ports = predict(&profile, &observations, observer([10, 0, 0, 9], 3478), 3);
+        let ports = predict(&profile, &observations, 3);
         assert_eq!(ports, vec![5003, 5004, 5005]);
     }
 
@@ -420,6 +420,6 @@ mod tests {
             },
         ];
         let profile = classify(&observations);
-        assert!(predict(&profile, &observations, observer([10, 0, 0, 9], 3478), 3).is_empty());
+        assert!(predict(&profile, &observations, 3).is_empty());
     }
 }

@@ -197,7 +197,10 @@ mod main {
             .arg("--notify")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            // A daemon that exits on a bad config or a busy store explains
+            // itself on stderr. Discarding it left the window on "offline"
+            // with nothing to report.
+            .stderr(std::process::Stdio::inherit())
             .spawn()
         {
             Ok(_) => {
