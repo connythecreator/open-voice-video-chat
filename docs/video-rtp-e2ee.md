@@ -1,14 +1,13 @@
 # Video RTP and end-to-end encryption
 
-Status: 2026-12-02. The VP9 encoder, the synthetic-header seal
-(`crates/ovvc-rtc/src/video_e2ee.rs`), the RTC video media line, and the daemon
-wiring are implemented. With `media.transport = "webrtc"` (the default), local
-capture is sealed with its metadata envelope and written as VP9 RTP samples;
-incoming video is displayed as the original author and forwarded by the star
-hub with the origin preserved; `media.transport = "libp2p"` keeps the reliable
-fragment path. The two-daemon camera test runs both transports and the RTC
-variant passes with real capture. The future custom packetiser below remains
-the clean long-term shape.
+Status: 2026-12-02. The custom packet path is wired end to end. With
+`media.transport = "udp"`, each media peer gets a UDP socket, the endpoint is
+published as a signed `NatCandidate`, both peers punch, and `ovvc_rtc::udp_media`
+carries VP9 frames sealed per packet with per-stream keys. Completed frames are
+displayed as the origin author, and the star hub forwards them to the other
+leaves. The two-daemon camera test runs libp2p, WebRTC and UDP, and all four
+video tests pass. The str0m path remains for `media.transport = "webrtc"` and
+still uses the synthetic header described below.
 
 ## Why video RTP needs a different seal than audio
 
@@ -90,12 +89,10 @@ The packetisation foundation is implemented:
 
 Still to do:
 
-- A signed candidate exchange over the control plane: each member publishes its
-  UDP media endpoint (observed or mapped) and any `ovvc_nat` predictions, so a
-  peer can run `punch`/`respond` and hand the resulting endpoint to
-  `udp_media`.
-- Wire it as a media transport option and retire the synthetic header for that
-  path.
+- Fill `predicted` in the candidate frame with `ovvc_nat::classify::predict`
+  results and run a bounded birthday scan when the punch fails.
+- Move audio onto the same packetiser, and decide whether the str0m video path
+  (and its synthetic header) is retired or kept as a transport option.
 
 The design below remains the target. It removes the one-byte leak, gives
 per-packet authentication, and lets the receiver start decoding from any
