@@ -95,6 +95,12 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # The diagnostic probe is not a shipped binary; its bin and tests are
+      # behind the probe feature, so the default test run skips them. Keep the
+      # hardware-free null-backend probe in CI explicitly.
+      - name: Audio probe
+        run: cargo test --locked -p ovvc-audio --features probe --test null_backend
+
   msrv:
     name: Minimum supported Rust version
     runs-on: ubuntu-24.04
