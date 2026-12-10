@@ -701,6 +701,16 @@ fn channel_row(
             ui.close();
         }
     });
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        node.set_label(format!(
+            "{} {} ({})",
+            channel.kind.glyph(),
+            channel.name,
+            channel.kind.label()
+        ));
+        node.set_description("Open this channel");
+    });
     response.on_hover_text(format!(
         "{} {} ({})",
         channel.kind.glyph(),

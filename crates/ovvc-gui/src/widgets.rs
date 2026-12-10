@@ -55,6 +55,7 @@ pub fn bracket_button(ui: &mut Ui, label: &str, t: &Palette) -> Response {
     let padding = egui::vec2(5.0, 2.0);
     let (rect, response) = ui.allocate_exact_size(galley.size() + 2.0 * padding, Sense::click());
     ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
         node.set_label(text);
     });
     if ui.is_rect_visible(rect) {
@@ -80,6 +81,7 @@ pub fn bracket_button(ui: &mut Ui, label: &str, t: &Palette) -> Response {
 pub fn icon_button(ui: &mut Ui, icon: &str, tooltip_text: &str, t: &Palette) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
     ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
         node.set_label(format!("[{icon}]"));
         node.set_description(tooltip_text);
     });
@@ -129,6 +131,7 @@ pub fn icon_text_button(
     let padding = vec2(5.0, 2.0);
     let (rect, response) = ui.allocate_exact_size(galley.size() + 2.0 * padding, Sense::click());
     ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
         node.set_label(text.clone());
         node.set_description(tooltip_text);
     });

@@ -616,6 +616,27 @@ fn visible_texts(harness: &egui_kittest::Harness<'_, AppState>) -> Vec<String> {
 }
 
 #[test]
+fn custom_painted_buttons_expose_the_button_role() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    // The terminal look paints these controls by hand. They must still declare
+    // the Button role, otherwise AT-SPI sees an unnamed generic node and
+    // screen readers and OS-level drivers cannot activate them.
+    let mut harness = harness_with(populated_state(), [1180.0, 760.0]);
+    harness.run();
+    for label in ["[>] join", "[i] invite"] {
+        let node = harness
+            .query_by_label(label)
+            .unwrap_or_else(|| panic!("missing {label}"));
+        assert_eq!(
+            node.accesskit_node().role(),
+            egui::accesskit::Role::Button,
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn the_current_user_card_owns_identity_and_the_members_toggle() {
     use egui_kittest::kittest::Queryable;
 

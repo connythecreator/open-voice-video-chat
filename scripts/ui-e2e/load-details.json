@@ -1,0 +1,10 @@
+[
+  {"action": "wait", "seconds": 1.0},
+  {"action": "assert_visible", "label": "details"},
+  {"action": "assert_visible", "label": "quit"},
+  {"action": "screenshot", "name": "load-before"},
+  {"action": "click", "label": "[i] details"},
+  {"action": "wait", "seconds": 0.8},
+  {"action": "screenshot", "name": "load-after"},
+  {"action": "assert_changed", "from": "load-before", "to": "load-after", "min": 100}
+]
