@@ -10,7 +10,7 @@ use libp2p::connection_limits::{self, ConnectionLimits};
 use libp2p::kad::store::MemoryStore;
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::OutboundRequestId;
-use libp2p::request_response::{self, ProtocolSupport, cbor};
+use libp2p::request_response::{self, InboundRequestId, ProtocolSupport, ResponseChannel, cbor};
 use libp2p::swarm::DialError;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent};
@@ -20,7 +20,7 @@ use libp2p::{
 };
 use ovvc_control::{ControlFrame, ReplayGuard, now_ms};
 use ovvc_core::{
-    AttachmentId, AuthorId, BLOB_CHUNK_BYTES, ChannelId, EventId, GuildId, Identity,
+    AttachmentId, AuthorId, BLOB_CHUNK_BYTES, ChannelId, EventId, EventKind, GuildId, Identity,
     MAX_ATTACHMENT_BYTES, SharedStorage, SignedEvent, SyncCursor, hash_bytes,
 };
 use ovvc_media::{CallId, MediaPacket};
@@ -151,6 +151,20 @@ const ANNOUNCE_REPUBLISH: Duration = Duration::from_secs(600);
 /// below this, so the limit only bounds the damage a caller that mixed up its
 /// roster can do: one frame must never become an unbounded fan-out storm.
 pub const MAX_MEDIA_TARGETS: usize = 32;
+
+/// Inbound `Sync`/`Deliver` budget per peer. The burst absorbs a normal join
+/// and a quick page walk; the sustained rate stops a peer from turning the
+/// receiver into a store-read amplifier. The queue bounds the requests a
+/// single peer can hold while the global in-flight cap is full.
+const PEER_REQUEST_BURST: f64 = 32.0;
+const PEER_REQUEST_REFILL_PER_SEC: f64 = 16.0;
+const MAX_INFLIGHT_PER_PEER: u32 = 4;
+const MAX_INFLIGHT_GLOBAL: u32 = 16;
+const MAX_DEFERRED_REQUESTS: usize = 64;
+const MAX_DEFERRED_PER_PEER: usize = 8;
+/// A queued request older than the request-response timeout can no longer be
+/// answered; the channel will be closed, so drop it rather than hold a slot.
+const DEFERRED_REQUEST_MAX_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum WireRequest {
@@ -615,6 +629,19 @@ pub async fn start(
     config: NodeConfig,
     event_tx: mpsc::UnboundedSender<NodeEvent>,
 ) -> Result<NodeHandle> {
+    start_with_expected_founder(config, None, event_tx).await
+}
+
+/// Start a node with a founder pinned by the invite that admitted this store.
+///
+/// A fresh joining store passes the invite's founder here; the node refuses a
+/// `GuildCreated` authored by anyone else. Existing guilds and ordinary
+/// reconnects pass `None` through [`start`].
+pub async fn start_with_expected_founder(
+    config: NodeConfig,
+    expected_founder: Option<AuthorId>,
+    event_tx: mpsc::UnboundedSender<NodeEvent>,
+) -> Result<NodeHandle> {
     // The author identity and the transport identity are derived from the same
     // ed25519 seed, which is what lets a peer id pin an author id.
     let author = Identity::from_seed(config.identity_seed);
@@ -639,11 +666,17 @@ pub async fn start(
     }
 
     if let Some(relay) = &config.relay {
-        let circuit = relay.clone().with(Protocol::P2pCircuit);
-        if let Err(error) = swarm.listen_on(circuit) {
+        if !address_allowed(relay, allow_local_addresses_from_env()) {
             let _ = event_tx.send(NodeEvent::Error(format!(
-                "failed to reserve relay circuit at {relay}: {error}"
+                "refusing to use local relay {relay} without OVVC_NET_ALLOW_LOCAL"
             )));
+        } else {
+            let circuit = relay.clone().with(Protocol::P2pCircuit);
+            if let Err(error) = swarm.listen_on(circuit) {
+                let _ = event_tx.send(NodeEvent::Error(format!(
+                    "failed to reserve relay circuit at {relay}: {error}"
+                )));
+            }
         }
     }
 
@@ -652,6 +685,7 @@ pub async fn start(
     // `DisconnectedAndNotDialing` condition on the first address and silently
     // skips every other address in the invite.
     let mut initial: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
+    let allow_local = allow_local_addresses_from_env();
     for address in &config.dial {
         // The address is not handed to Kademlia yet. A configured peer is only
         // known to be in this guild after Hello, and an unverified entry in the
@@ -659,6 +693,12 @@ pub async fn start(
         match peer_of(address) {
             Some(peer) => initial.entry(peer).or_default().push(address.clone()),
             None => {
+                if !address_allowed(address, allow_local) {
+                    let _ = event_tx.send(NodeEvent::Error(format!(
+                        "refusing to dial local address {address} without OVVC_NET_ALLOW_LOCAL"
+                    )));
+                    continue;
+                }
                 if let Err(error) = swarm.dial(address.clone()) {
                     let _ = event_tx.send(NodeEvent::Error(format!(
                         "failed to dial {address}: {error}"
@@ -695,6 +735,7 @@ pub async fn start(
         enable_upnp,
         enable_natpmp,
         status.clone(),
+        expected_founder,
     ));
 
     Ok(NodeHandle {
@@ -719,10 +760,13 @@ async fn run(
     enable_upnp: bool,
     enable_natpmp: bool,
     status: NodeStatus,
+    expected_founder: Option<AuthorId>,
 ) {
     let local_peer = *swarm.local_peer_id();
     let mut state = NodeState {
         tag: guild_id.short(),
+        expected_founder,
+        allow_local_addresses: allow_local_addresses_from_env(),
         ..NodeState::default()
     };
     for (peer, addresses) in initial {
@@ -806,6 +850,17 @@ async fn run(
                     // on every connection.
                     let _ = swarm.behaviour_mut().kad.bootstrap();
                 }
+                // Token buckets refill over time, so a queue that was blocked
+                // by a burst gets another chance even when the peer sends
+                // nothing new.
+                drain_deferred_requests(
+                    &mut swarm,
+                    &store,
+                    &event_tx,
+                    guild_id,
+                    &listen_addrs,
+                    &mut state,
+                );
                 // A Hello that proved a guild peer asks for one announcement,
                 // because the connection event that used to trigger it can no
                 // longer do so while the peer is unverified. The flag is only
@@ -1075,6 +1130,7 @@ async fn run(
                         state.sync_heads.remove(&peer_id);
                         state.pending_sync.retain(|_, pending| pending.peer != peer_id);
                         state.hello_in_flight.retain(|_, hello_peer| *hello_peer != peer_id);
+                        state.requests.forget_peer(peer_id);
                         // Known addresses are deliberately kept: they are what
                         // the automatic redial uses.
                         if state.wanted.contains(&peer_id) {
@@ -1186,6 +1242,14 @@ async fn run(
                             &mut state,
                             event,
                         );
+                        drain_deferred_requests(
+                            &mut swarm,
+                            &store,
+                            &event_tx,
+                            guild_id,
+                            &listen_addrs,
+                            &mut state,
+                        );
                     }
                     _ => {}
                 }
@@ -1236,6 +1300,126 @@ impl PeerConnections {
 
     fn is_empty(&self) -> bool {
         self.inbound.is_empty() && self.outbound.is_empty()
+    }
+}
+
+/// A token bucket and in-flight count for one peer's inbound `Sync`/`Deliver`
+/// requests.
+struct PeerBudget {
+    tokens: f64,
+    last_refill: Instant,
+    in_flight: u32,
+}
+
+impl PeerBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: PEER_REQUEST_BURST,
+            last_refill: now,
+            in_flight: 0,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.tokens = (self.tokens + elapsed * PEER_REQUEST_REFILL_PER_SEC).min(PEER_REQUEST_BURST);
+        self.last_refill = now;
+    }
+}
+
+/// One inbound request held while the global in-flight budget is full.
+struct DeferredRequest {
+    peer: PeerId,
+    connection_id: ConnectionId,
+    request_id: InboundRequestId,
+    channel: ResponseChannel<WireResponse>,
+    request: WireRequest,
+    queued_at: Instant,
+}
+
+/// Per-peer admission and a single global queue for `Sync`/`Deliver`.
+///
+/// Store reads are the expensive operation a stranger can force with a guild
+/// id, so both request kinds pass through one token bucket per peer and a
+/// capped number of requests in flight. The queue is global and bounded: a
+/// peer that arrives while the budget is full waits there instead of forcing
+/// another store read, and a peer that cannot get a slot at all is told to
+/// retry rather than silently dropped.
+#[derive(Default)]
+struct RequestGovernor {
+    peers: HashMap<PeerId, PeerBudget>,
+    inflight: HashMap<InboundRequestId, PeerId>,
+    deferred: VecDeque<DeferredRequest>,
+}
+
+impl RequestGovernor {
+    fn in_flight_global(&self) -> usize {
+        self.inflight.len()
+    }
+
+    /// Admit one request, charging the peer's bucket and recording the
+    /// in-flight slot. Returns false when the request must wait.
+    fn try_begin(&mut self, peer: PeerId, request_id: InboundRequestId, now: Instant) -> bool {
+        if self.inflight.contains_key(&request_id) {
+            return true;
+        }
+        if self.in_flight_global() >= MAX_INFLIGHT_GLOBAL as usize {
+            return false;
+        }
+        let budget = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| PeerBudget::new(now));
+        budget.refill(now);
+        if budget.in_flight >= MAX_INFLIGHT_PER_PEER || budget.tokens < 1.0 {
+            return false;
+        }
+        budget.tokens -= 1.0;
+        budget.in_flight = budget.in_flight.saturating_add(1);
+        self.inflight.insert(request_id, peer);
+        true
+    }
+
+    /// Release an in-flight slot. Safe to call for a request that was never
+    /// admitted (an immediate send failure), because the map lookup is a no-op.
+    fn finish(&mut self, request_id: InboundRequestId) {
+        if let Some(peer) = self.inflight.remove(&request_id)
+            && let Some(budget) = self.peers.get_mut(&peer)
+        {
+            budget.in_flight = budget.in_flight.saturating_sub(1);
+        }
+    }
+
+    /// Queue one request, unless the queue or this peer's share of it is full.
+    /// On refusal the entry is handed back so the caller can answer it.
+    fn defer(
+        &mut self,
+        deferred: DeferredRequest,
+    ) -> std::result::Result<(), Box<DeferredRequest>> {
+        if self.deferred.len() >= MAX_DEFERRED_REQUESTS {
+            return Err(Box::new(deferred));
+        }
+        let peer_queued = self
+            .deferred
+            .iter()
+            .filter(|entry| entry.peer == deferred.peer)
+            .count();
+        if peer_queued >= MAX_DEFERRED_PER_PEER {
+            return Err(Box::new(deferred));
+        }
+        self.deferred.push_back(deferred);
+        Ok(())
+    }
+
+    /// Drop every trace of a peer that disconnected. Its queued responses can
+    /// no longer be delivered, and keeping its bucket would let a
+    /// reconnecting peer inherit stale counters.
+    fn forget_peer(&mut self, peer: PeerId) {
+        self.peers.remove(&peer);
+        self.inflight.retain(|_, queued_peer| *queued_peer != peer);
+        self.deferred.retain(|entry| entry.peer != peer);
     }
 }
 
@@ -1343,6 +1527,15 @@ struct NodeState {
     /// Ephemeral control frames are deduplicated here before they reach the
     /// daemon, which keeps its own per-session guard for membership rules.
     control_replay: ReplayGuard,
+    /// Per-peer `Sync`/`Deliver` admission and the shared deferred queue.
+    requests: RequestGovernor,
+    /// The founder a fresh store was pinned to by an invite. While set, a
+    /// `GuildCreated` from any other author is refused, so a peer that learns
+    /// the guild id cannot claim it before the real history arrives.
+    expected_founder: Option<AuthorId>,
+    /// Whether loopback and private dial targets are allowed. Off by default;
+    /// `OVVC_NET_ALLOW_LOCAL` turns it on for two daemons on one host.
+    allow_local_addresses: bool,
 }
 
 /// One in-progress blob download.
@@ -1887,6 +2080,17 @@ fn import_and_announce(
     event: SignedEvent,
     source: Option<PeerId>,
 ) -> std::result::Result<bool, String> {
+    // A store that joined through an invite is pinned to that invite's
+    // founder. The first `GuildCreated` is what claims a guild id, so a
+    // different author here is a takeover attempt, not a history race.
+    if let Some(founder) = state.expected_founder
+        && matches!(&event.body.kind, EventKind::GuildCreated { .. })
+        && event.body.author != founder
+    {
+        let message = "guild founder does not match the invite".to_string();
+        let _ = event_tx.send(NodeEvent::Error(format!("rejected event: {message}")));
+        return Err(message);
+    }
     match store
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2120,8 +2324,43 @@ fn handle_request_response(
             message,
         } => match message {
             request_response::Message::Request {
-                request, channel, ..
+                request_id,
+                request,
+                channel,
             } => {
+                let limited = matches!(
+                    &request,
+                    WireRequest::Sync { .. } | WireRequest::Deliver { .. }
+                );
+                if limited {
+                    let now = Instant::now();
+                    if !state.requests.try_begin(peer, request_id, now) {
+                        let deferred = DeferredRequest {
+                            peer,
+                            connection_id,
+                            request_id,
+                            channel,
+                            request,
+                            queued_at: now,
+                        };
+                        match state.requests.defer(deferred) {
+                            Ok(()) => {}
+                            Err(deferred) => {
+                                let deferred = *deferred;
+                                let _ = event_tx.send(NodeEvent::Error(format!(
+                                    "refusing {peer}: request queue full"
+                                )));
+                                let _ = swarm.behaviour_mut().rr.send_response(
+                                    deferred.channel,
+                                    WireResponse::Error {
+                                        message: "request queue full".to_string(),
+                                    },
+                                );
+                            }
+                        }
+                        return;
+                    }
+                }
                 let (response, close) = handle_request(
                     swarm,
                     store,
@@ -2138,6 +2377,12 @@ fn handle_request_response(
                     .rr
                     .send_response(channel, response)
                     .is_ok();
+                if !sent && limited {
+                    // The peer went away before its response could be sent;
+                    // release the slot now rather than waiting for an event
+                    // that will not arrive with this request id.
+                    state.requests.finish(request_id);
+                }
                 if close && sent {
                     // Close only the connection that was refused, and only
                     // once the refusal has actually been flushed. Calling
@@ -2257,7 +2502,13 @@ fn handle_request_response(
                 schedule_delivery_retry(state, peer, event, attempts);
             }
         }
-        request_response::Event::InboundFailure { peer, error, .. } => {
+        request_response::Event::InboundFailure {
+            peer,
+            request_id,
+            error,
+            ..
+        } => {
+            state.requests.finish(request_id);
             // A peer hanging up mid-request, or one that does not speak the
             // protocol, is normal churn in a swarm; neither is actionable.
             if !matches!(
@@ -2270,13 +2521,79 @@ fn handle_request_response(
                 )));
             }
         }
-        request_response::Event::ResponseSent { connection_id, .. } => {
+        request_response::Event::ResponseSent {
+            request_id,
+            connection_id,
+            ..
+        } => {
+            state.requests.finish(request_id);
             // The refusal is on the wire now, so the connection can go. Left
             // open, a peer that never closes would hold it until the 120 s idle
             // timeout; closed earlier, the refusal is lost and the peer retries.
             if state.pending_close.remove(&connection_id) {
                 let _ = swarm.close_connection(connection_id);
             }
+        }
+    }
+}
+
+/// Serve queued `Sync`/`Deliver` requests once the budget allows.
+///
+/// The queue is a global FIFO. A request whose channel has closed or whose
+/// peer's request timeout has passed is dropped; when the front cannot be
+/// admitted, the rest wait so a single peer cannot overtake the queue.
+#[allow(clippy::too_many_arguments)]
+fn drain_deferred_requests(
+    swarm: &mut Swarm<Behaviour>,
+    store: &SharedStorage,
+    event_tx: &mpsc::UnboundedSender<NodeEvent>,
+    guild_id: GuildId,
+    listen_addrs: &HashSet<Multiaddr>,
+    state: &mut NodeState,
+) {
+    let now = Instant::now();
+    loop {
+        let next = {
+            let Some(front) = state.requests.deferred.front() else {
+                break;
+            };
+            let stale = !front.channel.is_open()
+                || now.saturating_duration_since(front.queued_at) > DEFERRED_REQUEST_MAX_AGE;
+            (front.peer, front.request_id, stale)
+        };
+        let (peer, request_id, stale) = next;
+        if stale {
+            state.requests.deferred.pop_front();
+            continue;
+        }
+        if !state.requests.try_begin(peer, request_id, now) {
+            break;
+        }
+        let Some(deferred) = state.requests.deferred.pop_front() else {
+            state.requests.finish(request_id);
+            break;
+        };
+        let (response, close) = handle_request(
+            swarm,
+            store,
+            event_tx,
+            guild_id,
+            listen_addrs,
+            state,
+            &deferred.peer,
+            deferred.connection_id,
+            deferred.request,
+        );
+        let sent = swarm
+            .behaviour_mut()
+            .rr
+            .send_response(deferred.channel, response)
+            .is_ok();
+        if !sent {
+            state.requests.finish(deferred.request_id);
+        }
+        if close && sent {
+            state.pending_close.insert(deferred.connection_id);
         }
     }
 }
@@ -3149,14 +3466,15 @@ fn replace_known_addrs(
     announced: impl IntoIterator<Item = Multiaddr>,
     proving: Option<Multiaddr>,
 ) {
+    let allow_local = state.allow_local_addresses;
     let proving = proving
         .map(|address| without_peer(&address))
-        .filter(|address| !address.is_empty() && is_dialable_addr(address));
+        .filter(|address| !address.is_empty() && address_allowed(address, allow_local));
     let mut seen = HashSet::new();
     let mut fresh: Vec<Multiaddr> = announced
         .into_iter()
         .map(|address| without_peer(&address))
-        .filter(|address| !address.is_empty() && is_dialable_addr(address))
+        .filter(|address| !address.is_empty() && address_allowed(address, allow_local))
         .filter(|address| proving.as_ref() != Some(address))
         .filter(|address| seen.insert(address.clone()))
         .collect();
@@ -3237,13 +3555,14 @@ fn dial_peer_addrs(
         .chain(swarm.external_addresses())
         .cloned()
         .collect();
+    let allow_local = state.allow_local_addresses;
     let mut seen = HashSet::new();
     let mut candidates: Vec<Multiaddr> = Vec::new();
     let mut wrong_guild = 0usize;
     for address in addresses {
         let address = without_peer(&address);
         if address.is_empty()
-            || !is_dialable_addr(&address)
+            || !address_allowed(&address, allow_local)
             || own.contains(&address)
             || !seen.insert(address.clone())
         {
@@ -3354,9 +3673,66 @@ fn dial_peer_addrs(
     }
 }
 
+/// Whether an address class policy allows a dial target.
+///
+/// The default denies loopback and private/link-local ranges for guild peers,
+/// so a malicious announcement, mDNS record or invite cannot aim this node at
+/// a service on the same host or the local network. Set `OVVC_NET_ALLOW_LOCAL`
+/// (any value) for explicit local testing, such as two daemons on one host.
+///
+/// DNS names are not resolved here, so they pass the class check; the dial
+/// resolver still sees the name rather than an attacker-chosen local IP.
+fn address_allowed(address: &Multiaddr, allow_local: bool) -> bool {
+    is_dialable_addr(address) && (allow_local || !is_local_address(address))
+}
+
+/// Whether an address names this host or a private network.
+fn is_local_address(address: &Multiaddr) -> bool {
+    for protocol in address.iter() {
+        match protocol {
+            Protocol::Ip4(ip) => {
+                if ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+                {
+                    return true;
+                }
+            }
+            Protocol::Ip6(ip) => {
+                if let Some(mapped) = ip.to_ipv4_mapped() {
+                    if mapped.is_loopback()
+                        || mapped.is_private()
+                        || mapped.is_link_local()
+                        || mapped.is_unspecified()
+                    {
+                        return true;
+                    }
+                } else if ip.is_loopback()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+                    || ip.is_unspecified()
+                {
+                    return true;
+                }
+            }
+            Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name) => {
+                // A name that is not resolved here can still be an obvious
+                // local alias; refuse the well-known spelling outright.
+                if name.eq_ignore_ascii_case("localhost") || name.ends_with(".localhost") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn allow_local_addresses_from_env() -> bool {
+    std::env::var_os("OVVC_NET_ALLOW_LOCAL").is_some()
+}
+
 /// Addresses worth dialing: IP (or DNS name) + TCP. Loopback is allowed here
-/// so same-host use still works; `dial_peer_addrs` prefers routable addresses
-/// whenever the peer offers any.
+/// so same-host use still works; `address_allowed` applies the class policy
+/// that actually decides a dial, and ranking prefers routable addresses.
 fn is_dialable_addr(address: &Multiaddr) -> bool {
     let mut saw_host = false;
     let mut saw_tcp = false;
