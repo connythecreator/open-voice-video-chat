@@ -41,14 +41,22 @@ fn install_matching_keys(
 ) {
     let mut a = a_keys.write().expect("a keyring");
     let mut b = b_keys.write().expect("b keyring");
-    let a_public = a.public_key();
-    let a_epoch = a.epoch();
-    let b_public = b.public_key();
-    let b_epoch = b.epoch();
-    a.install_peer(b_id, b_epoch, b_public)
+    let a_key = a.encapsulation_key().to_vec();
+    let b_key = b.encapsulation_key().to_vec();
+    let epoch = a.epoch();
+    a.install_peer_key(b_id, epoch, &b_key)
         .expect("install b in a");
-    b.install_peer(a_id, a_epoch, a_public)
+    b.install_peer_key(a_id, epoch, &a_key)
         .expect("install a in b");
+    let ciphertext = a.encapsulate_for(b_id, epoch).expect("a encapsulates");
+    let b_tag = b
+        .install_ciphertext(a_id, epoch, &ciphertext)
+        .expect("b decapsulates");
+    let a_tag = a.confirmation_tag(b_id, epoch).expect("a tag");
+    b.verify_confirmation(a_id, epoch, a_tag)
+        .expect("b confirms");
+    a.verify_confirmation(b_id, epoch, b_tag)
+        .expect("a confirms");
 }
 
 async fn route_signals(to: &mut RtcManager, from: AuthorId, rx: &mut mpsc::Receiver<RtcEvent>) {
