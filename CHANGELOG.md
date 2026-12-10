@@ -72,8 +72,8 @@ The first coherent release line. No tag or published artifact exists yet.
 * Version 2 events use a tagged event kind, so an unknown kind is preserved and
   ignored instead of making the log undecodable. Version 1 events remain
   readable.
-* The control protocol is version 10 and the local IPC protocol is 10.0 with
-  flat counter 26. The policy format is version 2 and the configuration
+* The control protocol is version 11 and the local IPC protocol is 11.0 with
+  flat counter 27. The policy format is version 2 and the configuration
   format is version 2.
 * The WebRTC audio bitrate floor is 6 kbps, so SDP advertises the low tier
   while the adaptive profile stays under the ceiling.
@@ -97,8 +97,8 @@ The first coherent release line. No tag or published artifact exists yet.
 
 ### Known limits
 
-* Video and screen sharing are descriptors only, and the frontends hide the
-  controls.
+* Video and screen sharing use VP9 over the encrypted media path. Real-hardware
+  capture is unproven in CI, and the source picker is unbacked-ui.
 * Plugins have no loader or sandbox, and the frontends hide the controls.
 * Relay-only mode and hiding your IP are not implemented, and the frontends
   hide the controls.
