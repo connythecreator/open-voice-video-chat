@@ -14,6 +14,15 @@ pub enum CryptoError {
     #[error("no peer key installed for this author")]
     NoPeerKey,
 
+    /// The peer key agreement has not completed confirmation, so no media may
+    /// be sent to or accepted from this peer yet.
+    #[error("the peer media key is not confirmed")]
+    Unconfirmed,
+
+    /// The peer's key-confirmation tag did not match the derived key.
+    #[error("media key confirmation failed")]
+    Confirmation,
+
     /// A different public key was offered for an author at an epoch that
     /// already has an installed cipher. The call must rotate to a new epoch
     /// before the peer's key may change.
