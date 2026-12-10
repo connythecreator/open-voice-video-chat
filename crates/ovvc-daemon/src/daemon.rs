@@ -2333,6 +2333,19 @@ impl Daemon {
             guild_id, channel_id, &members, epoch, frame.from, ciphertext,
         )
         .await;
+        // The encapsulator confirms the same transcript in the other
+        // direction. The receiver's tag proves its copy of the key; this tag
+        // proves the encapsulator's, so both sides can decrypt. Sending it
+        // here also recovers a lost tag when a repeated VoiceKey resends the
+        // ciphertext.
+        let tag = match keyring.read() {
+            Ok(keys) => keys.confirmation_tag(frame.from, epoch).ok(),
+            Err(_) => None,
+        };
+        if let Some(tag) = tag {
+            self.publish_key_confirm(guild_id, channel_id, &members, epoch, frame.from, tag)
+                .await;
+        }
     }
 
     /// Decapsulate a KEM ciphertext addressed to the local member.
