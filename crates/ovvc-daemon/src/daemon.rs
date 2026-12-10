@@ -217,6 +217,24 @@ fn allowed_profiles(
         .intersection(ProfileSet::OPUS)
 }
 
+/// Why a call whose roster leaves no encodable profile cannot start or
+/// continue.
+const NO_COMMON_PROFILE: &str = "no common voice profile: every call member \
+    must advertise Opus Standard or Low (Codec 2 is not implemented)";
+
+/// Reject an empty allowed set before it reaches an encoder.
+///
+/// The spec's anti-goal forbids a silent fallback that reports a profile the
+/// call cannot encode. A join is refused and a call that loses its last
+/// common profile has its audio stopped rather than left on the old encoder.
+fn require_profiles(allowed: ProfileSet) -> Result<ProfileSet, &'static str> {
+    if allowed == ProfileSet::NONE {
+        Err(NO_COMMON_PROFILE)
+    } else {
+        Ok(allowed)
+    }
+}
+
 /// One running audio service and the last counters it reported.
 struct AudioCall {
     handle: AudioHandle,
@@ -1167,7 +1185,14 @@ impl Daemon {
         push_to_talk: bool,
     ) -> Result<(), String> {
         let key = (guild_id, channel_id);
-        let allowed = self.call_allowed_profiles(guild_id, channel_id).await;
+        let allowed = match require_profiles(self.call_allowed_profiles(guild_id, channel_id).await)
+        {
+            Ok(allowed) => allowed,
+            Err(message) => {
+                self.report(ErrorClass::User, Some(guild_id), "voice profile", message);
+                return Err(message.to_string());
+            }
+        };
         // Hold the audio map lock across the check, the service spawn and the
         // insert. `spawn` is synchronous, so no await happens while the lock
         // is held, and two concurrent `VoiceJoin` requests cannot both spawn a
@@ -4173,12 +4198,21 @@ impl Daemon {
         }
         let members: HashSet<AuthorId> = call.members.iter().map(|member| member.author).collect();
         let listeners = media_peers(call, local);
+        let ceiling =
+            VoiceProfile::from_name(&self.config.audio.profile).unwrap_or(VoiceProfile::Standard);
+        let allowed = match require_profiles(allowed_profiles(
+            call.members.iter().map(|member| member.profiles),
+            ceiling,
+        )) {
+            Ok(allowed) => allowed,
+            Err(message) => {
+                self.report(ErrorClass::User, Some(guild_id), "voice profile", message);
+                self.hub_mixers().remove(&key);
+                return;
+            }
+        };
         let mut mixers = self.hub_mixers();
         if let std::collections::hash_map::Entry::Vacant(entry) = mixers.entry(key) {
-            let ceiling = VoiceProfile::from_name(&self.config.audio.profile)
-                .unwrap_or(VoiceProfile::Standard);
-            let allowed =
-                allowed_profiles(call.members.iter().map(|member| member.profiles), ceiling);
             let config = match engine_config(&self.config, allowed) {
                 Ok(config) => config,
                 Err(message) => {
@@ -4212,9 +4246,6 @@ impl Daemon {
         let Some(state) = mixers.get_mut(&key) else {
             return;
         };
-        let ceiling =
-            VoiceProfile::from_name(&self.config.audio.profile).unwrap_or(VoiceProfile::Standard);
-        let allowed = allowed_profiles(call.members.iter().map(|member| member.profiles), ceiling);
         if let Err(error) = state.mixer.set_allowed_profiles(allowed, ceiling, now_ms()) {
             self.log_only(
                 ErrorClass::Operational,
@@ -6302,10 +6333,17 @@ impl Daemon {
                 if let Some(call) = call {
                     let ceiling = VoiceProfile::from_name(&self.config.audio.profile)
                         .unwrap_or(VoiceProfile::Standard);
-                    let allowed = allowed_profiles(
+                    let allowed = match require_profiles(allowed_profiles(
                         call.members.iter().map(|member| member.profiles),
                         ceiling,
-                    );
+                    )) {
+                        Ok(allowed) => allowed,
+                        Err(message) => {
+                            self.report(ErrorClass::User, Some(guild_id), "voice profile", message);
+                            self.stop_audio(guild_id, channel_id).await;
+                            continue;
+                        }
+                    };
                     let mut audio = self.audio.lock().await;
                     if let Some(state) = audio.get_mut(&(guild_id, channel_id))
                         && allowed != state.allowed
@@ -7551,6 +7589,29 @@ mod tests {
             received: 9,
             expected: 10,
         }
+    }
+
+    /// A ceiling that leaves no encodable tier must refuse the audio service,
+    /// not fall back to a profile the roster no longer allows.
+    #[tokio::test]
+    async fn a_call_with_no_common_profile_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = ovvc_config::Config::default();
+        config.audio.profile = "voice-minimal".to_string();
+        let daemon = test_daemon_with_config(dir.path(), config);
+        let (guild_id, channel_id) = voice_call(&daemon);
+
+        let error = daemon
+            .start_audio(guild_id, channel_id, false, false, false)
+            .await
+            .expect_err("an empty allowed set must not start audio");
+        assert!(error.contains("Codec 2"), "{error}");
+        assert!(
+            daemon.audio.lock().await.is_empty(),
+            "an empty allowed set must not leave an encoder running"
+        );
+        assert!(require_profiles(ProfileSet::OPUS).is_ok());
+        assert!(require_profiles(ProfileSet::NONE).is_err());
     }
 
     /// A quality report from a call member moves the local encoder; one from a
