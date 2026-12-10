@@ -38,9 +38,10 @@ The first coherent release line. No tag or published artifact exists yet.
   per listener and excludes the listener and the hub microphone.
 * Opus 48 kHz mono encoding, one decoder per peer, jitter buffering, Opus loss
   concealment, level detection and push-to-talk, mute and deafen.
-* Adaptive Opus voice profiles: `voice-standard` (up to fullband at 10 kbps) and
-  `voice-low` (narrowband at 6 kbps), chosen per sender from signed receiver
-  loss reports, with the star hub choosing a profile for each listener.
+* Adaptive Opus voice profiles: `voice-standard` (48 kHz encoder, up to
+  fullband, 10 kbps) and `voice-low` (narrowband at 6 kbps), chosen per sender
+  from signed receiver loss reports, with the star hub choosing a profile for
+  each listener.
 * A signed `VoiceQuality` control frame, the live source profile in
   `VoiceHeartbeat`, and `profile`, `allowed_profiles` and `downlink_profile`
   in `VoiceAudioStats`.

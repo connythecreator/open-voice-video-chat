@@ -101,10 +101,11 @@ The shipped tiers are `voice-standard` (Opus 48 kHz encoder, up to fullband,
 decoder and every capture and playback graph stays at 48 kHz, because an Opus
 narrowband packet already decodes at that rate, so no resampler is needed.
 The standard tier caps the encoder at fullband but leaves the mode choice to
-Opus, so its TOC may name any non-narrowband mode, and the receiver maps every
-such mode to Standard. Each sender chooses between the tiers in its allowed
-set from signed receiver loss reports, and in a star the hub chooses a profile
-for each listener, so one weak leaf does not narrow everyone's mix.
+Opus, so its TOC may name any non-narrowband mode. The receiver maps narrowband
+to Low and every wider mode to Standard. Each sender chooses between the tiers
+in its allowed set from signed receiver loss reports, and in a star the hub
+chooses a profile for each listener, so one weak leaf does not narrow everyone's
+mix.
 `voice-minimal` (Codec 2 at 2 kbps, push-to-talk only) remains a known
 configuration name but has no backend, and the configuration rejects it. The
 daemon capability report claims only `opus`.
