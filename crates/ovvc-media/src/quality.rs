@@ -134,7 +134,7 @@ impl ReceiveQualitySet {
 /// Thresholds and hold times for the profile controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProfilePolicy {
-    /// Loss at or above this value starts a downgrade.
+    /// Loss above this value starts a downgrade.
     pub down_permille: u16,
     /// Loss at or below this value starts an upgrade.
     pub up_permille: u16,
@@ -226,7 +226,7 @@ impl ProfileController {
             .last_change_ms
             .is_none_or(|changed| now_ms.saturating_sub(changed) >= self.policy.min_dwell_ms);
 
-        if worst >= self.policy.down_permille {
+        if worst > self.policy.down_permille {
             self.up_since_ms = None;
             let since = *self.down_since_ms.get_or_insert(now_ms);
             if now_ms.saturating_sub(since) >= self.policy.down_hold_ms && can_change {
@@ -405,6 +405,30 @@ mod tests {
             ProfileController::new(ProfileSet::ALL, VoiceProfile::Standard, policy(), 0).unwrap();
         assert_eq!(c.observe(&[report(80)], 50), VoiceProfile::Standard);
         assert_eq!(c.observe(&[report(80)], 150), VoiceProfile::Low);
+    }
+
+    #[test]
+    fn loss_exactly_at_the_down_threshold_does_not_downgrade() {
+        let mut c =
+            ProfileController::new(ProfileSet::ALL, VoiceProfile::Standard, policy(), 0).unwrap();
+        assert_eq!(
+            c.observe(&[report(ProfilePolicy::default().down_permille)], 0),
+            VoiceProfile::Standard
+        );
+        assert_eq!(
+            c.observe(&[report(ProfilePolicy::default().down_permille)], 1_000),
+            VoiceProfile::Standard,
+            "loss exactly at the threshold is not above it"
+        );
+    }
+
+    #[test]
+    fn loss_above_the_down_threshold_downgrades() {
+        let mut c =
+            ProfileController::new(ProfileSet::ALL, VoiceProfile::Standard, policy(), 0).unwrap();
+        let above = ProfilePolicy::default().down_permille + 1;
+        assert_eq!(c.observe(&[report(above)], 0), VoiceProfile::Standard);
+        assert_eq!(c.observe(&[report(above)], 1_000), VoiceProfile::Low);
     }
 
     #[test]
