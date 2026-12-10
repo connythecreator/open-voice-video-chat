@@ -2718,7 +2718,9 @@ fn theme_command(preset: Option<String>, list: bool) -> Result<()> {
     match preset {
         Some(name) => {
             let Some(preset) = Preset::from_name(&name) else {
-                bail!("unknown theme preset {name:?}; try phosphor, amber, ice, paper, ember, ash, void or moss");
+                bail!(
+                    "unknown theme preset {name:?}; try phosphor, amber, ice, paper, ember, ash, void or moss"
+                );
             };
             let path = ovvc_theme::save_preset(preset)?;
             outln!("theme set to {} ({})", preset.label(), path.display());

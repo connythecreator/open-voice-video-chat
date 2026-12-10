@@ -23,6 +23,10 @@ pub const MEMBER_PAD_Y: i8 = 8;
 /// The current-user card inside the member rail, 12px padding each side.
 pub const MEMBER_CARD_W: f32 = MEMBER_W - 2.0 * MEMBER_PAD_X as f32;
 pub const CHANNEL_ROW_H: f32 = 28.0;
+/// The transcript width kept when the fixed columns would otherwise crowd it.
+/// At a 760x480 window and 200% text scale the logical viewport is 380px, so
+/// the 216px sidebar plus the 200px member rail would leave only 1px of chat.
+pub const MIN_CENTRAL_W: f32 = 240.0;
 
 // The minimum interaction target. Gate 3.2: at least 28 by 24, 24px floor.
 pub const INTERACT_W: f32 = 28.0;
