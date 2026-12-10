@@ -1,7 +1,9 @@
 # Hybrid post-quantum media keys
 
 Date: 2026-12-10
-Status: proposed for the next implementation pass
+Status: implemented on the `voice-pq` branch; the null-audio workspace gate, the
+Windows MSVC cross-check and the skip-live-audio feature-wiring audit passed on
+2026-12-11
 
 ## Intent
 

@@ -12,9 +12,10 @@ The v0.1 line is feature-complete enough to use for a small commune on Linux.
 * Signed, replicated communes, channels, categories, messages, replies,
   mentions, edits, deletes, reactions, read markers, search and attachments.
 * Member profiles, presence, typing and direct messages.
-* End-to-end encrypted voice with Opus, a direct pair for two members, a mesh
-  up to six members, and a flat star with an elected hub and per-listener
-  mixing above that.
+* End-to-end encrypted voice with Opus, hybrid X-Wing key agreement (X25519
+  plus ML-KEM-768) and explicit key confirmation, a direct pair for two
+  members, a mesh up to six members, and a flat star with an elected hub and
+  per-listener mixing above that.
 * Adaptive Opus Standard and Low voice profiles, with each sender choosing
   from signed loss reports and the star hub choosing per listener, both
   decoded at 48 kHz.
@@ -48,10 +49,9 @@ engineering, not new product surface:
   push-to-talk tier.
 * IPv6 ICE candidates, a cheaper per-peer stats path, and clearer recovery when
   a hub changes mid-call.
-* Hybrid post-quantum media keys, X25519 plus ML-KEM-768 through X-Wing, with
-  explicit key confirmation before media is accepted. Hybrid Ed25519 plus
-  ML-DSA signatures for identity and events, and a per-message ratchet, follow
-  in later passes.
+* Hybrid Ed25519 plus ML-DSA signatures for identity, events and control
+  frames, and a per-message ratchet for media. The hybrid media KEM and its
+  explicit confirmation shipped with the v0.1 line.
 
 ### Communes and policy
 
