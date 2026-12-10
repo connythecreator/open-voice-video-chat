@@ -637,6 +637,31 @@ fn custom_painted_buttons_expose_the_button_role() {
 }
 
 #[test]
+fn reduced_motion_is_a_live_preferences_toggle() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut state = populated_state();
+    state.screen = ScreenView::Settings;
+    state.settings_tab = SettingsTab::Preferences;
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+
+    harness
+        .query_by_label("[ off ]")
+        .expect("reduced motion off")
+        .click();
+    harness.run();
+    assert!(harness.state().reduced_motion);
+
+    harness
+        .query_by_label("[ on ]")
+        .expect("reduced motion on")
+        .click();
+    harness.run();
+    assert!(!harness.state().reduced_motion);
+}
+
+#[test]
 fn the_current_user_card_owns_identity_and_the_members_toggle() {
     use egui_kittest::kittest::Queryable;
 

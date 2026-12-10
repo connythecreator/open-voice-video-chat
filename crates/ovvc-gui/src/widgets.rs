@@ -59,12 +59,18 @@ pub fn bracket_button(ui: &mut Ui, label: &str, t: &Palette) -> Response {
         node.set_label(text);
     });
     if ui.is_rect_visible(rect) {
+        let hover = ui.ctx().animate_bool_with_time(
+            response.id.with("hover"),
+            response.hovered(),
+            crate::motion::STATE,
+        );
         let (fill, color) = if response.is_pointer_button_down_on() {
             (t.select_bg, t.select_fg)
-        } else if response.hovered() {
-            (t.hover, t.bright)
         } else {
-            (Color32::TRANSPARENT, t.bright)
+            (
+                crate::motion::blend(Color32::TRANSPARENT, t.hover, hover),
+                t.bright,
+            )
         };
         let painter = ui.painter();
         painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
@@ -86,12 +92,19 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tooltip_text: &str, t: &Palette) -> 
         node.set_description(tooltip_text);
     });
     if ui.is_rect_visible(rect) {
+        let hover = ui.ctx().animate_bool_with_time(
+            response.id.with("hover"),
+            response.hovered(),
+            crate::motion::STATE,
+        );
         let (fill, border, foreground) = if response.is_pointer_button_down_on() {
             (t.select_bg, t.select_bg, t.select_fg)
-        } else if response.hovered() {
-            (t.hover, t.accent, t.bright)
         } else {
-            (t.input, t.border, t.bright)
+            (
+                crate::motion::blend(t.input, t.hover, hover),
+                crate::motion::blend(t.border, t.accent, hover),
+                t.bright,
+            )
         };
         let painter = ui.painter();
         painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
@@ -136,12 +149,18 @@ pub fn icon_text_button(
         node.set_description(tooltip_text);
     });
     if ui.is_rect_visible(rect) {
+        let hover = ui.ctx().animate_bool_with_time(
+            response.id.with("hover"),
+            response.hovered(),
+            crate::motion::STATE,
+        );
         let (fill, foreground) = if response.is_pointer_button_down_on() {
             (t.select_bg, t.select_fg)
-        } else if response.hovered() {
-            (t.hover, t.bright)
         } else {
-            (Color32::TRANSPARENT, t.bright)
+            (
+                crate::motion::blend(Color32::TRANSPARENT, t.hover, hover),
+                t.bright,
+            )
         };
         let painter = ui.painter();
         painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
@@ -203,12 +222,19 @@ pub fn bordered_button(ui: &mut Ui, label: &str, t: &Palette, tone: Tone) -> Res
     });
     if ui.is_rect_visible(rect) {
         let (border, foreground) = tone.colors(t);
+        let hover = ui.ctx().animate_bool_with_time(
+            response.id.with("hover"),
+            response.hovered(),
+            crate::motion::STATE,
+        );
         let (fill, border, foreground) = if response.is_pointer_button_down_on() {
             (t.select_bg, t.select_bg, t.select_fg)
-        } else if response.hovered() {
-            (t.hover, border, foreground)
         } else {
-            (t.input, border, foreground)
+            (
+                crate::motion::blend(t.input, t.hover, hover),
+                border,
+                foreground,
+            )
         };
         let painter = ui.painter();
         painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);

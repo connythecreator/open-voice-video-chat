@@ -23,6 +23,7 @@ use ovvc_ipc::{AudioDeviceDto, PolicyView, SearchHit, VoiceAudioStats};
 
 use crate::markdown;
 use crate::metrics as m;
+use crate::motion;
 use crate::state::{
     Action, AppState, DetailLevel, Dialog, MessageView, ScreenView, SettingsTab, WizardCommune,
     WizardStep, short_id,
@@ -182,6 +183,7 @@ fn detail_prose(level: DetailLevel) -> String {
 }
 
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
+    motion::install(ui.ctx(), state.reduced_motion);
     state.ensure_avatars(ui.ctx());
     state.ensure_attachment_previews(ui.ctx());
     let t = theme::palette(ui.ctx());
@@ -461,8 +463,13 @@ fn guild_tab(
         t.text
     };
     let mut button = egui::Button::new(RichText::new(label).size(13.0).color(color));
-    if selected {
-        button = button.fill(t.accent_dim);
+    let amount = ui.ctx().animate_bool_with_time(
+        egui::Id::unique(("guild_tab", guild.id)),
+        selected,
+        motion::SELECT,
+    );
+    if amount > 0.0 {
+        button = button.fill(motion::blend(Color32::TRANSPARENT, t.accent_dim, amount));
     }
     ui.add(button)
 }
@@ -659,13 +666,17 @@ fn channel_row(
         egui::vec2(ui.available_width(), m::CHANNEL_ROW_H),
         Sense::click(),
     );
-    let fill = if selected {
-        t.select_bg
-    } else if response.hovered() {
+    let amount = ui.ctx().animate_bool_with_time(
+        egui::Id::unique(("channel_selected", channel.id)),
+        selected,
+        motion::SELECT,
+    );
+    let base = if response.hovered() {
         t.hover
     } else {
         Color32::TRANSPARENT
     };
+    let fill = motion::blend(base, t.select_bg, amount);
     ui.painter()
         .rect_filled(rect, egui::CornerRadius::ZERO, fill);
     let color = if selected {
@@ -2519,7 +2530,12 @@ fn draw_composer(
                     2 => format!("-- {} and {} are typing", names[0], names[1]),
                     _ => format!("-- {} others are typing", names.len()),
                 };
-                ui.label(RichText::new(text).size(11.0).color(t.muted));
+                let pulse = motion::pulse(ui.ctx());
+                ui.label(
+                    RichText::new(text)
+                        .size(11.0)
+                        .color(motion::blend(t.faint, t.muted, pulse)),
+                );
             }
 
             if let Some((_, author, body)) = state.reply_to.clone() {
@@ -2753,6 +2769,7 @@ fn draw_dialogs(
     };
     let mut open = true;
     egui::Window::new(format!("-- {title} --"))
+        .fade_in(true)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -3571,7 +3588,12 @@ fn detail_slider(
     let left = rect.left() + 4.0;
     let right = rect.right() - 4.0;
     let current = state.detail_level.index();
-    let thumb_x = left + (right - left) * (current as f32 / 2.0);
+    let fraction = ui.ctx().animate_value_with_time(
+        ui.scope_id().with("detail_slider_thumb"),
+        current as f32 / 2.0,
+        motion::SELECT,
+    );
+    let thumb_x = left + (right - left) * fraction;
 
     let painter = ui.painter();
     painter.rect_filled(
@@ -3630,11 +3652,16 @@ fn detail_slider(
             },
         );
     }
-    if response.has_focus() {
+    let focus = ui.ctx().animate_bool_with_time(
+        response.id.with("focus"),
+        response.has_focus(),
+        motion::STATE,
+    );
+    if focus > 0.01 {
         painter.rect_stroke(
             rect,
             egui::CornerRadius::ZERO,
-            Stroke::new(m::SLIDER_FOCUS, t.accent),
+            Stroke::new(m::SLIDER_FOCUS, motion::alpha(t.accent, focus)),
             egui::StrokeKind::Inside,
         );
     }
@@ -4520,6 +4547,27 @@ fn settings_list(
                 theme_picker(ui, state, t);
                 row_divider(ui, t);
 
+                settings_label(ui, "reduced motion", Some("simple"), t);
+                let on = state.reduced_motion;
+                if ui
+                    .add(egui::Button::new(
+                        RichText::new(if on { "[ on ]" } else { "[ off ]" })
+                            .size(11.0)
+                            .color(if on { t.accent } else { t.muted }),
+                    ))
+                    .on_hover_text("Stop the loader and remove non-essential transitions")
+                    .clicked()
+                {
+                    state.reduced_motion = !on;
+                    ui.ctx().request_repaint();
+                }
+                ui.label(
+                    RichText::new("stops the loader and disables state transitions")
+                        .size(9.0)
+                        .color(t.faint),
+                );
+                row_divider(ui, t);
+
                 settings_label(ui, "setup", Some("simple"), t);
                 if icon_text_button(ui, "S", "setup", "Run the setup wizard again", t).clicked() {
                     state.wizard_step = Some(WizardStep::Identity);
@@ -4680,8 +4728,14 @@ fn draw_settings_page(
                         } else {
                             t.muted
                         }));
-                    if selected {
-                        button = button.fill(t.select_bg);
+                    let amount = ui.ctx().animate_bool_with_time(
+                        egui::Id::unique(("settings_tab", tab.label())),
+                        selected,
+                        motion::SELECT,
+                    );
+                    if amount > 0.0 {
+                        button =
+                            button.fill(motion::blend(Color32::TRANSPARENT, t.select_bg, amount));
                     }
                     let response = tooltip(
                         ui.add_sized([tab_width, 28.0], button),

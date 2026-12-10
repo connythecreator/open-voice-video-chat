@@ -1095,6 +1095,12 @@ impl DmWindowState {
     }
 }
 
+fn reduced_motion_from_env() -> bool {
+    std::env::var("OVVC_REDUCED_MOTION")
+        .map(|value| matches!(value.as_str(), "1" | "true" | "on"))
+        .unwrap_or(false)
+}
+
 #[derive(Default)]
 pub struct AppState {
     pub connected: bool,
@@ -1211,6 +1217,9 @@ pub struct AppState {
     pub notice: Option<String>,
 
     pub show_members: bool,
+    /// Stop the loader and remove non-essential transitions. Defaults from
+    /// `OVVC_REDUCED_MOTION`; the Preferences row changes it at runtime.
+    pub reduced_motion: bool,
     pub dialog: Dialog,
     pub dialog_input: String,
     pub invite_code: String,
@@ -1318,6 +1327,7 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             show_members: true,
+            reduced_motion: reduced_motion_from_env(),
             // A fixed port makes the address in an invite reach the daemon
             // through a firewall rule, and both peers can also find each other
             // over mDNS. `/ip4/0.0.0.0/tcp/0` lets the OS pick a port instead.

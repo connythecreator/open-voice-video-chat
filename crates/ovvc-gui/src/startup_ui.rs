@@ -23,6 +23,7 @@ pub fn draw(
     actions: &mut Vec<StartupAction>,
     now: Instant,
 ) {
+    crate::motion::install(ui.ctx(), state.reduced_motion);
     let t = theme::palette(ui.ctx());
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, t.bg);

@@ -26,6 +26,8 @@ pub mod loading;
 #[cfg(feature = "ui")]
 pub mod metrics;
 #[cfg(feature = "ui")]
+pub mod motion;
+#[cfg(feature = "ui")]
 pub mod startup_ui;
 #[cfg(feature = "ui")]
 pub mod theme;
