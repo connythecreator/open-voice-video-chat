@@ -6,6 +6,12 @@
 //! in-memory, SQLite, or browser-storage backend without changing anything
 //! above it.
 //!
+//! The index is sharded by commune: `index.redb` is a small meta shard and each
+//! guild's tables live in `shards/<guild_hex>.redb`, created on demand. Event
+//! segment logs stay under `guilds/<guild_hex>/events` and remain the source of
+//! truth; every redb shard can be rebuilt from them. See
+//! `docs/superpowers/specs/2026-12-11-store-sharding.md` for the invariants.
+//!
 //! ```
 //! use ovvc_core::Storage;
 //! use ovvc_store::Store;
@@ -18,8 +24,10 @@
 mod error;
 mod fsutil;
 mod log;
+mod shard;
 mod store;
 
 pub use error::{Result, StoreError};
 pub use log::{RECORD_CHECKSUM_FLAG, SEGMENT_MAGIC};
+pub use shard::SHARD_FORMAT_VERSION;
 pub use store::Store;
