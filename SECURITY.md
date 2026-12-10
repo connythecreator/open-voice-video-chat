@@ -60,7 +60,13 @@ report:
 * The project is pre-1.0 and has not been audited.
 * Guild policy is a signed read model in v0.1. It is not enforced.
 * Media keys rotate per epoch, not per message. There is no per-message
-  ratchet and no explicit key confirmation.
+  ratchet. Explicit confirmation is part of the hybrid media KEM described
+  below.
+* The hybrid X-Wing media KEM uses `x-wing` 0.1.1, which has not been
+  independently audited. The exact version is pinned and `hazmat` is not
+  enabled in release builds. Hybrid signatures and the per-message ratchet are
+  not implemented, so the Ed25519 control frames remain a quantum-forgery risk
+  even though the media key agreement is hybrid.
 * There is no plugin loader, so there is no plugin sandbox to attack or rely
   on.
 * Video capture and screen sharing are not implemented.

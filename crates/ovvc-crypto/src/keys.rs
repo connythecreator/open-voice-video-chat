@@ -165,3 +165,36 @@ fn derive_direction(
     material.zeroize();
     key
 }
+
+#[cfg(test)]
+mod x_wing_tests {
+    use x_wing::kem::{Decapsulate, Encapsulate, KeyExport, Kem, TryDecapsulate};
+    use x_wing::{DecapsulationKeyRejectNonContrib, XWingKem};
+
+    #[test]
+    fn x_wing_constants_and_round_trip() {
+        assert_eq!(x_wing::ENCAPSULATION_KEY_SIZE, 1216);
+        assert_eq!(x_wing::CIPHERTEXT_SIZE, 1120);
+        assert_eq!(x_wing::DECAPSULATION_KEY_SIZE, 32);
+
+        let (decapsulation, encapsulation) = XWingKem::generate_keypair();
+        let (ciphertext, sender_secret) = encapsulation.encapsulate();
+        let receiver_secret = decapsulation.decapsulate(&ciphertext);
+
+        assert_eq!(sender_secret.as_slice(), receiver_secret.as_slice());
+        assert_eq!(sender_secret.as_slice().len(), 32);
+        assert_eq!(ciphertext.as_slice().len(), 1120);
+        assert_eq!(encapsulation.to_bytes().as_slice().len(), 1216);
+        assert_eq!(decapsulation.to_bytes().as_slice().len(), 32);
+
+        // The rejecting wrapper accepts a normal contributory ciphertext and
+        // derives the same secret. Production code uses this wrapper so a
+        // low-order X25519 component is rejected rather than silently mixed.
+        let seed = *decapsulation.as_bytes();
+        let rejecting = DecapsulationKeyRejectNonContrib::from(seed);
+        let wrapper_secret = rejecting
+            .try_decapsulate(&ciphertext)
+            .expect("a normal X25519 component is contributory");
+        assert_eq!(wrapper_secret.as_slice(), sender_secret.as_slice());
+    }
+}
