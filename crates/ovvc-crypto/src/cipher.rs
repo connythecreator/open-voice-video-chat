@@ -172,27 +172,13 @@ impl MediaCipher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ovvc_core::{AuthorId, CallId};
-    use rand::rngs::OsRng;
-    use x25519_dalek::{PublicKey, StaticSecret};
+    use crate::keys::PairwiseKeys;
 
     #[test]
     fn send_counter_does_not_wrap() {
-        let local_author = AuthorId([1; 32]);
-        let peer_author = AuthorId([2; 32]);
-        let local_secret = StaticSecret::random_from_rng(OsRng);
-        let peer_secret = StaticSecret::random_from_rng(OsRng);
-        let keys = crate::keys::derive_pairwise(
-            local_author,
-            peer_author,
-            &local_secret,
-            PublicKey::from(&peer_secret).to_bytes(),
-            CallId([3; 16]),
-            1,
-        )
-        .unwrap();
-
-        let cipher = MediaCipher::new(keys, 1);
+        // This test exercises the counter boundary, not the KEM, so two
+        // explicit directional keys are enough.
+        let cipher = MediaCipher::new(PairwiseKeys::from_keys([1u8; 32], [2u8; 32]), 1);
         cipher.send_counter.store(u64::MAX, Ordering::Relaxed);
         assert!(matches!(
             cipher.encrypt(b"last"),

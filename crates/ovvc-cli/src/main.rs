@@ -3710,6 +3710,8 @@ mod tests {
             profile: VoiceProfile::Standard,
             allowed_profiles: ProfileSet::STANDARD,
             downlink_profile: None,
+            media_key_schedule: ovvc_ipc::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         };
         let line = voice_audio_line(&stats);
         assert!(line.contains("transport=webrtc"), "{line}");

@@ -317,6 +317,25 @@ impl VoiceSnapshot {
     }
 }
 
+/// The media key agreement a call is using.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaKeySchedule {
+    /// The classical X25519 agreement used before schedule version 2.
+    X25519V1,
+    /// The X-Wing hybrid agreement with an explicit confirmation.
+    XWingV2,
+}
+
+impl MediaKeySchedule {
+    /// The schedule's short wire name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::X25519V1 => "x25519",
+            Self::XWingV2 => "x-wing",
+        }
+    }
+}
+
 /// Counters for the local member's audio engine in one call.
 ///
 /// The daemon samples these from its audio service once a second, so a
@@ -376,6 +395,11 @@ pub struct VoiceAudioStats {
     /// The lowest profile decoded on any peer stream since the previous
     /// sample.
     pub downlink_profile: Option<VoiceProfile>,
+    /// The media key agreement this call uses.
+    pub media_key_schedule: MediaKeySchedule,
+    /// Whether every media peer's key confirmation has verified. In a star, a
+    /// leaf is confirmed against the hub and the hub against each leaf.
+    pub key_confirmed: bool,
 }
 
 // The counters are an exact snapshot apart from `rms`, whose partial equality

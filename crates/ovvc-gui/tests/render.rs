@@ -394,6 +394,8 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
         profile: VoiceProfile::Standard,
         allowed_profiles: ProfileSet::STANDARD,
         downlink_profile: Some(VoiceProfile::Standard),
+        media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+        key_confirmed: true,
     });
     state.voice.error = Some("could not connect WebRTC peer 3f2a: timed out".to_string());
     let local = me().author_id();
@@ -484,6 +486,10 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
             .iter()
             .any(|text| text.contains("downlink=voice-standard")),
         "the expert audio line should name the downlink profile: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("x-wing confirmed")),
+        "the expert audio line should name the confirmed hybrid key: {texts:?}"
     );
     assert!(
         !texts.iter().any(|text| text.contains("forwarding pending")),
@@ -2032,6 +2038,8 @@ fn voice_state(joined: bool, level: DetailLevel) -> AppState {
         profile: VoiceProfile::Standard,
         allowed_profiles: ProfileSet::STANDARD,
         downlink_profile: None,
+        media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+        key_confirmed: true,
     });
     let local = me().author_id();
     let peer = other().author_id();

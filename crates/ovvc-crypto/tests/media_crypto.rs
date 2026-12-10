@@ -1,12 +1,11 @@
-//! End-to-end behaviour of the pairwise media key schedule and cipher.
+//! End-to-end behaviour of the hybrid pairwise media key schedule and cipher.
 
 use ovvc_core::{AuthorId, CallId};
 use ovvc_crypto::{
-    CryptoError, HEADER_BYTES, MAX_CIPHERTEXT_BYTES, MAX_PLAINTEXT_BYTES, MediaCipher,
-    MediaKeyring, ReplayWindow, TAG_BYTES, WIRE_OVERHEAD_BYTES, derive_pairwise,
+    CIPHERTEXT_BYTES, CryptoError, HEADER_BYTES, MAX_CIPHERTEXT_BYTES, MAX_PLAINTEXT_BYTES,
+    MediaCipher, MediaKeypair, MediaKeyring, PairwiseKeys, ReplayWindow, TAG_BYTES,
+    WIRE_OVERHEAD_BYTES, derive_pairwise, encapsulate_to,
 };
-use rand::rngs::OsRng;
-use x25519_dalek::{PublicKey, StaticSecret};
 
 fn author(seed: u8) -> AuthorId {
     AuthorId([seed; 32])
@@ -16,42 +15,96 @@ fn call(seed: u8) -> CallId {
     CallId([seed; 16])
 }
 
-/// Two ciphers that share a call id, epoch and pairwise secret.
-fn matching_ciphers(call_seed: u8, epoch: u32) -> (MediaCipher, MediaCipher) {
-    let a = author(1);
-    let b = author(2);
-    let call_id = call(call_seed);
-    let secret_a = StaticSecret::random_from_rng(OsRng);
-    let secret_b = StaticSecret::random_from_rng(OsRng);
-    let public_a = PublicKey::from(&secret_a).to_bytes();
-    let public_b = PublicKey::from(&secret_b).to_bytes();
+struct Material {
+    a: MediaKeypair,
+    b: MediaKeypair,
+    ciphertext: Vec<u8>,
+    shared_a: [u8; 32],
+    shared_b: [u8; 32],
+}
 
-    let a_keys = derive_pairwise(a, b, &secret_a, public_b, call_id, epoch).unwrap();
-    let b_keys = derive_pairwise(b, a, &secret_b, public_a, call_id, epoch).unwrap();
+fn material() -> Material {
+    let a = MediaKeypair::generate();
+    let b = MediaKeypair::generate();
+    let (ciphertext, shared_a) = encapsulate_to(b.encapsulation_key()).expect("encapsulate");
+    let shared_b = b.decapsulate(&ciphertext).expect("decapsulate");
+    Material {
+        a,
+        b,
+        ciphertext,
+        shared_a,
+        shared_b,
+    }
+}
+
+fn derive_a(m: &Material, call_seed: u8, epoch: u32) -> (PairwiseKeys, [u8; 32]) {
+    derive_pairwise(
+        author(1),
+        author(2),
+        m.a.encapsulation_key(),
+        m.b.encapsulation_key(),
+        &m.shared_a,
+        &m.ciphertext,
+        call(call_seed),
+        epoch,
+    )
+    .expect("a keys")
+}
+
+fn derive_b(m: &Material, call_seed: u8, epoch: u32) -> (PairwiseKeys, [u8; 32]) {
+    derive_pairwise(
+        author(2),
+        author(1),
+        m.b.encapsulation_key(),
+        m.a.encapsulation_key(),
+        &m.shared_b,
+        &m.ciphertext,
+        call(call_seed),
+        epoch,
+    )
+    .expect("b keys")
+}
+
+/// Two ciphers that share a call id, epoch and hybrid secret.
+fn matching_ciphers(call_seed: u8, epoch: u32) -> (MediaCipher, MediaCipher) {
+    let m = material();
+    let (a_keys, a_transcript) = derive_a(&m, call_seed, epoch);
+    let (b_keys, b_transcript) = derive_b(&m, call_seed, epoch);
+    assert_eq!(a_transcript, b_transcript);
     (
         MediaCipher::new(a_keys, epoch),
         MediaCipher::new(b_keys, epoch),
     )
 }
 
+fn establish_at(a: &mut MediaKeyring, b: &mut MediaKeyring, epoch: u32) {
+    let a_key = a.encapsulation_key().to_vec();
+    let b_key = b.encapsulation_key().to_vec();
+    a.install_peer_key(author(2), epoch, &b_key)
+        .expect("a peer key");
+    b.install_peer_key(author(1), epoch, &a_key)
+        .expect("b peer key");
+    let ciphertext = a.encapsulate_for(author(2), epoch).expect("encapsulate");
+    let b_tag = b
+        .install_ciphertext(author(1), epoch, &ciphertext)
+        .expect("decapsulate");
+    let a_tag = a.confirmation_tag(author(2), epoch).expect("a tag");
+    b.verify_confirmation(author(1), epoch, a_tag)
+        .expect("b verifies");
+    a.verify_confirmation(author(2), epoch, b_tag)
+        .expect("a verifies");
+}
+
+fn established_pair() -> (MediaKeyring, MediaKeyring) {
+    let mut a = MediaKeyring::generate(author(1), call(1));
+    let mut b = MediaKeyring::generate(author(2), call(1));
+    establish_at(&mut a, &mut b, 1);
+    (a, b)
+}
+
 #[test]
 fn pairwise_directions_match_and_are_distinct() {
-    let a = author(1);
-    let b = author(2);
-    let call_id = call(7);
-    let secret_a = StaticSecret::random_from_rng(OsRng);
-    let secret_b = StaticSecret::random_from_rng(OsRng);
-    let public_a = PublicKey::from(&secret_a).to_bytes();
-    let public_b = PublicKey::from(&secret_b).to_bytes();
-
-    let a_cipher = MediaCipher::new(
-        derive_pairwise(a, b, &secret_a, public_b, call_id, 1).unwrap(),
-        1,
-    );
-    let b_cipher = MediaCipher::new(
-        derive_pairwise(b, a, &secret_b, public_a, call_id, 1).unwrap(),
-        1,
-    );
+    let (a_cipher, b_cipher) = matching_ciphers(7, 1);
 
     let to_b = a_cipher.encrypt(b"hello from a").unwrap();
     assert_eq!(b_cipher.decrypt(&to_b).unwrap(), b"hello from a");
@@ -66,25 +119,14 @@ fn pairwise_directions_match_and_are_distinct() {
 
 #[test]
 fn different_call_epoch_or_author_pair_gives_a_different_key() {
-    let a = author(1);
-    let b = author(2);
-    let c = author(3);
-    let call_id = call(8);
-    let secret_a = StaticSecret::random_from_rng(OsRng);
-    let secret_b = StaticSecret::random_from_rng(OsRng);
-    let public_a = PublicKey::from(&secret_a).to_bytes();
-    let public_b = PublicKey::from(&secret_b).to_bytes();
+    let m = material();
     let plaintext = b"binding";
 
+    let sender_keys = derive_a(&m, 8, 1).0;
+    let sender = MediaCipher::new(sender_keys, 1);
+
     // Different call id.
-    let sender = MediaCipher::new(
-        derive_pairwise(a, b, &secret_a, public_b, call_id, 1).unwrap(),
-        1,
-    );
-    let receiver = MediaCipher::new(
-        derive_pairwise(b, a, &secret_b, public_a, call(9), 1).unwrap(),
-        1,
-    );
+    let receiver = MediaCipher::new(derive_b(&m, 9, 1).0, 1);
     let frame = sender.encrypt(plaintext).unwrap();
     assert!(matches!(
         receiver.decrypt(&frame),
@@ -93,14 +135,7 @@ fn different_call_epoch_or_author_pair_gives_a_different_key() {
 
     // Different epoch in the KDF, with the cipher still claiming epoch one so
     // only the key differs.
-    let sender = MediaCipher::new(
-        derive_pairwise(a, b, &secret_a, public_b, call_id, 1).unwrap(),
-        1,
-    );
-    let receiver = MediaCipher::new(
-        derive_pairwise(b, a, &secret_b, public_a, call_id, 2).unwrap(),
-        1,
-    );
+    let receiver = MediaCipher::new(derive_b(&m, 8, 2).0, 1);
     let frame = sender.encrypt(plaintext).unwrap();
     assert!(matches!(
         receiver.decrypt(&frame),
@@ -108,14 +143,18 @@ fn different_call_epoch_or_author_pair_gives_a_different_key() {
     ));
 
     // Different author pair.
-    let sender = MediaCipher::new(
-        derive_pairwise(a, b, &secret_a, public_b, call_id, 1).unwrap(),
+    let (receiver_keys, _) = derive_pairwise(
+        author(3),
+        author(1),
+        m.b.encapsulation_key(),
+        m.a.encapsulation_key(),
+        &m.shared_b,
+        &m.ciphertext,
+        call(8),
         1,
-    );
-    let receiver = MediaCipher::new(
-        derive_pairwise(c, a, &secret_b, public_a, call_id, 1).unwrap(),
-        1,
-    );
+    )
+    .expect("receiver keys");
+    let receiver = MediaCipher::new(receiver_keys, 1);
     let frame = sender.encrypt(plaintext).unwrap();
     assert!(matches!(
         receiver.decrypt(&frame),
@@ -125,24 +164,23 @@ fn different_call_epoch_or_author_pair_gives_a_different_key() {
 
 #[test]
 fn author_order_controls_direction_assignment() {
-    let a = author(1);
-    let b = author(2);
-    let call_id = call(15);
-    let secret_a = StaticSecret::random_from_rng(OsRng);
-    let secret_b = StaticSecret::random_from_rng(OsRng);
-    let public_a = PublicKey::from(&secret_a).to_bytes();
-    let public_b = PublicKey::from(&secret_b).to_bytes();
-
-    let sender = MediaCipher::new(
-        derive_pairwise(a, b, &secret_a, public_b, call_id, 1).unwrap(),
+    let m = material();
+    let sender_keys = derive_a(&m, 15, 1).0;
+    let sender = MediaCipher::new(sender_keys, 1);
+    // B passes the pair in A's author order, so send and receive are assigned
+    // to the wrong directions on B.
+    let (receiver_keys, _) = derive_pairwise(
+        author(1),
+        author(2),
+        m.b.encapsulation_key(),
+        m.a.encapsulation_key(),
+        &m.shared_b,
+        &m.ciphertext,
+        call(15),
         1,
-    );
-    // B passes the pair in A's order instead of its own. The two keys exist,
-    // but send and receive are assigned to the wrong directions on B.
-    let receiver = MediaCipher::new(
-        derive_pairwise(a, b, &secret_b, public_a, call_id, 1).unwrap(),
-        1,
-    );
+    )
+    .expect("wrong order");
+    let receiver = MediaCipher::new(receiver_keys, 1);
 
     let frame = sender.encrypt(b"order").unwrap();
     assert!(matches!(
@@ -173,22 +211,7 @@ fn wire_header_is_twelve_bytes_and_ciphertext_differs() {
 
 #[test]
 fn malformed_and_wrong_key_frames_are_rejected() {
-    let a = author(1);
-    let b = author(2);
-    let call_id = call(10);
-    let secret_a = StaticSecret::random_from_rng(OsRng);
-    let secret_b = StaticSecret::random_from_rng(OsRng);
-    let public_a = PublicKey::from(&secret_a).to_bytes();
-    let public_b = PublicKey::from(&secret_b).to_bytes();
-
-    let sender = MediaCipher::new(
-        derive_pairwise(a, b, &secret_a, public_b, call_id, 1).unwrap(),
-        1,
-    );
-    let receiver = MediaCipher::new(
-        derive_pairwise(b, a, &secret_b, public_a, call_id, 1).unwrap(),
-        1,
-    );
+    let (sender, receiver) = matching_ciphers(10, 1);
 
     // Tampered tag.
     let mut frame = sender.encrypt(b"tamper").unwrap();
@@ -211,10 +234,8 @@ fn malformed_and_wrong_key_frames_are_rejected() {
     ));
 
     // Wrong epoch.
-    let other_epoch = MediaCipher::new(
-        derive_pairwise(a, b, &secret_a, public_b, call_id, 2).unwrap(),
-        2,
-    );
+    let (other_keys, _) = derive_a(&material(), 10, 2);
+    let other_epoch = MediaCipher::new(other_keys, 2);
     let frame = sender.encrypt(b"epoch").unwrap();
     assert!(matches!(
         other_epoch.decrypt(&frame),
@@ -222,11 +243,19 @@ fn malformed_and_wrong_key_frames_are_rejected() {
     ));
 
     // Wrong key at the same epoch.
-    let wrong_secret = StaticSecret::random_from_rng(OsRng);
-    let wrong = MediaCipher::new(
-        derive_pairwise(a, b, &wrong_secret, public_b, call_id, 1).unwrap(),
+    let m = material();
+    let (wrong_keys, _) = derive_pairwise(
+        author(1),
+        author(2),
+        m.a.encapsulation_key(),
+        m.b.encapsulation_key(),
+        &[0x55; 32],
+        &m.ciphertext,
+        call(10),
         1,
-    );
+    )
+    .expect("wrong keys");
+    let wrong = MediaCipher::new(wrong_keys, 1);
     let frame = sender.encrypt(b"wrong key").unwrap();
     assert!(matches!(wrong.decrypt(&frame), Err(CryptoError::Decrypt)));
 }
@@ -247,8 +276,6 @@ fn replay_and_out_of_order_counters() {
     ));
     assert!(matches!(receiver.decrypt(&first), Err(CryptoError::Replay)));
 
-    // A counter that was never seen but has fallen outside the 64-wide window
-    // is also rejected.
     let (sender, receiver) = matching_ciphers(5, 1);
     let frames: Vec<Vec<u8>> = (0..70u8)
         .map(|value| sender.encrypt(&[value]).unwrap())
@@ -313,7 +340,6 @@ fn plaintext_bound_and_overhead_are_exposed() {
         Err(CryptoError::PlaintextTooLarge)
     ));
 
-    // A wire payload padded past the plaintext bound is rejected before AEAD.
     let mut oversized = frame.clone();
     oversized.push(0);
     assert!(matches!(
@@ -327,26 +353,33 @@ fn install_requires_the_local_epoch() {
     let a = author(1);
     let b = author(2);
     let mut keyring = MediaKeyring::generate(a, call(12));
-    let peer_secret = StaticSecret::random_from_rng(OsRng);
-    let peer_public = PublicKey::from(&peer_secret).to_bytes();
+    let peer = MediaKeypair::generate();
 
     assert_eq!(keyring.epoch(), 1);
     assert!(matches!(
-        keyring.install_peer(b, 2, peer_public),
+        keyring.install_peer_key(b, 2, peer.encapsulation_key()),
         Err(CryptoError::WrongEpoch)
     ));
     assert!(matches!(
-        keyring.install_peer(b, 0, peer_public),
+        keyring.install_peer_key(b, 0, peer.encapsulation_key()),
         Err(CryptoError::WrongEpoch)
     ));
 
-    keyring.install_peer(b, 1, peer_public).unwrap();
+    keyring
+        .install_peer_key(b, 1, peer.encapsulation_key())
+        .unwrap();
     assert!(keyring.has_peer(b));
     assert_eq!(keyring.peer_epoch(b), Some(1));
 
     // An author is not its own peer.
+    let local_key = keyring.encapsulation_key().to_vec();
     assert!(matches!(
-        keyring.install_peer(a, 1, keyring.public_key()),
+        keyring.install_peer_key(a, 1, &local_key),
+        Err(CryptoError::InvalidKey)
+    ));
+    // A wrong-size key is refused.
+    assert!(matches!(
+        keyring.install_peer_key(b, 1, &[0u8; 16]),
         Err(CryptoError::InvalidKey)
     ));
 }
@@ -355,14 +388,7 @@ fn install_requires_the_local_epoch() {
 fn keyring_round_trip_rotate_and_clear() {
     let a = author(1);
     let b = author(2);
-    let call_id = call(13);
-    let mut alice = MediaKeyring::generate(a, call_id);
-    let mut bob = MediaKeyring::generate(b, call_id);
-    alice
-        .install_peer(b, bob.epoch(), bob.public_key())
-        .unwrap();
-    bob.install_peer(a, alice.epoch(), alice.public_key())
-        .unwrap();
+    let (mut alice, mut bob) = established_pair();
 
     let frame = alice.encrypt_for(b, b"hello bob").unwrap();
     assert_eq!(bob.decrypt_from(a, &frame).unwrap(), b"hello bob");
@@ -380,20 +406,19 @@ fn keyring_round_trip_rotate_and_clear() {
     ));
 
     let old_frame = alice.encrypt_for(b, b"before rotate").unwrap();
-    let old_peer_public = bob.public_key();
+    let old_peer_key = bob.encapsulation_key().to_vec();
 
     assert_eq!(alice.adopt_hub(None, 2).unwrap(), 2);
     assert_eq!(alice.epoch(), 2);
     assert!(!alice.has_peer(b));
     assert_eq!(alice.peer_epoch(b), None);
     assert!(matches!(
-        alice.install_peer(b, 1, old_peer_public),
+        alice.install_peer_key(b, 1, &old_peer_key),
         Err(CryptoError::WrongEpoch)
     ));
 
     assert_eq!(bob.adopt_hub(None, 2).unwrap(), 2);
-    alice.install_peer(b, 2, bob.public_key()).unwrap();
-    bob.install_peer(a, 2, alice.public_key()).unwrap();
+    establish_at(&mut alice, &mut bob, 2);
     let new_frame = alice.encrypt_for(b, b"after rotate").unwrap();
     assert_eq!(bob.decrypt_from(a, &new_frame).unwrap(), b"after rotate");
 
@@ -411,51 +436,38 @@ fn keyring_round_trip_rotate_and_clear() {
 
 #[test]
 fn reinstalling_the_same_peer_key_preserves_the_counter() {
-    let a = author(1);
-    let b = author(2);
-    let call_id = call(14);
-    let mut alice = MediaKeyring::generate(a, call_id);
-    let peer_secret = StaticSecret::random_from_rng(OsRng);
-    let peer_public = PublicKey::from(&peer_secret).to_bytes();
+    let (mut alice, bob) = established_pair();
+    let bob_key = bob.encapsulation_key().to_vec();
 
-    alice.install_peer(b, 1, peer_public).unwrap();
-    let first = alice.encrypt_for(b, b"first").unwrap();
+    let first = alice.encrypt_for(author(2), b"first").unwrap();
     assert_eq!(&first[4..HEADER_BYTES], &1u64.to_be_bytes());
 
     // A repeated authenticated frame for the same key must not rebuild the
     // cipher: doing so would reset the send counter and reuse nonce
     // epoch||1 under the same key.
-    alice.install_peer(b, 1, peer_public).unwrap();
-    let second = alice.encrypt_for(b, b"second").unwrap();
+    alice
+        .install_peer_key(author(2), 1, &bob_key)
+        .expect("the same key is a no-op");
+    let second = alice.encrypt_for(author(2), b"second").unwrap();
     assert_eq!(&second[4..HEADER_BYTES], &2u64.to_be_bytes());
 
-    let bob = MediaCipher::new(
-        derive_pairwise(b, a, &peer_secret, alice.public_key(), call_id, 1).unwrap(),
-        1,
-    );
-    assert_eq!(bob.decrypt(&first).unwrap(), b"first");
-    assert_eq!(bob.decrypt(&second).unwrap(), b"second");
+    assert_eq!(bob.decrypt_from(author(1), &first).unwrap(), b"first");
+    assert_eq!(bob.decrypt_from(author(1), &second).unwrap(), b"second");
 }
 
 #[test]
 fn a_different_peer_key_at_the_same_epoch_is_refused() {
-    let a = author(1);
-    let b = author(2);
-    let mut alice = MediaKeyring::generate(a, call(14));
-    let old_secret = StaticSecret::random_from_rng(OsRng);
-    let new_secret = StaticSecret::random_from_rng(OsRng);
+    let (mut alice, bob) = established_pair();
+    let replacement = MediaKeypair::generate();
 
-    alice
-        .install_peer(b, 1, PublicKey::from(&old_secret).to_bytes())
-        .unwrap();
     assert!(matches!(
-        alice.install_peer(b, 1, PublicKey::from(&new_secret).to_bytes()),
+        alice.install_peer_key(author(2), 1, replacement.encapsulation_key()),
         Err(CryptoError::KeyConflict)
     ));
 
-    // The installed key still encrypts under its original counter state.
-    let frame = alice.encrypt_for(b, b"old key").unwrap();
-    assert_eq!(&frame[4..HEADER_BYTES], &1u64.to_be_bytes());
+    // The installed and confirmed key still encrypts.
+    let frame = alice.encrypt_for(author(2), b"old key").unwrap();
+    assert_eq!(bob.decrypt_from(author(1), &frame).unwrap(), b"old key");
 }
 
 #[test]
@@ -466,15 +478,11 @@ fn a_fresh_keyring_can_align_with_a_long_lived_call_epoch() {
     let mut joiner = MediaKeyring::generate(b, call_id);
     let mut existing = MediaKeyring::generate(a, call_id);
 
-    // A call that has rotated many times, as it would after a long series of
-    // joins and leaves, sits far beyond a new member's epoch two.
     existing.adopt_hub(None, 101).unwrap();
     joiner.adopt_hub(None, 2).unwrap();
     assert_eq!(joiner.epoch(), 2);
     assert_eq!(existing.epoch(), 101);
 
-    // Adopting an epoch the keyring already reached is a no-op, so a
-    // reconcile tick can repeat it.
     joiner.adopt_hub(None, existing.epoch()).unwrap();
     assert_eq!(joiner.epoch(), existing.epoch());
     assert_eq!(
@@ -486,32 +494,48 @@ fn a_fresh_keyring_can_align_with_a_long_lived_call_epoch() {
         Err(CryptoError::WrongEpoch)
     ));
 
+    let existing_key = existing.encapsulation_key().to_vec();
+    let joiner_key = joiner.encapsulation_key().to_vec();
     joiner
-        .install_peer(a, existing.epoch(), existing.public_key())
+        .install_peer_key(a, existing.epoch(), &existing_key)
         .unwrap();
     existing
-        .install_peer(b, joiner.epoch(), joiner.public_key())
+        .install_peer_key(b, joiner.epoch(), &joiner_key)
         .unwrap();
+    let ciphertext = existing.encapsulate_for(b, existing.epoch()).unwrap();
+    let joiner_tag = joiner
+        .install_ciphertext(a, existing.epoch(), &ciphertext)
+        .unwrap();
+    let existing_tag = existing.confirmation_tag(b, existing.epoch()).unwrap();
+    joiner
+        .verify_confirmation(a, existing.epoch(), existing_tag)
+        .unwrap();
+    existing
+        .verify_confirmation(b, joiner.epoch(), joiner_tag)
+        .unwrap();
+
     let frame = existing.encrypt_for(b, b"aligned").unwrap();
     assert_eq!(joiner.decrypt_from(a, &frame).unwrap(), b"aligned");
 }
 
 #[test]
-fn remove_peer_forgets_the_cipher() {
-    let a = author(1);
-    let b = author(2);
-    let mut keyring = MediaKeyring::generate(a, call(16));
-    let peer_secret = StaticSecret::random_from_rng(OsRng);
-    keyring
-        .install_peer(b, 1, PublicKey::from(&peer_secret).to_bytes())
-        .unwrap();
-    assert!(keyring.has_peer(b));
+fn remove_peer_forgets_the_handshake() {
+    let (mut keyring, _) = established_pair();
+    assert!(keyring.has_peer(author(2)));
 
-    keyring.remove_peer(b);
-    assert!(!keyring.has_peer(b));
-    assert_eq!(keyring.peer_epoch(b), None);
+    keyring.remove_peer(author(2));
+    assert!(!keyring.has_peer(author(2)));
+    assert_eq!(keyring.peer_epoch(author(2)), None);
     assert!(matches!(
-        keyring.encrypt_for(b, b"x"),
+        keyring.encrypt_for(author(2), b"x"),
         Err(CryptoError::NoPeerKey)
     ));
+}
+
+#[test]
+fn the_encapsulation_and_ciphertext_sizes_are_exposed() {
+    let m = material();
+    assert_eq!(m.a.encapsulation_key().len(), 1216);
+    assert_eq!(m.ciphertext.len(), CIPHERTEXT_BYTES);
+    assert_eq!(CIPHERTEXT_BYTES, 1120);
 }

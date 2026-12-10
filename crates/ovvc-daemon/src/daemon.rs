@@ -305,11 +305,11 @@ struct CallCrypto {
     hub: Option<AuthorId>,
     /// Peer public keys already installed, so a repeated `VoiceKey` frame does
     /// not rebuild a cipher and reset its send counter and replay window.
-    installed: HashMap<AuthorId, (u32, [u8; 32])>,
+    installed: HashMap<AuthorId, (u32, Vec<u8>)>,
     /// The epoch and public key last accepted by the hub, with the time it was
     /// published. `None` means the publish failed or was lost before it could
     /// be confirmed, so the reconcile tick must publish again.
-    published: Option<(u32, [u8; 32], u64)>,
+    published: Option<(u32, Vec<u8>, u64)>,
     /// Whether this keyring has ever converged with the call's epoch, either
     /// by installing a peer key or by adopting a peer's epoch. A fresh keyring
     /// may jump straight to the call's epoch once; after that the advance cap
@@ -433,16 +433,16 @@ fn plan_epoch_update(
 /// republished after [`KEY_REPUBLISH_INTERVAL_MS`], which recovers from a
 /// frame the network dropped.
 fn key_publication_due(
-    published: Option<(u32, [u8; 32], u64)>,
+    published: Option<(u32, Vec<u8>, u64)>,
     epoch: u32,
-    public_key: [u8; 32],
+    encapsulation_key: &[u8],
     now: u64,
 ) -> bool {
     match published {
         None => true,
         Some((published_epoch, published_key, published_at)) => {
             published_epoch != epoch
-                || published_key != public_key
+                || published_key.as_slice() != encapsulation_key
                 || now.saturating_sub(published_at) >= KEY_REPUBLISH_INTERVAL_MS
         }
     }
@@ -2057,26 +2057,36 @@ impl Daemon {
         keyring: Arc<RwLock<MediaKeyring>>,
     ) -> bool {
         let published = match keyring.read() {
-            Ok(keys) => Some((keys.epoch(), keys.public_key())),
+            Ok(keys) => Some((keys.epoch(), keys.encapsulation_key().to_vec())),
             Err(_) => None,
         };
-        let Some((epoch, public_key)) = published else {
+        let Some((epoch, encapsulation_key)) = published else {
             return false;
         };
         let outcome = {
             let mut hub = self.control.lock().await;
-            hub.publish_voice_key(guild_id, channel_id, members, epoch, public_key, now_ms())
+            hub.publish_voice_key(
+                guild_id,
+                channel_id,
+                members,
+                epoch,
+                encapsulation_key.clone(),
+                now_ms(),
+            )
         };
         match outcome {
             Ok(outcome) => {
                 self.broadcast_outcome(outcome).await;
                 if let Some(entry) = self.crypto.lock().await.get_mut(&(guild_id, channel_id)) {
                     let still_current = match entry.keyring.read() {
-                        Ok(keys) => keys.epoch() == epoch && keys.public_key() == public_key,
+                        Ok(keys) => {
+                            keys.epoch() == epoch
+                                && keys.encapsulation_key() == encapsulation_key.as_slice()
+                        }
                         Err(_) => false,
                     };
                     if still_current {
-                        entry.published = Some((epoch, public_key, now_ms()));
+                        entry.published = Some((epoch, encapsulation_key, now_ms()));
                     }
                 }
                 true
@@ -2148,9 +2158,9 @@ impl Daemon {
             match crypto.get(&(guild_id, channel_id)) {
                 Some(entry) => match entry.keyring.read() {
                     Ok(keys) => key_publication_due(
-                        entry.published,
+                        entry.published.clone(),
                         keys.epoch(),
-                        keys.public_key(),
+                        keys.encapsulation_key(),
                         now_ms(),
                     ),
                     Err(_) => {
@@ -2179,12 +2189,13 @@ impl Daemon {
         let ControlKind::VoiceKey {
             channel_id,
             epoch,
-            public_key,
+            encapsulation_key,
         } = &frame.kind
         else {
             return;
         };
-        let (channel_id, epoch, public_key) = (*channel_id, *epoch, *public_key);
+        let (channel_id, epoch, encapsulation_key) =
+            (*channel_id, *epoch, encapsulation_key.clone());
         let members = self.members(guild_id);
         let snapshot = {
             let mut hub = self.control.lock().await;
@@ -2210,8 +2221,7 @@ impl Daemon {
         }
         let members: Vec<AuthorId> = call.members.iter().map(|member| member.author).collect();
         // Only a key peer for this member's side of the topology may install a
-        // cipher. In a star a leaf accepts the hub's key and nothing else, so
-        // a leaf-to-leaf key can never be created even if both leaves publish.
+        // handshake. In a star a leaf accepts the hub's key and nothing else.
         let key_topology = KeyTopology::for_call_with_hub(call.topology.hub(), call.hub_policy);
         if !key_topology.includes(local_author, frame.from, &members) {
             return;
@@ -2238,50 +2248,276 @@ impl Daemon {
             );
             return;
         };
-        let advanced = {
-            let mut crypto = self.crypto.lock().await;
-            let Some(entry) = crypto.get_mut(&(guild_id, channel_id)) else {
-                return;
+        let advanced =
+            {
+                let mut crypto = self.crypto.lock().await;
+                let Some(entry) = crypto.get_mut(&(guild_id, channel_id)) else {
+                    return;
+                };
+                let already = entry.installed.get(&frame.from).is_some_and(
+                    |(installed_epoch, installed_key)| {
+                        *installed_epoch == epoch && installed_key == &encapsulation_key
+                    },
+                );
+                if already {
+                    false
+                } else {
+                    let mut keys = match entry.keyring.write() {
+                        Ok(keys) => keys,
+                        Err(_) => return,
+                    };
+                    let mut advanced = false;
+                    let was_aligned = entry.aligned;
+                    if let EpochUpdate::Advance(target) = plan_epoch_update(
+                        keys.epoch(),
+                        epoch,
+                        entry.aligned,
+                        entry.advances_since_rotation,
+                    ) && keys.adopt_hub(call.hub, target).is_ok()
+                    {
+                        advanced = true;
+                        entry.aligned = true;
+                        // Initial alignment does not use up this roster term's
+                        // budget; each later advance does.
+                        if was_aligned {
+                            entry.advances_since_rotation =
+                                entry.advances_since_rotation.saturating_add(1);
+                        }
+                        entry.installed.clear();
+                    }
+                    if epoch == keys.epoch() {
+                        match keys.install_peer_key(frame.from, epoch, &encapsulation_key) {
+                            Ok(()) => {
+                                entry
+                                    .installed
+                                    .insert(frame.from, (epoch, encapsulation_key.clone()));
+                                entry.aligned = true;
+                            }
+                            Err(_) => entry.errors = entry.errors.saturating_add(1),
+                        }
+                    }
+                    advanced
+                }
             };
-            if entry.installed.get(&frame.from) == Some(&(epoch, public_key)) {
-                return;
-            }
-            let mut keys = match entry.keyring.write() {
+        if advanced || local_changed {
+            self.publish_call_key(guild_id, channel_id, &members, keyring.clone())
+                .await;
+        }
+
+        // Exactly one side encapsulates for a pair. Author order is the only
+        // tie-break both peers agree on while a takeover is still converging;
+        // deciding from the hub or the local topology can make both sides
+        // encapsulate at the same epoch, which leaves two transcripts and a
+        // failed confirmation. A repeated VoiceKey resends the existing
+        // ciphertext, which recovers a lost frame without re-encapsulating.
+        let local_encapsulates = local_author.as_bytes() < frame.from.as_bytes();
+        if !local_encapsulates {
+            return;
+        }
+        let ciphertext = {
+            let mut keys = match keyring.write() {
                 Ok(keys) => keys,
                 Err(_) => return,
             };
-            let mut advanced = false;
-            let was_aligned = entry.aligned;
-            if let EpochUpdate::Advance(target) = plan_epoch_update(
-                keys.epoch(),
-                epoch,
-                entry.aligned,
-                entry.advances_since_rotation,
-            ) && keys.adopt_hub(call.hub, target).is_ok()
-            {
-                advanced = true;
-                entry.aligned = true;
-                // Initial alignment does not use up this roster term's
-                // budget; each later advance does.
-                if was_aligned {
-                    entry.advances_since_rotation = entry.advances_since_rotation.saturating_add(1);
-                }
-                entry.installed.clear();
+            if keys.epoch() != epoch {
+                return;
             }
-            if epoch == keys.epoch() {
-                match keys.install_peer(frame.from, epoch, public_key) {
-                    Ok(()) => {
-                        entry.installed.insert(frame.from, (epoch, public_key));
-                        entry.aligned = true;
-                    }
-                    Err(_) => entry.errors = entry.errors.saturating_add(1),
-                }
+            match keys.encapsulate_for(frame.from, epoch) {
+                Ok(ciphertext) => ciphertext,
+                Err(_) => return,
             }
-            advanced
         };
-        if advanced || local_changed {
-            self.publish_call_key(guild_id, channel_id, &members, keyring)
+        self.publish_key_ciphertext(
+            guild_id, channel_id, &members, epoch, frame.from, ciphertext,
+        )
+        .await;
+        // The encapsulator confirms the same transcript in the other
+        // direction. The receiver's tag proves its copy of the key; this tag
+        // proves the encapsulator's, so both sides can decrypt. Sending it
+        // here also recovers a lost tag when a repeated VoiceKey resends the
+        // ciphertext.
+        let tag = match keyring.read() {
+            Ok(keys) => keys.confirmation_tag(frame.from, epoch).ok(),
+            Err(_) => None,
+        };
+        if let Some(tag) = tag {
+            self.publish_key_confirm(guild_id, channel_id, &members, epoch, frame.from, tag)
                 .await;
+        }
+    }
+
+    /// Decapsulate a KEM ciphertext addressed to the local member.
+    ///
+    /// A decapsulation failure is a security report and stops the call audio,
+    /// matching the empty-profile policy: the call must not continue on a key
+    /// the peer cannot share.
+    async fn handle_remote_voice_key_ciphertext(&self, guild_id: GuildId, frame: &ControlFrame) {
+        let ControlKind::VoiceKeyCiphertext {
+            channel_id,
+            epoch,
+            to,
+            ciphertext,
+        } = &frame.kind
+        else {
+            return;
+        };
+        let local_author = self.client.author_id();
+        if *to != local_author {
+            return;
+        }
+        let members = self.members(guild_id);
+        let snapshot = {
+            let mut hub = self.control.lock().await;
+            hub.voice_snapshot(guild_id, *channel_id, &members, now_ms())
+        };
+        let Some(call) = voice_call(&snapshot, *channel_id) else {
+            return;
+        };
+        if !call
+            .members
+            .iter()
+            .any(|member| member.author == local_author)
+            || !call
+                .members
+                .iter()
+                .any(|member| member.author == frame.from)
+        {
+            return;
+        }
+        let members: Vec<AuthorId> = call.members.iter().map(|member| member.author).collect();
+        let key_topology = KeyTopology::for_call_with_hub(call.topology.hub(), call.hub_policy);
+        if !key_topology.includes(local_author, frame.from, &members) {
+            return;
+        }
+        let Some(keyring) = self.call_keyring(guild_id, *channel_id).await else {
+            return;
+        };
+        let result = {
+            let mut keys = match keyring.write() {
+                Ok(keys) => keys,
+                Err(_) => return,
+            };
+            if keys.epoch() != *epoch {
+                return;
+            }
+            keys.install_ciphertext(frame.from, *epoch, ciphertext)
+        };
+        match result {
+            Ok(tag) => {
+                self.publish_key_confirm(guild_id, *channel_id, &members, *epoch, frame.from, tag)
+                    .await;
+            }
+            Err(CryptoError::InvalidKey) | Err(CryptoError::Confirmation) => {
+                self.report(
+                    ErrorClass::Security,
+                    Some(guild_id),
+                    "media key",
+                    "the hybrid key ciphertext did not decapsulate".to_string(),
+                );
+                self.stop_audio(guild_id, *channel_id).await;
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Verify a peer's key-confirmation tag and allow media for that peer.
+    ///
+    /// A mismatch is a security report and stops the call audio. A tag that
+    /// arrives before the ciphertext is buffered by the keyring.
+    async fn handle_remote_voice_key_confirm(&self, guild_id: GuildId, frame: &ControlFrame) {
+        let ControlKind::VoiceKeyConfirm {
+            channel_id,
+            epoch,
+            to,
+            tag,
+        } = &frame.kind
+        else {
+            return;
+        };
+        if *to != self.client.author_id() {
+            return;
+        }
+        let Some(keyring) = self.call_keyring(guild_id, *channel_id).await else {
+            return;
+        };
+        let result = {
+            let mut keys = match keyring.write() {
+                Ok(keys) => keys,
+                Err(_) => return,
+            };
+            if keys.epoch() != *epoch {
+                return;
+            }
+            keys.verify_confirmation(frame.from, *epoch, *tag)
+        };
+        match result {
+            Ok(()) => {}
+            Err(CryptoError::Confirmation) => {
+                self.report(
+                    ErrorClass::Security,
+                    Some(guild_id),
+                    "media key",
+                    "the peer's key confirmation did not match".to_string(),
+                );
+                self.stop_audio(guild_id, *channel_id).await;
+            }
+            Err(_) => {}
+        }
+    }
+
+    async fn publish_key_ciphertext(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        epoch: u32,
+        to: AuthorId,
+        ciphertext: Vec<u8>,
+    ) {
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            hub.publish_voice_key_ciphertext(
+                guild_id,
+                channel_id,
+                members,
+                epoch,
+                to,
+                ciphertext,
+                now_ms(),
+            )
+        };
+        match outcome {
+            Ok(outcome) => self.broadcast_outcome(outcome).await,
+            Err(error) => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "media key",
+                format!("could not publish the key ciphertext: {error}"),
+            ),
+        }
+    }
+
+    async fn publish_key_confirm(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        epoch: u32,
+        to: AuthorId,
+        tag: [u8; 32],
+    ) {
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            hub.publish_voice_key_confirm(guild_id, channel_id, members, epoch, to, tag, now_ms())
+        };
+        match outcome {
+            Ok(outcome) => self.broadcast_outcome(outcome).await,
+            Err(error) => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "media key",
+                format!("could not publish the key confirmation: {error}"),
+            ),
         }
     }
 
@@ -3987,6 +4223,21 @@ impl Daemon {
             self.e2ee_metrics(guild_id, channel_id, call.as_ref()).await;
         let quality = stats.quality.clone();
         let profile = stats.profile;
+        let key_confirmed = if let Some(call) = call.as_ref() {
+            let media = media_peers(call, local_author);
+            if let Some(keyring) = self.call_keyring(guild_id, channel_id).await {
+                match keyring.read() {
+                    Ok(keys) => {
+                        media.is_empty() || media.iter().all(|peer| keys.is_confirmed(*peer))
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let stats = VoiceAudioStats {
             backend: stats.backend,
             captured: stats.captured,
@@ -4010,6 +4261,8 @@ impl Daemon {
             profile: stats.profile,
             allowed_profiles: stats.allowed_profiles,
             downlink_profile: stats.downlink_profile,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed,
         };
         {
             let mut audio = self.audio.lock().await;
@@ -5998,6 +6251,13 @@ impl Daemon {
                 if matches!(&frame.kind, ControlKind::VoiceKey { .. }) {
                     self.handle_remote_voice_key(guild_id, &frame).await;
                 }
+                if matches!(&frame.kind, ControlKind::VoiceKeyCiphertext { .. }) {
+                    self.handle_remote_voice_key_ciphertext(guild_id, &frame)
+                        .await;
+                }
+                if matches!(&frame.kind, ControlKind::VoiceKeyConfirm { .. }) {
+                    self.handle_remote_voice_key_confirm(guild_id, &frame).await;
+                }
                 if let ControlKind::VoiceQuality {
                     channel_id,
                     reports,
@@ -6378,9 +6638,14 @@ impl Daemon {
             self.emit(event);
         }
         for frame in outcome.outgoing {
-            let result = match frame.kind.rtc_target().or_else(|| frame.kind.nat_target()) {
-                // SDP and ICE candidates are addressed to one author and
-                // carry private addresses, so they never go to the guild.
+            let result = match frame
+                .kind
+                .rtc_target()
+                .or_else(|| frame.kind.nat_target())
+                .or_else(|| frame.kind.voice_key_target())
+            {
+                // Addressed media frames carry private addresses or one peer's
+                // key material, so they never go to the whole guild.
                 Some((_, to)) => self.client.send_control_to(frame.guild_id, to, &frame),
                 None => self.client.broadcast_control(&frame),
             };
@@ -7049,23 +7314,19 @@ mod tests {
         let peer = AuthorId([9; 32]);
         let call_id = CallId::for_channel(channel_id);
 
-        // Two keyrings for the same call, each with the other's public key.
+        // Two keyrings for the same call, each with the other's key and a
+        // confirmed hybrid handshake.
         let mut peer_keys = MediaKeyring::generate(peer, call_id);
         let mut local_keys = MediaKeyring::generate(local, call_id);
-        local_keys
-            .install_peer(peer, local_keys.epoch(), peer_keys.public_key())
-            .expect("peer key installs");
-        peer_keys
-            .install_peer(local, peer_keys.epoch(), local_keys.public_key())
-            .expect("local key installs");
         let epoch = local_keys.epoch();
+        establish_keyrings(&mut local_keys, &mut peer_keys, local, peer, epoch);
         daemon.crypto.lock().await.insert(
             (guild_id, channel_id),
             CallCrypto {
                 keyring: Arc::new(RwLock::new(local_keys)),
                 roster: [local, peer].into_iter().collect(),
                 hub: None,
-                installed: HashMap::from([(peer, (epoch, peer_keys.public_key()))]),
+                installed: HashMap::from([(peer, (epoch, peer_keys.encapsulation_key().to_vec()))]),
                 published: None,
                 aligned: true,
                 advances_since_rotation: 0,
@@ -7153,11 +7414,36 @@ mod tests {
         assert_eq!(errors, 3, "each dropped frame must be counted once");
     }
 
+    /// Give two keyrings a confirmed hybrid handshake at `epoch`.
+    fn establish_keyrings(
+        a: &mut MediaKeyring,
+        b: &mut MediaKeyring,
+        a_author: AuthorId,
+        b_author: AuthorId,
+        epoch: u32,
+    ) {
+        let a_key = a.encapsulation_key().to_vec();
+        let b_key = b.encapsulation_key().to_vec();
+        a.install_peer_key(b_author, epoch, &b_key)
+            .expect("a peer key");
+        b.install_peer_key(a_author, epoch, &a_key)
+            .expect("b peer key");
+        let ciphertext = a.encapsulate_for(b_author, epoch).expect("a encapsulates");
+        let b_tag = b
+            .install_ciphertext(a_author, epoch, &ciphertext)
+            .expect("b decapsulates");
+        let a_tag = a.confirmation_tag(b_author, epoch).expect("a tag");
+        b.verify_confirmation(a_author, epoch, a_tag)
+            .expect("b confirms");
+        a.verify_confirmation(b_author, epoch, b_tag)
+            .expect("a confirms");
+    }
+
     async fn next_voice_key(
         events: &mut broadcast::Receiver<DaemonEvent>,
         guild_id: GuildId,
         channel_id: ChannelId,
-    ) -> (u32, [u8; 32]) {
+    ) -> (u32, Vec<u8>) {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 match events.recv().await.expect("event channel open") {
@@ -7169,11 +7455,11 @@ mod tests {
                         if let ControlKind::VoiceKey {
                             channel_id: event_channel,
                             epoch,
-                            public_key,
+                            encapsulation_key,
                         } = &frame.kind
                             && *event_channel == channel_id
                         {
-                            return (*epoch, *public_key);
+                            return (*epoch, encapsulation_key.clone());
                         }
                     }
                     _ => {}
@@ -7244,18 +7530,33 @@ mod tests {
             .adopt_hub(None, epoch)
             .expect("peer aligns to the epoch");
         peer_keys
-            .install_peer(local, epoch, daemon_public)
+            .install_peer_key(local, epoch, &daemon_public)
             .expect("peer installs the republished key");
         {
-            let mut crypto = daemon.crypto.lock().await;
-            crypto
-                .get_mut(&(guild_id, channel_id))
-                .expect("crypto entry")
-                .keyring
-                .write()
-                .expect("keyring")
-                .install_peer(peer, epoch, peer_keys.public_key())
+            let crypto = daemon.crypto.lock().await;
+            let keyring = Arc::clone(
+                &crypto
+                    .get(&(guild_id, channel_id))
+                    .expect("crypto entry")
+                    .keyring,
+            );
+            let mut daemon_keys = keyring.write().expect("keyring");
+            daemon_keys
+                .install_peer_key(peer, epoch, peer_keys.encapsulation_key())
                 .expect("daemon installs the peer key");
+            let ciphertext = peer_keys
+                .encapsulate_for(local, epoch)
+                .expect("peer encapsulates");
+            let daemon_tag = daemon_keys
+                .install_ciphertext(peer, epoch, &ciphertext)
+                .expect("daemon decapsulates");
+            let peer_tag = peer_keys.confirmation_tag(local, epoch).expect("peer tag");
+            daemon_keys
+                .verify_confirmation(peer, epoch, peer_tag)
+                .expect("daemon confirms");
+            peer_keys
+                .verify_confirmation(local, epoch, daemon_tag)
+                .expect("peer confirms");
         }
         let frame = daemon
             .call_keyring(guild_id, channel_id)
@@ -7313,17 +7614,27 @@ mod tests {
 
     #[test]
     fn a_publish_is_due_when_unconfirmed_changed_or_after_the_interval() {
-        let key = [3u8; 32];
-        assert!(key_publication_due(None, 4, key, 10));
-        assert!(!key_publication_due(Some((4, key, 10)), 4, key, 10));
-        assert!(key_publication_due(
-            Some((4, key, 10)),
+        let key = vec![3u8; 32];
+        assert!(key_publication_due(None, 4, &key, 10));
+        assert!(!key_publication_due(
+            Some((4, key.clone(), 10)),
             4,
-            key,
+            &key,
+            10
+        ));
+        assert!(key_publication_due(
+            Some((4, key.clone(), 10)),
+            4,
+            &key,
             10 + KEY_REPUBLISH_INTERVAL_MS
         ));
-        assert!(key_publication_due(Some((3, key, 10)), 4, key, 10));
-        assert!(key_publication_due(Some((4, [9u8; 32], 10)), 4, key, 10));
+        assert!(key_publication_due(Some((3, key.clone(), 10)), 4, &key, 10));
+        assert!(key_publication_due(
+            Some((4, vec![9u8; 32], 10)),
+            4,
+            &key,
+            10
+        ));
     }
 
     #[tokio::test]
@@ -7370,7 +7681,7 @@ mod tests {
                 .keyring
                 .write()
                 .expect("keyring")
-                .install_peer(peer, epoch, peer_keys.public_key())
+                .install_peer_key(peer, epoch, peer_keys.encapsulation_key())
                 .expect("peer key");
         }
         let (e2ee, _, _) = daemon.e2ee_metrics(guild_id, channel_id, None).await;
@@ -8050,7 +8361,7 @@ mod tests {
         keyring
             .write()
             .expect("keyring")
-            .install_peer(old_hub, epoch_before, old_hub_keys.public_key())
+            .install_peer_key(old_hub, epoch_before, old_hub_keys.encapsulation_key())
             .expect("the old hub's key installs");
 
         // The control plane has moved the call to a new hub and announced the
@@ -8087,7 +8398,7 @@ mod tests {
         keyring
             .write()
             .expect("keyring")
-            .install_peer(new_hub, new_epoch, new_hub_keys.public_key())
+            .install_peer_key(new_hub, new_epoch, new_hub_keys.encapsulation_key())
             .expect("the new hub's key installs at the new epoch");
     }
 

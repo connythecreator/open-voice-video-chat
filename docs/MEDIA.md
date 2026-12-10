@@ -133,15 +133,27 @@ state alone, so a quiet word does not flicker the indicator on every frame.
 
 ## Encryption and key topology
 
-Every call member generates an ephemeral X25519 keypair and publishes the
-public half in a signed `VoiceKey` control frame. The daemon installs a peer's
-key only after the frame signature has been verified, because `ovvc-crypto`
-does not verify control frames itself.
+Every call member generates an ephemeral X-Wing keypair, which is X25519 plus
+ML-KEM-768, and publishes the 1216-byte encapsulation key in a signed
+`VoiceKey` control frame. The daemon installs a peer's key only after the
+frame signature has been verified, because `ovvc-crypto` does not verify
+control frames itself.
 
-From the two public keys, `derive_pairwise` derives two directional keys with
-BLAKE3 and the context `ovvc/media/v1`. The direction label is chosen from the
-canonically sorted author pair, so both sides derive the same pair and assign
-them to opposite directions. Media is sealed with ChaCha20-Poly1305.
+In a star the hub, and in a direct or mesh call the lower author, encapsulates
+to each peer's key and sends the 1120-byte ciphertext in `VoiceKeyCiphertext`.
+The receiver decapsulates, derives the directional keys and returns a 32-byte
+confirmation tag in `VoiceKeyConfirm`. Media is refused in both directions
+until the tag verifies. A classical-only or downgraded peer cannot fall back,
+because the schedule carries the full X-Wing key and ciphertext sizes and an
+unconfirmed peer has no cipher.
+
+The directional keys come from BLAKE3 over the hybrid shared secret, a
+transcript and the direction label, with the context `ovvc/media/v2`. The
+transcript binds the call id, the epoch, both authors in canonical order, both
+encapsulation keys and the ciphertext. The confirmation is a keyed hash under
+`ovvc/media/confirm/v2` that also binds the sender's direction, so a reflected
+tag cannot confirm the other side. Media is then sealed with
+ChaCha20-Poly1305.
 
 ```text
 epoch u32 BE | counter u64 BE | ciphertext | tag (16 bytes)
@@ -153,6 +165,12 @@ window, which accepts reordering inside the window and rejects duplicates and
 counters that fall too far behind. Keys are per epoch, not a full ratchet.
 Rotating the keyring gives forward secrecy for the old epoch, but there is no
 per-message ratchet.
+
+The X-Wing crate is 0.1.1, pure Rust under Apache-2.0 or MIT, and has not been
+independently audited. It is pinned exactly and recorded in the dependency
+note. The signed event log still uses Ed25519, so media keys and media are
+post-quantum but the signatures that authenticate keys and events are not.
+Hybrid signatures and a per-message ratchet are later work.
 
 `KeyTopology` selects the peers a member needs a key with:
 
@@ -230,8 +248,9 @@ star instead of a historical decoder count.
 
 ## Failure and recovery
 
-A hub takeover rotates the keyring past the announced epoch and publishes a new
-`VoiceKey`. A leaf rejoin rotates and republishes as well. Members that rotated
+A hub takeover rotates the keyring past the announced epoch, publishes a new
+`VoiceKey` and requires a new ciphertext and confirmation before media flows
+again. A leaf rejoin rotates and republishes as well. Members that rotated
 independently can take a bounded number of remote advances per roster rotation,
 so they meet on the highest epoch instead of stopping at an intermediate one. A
 received epoch far ahead of an aligned local keyring is treated as stale or

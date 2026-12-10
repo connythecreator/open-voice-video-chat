@@ -1021,6 +1021,8 @@ mod tests {
             profile: VoiceProfile::Standard,
             allowed_profiles: ProfileSet::STANDARD,
             downlink_profile: Some(VoiceProfile::Standard),
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         };
         assert_eq!(
             status_line(&negotiated, Some(&audio), "standup", true, false, false),
@@ -1071,6 +1073,8 @@ mod tests {
             profile: VoiceProfile::Standard,
             allowed_profiles: ProfileSet::STANDARD,
             downlink_profile: None,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         };
         let line = status_line(
             &snapshot_with(None),
@@ -1126,6 +1130,8 @@ mod tests {
             profile: VoiceProfile::Standard,
             allowed_profiles: ProfileSet::STANDARD,
             downlink_profile: None,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         };
         let line = status_line(
             &snapshot_with(None),
@@ -1213,6 +1219,8 @@ mod tests {
             profile: VoiceProfile::Standard,
             allowed_profiles: ProfileSet::STANDARD,
             downlink_profile: None,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         });
         (dir, client, app)
     }
@@ -1331,6 +1339,8 @@ mod tests {
             profile: VoiceProfile::Standard,
             allowed_profiles: ProfileSet::STANDARD,
             downlink_profile: None,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         });
 
         // Wide enough for the status bar to carry the call, media quality and
@@ -1403,6 +1413,8 @@ mod tests {
                 profile: VoiceProfile::Standard,
                 allowed_profiles: ProfileSet::STANDARD,
                 downlink_profile: None,
+                media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+                key_confirmed: true,
             }),
             ..VoiceUi::default()
         };

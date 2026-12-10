@@ -348,7 +348,7 @@ impl ControlHub {
         channel_id: ChannelId,
         members: &[AuthorId],
         epoch: u32,
-        public_key: [u8; 32],
+        encapsulation_key: Vec<u8>,
         now: u64,
     ) -> Result<HubOutcome, ControlError> {
         let session_id = SessionId::for_voice_channel(guild_id, channel_id);
@@ -359,7 +359,61 @@ impl ControlHub {
             ControlKind::VoiceKey {
                 channel_id,
                 epoch,
-                public_key,
+                encapsulation_key,
+            },
+        )?;
+        self.apply_local(frame, members, now)
+    }
+
+    /// Sign one hybrid KEM ciphertext frame addressed to a single peer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_voice_key_ciphertext(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        epoch: u32,
+        to: AuthorId,
+        ciphertext: Vec<u8>,
+        now: u64,
+    ) -> Result<HubOutcome, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let frame = self.sign(
+            guild_id,
+            session_id,
+            members,
+            ControlKind::VoiceKeyCiphertext {
+                channel_id,
+                epoch,
+                to,
+                ciphertext,
+            },
+        )?;
+        self.apply_local(frame, members, now)
+    }
+
+    /// Sign one key-confirmation frame addressed to a single peer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_voice_key_confirm(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        epoch: u32,
+        to: AuthorId,
+        tag: [u8; 32],
+        now: u64,
+    ) -> Result<HubOutcome, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let frame = self.sign(
+            guild_id,
+            session_id,
+            members,
+            ControlKind::VoiceKeyConfirm {
+                channel_id,
+                epoch,
+                to,
+                tag,
             },
         )?;
         self.apply_local(frame, members, now)

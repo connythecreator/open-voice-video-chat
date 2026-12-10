@@ -280,7 +280,9 @@ impl ControlSession {
                 | ControlKind::RtcCandidate { .. }
                 | ControlKind::RtcBye { .. }
                 | ControlKind::NatCandidate { .. } => return Err(ControlError::RtcOutsideCall),
-                ControlKind::VoiceKey { .. } => {
+                ControlKind::VoiceKey { .. }
+                | ControlKind::VoiceKeyCiphertext { .. }
+                | ControlKind::VoiceKeyConfirm { .. } => {
                     return Err(ControlError::OutsideCall("voice key"));
                 }
                 _ => {}
@@ -294,6 +296,14 @@ impl ControlSession {
         {
             return Err(ControlError::Invalid(
                 "rtc target must be another guild member".to_string(),
+            ));
+        }
+        // The hybrid key handshake frames are addressed to one peer as well.
+        if let Some((_, target)) = frame.kind.voice_key_target()
+            && (target == frame.from || !self.members.contains(&target))
+        {
+            return Err(ControlError::Invalid(
+                "voice key target must be another guild member".to_string(),
             ));
         }
         self.rate.check(frame.from, now_ms)?;
@@ -482,7 +492,9 @@ impl ControlSession {
             | ControlKind::RtcAnswer { .. }
             | ControlKind::RtcCandidate { .. }
             | ControlKind::RtcBye { .. }
-            | ControlKind::NatCandidate { .. } => {}
+            | ControlKind::NatCandidate { .. }
+            | ControlKind::VoiceKeyCiphertext { .. }
+            | ControlKind::VoiceKeyConfirm { .. } => {}
             // A media key is broadcast to the call, verified and passed on.
             // The media plane owns the keyring; the session records only the
             // newest announced epoch so every snapshot can show it. A rejoin
@@ -2004,7 +2016,7 @@ mod tests {
         ControlKind::VoiceKey {
             channel_id: channel,
             epoch,
-            public_key: [9; 32],
+            encapsulation_key: vec![9; crate::frame::ENCAPSULATION_KEY_BYTES],
         }
     }
 

@@ -30,8 +30,12 @@ The first coherent release line. No tag or published artifact exists yet.
   WebRTC signalling, voice keys and the media election.
 * A lease-based master/backup election with positive-liveness promotion, a
   health window, capacity sampling and deterministic ranking.
-* End-to-end encrypted voice with per-call X25519 key agreement,
-  ChaCha20-Poly1305, per-direction counters, a replay window and key epochs.
+* End-to-end encrypted voice with per-call X-Wing hybrid key agreement
+  (X25519 plus ML-KEM-768), explicit key confirmation, ChaCha20-Poly1305,
+  per-direction counters, a replay window and key epochs.
+* Control protocol 11, media key schedule 2 and IPC 11.0/27 for the hybrid
+  handshake frames and the `pq-hybrid` capability, with the hybrid schedule
+  and confirmation state reported in `VoiceAudioStats`.
 * A direct pair for two members, a mesh up to six members, and a flat star
   above that with leaf-to-hub keys and per-listener re-sealing.
 * A star hub audio mixer that decodes each leaf once, mixes a separate downlink

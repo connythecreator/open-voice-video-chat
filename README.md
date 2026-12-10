@@ -37,10 +37,11 @@ the network map and star voice.
 * **Avatars.** A member picks an image for their profile, and the daemon stores
   it as a content-addressed attachment that other members fetch and cache. The
   setup wizard and the profile editor both offer the picker.
-* **Star voice.** 48 kHz mono Opus, end-to-end encryption with per-call X25519
-  key agreement and ChaCha20-Poly1305, a direct pair for two members, a mesh up
-  to six members, and a flat star above that with an elected hub that decodes
-  each leaf once, mixes per listener and re-encrypts a separate downlink. The
+* **Star voice.** 48 kHz mono Opus, end-to-end encryption with per-call X-Wing
+  hybrid key agreement (X25519 plus ML-KEM-768) and ChaCha20-Poly1305, a direct
+  pair for two members, a mesh up to six members, and a flat star above that
+  with an elected hub that decodes each leaf once, mixes per listener and
+  re-encrypts a separate downlink. The
   frontends report the real `media star` path and the `keys leaf->hub` key
   rule.
 * **Video and screen sharing.** Camera and screen capture feed a realtime VP9
