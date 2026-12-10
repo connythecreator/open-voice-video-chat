@@ -373,7 +373,8 @@ pub struct VoiceAudioStats {
     pub profile: VoiceProfile,
     /// The profiles this call may choose between.
     pub allowed_profiles: ProfileSet,
-    /// The lowest profile heard on any active peer stream.
+    /// The lowest profile decoded on any peer stream since the previous
+    /// sample.
     pub downlink_profile: Option<VoiceProfile>,
 }
 

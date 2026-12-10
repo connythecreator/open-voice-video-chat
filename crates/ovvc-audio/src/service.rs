@@ -216,7 +216,8 @@ pub struct AudioStats {
     pub profile: VoiceProfile,
     /// The profiles this call may choose between.
     pub allowed_profiles: ProfileSet,
-    /// The lowest profile heard on any active peer stream.
+    /// The lowest profile decoded on any peer stream since the previous
+    /// sample.
     pub downlink_profile: Option<VoiceProfile>,
     /// The receive-quality sample for every sender this engine hears.
     pub quality: Vec<PeerQuality>,
@@ -707,11 +708,11 @@ fn switch_devices(
 }
 
 fn collect_stats(
-    engine: &AudioEngine,
+    engine: &mut AudioEngine,
     backend_name: &'static str,
     energy: &mut Energy,
 ) -> AudioStats {
-    let stats = engine.stats();
+    let stats = engine.sample_stats();
     let backend = engine.backend_stats();
     let (peak, rms) = energy.take();
     AudioStats {

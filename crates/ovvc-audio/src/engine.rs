@@ -76,7 +76,8 @@ pub struct EngineStats {
     pub profile: VoiceProfile,
     /// The profiles this call may choose between.
     pub allowed_profiles: ProfileSet,
-    /// The lowest profile heard on any active peer stream.
+    /// The lowest profile decoded on any peer stream since the previous
+    /// periodic sample.
     pub downlink_profile: Option<VoiceProfile>,
     /// The receive-quality sample for every sender this engine hears.
     pub quality: Vec<PeerQuality>,
@@ -231,6 +232,20 @@ impl AudioEngine {
             .values()
             .filter_map(|peer| peer.last_profile)
             .min()
+    }
+
+    /// Take the downlink profile for one periodic sample and clear it.
+    ///
+    /// Each peer records the profile of its last decoded packet. Clearing
+    /// after the sample makes the next report cover only the decodes since
+    /// this one, so a sender that dropped to low once does not keep reporting
+    /// low after it has risen again.
+    fn take_downlink_profile(&mut self) -> Option<VoiceProfile> {
+        let profile = self.downlink_profile();
+        for peer in self.peers.values_mut() {
+            peer.last_profile = None;
+        }
+        profile
     }
 
     /// Hold playback back by `millis` so audio and video stay in step.
@@ -618,14 +633,30 @@ impl AudioEngine {
             backend_xruns: backend.xruns,
             profile: self.profile,
             allowed_profiles: self.controller.allowed(),
-            downlink_profile: self.downlink_profile(),
+            downlink_profile: self.take_downlink_profile(),
             quality: self.quality.reports(),
         })
     }
 
-    /// The counters accumulated so far. Energy fields are only filled by
-    /// [`run_for`](AudioEngine::run_for), which sees the decoded samples.
+    /// The counters accumulated so far, as a current snapshot.
+    ///
+    /// `downlink_profile` is the lowest profile decoded so far, not only since
+    /// the previous sample. Use [`sample_stats`](AudioEngine::sample_stats)
+    /// for the periodic report.
     pub fn stats(&self) -> EngineStats {
+        self.build_stats(self.downlink_profile())
+    }
+
+    /// The counters for one periodic report.
+    ///
+    /// Clears each peer's last decoded profile after computing it, so the next
+    /// report covers only the decodes since this sample.
+    pub fn sample_stats(&mut self) -> EngineStats {
+        let downlink = self.take_downlink_profile();
+        self.build_stats(downlink)
+    }
+
+    fn build_stats(&self, downlink_profile: Option<VoiceProfile>) -> EngineStats {
         let backend = self.backend.stats();
         let jitter = self.jitter_totals();
         EngineStats {
@@ -651,7 +682,7 @@ impl AudioEngine {
             backend_xruns: backend.xruns,
             profile: self.profile,
             allowed_profiles: self.controller.allowed(),
-            downlink_profile: self.downlink_profile(),
+            downlink_profile,
             quality: self.quality.reports(),
         }
     }
@@ -899,6 +930,23 @@ mod tests {
 
         assert_eq!(backend.playback_frames, stats.played);
         assert!(backend.playback_frames > 0, "no frame reached the sink");
+    }
+
+    #[test]
+    fn a_stats_sample_clears_the_downlink_profile() {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        let first = engine.run_for(20).expect("run");
+        assert_eq!(
+            first.downlink_profile,
+            Some(VoiceProfile::Standard),
+            "the decoded peer profile must be reported"
+        );
+        let second = engine.run_for(0).expect("run");
+        assert_eq!(
+            second.downlink_profile, None,
+            "a sample with no decode since the previous one must be empty"
+        );
+        assert_eq!(engine.stats().downlink_profile, None);
     }
 
     #[test]
