@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use ovvc_core::{AuthorId, CallId, ChannelId};
-use ovvc_crypto::MediaKeyring;
+use ovvc_crypto::{CryptoError, MediaKeyring};
 use ovvc_media::packet::{MediaKind, MediaPacket};
 use ovvc_rtc::{RtcConfig, RtcEvent, RtcManager, RtcSignal, WireFingerprint};
 use tokio::sync::mpsc;
@@ -1027,4 +1027,106 @@ async fn an_answerer_rebuilds_on_a_stalled_reoffer() {
         wait_for_answer(&mut high_rx).await.is_some(),
         "the rebuilt answerer must answer the re-offer"
     );
+}
+
+/// The hybrid handshake gates every transport: once encapsulation keys are
+/// exchanged but the confirmation has not verified, neither side can seal or
+/// open a frame. Completing the confirmation is what lets a sealed packet
+/// cross the two-peer path.
+#[tokio::test]
+async fn media_crosses_the_two_peer_path_only_after_the_key_is_confirmed() {
+    let a_id = author(1);
+    let b_id = author(2);
+    let call_id = CallId::for_channel(ChannelId([21; 16]));
+    let a_keys = Arc::new(RwLock::new(MediaKeyring::generate(a_id, call_id)));
+    let b_keys = Arc::new(RwLock::new(MediaKeyring::generate(b_id, call_id)));
+
+    // Exchange encapsulation keys only.
+    let (a_key, b_key, epoch) = {
+        let a = a_keys.read().expect("a keyring");
+        let b = b_keys.read().expect("b keyring");
+        (
+            a.encapsulation_key().to_vec(),
+            b.encapsulation_key().to_vec(),
+            a.epoch(),
+        )
+    };
+    a_keys
+        .write()
+        .expect("a keyring")
+        .install_peer_key(b_id, epoch, &b_key)
+        .expect("install b in a");
+    b_keys
+        .write()
+        .expect("b keyring")
+        .install_peer_key(a_id, epoch, &a_key)
+        .expect("install a in b");
+
+    // No confirmation yet: sealing and opening are both refused.
+    assert!(matches!(
+        a_keys
+            .read()
+            .expect("a keyring")
+            .encrypt_for(b_id, b"early"),
+        Err(CryptoError::Unconfirmed)
+    ));
+    assert!(matches!(
+        b_keys
+            .read()
+            .expect("b keyring")
+            .decrypt_from(a_id, &[0u8; 40]),
+        Err(CryptoError::Unconfirmed)
+    ));
+
+    // Complete the handshake: ciphertext, confirmation tags, then verify.
+    let ciphertext = {
+        let mut a = a_keys.write().expect("a keyring");
+        a.encapsulate_for(b_id, epoch).expect("a encapsulates")
+    };
+    let (b_tag, a_tag) = {
+        let mut b = b_keys.write().expect("b keyring");
+        let b_tag = b
+            .install_ciphertext(a_id, epoch, &ciphertext)
+            .expect("b decapsulates");
+        let a_tag = a_keys
+            .read()
+            .expect("a keyring")
+            .confirmation_tag(b_id, epoch)
+            .expect("a tag");
+        (b_tag, a_tag)
+    };
+    b_keys
+        .write()
+        .expect("b keyring")
+        .verify_confirmation(a_id, epoch, a_tag)
+        .expect("b confirms");
+    a_keys
+        .write()
+        .expect("a keyring")
+        .verify_confirmation(b_id, epoch, b_tag)
+        .expect("a confirms");
+
+    // A sealed packet now crosses the path and decrypts on the far side.
+    let sealed = a_keys
+        .read()
+        .expect("a keyring")
+        .encrypt_for(b_id, b"after confirm")
+        .expect("encrypt");
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut receiver =
+        RtcManager::new(b_id, call_id, test_config(), Arc::clone(&b_keys), tx).expect("manager");
+    receiver.ensure_peer(a_id).await.expect("peer");
+    receiver
+        .ingest_rtp_payload(a_id, 7, 1_000, &sealed)
+        .expect("ingest");
+
+    let mut media = None;
+    while let Ok(event) = rx.try_recv() {
+        if let RtcEvent::Media { from, packet } = event {
+            assert_eq!(from, a_id);
+            media = Some(packet);
+            break;
+        }
+    }
+    assert_eq!(media.expect("media event").payload, b"after confirm");
 }
