@@ -136,6 +136,9 @@ The binaries land in `target/release`:
 | `ovvc-daemon` | Local store, IPC server and network node |
 | `ovvc-server` | Optional libp2p relay |
 
+For static musl builds, installation, the systemd user unit, the desktop entry
+and the signed-release flow, see [docs/PACKAGING.md](docs/PACKAGING.md).
+
 The default build uses the silent null audio backend. Build the daemon with
 the live PipeWire backend when the headers are staged:
 
