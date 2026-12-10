@@ -117,6 +117,7 @@ class Display:
             self.env,
             OVVC_DATA_DIR=os.path.join(self.tmp, "data"),
             OVVC_SOCKET=os.path.join(self.tmp, "ovvc.sock"),
+            OVVC_NET_ALLOW_LOCAL="1",
         )
         proc = subprocess.Popen(
             [app, *extra],

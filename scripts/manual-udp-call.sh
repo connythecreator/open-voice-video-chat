@@ -8,6 +8,7 @@
 #
 # Build the GUI first: cargo build --release -p ovvc-gui
 set -euo pipefail
+export OVVC_NET_ALLOW_LOCAL=1
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${OVVC_GUI:-}" ]; then

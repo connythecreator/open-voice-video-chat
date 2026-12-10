@@ -560,6 +560,11 @@ fn build_swarm(identity_seed: [u8; 32]) -> Result<(Swarm<Behaviour>, PeerId)> {
             noise::Config::new,
             yamux::Config::default,
         )?
+        // Enable the DNS transport so a founder/user-chosen hostname in an
+        // invite can be dialled. Untrusted sources may not supply one:
+        // `address_allowed` refuses `/dns*` from peers because a name cannot be
+        // class-checked before it resolves.
+        .with_dns()?
         .with_relay_client(noise::Config::new, yamux::Config::default)?
         .with_behaviour(move |key, relay_client| {
             let mdns =
@@ -665,18 +670,14 @@ pub async fn start_with_expected_founder(
         }
     }
 
+    // A configured relay is user/founder-authorised, so it may be any address
+    // class, including loopback for a same-host test relay.
     if let Some(relay) = &config.relay {
-        if !address_allowed(relay, allow_local_addresses_from_env()) {
+        let circuit = relay.clone().with(Protocol::P2pCircuit);
+        if let Err(error) = swarm.listen_on(circuit) {
             let _ = event_tx.send(NodeEvent::Error(format!(
-                "refusing to use local relay {relay} without OVVC_NET_ALLOW_LOCAL"
+                "failed to reserve relay circuit at {relay}: {error}"
             )));
-        } else {
-            let circuit = relay.clone().with(Protocol::P2pCircuit);
-            if let Err(error) = swarm.listen_on(circuit) {
-                let _ = event_tx.send(NodeEvent::Error(format!(
-                    "failed to reserve relay circuit at {relay}: {error}"
-                )));
-            }
         }
     }
 
@@ -684,8 +685,10 @@ pub async fn start_with_expected_founder(
     // of its addresses. Dialing them one at a time satisfies libp2p's
     // `DisconnectedAndNotDialing` condition on the first address and silently
     // skips every other address in the invite.
+    // `config.dial` is invite-derived and user/founder-authorised, so it may be
+    // any address class, including loopback. No class policy is applied here:
+    // the entries are grouped by peer and dialled exactly as configured.
     let mut initial: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
-    let allow_local = allow_local_addresses_from_env();
     for address in &config.dial {
         // The address is not handed to Kademlia yet. A configured peer is only
         // known to be in this guild after Hello, and an unverified entry in the
@@ -693,12 +696,6 @@ pub async fn start_with_expected_founder(
         match peer_of(address) {
             Some(peer) => initial.entry(peer).or_default().push(address.clone()),
             None => {
-                if !address_allowed(address, allow_local) {
-                    let _ = event_tx.send(NodeEvent::Error(format!(
-                        "refusing to dial local address {address} without OVVC_NET_ALLOW_LOCAL"
-                    )));
-                    continue;
-                }
                 if let Err(error) = swarm.dial(address.clone()) {
                     let _ = event_tx.send(NodeEvent::Error(format!(
                         "failed to dial {address}: {error}"
@@ -771,7 +768,7 @@ async fn run(
     };
     for (peer, addresses) in initial {
         state.wanted.insert(peer);
-        if let Some(error) = dial_peer_addrs(&mut swarm, &mut state, peer, addresses, false) {
+        if let Some(error) = dial_peer_addrs(&mut swarm, &mut state, peer, addresses, false, true) {
             let _ = event_tx.send(NodeEvent::Error(error));
         }
     }
@@ -1200,7 +1197,7 @@ async fn run(
                             // mDNS only proves the peer is on this link; it
                             // becomes a wanted guild peer once Hello agrees on
                             // the guild.
-                            let _ = dial_peer_addrs(&mut swarm, &mut state, peer, [address], false);
+                            let _ = dial_peer_addrs(&mut swarm, &mut state, peer, [address], false, false);
                         }
                     }
                     SwarmEvent::Behaviour(BehaviourEvent::Identify(
@@ -1217,6 +1214,7 @@ async fn run(
                                 &mut state,
                                 peer_id,
                                 info.listen_addrs,
+                                false,
                                 false,
                             );
                         }
@@ -1533,7 +1531,9 @@ struct NodeState {
     /// `GuildCreated` from any other author is refused, so a peer that learns
     /// the guild id cannot claim it before the real history arrives.
     expected_founder: Option<AuthorId>,
-    /// Whether loopback and private dial targets are allowed. Off by default;
+    /// Whether own-host dial targets are allowed from untrusted sources.
+    /// Private and link-local peers are always allowed; own-host targets are
+    /// denied unless this is set or the target was explicitly configured.
     /// `OVVC_NET_ALLOW_LOCAL` turns it on for two daemons on one host.
     allow_local_addresses: bool,
 }
@@ -2245,7 +2245,7 @@ fn run_maintenance(
         let Some(addresses) = state.known_addrs.get(&peer).cloned() else {
             continue;
         };
-        let _ = dial_peer_addrs(swarm, state, peer, addresses, false);
+        let _ = dial_peer_addrs(swarm, state, peer, addresses, false, false);
     }
 
     // Redial wanted guild peers that went away. Backoff doubles up to a
@@ -2270,7 +2270,7 @@ fn run_maintenance(
         if addresses.is_empty() {
             continue;
         }
-        let _ = dial_peer_addrs(swarm, state, peer, addresses, false);
+        let _ = dial_peer_addrs(swarm, state, peer, addresses, false, false);
     }
 }
 
@@ -3224,7 +3224,7 @@ fn handle_kad_event(
                 return;
             };
             let addresses = parse_dialable(&announcement.body.addresses);
-            let _ = dial_peer_addrs(swarm, state, peer, addresses.iter().cloned(), false);
+            let _ = dial_peer_addrs(swarm, state, peer, addresses.iter().cloned(), false, false);
             let _ = event_tx.send(NodeEvent::PeerFound { author, addresses });
         }
         kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FinishedWithNoAdditionalRecord {
@@ -3514,12 +3514,18 @@ fn replace_known_addrs(
 /// existing connection) opened a new connection for every advertised address;
 /// each of those produced another Identify event, doubling the connection
 /// count each generation until the process ran out of file descriptors.
+///
+/// `trusted` marks invite-derived `config.dial` addresses: they are
+/// user/founder-authorised, so the address-class policy is not applied and a
+/// loopback target still works. Every discovery, DHT, Identify and mDNS source
+/// passes `false`, so it cannot make this node dial an own-host service.
 fn dial_peer_addrs(
     swarm: &mut Swarm<Behaviour>,
     state: &mut NodeState,
     peer: PeerId,
     addresses: impl IntoIterator<Item = Multiaddr>,
     wanted: bool,
+    trusted: bool,
 ) -> Option<String> {
     let now = Instant::now();
     if let Some(until) = state.rejected.get(&peer).copied() {
@@ -3561,11 +3567,27 @@ fn dial_peer_addrs(
     let mut wrong_guild = 0usize;
     for address in addresses {
         let address = without_peer(&address);
-        if address.is_empty()
-            || !address_allowed(&address, allow_local)
-            || own.contains(&address)
-            || !seen.insert(address.clone())
-        {
+        if address.is_empty() {
+            continue;
+        }
+        if !trusted && !address_allowed(&address, allow_local) {
+            // An untrusted source announced this address. Private/link-local
+            // peers pass; a DNS name is always refused because it can resolve
+            // anywhere; an own-host target is refused unless
+            // OVVC_NET_ALLOW_LOCAL is set. Trace only, so a chatty discovery
+            // source cannot flood the log.
+            let reason = if is_dns_name(&address) {
+                "DNS name"
+            } else {
+                "own-host target"
+            };
+            trace_net!(
+                "[{}] dial {peer} at {address} refused: {reason} not allowed from an untrusted source",
+                state.tag
+            );
+            continue;
+        }
+        if own.contains(&address) || !seen.insert(address.clone()) {
             continue;
         }
         if wrong_guild_at(state, peer, &address) {
@@ -3673,43 +3695,69 @@ fn dial_peer_addrs(
     }
 }
 
-/// Whether an address class policy allows a dial target.
+/// Whether an untrusted source's dial target passes the address-class policy.
 ///
-/// The default denies loopback and private/link-local ranges for guild peers,
-/// so a malicious announcement, mDNS record or invite cannot aim this node at
-/// a service on the same host or the local network. Set `OVVC_NET_ALLOW_LOCAL`
-/// (any value) for explicit local testing, such as two daemons on one host.
+/// Private and link-local peers are allowed: they are ordinary guild peers on a
+/// home or office LAN, and the product's serverless topology runs there. Only
+/// own-host targets are denied, so a remote peer cannot make this node dial a
+/// service on its own host (the SSRF/port-scan shape). `OVVC_NET_ALLOW_LOCAL`
+/// (or an explicitly configured target) admits own-host dialing too, for
+/// two-daemon testing on one machine.
 ///
-/// DNS names are not resolved here, so they pass the class check; the dial
-/// resolver still sees the name rather than an attacker-chosen local IP.
+/// DNS names are not resolved here, so an untrusted source may not supply one:
+/// a name is refused before any dial, because the class check cannot see which
+/// address it resolves to (an attacker domain can resolve to loopback or a LAN
+/// address, and can change between the check and the dial). Refusing is smaller
+/// than resolving first and has no TOCTOU window. Explicitly configured
+/// targets (`config.dial`, `config.relay`) never reach this function: they are
+/// user/founder-authorised and may be any class, including loopback and DNS.
 fn address_allowed(address: &Multiaddr, allow_local: bool) -> bool {
-    is_dialable_addr(address) && (allow_local || !is_local_address(address))
+    if !is_dialable_addr(address) {
+        return false;
+    }
+    // A peer-supplied name defeats a class check: it can resolve anywhere, and
+    // may resolve differently by the time the dial runs. Refuse it outright.
+    if is_dns_name(address) {
+        return false;
+    }
+    // Private and link-local peers are the normal LAN case: allow them without
+    // the escape hatch.
+    if is_private_target(address) {
+        return true;
+    }
+    allow_local || !is_own_host_target(address)
 }
 
-/// Whether an address names this host or a private network.
-fn is_local_address(address: &Multiaddr) -> bool {
+/// Whether the address names its host by DNS instead of an IP literal.
+fn is_dns_name(address: &Multiaddr) -> bool {
+    address.iter().any(|protocol| {
+        matches!(
+            protocol,
+            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)
+        )
+    })
+}
+
+/// Whether an address names this host itself: loopback, unspecified, their
+/// IPv4-mapped forms, or the obvious `localhost` DNS spellings.
+///
+/// These are the SSRF-shaped targets a remote peer must not be able to make
+/// this node dial. They are still dialable when explicitly configured or when
+/// `OVVC_NET_ALLOW_LOCAL` is set.
+fn is_own_host_target(address: &Multiaddr) -> bool {
     for protocol in address.iter() {
         match protocol {
             Protocol::Ip4(ip) => {
-                if ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
-                {
+                if ip.is_loopback() || ip.is_unspecified() {
                     return true;
                 }
             }
             Protocol::Ip6(ip) => {
                 if let Some(mapped) = ip.to_ipv4_mapped() {
-                    if mapped.is_loopback()
-                        || mapped.is_private()
-                        || mapped.is_link_local()
-                        || mapped.is_unspecified()
-                    {
+                    if mapped.is_loopback() || mapped.is_unspecified() {
                         return true;
                     }
-                } else if ip.is_loopback()
-                    || ip.is_unique_local()
-                    || ip.is_unicast_link_local()
-                    || ip.is_unspecified()
-                {
+                } else if ip.is_loopback() || ip.is_unspecified() {
                     return true;
                 }
             }
@@ -3726,13 +3774,48 @@ fn is_local_address(address: &Multiaddr) -> bool {
     false
 }
 
+/// Whether an address names a private or link-local peer: RFC1918, IPv6 ULA
+/// (`fc00::/7`), or link-local (`169.254/16`, `fe80::/10`).
+///
+/// These are legitimate guild peers on a LAN, not SSRF targets, so the
+/// untrusted-source policy allows them.
+fn is_private_target(address: &Multiaddr) -> bool {
+    for protocol in address.iter() {
+        match protocol {
+            Protocol::Ip4(ip) => {
+                if ip.is_private() || ip.is_link_local() {
+                    return true;
+                }
+            }
+            Protocol::Ip6(ip) => {
+                if let Some(mapped) = ip.to_ipv4_mapped() {
+                    if mapped.is_private() || mapped.is_link_local() {
+                        return true;
+                    }
+                } else if ip.is_unique_local() || ip.is_unicast_link_local() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn allow_local_addresses_from_env() -> bool {
     std::env::var_os("OVVC_NET_ALLOW_LOCAL").is_some()
 }
 
-/// Addresses worth dialing: IP (or DNS name) + TCP. Loopback is allowed here
-/// so same-host use still works; `address_allowed` applies the class policy
-/// that actually decides a dial, and ranking prefers routable addresses.
+/// Addresses worth dialing: IP (or DNS name) + TCP.
+///
+/// Loopback and private addresses are allowed here so same-host and LAN use
+/// still work; this only rejects structurally unusable classes (wildcard,
+/// multicast, reserved). Link-local is also dropped: `fe80::/10` and
+/// `169.254/16` need an interface scope this transport cannot carry, so a dial
+/// would fail anyway. The source-aware class policy that actually decides a
+/// dial is `address_allowed`: private and link-local peers are allowed, and
+/// own-host targets are denied unless configured or `OVVC_NET_ALLOW_LOCAL` is
+/// set
 fn is_dialable_addr(address: &Multiaddr) -> bool {
     let mut saw_host = false;
     let mut saw_tcp = false;

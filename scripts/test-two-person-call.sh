@@ -7,6 +7,7 @@
 # WebRTC scenario runs with the null audio backend and E2EE, so it is safe on a
 # single machine. The libp2p scenario exercises the configured fallback path.
 set -euo pipefail
+export OVVC_NET_ALLOW_LOCAL=1
 
 cd "$(dirname "$0")/.."
 
