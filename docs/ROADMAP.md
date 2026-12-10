@@ -48,7 +48,10 @@ engineering, not new product surface:
   push-to-talk tier.
 * IPv6 ICE candidates, a cheaper per-peer stats path, and clearer recovery when
   a hub changes mid-call.
-* Key confirmation and a per-message ratchet for media keys.
+* Hybrid post-quantum media keys, X25519 plus ML-KEM-768 through X-Wing, with
+  explicit key confirmation before media is accepted. Hybrid Ed25519 plus
+  ML-DSA signatures for identity and events, and a per-message ratchet, follow
+  in later passes.
 
 ### Communes and policy
 
