@@ -62,7 +62,7 @@ pub fn bracket_button(ui: &mut Ui, label: &str, t: &Palette) -> Response {
         let hover = ui.ctx().animate_bool_with_time(
             response.id.with("hover"),
             response.hovered(),
-            crate::motion::STATE,
+            crate::motion::state_time(ui.ctx()),
         );
         let (fill, color) = if response.is_pointer_button_down_on() {
             (t.select_bg, t.select_fg)
@@ -95,7 +95,7 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tooltip_text: &str, t: &Palette) -> 
         let hover = ui.ctx().animate_bool_with_time(
             response.id.with("hover"),
             response.hovered(),
-            crate::motion::STATE,
+            crate::motion::state_time(ui.ctx()),
         );
         let (fill, border, foreground) = if response.is_pointer_button_down_on() {
             (t.select_bg, t.select_bg, t.select_fg)
@@ -152,7 +152,7 @@ pub fn icon_text_button(
         let hover = ui.ctx().animate_bool_with_time(
             response.id.with("hover"),
             response.hovered(),
-            crate::motion::STATE,
+            crate::motion::state_time(ui.ctx()),
         );
         let (fill, foreground) = if response.is_pointer_button_down_on() {
             (t.select_bg, t.select_fg)
@@ -225,7 +225,7 @@ pub fn bordered_button(ui: &mut Ui, label: &str, t: &Palette, tone: Tone) -> Res
         let hover = ui.ctx().animate_bool_with_time(
             response.id.with("hover"),
             response.hovered(),
-            crate::motion::STATE,
+            crate::motion::state_time(ui.ctx()),
         );
         let (fill, border, foreground) = if response.is_pointer_button_down_on() {
             (t.select_bg, t.select_bg, t.select_fg)

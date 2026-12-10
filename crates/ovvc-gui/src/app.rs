@@ -239,6 +239,10 @@ impl App {
         // The level is shared with the terminal frontend, so both start in the
         // same one after a restart.
         state.detail_level = crate::state::DetailLevel::load();
+        // Motion is a client preference too, shared with the terminal
+        // frontend, so a restart keeps the chosen animation level.
+        state.motion_level = ovvc_frontend::MotionLevel::load();
+        state.reduced_motion = crate::state::reduced_motion_startup();
         if !wizard_seen() {
             state.wizard_step = Some(WizardStep::Identity);
         } else {
@@ -1591,6 +1595,18 @@ impl App {
                 // changing for this session.
                 if let Err(error) = level.save() {
                     eprintln!("ovvc-gui: could not save the detail level: {error}");
+                }
+            }
+            Action::SetReducedMotion(on) => {
+                self.state.reduced_motion = on;
+                if let Err(error) = ovvc_frontend::ReducedMotion::from_bool(on).save() {
+                    eprintln!("ovvc-gui: could not save reduced motion: {error}");
+                }
+            }
+            Action::SetMotionLevel(level) => {
+                self.state.motion_level = level;
+                if let Err(error) = level.save() {
+                    eprintln!("ovvc-gui: could not save the animation level: {error}");
                 }
             }
             Action::SendMessage {

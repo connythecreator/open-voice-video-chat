@@ -183,7 +183,7 @@ fn detail_prose(level: DetailLevel) -> String {
 }
 
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
-    motion::install(ui.ctx(), state.reduced_motion);
+    motion::install(ui.ctx(), state.reduced_motion, state.motion_level);
     state.ensure_avatars(ui.ctx());
     state.ensure_attachment_previews(ui.ctx());
     let t = theme::palette(ui.ctx());
@@ -466,7 +466,7 @@ fn guild_tab(
     let amount = ui.ctx().animate_bool_with_time(
         egui::Id::unique(("guild_tab", guild.id)),
         selected,
-        motion::SELECT,
+        motion::select_time(ui.ctx()),
     );
     if amount > 0.0 {
         button = button.fill(motion::blend(Color32::TRANSPARENT, t.accent_dim, amount));
@@ -669,13 +669,20 @@ fn channel_row(
     let amount = ui.ctx().animate_bool_with_time(
         egui::Id::unique(("channel_selected", channel.id)),
         selected,
-        motion::SELECT,
+        motion::select_time(ui.ctx()),
     );
-    let base = if response.hovered() {
-        t.hover
+    let hover = if motion::dense_hover(ui.ctx()) {
+        ui.ctx().animate_bool_with_time(
+            egui::Id::unique(("channel_hover", channel.id)),
+            response.hovered(),
+            motion::state_time(ui.ctx()),
+        )
+    } else if response.hovered() {
+        1.0
     } else {
-        Color32::TRANSPARENT
+        0.0
     };
+    let base = motion::blend(Color32::TRANSPARENT, t.hover, hover);
     let fill = motion::blend(base, t.select_bg, amount);
     ui.painter()
         .rect_filled(rect, egui::CornerRadius::ZERO, fill);
@@ -3591,7 +3598,7 @@ fn detail_slider(
     let fraction = ui.ctx().animate_value_with_time(
         ui.scope_id().with("detail_slider_thumb"),
         current as f32 / 2.0,
-        motion::SELECT,
+        motion::select_time(ui.ctx()),
     );
     let thumb_x = left + (right - left) * fraction;
 
@@ -3655,7 +3662,7 @@ fn detail_slider(
     let focus = ui.ctx().animate_bool_with_time(
         response.id.with("focus"),
         response.has_focus(),
-        motion::STATE,
+        motion::state_time(ui.ctx()),
     );
     if focus > 0.01 {
         painter.rect_stroke(
@@ -4558,13 +4565,40 @@ fn settings_list(
                     .on_hover_text("Stop the loader and remove non-essential transitions")
                     .clicked()
                 {
-                    state.reduced_motion = !on;
+                    actions.push(Action::SetReducedMotion(!on));
                     ui.ctx().request_repaint();
                 }
                 ui.label(
                     RichText::new("stops the loader and disables state transitions")
                         .size(9.0)
                         .color(t.faint),
+                );
+                row_divider(ui, t);
+
+                settings_label(ui, "animations", Some("simple"), t);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for level in ovvc_frontend::MotionLevel::ALL {
+                        let selected = state.motion_level == level;
+                        let mut button = egui::Button::new(
+                            RichText::new(format!("[ {} ]", level.label()))
+                                .size(11.0)
+                                .color(if selected { t.select_fg } else { t.muted }),
+                        );
+                        if selected {
+                            button = button.fill(t.select_bg);
+                        }
+                        if ui.add(button).clicked() {
+                            actions.push(Action::SetMotionLevel(level));
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "minimal stops transitions and the loader; ridiculous exaggerates them",
+                    )
+                    .size(9.0)
+                    .color(t.faint),
                 );
                 row_divider(ui, t);
 
@@ -4731,7 +4765,7 @@ fn draw_settings_page(
                     let amount = ui.ctx().animate_bool_with_time(
                         egui::Id::unique(("settings_tab", tab.label())),
                         selected,
-                        motion::SELECT,
+                        motion::select_time(ui.ctx()),
                     );
                     if amount > 0.0 {
                         button =

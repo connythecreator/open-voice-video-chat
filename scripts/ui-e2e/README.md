@@ -76,7 +76,8 @@ A scenario is a JSON array of steps:
   {"action": "type", "text": "hello"},
   {"action": "screenshot", "name": "after-details"},
   {"action": "assert_pixel", "image": "after-details", "x": 12, "y": 12, "hex": "#0c110d", "tolerance": 10},
-  {"action": "assert_changed", "from": "before", "to": "after", "min": 100}
+  {"action": "assert_changed", "from": "before", "to": "after", "min": 100},
+  {"action": "assert_unchanged", "from": "still-a", "to": "still-b", "max": 0}
 ]
 ```
 

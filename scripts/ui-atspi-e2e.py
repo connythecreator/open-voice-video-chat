@@ -285,10 +285,10 @@ def changed_pixels(first: str, second: str) -> int:
         capture_output=True,
         text=True,
     )
-    try:
-        return int(float(result.stderr.strip()))
-    except ValueError:
+    match = re.search(r"-?\d+(?:\.\d+)?", result.stderr)
+    if not match:
         return -1
+    return int(float(match.group()))
 
 
 def image_size(path: str) -> str:
@@ -354,6 +354,14 @@ def run_scenario(args, app, display: Display) -> int:
                 else:
                     amount = changed_pixels(before, after)
                 assert amount >= int(step.get("min", 1)), f"only {amount} pixels changed"
+            elif action == "assert_unchanged":
+                before = shots[step["from"]]
+                after = shots[step["to"]]
+                assert image_size(before) == image_size(after), "the window size changed"
+                amount = changed_pixels(before, after)
+                assert 0 <= amount <= int(
+                    step.get("max", 0)
+                ), f"{amount} pixels changed, more than {step.get('max', 0)}"
             else:
                 raise RuntimeError(f"unknown action {action!r}")
             passed += 1

@@ -471,6 +471,8 @@ pub enum Action {
     CancelSetup,
     /// Change the global detail level and persist it for both frontends.
     SetDetailLevel(DetailLevel),
+    SetReducedMotion(bool),
+    SetMotionLevel(ovvc_frontend::MotionLevel),
     JoinGuild {
         code: String,
     },
@@ -1095,10 +1097,14 @@ impl DmWindowState {
     }
 }
 
-fn reduced_motion_from_env() -> bool {
+/// The reduced-motion value a real launch starts with: the environment
+/// overrides the persisted file.
+pub fn reduced_motion_startup() -> bool {
     std::env::var("OVVC_REDUCED_MOTION")
-        .map(|value| matches!(value.as_str(), "1" | "true" | "on"))
-        .unwrap_or(false)
+        .ok()
+        .and_then(|value| ovvc_frontend::ReducedMotion::parse(&value))
+        .map(ovvc_frontend::ReducedMotion::enabled)
+        .unwrap_or_else(|| ovvc_frontend::ReducedMotion::load().enabled())
 }
 
 #[derive(Default)]
@@ -1217,9 +1223,11 @@ pub struct AppState {
     pub notice: Option<String>,
 
     pub show_members: bool,
-    /// Stop the loader and remove non-essential transitions. Defaults from
-    /// `OVVC_REDUCED_MOTION`; the Preferences row changes it at runtime.
+    /// Stop the loader and remove non-essential transitions. Loaded from
+    /// `reduced-motion` or `OVVC_REDUCED_MOTION`; the Preferences row changes it.
     pub reduced_motion: bool,
+    /// How much animation to run when reduced motion is off.
+    pub motion_level: ovvc_frontend::MotionLevel,
     pub dialog: Dialog,
     pub dialog_input: String,
     pub invite_code: String,
@@ -1327,7 +1335,8 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             show_members: true,
-            reduced_motion: reduced_motion_from_env(),
+            reduced_motion: false,
+            motion_level: ovvc_frontend::MotionLevel::default(),
             // A fixed port makes the address in an invite reach the daemon
             // through a firewall rule, and both peers can also find each other
             // over mDNS. `/ip4/0.0.0.0/tcp/0` lets the OS pick a port instead.

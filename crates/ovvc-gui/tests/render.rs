@@ -637,13 +637,13 @@ fn custom_painted_buttons_expose_the_button_role() {
 }
 
 #[test]
-fn reduced_motion_is_a_live_preferences_toggle() {
+fn motion_preferences_emit_persisted_actions() {
     use egui_kittest::kittest::Queryable;
 
     let mut state = populated_state();
     state.screen = ScreenView::Settings;
     state.settings_tab = SettingsTab::Preferences;
-    let mut harness = harness_with(state, [1180.0, 760.0]);
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 1400.0]);
     harness.run();
 
     harness
@@ -651,14 +651,25 @@ fn reduced_motion_is_a_live_preferences_toggle() {
         .expect("reduced motion off")
         .click();
     harness.run();
-    assert!(harness.state().reduced_motion);
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::SetReducedMotion(true)))
+    );
 
+    actions.borrow_mut().clear();
     harness
-        .query_by_label("[ on ]")
-        .expect("reduced motion on")
+        .query_by_label("[ ridiculous ]")
+        .expect("ridiculous animation level")
         .click();
     harness.run();
-    assert!(!harness.state().reduced_motion);
+    harness.run();
+    assert!(actions.borrow().iter().any(|action| matches!(
+        action,
+        Action::SetMotionLevel(level) if level.label() == "ridiculous"
+    )));
 }
 
 #[test]
