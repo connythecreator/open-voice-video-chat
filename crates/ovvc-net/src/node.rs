@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -165,6 +165,27 @@ const MAX_DEFERRED_PER_PEER: usize = 8;
 /// A queued request older than the request-response timeout can no longer be
 /// answered; the channel will be closed, so drop it rather than hold a slot.
 const DEFERRED_REQUEST_MAX_AGE: Duration = Duration::from_secs(30);
+/// A libp2p peer id is free, so the per-peer bucket alone lets one host present
+/// many identities and drive a multiple of the intended rate. These two
+/// buckets sit in front of it: one for the whole process, sized for a 2-50
+/// peer guild at the per-peer sustained rate, and one per remote IP for the
+/// common case of several identities behind one address.
+const PROCESS_REQUEST_BURST: f64 = 512.0;
+const PROCESS_REQUEST_REFILL_PER_SEC: f64 = 800.0;
+const IP_REQUEST_BURST: f64 = 128.0;
+const IP_REQUEST_REFILL_PER_SEC: f64 = 64.0;
+/// The most forwarded `Deliver` requests one peer may have in flight. A page
+/// imported from a sync is not forwarded per event (see `import_and_announce`),
+/// so this only bounds local broadcasts and retries; anything skipped is
+/// repaired by the periodic resync.
+const MAX_INFLIGHT_DELIVERIES_PER_PEER: usize = 8;
+/// Recently served attachments kept in memory for the length of a chunked
+/// transfer. Without this every 256 KiB chunk of a 25 MiB attachment re-reads
+/// the whole file from the store.
+const BLOB_CACHE_ENTRIES: usize = 2;
+/// A media frame that fails the guild or author check is dropped silently; this
+/// bounds how often the trace explains why for one peer.
+const MEDIA_MISMATCH_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum WireRequest {
@@ -455,12 +476,22 @@ pub struct NodeHandle {
     pub peer_id: PeerId,
     command_tx: mpsc::UnboundedSender<NodeCommand>,
     status: NodeStatus,
+    /// The founder this node is pinned to, if the store was joined through an
+    /// invite or already had a guild record. A caller that wants to start the
+    /// same guild with a different pin must restart the node rather than reuse
+    /// this one.
+    expected_founder: Option<AuthorId>,
 }
 
 impl NodeHandle {
     /// The node's addresses and connections as of its last event-loop turn.
     pub fn status(&self) -> NodeStatusSnapshot {
         self.status.snapshot()
+    }
+
+    /// The founder this node refuses a competing `GuildCreated` from, if any.
+    pub fn expected_founder(&self) -> Option<AuthorId> {
+        self.expected_founder
     }
 
     /// The addresses a reconnect for this peer would dial. Stored in
@@ -657,7 +688,7 @@ pub async fn start_with_expected_founder(
         config.dial
     );
     trace_net!(
-        "[{}] guild {} online, peer {peer_id}",
+        "[{}] guild {} online, peer {peer_id}, founder pin {expected_founder:?}",
         config.guild_id.short(),
         config.guild_id
     );
@@ -739,6 +770,7 @@ pub async fn start_with_expected_founder(
         peer_id,
         command_tx,
         status,
+        expected_founder,
     })
 }
 
@@ -1128,6 +1160,8 @@ async fn run(
                         state.pending_sync.retain(|_, pending| pending.peer != peer_id);
                         state.hello_in_flight.retain(|_, hello_peer| *hello_peer != peer_id);
                         state.requests.forget_peer(peer_id);
+                        end_blob_transfer(&mut state, peer_id);
+                        state.media_mismatch_logged.remove(&peer_id);
                         // Known addresses are deliberately kept: they are what
                         // the automatic redial uses.
                         if state.wanted.contains(&peer_id) {
@@ -1301,6 +1335,41 @@ impl PeerConnections {
     }
 }
 
+/// A token bucket used by the process-wide and per-IP admission checks.
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+    burst: f64,
+    refill_per_sec: f64,
+}
+
+impl TokenBucket {
+    fn new(now: Instant, burst: f64, refill_per_sec: f64) -> Self {
+        Self {
+            tokens: burst,
+            last_refill: now,
+            burst,
+            refill_per_sec,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.burst);
+        self.last_refill = now;
+    }
+
+    fn has_token(&self) -> bool {
+        self.tokens >= 1.0
+    }
+
+    fn take(&mut self) {
+        self.tokens -= 1.0;
+    }
+}
+
 /// A token bucket and in-flight count for one peer's inbound `Sync`/`Deliver`
 /// requests.
 struct PeerBudget {
@@ -1330,6 +1399,10 @@ impl PeerBudget {
 /// One inbound request held while the global in-flight budget is full.
 struct DeferredRequest {
     peer: PeerId,
+    /// Remote IP of the connection that carried the request, so a queued
+    /// request is charged to the same per-IP bucket it would have hit on
+    /// arrival.
+    remote_ip: Option<IpAddr>,
     connection_id: ConnectionId,
     request_id: InboundRequestId,
     channel: ResponseChannel<WireResponse>,
@@ -1337,19 +1410,37 @@ struct DeferredRequest {
     queued_at: Instant,
 }
 
-/// Per-peer admission and a single global queue for `Sync`/`Deliver`.
+/// Per-peer, per-IP and process-wide admission and one global queue.
 ///
 /// Store reads are the expensive operation a stranger can force with a guild
-/// id, so both request kinds pass through one token bucket per peer and a
-/// capped number of requests in flight. The queue is global and bounded: a
-/// peer that arrives while the budget is full waits there instead of forcing
-/// another store read, and a peer that cannot get a slot at all is told to
-/// retry rather than silently dropped.
-#[derive(Default)]
+/// id, so `Sync`, `Deliver`, `Blob` and `Media` pass through a token bucket per
+/// peer and a capped number of requests in flight. A per-IP and a process-wide
+/// bucket sit in front of it because peer ids are free. The queue is global and
+/// bounded: a peer that arrives while the budget is full waits there instead of
+/// forcing another store read, and a peer that cannot get a slot at all is told
+/// to retry rather than silently dropped.
 struct RequestGovernor {
     peers: HashMap<PeerId, PeerBudget>,
     inflight: HashMap<InboundRequestId, PeerId>,
     deferred: VecDeque<DeferredRequest>,
+    /// Whole-process admission. A host can mint peer ids freely, so the
+    /// per-peer bucket alone cannot bound the aggregate read load.
+    global: TokenBucket,
+    /// Admission per remote IP. Several peer ids behind one address share it.
+    ips: HashMap<IpAddr, TokenBucket>,
+}
+
+impl Default for RequestGovernor {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            peers: HashMap::new(),
+            inflight: HashMap::new(),
+            deferred: VecDeque::new(),
+            global: TokenBucket::new(now, PROCESS_REQUEST_BURST, PROCESS_REQUEST_REFILL_PER_SEC),
+            ips: HashMap::new(),
+        }
+    }
 }
 
 impl RequestGovernor {
@@ -1357,12 +1448,24 @@ impl RequestGovernor {
         self.inflight.len()
     }
 
-    /// Admit one request, charging the peer's bucket and recording the
-    /// in-flight slot. Returns false when the request must wait.
-    fn try_begin(&mut self, peer: PeerId, request_id: InboundRequestId, now: Instant) -> bool {
-        if self.inflight.contains_key(&request_id) {
-            return true;
-        }
+    /// Admit one request, charging the per-peer, per-IP and process-wide
+    /// buckets and recording the in-flight slot. Returns false when the
+    /// request must wait.
+    ///
+    /// Every bucket is checked before any of them is charged, so a refusal by
+    /// a later bucket does not silently spend a token from an earlier one.
+    fn try_begin(
+        &mut self,
+        peer: PeerId,
+        remote_ip: Option<IpAddr>,
+        request_id: InboundRequestId,
+        now: Instant,
+    ) -> bool {
+        // Request ids are unique per behaviour. A duplicate would mean the
+        // caller admitted the same request twice; the old code returned `true`
+        // without charging, which would bypass the limiter if the id source
+        // ever changed.
+        debug_assert!(!self.inflight.contains_key(&request_id));
         if self.in_flight_global() >= MAX_INFLIGHT_GLOBAL as usize {
             return false;
         }
@@ -1374,8 +1477,27 @@ impl RequestGovernor {
         if budget.in_flight >= MAX_INFLIGHT_PER_PEER || budget.tokens < 1.0 {
             return false;
         }
+        self.global.refill(now);
+        if !self.global.has_token() {
+            return false;
+        }
+        if let Some(ip) = remote_ip {
+            let bucket = self.ips.entry(ip).or_insert_with(|| {
+                TokenBucket::new(now, IP_REQUEST_BURST, IP_REQUEST_REFILL_PER_SEC)
+            });
+            bucket.refill(now);
+            if !bucket.has_token() {
+                return false;
+            }
+        }
         budget.tokens -= 1.0;
         budget.in_flight = budget.in_flight.saturating_add(1);
+        self.global.take();
+        if let Some(ip) = remote_ip
+            && let Some(bucket) = self.ips.get_mut(&ip)
+        {
+            bucket.take();
+        }
         self.inflight.insert(request_id, peer);
         true
     }
@@ -1525,8 +1647,22 @@ struct NodeState {
     /// Ephemeral control frames are deduplicated here before they reach the
     /// daemon, which keeps its own per-session guard for membership rules.
     control_replay: ReplayGuard,
-    /// Per-peer `Sync`/`Deliver` admission and the shared deferred queue.
+    /// Per-peer `Sync`/`Deliver`/`Blob`/`Media` admission and the shared
+    /// deferred queue.
     requests: RequestGovernor,
+    /// Recently served attachment bytes, keyed by hash, so a chunked `Blob`
+    /// transfer reads the store once instead of once per chunk. An entry is
+    /// dropped when no peer is still transferring it.
+    blob_cache: VecDeque<(AttachmentId, Arc<Vec<u8>>)>,
+    /// The attachment each peer is currently downloading from this node, so
+    /// its cache entry can be released when the last chunk has been served.
+    blob_transfers: HashMap<PeerId, AttachmentId>,
+    /// How many whole-blob reads the store was asked for. Stays at one per
+    /// transfer while the cache holds; the trace prints both counters.
+    blob_store_reads: u64,
+    blob_cache_hits: u64,
+    /// The last time a dropped-media diagnostic was traced for a peer.
+    media_mismatch_logged: HashMap<PeerId, Instant>,
     /// The founder a fresh store was pinned to by an invite. While set, a
     /// `GuildCreated` from any other author is refused, so a peer that learns
     /// the guild id cannot claim it before the real history arrives.
@@ -1717,6 +1853,92 @@ fn send_delivery(
     };
     let request_id = swarm.behaviour_mut().rr.send_request(&peer, request);
     state.deliveries.insert(request_id, (peer, event, attempts));
+}
+
+/// How many forwarded deliveries this peer currently has outstanding.
+fn deliveries_in_flight(state: &NodeState, peer: PeerId) -> usize {
+    state
+        .deliveries
+        .values()
+        .filter(|(queued_peer, _, _)| *queued_peer == peer)
+        .count()
+}
+
+/// The IP address of a remote multiaddr, if it names one directly.
+///
+/// DNS addresses do not resolve here; a connection's remote address is always
+/// an IP, so this is used for the per-IP admission bucket only.
+fn remote_ip(address: &Multiaddr) -> Option<IpAddr> {
+    for protocol in address.iter() {
+        match protocol {
+            Protocol::Ip4(ip) => return Some(IpAddr::V4(ip)),
+            Protocol::Ip6(ip) => return Some(IpAddr::V6(ip)),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Return the cached bytes for `hash` and move the entry to the back (most
+/// recently used).
+fn take_cached_blob(state: &mut NodeState, hash: AttachmentId) -> Option<Arc<Vec<u8>>> {
+    let index = state
+        .blob_cache
+        .iter()
+        .position(|(cached, _)| *cached == hash)?;
+    let entry = state.blob_cache.remove(index)?;
+    let bytes = Arc::clone(&entry.1);
+    state.blob_cache.push_back(entry);
+    Some(bytes)
+}
+
+/// Cache bytes for `hash`, evicting the least recently used entry that is not
+/// part of an active transfer. If every entry is active, the oldest is evicted;
+/// that peer re-reads once instead of once per chunk.
+fn cache_blob(state: &mut NodeState, hash: AttachmentId, bytes: Arc<Vec<u8>>) {
+    if let Some(index) = state
+        .blob_cache
+        .iter()
+        .position(|(cached, _)| *cached == hash)
+    {
+        state.blob_cache.remove(index);
+    }
+    while state.blob_cache.len() >= BLOB_CACHE_ENTRIES {
+        let victim = state
+            .blob_cache
+            .iter()
+            .position(|(cached, _)| !state.blob_transfers.values().any(|active| active == cached))
+            .unwrap_or(0);
+        state.blob_cache.remove(victim);
+    }
+    state.blob_cache.push_back((hash, bytes));
+}
+
+/// Mark a peer's attachment transfer as over and release its cache entry if no
+/// other peer is still reading it.
+fn end_blob_transfer(state: &mut NodeState, peer: PeerId) {
+    let Some(hash) = state.blob_transfers.remove(&peer) else {
+        return;
+    };
+    if state.blob_transfers.values().any(|active| *active == hash) {
+        return;
+    }
+    state.blob_cache.retain(|(cached, _)| *cached != hash);
+}
+
+/// Trace a dropped media frame at most once per peer per interval.
+fn log_media_mismatch(state: &mut NodeState, peer: PeerId) {
+    let now = Instant::now();
+    if let Some(last) = state.media_mismatch_logged.get(&peer)
+        && now.saturating_duration_since(*last) < MEDIA_MISMATCH_LOG_INTERVAL
+    {
+        return;
+    }
+    state.media_mismatch_logged.insert(peer, now);
+    trace_net!(
+        "[{}] dropped media frame from {peer}: not a proven guild author",
+        state.tag
+    );
 }
 
 /// Exponential backoff shared by delivery, sync and reconnect retries.
@@ -1937,6 +2159,18 @@ fn forward_event(
         .map(|(peer, _)| *peer)
         .collect();
     for peer in targets {
+        // A peer already at its delivery cap must not be given more work. The
+        // event is not lost: the receiver's periodic resync starts from its
+        // last completed head and picks it up.
+        if deliveries_in_flight(state, peer) >= MAX_INFLIGHT_DELIVERIES_PER_PEER {
+            trace_net!(
+                "[{}] not forwarding {} to {peer}: {} deliveries in flight",
+                state.tag,
+                event.id().map(|id| id.short()).unwrap_or_default(),
+                MAX_INFLIGHT_DELIVERIES_PER_PEER
+            );
+            continue;
+        }
         // Tracked so a rejected or lost delivery is retried instead of
         // silently losing the message until the periodic sweep.
         send_delivery(swarm, state, peer, event.clone(), 0);
@@ -2079,6 +2313,7 @@ fn import_and_announce(
     guild_id: GuildId,
     event: SignedEvent,
     source: Option<PeerId>,
+    forward: bool,
 ) -> std::result::Result<bool, String> {
     // A store that joined through an invite is pinned to that invite's
     // founder. The first `GuildCreated` is what claims a guild id, so a
@@ -2102,7 +2337,13 @@ fn import_and_announce(
                 // member events update names and presence, channel events
                 // update panes.
                 let _ = event_tx.send(NodeEvent::Event(event.clone()));
-                forward_event(swarm, state, guild_id, &event, source);
+                // A page imported from a sync is not forwarded per event: the
+                // receiver's own periodic resync repairs every other peer, and
+                // one request per event per peer made a 500-event page to ten
+                // peers 4500 queued requests.
+                if forward {
+                    forward_event(swarm, state, guild_id, &event, source);
+                }
             }
             Ok(imported)
         }
@@ -2178,7 +2419,17 @@ fn run_maintenance(
     for retry in due_deliveries {
         if state.peer_guilds.get(&retry.peer) == Some(&guild_id) && swarm.is_connected(&retry.peer)
         {
-            send_delivery(swarm, state, retry.peer, retry.event, retry.attempts);
+            if deliveries_in_flight(state, retry.peer) >= MAX_INFLIGHT_DELIVERIES_PER_PEER {
+                // The peer is saturated. Keep the retry for the next tick
+                // instead of piling another request onto it; the queue cap
+                // still bounds this.
+                state.delivery_retries.push_back(PendingDelivery {
+                    at: now + DELIVERY_RETRY_BASE,
+                    ..retry
+                });
+            } else {
+                send_delivery(swarm, state, retry.peer, retry.event, retry.attempts);
+            }
         } else if state.wanted.contains(&retry.peer) {
             // The peer is temporarily away. Hold the retry until it is back
             // rather than dropping a message it has never seen.
@@ -2328,15 +2579,25 @@ fn handle_request_response(
                 request,
                 channel,
             } => {
+                // `Blob` and `Media` are store/CPU work a peer can force as
+                // easily as a `Sync`, so they share the admission budget.
                 let limited = matches!(
                     &request,
-                    WireRequest::Sync { .. } | WireRequest::Deliver { .. }
+                    WireRequest::Sync { .. }
+                        | WireRequest::Deliver { .. }
+                        | WireRequest::Blob { .. }
+                        | WireRequest::Media { .. }
                 );
                 if limited {
                     let now = Instant::now();
-                    if !state.requests.try_begin(peer, request_id, now) {
+                    let ip = state
+                        .connection_addrs
+                        .get(&connection_id)
+                        .and_then(remote_ip);
+                    if !state.requests.try_begin(peer, ip, request_id, now) {
                         let deferred = DeferredRequest {
                             peer,
+                            remote_ip: ip,
                             connection_id,
                             request_id,
                             channel,
@@ -2347,9 +2608,11 @@ fn handle_request_response(
                             Ok(()) => {}
                             Err(deferred) => {
                                 let deferred = *deferred;
-                                let _ = event_tx.send(NodeEvent::Error(format!(
-                                    "refusing {peer}: request queue full"
-                                )));
+                                // A full queue is expected under load, not a
+                                // user-actionable fault; keep it in the trace
+                                // instead of fanning an error to every
+                                // frontend.
+                                trace_net!("[{}] refusing {peer}: request queue full", state.tag);
                                 let _ = swarm.behaviour_mut().rr.send_response(
                                     deferred.channel,
                                     WireResponse::Error {
@@ -2361,37 +2624,20 @@ fn handle_request_response(
                         return;
                     }
                 }
-                let (response, close) = handle_request(
+                serve_request(
                     swarm,
                     store,
                     event_tx,
                     guild_id,
                     listen_addrs,
                     state,
-                    &peer,
+                    peer,
                     connection_id,
+                    request_id,
+                    channel,
                     request,
+                    limited,
                 );
-                let sent = swarm
-                    .behaviour_mut()
-                    .rr
-                    .send_response(channel, response)
-                    .is_ok();
-                if !sent && limited {
-                    // The peer went away before its response could be sent;
-                    // release the slot now rather than waiting for an event
-                    // that will not arrive with this request id.
-                    state.requests.finish(request_id);
-                }
-                if close && sent {
-                    // Close only the connection that was refused, and only
-                    // once the refusal has actually been flushed. Calling
-                    // `close_connection` here tears the connection down before
-                    // the queued response leaves, so the dialer sees a dropped
-                    // connection instead of "guild mismatch" and retries the
-                    // same address forever. `ResponseSent` marks the flush.
-                    state.pending_close.insert(connection_id);
-                }
             }
             request_response::Message::Response {
                 request_id,
@@ -2537,11 +2783,13 @@ fn handle_request_response(
     }
 }
 
-/// Serve queued `Sync`/`Deliver` requests once the budget allows.
+/// Serve queued `Sync`/`Deliver`/`Blob`/`Media` requests once the budget
+/// allows.
 ///
-/// The queue is a global FIFO. A request whose channel has closed or whose
-/// peer's request timeout has passed is dropped; when the front cannot be
-/// admitted, the rest wait so a single peer cannot overtake the queue.
+/// The queue is ordered globally, but a peer that is at its own in-flight cap
+/// (or out of tokens) is skipped and the next peer's request is served. The old
+/// strict-FIFO drain broke at the first blocked entry, so an attacker could hold
+/// the front of the queue and have its own entries re-admitted first.
 #[allow(clippy::too_many_arguments)]
 fn drain_deferred_requests(
     swarm: &mut Swarm<Behaviour>,
@@ -2552,49 +2800,106 @@ fn drain_deferred_requests(
     state: &mut NodeState,
 ) {
     let now = Instant::now();
-    loop {
-        let next = {
-            let Some(front) = state.requests.deferred.front() else {
-                break;
-            };
-            let stale = !front.channel.is_open()
-                || now.saturating_duration_since(front.queued_at) > DEFERRED_REQUEST_MAX_AGE;
-            (front.peer, front.request_id, stale)
+    let mut index = 0;
+    while index < state.requests.deferred.len() {
+        let stale = {
+            let entry = &state.requests.deferred[index];
+            !entry.channel.is_open()
+                || now.saturating_duration_since(entry.queued_at) > DEFERRED_REQUEST_MAX_AGE
         };
-        let (peer, request_id, stale) = next;
         if stale {
-            state.requests.deferred.pop_front();
+            state.requests.deferred.remove(index);
             continue;
         }
-        if !state.requests.try_begin(peer, request_id, now) {
-            break;
-        }
-        let Some(deferred) = state.requests.deferred.pop_front() else {
-            state.requests.finish(request_id);
-            break;
+        let (peer, request_id, ip) = {
+            let entry = &state.requests.deferred[index];
+            (entry.peer, entry.request_id, entry.remote_ip)
         };
-        let (response, close) = handle_request(
+        if !state.requests.try_begin(peer, ip, request_id, now) {
+            // This peer cannot be served right now. Leave its entry queued
+            // and try the next one, so one saturated peer cannot starve the
+            // rest of the guild.
+            index += 1;
+            continue;
+        }
+        let Some(deferred) = state.requests.deferred.remove(index) else {
+            state.requests.finish(request_id);
+            continue;
+        };
+        // Removing shifts the next entry into this slot, so do not advance.
+        serve_request(
             swarm,
             store,
             event_tx,
             guild_id,
             listen_addrs,
             state,
-            &deferred.peer,
+            deferred.peer,
             deferred.connection_id,
+            deferred.request_id,
+            deferred.channel,
             deferred.request,
+            true,
         );
-        let sent = swarm
-            .behaviour_mut()
-            .rr
-            .send_response(deferred.channel, response)
-            .is_ok();
-        if !sent {
-            state.requests.finish(deferred.request_id);
-        }
-        if close && sent {
-            state.pending_close.insert(deferred.connection_id);
-        }
+    }
+}
+
+/// Handle one admitted inbound request and send its response.
+///
+/// Both the immediate path and the deferred drain call this, so the slot
+/// release happens exactly once. The slot is freed as soon as the store work is
+/// done: waiting for `ResponseSent` let a peer that never reads its response
+/// hold the global cap indefinitely.
+#[allow(clippy::too_many_arguments)]
+fn serve_request(
+    swarm: &mut Swarm<Behaviour>,
+    store: &SharedStorage,
+    event_tx: &mpsc::UnboundedSender<NodeEvent>,
+    guild_id: GuildId,
+    listen_addrs: &HashSet<Multiaddr>,
+    state: &mut NodeState,
+    peer: PeerId,
+    connection_id: ConnectionId,
+    request_id: InboundRequestId,
+    channel: ResponseChannel<WireResponse>,
+    request: WireRequest,
+    limited: bool,
+) {
+    let (response, close) = handle_request(
+        swarm,
+        store,
+        event_tx,
+        guild_id,
+        listen_addrs,
+        state,
+        &peer,
+        connection_id,
+        request,
+    );
+    let sent = swarm
+        .behaviour_mut()
+        .rr
+        .send_response(channel, response)
+        .is_ok();
+    // The store read/import is complete; the slot no longer needs to guard it.
+    // `ResponseSent` and `InboundFailure` still call `finish`, which is an
+    // idempotent no-op now.
+    state.requests.finish(request_id);
+    if limited {
+        trace_net!(
+            "[{}] served {peer}: released in-flight slot (global {}/{})",
+            state.tag,
+            state.requests.in_flight_global(),
+            MAX_INFLIGHT_GLOBAL
+        );
+    }
+    if close && sent {
+        // Close only the connection that was refused, and only once the
+        // refusal has actually been flushed. Calling `close_connection` here
+        // tears the connection down before the queued response leaves, so the
+        // dialer sees a dropped connection instead of "guild mismatch" and
+        // retries the same address forever. `ResponseSent` marks the flush.
+        state.pending_close.insert(connection_id);
     }
 }
 
@@ -2741,48 +3046,104 @@ fn handle_request(
                     false,
                 );
             }
-            match store
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get_blob(hash)
-            {
-                Ok(Some(bytes)) => {
-                    let total = bytes.len() as u64;
-                    if offset > total {
-                        return (
-                            WireResponse::Error {
-                                message: format!("blob offset {offset} past {total}"),
-                            },
-                            false,
-                        );
-                    }
-                    let start = offset as usize;
-                    let end = start.saturating_add(BLOB_CHUNK_BYTES).min(bytes.len());
-                    (
-                        WireResponse::Blob {
-                            hash,
-                            offset,
-                            total,
-                            data: bytes[start..end].to_vec(),
-                        },
-                        false,
-                    )
-                }
-                Ok(None) => (
-                    WireResponse::Error {
-                        message: "blob not found".to_string(),
-                    },
-                    false,
-                ),
-                Err(error) => (
-                    WireResponse::Error {
-                        message: error.to_string(),
-                    },
-                    false,
-                ),
+            // A peer that moved to a different attachment has finished its
+            // previous transfer; release that cache entry if nobody else is
+            // reading it.
+            if state.blob_transfers.get(peer) != Some(&hash) {
+                end_blob_transfer(state, *peer);
+                state.blob_transfers.insert(*peer, hash);
             }
+            let (bytes, hit) = match take_cached_blob(state, hash) {
+                Some(bytes) => {
+                    state.blob_cache_hits = state.blob_cache_hits.saturating_add(1);
+                    (bytes, true)
+                }
+                None => {
+                    let stored = match store
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get_blob(hash)
+                    {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => {
+                            end_blob_transfer(state, *peer);
+                            return (
+                                WireResponse::Error {
+                                    message: "blob not found".to_string(),
+                                },
+                                false,
+                            );
+                        }
+                        Err(error) => {
+                            end_blob_transfer(state, *peer);
+                            return (
+                                WireResponse::Error {
+                                    message: error.to_string(),
+                                },
+                                false,
+                            );
+                        }
+                    };
+                    let bytes = Arc::new(stored);
+                    state.blob_store_reads = state.blob_store_reads.saturating_add(1);
+                    cache_blob(state, hash, Arc::clone(&bytes));
+                    (bytes, false)
+                }
+            };
+            let total = bytes.len() as u64;
+            if offset > total {
+                end_blob_transfer(state, *peer);
+                return (
+                    WireResponse::Error {
+                        message: format!("blob offset {offset} past {total}"),
+                    },
+                    false,
+                );
+            }
+            let start = offset as usize;
+            let end = start.saturating_add(BLOB_CHUNK_BYTES).min(bytes.len());
+            let last = end as u64 >= total;
+            let data = bytes[start..end].to_vec();
+            trace_net!(
+                "[{}] blob {hash} for {peer} offset {offset}: {} bytes, {}, store reads {}, cache hits {}, in-flight {}/{}",
+                state.tag,
+                data.len(),
+                if hit { "cache hit" } else { "cache miss" },
+                state.blob_store_reads,
+                state.blob_cache_hits,
+                state.requests.in_flight_global(),
+                MAX_INFLIGHT_GLOBAL
+            );
+            if last {
+                end_blob_transfer(state, *peer);
+            }
+            (
+                WireResponse::Blob {
+                    hash,
+                    offset,
+                    total,
+                    data,
+                },
+                false,
+            )
         }
         WireRequest::Media { channel_id, packet } => {
+            // Media is only accepted from a peer that proved this guild, and
+            // only when the packet's claimed author is the key that peer id
+            // pins. Any other connection could otherwise inject frames and,
+            // through the old error path, fan a diagnostic into every
+            // frontend and the log.
+            if state.peer_guilds.get(peer) != Some(&guild_id)
+                || peer_id_for_author(packet.author) != Some(*peer)
+            {
+                log_media_mismatch(state, *peer);
+                return (
+                    WireResponse::Error {
+                        message: "media not accepted".to_string(),
+                    },
+                    false,
+                );
+            }
             // The packet is not signed at this layer, but the call it claims
             // to belong to is checked against the channel the sender named.
             // A mismatch is a routing bug or a replay into the wrong call.
@@ -2805,7 +3166,16 @@ fn handle_request(
             if event.body.guild_id != guild_id {
                 return (WireResponse::GuildMismatch, false);
             }
-            match import_and_announce(swarm, state, store, event_tx, guild_id, event, Some(*peer)) {
+            match import_and_announce(
+                swarm,
+                state,
+                store,
+                event_tx,
+                guild_id,
+                event,
+                Some(*peer),
+                true,
+            ) {
                 // Ok includes duplicates: delivery is idempotent.
                 Ok(_) => (WireResponse::Ack, false),
                 // Tell the sender the event was rejected so it can resync
@@ -2945,6 +3315,11 @@ fn handle_response(
                     guild_id,
                     event,
                     Some(peer),
+                    // A sync page is not forwarded per event; every other peer
+                    // recovers it on its own periodic resync. This is what
+                    // keeps a large page from becoming one request per event
+                    // per peer.
+                    false,
                 ) {
                     Ok(_) => {
                         state.sync_rejects.remove(&event_id);
@@ -2971,6 +3346,14 @@ fn handle_response(
                         }
                     }
                 }
+            }
+
+            if usable > 0 {
+                trace_net!(
+                    "[{}] imported {usable} events from {peer} (page {}), forwarded none: resync covers other peers",
+                    state.tag,
+                    pending.page
+                );
             }
 
             if usable > 0 && !blocked {

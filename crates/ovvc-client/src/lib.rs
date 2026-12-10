@@ -1224,6 +1224,19 @@ impl Client {
         }
 
         let guild_id = invite.body.guild_id;
+        // The invite's founder is checked against the stored guild before any
+        // network work, whether or not this client is already online. A live
+        // node with no local guild record cannot enforce the pin, so it is
+        // restarted as a pinned join rather than reused.
+        let existing = self.store().get_guild(guild_id)?;
+        if let Some(guild) = &existing
+            && guild.founder != invite.body.founder
+        {
+            return Err(CoreError::InvalidInput(
+                "invite founder does not match the local commune".into(),
+            )
+            .into());
+        }
         // Joining a guild this client is already online in cannot produce a new
         // Synced event (the node is already connected, so `connect` is a
         // no-op), and waiting out the timeout would only tear down a healthy
@@ -1231,23 +1244,10 @@ impl Client {
         // running node's want-list.
         let mut already_connected = self.is_connected(guild_id);
         if already_connected {
-            // Read the guild before taking the storage lock again: a guard
-            // held in an `if` condition would outlive the call inside the
-            // body and deadlock on the non-reentrant mutex.
-            let existing = self.store().get_guild(guild_id)?;
             if let Some(guild) = existing {
-                if guild.founder != invite.body.founder {
-                    return Err(CoreError::InvalidInput(
-                        "invite founder does not match the local commune".into(),
-                    )
-                    .into());
-                }
                 self.ensure_joined_membership(guild_id)?;
                 return Ok(guild);
             }
-            // A live node with no local guild record cannot enforce the
-            // invite's founder pin, so restart it as a pinned join instead of
-            // reusing it.
             self.disconnect(guild_id);
             already_connected = false;
         }
@@ -1587,16 +1587,28 @@ impl Runtime {
         expected_founder: Option<AuthorId>,
     ) -> Result<()> {
         let _guard = self.connect_lock.lock().await;
+        // An unpinned connect for an existing guild still takes the founder
+        // from the store. Otherwise a resume or repair that passes `None`
+        // could win the lock first and leave a fresh store unpinned, reopening
+        // the takeover race the invite pin exists to close.
+        let expected_founder = match expected_founder {
+            Some(founder) => Some(founder),
+            None => self.store().get_guild(guild_id)?.map(|guild| guild.founder),
+        };
         {
             let mut nodes = self.nodes();
-            if nodes
-                .get(&guild_id)
-                .is_some_and(ovvc_net::node::NodeHandle::is_alive)
-            {
-                return Ok(());
+            if let Some(node) = nodes.get(&guild_id) {
+                if node.is_alive() {
+                    if node.expected_founder() == expected_founder {
+                        return Ok(());
+                    }
+                    // A live node with a different pin cannot enforce the one
+                    // this connect needs. Restart it rather than reuse it.
+                }
             }
-            // A node whose loop has exited is no longer serving the guild, so
-            // it must not make `connect` answer Ok without a replacement.
+            // A node whose loop has exited, or whose pin is wrong, is no longer
+            // the node this call needs, so drop it (its Drop shuts it down)
+            // and start a replacement.
             nodes.remove(&guild_id);
         }
 
