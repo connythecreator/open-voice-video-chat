@@ -107,10 +107,13 @@ push-to-talk only) remains a known configuration name but has no backend, and
 the configuration rejects it. The daemon capability report claims only
 `opus`.
 
-A `Video` or `Screen` packet kind exists in the format, and VP8 is named when a
-member asks for video, but there is no capture, track, screen-share operation
-or live video codec path in v0.1. The video engine descriptor is a capability
-statement only.
+Camera and screen capture feed a realtime VP9 encoder, and the access units
+travel over the same encrypted media transports as voice. The GUI exposes
+camera and screen controls in a call, a late joiner asks the capture service
+for a fresh keyframe, and the star hub forwards the origin author's frame to
+the other leaves. The TUI has no video controls yet. Video is single-layer
+VP9, and capture on Linux needs the `v4l2` daemon feature for the camera or
+the desktop portal or FFmpeg for the screen.
 
 ## Jitter buffer and speaking detection
 
