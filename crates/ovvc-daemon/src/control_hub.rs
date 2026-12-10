@@ -16,6 +16,7 @@ use ovvc_control::{
 use ovvc_core::{AuthorId, ChannelId, GuildId, Identity, MediaPolicy};
 use ovvc_ipc::DaemonEvent;
 use ovvc_media::PeerQuality;
+use ovvc_media::VoiceProfile;
 
 pub struct HubOutcome {
     pub events: Vec<DaemonEvent>,
@@ -192,7 +193,7 @@ impl ControlHub {
             members,
             ControlKind::VoiceJoin {
                 channel_id,
-                profiles: ProfileSet::ALL,
+                profiles: ProfileSet::OPUS,
                 muted,
                 deafened,
                 push_to_talk,
@@ -532,7 +533,11 @@ impl ControlHub {
     /// timed out by the media plane. A coordinator `Heartbeat` renews the
     /// election lease, so a live master is not replaced by its backup every
     /// `lease_ms + takeover_grace_ms`.
-    pub fn heartbeat(&mut self, now: u64) -> Result<Vec<ControlFrame>, ControlError> {
+    pub fn heartbeat(
+        &mut self,
+        now: u64,
+        profiles: &HashMap<(GuildId, ChannelId), VoiceProfile>,
+    ) -> Result<Vec<ControlFrame>, ControlError> {
         let identity = self.identity.clone();
         let author = identity.author_id();
         let keys: Vec<(GuildId, SessionId)> = self.sessions.keys().copied().collect();
@@ -543,6 +548,10 @@ impl ControlHub {
                 .get_mut(&key)
                 .expect("session key came from this map");
             for channel_id in state.session.voice_channels_with(author) {
+                let profile = profiles
+                    .get(&(key.0, channel_id))
+                    .copied()
+                    .unwrap_or(VoiceProfile::Standard);
                 let frame = ControlFrame::sign(
                     &identity,
                     key.0,
@@ -550,7 +559,7 @@ impl ControlHub {
                     state.session.election.term(),
                     ControlKind::VoiceHeartbeat {
                         channel_id,
-                        profile: ovvc_media::VoiceProfile::Standard,
+                        profile,
                     },
                     state.nonce.next(),
                 )?;
@@ -790,7 +799,9 @@ mod tests {
         hub.set_local_priority(measured);
         assert_eq!(hub.local_priority().cpu_load_pct, 77);
 
-        let frames = hub.heartbeat(start + 1_000).expect("heartbeats sign");
+        let frames = hub
+            .heartbeat(start + 1_000, &HashMap::new())
+            .expect("heartbeats sign");
         let heartbeat = frames
             .iter()
             .find_map(|frame| match &frame.kind {
@@ -830,7 +841,7 @@ mod tests {
                 session_id,
                 ControlKind::VoiceJoin {
                     channel_id: channel,
-                    profiles: ovvc_control::ProfileSet::ALL,
+                    profiles: ovvc_control::ProfileSet::OPUS,
                     muted: false,
                     deafened: false,
                     push_to_talk: false,
@@ -914,7 +925,9 @@ mod tests {
         // running the same heartbeat-then-expire pair the daemon tick uses.
         for step in 1..=25u64 {
             let now = start + step * 1_000;
-            let frames = hub.heartbeat(now).expect("heartbeats sign");
+            let frames = hub
+                .heartbeat(now, &HashMap::new())
+                .expect("heartbeats sign");
             assert!(
                 frames
                     .iter()
