@@ -6214,6 +6214,13 @@ impl Daemon {
         let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
             return;
         };
+        // The control session deliberately keeps `VoiceQuality` state-free, so
+        // this is the only gate. A guild member outside the call must not be
+        // able to drive another call's encoder, and a report naming a sender
+        // outside the call is equally meaningless.
+        if !call.members.iter().any(|member| member.author == reporter) {
+            return;
+        }
         if local_is_hub(&call, local) {
             let mut mixers = self.hub_mixers();
             let Some(state) = mixers.get_mut(&(guild_id, channel_id)) else {
@@ -7460,6 +7467,191 @@ mod tests {
             daemon.audio.lock().await.len(),
             1,
             "a concurrent join spawned a second audio service"
+        );
+    }
+
+    /// Wait for a stats sample from the service that reports `want`.
+    async fn wait_stats_profile(
+        events: &mut broadcast::Receiver<AudioEventEnvelope>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        want: VoiceProfile,
+        budget: std::time::Duration,
+    ) -> Option<VoiceProfile> {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(envelope))
+                    if envelope.guild_id == guild_id && envelope.channel_id == channel_id =>
+                {
+                    if let AudioEvent::Stats(stats) = envelope.event
+                        && stats.profile == want
+                    {
+                        return Some(stats.profile);
+                    }
+                }
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(_)) | Err(_) => return None,
+            }
+        }
+    }
+
+    /// Every stats profile the service reports during `budget`.
+    async fn stats_profiles_for(
+        events: &mut broadcast::Receiver<AudioEventEnvelope>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        budget: std::time::Duration,
+    ) -> Vec<VoiceProfile> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut seen = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return seen;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(envelope))
+                    if envelope.guild_id == guild_id && envelope.channel_id == channel_id =>
+                {
+                    if let AudioEvent::Stats(stats) = envelope.event {
+                        seen.push(stats.profile);
+                    }
+                }
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(_)) | Err(_) => return seen,
+            }
+        }
+    }
+
+    async fn join_test_call(daemon: &Daemon) -> (GuildId, ChannelId, AuthorId) {
+        let (guild_id, channel_id) = voice_call(daemon);
+        let local = daemon.client.author_id();
+        daemon
+            .dispatch(Op::VoiceJoin {
+                guild_id,
+                channel_id,
+                muted: false,
+                deafened: false,
+                push_to_talk: false,
+            })
+            .await
+            .expect("voice join");
+        (guild_id, channel_id, local)
+    }
+
+    fn low_loss_report(sender: AuthorId) -> PeerQuality {
+        PeerQuality {
+            sender,
+            loss_permille: 80,
+            received: 9,
+            expected: 10,
+        }
+    }
+
+    /// A quality report from a call member moves the local encoder; one from a
+    /// guild member outside the call is ignored. This is a single-process
+    /// daemon test that calls the verified handler directly.
+    #[tokio::test]
+    async fn a_calls_quality_report_moves_the_encoder_and_a_stranger_does_not() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id, local) = join_test_call(&daemon).await;
+        let mut events = daemon.subscribe_audio();
+        let report = low_loss_report(local);
+
+        // A guild member that never joined the call must not move it. Watch
+        // more than one stats cadence, so a missing guard would show up as a
+        // Low sample here.
+        let stranger = AuthorId([9; 32]);
+        daemon
+            .handle_voice_quality(guild_id, channel_id, stranger, &[report], 0)
+            .await;
+        daemon
+            .handle_voice_quality(guild_id, channel_id, stranger, &[report], 4_000)
+            .await;
+        let stranger_profiles = stats_profiles_for(
+            &mut events,
+            guild_id,
+            channel_id,
+            std::time::Duration::from_millis(1_500),
+        )
+        .await;
+        assert!(
+            !stranger_profiles.is_empty(),
+            "the audio service must keep sampling"
+        );
+        assert!(
+            stranger_profiles
+                .iter()
+                .all(|profile| *profile == VoiceProfile::Standard),
+            "a non-member report must not move the encoder: {stranger_profiles:?}"
+        );
+
+        // A call member with sustained high loss moves Standard to Low.
+        daemon
+            .handle_voice_quality(guild_id, channel_id, local, &[report], 0)
+            .await;
+        daemon
+            .handle_voice_quality(guild_id, channel_id, local, &[report], 4_000)
+            .await;
+        assert_eq!(
+            wait_stats_profile(
+                &mut events,
+                guild_id,
+                channel_id,
+                VoiceProfile::Low,
+                std::time::Duration::from_secs(5),
+            )
+            .await,
+            Some(VoiceProfile::Low),
+            "a member's sustained high loss must move the encoder"
+        );
+    }
+
+    /// A signed `VoiceQuality` frame from the local call member passes
+    /// signature verification and the control session, then moves the
+    /// encoder. This is a single-process daemon test, not a two-process run.
+    #[tokio::test]
+    async fn a_signed_quality_frame_moves_the_encoder() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id, local) = join_test_call(&daemon).await;
+        let mut events = daemon.subscribe_audio();
+        let identity = daemon.client.identity().clone();
+        let session = SessionId::for_voice_channel(guild_id, channel_id);
+        let report = low_loss_report(local);
+
+        let quality = ControlKind::VoiceQuality {
+            channel_id,
+            window_ms: 2_000,
+            reports: vec![report],
+        };
+        let first = ControlFrame::sign(&identity, guild_id, session, 1, quality.clone(), 900_001)
+            .expect("sign the first quality frame");
+        // The handler stamps its own arrival time, so the two observations
+        // must straddle the three second down hold in real time.
+        daemon.apply_remote_control(guild_id, first).await;
+        tokio::time::sleep(std::time::Duration::from_millis(3_200)).await;
+        let second = ControlFrame::sign(&identity, guild_id, session, 1, quality, 900_002)
+            .expect("sign the second quality frame");
+        daemon.apply_remote_control(guild_id, second).await;
+
+        assert_eq!(
+            wait_stats_profile(
+                &mut events,
+                guild_id,
+                channel_id,
+                VoiceProfile::Low,
+                std::time::Duration::from_secs(5),
+            )
+            .await,
+            Some(VoiceProfile::Low),
+            "a verified quality frame must move the encoder"
         );
     }
 
