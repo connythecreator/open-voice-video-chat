@@ -138,11 +138,12 @@ The receiver computes `received` and `expected` from a per-sender sliding
 window over the media sequence numbers, in `ovvc-media`, so the rule is the
 same for WebRTC, custom UDP and libp2p. The window extends the 16-bit sequence
 to 32 bits and treats a late or reordered packet as received, so reordering
-does not look like loss. `expected` is the span from the lowest to the highest
-extended sequence in the window, `received` is the number marked present, and
-`loss_permille` is derived from the two. The window is 2 seconds, holds at most
-512 sequence numbers, and is reset when the sender resumes after a silence
-longer than the window.
+does not look like loss. The window is the last 100 sequence numbers, about two
+seconds at the 20 ms frame period. `expected` is the number of sequence numbers
+in that span, `received` is the number marked present, and `loss_permille` is
+derived from the two. The window needs no arrival clock. A jump of more than
+100 sequences, which is a silence longer than the window, starts a fresh
+window, and a packet older than the window is counted as late and ignored.
 
 A receiver that is deafened sends no reports, because it is not decoding and
 its view would be wrong. Undeafening resets its windows. A sender with
@@ -187,7 +188,14 @@ its microphone encoder.
 
 Each engine also owns a `ReceiveQuality` window per remote author, fed from the
 media sequence in `AudioEngine::receive`. The window is what the receiver sends
-in `VoiceQuality`, and it needs no arrival clock and no transport stats.
+in `VoiceQuality`, and it needs no arrival clock and no transport stats. The
+newest samples travel out in `AudioStats` once a second, and the daemon builds
+the control frame from them. A deafened engine skips the window because
+`receive` returns before it, and undeafening resets the windows.
+
+The hub mixer owns the same window for the leaf packets it receives, because a
+hub never hands leaf audio to its own engine. It exposes the samples for the
+daemon's quality frame.
 
 The hub mixer keeps one decoder per source at 48 kHz and one encoder per
 listener. A source's profile only affects how it was encoded, and the
