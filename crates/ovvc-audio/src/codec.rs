@@ -281,7 +281,6 @@ impl FrameCodec for OpusCodec {
 }
 
 /// Apply a voice profile to an Opus encoder.
-/// Apply a voice profile to an Opus encoder.
 fn apply_profile(encoder: &mut PureEncoder, profile: VoiceProfile) -> Result<()> {
     encoder.bitrate_bps = i32::from(profile.bitrate_kbps()) * 1_000;
     match profile {
