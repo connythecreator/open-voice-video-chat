@@ -16,6 +16,7 @@
 #   CARGO_TARGET_DIR  target directory (default: <repo>/target)
 
 set -euo pipefail
+export OVVC_NET_ALLOW_LOCAL=1
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"

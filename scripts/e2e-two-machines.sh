@@ -19,6 +19,7 @@
 #    replacement for it.
 
 set -euo pipefail
+export OVVC_NET_ALLOW_LOCAL=1
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

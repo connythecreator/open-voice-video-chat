@@ -9,6 +9,7 @@
 # with a normal workspace build. Override with OVVC_VERIFY_TARGET or set
 # CARGO_TARGET_DIR before running the script.
 set -uo pipefail
+export OVVC_NET_ALLOW_LOCAL=1
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
