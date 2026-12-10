@@ -243,6 +243,18 @@ impl App {
         // frontend, so a restart keeps the chosen animation level.
         state.motion_level = ovvc_frontend::MotionLevel::load();
         state.reduced_motion = crate::state::reduced_motion_startup();
+        // Text scale, contrast and density are the rest of the persisted
+        // presentation preferences. Apply them before the first frame so the
+        // window opens at the chosen scale.
+        state.text_scale = ovvc_frontend::TextScale::load();
+        state.increased_contrast = ovvc_frontend::IncreasedContrast::load().enabled();
+        state.density = ovvc_frontend::Density::load();
+        crate::preferences::install(
+            &context.egui_ctx,
+            state.text_scale,
+            state.increased_contrast,
+            state.density,
+        );
         if !wizard_seen() {
             state.wizard_step = Some(WizardStep::Identity);
         } else {
@@ -1607,6 +1619,24 @@ impl App {
                 self.state.motion_level = level;
                 if let Err(error) = level.save() {
                     eprintln!("ovvc-gui: could not save the animation level: {error}");
+                }
+            }
+            Action::SetTextScale(scale) => {
+                self.state.text_scale = scale;
+                if let Err(error) = scale.save() {
+                    eprintln!("ovvc-gui: could not save the text scale: {error}");
+                }
+            }
+            Action::SetIncreasedContrast(on) => {
+                self.state.increased_contrast = on;
+                if let Err(error) = ovvc_frontend::IncreasedContrast::from_bool(on).save() {
+                    eprintln!("ovvc-gui: could not save increased contrast: {error}");
+                }
+            }
+            Action::SetDensity(density) => {
+                self.state.density = density;
+                if let Err(error) = density.save() {
+                    eprintln!("ovvc-gui: could not save the row density: {error}");
                 }
             }
             Action::SendMessage {

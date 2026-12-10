@@ -473,6 +473,9 @@ pub enum Action {
     SetDetailLevel(DetailLevel),
     SetReducedMotion(bool),
     SetMotionLevel(ovvc_frontend::MotionLevel),
+    SetTextScale(ovvc_frontend::TextScale),
+    SetIncreasedContrast(bool),
+    SetDensity(ovvc_frontend::Density),
     JoinGuild {
         code: String,
     },
@@ -1228,6 +1231,12 @@ pub struct AppState {
     pub reduced_motion: bool,
     /// How much animation to run when reduced motion is off.
     pub motion_level: ovvc_frontend::MotionLevel,
+    /// Scale the whole window so type and controls grow together.
+    pub text_scale: ovvc_frontend::TextScale,
+    /// Raise `faint` and `border` for lower-vision readers.
+    pub increased_contrast: bool,
+    /// How tightly list and settings rows are packed.
+    pub density: ovvc_frontend::Density,
     pub dialog: Dialog,
     pub dialog_input: String,
     pub invite_code: String,
@@ -1337,6 +1346,9 @@ impl AppState {
             show_members: true,
             reduced_motion: false,
             motion_level: ovvc_frontend::MotionLevel::default(),
+            text_scale: ovvc_frontend::TextScale::default(),
+            increased_contrast: false,
+            density: ovvc_frontend::Density::default(),
             // A fixed port makes the address in an invite reach the daemon
             // through a firewall rule, and both peers can also find each other
             // over mDNS. `/ip4/0.0.0.0/tcp/0` lets the OS pick a port instead.
