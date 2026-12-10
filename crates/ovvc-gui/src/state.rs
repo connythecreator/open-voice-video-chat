@@ -3601,7 +3601,7 @@ fn is_voice_media_error(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ovvc_control::PresenceStatus;
+    use ovvc_control::{PresenceStatus, ProfileSet, VoiceProfile};
     use ovvc_core::EventBody;
     use ovvc_core::EventKind;
     use ovvc_core::Identity;
@@ -4969,6 +4969,9 @@ mod tests {
             e2ee: true,
             epoch: 1,
             e2ee_errors: 0,
+            profile: VoiceProfile::Standard,
+            allowed_profiles: ProfileSet::STANDARD,
+            downlink_profile: None,
         }
     }
 

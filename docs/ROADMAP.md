@@ -15,6 +15,11 @@ The v0.1 line is feature-complete enough to use for a small commune on Linux.
 * End-to-end encrypted voice with Opus, a direct pair for two members, a mesh
   up to six members, and a flat star with an elected hub and per-listener
   mixing above that.
+* Adaptive Opus Standard and Low voice profiles, with each sender choosing
+  from signed loss reports and the star hub choosing per listener, both
+  decoded at 48 kHz.
+* Camera and screen-share video over a realtime VP9 encoder, carried by the
+  same encrypted media transports as voice.
 * WebRTC and libp2p media transports, a libp2p relay server, and a null audio
   backend for tests.
 * CLI, TUI and GUI frontends over one daemon and one local protocol, with the
@@ -39,8 +44,8 @@ engineering, not new product surface:
 
 ### Media
 
-* The lower voice profiles and Codec 2, so a weak link can fall back below
-  48 kHz Opus instead of dropping the call.
+* Codec 2, so a link too weak for narrowband Opus can use the 2 kbps
+  push-to-talk tier.
 * IPv6 ICE candidates, a cheaper per-peer stats path, and clearer recovery when
   a hub changes mid-call.
 * Key confirmation and a per-message ratchet for media keys.
@@ -67,10 +72,11 @@ engineering, not new product surface:
 ### Platform
 
 * macOS and Windows builds, with the same event model and media path, once the
-  Linux and star media work has settled. The Windows port lives on the
-  `windows-parity` branch: the daemon and frontends cross-check for
-  `x86_64-pc-windows-msvc` and use a per-user named pipe, while audio and video
-  capture, the tray, packaging and a two-machine Windows test are still open.
+  Linux and star media work has settled. The Windows port is merged into
+  `main`: the daemon and frontends cross-check for `x86_64-pc-windows-msvc`,
+  attach over a per-user named pipe and have a named-pipe end-to-end test,
+  while audio and video capture, the tray, packaging and a two-machine
+  Windows test are still open.
 * A web or mobile frontend built on the `ovvc-client` facade, with no change to
   the daemon protocol beyond what the version rules already allow.
 
@@ -85,7 +91,6 @@ engineering, not new product surface:
 * A mandatory central server, a central account or a hosted message store.
 * Telemetry.
 * A mobile or web frontend.
-* Windows and WSL parity.
+* Full Windows and WSL parity.
 * Plugin loading or a plugin sandbox.
-* Video or screen sharing.
 * Relay-only mode or hiding your IP.

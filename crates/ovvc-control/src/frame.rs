@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ovvc_core::model::decode_canonical;
 use ovvc_core::{AuthorId, ChannelId, GuildId, Identity};
+use ovvc_media::{PeerQuality, VoiceProfile};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ControlError, Result};
@@ -12,7 +14,9 @@ use crate::error::{ControlError, Result};
 /// the daemon feeds into the election. Version 8 removes the unused `State`
 /// kind, which shifts the postcard variant indices that follow it. Version 9
 /// appends `NatCandidate`, a signed UDP media endpoint for NAT traversal.
-pub const CONTROL_VERSION: u16 = 9;
+/// Version 10 appends `VoiceQuality`, a signed receiver loss report, and adds
+/// the source profile to `VoiceHeartbeat`.
+pub const CONTROL_VERSION: u16 = 10;
 /// Control frames carry a roster, a codec decision, a typing marker or an
 /// SDP/ICE signal, never media itself. A frame larger than this is a protocol
 /// error, not a big payload.
@@ -27,6 +31,13 @@ pub const MAX_CANDIDATE_BYTES: usize = 2 * 1024;
 /// leaves room for a peer with a slightly wider window without letting one
 /// frame start an unbounded UDP scan.
 pub const MAX_NAT_PREDICTED_PORTS: usize = 64;
+/// Most quality reports one frame may carry. A call has far fewer members.
+pub const MAX_VOICE_QUALITY_REPORTS: usize = 64;
+/// Shortest and longest loss window a quality report may describe.
+pub const MIN_QUALITY_WINDOW_MS: u16 = 1_000;
+pub const MAX_QUALITY_WINDOW_MS: u16 = 10_000;
+/// Largest packet span a loss window may describe.
+pub const MAX_QUALITY_EXPECTED: u32 = 4_096;
 /// The media stream identification tag from the SDP.
 pub const MAX_RTC_MID_BYTES: usize = 64;
 /// Frames older or newer than this window are refused. A correct clock is not
@@ -253,6 +264,8 @@ pub enum ControlKind {
     /// Presence within the call; the media plane times members out without one.
     VoiceHeartbeat {
         channel_id: ChannelId,
+        /// The sender's current source profile.
+        profile: VoiceProfile,
     },
     /// WebRTC signalling for the call on `channel_id`, addressed to one peer.
     ///
@@ -319,6 +332,14 @@ pub enum ControlKind {
         /// key for packets from this member.
         ssrc: u32,
     },
+    /// A receiver's loss view of the senders it hears in one call.
+    VoiceQuality {
+        channel_id: ChannelId,
+        /// The window the samples describe, in milliseconds.
+        window_ms: u16,
+        /// One sample per sender, bounded by [`MAX_VOICE_QUALITY_REPORTS`].
+        reports: Vec<PeerQuality>,
+    },
 }
 
 impl ControlKind {
@@ -331,14 +352,15 @@ impl ControlKind {
             ControlKind::VoiceJoin { channel_id, .. }
             | ControlKind::VoiceLeave { channel_id }
             | ControlKind::VoiceState { channel_id, .. }
-            | ControlKind::VoiceHeartbeat { channel_id }
+            | ControlKind::VoiceHeartbeat { channel_id, .. }
             | ControlKind::RtcOffer { channel_id, .. }
             | ControlKind::RtcAnswer { channel_id, .. }
             | ControlKind::RtcCandidate { channel_id, .. }
             | ControlKind::RtcBye { channel_id, .. }
             | ControlKind::VoiceKey { channel_id, .. }
             | ControlKind::VoiceSyncRequest { channel_id }
-            | ControlKind::NatCandidate { channel_id, .. } => Some(*channel_id),
+            | ControlKind::NatCandidate { channel_id, .. }
+            | ControlKind::VoiceQuality { channel_id, .. } => Some(*channel_id),
             _ => None,
         }
     }
@@ -616,6 +638,51 @@ fn validate_kind(kind: &ControlKind) -> Result<()> {
                 ));
             }
         }
+        ControlKind::VoiceQuality {
+            window_ms, reports, ..
+        } => {
+            if !(MIN_QUALITY_WINDOW_MS..=MAX_QUALITY_WINDOW_MS).contains(window_ms) {
+                return Err(ControlError::Invalid(format!(
+                    "quality window {window_ms} ms is outside \
+                     {MIN_QUALITY_WINDOW_MS}..={MAX_QUALITY_WINDOW_MS}"
+                )));
+            }
+            if reports.len() > MAX_VOICE_QUALITY_REPORTS {
+                return Err(ControlError::Invalid(format!(
+                    "quality frame carries {} reports, at most \
+                     {MAX_VOICE_QUALITY_REPORTS} allowed",
+                    reports.len()
+                )));
+            }
+            let mut seen = BTreeSet::new();
+            for report in reports {
+                if report.loss_permille > 1_000 {
+                    return Err(ControlError::Invalid(
+                        "quality loss is above 1000 permille".to_string(),
+                    ));
+                }
+                if report.expected == 0 || report.received > report.expected {
+                    return Err(ControlError::Invalid(
+                        "quality received/expected counts are inconsistent".to_string(),
+                    ));
+                }
+                if report.expected > MAX_QUALITY_EXPECTED {
+                    return Err(ControlError::Invalid(format!(
+                        "quality window spans more than {MAX_QUALITY_EXPECTED} packets"
+                    )));
+                }
+                if report.sender.0.iter().all(|byte| *byte == 0) {
+                    return Err(ControlError::Invalid(
+                        "quality report names an empty sender".to_string(),
+                    ));
+                }
+                if !seen.insert(report.sender) {
+                    return Err(ControlError::Invalid(
+                        "quality report repeats a sender".to_string(),
+                    ));
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -659,6 +726,7 @@ pub fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use ovvc_core::GuildId;
+    use ovvc_media::{PeerQuality, VoiceProfile};
 
     fn guild() -> GuildId {
         GuildId([7; 32])
@@ -954,5 +1022,103 @@ mod tests {
             ),
             Err(ControlError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn a_quality_frame_round_trips_and_names_its_channel() {
+        let identity = Identity::generate();
+        let channel = ChannelId([2; 16]);
+        let frame = ControlFrame::sign(
+            &identity,
+            guild(),
+            SessionId::for_voice_channel(guild(), channel),
+            0,
+            ControlKind::VoiceQuality {
+                channel_id: channel,
+                window_ms: 2_000,
+                reports: vec![PeerQuality {
+                    sender: AuthorId([3; 32]),
+                    loss_permille: 40,
+                    received: 48,
+                    expected: 50,
+                }],
+            },
+            1,
+        )
+        .expect("sign");
+        frame.verify().expect("verify");
+        assert_eq!(frame.kind.voice_channel(), Some(channel));
+        assert_eq!(CONTROL_VERSION, 10);
+    }
+
+    #[test]
+    fn a_quality_frame_refuses_bad_values() {
+        let channel = ChannelId([2; 16]);
+        for reports in [
+            vec![PeerQuality {
+                sender: AuthorId([3; 32]),
+                loss_permille: 1_001,
+                received: 1,
+                expected: 1,
+            }],
+            vec![PeerQuality {
+                sender: AuthorId([3; 32]),
+                loss_permille: 0,
+                received: 2,
+                expected: 1,
+            }],
+        ] {
+            let kind = ControlKind::VoiceQuality {
+                channel_id: channel,
+                window_ms: 2_000,
+                reports,
+            };
+            assert!(validate_kind(&kind).is_err());
+        }
+        assert!(
+            validate_kind(&ControlKind::VoiceQuality {
+                channel_id: channel,
+                window_ms: 10,
+                reports: vec![],
+            })
+            .is_err()
+        );
+        let repeated = vec![
+            PeerQuality {
+                sender: AuthorId([3; 32]),
+                loss_permille: 0,
+                received: 1,
+                expected: 1,
+            };
+            2
+        ];
+        assert!(
+            validate_kind(&ControlKind::VoiceQuality {
+                channel_id: channel,
+                window_ms: 2_000,
+                reports: repeated,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_carries_the_source_profile() {
+        let identity = Identity::generate();
+        let channel = ChannelId([2; 16]);
+        let frame = ControlFrame::sign(
+            &identity,
+            guild(),
+            SessionId::for_voice_channel(guild(), channel),
+            0,
+            ControlKind::VoiceHeartbeat {
+                channel_id: channel,
+                profile: VoiceProfile::Low,
+            },
+            1,
+        )
+        .expect("sign");
+        frame.verify().expect("verify");
+        assert_eq!(frame.kind.voice_channel(), Some(channel));
     }
 }

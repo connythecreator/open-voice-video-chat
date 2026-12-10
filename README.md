@@ -34,6 +34,9 @@ the network map and star voice.
   conversations.
 * **Presence and setup.** Display names, about text, pronouns and links,
   presence, typing indicators, the first-run setup flow and the network map.
+* **Avatars.** A member picks an image for their profile, and the daemon stores
+  it as a content-addressed attachment that other members fetch and cache. The
+  setup wizard and the profile editor both offer the picker.
 * **Star voice.** 48 kHz mono Opus, end-to-end encryption with per-call X25519
   key agreement and ChaCha20-Poly1305, a direct pair for two members, a mesh up
   to six members, and a flat star above that with an elected hub that decodes
@@ -67,8 +70,8 @@ the network map and star voice.
 ## What v0.1 does not implement
 
 The TUI does not expose video, camera or screen-share controls yet, and both
-frontends hide relay-only, hide-my-IP, plugin, sandbox, avatar-picking and
-channel-deletion controls. The policy view is read-only.
+frontends hide relay-only, hide-my-IP, plugin, sandbox and channel-deletion
+controls. The policy view is read-only.
 
 * **Video in the TUI.** The GUI carries camera and screen share, the TUI does
   not. Video is single-layer VP9, and a hardware encoder that emits several
@@ -80,7 +83,7 @@ channel-deletion controls. The policy view is read-only.
 * **Server-authoritative communes and sharding.** The storage trait and the
   event model leave room for both, but the shipped v0.1 replicates the full
   history and does not shard it.
-* **Relay-only mode, hiding your IP, avatars and channel deletion.**
+* **Relay-only mode, hiding your IP and channel deletion.**
 * **Windows and WSL parity.** The daemon and every frontend cross-check for
   `x86_64-pc-windows-msvc` and attach over a per-user named pipe in this tree.
   WASAPI audio, WGC capture, a Windows tray, packaging and a two-machine

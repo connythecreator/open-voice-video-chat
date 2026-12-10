@@ -18,8 +18,8 @@ refused at the boundary instead of being misread.
 | Surface | Current version | Constant |
 | --- | --- | --- |
 | Event log | 2, with version 1 readable forever | `EVENT_VERSION` |
-| Control plane | 7 | `CONTROL_VERSION` |
-| Local IPC | 6.0, flat counter 17 | `IPC_PROTOCOL`, `IPC_VERSION` |
+| Control plane | 10 | `CONTROL_VERSION` |
+| Local IPC | 10.0, flat counter 26 | `IPC_PROTOCOL`, `IPC_VERSION` |
 | Guild policy | 2 | `POLICY_VERSION` |
 | Configuration file | 2 | `CONFIG_VERSION` |
 | Media packet | 1 | `MEDIA_VERSION` |
@@ -157,8 +157,20 @@ ControlFrame {
   64 bytes. A display name in a roster entry is at most 100 bytes.
 * **Kinds.** `Join`, `Leave`, `Claim`, `Heartbeat`, `State`, `Roster`,
   `Presence`, `Typing`, `Ping`, `Pong`, `VoiceJoin`, `VoiceLeave`,
-  `VoiceState`, `VoiceHeartbeat`, `RtcOffer`, `RtcAnswer`, `RtcCandidate`,
-  `RtcBye`, `VoiceKey` and `VoiceSyncRequest`.
+  `VoiceState`, `VoiceHeartbeat`, `VoiceQuality`, `RtcOffer`, `RtcAnswer`,
+  `RtcCandidate`, `RtcBye`, `VoiceKey` and `VoiceSyncRequest`.
+* **Quality reports.** `VoiceQuality` carries a window in milliseconds and a
+  bounded list of per-sender loss samples, each naming a sender with
+  `loss_permille`, `received` and `expected`. The receiver computes them from
+  a clock-free sequence window, so a deafened receiver sends nothing and a
+  mute or idle sender cannot force a downgrade. The daemon validates the
+  window bounds, the report count, `loss_permille <= 1000`, `received <=
+  expected` and a unique non-zero sender, then routes the reports to the audio
+  engine or the hub mixer.
+* **Source profile.** `VoiceHeartbeat` carries the profile the sender is
+  currently encoding, so a late joiner can show the call's live tier before it
+  has decoded a packet. The daemon fills it from its audio map and falls back
+  to the standard tier when the call has no audio service.
 * **Voice keys.** `VoiceKey` carries a member's ephemeral X25519 public key for
   a key epoch. The frame signature binds the key to the sender's author id, and
   the receiver installs the key only after verifying that signature.
@@ -192,10 +204,11 @@ another user on the same host cannot attach.
   After the handshake the limit is `MAX_ATTACHMENT_BYTES` plus 1 MiB, because
   `PutBlob` carries a whole attachment in one frame, so neither end needs a
   chunked upload protocol.
-* **Compatibility.** `IPC_PROTOCOL` is 6.0 and the flat `IPC_VERSION` counter
-  is 17. Compatibility is decided on the major number alone, so a 6.x client
-  and a 6.y daemon keep talking when only additive frames changed. A
-  postcard-incompatible shape change bumps the major number.
+* **Compatibility.** `IPC_PROTOCOL` is 10.0 and the flat `IPC_VERSION` counter
+  is 26. Compatibility is decided on the major number alone, so a 10.x client
+  and a 10.y daemon keep talking when only additive frames changed. A
+  postcard-incompatible shape change bumps the major number. Version 10.0
+  added the adaptive voice-profile fields to `VoiceAudioStats`.
 * **Capabilities.** The registry is closed and both ends only advertise known
   names. The daemon advertises `voice`, `voice-audio`, `control`, `presence`,
   `typing`, `dm`, `attachments`, `notifications`, `policy` and `capabilities`.

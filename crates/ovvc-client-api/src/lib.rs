@@ -388,7 +388,7 @@ pub trait Frontend: Send + Sync + 'static {
     /// floor, the effective axes and which axes the floor raised.
     ///
     /// This is a read model only. Policy enforcement, signed policy events and
-    /// media keys are not implemented yet.
+    /// policy-driven media keys are not implemented yet.
     fn policy(&self, guild_id: GuildId) -> ClientResult<PolicyView>;
     fn notification_settings(&self) -> ClientResult<NotificationSettings>;
     /// Change one preference through the daemon, so another frontend's save

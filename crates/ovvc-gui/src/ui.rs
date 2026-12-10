@@ -1481,8 +1481,16 @@ fn draw_voice_panel(
                 );
                 ui.label(
                     RichText::new(format!(
-                        "audio: backend={} peers={} latency={}ms xruns={}",
-                        audio.backend, audio.peers, audio.latency_ms, audio.xruns
+                        "audio: backend={} peers={} latency={}ms xruns={} profile={} downlink={}",
+                        audio.backend,
+                        audio.peers,
+                        audio.latency_ms,
+                        audio.xruns,
+                        audio.profile.name(),
+                        audio
+                            .downlink_profile
+                            .map(|profile| profile.name())
+                            .unwrap_or("none")
                     ))
                     .size(10.0)
                     .color(t.muted),
@@ -5886,6 +5894,7 @@ fn new_messages_rule(ui: &mut egui::Ui, t: &theme::Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ovvc_control::{ProfileSet, VoiceProfile};
 
     fn stats(transport: &str, rtt_ms: u32, packets_lost: i64, relayed: bool) -> VoiceAudioStats {
         VoiceAudioStats {
@@ -5908,6 +5917,9 @@ mod tests {
             e2ee: true,
             epoch: 1,
             e2ee_errors: 0,
+            profile: VoiceProfile::Standard,
+            allowed_profiles: ProfileSet::STANDARD,
+            downlink_profile: None,
         }
     }
 

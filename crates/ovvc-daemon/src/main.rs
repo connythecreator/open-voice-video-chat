@@ -256,6 +256,7 @@ async fn run() -> Result<()> {
     let video = tokio::spawn(video_pump(Arc::clone(&daemon)));
     let udp = tokio::spawn(udp_pump(Arc::clone(&daemon)));
     let media = tokio::spawn(media_tick(Arc::clone(&daemon), shutdown_rx.clone()));
+    let quality = tokio::spawn(quality_tick(Arc::clone(&daemon), shutdown_rx.clone()));
     let heartbeat = tokio::spawn(heartbeat_tick(Arc::clone(&daemon), shutdown_rx.clone()));
     let ticker = tokio::spawn(expiry_tick(
         Arc::clone(&daemon),
@@ -302,6 +303,7 @@ async fn run() -> Result<()> {
     ticker.abort();
     heartbeat.abort();
     media.abort();
+    quality.abort();
     pump.abort();
     audio.abort();
     rtc.abort();
@@ -490,6 +492,22 @@ async fn media_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
     loop {
         tokio::select! {
             _ = interval.tick() => daemon.media_tick().await,
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Broadcast each live call's receive-quality sample every two seconds.
+async fn quality_tick(daemon: Arc<Daemon>, mut shutdown: watch::Receiver<bool>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => daemon.voice_quality_control().await,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow_and_update() {
                     return;

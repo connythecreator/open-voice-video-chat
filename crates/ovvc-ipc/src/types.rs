@@ -52,7 +52,10 @@ use crate::transport::Endpoint;
 ///
 /// Compatibility is decided on the major number alone, so a 9.x client and a
 /// 9.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "9.5";
+/// Version 10.0 adds the adaptive voice-profile fields to `VoiceAudioStats`,
+/// so a 9.x frontend would misdecode the first audio event. The major number
+/// is bumped rather than relying on capability negotiation for a stats shape.
+pub const IPC_PROTOCOL: &str = "10.0";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -138,7 +141,12 @@ pub const IPC_PROTOCOL: &str = "9.5";
 ///    so no earlier discriminant moves.
 /// 25: protocol 9.5. `ConnectionStateDto` gained the measured NAT profile and
 ///    `NetworkOptionsDto` gained the STUN server list used to measure it.
-pub const IPC_VERSION: u16 = 25;
+/// 26: protocol 10.0. `VoiceAudioStats` gained the adaptive voice-profile
+///    fields `profile`, `allowed_profiles` and `downlink_profile`. The new
+///    fields change the postcard shape, so the major number is bumped to
+///    refuse an old daemon at the handshake rather than fail on the first
+///    audio event.
+pub const IPC_VERSION: u16 = 26;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -1261,25 +1269,23 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "9.5");
-        assert_eq!(IPC_VERSION, 25);
-        assert_eq!(protocol_major(IPC_PROTOCOL), Some(9));
-        // An 8.x daemon has a string `socket` where this build expects a typed
-        // endpoint, so both the control snapshot and the welcome are unsafe to
-        // decode from an older peer.
-        assert_ne!(protocol_major("8.0"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("7.0"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("6.0"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("5.0"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("4.0"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("3.1"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("2.0"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("1.0"), protocol_major(IPC_PROTOCOL));
-        // A 9.0 client and a 9.y daemon share a major and keep talking.
-        assert_eq!(protocol_major("9.0"), protocol_major(IPC_PROTOCOL));
-        assert_eq!(protocol_major("9.3"), protocol_major(IPC_PROTOCOL));
-        assert_eq!(protocol_major("9.4"), protocol_major(IPC_PROTOCOL));
-        assert_eq!(protocol_major("9.5"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(IPC_PROTOCOL, "10.0");
+        assert_eq!(IPC_VERSION, 26);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(10));
+        // A 9.x daemon's `VoiceAudioStats` has no adaptive profile fields, so
+        // both the audio event and the welcome are unsafe to decode from an
+        // older peer. Every older major stays fenced for the same reason.
+        for older in [
+            "9.5", "9.4", "9.3", "9.0", "8.0", "7.0", "6.0", "5.0", "4.0", "3.1", "2.0", "1.0",
+        ] {
+            assert_ne!(
+                protocol_major(older),
+                protocol_major(IPC_PROTOCOL),
+                "{older} must be fenced"
+            );
+        }
+        // A 10.0 client and a 10.y daemon share a major and keep talking.
+        assert_eq!(protocol_major("10.0"), protocol_major(IPC_PROTOCOL));
     }
 
     #[test]
@@ -1647,5 +1653,11 @@ mod tests {
         for op in ops {
             assert_eq!(roundtrip(&op), op);
         }
+    }
+
+    #[test]
+    fn the_audio_profile_fields_are_in_protocol_10() {
+        assert_eq!(IPC_PROTOCOL, "10.0");
+        assert_eq!(IPC_VERSION, 26);
     }
 }

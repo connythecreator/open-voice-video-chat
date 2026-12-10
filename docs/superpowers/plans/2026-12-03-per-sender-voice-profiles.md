@@ -876,6 +876,7 @@ git commit -m "Plumb the allowed voice profile set through the daemon"
 **Files:**
 - Modify: `crates/ovvc-media/src/call.rs` (`VoiceAudioStats` fields)
 - Modify: `crates/ovvc-ipc/src/types.rs` (protocol constants and history)
+- Modify: `crates/ovvc-daemon/src/daemon.rs` (fill the new fields in the stats constructor)
 - Modify: `crates/ovvc-gui/src/state.rs` (fixtures)
 - Modify: `crates/ovvc-gui/src/ui.rs` (expert line)
 - Modify: `crates/ovvc-tui/src/app/voice.rs` (voice view)
@@ -910,8 +911,9 @@ Expected: FAIL.
 - [ ] **Step 3: Implement the fields and the display**
 
 Add the three fields to `VoiceAudioStats`. The engine already fills `profile`,
-`allowed_profiles` and `downlink_profile` in Task 4, and the daemon copies them into the stats
-it emits. In the GUI expert block, add `profile={} downlink={}` to the existing audio line.
+`allowed_profiles` and `downlink_profile` in Task 4, and the daemon's stats constructor copies
+them from `AudioStats`. In the GUI expert block, add `profile={} downlink={}` to the existing
+audio line.
 In the TUI, add the same two values to `media_quality`. Bump the IPC constants and append the
 history entry that names the `VoiceAudioStats` shape change and the reason for the major
 bump. Update every `VoiceAudioStats` literal in the workspace with the new fields, using

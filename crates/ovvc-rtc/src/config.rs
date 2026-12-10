@@ -23,7 +23,9 @@ pub const MAX_NEGOTIATION_TIMEOUT_MS: u64 = 300_000;
 pub const ALLOWED_FRAME_MS: [u16; 3] = ovvc_media::SUPPORTED_FRAME_MS;
 
 /// Lowest Opus bitrate the transport accepts, in kbps.
-pub const MIN_BITRATE_KBPS: u16 = 8;
+///
+/// The low voice profile is 6 kbps, so the transport floor matches it.
+pub const MIN_BITRATE_KBPS: u16 = 6;
 
 /// Highest Opus bitrate the transport accepts, in kbps.
 pub const MAX_BITRATE_KBPS: u16 = 512;
@@ -221,5 +223,14 @@ mod tests {
     #[test]
     fn defaults_remain_valid() {
         assert!(RtcConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn six_kbps_is_accepted() {
+        let config = RtcConfig {
+            audio_bitrate_kbps: 6,
+            ..RtcConfig::default()
+        };
+        assert!(config.validate().is_ok());
     }
 }

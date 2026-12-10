@@ -106,6 +106,8 @@ pub struct ProfileSet(pub u8);
 impl ProfileSet {
     pub const NONE: ProfileSet = ProfileSet(0);
     pub const STANDARD: ProfileSet = ProfileSet(VoiceProfile::Standard.bit());
+    /// The Opus tiers this build can encode.
+    pub const OPUS: ProfileSet = ProfileSet(VoiceProfile::Standard.bit() | VoiceProfile::Low.bit());
     pub const ALL: ProfileSet = ProfileSet(
         VoiceProfile::Minimal.bit() | VoiceProfile::Low.bit() | VoiceProfile::Standard.bit(),
     );
@@ -131,6 +133,16 @@ impl ProfileSet {
         VoiceProfile::ALL
             .into_iter()
             .find(|profile| self.contains(*profile))
+    }
+
+    /// Every profile at or below `ceiling`, so a ceiling caps without
+    /// removing the lower tiers.
+    pub fn at_or_below(ceiling: VoiceProfile) -> Self {
+        let bits = VoiceProfile::ALL
+            .into_iter()
+            .filter(|profile| *profile <= ceiling)
+            .fold(0, |bits, profile| bits | profile.bit());
+        ProfileSet(bits)
     }
 
     /// Iterate the contained profiles, best first.
@@ -191,6 +203,28 @@ pub fn negotiate(
         ptt_only: profile.ptt_only(),
         video: if video { Some("vp8".to_string()) } else { None },
     })
+}
+
+/// Intersect every member's profile set, or `NONE` when there are no members.
+pub fn common_profiles(profiles: impl IntoIterator<Item = ProfileSet>) -> ProfileSet {
+    let mut profiles = profiles.into_iter();
+    let Some(first) = profiles.next() else {
+        return ProfileSet::NONE;
+    };
+    profiles.fold(first, |common, profiles| common.intersection(profiles))
+}
+
+/// Read the profile a received Opus packet was encoded at.
+///
+/// The TOC configuration names the audio bandwidth. Narrowband maps to
+/// [`VoiceProfile::Low`]. Every wider mode maps to [`VoiceProfile::Standard`],
+/// because the standard tier lets the encoder choose its own mode and it is
+/// not forced to fullband.
+pub fn profile_from_toc(toc: u8) -> VoiceProfile {
+    match toc >> 3 {
+        0..=3 | 16..=19 => VoiceProfile::Low,
+        _ => VoiceProfile::Standard,
+    }
 }
 
 #[cfg(test)]
@@ -306,5 +340,23 @@ mod tests {
         assert_eq!(codec.profile, VoiceProfile::Standard);
         assert_eq!(codec.video.as_deref(), Some("vp8"));
         assert!(!codec.ptt_only);
+    }
+
+    #[test]
+    fn common_profiles_intersects_every_member() {
+        let common = common_profiles([ProfileSet::ALL, ProfileSet::from(VoiceProfile::Low)]);
+        assert_eq!(common, ProfileSet::from(VoiceProfile::Low));
+        assert_eq!(
+            common_profiles([ProfileSet::STANDARD, ProfileSet::from(VoiceProfile::Low)]),
+            ProfileSet::NONE
+        );
+    }
+
+    #[test]
+    fn opus_toc_names_the_bandwidth() {
+        assert_eq!(profile_from_toc(0x00), VoiceProfile::Low);
+        assert_eq!(profile_from_toc(0x78), VoiceProfile::Standard);
+        assert_eq!(profile_from_toc(0xE0), VoiceProfile::Standard);
+        assert_eq!(profile_from_toc(0x40), VoiceProfile::Standard);
     }
 }

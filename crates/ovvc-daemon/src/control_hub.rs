@@ -15,6 +15,8 @@ use ovvc_control::{
 };
 use ovvc_core::{AuthorId, ChannelId, GuildId, Identity, MediaPolicy};
 use ovvc_ipc::DaemonEvent;
+use ovvc_media::PeerQuality;
+use ovvc_media::VoiceProfile;
 
 pub struct HubOutcome {
     pub events: Vec<DaemonEvent>,
@@ -191,7 +193,7 @@ impl ControlHub {
             members,
             ControlKind::VoiceJoin {
                 channel_id,
-                profiles: ProfileSet::ALL,
+                profiles: ProfileSet::OPUS,
                 muted,
                 deafened,
                 push_to_talk,
@@ -531,7 +533,11 @@ impl ControlHub {
     /// timed out by the media plane. A coordinator `Heartbeat` renews the
     /// election lease, so a live master is not replaced by its backup every
     /// `lease_ms + takeover_grace_ms`.
-    pub fn heartbeat(&mut self, now: u64) -> Result<Vec<ControlFrame>, ControlError> {
+    pub fn heartbeat(
+        &mut self,
+        now: u64,
+        profiles: &HashMap<(GuildId, ChannelId), VoiceProfile>,
+    ) -> Result<Vec<ControlFrame>, ControlError> {
         let identity = self.identity.clone();
         let author = identity.author_id();
         let keys: Vec<(GuildId, SessionId)> = self.sessions.keys().copied().collect();
@@ -542,12 +548,19 @@ impl ControlHub {
                 .get_mut(&key)
                 .expect("session key came from this map");
             for channel_id in state.session.voice_channels_with(author) {
+                let profile = profiles
+                    .get(&(key.0, channel_id))
+                    .copied()
+                    .unwrap_or(VoiceProfile::Standard);
                 let frame = ControlFrame::sign(
                     &identity,
                     key.0,
                     key.1,
                     state.session.election.term(),
-                    ControlKind::VoiceHeartbeat { channel_id },
+                    ControlKind::VoiceHeartbeat {
+                        channel_id,
+                        profile,
+                    },
                     state.nonce.next(),
                 )?;
                 // Applying it locally refreshes this daemon's own member
@@ -599,6 +612,26 @@ impl ControlHub {
             kind,
             state.nonce.next(),
         )
+    }
+
+    /// Sign a receiver quality report for one call without applying it.
+    ///
+    /// A quality report changes no session state, so there is nothing to
+    /// apply locally. The daemon broadcasts the frame to the other members.
+    pub fn voice_quality(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        reports: Vec<PeerQuality>,
+    ) -> Result<Option<ControlFrame>, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let kind = ControlKind::VoiceQuality {
+            channel_id,
+            window_ms: 2_000,
+            reports,
+        };
+        self.sign(guild_id, session_id, members, kind).map(Some)
     }
 
     fn apply_local(
@@ -766,7 +799,9 @@ mod tests {
         hub.set_local_priority(measured);
         assert_eq!(hub.local_priority().cpu_load_pct, 77);
 
-        let frames = hub.heartbeat(start + 1_000).expect("heartbeats sign");
+        let frames = hub
+            .heartbeat(start + 1_000, &HashMap::new())
+            .expect("heartbeats sign");
         let heartbeat = frames
             .iter()
             .find_map(|frame| match &frame.kind {
@@ -806,7 +841,7 @@ mod tests {
                 session_id,
                 ControlKind::VoiceJoin {
                     channel_id: channel,
-                    profiles: ovvc_control::ProfileSet::ALL,
+                    profiles: ovvc_control::ProfileSet::OPUS,
                     muted: false,
                     deafened: false,
                     push_to_talk: false,
@@ -890,7 +925,9 @@ mod tests {
         // running the same heartbeat-then-expire pair the daemon tick uses.
         for step in 1..=25u64 {
             let now = start + step * 1_000;
-            let frames = hub.heartbeat(now).expect("heartbeats sign");
+            let frames = hub
+                .heartbeat(now, &HashMap::new())
+                .expect("heartbeats sign");
             assert!(
                 frames
                     .iter()
@@ -931,5 +968,29 @@ mod tests {
                 "the election term churned at step {step}"
             );
         }
+    }
+
+    #[test]
+    fn a_quality_frame_is_signed_for_the_call_session() {
+        let local = Identity::generate();
+        let guild = GuildId([8; 32]);
+        let channel = ChannelId([4; 16]);
+        let members = vec![local.author_id()];
+        let mut hub = ControlHub::with_media_policy(local.clone(), media_policy(CallScope::Star));
+        let reports = vec![PeerQuality {
+            sender: local.author_id(),
+            loss_permille: 40,
+            received: 48,
+            expected: 50,
+        }];
+        let frame = hub
+            .voice_quality(guild, channel, &members, reports)
+            .expect("sign")
+            .expect("frame");
+        assert_eq!(
+            frame.session_id,
+            SessionId::for_voice_channel(guild, channel)
+        );
+        assert!(matches!(frame.kind, ControlKind::VoiceQuality { .. }));
     }
 }

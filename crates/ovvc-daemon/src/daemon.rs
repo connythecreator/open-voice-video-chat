@@ -33,7 +33,10 @@ use ovvc_ipc::{
 };
 use ovvc_media::call::CallId;
 use ovvc_media::rtp::{FrameMeta, FrameSource};
-use ovvc_media::{CallTopology, MediaKind, MediaPacket, VideoReassembler};
+use ovvc_media::{
+    CallTopology, MediaKind, MediaPacket, PeerQuality, ProfileSet, VideoReassembler, VoiceProfile,
+    common_profiles,
+};
 use ovvc_rtc::nat_punch::punch_nonce;
 use ovvc_rtc::udp_media::{
     DEFAULT_AUDIO_MTU, DEFAULT_VIDEO_MTU, OutgoingFrame, Punch, UdpMediaConfig, UdpMediaEvent,
@@ -194,6 +197,44 @@ fn push_unique(list: &mut Vec<String>, value: String) {
     }
 }
 
+/// Keep only the quality samples about the local sender.
+fn local_quality_reports(local: AuthorId, reports: &[PeerQuality]) -> Vec<PeerQuality> {
+    reports
+        .iter()
+        .filter(|report| report.sender == local)
+        .copied()
+        .collect()
+}
+
+/// The profiles a call may choose between: the roster's common set, capped by
+/// the configured ceiling, and limited to the codecs this build encodes.
+fn allowed_profiles(
+    members: impl IntoIterator<Item = ProfileSet>,
+    ceiling: VoiceProfile,
+) -> ProfileSet {
+    common_profiles(members)
+        .intersection(ProfileSet::at_or_below(ceiling))
+        .intersection(ProfileSet::OPUS)
+}
+
+/// Why a call whose roster leaves no encodable profile cannot start or
+/// continue.
+const NO_COMMON_PROFILE: &str = "no common voice profile: every call member \
+    must advertise Opus Standard or Low (Codec 2 is not implemented)";
+
+/// Reject an empty allowed set before it reaches an encoder.
+///
+/// The spec's anti-goal forbids a silent fallback that reports a profile the
+/// call cannot encode. A join is refused and a call that loses its last
+/// common profile has its audio stopped rather than left on the old encoder.
+fn require_profiles(allowed: ProfileSet) -> Result<ProfileSet, &'static str> {
+    if allowed == ProfileSet::NONE {
+        Err(NO_COMMON_PROFILE)
+    } else {
+        Ok(allowed)
+    }
+}
+
 /// One running audio service and the last counters it reported.
 struct AudioCall {
     handle: AudioHandle,
@@ -205,6 +246,14 @@ struct AudioCall {
     /// one.
     generation: u64,
     last_stats: Option<VoiceAudioStats>,
+    /// The newest receive-quality samples from this call's audio service.
+    quality: Vec<PeerQuality>,
+    /// When the daemon last broadcast a quality frame for this call.
+    last_quality_sent_ms: u64,
+    /// The profile the local encoder currently targets.
+    profile: VoiceProfile,
+    /// The profiles this call may choose between.
+    allowed: ProfileSet,
 }
 
 /// One running video capture service and the source it is running.
@@ -1001,7 +1050,10 @@ fn nat_profile_dto(profile: ovvc_net::NatProfile) -> NatProfileDto {
     }
 }
 
-fn engine_config(config: &ovvc_config::Config) -> Result<EngineConfig, String> {
+fn engine_config(
+    config: &ovvc_config::Config,
+    allowed: ProfileSet,
+) -> Result<EngineConfig, String> {
     let settings = &config.audio;
     let profile = ovvc_media::VoiceProfile::from_name(&settings.profile)
         .ok_or_else(|| format!("unknown voice profile {:?}", settings.profile))?;
@@ -1018,7 +1070,8 @@ fn engine_config(config: &ovvc_config::Config) -> Result<EngineConfig, String> {
         sample_rate: settings.sample_rate,
         frame_ms: settings.frame_ms,
         channels: 1,
-        bitrate_kbps: profile.bitrate_kbps(),
+        profile_ceiling: profile,
+        allowed_profiles: allowed,
         jitter_depth: DEFAULT_JITTER_DEPTH,
         capture_pipeline: pipelines.capture,
         playback_pipeline: pipelines.playback,
@@ -1132,6 +1185,14 @@ impl Daemon {
         push_to_talk: bool,
     ) -> Result<(), String> {
         let key = (guild_id, channel_id);
+        let allowed = match require_profiles(self.call_allowed_profiles(guild_id, channel_id).await)
+        {
+            Ok(allowed) => allowed,
+            Err(message) => {
+                self.report(ErrorClass::User, Some(guild_id), "voice profile", message);
+                return Err(message.to_string());
+            }
+        };
         // Hold the audio map lock across the check, the service spawn and the
         // insert. `spawn` is synchronous, so no await happens while the lock
         // is held, and two concurrent `VoiceJoin` requests cannot both spawn a
@@ -1141,7 +1202,7 @@ impl Daemon {
             return Ok(());
         }
 
-        let mut engine = match engine_config(&self.config) {
+        let mut engine = match engine_config(&self.config, allowed) {
             Ok(engine) => engine,
             Err(message) => {
                 self.report(
@@ -1166,6 +1227,7 @@ impl Daemon {
 
         let settings = &self.config.audio;
         let backend = BackendKind::parse(&settings.backend).unwrap_or_default();
+        let starting_profile = allowed.preferred().unwrap_or(engine.profile_ceiling);
         // An explicit backend this build cannot open must fail here rather
         // than start a service that immediately exits.
         if let Err(error) = ovvc_audio::validate_backend(backend) {
@@ -1217,6 +1279,10 @@ impl Daemon {
                 thread: Some(thread),
                 generation,
                 last_stats: None,
+                quality: Vec::new(),
+                last_quality_sent_ms: 0,
+                profile: starting_profile,
+                allowed,
             },
         );
         // Release the map before waiting on the service's first report, which
@@ -2845,7 +2911,7 @@ impl Daemon {
         if rtc.contains_key(&(guild_id, channel_id)) {
             return true;
         }
-        let audio = match engine_config(&self.config) {
+        let audio = match engine_config(&self.config, ProfileSet::ALL) {
             Ok(audio) => audio,
             Err(message) => {
                 self.report(ErrorClass::User, Some(guild_id), "webrtc media", message);
@@ -2865,7 +2931,7 @@ impl Daemon {
             allow_loopback_candidates: self.config.media.allow_loopback_candidates,
             allow_lan_candidates: self.config.media.allow_lan_candidates,
             audio_frame_ms: audio.frame_ms,
-            audio_bitrate_kbps: audio.bitrate_kbps,
+            audio_bitrate_kbps: audio.profile_ceiling.bitrate_kbps(),
             negotiation_timeout_ms: 5_000,
         };
         let generation = self.rtc_generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3919,6 +3985,8 @@ impl Daemon {
             self.rtc_metrics(guild_id, channel_id).await;
         let (e2ee, epoch, e2ee_errors) =
             self.e2ee_metrics(guild_id, channel_id, call.as_ref()).await;
+        let quality = stats.quality.clone();
+        let profile = stats.profile;
         let stats = VoiceAudioStats {
             backend: stats.backend,
             captured: stats.captured,
@@ -3939,6 +4007,9 @@ impl Daemon {
             e2ee,
             epoch,
             e2ee_errors,
+            profile: stats.profile,
+            allowed_profiles: stats.allowed_profiles,
+            downlink_profile: stats.downlink_profile,
         };
         {
             let mut audio = self.audio.lock().await;
@@ -3951,6 +4022,8 @@ impl Daemon {
                 return;
             }
             call.last_stats = Some(stats.clone());
+            call.quality = quality;
+            call.profile = profile;
         }
         self.emit(DaemonEvent::VoiceAudio {
             guild_id,
@@ -4004,6 +4077,18 @@ impl Daemon {
             hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
         };
         voice_call(&snapshot, channel_id)
+    }
+
+    /// The profiles the local call may choose between right now.
+    async fn call_allowed_profiles(&self, guild_id: GuildId, channel_id: ChannelId) -> ProfileSet {
+        let ceiling =
+            VoiceProfile::from_name(&self.config.audio.profile).unwrap_or(VoiceProfile::Standard);
+        match self.call_snapshot(guild_id, channel_id).await {
+            Some(call) => {
+                allowed_profiles(call.members.iter().map(|member| member.profiles), ceiling)
+            }
+            None => allowed_profiles([ProfileSet::OPUS], ceiling),
+        }
     }
 
     /// Accept a media frame from the network and hand it to the local engine.
@@ -4113,9 +4198,22 @@ impl Daemon {
         }
         let members: HashSet<AuthorId> = call.members.iter().map(|member| member.author).collect();
         let listeners = media_peers(call, local);
+        let ceiling =
+            VoiceProfile::from_name(&self.config.audio.profile).unwrap_or(VoiceProfile::Standard);
+        let allowed = match require_profiles(allowed_profiles(
+            call.members.iter().map(|member| member.profiles),
+            ceiling,
+        )) {
+            Ok(allowed) => allowed,
+            Err(message) => {
+                self.report(ErrorClass::User, Some(guild_id), "voice profile", message);
+                self.hub_mixers().remove(&key);
+                return;
+            }
+        };
         let mut mixers = self.hub_mixers();
         if let std::collections::hash_map::Entry::Vacant(entry) = mixers.entry(key) {
-            let config = match engine_config(&self.config) {
+            let config = match engine_config(&self.config, allowed) {
                 Ok(config) => config,
                 Err(message) => {
                     self.log_only(
@@ -4148,6 +4246,14 @@ impl Daemon {
         let Some(state) = mixers.get_mut(&key) else {
             return;
         };
+        if let Err(error) = state.mixer.set_allowed_profiles(allowed, ceiling, now_ms()) {
+            self.log_only(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "hub mixer",
+                format!("could not apply the profile set: {error}"),
+            );
+        }
         for listener in &listeners {
             match state.mixer.add_listener(*listener) {
                 Ok(ListenerOutcome::Added) | Ok(ListenerOutcome::AlreadyPresent) => {
@@ -5892,6 +5998,15 @@ impl Daemon {
                 if matches!(&frame.kind, ControlKind::VoiceKey { .. }) {
                     self.handle_remote_voice_key(guild_id, &frame).await;
                 }
+                if let ControlKind::VoiceQuality {
+                    channel_id,
+                    reports,
+                    ..
+                } = &frame.kind
+                {
+                    self.handle_voice_quality(guild_id, *channel_id, frame.from, reports, now_ms())
+                        .await;
+                }
                 if frame.kind.rtc_target().is_some() {
                     self.handle_rtc_control(guild_id, &frame).await;
                 }
@@ -6012,13 +6127,20 @@ impl Daemon {
         // Sample before the heartbeat so the frame carries the current real
         // capacity rather than the last sample or the constant placeholder.
         let priority = self.sample_capacity().await;
+        let profiles: HashMap<(GuildId, ChannelId), VoiceProfile> = {
+            let audio = self.audio.lock().await;
+            audio
+                .iter()
+                .map(|(key, call)| (*key, call.profile))
+                .collect()
+        };
         let mut hub = self.control.lock().await;
         hub.set_local_priority(priority);
         // Renew the local heartbeats first: the lease and the member
         // last-seen stamps must be current before the expiry pass considers
         // dropping anything. A call with no user input then stays up
         // indefinitely.
-        match hub.heartbeat(now) {
+        match hub.heartbeat(now, &profiles) {
             Ok(outgoing) => {
                 for frame in outgoing {
                     if let Err(error) = self.client.broadcast_control(&frame) {
@@ -6045,6 +6167,123 @@ impl Daemon {
     /// The cadence the election expects heartbeats at.
     pub async fn heartbeat_interval(&self) -> std::time::Duration {
         self.control.lock().await.heartbeat_interval()
+    }
+
+    /// Broadcast each live call's newest quality sample every two seconds.
+    pub async fn voice_quality_control(&self) {
+        let now = now_ms();
+        let keys: Vec<(GuildId, ChannelId)> = self.audio.lock().await.keys().copied().collect();
+        for key in keys {
+            let reports = {
+                let mut audio = self.audio.lock().await;
+                let Some(call) = audio.get_mut(&key) else {
+                    continue;
+                };
+                if call.quality.is_empty() || now.saturating_sub(call.last_quality_sent_ms) < 2_000
+                {
+                    continue;
+                }
+                call.last_quality_sent_ms = now;
+                call.quality.clone()
+            };
+            // A star hub's own engine hears no leaf packets, because the
+            // mixer decodes them. Use the mixer's window in that case.
+            let reports = if reports.is_empty() {
+                self.hub_mixers()
+                    .get(&key)
+                    .map(|state| state.mixer.quality_reports())
+                    .unwrap_or_default()
+            } else {
+                reports
+            };
+            if reports.is_empty() {
+                continue;
+            }
+            let members = self.members(key.0);
+            let frame = {
+                let mut hub = self.control.lock().await;
+                match hub.voice_quality(key.0, key.1, &members, reports) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        self.report(
+                            ErrorClass::Operational,
+                            Some(key.0),
+                            "voice quality",
+                            format!("could not sign a quality report: {error}"),
+                        );
+                        continue;
+                    }
+                }
+            };
+            if let Some(frame) = frame
+                && let Err(error) = self.client.broadcast_control(&frame)
+            {
+                self.log_only(
+                    ErrorClass::Operational,
+                    Some(key.0),
+                    "voice quality",
+                    format!("could not send a quality report: {error}"),
+                );
+            }
+        }
+    }
+
+    /// Apply one verified quality report to the engine or the hub mixer.
+    async fn handle_voice_quality(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        reporter: AuthorId,
+        reports: &[PeerQuality],
+        now: u64,
+    ) {
+        let local = self.client.author_id();
+        let reports = local_quality_reports(local, reports);
+        if reports.is_empty() {
+            return;
+        }
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return;
+        };
+        // The control session deliberately keeps `VoiceQuality` state-free, so
+        // this is the only gate. A guild member outside the call must not be
+        // able to drive another call's encoder, and a report naming a sender
+        // outside the call is equally meaningless.
+        if !call.members.iter().any(|member| member.author == reporter) {
+            return;
+        }
+        if local_is_hub(&call, local) {
+            let mut mixers = self.hub_mixers();
+            let Some(state) = mixers.get_mut(&(guild_id, channel_id)) else {
+                return;
+            };
+            for report in &reports {
+                if let Err(error) = state.mixer.observe_listener_quality(reporter, report, now) {
+                    self.log_only(
+                        ErrorClass::Operational,
+                        Some(guild_id),
+                        "hub mixer",
+                        format!("could not apply a quality report: {error}"),
+                    );
+                }
+            }
+        } else {
+            let mut audio = self.audio.lock().await;
+            let Some(call) = audio.get_mut(&(guild_id, channel_id)) else {
+                return;
+            };
+            if let Err(error) = call.handle.send(AudioCommand::Quality {
+                reports,
+                now_ms: now,
+            }) {
+                self.log_only(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "audio service",
+                    format!("could not deliver a quality report: {error}"),
+                );
+            }
+        }
     }
 
     pub async fn expire_control(&self) {
@@ -6079,7 +6318,8 @@ impl Daemon {
                 let mut hub = self.control.lock().await;
                 hub.voice_snapshot(guild_id, channel_id, &members, now)
             };
-            let still_in_call = voice_call(&snapshot, channel_id).is_some_and(|call| {
+            let call = voice_call(&snapshot, channel_id);
+            let still_in_call = call.as_ref().is_some_and(|call| {
                 call.members
                     .iter()
                     .any(|member| member.author == local_author)
@@ -6090,6 +6330,32 @@ impl Daemon {
                 // A member lease that expired changes the call's peer set even
                 // though no control frame was produced.
                 self.reconcile_rtc(guild_id, channel_id).await;
+                if let Some(call) = call {
+                    let ceiling = VoiceProfile::from_name(&self.config.audio.profile)
+                        .unwrap_or(VoiceProfile::Standard);
+                    let allowed = match require_profiles(allowed_profiles(
+                        call.members.iter().map(|member| member.profiles),
+                        ceiling,
+                    )) {
+                        Ok(allowed) => allowed,
+                        Err(message) => {
+                            self.report(ErrorClass::User, Some(guild_id), "voice profile", message);
+                            self.stop_audio(guild_id, channel_id).await;
+                            continue;
+                        }
+                    };
+                    let mut audio = self.audio.lock().await;
+                    if let Some(state) = audio.get_mut(&(guild_id, channel_id))
+                        && allowed != state.allowed
+                    {
+                        state.allowed = allowed;
+                        let _ = state.handle.send(AudioCommand::SetProfiles {
+                            allowed,
+                            ceiling,
+                            now_ms: now,
+                        });
+                    }
+                }
             }
         }
     }
@@ -6739,6 +7005,10 @@ mod tests {
             latency_ms: 20,
             peak: 0,
             rms: 0.0,
+            profile: ovvc_media::VoiceProfile::Standard,
+            allowed_profiles: ovvc_media::ProfileSet::OPUS,
+            downlink_profile: None,
+            quality: Vec::new(),
         };
         daemon
             .handle_audio_event(AudioEventEnvelope {
@@ -7136,7 +7406,10 @@ mod tests {
             guild_id,
             SessionId::for_voice_channel(guild_id, channel_id),
             0,
-            ControlKind::VoiceHeartbeat { channel_id },
+            ControlKind::VoiceHeartbeat {
+                channel_id,
+                profile: ovvc_media::VoiceProfile::Standard,
+            },
             1,
         )
         .expect("sign a stranger frame");
@@ -7183,7 +7456,10 @@ mod tests {
             guild_id,
             SessionId::for_voice_channel(guild_id, channel_id),
             0,
-            ControlKind::VoiceHeartbeat { channel_id },
+            ControlKind::VoiceHeartbeat {
+                channel_id,
+                profile: ovvc_media::VoiceProfile::Standard,
+            },
             1,
         )
         .expect("sign a late-joiner frame");
@@ -7229,6 +7505,214 @@ mod tests {
             daemon.audio.lock().await.len(),
             1,
             "a concurrent join spawned a second audio service"
+        );
+    }
+
+    /// Wait for a stats sample from the service that reports `want`.
+    async fn wait_stats_profile(
+        events: &mut broadcast::Receiver<AudioEventEnvelope>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        want: VoiceProfile,
+        budget: std::time::Duration,
+    ) -> Option<VoiceProfile> {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(envelope))
+                    if envelope.guild_id == guild_id && envelope.channel_id == channel_id =>
+                {
+                    if let AudioEvent::Stats(stats) = envelope.event
+                        && stats.profile == want
+                    {
+                        return Some(stats.profile);
+                    }
+                }
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(_)) | Err(_) => return None,
+            }
+        }
+    }
+
+    /// Every stats profile the service reports during `budget`.
+    async fn stats_profiles_for(
+        events: &mut broadcast::Receiver<AudioEventEnvelope>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        budget: std::time::Duration,
+    ) -> Vec<VoiceProfile> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut seen = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return seen;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(envelope))
+                    if envelope.guild_id == guild_id && envelope.channel_id == channel_id =>
+                {
+                    if let AudioEvent::Stats(stats) = envelope.event {
+                        seen.push(stats.profile);
+                    }
+                }
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(_)) | Err(_) => return seen,
+            }
+        }
+    }
+
+    async fn join_test_call(daemon: &Daemon) -> (GuildId, ChannelId, AuthorId) {
+        let (guild_id, channel_id) = voice_call(daemon);
+        let local = daemon.client.author_id();
+        daemon
+            .dispatch(Op::VoiceJoin {
+                guild_id,
+                channel_id,
+                muted: false,
+                deafened: false,
+                push_to_talk: false,
+            })
+            .await
+            .expect("voice join");
+        (guild_id, channel_id, local)
+    }
+
+    fn low_loss_report(sender: AuthorId) -> PeerQuality {
+        PeerQuality {
+            sender,
+            loss_permille: 80,
+            received: 9,
+            expected: 10,
+        }
+    }
+
+    /// A ceiling that leaves no encodable tier must refuse the audio service,
+    /// not fall back to a profile the roster no longer allows.
+    #[tokio::test]
+    async fn a_call_with_no_common_profile_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = ovvc_config::Config::default();
+        config.audio.profile = "voice-minimal".to_string();
+        let daemon = test_daemon_with_config(dir.path(), config);
+        let (guild_id, channel_id) = voice_call(&daemon);
+
+        let error = daemon
+            .start_audio(guild_id, channel_id, false, false, false)
+            .await
+            .expect_err("an empty allowed set must not start audio");
+        assert!(error.contains("Codec 2"), "{error}");
+        assert!(
+            daemon.audio.lock().await.is_empty(),
+            "an empty allowed set must not leave an encoder running"
+        );
+        assert!(require_profiles(ProfileSet::OPUS).is_ok());
+        assert!(require_profiles(ProfileSet::NONE).is_err());
+    }
+
+    /// A quality report from a call member moves the local encoder; one from a
+    /// guild member outside the call is ignored. This is a single-process
+    /// daemon test that calls the verified handler directly.
+    #[tokio::test]
+    async fn a_calls_quality_report_moves_the_encoder_and_a_stranger_does_not() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id, local) = join_test_call(&daemon).await;
+        let mut events = daemon.subscribe_audio();
+        let report = low_loss_report(local);
+
+        // A guild member that never joined the call must not move it. Watch
+        // more than one stats cadence, so a missing guard would show up as a
+        // Low sample here.
+        let stranger = AuthorId([9; 32]);
+        daemon
+            .handle_voice_quality(guild_id, channel_id, stranger, &[report], 0)
+            .await;
+        daemon
+            .handle_voice_quality(guild_id, channel_id, stranger, &[report], 4_000)
+            .await;
+        let stranger_profiles = stats_profiles_for(
+            &mut events,
+            guild_id,
+            channel_id,
+            std::time::Duration::from_millis(1_500),
+        )
+        .await;
+        assert!(
+            !stranger_profiles.is_empty(),
+            "the audio service must keep sampling"
+        );
+        assert!(
+            stranger_profiles
+                .iter()
+                .all(|profile| *profile == VoiceProfile::Standard),
+            "a non-member report must not move the encoder: {stranger_profiles:?}"
+        );
+
+        // A call member with sustained high loss moves Standard to Low.
+        daemon
+            .handle_voice_quality(guild_id, channel_id, local, &[report], 0)
+            .await;
+        daemon
+            .handle_voice_quality(guild_id, channel_id, local, &[report], 4_000)
+            .await;
+        assert_eq!(
+            wait_stats_profile(
+                &mut events,
+                guild_id,
+                channel_id,
+                VoiceProfile::Low,
+                std::time::Duration::from_secs(5),
+            )
+            .await,
+            Some(VoiceProfile::Low),
+            "a member's sustained high loss must move the encoder"
+        );
+    }
+
+    /// A signed `VoiceQuality` frame from the local call member passes
+    /// signature verification and the control session, then moves the
+    /// encoder. This is a single-process daemon test, not a two-process run.
+    #[tokio::test]
+    async fn a_signed_quality_frame_moves_the_encoder() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id, local) = join_test_call(&daemon).await;
+        let mut events = daemon.subscribe_audio();
+        let identity = daemon.client.identity().clone();
+        let session = SessionId::for_voice_channel(guild_id, channel_id);
+        let report = low_loss_report(local);
+
+        let quality = ControlKind::VoiceQuality {
+            channel_id,
+            window_ms: 2_000,
+            reports: vec![report],
+        };
+        let first = ControlFrame::sign(&identity, guild_id, session, 1, quality.clone(), 900_001)
+            .expect("sign the first quality frame");
+        // The handler stamps its own arrival time, so the two observations
+        // must straddle the three second down hold in real time.
+        daemon.apply_remote_control(guild_id, first).await;
+        tokio::time::sleep(std::time::Duration::from_millis(3_200)).await;
+        let second = ControlFrame::sign(&identity, guild_id, session, 1, quality, 900_002)
+            .expect("sign the second quality frame");
+        daemon.apply_remote_control(guild_id, second).await;
+
+        assert_eq!(
+            wait_stats_profile(
+                &mut events,
+                guild_id,
+                channel_id,
+                VoiceProfile::Low,
+                std::time::Duration::from_secs(5),
+            )
+            .await,
+            Some(VoiceProfile::Low),
+            "a verified quality frame must move the encoder"
         );
     }
 
@@ -7294,7 +7778,10 @@ mod tests {
             guild_id,
             session_id,
             0,
-            ControlKind::VoiceHeartbeat { channel_id },
+            ControlKind::VoiceHeartbeat {
+                channel_id,
+                profile: ovvc_media::VoiceProfile::Standard,
+            },
             1,
         )
         .expect("sign a member frame");
@@ -7325,7 +7812,10 @@ mod tests {
             guild_id,
             session_id,
             0,
-            ControlKind::VoiceHeartbeat { channel_id },
+            ControlKind::VoiceHeartbeat {
+                channel_id,
+                profile: ovvc_media::VoiceProfile::Standard,
+            },
             2,
         )
         .expect("sign a stranger frame");
@@ -7369,7 +7859,7 @@ mod tests {
                         video: false,
                         screen_share: false,
                     },
-                    profiles: ovvc_media::ProfileSet::ALL,
+                    profiles: ovvc_media::ProfileSet::OPUS,
                 })
                 .collect(),
             topology,
@@ -7599,5 +8089,52 @@ mod tests {
             .expect("keyring")
             .install_peer(new_hub, new_epoch, new_hub_keys.public_key())
             .expect("the new hub's key installs at the new epoch");
+    }
+
+    #[test]
+    fn local_quality_reports_drop_foreign_senders() {
+        let local = AuthorId([1; 32]);
+        let reports = vec![
+            PeerQuality {
+                sender: local,
+                loss_permille: 40,
+                received: 48,
+                expected: 50,
+            },
+            PeerQuality {
+                sender: AuthorId([9; 32]),
+                loss_permille: 80,
+                received: 9,
+                expected: 10,
+            },
+        ];
+        let kept = local_quality_reports(local, &reports);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].sender, local);
+    }
+
+    #[test]
+    fn the_allowed_set_is_the_roster_intersection_with_the_ceiling() {
+        let allowed = allowed_profiles(
+            [ProfileSet::ALL, ProfileSet::from(VoiceProfile::Low)],
+            VoiceProfile::Standard,
+        );
+        assert_eq!(allowed, ProfileSet::from(VoiceProfile::Low));
+    }
+
+    #[test]
+    fn a_low_ceiling_removes_standard_from_the_allowed_set() {
+        let allowed = allowed_profiles([ProfileSet::ALL], VoiceProfile::Low);
+        assert!(!allowed.contains(VoiceProfile::Standard));
+        assert!(allowed.contains(VoiceProfile::Low));
+    }
+
+    #[test]
+    fn a_minimal_only_roster_has_no_allowed_profile() {
+        let allowed = allowed_profiles(
+            [ProfileSet::from(VoiceProfile::Minimal)],
+            VoiceProfile::Standard,
+        );
+        assert_eq!(allowed, ProfileSet::NONE);
     }
 }
