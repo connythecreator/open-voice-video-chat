@@ -18,12 +18,12 @@ refused at the boundary instead of being misread.
 | Surface | Current version | Constant |
 | --- | --- | --- |
 | Event log | 2, with version 1 readable forever | `EVENT_VERSION` |
-| Control plane | 10 | `CONTROL_VERSION` |
-| Local IPC | 10.0, flat counter 26 | `IPC_PROTOCOL`, `IPC_VERSION` |
+| Control plane | 11 | `CONTROL_VERSION` |
+| Local IPC | 11.0, flat counter 27 | `IPC_PROTOCOL`, `IPC_VERSION` |
 | Guild policy | 2 | `POLICY_VERSION` |
 | Configuration file | 2 | `CONFIG_VERSION` |
 | Media packet | 1 | `MEDIA_VERSION` |
-| Media key schedule | 1 | `MEDIA_KEY_VERSION` |
+| Media key schedule | 2 | `MEDIA_KEY_VERSION` |
 
 ## 1. Signed event log
 
@@ -158,7 +158,8 @@ ControlFrame {
 * **Kinds.** `Join`, `Leave`, `Claim`, `Heartbeat`, `State`, `Roster`,
   `Presence`, `Typing`, `Ping`, `Pong`, `VoiceJoin`, `VoiceLeave`,
   `VoiceState`, `VoiceHeartbeat`, `VoiceQuality`, `RtcOffer`, `RtcAnswer`,
-  `RtcCandidate`, `RtcBye`, `VoiceKey` and `VoiceSyncRequest`.
+  `RtcCandidate`, `RtcBye`, `VoiceKey`, `VoiceKeyCiphertext`, `VoiceKeyConfirm`
+  and `VoiceSyncRequest`.
 * **Quality reports.** `VoiceQuality` carries a window in milliseconds and a
   bounded list of per-sender loss samples, each naming a sender with
   `loss_permille`, `received` and `expected`. The receiver computes them from
@@ -171,9 +172,15 @@ ControlFrame {
   currently encoding, so a late joiner can show the call's live tier before it
   has decoded a packet. The daemon fills it from its audio map and falls back
   to the standard tier when the call has no audio service.
-* **Voice keys.** `VoiceKey` carries a member's ephemeral X25519 public key for
-  a key epoch. The frame signature binds the key to the sender's author id, and
+* **Voice keys.** `VoiceKey` carries a member's 1216-byte X-Wing encapsulation
+  key for a key epoch. The X-Wing key is X25519 plus ML-KEM-768, so the
+  classical and post-quantum halves must both be broken to recover the
+  agreement. The frame signature binds the key to the sender's author id, and
   the receiver installs the key only after verifying that signature.
+  `VoiceKeyCiphertext` carries the 1120-byte encapsulation addressed to one
+  peer, and `VoiceKeyConfirm` carries that peer's 32-byte confirmation tag.
+  Media is refused in both directions until the tag verifies, so a
+  classical-only or downgraded peer cannot fall back to an unconfirmed key.
 * **RTC signalling.** SDP offers, answers and ICE candidates travel in signed
   control frames. The daemon verifies and routes them and keeps no media state
   in the control session.
@@ -204,16 +211,18 @@ another user on the same host cannot attach.
   After the handshake the limit is `MAX_ATTACHMENT_BYTES` plus 1 MiB, because
   `PutBlob` carries a whole attachment in one frame, so neither end needs a
   chunked upload protocol.
-* **Compatibility.** `IPC_PROTOCOL` is 10.0 and the flat `IPC_VERSION` counter
-  is 26. Compatibility is decided on the major number alone, so a 10.x client
-  and a 10.y daemon keep talking when only additive frames changed. A
+* **Compatibility.** `IPC_PROTOCOL` is 11.0 and the flat `IPC_VERSION` counter
+  is 27. Compatibility is decided on the major number alone, so an 11.x client
+  and an 11.y daemon keep talking when only additive frames changed. A
   postcard-incompatible shape change bumps the major number. Version 10.0
-  added the adaptive voice-profile fields to `VoiceAudioStats`.
+  added the adaptive voice-profile fields to `VoiceAudioStats`; version 11.0
+  added `media_key_schedule` and `key_confirmed`, a postcard shape change that
+  a 10.x frontend cannot decode.
 * **Capabilities.** The registry is closed and both ends only advertise known
   names. The daemon advertises `voice`, `voice-audio`, `control`, `presence`,
-  `typing`, `dm`, `attachments`, `notifications`, `policy` and `capabilities`.
-  A frontend also advertises `theme`. An unknown client capability is rejected
-  so a new client cannot assume an old daemon understands it.
+  `typing`, `dm`, `attachments`, `notifications`, `policy`, `capabilities` and
+  `pq-hybrid`. A frontend also advertises `theme`. An unknown client capability
+  is rejected so a new client cannot assume an old daemon understands it.
 * **Runtime report.** `Op::Capabilities` returns what this build actually
   compiled and selected: audio backends, the selected backend, implemented
   codecs, media transports, feature flags and whether video is descriptor only.

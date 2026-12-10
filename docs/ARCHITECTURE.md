@@ -55,7 +55,7 @@ can each be replaced without dragging the others along.
 | --- | --- |
 | `ovvc-core` | Identity, signed event model, ids, invites, attachments, policy types, timeline and the `Storage` trait |
 | `ovvc-store` | Default storage backend: redb index plus segmented append-only event files |
-| `ovvc-crypto` | Per-call X25519 key agreement, ChaCha20-Poly1305 media sealing, key epochs and key topology |
+| `ovvc-crypto` | X-Wing hybrid key agreement (X25519 plus ML-KEM-768), explicit key confirmation, ChaCha20-Poly1305 media sealing, key epochs and key topology |
 | `ovvc-media` | Transport-free call state, topology, codec profiles, media packet, jitter buffer, level detection, loopback harness and audio pipelines |
 | `ovvc-audio` | Opus 48 kHz mono, device backends, the mesh audio engine, the star hub mixer and the call service |
 | `ovvc-rtc` | WebRTC audio/video transport and the custom sealed UDP media path (RTP, candidate exchange, punch and scan) |
@@ -196,9 +196,12 @@ channel-deletion controls, and the policy view is read-only.
 * **Display input.** Names and message bodies are sanitised before they reach a
   terminal or a log line, so control characters and bidi overrides cannot
   rewrite the screen or forge a log entry.
-* **Media.** Each call has fresh X25519 keys, each direction has its own
+* **Media.** Each call has fresh X-Wing keys, each direction has its own
   ChaCha20-Poly1305 key and counter, and the nonce is the epoch and counter
-  header. A replay window rejects duplicates and out-of-window counters.
+  header. The shared secret is bound to the call, epoch, both authors, both
+  encapsulation keys and the ciphertext, and media stays refused until the
+  peer's confirmation tag verifies. A replay window rejects duplicates and
+  out-of-window counters.
 * **Trust boundary.** `ovvc-crypto` does not verify control-frame signatures
   itself. The daemon installs a peer's media key only after the signed frame
   carrying it has been verified.
@@ -213,5 +216,7 @@ Camera capture needs the `v4l2` feature. There
 is no plugin loader or sandbox, no server-authoritative mode and no relay-only
 path, and the frontends hide those controls as well. Media keys rotate per
 epoch, not per message, so there is forward secrecy for an old epoch but no
-full ratchet. The live audio backend is PipeWire on Linux and is compiled only
-with the `pipewire` feature, while the default build uses the null backend.
+full ratchet. Media keys are hybrid, but identity and event signatures are
+still Ed25519 only. The live audio backend is PipeWire on Linux and is compiled
+only with the `pipewire` feature, while the default build uses the null
+backend.

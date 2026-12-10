@@ -10,6 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 fail=0
+skip_live_audio=${OVVC_SKIP_LIVE_AUDIO:-0}
 step() { printf '\n== %s ==\n' "$*"; }
 ok() { printf 'ok: %s\n' "$*"; }
 bad() { printf 'FAIL: %s\n' "$*" >&2; fail=1; }
@@ -101,7 +102,12 @@ else
 fi
 
 step "live daemon feature and device probe"
-if command -v pw-cli >/dev/null 2>&1; then
+if [ "$skip_live_audio" = "1" ]; then
+    # The live branch opens the capture device, so it is skipped whole when the
+    # caller is using the machine for a call. The null probe, the two-daemon
+    # tests and config validation still run above and below.
+    echo "skip: live audio"
+elif command -v pw-cli >/dev/null 2>&1; then
     # shellcheck disable=SC1091
     source scripts/audio-dev-env.sh
     if cargo build -p ovvc-daemon --features pipewire; then
