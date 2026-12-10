@@ -4871,7 +4871,13 @@ fn draw_settings_page(
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                let compact = ui.available_width() < 640.0;
+                let available = ui.available_width();
+                let compact = available < 640.0;
+                // The keyboard hint is a wide right-aligned line. At the
+                // 760x480 minimum viewport it no longer fits beside four
+                // labelled tabs and used to draw underneath them. Keep it only
+                // when there is room for both.
+                let show_hint = available >= 1000.0;
                 let tab_width = if compact {
                     ((ui.available_width() - 16.0) / tabs.len() as f32).max(38.0)
                 } else {
@@ -4910,7 +4916,7 @@ fn draw_settings_page(
                     }
                     ui.add_space(4.0);
                 }
-                if !compact {
+                if show_hint {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new("tab / shift+tab: focus  left / right: tab  esc: close")
