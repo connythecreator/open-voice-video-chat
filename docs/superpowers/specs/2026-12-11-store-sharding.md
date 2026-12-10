@@ -80,9 +80,14 @@ lives beside `GUILDS` in the meta shard.
 1. **One guild, one shard.** An event whose signed `guild_id` is `g` is only
    ever indexed in `shards/g.redb`. Import validation and recovery both reject
    a record found under another guild's log.
-2. **The logs are canonical.** Every redb shard is a derived index. Deleting
-   `index.redb`, a guild shard or a blob shard never loses a signed event; the
-   next `Store::open` rebuilds the missing index from `guilds/<hex>/events/`.
+2. **The logs are canonical, except for attachment bytes.** Every redb shard is
+   a derived index, *except* the blob shards: an event names a file by hash, so
+   `blobs/<nn>.redb` is the only copy of an attachment's bytes. Deleting
+   `index.redb` or a guild shard never loses a signed event; the next
+   `Store::open` rebuilds the missing index from `guilds/<hex>/events/`.
+   Deleting a blob shard does lose that file, so migration copies blobs out of
+   a pre-sharding index before it is set aside, and the legacy file is kept
+   until they have been verified.
 3. **Locations are guild-local.** `EventLocation` is unique only within one
    guild's segment directory, so `EVENTS_BY_ID` stores the owning guild id
    next to the location. `get_event(guild, id)` returns `None` when the
@@ -146,17 +151,23 @@ its meta `GUILDS` row in one logical append.
 The event logs are the source of truth, so migration is a rebuild, not a copy:
 
 1. On open, if `index.redb` exists and has no `FORMAT` marker, it is a
-   pre-sharding index. It is renamed to `index.legacy.redb` and a fresh meta
-   shard is created.
+   pre-sharding index. Every row of its `BLOBS` table is copied into the blob
+   shard its hash selects. Only after that succeeds is it renamed to
+   `index.legacy.redb` and a fresh meta shard created. A previous
+   `index.legacy.redb` is migrated the same way before it is replaced, so an
+   interrupted upgrade cannot destroy the only copy of an attachment.
 2. `recover` scans every `guilds/<hex>/events/` log and re-indexes each event
    into its guild shard and the new meta directory.
 3. The old index is left in place for inspection; nothing reads it again. It
-   can be deleted once the rebuild has been verified.
+   can be deleted once the rebuilt guild shards and the copied attachments have
+   been verified.
 
-Because the logs are canonical this is lossless. A caller that opens a
-pre-sharding store pays one full re-index on the first open after the upgrade;
-later opens are incremental. There is no online migration and no mixed-mode
-reader: a store is either a legacy single file or the sharded layout.
+Because the logs are canonical this is lossless for events. Attachment bytes
+are not in the logs, which is why step 1 copies them and why the legacy file
+must be kept until step 3's verification. A caller that opens a pre-sharding
+store pays one full re-index on the first open after the upgrade; later opens
+are incremental. There is no online migration and no mixed-mode reader: a store
+is either a legacy single file or the sharded layout.
 
 ## What is sharded in this pass
 

@@ -11,7 +11,7 @@ use crate::fsutil::create_dir_private;
 /// The header that names a segment file. Part of the on-disk contract, so it
 /// is exported for compatibility tests as well as the append path.
 pub const SEGMENT_MAGIC: &[u8; 8] = b"OVVCSG01";
-const SEGMENT_HEADER_LEN: u64 = 8;
+pub(crate) const SEGMENT_HEADER_LEN: u64 = 8;
 const MAX_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 /// Largest record the scanner will allocate for. A `u32` length prefix on a
 /// sparse file could otherwise claim up to 4 GiB and turn recovery into an
@@ -135,13 +135,27 @@ pub struct AppendLog {
 
 impl AppendLog {
     pub fn open(guild_dir: &Path) -> Result<Self> {
+        Self::open_from(guild_dir, None)
+    }
+
+    /// Open the log for appending, repairing the torn tail of the last segment.
+    ///
+    /// `known_good = Some((segment, offset))` says a recovery cursor has
+    /// already validated everything up to `offset` in `segment`, so tail repair
+    /// starts there instead of re-reading the whole segment. When the cursor
+    /// names an older segment it is ignored: the tail to repair is always in
+    /// the newest one.
+    pub fn open_from(guild_dir: &Path, known_good: Option<(u32, u64)>) -> Result<Self> {
         let events_dir = guild_dir.join("events");
         create_dir_private(&events_dir)?;
 
         let segments = list_segments(&events_dir)?;
         let segment = segments.last().map(|(id, _)| *id).unwrap_or(1);
+        let resume = known_good
+            .filter(|(known_segment, offset)| *known_segment == segment && *offset >= SEGMENT_HEADER_LEN)
+            .map(|(_, offset)| offset);
 
-        let mut file = open_segment(&events_dir, segment)?;
+        let mut file = open_segment(&events_dir, segment, resume)?;
         let offset = file.metadata()?.len();
         file.seek(SeekFrom::End(0))?;
 
@@ -213,7 +227,7 @@ impl AppendLog {
                 path: self.events_dir.clone(),
                 reason: "segment id exhausted".to_string(),
             })?;
-        let mut file = open_segment(&self.events_dir, segment)?;
+        let mut file = open_segment(&self.events_dir, segment, None)?;
         let offset = file.metadata()?.len();
         file.seek(SeekFrom::End(0))?;
         self.segment = segment;
@@ -269,28 +283,69 @@ pub fn read_event(guild_dir: &Path, location: EventLocation) -> Result<SignedEve
     SignedEvent::from_bytes(&payload).map_err(Into::into)
 }
 
-/// Stream every record in a guild's segment logs to `on_event`.
+/// Drain a guild's whole segment log into `on_event`.
 ///
-/// Each record is decoded, handed to the callback, and dropped before the next
-/// one is read, so recovery memory does not grow with a guild's history. The
-/// callback may abort recovery by returning an error.
+/// Only the tests use the unbounded entry point; recovery always calls
+/// [`scan_guild_from`] with its durable cursor.
+#[cfg(test)]
+pub fn scan_guild_streaming<F>(guild_dir: &Path, verify: bool, on_event: F) -> Result<()>
+where
+    F: FnMut(EventLocation, SignedEvent) -> Result<()>,
+{
+    scan_guild_from(guild_dir, verify, None, on_event).map(|_| ())
+}
+
+/// Where a scan stopped, plus the shape of the sealed prefix it passed.
 ///
-/// `verify` controls whether signatures are checked while scanning. Recovery
-/// uses `false`: the log is structural data, and every event is verified when
-/// it is written to the log (local append or verified import) and again when it
-/// is read back. Re-verifying a long history on every open costs seconds.
-pub fn scan_guild_streaming<F>(guild_dir: &Path, verify: bool, mut on_event: F) -> Result<()>
+/// Recovery persists this after a guild's log has been indexed. The next open
+/// can resume from `(segment, next_offset)` instead of re-reading the whole
+/// history, as long as every sealed segment still has the byte length recorded
+/// here and the resume segment has not shrunk below the cursor.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScanPosition {
+    /// Segment the scan stopped in. `0` means no segment was scanned.
+    pub segment: u32,
+    /// Offset just past the last fully decoded record in that segment.
+    pub next_offset: u64,
+    /// `(segment, byte length)` of every segment before `segment`.
+    pub sealed: Vec<(u32, u64)>,
+}
+
+/// Stream records from `start` in a guild's segment logs to `on_event`.
+///
+/// `start = Some((segment, offset))` skips earlier segments and begins inside
+/// `segment` at `offset`, which must be a record boundary produced by an
+/// earlier scan. Every record before the start position is assumed to have
+/// been handled already; the returned [`ScanPosition`] names the new end.
+pub fn scan_guild_from<F>(
+    guild_dir: &Path,
+    verify: bool,
+    start: Option<(u32, u64)>,
+    mut on_event: F,
+) -> Result<ScanPosition>
 where
     F: FnMut(EventLocation, SignedEvent) -> Result<()>,
 {
     let events_dir = guild_dir.join("events");
     if !events_dir.exists() {
-        return Ok(());
+        return Ok(ScanPosition {
+            segment: 0,
+            next_offset: 0,
+            sealed: Vec::new(),
+        });
     }
 
     let segments = list_segments(&events_dir)?;
+    let mut last: Option<(u32, u64)> = None;
     for (index, (segment, path)) in segments.iter().enumerate() {
-        let scan = scan_segment(path, *segment, verify, &mut on_event)?;
+        let resume_at = match start {
+            Some((start_segment, start_offset)) if *segment == start_segment => Some(start_offset),
+            // Everything before the resume point was handled by the scan that
+            // wrote the cursor.
+            Some((start_segment, _)) if *segment < start_segment => continue,
+            _ => None,
+        };
+        let scan = scan_segment(path, *segment, verify, resume_at, &mut on_event)?;
         if scan.torn && index + 1 != segments.len() {
             // Only the segment being appended to can have a torn tail.
             return Err(CoreError::CorruptLog {
@@ -299,8 +354,81 @@ where
             }
             .into());
         }
+        last = Some((*segment, scan.valid_end));
     }
-    Ok(())
+
+    let (segment, next_offset) = last.unwrap_or((0, 0));
+    let mut sealed = Vec::new();
+    for (id, path) in &segments {
+        if *id >= segment {
+            break;
+        }
+        sealed.push((*id, fs::metadata(path)?.len()));
+    }
+    Ok(ScanPosition {
+        segment,
+        next_offset,
+        sealed,
+    })
+}
+
+/// Whether a stored [`ScanPosition`] still describes this guild's log.
+///
+/// The cursor is only reusable when every sealed segment it covered is still
+/// the same length and the resume segment has not been truncated below it. A
+/// shortened log means records below the cursor are gone, so the caller must
+/// rescan from the start; a longer log is ordinary appends and resumes fine.
+pub fn scan_resume_matches(guild_dir: &Path, position: &ScanPosition) -> Result<bool> {
+    if position.segment == 0 || position.next_offset < SEGMENT_HEADER_LEN {
+        return Ok(false);
+    }
+    let events_dir = guild_dir.join("events");
+    for (segment, len) in &position.sealed {
+        let path = segment_path(&events_dir, *segment);
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.len() == *len => {}
+            _ => return Ok(false),
+        }
+    }
+    let resume = segment_path(&events_dir, position.segment);
+    match fs::metadata(&resume) {
+        Ok(metadata) if metadata.len() >= position.next_offset => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+/// Whether the log still holds a record at `location`.
+///
+/// Recovery uses this to drop index rows whose record is gone (a torn tail that
+/// was truncated, a segment file removed). It reads only the record header, so
+/// validating a large index costs one small read per row and no memory. A row
+/// that points at a different record is caught when it is read back, which
+/// re-verifies the event id.
+pub fn record_exists(guild_dir: &Path, location: EventLocation) -> Result<bool> {
+    if location.offset < 4 || u64::from(location.len) > MAX_RECORD_BYTES {
+        return Ok(false);
+    }
+    let path = segment_path(&guild_dir.join("events"), location.segment);
+    let mut file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let len = file.metadata()?.len();
+    let header_offset = location.offset - 4;
+    let end = header_offset
+        .saturating_add(4)
+        .saturating_add(u64::from(location.len));
+    if end > len {
+        return Ok(false);
+    }
+    let mut len_bytes = [0u8; 4];
+    file.seek(SeekFrom::Start(header_offset))?;
+    if file.read_exact(&mut len_bytes).is_err() {
+        return Ok(false);
+    }
+    let header = RecordHeader::decode(u32::from_le_bytes(len_bytes));
+    Ok(header.len == location.len)
 }
 
 struct SegmentScan {
@@ -310,7 +438,13 @@ struct SegmentScan {
     torn: bool,
 }
 
-fn scan_segment<F>(path: &Path, segment: u32, verify: bool, on_event: &mut F) -> Result<SegmentScan>
+fn scan_segment<F>(
+    path: &Path,
+    segment: u32,
+    verify: bool,
+    start: Option<u64>,
+    on_event: &mut F,
+) -> Result<SegmentScan>
 where
     F: FnMut(EventLocation, SignedEvent) -> Result<()>,
 {
@@ -342,9 +476,19 @@ where
         .into());
     }
 
-    let mut pos = SEGMENT_HEADER_LEN;
-    let mut valid_end = SEGMENT_HEADER_LEN;
+    // A resumed scan starts at a record boundary the previous scan recorded;
+    // an offset past the end means the log shrank under the cursor.
+    let start = start.unwrap_or(SEGMENT_HEADER_LEN).max(SEGMENT_HEADER_LEN);
+    if start > file_len {
+        return Ok(SegmentScan {
+            valid_end: start,
+            torn: true,
+        });
+    }
+    let mut pos = start;
+    let mut valid_end = start;
     let mut torn = false;
+    reader.seek(SeekFrom::Start(start))?;
 
     while pos < file_len {
         if pos + 4 > file_len {
@@ -451,7 +595,7 @@ where
     Ok(SegmentScan { valid_end, torn })
 }
 
-fn repair_last_segment(path: &Path, segment: u32) -> Result<()> {
+fn repair_last_segment(path: &Path, segment: u32, known_good: Option<u64>) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() {
         return Err(CoreError::CorruptLog {
@@ -469,8 +613,12 @@ fn repair_last_segment(path: &Path, segment: u32) -> Result<()> {
     }
 
     // Keep only the last decoded event; the scan itself is streaming.
+    // Start at the last position recovery already validated, when it names
+    // this segment: the bytes before it are known good, so only the tail can
+    // be torn and only the tail needs reading.
+    let start = known_good.filter(|offset| *offset <= len);
     let mut last: Option<(EventLocation, SignedEvent)> = None;
-    let mut scan = scan_segment(path, segment, false, &mut |location, event| {
+    let mut scan = scan_segment(path, segment, false, start, &mut |location, event| {
         last = Some((location, event));
         Ok(())
     })?;
@@ -499,7 +647,7 @@ fn repair_last_segment(path: &Path, segment: u32) -> Result<()> {
 /// crash-torn tail first. Only regular files are accepted: following a symlink
 /// here would let a modified data directory truncate or overwrite a file
 /// outside the store.
-fn open_segment(events_dir: &Path, segment: u32) -> Result<File> {
+fn open_segment(events_dir: &Path, segment: u32, known_good: Option<u64>) -> Result<File> {
     let path = segment_path(events_dir, segment);
     match fs::symlink_metadata(&path) {
         Ok(metadata) => {
@@ -514,7 +662,7 @@ fn open_segment(events_dir: &Path, segment: u32) -> Result<File> {
             // the last segment. Left alone it becomes a permanent hole: every
             // open stops scanning there, and the next append writes *after*
             // the garbage. Truncate back to the last fully valid record.
-            repair_last_segment(&path, segment)?;
+            repair_last_segment(&path, segment, known_good)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => create_segment(&path)?,
         Err(error) => return Err(error.into()),

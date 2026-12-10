@@ -22,8 +22,8 @@ use crate::attachment::{Attachment, AttachmentId};
 use crate::error::{CoreError, Result};
 use crate::identity::Identity;
 use crate::model::{
-    AuthorId, ChannelId, ChannelMeta, EventId, GuildId, GuildMeta, MemberInfo, SearchHit,
-    SignedEvent,
+    AuthorId, ChannelId, ChannelMeta, EventId, GuildId, GuildMeta, MemberInfo, PrevConflict,
+    RosterAdoption, SearchHit, SignedEvent,
 };
 use crate::timeline::{TimelineEntry, timeline};
 
@@ -554,6 +554,62 @@ pub trait Storage: Send {
     fn has_departed(&self, guild_id: GuildId, author: AuthorId) -> Result<bool> {
         let _ = (guild_id, author);
         Ok(false)
+    }
+
+    /// Whether `author` was on the guild's roster at `position`.
+    ///
+    /// `position` names an event in the guild's `(lamport, event_id)` order and
+    /// the answer is the roster strictly *before* it: the event at that
+    /// position has not been applied yet. A position therefore distinguishes
+    /// events that share a Lamport value, which a bare Lamport cannot. An
+    /// event at the author's own `MemberJoined` position reports `false`; the
+    /// next event reports `true`.
+    ///
+    /// Admission uses this instead of the current roster so a sync page that
+    /// splits between a join and a message cannot refuse the message. A
+    /// backend that cannot answer refuses the question rather than guessing.
+    fn author_was_member_at(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        position: SyncCursor,
+    ) -> Result<bool> {
+        let _ = (guild_id, author, position);
+        Err(CoreError::Backend(
+            "this storage backend cannot answer roster history".to_string(),
+        ))
+    }
+
+    /// The roster marker a guild adopted when it moved to proof-backed
+    /// admission, if one was recorded.
+    ///
+    /// Backends that do not model admission return `None`.
+    fn roster_adoption(&self, guild_id: GuildId) -> Result<Option<RosterAdoption>> {
+        let _ = guild_id;
+        Ok(None)
+    }
+
+    /// Adopt the current roster as the admitted set.
+    ///
+    /// Only the guild's founder may record the marker. It is a signed event, so
+    /// peers converge on the same admitted set; appending it twice is
+    /// idempotent and yields `None` the second time. The store records it but
+    /// does not enforce admission yet.
+    fn adopt_roster(&mut self, guild_id: GuildId, identity: &Identity) -> Result<Option<SignedEvent>> {
+        let _ = (guild_id, identity);
+        Ok(None)
+    }
+
+    /// The last `prev`-link conflict the store refused to import from `author`.
+    ///
+    /// `None` means no equivocation has been observed for that author.
+    fn author_prev_conflict(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+    ) -> Result<Option<PrevConflict>> {
+        let _ = (guild_id, author);
+        Ok(None)
     }
 
     /// Record `identity`'s display name in a guild.

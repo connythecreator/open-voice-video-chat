@@ -13,6 +13,16 @@ pub const EVENT_VERSION: u8 = 2;
 /// readable and verifiable forever; only new writes use [`EVENT_VERSION`].
 pub const LEGACY_EVENT_VERSION: u8 = 1;
 
+/// Reserved version-2 kind tag for the `RosterAdopted` marker.
+///
+/// The marker freezes the roster a guild had when it upgraded to proof-backed
+/// admission, so members who joined under the old model stay admitted. The
+/// store writes it as [`EventKind::Unknown`] today: a peer that predates the
+/// marker stores and forwards it without applying it, which is exactly the
+/// compatibility rule every newer kind follows. A later release claims this
+/// tag for a real variant; until then the tag number belongs to no other kind.
+pub const ROSTER_ADOPTED_KIND_TAG: u32 = 20;
+
 /// Whether this binary can decode and verify events of `version`.
 ///
 /// Version 1 stores its `EventKind` as a positional postcard enum, so a kind
@@ -890,6 +900,43 @@ pub struct MemberInfo {
     pub author: AuthorId,
     pub display_name: String,
     pub joined_at: u64,
+}
+
+/// Evidence that an author signed two events that cannot both extend the same
+/// chain in one guild.
+///
+/// The store keeps one head per author per guild. An imported event whose
+/// `prev` is not that head is refused, and the refusal is recorded here so
+/// equivocation (two histories that fork at one sequence) is visible instead of
+/// silently resolving to whichever event arrived first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrevConflict {
+    pub guild_id: GuildId,
+    pub author: AuthorId,
+    /// The head the rejected event had to name, `None` for an author's first.
+    pub expected: Option<EventId>,
+    /// The predecessor the rejected event actually named.
+    pub prev: Option<EventId>,
+    /// The rejected event itself.
+    pub event_id: EventId,
+    pub seq: u64,
+    pub lamport: u64,
+    /// How many conflicting events this author has presented.
+    pub count: u32,
+}
+
+/// The roster a guild fixed when it adopted proof-backed admission.
+///
+/// Written by a founder-signed marker event, so every peer converges on the
+/// same admitted set. It is a record of intent, not an admission decision: the
+/// store does not refuse events for non-members yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterAdoption {
+    pub guild_id: GuildId,
+    pub founder: AuthorId,
+    pub members: Vec<AuthorId>,
+    pub lamport: u64,
+    pub event_id: EventId,
 }
 
 /// A member's profile resolved against their guild roster and event log.

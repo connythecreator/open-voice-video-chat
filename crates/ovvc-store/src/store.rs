@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,18 +20,22 @@ use ovvc_core::model::{
     AuthorId, AuthorState, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView,
     EVENT_VERSION, EventBody, EventId, EventKind, GuildClock, GuildId, GuildMeta, MAX_EMOJI_BYTES,
     MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
-    MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, SignedEvent, direct_guild_id, now_unix,
-    supported_event_version,
+    MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, PrevConflict, ROSTER_ADOPTED_KIND_TAG,
+    RosterAdoption, SignedEvent, direct_guild_id, now_unix, supported_event_version,
 };
 use ovvc_core::timeline::{TimelineEntry, timeline};
 use ovvc_core::{CreatedGuild, EventPage, Storage, SyncCursor};
 
 use crate::error::Result;
 use crate::fsutil::create_dir_private;
-use crate::log::{AppendLog, EventLocation, read_event, scan_guild_streaming};
+use crate::log::{
+    AppendLog, EventLocation, SEGMENT_HEADER_LEN, ScanPosition, read_event, record_exists,
+    scan_guild_from, scan_resume_matches,
+};
 use crate::shard::{
-    AUTHOR_STATE, BLOBS, CATEGORIES, CHANNEL_LAYOUT, CHANNELS, EVENTS_BY_CHANNEL, EVENTS_BY_GUILD,
-    EVENTS_BY_ID, EventRef, GUILD_CLOCK, GUILDS, MEMBERS, META_SOURCE, READ_STATE, ShardRouter,
+    AUTHOR_CONFLICT, AUTHOR_STATE, BLOBS, CATEGORIES, CHANNEL_LAYOUT, CHANNELS, EVENTS_BY_CHANNEL,
+    EVENTS_BY_GUILD, EVENTS_BY_ID, EventRef, GUILD_CLOCK, GUILDS, MEMBERS, MEMBER_HISTORY,
+    META_SOURCE, READ_STATE, RECOVERY_STATE, ROSTER_ADOPTION, ShardRouter,
 };
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -264,6 +268,27 @@ const MAX_LAMPORT_JUMP: u64 = 1_000_000;
 /// disagree between machines; a day is well beyond any plausible skew.
 const MAX_FUTURE_SKEW_SECS: u64 = 86_400;
 
+/// How many events one author may add to one commune's log.
+///
+/// Every event is replicated to every member, so an author who can append
+/// without bound is a permanent log-growth attack. The cap is per author and
+/// per guild, generous for a person (200,000 events) and finite for a peer.
+/// It is checked on import only, so a locally active author is never locked
+/// out mid-session, and it does not depend on the roster: membership is the
+/// membership-auth lane's decision.
+const MAX_EVENTS_PER_AUTHOR: u64 = 200_000;
+
+/// Stable prefix of the error used when an author has used up their budget.
+/// Callers and telemetry match on this string, so the wording is frozen.
+const AUTHOR_BUDGET_ERROR: &str = "author log budget exhausted";
+
+/// How many events recovery indexes in one guild transaction pair.
+///
+/// The commit is fsynced, so one commit per event makes a large upgrade look
+/// hung. Batching keeps memory bounded and still lets a validation rule see
+/// everything the previous batch committed.
+const RECOVERY_BATCH_EVENTS: usize = 5_000;
+
 /// One channel's sidebar placement.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct ChannelLayout {
@@ -352,7 +377,11 @@ impl Store {
     ) -> Result<CreatedGuild> {
         let name = validate_name(name, "commune name")?;
         let display_name = validate_name(display_name, "display name")?;
-        if self.get_guild_inner(guild_id)?.is_some() || self.shards.guild_shard_exists(guild_id) {
+        // The guild row is the authority, not the shard file: reads create the
+        // shard on demand, so an empty shard says nothing about whether the
+        // commune exists. Recovery rebuilds the row from the log, so a guild
+        // with history always has one.
+        if self.get_guild_inner(guild_id)?.is_some() {
             return Err(
                 CoreError::InvalidInput(format!("commune {guild_id} already exists")).into(),
             );
@@ -869,8 +898,120 @@ impl Store {
         // Ed25519 verification. An oversized body must be rejected without
         // first hashing and verifying it.
         self.validate_import(&event)?;
-        event.verify()?;
+        let event_id = event.verify()?;
+        // A retried or replayed event is already stored; it must be reported
+        // as a duplicate rather than judged against the author's chain, which
+        // has moved on since it was written.
+        if self.has_event_inner(event_id)? {
+            return Ok(false);
+        }
+        // Only events that are new *and* authentic are judged for equivocation
+        // and budget, so an unsigned stranger cannot grow either record.
+        self.link_author_history(&event)?;
+        self.check_author_budget(&event)?;
         self.append_signed_event(event)
+    }
+
+    /// Refuse an import once its author has used up the commune's log budget.
+    ///
+    /// `AUTHOR_STATE.next_seq` is the number of events the author has in this
+    /// guild (the chain is linked, so sequences are dense). It is derived from
+    /// the index and idempotent under replay, so no separate counter has to be
+    /// stored or rebuilt. Local appends are not checked: the cap exists to
+    /// bound what a remote peer can replicate, not to lock out the user.
+    fn check_author_budget(&self, event: &SignedEvent) -> Result<()> {
+        let body = &event.body;
+        let state = self.read_author_state(body.guild_id, body.author)?;
+        if state.next_seq >= MAX_EVENTS_PER_AUTHOR {
+            return Err(CoreError::InvalidInput(format!(
+                "{AUTHOR_BUDGET_ERROR}: {} has {MAX_EVENTS_PER_AUTHOR} events in commune {}",
+                body.author, body.guild_id
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Refuse an event that does not extend its author's own chain.
+    ///
+    /// Every author has one head per guild, kept in `AUTHOR_STATE`. An event
+    /// whose `prev` is not that head would fork the author's history: it is
+    /// either a second event at an already-used sequence (equivocation) or a
+    /// gap the peer cannot explain. Either way it is refused, and the refusal
+    /// is recorded so two conflicting histories are visible instead of the
+    /// first-arrived one silently winning. Records that were already in the log
+    /// before this rule existed are not re-judged: recovery indexes them as it
+    /// always did, and only new imports are refused.
+    fn link_author_history(&self, event: &SignedEvent) -> Result<()> {
+        let body = &event.body;
+        let state = self.read_author_state(body.guild_id, body.author)?;
+        if body.prev == state.prev {
+            return Ok(());
+        }
+
+        let expected = state.prev;
+        let event_id = event.id()?;
+        // Best effort: a store that cannot persist the evidence should still
+        // refuse the event, so the write failure is reported on stderr rather
+        // than replacing the admission decision.
+        if let Err(error) =
+            self.record_prev_conflict(body.guild_id, body.author, expected, event_id, body)
+        {
+            eprintln!(
+                "ovvc-store: could not record the prev conflict for author {} in commune {}: {error}",
+                body.author, body.guild_id
+            );
+        }
+        Err(CoreError::InvalidInput(format!(
+            "event {} does not extend author {}'s history in commune {}: expected predecessor {}, got {}",
+            event_id,
+            body.author,
+            body.guild_id,
+            describe_event_id(expected),
+            describe_event_id(body.prev)
+        ))
+        .into())
+    }
+
+    /// Persist the last refused `prev` link for one author.
+    ///
+    /// One row per author keeps the record bounded no matter how many bad
+    /// events a hostile peer sends; `count` preserves how often it happened.
+    fn record_prev_conflict(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        expected: Option<EventId>,
+        event_id: EventId,
+        body: &EventBody,
+    ) -> Result<()> {
+        let db = self.guild_db(guild_id)?;
+        let key = author_key(guild_id, author);
+        let txn = db.begin_write()?;
+        let count = {
+            let table = txn.open_table(AUTHOR_CONFLICT)?;
+            match table.get(key.as_slice())? {
+                Some(value) => postcard::from_bytes::<PrevConflict>(value.value())?.count,
+                None => 0,
+            }
+        };
+        let conflict = PrevConflict {
+            guild_id,
+            author,
+            expected,
+            prev: body.prev,
+            event_id,
+            seq: body.seq,
+            lamport: body.lamport,
+            count: count.saturating_add(1),
+        };
+        {
+            let mut table = txn.open_table(AUTHOR_CONFLICT)?;
+            let value = postcard::to_allocvec(&conflict)?;
+            table.insert(key.as_slice(), value.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// Everything a peer-supplied event must satisfy before it is allowed into
@@ -1282,8 +1423,45 @@ impl Store {
                 // is that a named channel must exist, so it cannot be indexed
                 // into another guild's stream. It is stored and shown to
                 // nobody until a binary that knows the tag applies it.
-                if guild.is_none() {
+                let Some(guild) = guild else {
                     return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                };
+                if let EventKind::Unknown { tag, payload } = &body.kind {
+                    // A known kind is held to its own field limits. An unknown
+                    // one would otherwise be bounded only by the 1 MiB record
+                    // cap, so a single peer could replicate far more log per
+                    // event than any real message carries.
+                    if payload.len() > MAX_MESSAGE_BYTES {
+                        return Err(CoreError::InvalidInput(format!(
+                            "unknown event payload exceeds {MAX_MESSAGE_BYTES} bytes"
+                        ))
+                        .into());
+                    }
+                    if *tag == ROSTER_ADOPTED_KIND_TAG {
+                        // The roster marker is a founder-only statement that
+                        // the admitted set changes. It carries no channel, and
+                        // its payload must be a bounded member list.
+                        if body.channel_id.is_some() {
+                            return Err(CoreError::InvalidInput(
+                                "roster adoption carries a channel".to_string(),
+                            )
+                            .into());
+                        }
+                        if guild.founder != body.author {
+                            return Err(CoreError::InvalidInput(format!(
+                                "only the founder of commune {} may adopt its roster",
+                                body.guild_id
+                            ))
+                            .into());
+                        }
+                        if roster_adoption_from(body, event.id()?, payload)?.is_none() {
+                            return Err(CoreError::InvalidInput(
+                                "roster adoption marker is malformed".to_string(),
+                            )
+                            .into());
+                        }
+                        return Ok(());
+                    }
                 }
                 if let Some(channel_id) = body.channel_id {
                     self.validate_channel(body.guild_id, channel_id)?;
@@ -1461,6 +1639,105 @@ impl Store {
             return Ok(false);
         };
         Ok(postcard::from_bytes::<EventSource>(value.value())?.removed)
+    }
+
+    /// Whether `author` was on the roster strictly before `position`.
+    ///
+    /// Membership is a timeline, so this is the last join/leave entry below the
+    /// position, not the current roster row: a member who left and rejoined is
+    /// correctly reported as absent in the gap, and a rejoiner's first events
+    /// are not refused just because the current row happens to be newer. The
+    /// event id in the position breaks Lamport ties, so two events at the same
+    /// Lamport can have different answers.
+    fn author_was_member_at_inner(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        position: SyncCursor,
+    ) -> Result<bool> {
+        let Some(event_id) = position.event_id else {
+            return Ok(false);
+        };
+        if position.lamport == 0 {
+            return Ok(false);
+        }
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(MEMBER_HISTORY)?;
+        let prefix = author_key(guild_id, author);
+        let mut end = prefix.clone();
+        end.extend_from_slice(&position.lamport.to_be_bytes());
+        end.extend_from_slice(event_id.as_bytes());
+        let mut entries = table.range::<&[u8]>(prefix.as_slice()..end.as_slice())?.rev();
+        let Some(item) = entries.next() else {
+            return Ok(false);
+        };
+        let (_, value) = item?;
+        Ok(value.value().first() == Some(&0))
+    }
+
+    fn roster_adoption_inner(&self, guild_id: GuildId) -> Result<Option<RosterAdoption>> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(ROSTER_ADOPTION)?;
+        let Some(value) = table.get(guild_id.as_bytes().as_slice())? else {
+            return Ok(None);
+        };
+        Ok(Some(postcard::from_bytes(value.value())?))
+    }
+
+    /// Freeze the current roster as the admitted set with a founder-signed
+    /// marker. The store records the marker; it does not enforce admission.
+    fn adopt_roster_inner(
+        &mut self,
+        guild_id: GuildId,
+        identity: &Identity,
+    ) -> Result<Option<SignedEvent>> {
+        let guild = self
+            .get_guild_inner(guild_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("commune {guild_id}")))?;
+        let author = identity.author_id();
+        if guild.founder != author {
+            return Err(CoreError::InvalidInput(format!(
+                "only the founder of commune {guild_id} may adopt its roster"
+            ))
+            .into());
+        }
+        let members: Vec<AuthorId> = self
+            .list_members_inner(guild_id)?
+            .into_iter()
+            .map(|member| member.author)
+            .collect();
+        if let Some(existing) = self.roster_adoption_inner(guild_id)?
+            && existing.members == members
+        {
+            return Ok(None);
+        }
+        let payload = postcard::to_allocvec(&members)?;
+        let event = self.append_new_event(
+            guild_id,
+            None,
+            EventKind::Unknown {
+                tag: ROSTER_ADOPTED_KIND_TAG,
+                payload,
+            },
+            identity,
+        )?;
+        Ok(Some(event))
+    }
+
+    fn author_prev_conflict_inner(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+    ) -> Result<Option<PrevConflict>> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(AUTHOR_CONFLICT)?;
+        let Some(value) = table.get(author_key(guild_id, author).as_slice())? else {
+            return Ok(None);
+        };
+        Ok(Some(postcard::from_bytes(value.value())?))
     }
 
     fn set_display_name_inner(
@@ -1843,26 +2120,32 @@ impl Store {
         let txn = db.begin_read()?;
         let table = txn.open_table(EVENTS_BY_CHANNEL)?;
         let prefix = channel_prefix(guild_id, channel_id);
-        // Keep only the last `limit` locations instead of collecting the whole
-        // channel and then discarding all but that many. Iterating the index is
-        // still O(channel length), but the expensive part — reading and
-        // verifying every event — is bounded by `limit`.
-        let mut tail = VecDeque::with_capacity(limit);
-        for item in table.iter()? {
+        // Walk the newest rows first and stop at `limit`. A channel can hold
+        // millions of events, and only the last `limit` are wanted, so parsing
+        // the whole index under the store mutex buys nothing.
+        let mut end = prefix.clone();
+        end.extend_from_slice(&[0xff; 41]);
+        let mut locations = Vec::with_capacity(limit);
+        for item in table
+            .range::<&[u8]>(prefix.as_slice()..end.as_slice())?
+            .rev()
+        {
             let (key, value) = item?;
             if !key.value().starts_with(&prefix) {
                 continue;
             }
-            if tail.len() == limit {
-                tail.pop_front();
+            locations.push(EventLocation::from_bytes(value.value())?);
+            if locations.len() == limit {
+                break;
             }
-            tail.push_back(EventLocation::from_bytes(value.value())?);
         }
         drop(table);
         drop(txn);
 
-        let mut events = Vec::with_capacity(tail.len());
-        for location in tail {
+        // The scan ran newest first; callers render a page oldest first.
+        locations.reverse();
+        let mut events = Vec::with_capacity(locations.len());
+        for location in locations {
             let event = read_event(&self.guild_dir(guild_id), location)?;
             event.verify()?;
             events.push(event);
@@ -2056,9 +2339,11 @@ impl Store {
     /// The payload is already durable in the segment log by the time this
     /// runs. If the index transaction fails, the record would otherwise stay
     /// invisible until the next open, and a retry could append it again and
-    /// sign a second event at the same `(seq, lamport, prev)`. Recover straight
-    /// away so the event is visible and the author and guild clocks advance
-    /// before the call returns.
+    /// sign a second event at the same `(seq, lamport, prev)`. Recover only
+    /// the affected guild straight away: that reopens and repairs its log (so
+    /// a cached append handle cannot keep writing past a truncated tail) and
+    /// re-indexes from its durable cursor, which is the single event that
+    /// failed rather than a whole-store rebuild.
     fn commit_event_indexes(
         &mut self,
         event_id: EventId,
@@ -2068,7 +2353,9 @@ impl Store {
         match self.try_commit_event_indexes(event_id, location, event) {
             Ok(()) => Ok(()),
             Err(error) => {
-                self.recover()?;
+                let guild_id = event.body.guild_id;
+                let path = self.guild_dir(guild_id);
+                self.recover_guild(guild_id, &path, false)?;
                 if self.has_event_inner(event_id)? {
                     Ok(())
                 } else {
@@ -2087,7 +2374,7 @@ impl Store {
         let guild_id = event.body.guild_id;
         let guild_db = self.guild_db(guild_id)?;
         let guild_txn = guild_db.begin_write()?;
-        insert_guild_event_indexes(&guild_txn, event_id, location, event)?;
+        insert_guild_event_indexes(&guild_txn, event_id, location, event, true)?;
         let meta_txn = self.shards.meta().begin_write()?;
         insert_meta_event_indexes(&meta_txn, event_id, guild_id, location, event)?;
 
@@ -2130,8 +2417,6 @@ impl Store {
     }
 
     fn recover(&mut self) -> Result<()> {
-        #[cfg(test)]
-        self.recoveries.fetch_add(1, Ordering::SeqCst);
         let guilds_dir = self.root.join("guilds");
         create_dir_private(&guilds_dir)?;
 
@@ -2185,131 +2470,317 @@ impl Store {
             }
         }
 
-        // Pass one repairs each segment tail, streams the surviving records and
-        // prunes stale index rows in that guild's shard. Events are dropped as
-        // soon as their id and location have been read; only the compact
-        // id/location pairs survive this pass, never the event bodies.
-        let mut valid_ids: HashMap<[u8; 32], ([u8; 32], [u8; 16])> = HashMap::new();
+        // One streaming pass per guild indexes whatever its log holds past the
+        // recovery cursor. A guild with no cursor, or whose sealed prefix
+        // changed (a lost shard, a truncated segment, the first open after an
+        // upgrade), is replayed from the start; a matching cursor resumes where
+        // the last open stopped. Every record is decoded, indexed and dropped
+        // before the next one is read, and only the cursor travels between
+        // opens, so opening a large store no longer buffers its history.
+        // Snapshot the guilds whose index shard is missing *before* this pass
+        // opens anything: `guild_db` creates the file, so a later check would
+        // always find it present and skip the rebuild.
+        let fresh_shards: HashSet<[u8; 32]> = guilds
+            .iter()
+            .filter(|(guild_id, _)| !self.shards.guild_shard_exists(*guild_id))
+            .map(|(guild_id, _)| *guild_id.as_bytes())
+            .collect();
+
+        let mut rescanned: HashSet<[u8; 32]> = HashSet::new();
         for (guild_id, path) in &guilds {
-            // Repair a crash-torn tail now, not on the first append. A store
-            // opened only for reading would otherwise keep a partial record
-            // forever, and every recovery pass would have to skip it.
-            AppendLog::open(path)?;
-
-            let mut valid_locations: HashSet<[u8; 16]> = HashSet::new();
-            scan_guild_streaming(path, false, |location, event| {
-                let event_id = event.id()?;
-                if event.body.guild_id != *guild_id {
-                    return Err(CoreError::CorruptLog {
-                        path: path.clone(),
-                        reason: format!(
-                            "event {event_id} belongs to guild {} but was found under {guild_id}",
-                            event.body.guild_id
-                        ),
-                    }
-                    .into());
-                }
-                let location = location.to_bytes();
-                valid_locations.insert(location);
-                valid_ids.insert(*event_id.as_bytes(), (*guild_id.as_bytes(), location));
-                Ok(())
-            })?;
-
-            // Locations are unique only within a guild: every guild's first
-            // record lives at the same segment and offset. Pruning while this
-            // guild's own set is in hand keeps the check exact.
-            let db = self.guild_db(*guild_id)?;
-            let txn = db.begin_write()?;
-            prune_stale_guild_indexes(&txn, *guild_id, &valid_locations)?;
-            txn.commit()?;
+            let fresh = fresh_shards.contains(guild_id.as_bytes());
+            if self.recover_guild(*guild_id, path, fresh)? {
+                rescanned.insert(*guild_id.as_bytes());
+            }
         }
 
-        // A torn tail is truncated before this runs, but the meta directory
-        // may still point at records that no longer exist (or never existed).
-        // Drop those before anything is validated: validation resolves reply,
-        // edit and reaction targets through the index, and a dangling row
-        // would turn a harmless stale reference into a read failure.
+        // Drop index rows that no longer point at a log record. A resumed
+        // guild had its earlier rows validated when the cursor was written, so
+        // only a replayed guild is checked row by row; each check reads one
+        // record header, never the whole log.
+        for (guild_id, _) in &guilds {
+            if rescanned.contains(guild_id.as_bytes()) {
+                self.prune_guild_indexes(*guild_id)?;
+            }
+        }
+
+        // The global id directory is checked in one streaming pass: a row is
+        // dropped when its guild vanished, or when it belongs to a replayed
+        // guild and its log record is gone. Validation resolves reply, edit and
+        // reaction targets through this directory, and a dangling row would
+        // turn a harmless stale reference into a read failure.
         {
             let txn = self.shards.meta().begin_write()?;
             prune_unvisited_guilds(&txn, &visited_guilds)?;
-            prune_stale_event_ids(&txn, &valid_ids)?;
+            self.prune_event_directory(&txn, &visited_guilds, &rescanned)?;
             txn.commit()?;
         }
-        // The global sets are needed only for the prunes above; free them
-        // before the validation pass so they do not sit alongside it.
-        drop(valid_ids);
+        Ok(())
+    }
 
-        // Pass two validates and indexes one event at a time. Structural
-        // problems still stop the open: a record that belongs to another guild
-        // or cannot be decoded is corruption. The domain import rules are
-        // different, because they can tighten between releases. A record that
-        // is already on disk must not make the store impossible to open, so a
-        // new record that current rules reject is logged and skipped rather
-        // than indexed. Already indexed records are left exactly as they were.
-        for (guild_id, path) in &guilds {
-            // A shard that did not exist is rebuilt from the log even when the
-            // meta directory still claims the events are indexed: the two
-            // shards can diverge if one file is lost on its own.
-            let fresh_shard = !self.shards.guild_shard_exists(*guild_id);
-            let db = self.guild_db(*guild_id)?;
-            scan_guild_streaming(path, false, |location, event| {
-                let event_id = event.id()?;
-                if event.body.guild_id != *guild_id {
-                    return Err(CoreError::CorruptLog {
-                        path: path.clone(),
-                        reason: format!(
-                            "event {event_id} belongs to guild {} but was found under {guild_id}",
-                            event.body.guild_id
-                        ),
+    /// Bring one guild's index up to date with its log.
+    ///
+    /// Returns whether the whole log was replayed (as opposed to resumed from
+    /// the durable cursor). This is the unit the write path re-runs after a
+    /// failed index commit: it reopens (and repairs) that guild's log, then
+    /// indexes only what the cursor is missing, instead of rebuilding every
+    /// guild from a write path.
+    fn recover_guild(&mut self, guild_id: GuildId, path: &Path, fresh: bool) -> Result<bool> {
+        #[cfg(test)]
+        self.recoveries.fetch_add(1, Ordering::SeqCst);
+        let db = self.guild_db(guild_id)?;
+        let resume = if fresh {
+            // A lost shard has no rows, whatever the cursor says.
+            None
+        } else {
+            match read_recovery_cursor(self.shards.meta(), guild_id)? {
+                Some(position)
+                    if scan_resume_matches(path, &position)?
+                        && (!cursor_covers_records(&position)
+                            || self.guild_has_events(guild_id)?) =>
+                {
+                    Some((position.segment, position.next_offset))
+                }
+                _ => None,
+            }
+        };
+        // Repair a crash-torn tail now, not on the first append. A store
+        // opened only for reading would otherwise keep a partial record
+        // forever, and every recovery pass would have to skip it. Tail repair
+        // starts at the cursor, so a clean reopen reads the tail, not the whole
+        // segment, and the opened log is kept for the first append so it does
+        // not re-scan either.
+        let log = AppendLog::open_from(path, resume)?;
+        self.logs.insert(guild_id, log);
+        let incremental = resume.is_some();
+
+        let db = Arc::clone(&db);
+        // Index in batches. A batch is validated event by event first, so the
+        // rules still see everything the previous batch committed; when a rule
+        // needs a row the open batch has not committed yet (a channel created a
+        // few records earlier, a guild row), the batch is flushed and the event
+        // is validated again. That keeps one fsynced commit pair per batch
+        // instead of two per event, so a large upgrade does not look hung.
+        let mut pending: Vec<(EventLocation, SignedEvent)> = Vec::new();
+        let position = scan_guild_from(path, false, resume, |location, event| {
+            let event_id = event.id()?;
+            if event.body.guild_id != guild_id {
+                return Err(CoreError::CorruptLog {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "event {event_id} belongs to guild {} but was found under {guild_id}",
+                        event.body.guild_id
+                    ),
+                }
+                .into());
+            }
+            // An incremental scan only sees records past the cursor, so they
+            // are new by construction; the check still keeps a crash-repeated
+            // scan idempotent.
+            if incremental && self.guild_event_indexed(guild_id, event.body.lamport, event_id)? {
+                return Ok(());
+            }
+            // The domain import rules can tighten between releases. A record
+            // that is already on disk must not make the store impossible to
+            // open, so one that current rules reject is logged and skipped
+            // rather than indexed.
+            let mut attempt = 0;
+            let valid = loop {
+                match self.validate_import(&event) {
+                    Ok(()) => break true,
+                    Err(error) => {
+                        if attempt == 0 && !pending.is_empty() {
+                            flush_recovery_batch(
+                                &db,
+                                self.shards.meta(),
+                                guild_id,
+                                &mut pending,
+                            )?;
+                            attempt += 1;
+                            continue;
+                        }
+                        eprintln!(
+                            "ovvc-store: skipping event {event_id} in commune {guild_id}: {error}"
+                        );
+                        break false;
                     }
-                    .into());
                 }
-                if !fresh_shard && self.has_event_inner(event_id)? {
-                    return Ok(());
+            };
+            if !valid {
+                return Ok(());
+            }
+            event.verify()?;
+            pending.push((location, event));
+            if pending.len() >= RECOVERY_BATCH_EVENTS {
+                flush_recovery_batch(&db, self.shards.meta(), guild_id, &mut pending)?;
+            }
+            Ok(())
+        })?;
+        flush_recovery_batch(&db, self.shards.meta(), guild_id, &mut pending)?;
+        write_recovery_cursor(self.shards.meta(), guild_id, &position)?;
+        Ok(!incremental)
+    }
+
+    /// Whether a guild's shard already has the event-index row for one event.
+    ///
+    /// This is a guild-shard question, not a meta-directory one: a lost guild
+    /// shard must be rebuilt even when `index.redb` still claims the events are
+    /// indexed.
+    fn guild_event_indexed(
+        &self,
+        guild_id: GuildId,
+        lamport: u64,
+        event_id: EventId,
+    ) -> Result<bool> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(EVENTS_BY_GUILD)?;
+        Ok(table
+            .get(guild_event_key(guild_id, lamport, event_id).as_slice())?
+            .is_some())
+    }
+
+    /// Whether this guild's shard holds any event row at all.
+    ///
+    /// A cursor that covers records plus an empty guild shard means the shard
+    /// file was lost, so recovery must replay the log rather than resume.
+    fn guild_has_events(&self, guild_id: GuildId) -> Result<bool> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(EVENTS_BY_GUILD)?;
+        let prefix = guild_id.as_bytes();
+        let mut range = table.range::<&[u8]>(prefix.as_slice()..)?;
+        match range.next() {
+            Some(Ok((key, _))) => Ok(key.value().starts_with(prefix)),
+            Some(Err(error)) => Err(error.into()),
+            None => Ok(false),
+        }
+    }
+
+    /// Drop this guild's event rows whose log record is gone.
+    fn prune_guild_indexes(&self, guild_id: GuildId) -> Result<()> {
+        let db = self.guild_db(guild_id)?;
+        let dir = self.guild_dir(guild_id);
+        let prefix = guild_id.as_bytes();
+        let txn = db.begin_write()?;
+        prune_missing_locations(&txn, EVENTS_BY_GUILD, prefix, &dir)?;
+        prune_missing_locations(&txn, EVENTS_BY_CHANNEL, prefix, &dir)?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Drop `EVENTS_BY_ID` rows that no longer name a log record.
+    fn prune_event_directory(
+        &self,
+        txn: &WriteTransaction,
+        visited: &HashSet<[u8; 32]>,
+        rescanned: &HashSet<[u8; 32]>,
+    ) -> Result<()> {
+        let stale: Vec<Vec<u8>> = {
+            let table = txn.open_table(EVENTS_BY_ID)?;
+            let mut stale = Vec::new();
+            for item in table.iter()? {
+                let (key, value) = item?;
+                let key = key.value();
+                let valid = match EventRef::from_bytes(value.value()) {
+                    Ok(event_ref) => {
+                        let guild = *event_ref.guild_id.as_bytes();
+                        visited.contains(&guild)
+                            && (!rescanned.contains(&guild)
+                                || record_exists(
+                                    &self.guild_dir(event_ref.guild_id),
+                                    event_ref.location,
+                                )?)
+                    }
+                    Err(_) => false,
+                };
+                if !valid {
+                    stale.push(key.to_vec());
                 }
-                if let Err(error) = self.validate_import(&event) {
-                    eprintln!(
-                        "ovvc-store: skipping event {event_id} in commune {guild_id}: {error}"
-                    );
-                    return Ok(());
-                }
-                event.verify()?;
-                let guild_txn = db.begin_write()?;
-                insert_guild_event_indexes(&guild_txn, event_id, location, &event)?;
-                guild_txn.commit()?;
-                let meta_txn = self.shards.meta().begin_write()?;
-                insert_meta_event_indexes(&meta_txn, event_id, *guild_id, location, &event)?;
-                meta_txn.commit()?;
-                Ok(())
-            })?;
+            }
+            stale
+        };
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let mut table = txn.open_table(EVENTS_BY_ID)?;
+        for key in stale {
+            table.remove(key.as_slice())?;
         }
         Ok(())
     }
 }
 
-/// Remove guild-scoped index rows that do not point at a record actually found
-/// in that guild's segment logs.
-///
-/// `EVENTS_BY_GUILD` and `EVENTS_BY_CHANNEL` keys start with the guild id, so
-/// only the matching prefix is visited. An `EventLocation` is unique only
-/// within one guild's `events/` directory, which is why the guild is part of
-/// the check.
-fn prune_stale_guild_indexes(
-    txn: &WriteTransaction,
+/// Index one batch of replayed events: the guild shard first, then the meta
+/// directory, mirroring the append order so a crash cannot advertise a row
+/// whose payload the guild shard does not have.
+fn flush_recovery_batch(
+    db: &Database,
+    meta: &Database,
     guild_id: GuildId,
-    valid_locations: &HashSet<[u8; 16]>,
+    pending: &mut Vec<(EventLocation, SignedEvent)>,
 ) -> Result<()> {
-    let prefix = guild_id.as_bytes();
-    prune_location_table(txn, EVENTS_BY_GUILD, prefix, valid_locations)?;
-    prune_location_table(txn, EVENTS_BY_CHANNEL, prefix, valid_locations)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let guild_txn = db.begin_write()?;
+    for (location, event) in pending.iter() {
+        let event_id = event.id()?;
+        insert_guild_event_indexes(&guild_txn, event_id, *location, event, false)?;
+    }
+    guild_txn.commit()?;
+    let meta_txn = meta.begin_write()?;
+    for (location, event) in pending.iter() {
+        let event_id = event.id()?;
+        insert_meta_event_indexes(&meta_txn, event_id, guild_id, *location, event)?;
+    }
+    meta_txn.commit()?;
+    pending.clear();
     Ok(())
 }
 
-fn prune_location_table(
+/// Whether a stored cursor already covers at least one record.
+fn cursor_covers_records(position: &ScanPosition) -> bool {
+    !position.sealed.is_empty() || position.next_offset > SEGMENT_HEADER_LEN
+}
+
+/// Read how far recovery has already validated a guild's log.
+fn read_recovery_cursor(db: &Database, guild_id: GuildId) -> Result<Option<ScanPosition>> {
+    let txn = db.begin_read()?;
+    let table = txn.open_table(RECOVERY_STATE)?;
+    match table.get(guild_id.as_bytes().as_slice())? {
+        Some(value) => Ok(Some(postcard::from_bytes(value.value())?)),
+        None => Ok(None),
+    }
+}
+
+/// Persist a guild's recovery cursor once its log has been indexed.
+fn write_recovery_cursor(
+    db: &Database,
+    guild_id: GuildId,
+    position: &ScanPosition,
+) -> Result<()> {
+    let txn = db.begin_write()?;
+    {
+        let mut table = txn.open_table(RECOVERY_STATE)?;
+        let value = postcard::to_allocvec(position)?;
+        table.insert(guild_id.as_bytes().as_slice(), value.as_slice())?;
+    }
+    txn.commit()?;
+    Ok(())
+}
+
+/// Remove guild-scoped index rows that do not point at a log record.
+///
+/// `EVENTS_BY_GUILD` and `EVENTS_BY_CHANNEL` keys start with the guild id, so
+/// only the matching prefix is visited. Each row is checked against its own
+/// guild's segment directory: an `EventLocation` is unique only within one
+/// guild, and the check reads one record header rather than a whole log.
+fn prune_missing_locations(
     txn: &WriteTransaction,
     table: TableDefinition<&[u8], &[u8]>,
     prefix: &[u8],
-    valid_locations: &HashSet<[u8; 16]>,
+    guild_dir: &Path,
 ) -> Result<()> {
     let stale: Vec<Vec<u8>> = {
         let table = txn.open_table(table)?;
@@ -2322,11 +2793,9 @@ fn prune_location_table(
             if !key.starts_with(prefix) {
                 break;
             }
-            let value = value.value();
-            let valid = value.len() == 16
-                && valid_locations.contains(&<[u8; 16]>::try_from(value).expect("length checked"));
-            if !valid {
-                stale.push(key.to_vec());
+            match EventLocation::from_bytes(value.value()) {
+                Ok(location) if record_exists(guild_dir, location)? => {}
+                _ => stale.push(key.to_vec()),
             }
         }
         stale
@@ -2343,7 +2812,10 @@ fn prune_location_table(
 /// Remove `GUILDS` rows whose guild directory was not recovered at all.
 ///
 /// The guild event logs are canonical, so a directory that vanished takes its
-/// index shard with it; the meta directory must not keep advertising it.
+/// index shard with it; the meta directory must not keep advertising it. The
+/// guild's metadata claim is removed in the same transaction: guild ids are
+/// reused by direct messages, so a stale claim would make a re-created DM look
+/// already claimed and permanently un-creatable.
 fn prune_unvisited_guilds(txn: &WriteTransaction, visited: &HashSet<[u8; 32]>) -> Result<()> {
     let stale: Vec<Vec<u8>> = {
         let table = txn.open_table(GUILDS)?;
@@ -2363,51 +2835,13 @@ fn prune_unvisited_guilds(txn: &WriteTransaction, visited: &HashSet<[u8; 32]>) -
         stale
     };
     if !stale.is_empty() {
-        let mut table = txn.open_table(GUILDS)?;
+        let mut guilds = txn.open_table(GUILDS)?;
+        let mut claims = txn.open_table(META_SOURCE)?;
         for key in stale {
-            table.remove(key.as_slice())?;
-        }
-    }
-    Ok(())
-}
-
-/// Remove `EVENTS_BY_ID` rows that do not name a record actually found in any
-/// guild log.
-///
-/// The table has no guild in its key, so it is checked against the exact
-/// guild/id/location triple. Another guild having a record at the same location
-/// must not keep a lost guild's row alive.
-fn prune_stale_event_ids(
-    txn: &WriteTransaction,
-    valid_ids: &HashMap<[u8; 32], ([u8; 32], [u8; 16])>,
-) -> Result<()> {
-    let stale: Vec<Vec<u8>> = {
-        let table = txn.open_table(EVENTS_BY_ID)?;
-        let mut stale = Vec::new();
-        for item in table.iter()? {
-            let (key, value) = item?;
-            let key = key.value();
-            let valid = EventRef::from_bytes(value.value())
-                .ok()
-                .is_some_and(|event_ref| {
-                    <[u8; 32]>::try_from(key)
-                        .ok()
-                        .and_then(|event_id| valid_ids.get(&event_id).copied())
-                        == Some((
-                            *event_ref.guild_id.as_bytes(),
-                            event_ref.location.to_bytes(),
-                        ))
-                });
-            if !valid {
-                stale.push(key.to_vec());
+            guilds.remove(key.as_slice())?;
+            if let Ok(guild_id) = GuildId::from_slice(&key) {
+                claims.remove(guild_meta_key(guild_id).as_slice())?;
             }
-        }
-        stale
-    };
-    if !stale.is_empty() {
-        let mut table = txn.open_table(EVENTS_BY_ID)?;
-        for key in stale {
-            table.remove(key.as_slice())?;
         }
     }
     Ok(())
@@ -2455,6 +2889,71 @@ fn member_meta_key(guild_id: GuildId, author: AuthorId) -> Vec<u8> {
     key.extend_from_slice(guild_id.as_bytes());
     key.extend_from_slice(author.as_bytes());
     key
+}
+
+fn roster_adoption_meta_key(guild_id: GuildId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(33);
+    key.push(b'a');
+    key.extend_from_slice(guild_id.as_bytes());
+    key
+}
+
+/// Membership events one guild may record in a marker. Bounded so a malformed
+/// or hostile payload cannot turn an import into a large allocation.
+const MAX_ROSTER_ADOPTION_MEMBERS: usize = 4096;
+
+/// Decode a `RosterAdopted` marker body, or `None` when it is not one.
+///
+/// The payload is the postcard encoding of the admitted `AuthorId` list. Only
+/// the founder's marker is applied; `validate_import` refuses one signed by
+/// anybody else, so this is a shape check, not an authorization check.
+fn roster_adoption_from(
+    body: &EventBody,
+    event_id: EventId,
+    payload: &[u8],
+) -> Result<Option<RosterAdoption>> {
+    if payload.len() > MAX_ROSTER_ADOPTION_MEMBERS * 32 + 8 {
+        return Ok(None);
+    }
+    let Ok(members) = postcard::from_bytes::<Vec<AuthorId>>(payload) else {
+        return Ok(None);
+    };
+    if members.len() > MAX_ROSTER_ADOPTION_MEMBERS {
+        return Ok(None);
+    }
+    Ok(Some(RosterAdoption {
+        guild_id: body.guild_id,
+        founder: body.author,
+        members,
+        lamport: body.lamport,
+        event_id,
+    }))
+}
+
+/// The position of every roster change in a guild's `(lamport, event_id)`
+/// order.
+fn member_history_key(
+    guild_id: GuildId,
+    author: AuthorId,
+    lamport: u64,
+    event_id: EventId,
+) -> Vec<u8> {
+    let mut key = author_key(guild_id, author);
+    key.extend_from_slice(&lamport.to_be_bytes());
+    key.extend_from_slice(event_id.as_bytes());
+    key
+}
+
+fn write_member_history(
+    txn: &WriteTransaction,
+    body: &EventBody,
+    event_id: EventId,
+    joined: bool,
+) -> Result<()> {
+    let key = member_history_key(body.guild_id, body.author, body.lamport, event_id);
+    let mut table = txn.open_table(MEMBER_HISTORY)?;
+    table.insert(key.as_slice(), [u8::from(!joined)].as_slice())?;
+    Ok(())
 }
 
 fn layout_meta_key(guild_id: GuildId, channel_id: ChannelId) -> Vec<u8> {
@@ -2564,6 +3063,7 @@ fn insert_guild_event_indexes(
     event_id: EventId,
     location: EventLocation,
     event: &SignedEvent,
+    record_conflict: bool,
 ) -> Result<()> {
     let body = &event.body;
     let location_bytes = location.to_bytes();
@@ -2592,6 +3092,35 @@ fn insert_guild_event_indexes(
             None => AuthorState::default(),
         }
     };
+    // A log written before the link rule existed can still hold a fork. It is
+    // indexed, because the log is canonical and a record on disk must not make
+    // the store unopenable, but the break is recorded so equivocation stays
+    // visible. New imports are refused before they reach this writer, and a
+    // replay never records one: it re-applies events the head has already
+    // moved past, which would look like a conflict on every event.
+    if record_conflict && old_state.next_seq > 0 && body.prev != old_state.prev {
+        let key = author_key(body.guild_id, body.author);
+        let count = {
+            let table = txn.open_table(AUTHOR_CONFLICT)?;
+            match table.get(key.as_slice())? {
+                Some(value) => postcard::from_bytes::<PrevConflict>(value.value())?.count,
+                None => 0,
+            }
+        };
+        let conflict = PrevConflict {
+            guild_id: body.guild_id,
+            author: body.author,
+            expected: old_state.prev,
+            prev: body.prev,
+            event_id,
+            seq: body.seq,
+            lamport: body.lamport,
+            count: count.saturating_add(1),
+        };
+        let mut table = txn.open_table(AUTHOR_CONFLICT)?;
+        let value = postcard::to_allocvec(&conflict)?;
+        table.insert(key.as_slice(), value.as_slice())?;
+    }
     let is_latest = body.seq >= old_state.next_seq;
     let new_state = AuthorState {
         next_seq: old_state.next_seq.max(body.seq.saturating_add(1)),
@@ -2626,6 +3155,18 @@ fn insert_guild_event_indexes(
     }
 
     let member_meta_key = member_meta_key(body.guild_id, body.author);
+
+    // Membership as a timeline, independent of renames: it answers "was this
+    // author on the roster at this position" without folding the whole log.
+    match &body.kind {
+        EventKind::MemberJoined { .. } => {
+            write_member_history(txn, body, event_id, true)?;
+        }
+        EventKind::MemberLeft => {
+            write_member_history(txn, body, event_id, false)?;
+        }
+        _ => {}
+    }
 
     match &body.kind {
         // The guild directory row lives in the meta shard, written by
@@ -2802,8 +3343,22 @@ fn insert_guild_event_indexes(
         | EventKind::ReactionRemoved { .. }
         | EventKind::MemberProfileUpdated { .. }
         | EventKind::MemberProfileUpdatedV2 { .. }
-        | EventKind::DirectMessageOpened { .. }
-        | EventKind::Unknown { .. } => {}
+        | EventKind::DirectMessageOpened { .. } => {}
+        EventKind::Unknown { tag, payload } if *tag == ROSTER_ADOPTED_KIND_TAG => {
+            // The marker is carried as an unknown kind until a release claims
+            // the tag for a real variant. Peers that predate it store and
+            // forward it without applying it, which is the compatibility rule
+            // every newer kind follows.
+            if let Some(adoption) = roster_adoption_from(body, event_id, payload)? {
+                let key = roster_adoption_meta_key(body.guild_id);
+                if claim_metadata(txn, &key, source)? {
+                    let mut table = txn.open_table(ROSTER_ADOPTION)?;
+                    let value = postcard::to_allocvec(&adoption)?;
+                    table.insert(body.guild_id.as_bytes().as_slice(), value.as_slice())?;
+                }
+            }
+        }
+        EventKind::Unknown { .. } => {}
         EventKind::ReadUpTo { event_id } => {
             if let Some(channel_id) = body.channel_id {
                 let cursor = SyncCursor {
@@ -2938,6 +3493,14 @@ fn validate_name<'a>(name: &'a str, kind: &str) -> Result<&'a str> {
 /// cannot drift between methods.
 fn core_result<T>(result: Result<T>) -> CoreResult<T> {
     result.map_err(Into::into)
+}
+
+/// Render an optional predecessor for an error message.
+fn describe_event_id(id: Option<EventId>) -> String {
+    match id {
+        Some(id) => id.short(),
+        None => "none".to_string(),
+    }
 }
 
 impl Storage for Store {
@@ -3175,6 +3738,35 @@ impl Storage for Store {
 
     fn has_departed(&self, guild_id: GuildId, author: AuthorId) -> CoreResult<bool> {
         core_result(self.has_departed_inner(guild_id, author))
+    }
+
+    fn author_was_member_at(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        position: SyncCursor,
+    ) -> CoreResult<bool> {
+        core_result(self.author_was_member_at_inner(guild_id, author, position))
+    }
+
+    fn roster_adoption(&self, guild_id: GuildId) -> CoreResult<Option<RosterAdoption>> {
+        core_result(self.roster_adoption_inner(guild_id))
+    }
+
+    fn adopt_roster(
+        &mut self,
+        guild_id: GuildId,
+        identity: &Identity,
+    ) -> CoreResult<Option<SignedEvent>> {
+        core_result(self.adopt_roster_inner(guild_id, identity))
+    }
+
+    fn author_prev_conflict(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+    ) -> CoreResult<Option<PrevConflict>> {
+        core_result(self.author_prev_conflict_inner(guild_id, author))
     }
 
     fn append_member_joined(
