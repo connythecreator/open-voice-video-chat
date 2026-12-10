@@ -21,6 +21,7 @@ members = [
     "crates/ovvc-daemon",
     "crates/ovvc-tui",
     "crates/ovvc-cli",
+    "crates/ovvc-irc",
     "crates/ovvc-server",
     "crates/ovvc-gui",
 ]
