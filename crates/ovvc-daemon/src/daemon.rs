@@ -2304,15 +2304,13 @@ impl Daemon {
                 .await;
         }
 
-        // The encapsulator sends the KEM ciphertext. In a star that is the
-        // hub; in a direct pair or mesh it is the smaller author. A repeated
-        // VoiceKey resends the existing ciphertext, which recovers a lost
-        // frame without re-encapsulating.
-        let local_encapsulates = call
-            .hub
-            .map_or(local_author.as_bytes() < frame.from.as_bytes(), |hub| {
-                hub == local_author
-            });
+        // Exactly one side encapsulates for a pair. Author order is the only
+        // tie-break both peers agree on while a takeover is still converging;
+        // deciding from the hub or the local topology can make both sides
+        // encapsulate at the same epoch, which leaves two transcripts and a
+        // failed confirmation. A repeated VoiceKey resends the existing
+        // ciphertext, which recovers a lost frame without re-encapsulating.
+        let local_encapsulates = local_author.as_bytes() < frame.from.as_bytes();
         if !local_encapsulates {
             return;
         }

@@ -77,11 +77,13 @@ The crate has never been independently audited. Section 8 records that risk.
 Each member generates one X-Wing keypair per call epoch.
 
 1. A member publishes `VoiceKey { channel_id, epoch, encapsulation_key }`.
-2. For each pair, exactly one side encapsulates:
-   - direct pair and mesh: the lexicographically smaller `AuthorId`
-     encapsulates to the larger.
-   - star: the hub encapsulates to each leaf, because the hub is the natural
-     initiator and already owns the per-leaf control path.
+2. For each pair, exactly one side encapsulates: the lexicographically smaller
+   `AuthorId` encapsulates to the larger, in every topology. The hub is not
+   used as the tie-break even in a star. During a takeover two peers can
+   disagree about the hub for a moment; if each decides from its own snapshot,
+   both can encapsulate at the same epoch, leaving two transcripts and a
+   confirmation mismatch. Author order is common knowledge from the first
+   frame and cannot disagree.
 3. The encapsulator sends `VoiceKeyCiphertext { channel_id, epoch, to,
    ciphertext }`. The receiver decapsulates.
 4. Both sides derive the directional media keys from the shared secret and the
@@ -273,9 +275,9 @@ device in this pass.
   change, remove peer, and media refusal before confirmation.
 - Control frames: round-trip, size and target validation, version 11, session
   binding.
-- Daemon: two-daemon null-backend direct and star handshakes, hub encapsulation,
-  confirmation, rekey, rejoin, media refused before confirmation, and a
-  decapsulation failure stopping the call.
+- Daemon: two-daemon null-backend direct and star handshakes, pairwise
+  encapsulation, confirmation, rekey, rejoin, media refused before confirmation,
+  and a decapsulation failure stopping the call.
 - Frontend expert block shows `keys x-wing` and the confirmation state.
 - Windows MSVC cross-check, workspace tests and clippy.
 - The feature-wiring audit gains `OVVC_SKIP_LIVE_AUDIO=1` and skips the entire

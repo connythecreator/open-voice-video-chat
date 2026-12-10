@@ -127,8 +127,10 @@ older control version refused.
 
 - On join and rekey, generate a keypair, publish the encapsulation key and
   clear the old handshake state.
-- When a peer key arrives, encapsulate if the local side is the hub, or the
-  smaller author for a direct or mesh pair. Send the ciphertext.
+- When a peer key arrives, encapsulate if the local author is the
+  lexicographically smaller of the pair. Do not use the hub as the tie-break:
+  two peers can disagree about the hub during a takeover and both encapsulate
+  at one epoch, which produces two transcripts and a failed confirmation.
 - On a ciphertext addressed to the local author, decapsulate, derive and send
   the confirmation.
 - On a confirmation, verify and allow media. A mismatch is a `Security` error:
