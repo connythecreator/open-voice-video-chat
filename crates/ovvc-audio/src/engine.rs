@@ -195,10 +195,14 @@ impl AudioEngine {
     }
 
     /// Feed the reports about this sender and apply any profile change.
-    pub fn observe_quality(&mut self, reports: &[PeerQuality], now_ms: u64) -> VoiceProfile {
+    pub fn observe_quality(
+        &mut self,
+        reports: &[PeerQuality],
+        now_ms: u64,
+    ) -> Result<VoiceProfile> {
         let profile = self.controller.observe(reports, now_ms);
-        self.apply_profile(profile);
-        profile
+        self.apply_profile(profile)?;
+        Ok(profile)
     }
 
     /// Replace the allowed set and ceiling, clamping the current profile.
@@ -212,7 +216,7 @@ impl AudioEngine {
             .set_allowed(allowed.intersection(ProfileSet::OPUS), ceiling, now_ms)
             .map_err(|error| AudioError::Config(error.to_string()))?;
         let profile = self.controller.current();
-        self.apply_profile(profile);
+        self.apply_profile(profile)?;
         Ok(())
     }
 
@@ -221,10 +225,18 @@ impl AudioEngine {
         self.quality.reports()
     }
 
-    fn apply_profile(&mut self, profile: VoiceProfile) {
-        if profile != self.profile && self.encoder.set_profile(profile).is_ok() {
+    /// Apply a voice profile to the microphone encoder.
+    ///
+    /// The controller only selects the Opus tiers this build encodes, so this
+    /// must not fail in a working build. A failure is returned rather than
+    /// swallowed, because keeping the old encoder while the controller has
+    /// moved on would report a profile the call is not sending.
+    fn apply_profile(&mut self, profile: VoiceProfile) -> Result<()> {
+        if profile != self.profile {
+            self.encoder.set_profile(profile)?;
             self.profile = profile;
         }
+        Ok(())
     }
 
     fn downlink_profile(&self) -> Option<VoiceProfile> {
@@ -1206,11 +1218,28 @@ mod tests {
             received: 9,
             expected: 10,
         };
-        assert_eq!(engine.observe_quality(&[report], 0), VoiceProfile::Standard);
-        let profile = engine.observe_quality(&[report], 4_000);
+        assert_eq!(
+            engine.observe_quality(&[report], 0).expect("apply"),
+            VoiceProfile::Standard
+        );
+        let profile = engine.observe_quality(&[report], 4_000).expect("apply");
         assert_eq!(profile, VoiceProfile::Low);
         assert_eq!(engine.profile(), VoiceProfile::Low);
         assert_eq!(engine.stats().profile, VoiceProfile::Low);
+    }
+
+    #[test]
+    fn applying_an_unsupported_profile_is_an_error() {
+        let mut engine = engine(NullBackend::silent(config()));
+        assert!(
+            engine.apply_profile(VoiceProfile::Minimal).is_err(),
+            "Codec 2 has no encoder and must not be applied silently"
+        );
+        assert_eq!(
+            engine.profile(),
+            VoiceProfile::Standard,
+            "the old profile stays until a real profile is applied"
+        );
     }
 
     #[test]

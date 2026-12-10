@@ -536,7 +536,12 @@ fn drive(
                     engine.set_push_to_talk_held(held);
                 }
                 Ok(ServiceCommand::Quality { reports, now_ms }) => {
-                    engine.observe_quality(&reports, now_ms);
+                    // The controller only picks Opus tiers, so a failure here
+                    // is a real encoder fault. Report it instead of silently
+                    // keeping the old profile.
+                    if let Err(error) = engine.observe_quality(&reports, now_ms) {
+                        let _ = events.send(envelope(AudioEvent::Error(error.to_string())));
+                    }
                 }
                 Ok(ServiceCommand::SetProfiles {
                     allowed,
