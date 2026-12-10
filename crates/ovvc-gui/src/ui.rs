@@ -24,6 +24,7 @@ use ovvc_ipc::{AudioDeviceDto, PolicyView, SearchHit, VoiceAudioStats};
 use crate::markdown;
 use crate::metrics as m;
 use crate::motion;
+use crate::preferences;
 use crate::state::{
     Action, AppState, DetailLevel, Dialog, MessageView, ScreenView, SettingsTab, WizardCommune,
     WizardStep, short_id,
@@ -184,6 +185,12 @@ fn detail_prose(level: DetailLevel) -> String {
 
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
     motion::install(ui.ctx(), state.reduced_motion, state.motion_level);
+    preferences::install(
+        ui.ctx(),
+        state.text_scale,
+        state.increased_contrast,
+        state.density,
+    );
     state.ensure_avatars(ui.ctx());
     state.ensure_attachment_previews(ui.ctx());
     let t = theme::palette(ui.ctx());
@@ -662,10 +669,10 @@ fn channel_row(
     let selected = state.selected_channel == Some(channel.id);
     let unread = state.unread_for(channel.id);
     let muted = state.is_muted_channel(channel.id);
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), m::CHANNEL_ROW_H),
-        Sense::click(),
-    );
+    let row_height = preferences::row_height(ui.ctx());
+    let padding = preferences::padding(ui.ctx());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height), Sense::click());
     let amount = ui.ctx().animate_bool_with_time(
         egui::Id::unique(("channel_selected", channel.id)),
         selected,
@@ -698,7 +705,7 @@ fn channel_row(
     let painter = ui.painter().with_clip_rect(rect);
     let suffix = if muted { " [m]" } else { "" };
     painter.text(
-        rect.left_center() + egui::vec2(6.0, 0.0),
+        rect.left_center() + egui::vec2(padding, 0.0),
         Align2::LEFT_CENTER,
         format!("{} {}{suffix}", channel.kind.glyph(), channel.name),
         FontId::monospace(13.0),
@@ -706,7 +713,7 @@ fn channel_row(
     );
     if unread > 0 {
         painter.text(
-            rect.right_center() - egui::vec2(6.0, 0.0),
+            rect.right_center() - egui::vec2(padding, 0.0),
             Align2::RIGHT_CENTER,
             format!("[{unread}]"),
             FontId::monospace(11.0),
@@ -3566,8 +3573,9 @@ fn settings_label(
     tag: Option<&str>,
     t: &theme::Palette,
 ) -> egui::Response {
-    ui.add_space(m::SETTINGS_ROW_GAP_HALF);
+    ui.add_space(preferences::padding(ui.ctx()));
     ui.horizontal(|ui| {
+        ui.set_min_height(preferences::row_height(ui.ctx()));
         let response = ui.label(RichText::new(label).size(m::SETTINGS_NAME).color(t.text));
         if let Some(tag) = tag {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -4608,6 +4616,81 @@ fn settings_list(
                 ui.label(
                     RichText::new(
                         "minimal stops transitions and the loader; ridiculous exaggerates them",
+                    )
+                    .size(9.0)
+                    .color(t.faint),
+                );
+                row_divider(ui, t);
+
+                settings_label(ui, "text scale", Some("simple"), t);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for scale in ovvc_frontend::TextScale::ALL {
+                        let selected = state.text_scale == scale;
+                        let mut button = egui::Button::new(
+                            RichText::new(format!("[ {} ]", scale.label()))
+                                .size(11.0)
+                                .color(if selected { t.select_fg } else { t.muted }),
+                        );
+                        if selected {
+                            button = button.fill(t.select_bg);
+                        }
+                        if ui.add(button).clicked() {
+                            actions.push(Action::SetTextScale(scale));
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "scales the whole window; type, rows and scroll areas grow together",
+                    )
+                    .size(9.0)
+                    .color(t.faint),
+                );
+                row_divider(ui, t);
+
+                settings_label(ui, "increased contrast", Some("simple"), t);
+                let contrast = state.increased_contrast;
+                if ui
+                    .add(egui::Button::new(
+                        RichText::new(if contrast { "[ on ]" } else { "[ off ]" })
+                            .size(11.0)
+                            .color(if contrast { t.accent } else { t.muted }),
+                    ))
+                    .on_hover_text("Raise faint text and borders for lower-vision readers")
+                    .clicked()
+                {
+                    actions.push(Action::SetIncreasedContrast(!contrast));
+                    ui.ctx().request_repaint();
+                }
+                ui.label(
+                    RichText::new("lifts faint text toward muted and strengthens the hairline border")
+                        .size(9.0)
+                        .color(t.faint),
+                );
+                row_divider(ui, t);
+
+                settings_label(ui, "density", Some("simple"), t);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for choice in ovvc_frontend::Density::ALL {
+                        let selected = state.density == choice;
+                        let mut button = egui::Button::new(
+                            RichText::new(format!("[ {} ]", choice.label()))
+                                .size(11.0)
+                                .color(if selected { t.select_fg } else { t.muted }),
+                        );
+                        if selected {
+                            button = button.fill(t.select_bg);
+                        }
+                        if ui.add(button).clicked() {
+                            actions.push(Action::SetDensity(choice));
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "row heights 24 / 28 / 32 and padding 6 / 8 / 12; never below the 24px floor",
                     )
                     .size(9.0)
                     .color(t.faint),

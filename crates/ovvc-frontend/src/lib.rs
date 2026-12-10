@@ -10,6 +10,7 @@ pub mod detail;
 pub mod format;
 pub mod motion;
 pub mod policy;
+pub mod preferences;
 pub mod presence;
 pub mod setup;
 pub mod voice;
@@ -18,6 +19,7 @@ pub use detail::DetailLevel;
 pub use format::{elide, format_date, format_minute, human_size, parse_minute, reaction_label};
 pub use motion::{MotionLevel, ReducedMotion};
 pub use policy::{PolicyAxisRow, policy_axis_rows};
+pub use preferences::{Density, IncreasedContrast, TextScale};
 pub use presence::Presence;
 pub use voice::{
     VOICE_CAPACITY, append_marker, media_label, member_markers, role_markers, topology_label,
