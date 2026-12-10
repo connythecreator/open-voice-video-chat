@@ -16,7 +16,8 @@ bad() { printf 'FAIL: %s\n' "$*" >&2; fail=1; }
 
 # Start a real daemon with a config and read its runtime capability report
 # through `ovvc doctor --json`, which asks the daemon for Op::Capabilities.
-# The report must name the expected backend and must call video a descriptor.
+# The report must name the expected backend and must report video as a live
+# service, not a descriptor.
 runtime_report() {
     local label="$1"
     local backend="$2"
@@ -58,8 +59,8 @@ runtime_report() {
 
     if ! printf '%s' "$report" | grep -q '"audio_backends_compiled"'; then
         bad "runtime capability report ($label): no compiled backend field"
-    elif ! printf '%s' "$report" | grep -q '"video_descriptor_only": true'; then
-        bad "runtime capability report ($label): video was not reported as a descriptor"
+    elif ! printf '%s' "$report" | grep -q '"video_descriptor_only": false'; then
+        bad "runtime capability report ($label): video was reported as descriptor-only"
     elif ! printf '%s' "$report" | grep -q "\"$want\""; then
         bad "runtime capability report ($label): expected $want in the report"
     else
