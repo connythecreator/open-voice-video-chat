@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use ovvc_core::{AuthorId, CallScope, ChannelId, HubPolicy};
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{NegotiatedCodec, ProfileSet, negotiate};
+use crate::codec::{NegotiatedCodec, ProfileSet, VoiceProfile, negotiate};
 use crate::error::{MediaError, Result};
 
 pub use ovvc_core::CallId;
@@ -369,6 +369,12 @@ pub struct VoiceAudioStats {
     /// counter replayed or authentication failed. Also counts frames that
     /// could not be encrypted for a peer.
     pub e2ee_errors: u64,
+    /// The profile the local microphone encoder currently targets.
+    pub profile: VoiceProfile,
+    /// The profiles this call may choose between.
+    pub allowed_profiles: ProfileSet,
+    /// The lowest profile heard on any active peer stream.
+    pub downlink_profile: Option<VoiceProfile>,
 }
 
 // The counters are an exact snapshot apart from `rms`, whose partial equality

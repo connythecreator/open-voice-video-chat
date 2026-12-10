@@ -35,7 +35,7 @@ use ovvc_ipc::{
     ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit, VideoSourceKind,
     VoiceAudioStats,
 };
-use ovvc_media::{CallId, ProfileSet, VoiceMember};
+use ovvc_media::{CallId, ProfileSet, VoiceMember, VoiceProfile};
 
 const GUILD: GuildId = GuildId([1; 32]);
 const GENERAL: ChannelId = ChannelId([2; 16]);
@@ -391,6 +391,9 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
         e2ee: true,
         epoch: 1,
         e2ee_errors: 0,
+        profile: VoiceProfile::Standard,
+        allowed_profiles: ProfileSet::STANDARD,
+        downlink_profile: Some(VoiceProfile::Standard),
     });
     state.voice.error = Some("could not connect WebRTC peer 3f2a: timed out".to_string());
     let local = me().author_id();
@@ -469,6 +472,18 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
     assert!(
         texts.iter().any(|text| text.contains("keys leaf->hub")),
         "the panel should name the star key rule: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("profile=voice-standard")),
+        "the expert audio line should name the source profile: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("downlink=voice-standard")),
+        "the expert audio line should name the downlink profile: {texts:?}"
     );
     assert!(
         !texts.iter().any(|text| text.contains("forwarding pending")),
@@ -1957,6 +1972,9 @@ fn voice_state(joined: bool, level: DetailLevel) -> AppState {
         e2ee: true,
         epoch: 1,
         e2ee_errors: 0,
+        profile: VoiceProfile::Standard,
+        allowed_profiles: ProfileSet::STANDARD,
+        downlink_profile: None,
     });
     let local = me().author_id();
     let peer = other().author_id();

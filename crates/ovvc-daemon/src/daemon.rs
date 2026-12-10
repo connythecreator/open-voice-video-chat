@@ -3982,6 +3982,9 @@ impl Daemon {
             e2ee,
             epoch,
             e2ee_errors,
+            profile: stats.profile,
+            allowed_profiles: stats.allowed_profiles,
+            downlink_profile: stats.downlink_profile,
         };
         {
             let mut audio = self.audio.lock().await;

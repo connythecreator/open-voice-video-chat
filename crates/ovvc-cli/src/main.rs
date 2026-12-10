@@ -3429,6 +3429,7 @@ fn read_avatar_file(path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use ovvc_control::{ProfileSet, VoiceProfile};
     use ovvc_core::Identity;
 
     use super::*;
@@ -3706,6 +3707,9 @@ mod tests {
             e2ee: true,
             epoch: 1,
             e2ee_errors: 0,
+            profile: VoiceProfile::Standard,
+            allowed_profiles: ProfileSet::STANDARD,
+            downlink_profile: None,
         };
         let line = voice_audio_line(&stats);
         assert!(line.contains("transport=webrtc"), "{line}");
