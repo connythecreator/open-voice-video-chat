@@ -1,0 +1,15 @@
+[Unit]
+Description=OVVC local daemon (store, IPC and peer network)
+
+[Service]
+Type=simple
+# Install the binaries in ~/.local/bin or change this path. --online brings the
+# peer network up on start in addition to resuming guilds that were online at
+# the last stop.
+ExecStart=%h/.local/bin/ovvc-daemon --online
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target
