@@ -2,7 +2,7 @@
 
 use ovvc_core::{AuthorId, CallId};
 use subtle::ConstantTimeEq;
-use x_wing::kem::{Encapsulate, KeyExport, Kem, TryDecapsulate};
+use x_wing::kem::{Encapsulate, Kem, KeyExport, TryDecapsulate};
 use x_wing::{Ciphertext, DecapsulationKeyRejectNonContrib, EncapsulationKey, XWingKem};
 use zeroize::Zeroize;
 
@@ -62,8 +62,7 @@ impl MediaKeypair {
     /// The rejecting decapsulation key is used, so a low-order X25519
     /// component is refused rather than mixed into the shared secret.
     pub fn decapsulate(&self, ciphertext: &[u8]) -> Result<[u8; SHARED_SECRET_BYTES]> {
-        let ciphertext =
-            Ciphertext::try_from(ciphertext).map_err(|_| CryptoError::InvalidKey)?;
+        let ciphertext = Ciphertext::try_from(ciphertext).map_err(|_| CryptoError::InvalidKey)?;
         let key = DecapsulationKeyRejectNonContrib::from(self.secret);
         let shared = key
             .try_decapsulate(&ciphertext)
@@ -127,8 +126,8 @@ pub fn encapsulate_to(
     if peer_encapsulation_key.len() != ENCAPSULATION_KEY_BYTES {
         return Err(CryptoError::InvalidKey);
     }
-    let peer = EncapsulationKey::try_from(peer_encapsulation_key)
-        .map_err(|_| CryptoError::InvalidKey)?;
+    let peer =
+        EncapsulationKey::try_from(peer_encapsulation_key).map_err(|_| CryptoError::InvalidKey)?;
     let (ciphertext, shared) = peer.encapsulate();
     let mut secret = [0u8; SHARED_SECRET_BYTES];
     secret.copy_from_slice(shared.as_slice());
@@ -182,24 +181,10 @@ pub fn derive_pairwise(
     };
 
     let transcript = build_transcript(
-        &call_id,
-        epoch,
-        first,
-        second,
-        first_ek,
-        second_ek,
-        ciphertext,
+        &call_id, epoch, first, second, first_ek, second_ek, ciphertext,
     );
-    let first_direction = derive_direction(
-        shared_secret,
-        &transcript,
-        DIRECTION_FIRST_TO_SECOND,
-    );
-    let second_direction = derive_direction(
-        shared_secret,
-        &transcript,
-        DIRECTION_SECOND_TO_FIRST,
-    );
+    let first_direction = derive_direction(shared_secret, &transcript, DIRECTION_FIRST_TO_SECOND);
+    let second_direction = derive_direction(shared_secret, &transcript, DIRECTION_SECOND_TO_FIRST);
 
     let keys = if local_is_first {
         PairwiseKeys {
@@ -258,9 +243,8 @@ fn build_transcript(
     second_ek: &[u8],
     ciphertext: &[u8],
 ) -> [u8; SHARED_SECRET_BYTES] {
-    let mut material = Vec::with_capacity(
-        16 + 4 + 32 + 32 + ENCAPSULATION_KEY_BYTES * 2 + CIPHERTEXT_BYTES,
-    );
+    let mut material =
+        Vec::with_capacity(16 + 4 + 32 + 32 + ENCAPSULATION_KEY_BYTES * 2 + CIPHERTEXT_BYTES);
     material.extend_from_slice(&call_id.0);
     material.extend_from_slice(&epoch.to_be_bytes());
     material.extend_from_slice(first);

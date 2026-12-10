@@ -4972,6 +4972,8 @@ mod tests {
             profile: VoiceProfile::Standard,
             allowed_profiles: ProfileSet::STANDARD,
             downlink_profile: None,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         }
     }
 

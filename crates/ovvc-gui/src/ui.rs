@@ -1513,6 +1513,18 @@ fn draw_voice_panel(
                     .size(10.0)
                     .color(e2ee_color),
                 );
+                let (keys, keys_colour) = if audio.key_confirmed {
+                    (
+                        format!("keys: {} confirmed", audio.media_key_schedule.name()),
+                        t.green,
+                    )
+                } else {
+                    (
+                        format!("keys: {} pending", audio.media_key_schedule.name()),
+                        t.yellow,
+                    )
+                };
+                ui.label(RichText::new(keys).size(10.0).color(keys_colour));
             } else {
                 // Simple and advanced keep the call readable without raw
                 // transport internals: the link line is the one transport
@@ -5920,6 +5932,8 @@ mod tests {
             profile: VoiceProfile::Standard,
             allowed_profiles: ProfileSet::STANDARD,
             downlink_profile: None,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         }
     }
 

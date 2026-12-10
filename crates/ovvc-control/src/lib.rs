@@ -73,7 +73,7 @@ pub use session::{ControlSession, ControlSnapshot, SessionEffect, TypingState};
 // Downstream crates (daemon, IPC, GUI) should not need a direct ovvc-media
 // dependency just to read the voice state carried in control frames.
 pub use ovvc_media::{
-    CallTopology, MediaError, NegotiatedCodec, ProfileSet, VoiceAction, VoiceAudioStats,
-    VoiceChange, VoiceMember, VoiceMemberState, VoicePlane, VoiceProfile, VoiceSnapshot,
-    VoiceUpdate,
+    CallTopology, MediaError, MediaKeySchedule, NegotiatedCodec, ProfileSet, VoiceAction,
+    VoiceAudioStats, VoiceChange, VoiceMember, VoiceMemberState, VoicePlane, VoiceProfile,
+    VoiceSnapshot, VoiceUpdate,
 };

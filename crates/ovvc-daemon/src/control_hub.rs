@@ -366,6 +366,7 @@ impl ControlHub {
     }
 
     /// Sign one hybrid KEM ciphertext frame addressed to a single peer.
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_voice_key_ciphertext(
         &mut self,
         guild_id: GuildId,
@@ -392,6 +393,7 @@ impl ControlHub {
     }
 
     /// Sign one key-confirmation frame addressed to a single peer.
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_voice_key_confirm(
         &mut self,
         guild_id: GuildId,

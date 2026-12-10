@@ -128,13 +128,19 @@ fn different_call_epoch_or_author_pair_gives_a_different_key() {
     // Different call id.
     let receiver = MediaCipher::new(derive_b(&m, 9, 1).0, 1);
     let frame = sender.encrypt(plaintext).unwrap();
-    assert!(matches!(receiver.decrypt(&frame), Err(CryptoError::Decrypt)));
+    assert!(matches!(
+        receiver.decrypt(&frame),
+        Err(CryptoError::Decrypt)
+    ));
 
     // Different epoch in the KDF, with the cipher still claiming epoch one so
     // only the key differs.
     let receiver = MediaCipher::new(derive_b(&m, 8, 2).0, 1);
     let frame = sender.encrypt(plaintext).unwrap();
-    assert!(matches!(receiver.decrypt(&frame), Err(CryptoError::Decrypt)));
+    assert!(matches!(
+        receiver.decrypt(&frame),
+        Err(CryptoError::Decrypt)
+    ));
 
     // Different author pair.
     let (receiver_keys, _) = derive_pairwise(
@@ -150,7 +156,10 @@ fn different_call_epoch_or_author_pair_gives_a_different_key() {
     .expect("receiver keys");
     let receiver = MediaCipher::new(receiver_keys, 1);
     let frame = sender.encrypt(plaintext).unwrap();
-    assert!(matches!(receiver.decrypt(&frame), Err(CryptoError::Decrypt)));
+    assert!(matches!(
+        receiver.decrypt(&frame),
+        Err(CryptoError::Decrypt)
+    ));
 }
 
 #[test]
@@ -174,7 +183,10 @@ fn author_order_controls_direction_assignment() {
     let receiver = MediaCipher::new(receiver_keys, 1);
 
     let frame = sender.encrypt(b"order").unwrap();
-    assert!(matches!(receiver.decrypt(&frame), Err(CryptoError::Decrypt)));
+    assert!(matches!(
+        receiver.decrypt(&frame),
+        Err(CryptoError::Decrypt)
+    ));
 }
 
 #[test]
@@ -205,7 +217,10 @@ fn malformed_and_wrong_key_frames_are_rejected() {
     let mut frame = sender.encrypt(b"tamper").unwrap();
     let last = frame.len() - 1;
     frame[last] ^= 1;
-    assert!(matches!(receiver.decrypt(&frame), Err(CryptoError::Decrypt)));
+    assert!(matches!(
+        receiver.decrypt(&frame),
+        Err(CryptoError::Decrypt)
+    ));
 
     // Truncated below the minimum, then by a single byte.
     let frame = sender.encrypt(b"truncate").unwrap();
@@ -255,7 +270,10 @@ fn replay_and_out_of_order_counters() {
     assert_eq!(receiver.decrypt(&third).unwrap(), b"three");
     assert_eq!(receiver.decrypt(&first).unwrap(), b"one");
     assert_eq!(receiver.decrypt(&second).unwrap(), b"two");
-    assert!(matches!(receiver.decrypt(&second), Err(CryptoError::Replay)));
+    assert!(matches!(
+        receiver.decrypt(&second),
+        Err(CryptoError::Replay)
+    ));
     assert!(matches!(receiver.decrypt(&first), Err(CryptoError::Replay)));
 
     let (sender, receiver) = matching_ciphers(5, 1);
@@ -279,7 +297,10 @@ fn counter_zero_is_rejected() {
     let (sender, receiver) = matching_ciphers(6, 1);
     let mut frame = sender.encrypt(b"zero").unwrap();
     frame[4..HEADER_BYTES].copy_from_slice(&0u64.to_be_bytes());
-    assert!(matches!(receiver.decrypt(&frame), Err(CryptoError::Decrypt)));
+    assert!(matches!(
+        receiver.decrypt(&frame),
+        Err(CryptoError::Decrypt)
+    ));
 }
 
 #[test]
@@ -446,10 +467,7 @@ fn a_different_peer_key_at_the_same_epoch_is_refused() {
 
     // The installed and confirmed key still encrypts.
     let frame = alice.encrypt_for(author(2), b"old key").unwrap();
-    assert_eq!(
-        bob.decrypt_from(author(1), &frame).unwrap(),
-        b"old key"
-    );
+    assert_eq!(bob.decrypt_from(author(1), &frame).unwrap(), b"old key");
 }
 
 #[test]

@@ -9,9 +9,8 @@ use zeroize::Zeroize;
 use crate::cipher::MediaCipher;
 use crate::error::{CryptoError, Result};
 use crate::keys::{
-    CIPHERTEXT_BYTES, ENCAPSULATION_KEY_BYTES, MediaKeypair, PairwiseKeys,
-    confirmation_matches, confirmation_tag as compute_confirmation_tag, derive_pairwise,
-    encapsulate_to,
+    CIPHERTEXT_BYTES, ENCAPSULATION_KEY_BYTES, MediaKeypair, PairwiseKeys, confirmation_matches,
+    confirmation_tag as compute_confirmation_tag, derive_pairwise, encapsulate_to,
 };
 
 /// One peer's hybrid handshake and media state.
@@ -333,11 +332,8 @@ impl MediaKeyring {
         if !peer.confirmed {
             return Err(CryptoError::Unconfirmed);
         }
-        let (mut send_key, mut recv_key) = peer
-            .keys
-            .as_ref()
-            .ok_or(CryptoError::Unconfirmed)?
-            .copies();
+        let (mut send_key, mut recv_key) =
+            peer.keys.as_ref().ok_or(CryptoError::Unconfirmed)?.copies();
         let mut direction = if send { send_key } else { recv_key };
         let mut hasher = blake3::Hasher::new_keyed(&direction);
         hasher.update(b"ovvc/rtp/stream/v2");
@@ -363,11 +359,7 @@ impl MediaKeyring {
     }
 
     /// Verify the peer tag and build the media cipher once.
-    fn confirm_peer(
-        peer: &mut PeerHandshake,
-        local_is_first: bool,
-        tag: &[u8; 32],
-    ) -> Result<()> {
+    fn confirm_peer(peer: &mut PeerHandshake, local_is_first: bool, tag: &[u8; 32]) -> Result<()> {
         if peer.confirmed {
             return Ok(());
         }
@@ -385,11 +377,7 @@ impl MediaKeyring {
         if !confirmation_matches(&expected, tag) {
             return Err(CryptoError::Confirmation);
         }
-        let (send, recv) = peer
-            .keys
-            .as_ref()
-            .ok_or(CryptoError::Unconfirmed)?
-            .copies();
+        let (send, recv) = peer.keys.as_ref().ok_or(CryptoError::Unconfirmed)?.copies();
         peer.cipher = Some(Mutex::new(MediaCipher::new(
             PairwiseKeys::from_keys(send, recv),
             peer.epoch,
@@ -472,8 +460,10 @@ mod tests {
             .install_ciphertext(author(1), 1, &ciphertext)
             .expect("b decapsulates");
         let a_tag = a.confirmation_tag(author(2), 1).expect("a tag");
-        b.verify_confirmation(author(1), 1, a_tag).expect("b verifies");
-        a.verify_confirmation(author(2), 1, b_tag).expect("a verifies");
+        b.verify_confirmation(author(1), 1, a_tag)
+            .expect("b verifies");
+        a.verify_confirmation(author(2), 1, b_tag)
+            .expect("a verifies");
         assert!(a.is_confirmed(author(2)));
         assert!(b.is_confirmed(author(1)));
     }
@@ -525,8 +515,10 @@ mod tests {
         assert!(!b.is_confirmed(author(1)));
 
         let a_tag = a.confirmation_tag(author(2), 1).expect("a tag");
-        b.verify_confirmation(author(1), 1, a_tag).expect("b verifies");
-        a.verify_confirmation(author(2), 1, b_tag).expect("a verifies");
+        b.verify_confirmation(author(1), 1, a_tag)
+            .expect("b verifies");
+        a.verify_confirmation(author(2), 1, b_tag)
+            .expect("a verifies");
         assert!(a.is_confirmed(author(2)));
         assert!(b.is_confirmed(author(1)));
     }
@@ -586,11 +578,10 @@ mod tests {
             a.encrypt_for(author(2), &frame).is_err(),
             "the audio path keeps its 1200-byte bound"
         );
-        let sealed = a
-            .encrypt_video_for(author(2), &frame)
-            .expect("seal video");
+        let sealed = a.encrypt_video_for(author(2), &frame).expect("seal video");
         assert_eq!(
-            b.decrypt_video_from(author(1), &sealed).expect("open video"),
+            b.decrypt_video_from(author(1), &sealed)
+                .expect("open video"),
             frame
         );
     }

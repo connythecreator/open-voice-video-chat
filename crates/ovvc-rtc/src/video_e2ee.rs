@@ -169,8 +169,12 @@ mod tests {
             .install_ciphertext(a, epoch, &ciphertext)
             .expect("b decapsulates");
         let a_tag = ring_a.confirmation_tag(b, epoch).expect("a tag");
-        ring_b.verify_confirmation(a, epoch, a_tag).expect("b confirms");
-        ring_a.verify_confirmation(b, epoch, b_tag).expect("a confirms");
+        ring_b
+            .verify_confirmation(a, epoch, a_tag)
+            .expect("b confirms");
+        ring_a
+            .verify_confirmation(b, epoch, b_tag)
+            .expect("a confirms");
         (ring_a, ring_b, a, b)
     }
 

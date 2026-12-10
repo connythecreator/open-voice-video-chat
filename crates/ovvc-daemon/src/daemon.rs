@@ -2248,57 +2248,57 @@ impl Daemon {
             );
             return;
         };
-        let advanced = {
-            let mut crypto = self.crypto.lock().await;
-            let Some(entry) = crypto.get_mut(&(guild_id, channel_id)) else {
-                return;
-            };
-            let already = entry
-                .installed
-                .get(&frame.from)
-                .is_some_and(|(installed_epoch, installed_key)| {
-                    *installed_epoch == epoch && installed_key == &encapsulation_key
-                });
-            if already {
-                false
-            } else {
-                let mut keys = match entry.keyring.write() {
-                    Ok(keys) => keys,
-                    Err(_) => return,
+        let advanced =
+            {
+                let mut crypto = self.crypto.lock().await;
+                let Some(entry) = crypto.get_mut(&(guild_id, channel_id)) else {
+                    return;
                 };
-                let mut advanced = false;
-                let was_aligned = entry.aligned;
-                if let EpochUpdate::Advance(target) = plan_epoch_update(
-                    keys.epoch(),
-                    epoch,
-                    entry.aligned,
-                    entry.advances_since_rotation,
-                ) && keys.adopt_hub(call.hub, target).is_ok()
-                {
-                    advanced = true;
-                    entry.aligned = true;
-                    // Initial alignment does not use up this roster term's
-                    // budget; each later advance does.
-                    if was_aligned {
-                        entry.advances_since_rotation =
-                            entry.advances_since_rotation.saturating_add(1);
-                    }
-                    entry.installed.clear();
-                }
-                if epoch == keys.epoch() {
-                    match keys.install_peer_key(frame.from, epoch, &encapsulation_key) {
-                        Ok(()) => {
-                            entry
-                                .installed
-                                .insert(frame.from, (epoch, encapsulation_key.clone()));
-                            entry.aligned = true;
+                let already = entry.installed.get(&frame.from).is_some_and(
+                    |(installed_epoch, installed_key)| {
+                        *installed_epoch == epoch && installed_key == &encapsulation_key
+                    },
+                );
+                if already {
+                    false
+                } else {
+                    let mut keys = match entry.keyring.write() {
+                        Ok(keys) => keys,
+                        Err(_) => return,
+                    };
+                    let mut advanced = false;
+                    let was_aligned = entry.aligned;
+                    if let EpochUpdate::Advance(target) = plan_epoch_update(
+                        keys.epoch(),
+                        epoch,
+                        entry.aligned,
+                        entry.advances_since_rotation,
+                    ) && keys.adopt_hub(call.hub, target).is_ok()
+                    {
+                        advanced = true;
+                        entry.aligned = true;
+                        // Initial alignment does not use up this roster term's
+                        // budget; each later advance does.
+                        if was_aligned {
+                            entry.advances_since_rotation =
+                                entry.advances_since_rotation.saturating_add(1);
                         }
-                        Err(_) => entry.errors = entry.errors.saturating_add(1),
+                        entry.installed.clear();
                     }
+                    if epoch == keys.epoch() {
+                        match keys.install_peer_key(frame.from, epoch, &encapsulation_key) {
+                            Ok(()) => {
+                                entry
+                                    .installed
+                                    .insert(frame.from, (epoch, encapsulation_key.clone()));
+                                entry.aligned = true;
+                            }
+                            Err(_) => entry.errors = entry.errors.saturating_add(1),
+                        }
+                    }
+                    advanced
                 }
-                advanced
-            }
-        };
+            };
         if advanced || local_changed {
             self.publish_call_key(guild_id, channel_id, &members, keyring.clone())
                 .await;
@@ -2308,10 +2308,11 @@ impl Daemon {
         // hub; in a direct pair or mesh it is the smaller author. A repeated
         // VoiceKey resends the existing ciphertext, which recovers a lost
         // frame without re-encapsulating.
-        let local_encapsulates = call.hub.map_or(
-            local_author.as_bytes() < frame.from.as_bytes(),
-            |hub| hub == local_author,
-        );
+        let local_encapsulates = call
+            .hub
+            .map_or(local_author.as_bytes() < frame.from.as_bytes(), |hub| {
+                hub == local_author
+            });
         if !local_encapsulates {
             return;
         }
@@ -2329,12 +2330,7 @@ impl Daemon {
             }
         };
         self.publish_key_ciphertext(
-            guild_id,
-            channel_id,
-            &members,
-            epoch,
-            frame.from,
-            ciphertext,
+            guild_id, channel_id, &members, epoch, frame.from, ciphertext,
         )
         .await;
     }
@@ -2344,11 +2340,7 @@ impl Daemon {
     /// A decapsulation failure is a security report and stops the call audio,
     /// matching the empty-profile policy: the call must not continue on a key
     /// the peer cannot share.
-    async fn handle_remote_voice_key_ciphertext(
-        &self,
-        guild_id: GuildId,
-        frame: &ControlFrame,
-    ) {
+    async fn handle_remote_voice_key_ciphertext(&self, guild_id: GuildId, frame: &ControlFrame) {
         let ControlKind::VoiceKeyCiphertext {
             channel_id,
             epoch,
@@ -2401,15 +2393,8 @@ impl Daemon {
         };
         match result {
             Ok(tag) => {
-                self.publish_key_confirm(
-                    guild_id,
-                    *channel_id,
-                    &members,
-                    *epoch,
-                    frame.from,
-                    tag,
-                )
-                .await;
+                self.publish_key_confirm(guild_id, *channel_id, &members, *epoch, frame.from, tag)
+                    .await;
             }
             Err(CryptoError::InvalidKey) | Err(CryptoError::Confirmation) => {
                 self.report(
@@ -2481,7 +2466,13 @@ impl Daemon {
         let outcome = {
             let mut hub = self.control.lock().await;
             hub.publish_voice_key_ciphertext(
-                guild_id, channel_id, members, epoch, to, ciphertext, now_ms(),
+                guild_id,
+                channel_id,
+                members,
+                epoch,
+                to,
+                ciphertext,
+                now_ms(),
             )
         };
         match outcome {
@@ -2506,9 +2497,7 @@ impl Daemon {
     ) {
         let outcome = {
             let mut hub = self.control.lock().await;
-            hub.publish_voice_key_confirm(
-                guild_id, channel_id, members, epoch, to, tag, now_ms(),
-            )
+            hub.publish_voice_key_confirm(guild_id, channel_id, members, epoch, to, tag, now_ms())
         };
         match outcome {
             Ok(outcome) => self.broadcast_outcome(outcome).await,
@@ -4223,6 +4212,21 @@ impl Daemon {
             self.e2ee_metrics(guild_id, channel_id, call.as_ref()).await;
         let quality = stats.quality.clone();
         let profile = stats.profile;
+        let key_confirmed = if let Some(call) = call.as_ref() {
+            let media = media_peers(call, local_author);
+            if let Some(keyring) = self.call_keyring(guild_id, channel_id).await {
+                match keyring.read() {
+                    Ok(keys) => {
+                        media.is_empty() || media.iter().all(|peer| keys.is_confirmed(*peer))
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let stats = VoiceAudioStats {
             backend: stats.backend,
             captured: stats.captured,
@@ -4246,6 +4250,8 @@ impl Daemon {
             profile: stats.profile,
             allowed_profiles: stats.allowed_profiles,
             downlink_profile: stats.downlink_profile,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed,
         };
         {
             let mut audio = self.audio.lock().await;
@@ -6239,8 +6245,7 @@ impl Daemon {
                         .await;
                 }
                 if matches!(&frame.kind, ControlKind::VoiceKeyConfirm { .. }) {
-                    self.handle_remote_voice_key_confirm(guild_id, &frame)
-                        .await;
+                    self.handle_remote_voice_key_confirm(guild_id, &frame).await;
                 }
                 if let ControlKind::VoiceQuality {
                     channel_id,
@@ -7534,9 +7539,7 @@ mod tests {
             let daemon_tag = daemon_keys
                 .install_ciphertext(peer, epoch, &ciphertext)
                 .expect("daemon decapsulates");
-            let peer_tag = peer_keys
-                .confirmation_tag(local, epoch)
-                .expect("peer tag");
+            let peer_tag = peer_keys.confirmation_tag(local, epoch).expect("peer tag");
             daemon_keys
                 .verify_confirmation(peer, epoch, peer_tag)
                 .expect("daemon confirms");
@@ -7602,7 +7605,12 @@ mod tests {
     fn a_publish_is_due_when_unconfirmed_changed_or_after_the_interval() {
         let key = vec![3u8; 32];
         assert!(key_publication_due(None, 4, &key, 10));
-        assert!(!key_publication_due(Some((4, key.clone(), 10)), 4, &key, 10));
+        assert!(!key_publication_due(
+            Some((4, key.clone(), 10)),
+            4,
+            &key,
+            10
+        ));
         assert!(key_publication_due(
             Some((4, key.clone(), 10)),
             4,
@@ -7610,7 +7618,12 @@ mod tests {
             10 + KEY_REPUBLISH_INTERVAL_MS
         ));
         assert!(key_publication_due(Some((3, key.clone(), 10)), 4, &key, 10));
-        assert!(key_publication_due(Some((4, vec![9u8; 32], 10)), 4, &key, 10));
+        assert!(key_publication_due(
+            Some((4, vec![9u8; 32], 10)),
+            4,
+            &key,
+            10
+        ));
     }
 
     #[tokio::test]

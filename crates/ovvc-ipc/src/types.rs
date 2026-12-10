@@ -50,12 +50,13 @@ use crate::transport::Endpoint;
 /// [`Reply`], so no existing variant index moves. The `video` and
 /// `audio-devices` capabilities let a frontend check for them before asking.
 ///
-/// Compatibility is decided on the major number alone, so a 9.x client and a
-/// 9.y daemon keep talking when only additive frames changed.
-/// Version 10.0 adds the adaptive voice-profile fields to `VoiceAudioStats`,
-/// so a 9.x frontend would misdecode the first audio event. The major number
-/// is bumped rather than relying on capability negotiation for a stats shape.
-pub const IPC_PROTOCOL: &str = "10.0";
+/// Compatibility is decided on the major number alone, so a 10.x client and a
+/// 10.y daemon keep talking when only additive frames changed.
+/// Version 11.0 adds the hybrid media-key fields to `VoiceAudioStats`
+/// (`media_key_schedule` and `key_confirmed`), so a 10.x frontend would
+/// misdecode the first audio event. The major number is bumped rather than
+/// relying on capability negotiation for a stats shape.
+pub const IPC_PROTOCOL: &str = "11.0";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -146,7 +147,11 @@ pub const IPC_PROTOCOL: &str = "10.0";
 ///    fields change the postcard shape, so the major number is bumped to
 ///    refuse an old daemon at the handshake rather than fail on the first
 ///    audio event.
-pub const IPC_VERSION: u16 = 26;
+/// 27: protocol 11.0. `VoiceAudioStats` gained the hybrid media-key fields
+///    `media_key_schedule` and `key_confirmed`. The new fields change the
+///    postcard shape, so the major number is bumped to refuse an old daemon
+///    at the handshake rather than fail on the first audio event.
+pub const IPC_VERSION: u16 = 27;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -209,6 +214,9 @@ pub const CAP_CAPABILITIES: &str = "capabilities";
 /// [`Op::SetAudioDevices`], so an older daemon is never asked for an op it
 /// cannot decode.
 pub const CAP_AUDIO_DEVICES: &str = "audio-devices";
+/// The daemon derives media keys with the X-Wing hybrid KEM and confirms them
+/// before accepting media.
+pub const CAP_PQ_HYBRID: &str = "pq-hybrid";
 
 /// Everything this build's daemon can serve.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -225,6 +233,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_POLICY,
     CAP_CAPABILITIES,
     CAP_AUDIO_DEVICES,
+    CAP_PQ_HYBRID,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -514,7 +523,7 @@ pub use ovvc_core::{Diagnostic, ErrorClass, NotificationSettings, QuietHours};
 ///
 /// The definition lives in `ovvc-media` so the client event surface can name
 /// it without the frontend SDK depending on the local daemon protocol.
-pub use ovvc_control::VoiceAudioStats;
+pub use ovvc_control::{MediaKeySchedule, VoiceAudioStats};
 
 /// Which capture the local video service should run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1269,14 +1278,15 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "10.0");
-        assert_eq!(IPC_VERSION, 26);
-        assert_eq!(protocol_major(IPC_PROTOCOL), Some(10));
-        // A 9.x daemon's `VoiceAudioStats` has no adaptive profile fields, so
+        assert_eq!(IPC_PROTOCOL, "11.0");
+        assert_eq!(IPC_VERSION, 27);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
+        // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
         // both the audio event and the welcome are unsafe to decode from an
         // older peer. Every older major stays fenced for the same reason.
         for older in [
-            "9.5", "9.4", "9.3", "9.0", "8.0", "7.0", "6.0", "5.0", "4.0", "3.1", "2.0", "1.0",
+            "10.5", "10.0", "9.5", "9.4", "9.3", "9.0", "8.0", "7.0", "6.0", "5.0", "4.0", "3.1",
+            "2.0", "1.0",
         ] {
             assert_ne!(
                 protocol_major(older),
@@ -1284,8 +1294,8 @@ mod tests {
                 "{older} must be fenced"
             );
         }
-        // A 10.0 client and a 10.y daemon share a major and keep talking.
-        assert_eq!(protocol_major("10.0"), protocol_major(IPC_PROTOCOL));
+        // An 11.0 client and an 11.y daemon share a major and keep talking.
+        assert_eq!(protocol_major("11.0"), protocol_major(IPC_PROTOCOL));
     }
 
     #[test]
@@ -1336,6 +1346,25 @@ mod tests {
                 .capabilities
                 .iter()
                 .any(|name| name == CAP_AUDIO_DEVICES)
+        );
+    }
+
+    #[test]
+    fn the_pq_hybrid_capability_is_advertised_by_the_daemon() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_PQ_HYBRID));
+        let welcome = Welcome::for_daemon(
+            "0.1.0",
+            AuthorId([1u8; 32]),
+            "00",
+            None,
+            "/d",
+            Endpoint::Unix("/s".into()),
+        );
+        assert!(
+            welcome
+                .capabilities
+                .iter()
+                .any(|name| name == CAP_PQ_HYBRID)
         );
     }
 
@@ -1656,8 +1685,8 @@ mod tests {
     }
 
     #[test]
-    fn the_audio_profile_fields_are_in_protocol_10() {
-        assert_eq!(IPC_PROTOCOL, "10.0");
-        assert_eq!(IPC_VERSION, 26);
+    fn the_audio_profile_fields_are_in_protocol_11() {
+        assert_eq!(IPC_PROTOCOL, "11.0");
+        assert_eq!(IPC_VERSION, 27);
     }
 }
