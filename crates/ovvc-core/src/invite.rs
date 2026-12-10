@@ -125,9 +125,11 @@ impl Invite {
                 )));
             }
         }
-        if self.body.version != INVITE_VERSION_LEGACY && self.body.host != self.body.founder {
+        if self.body.host != self.body.founder {
             // Delegated admin invites land with the roster roles; until then
-            // only the founder may host a code.
+            // only the founder may host a code. This applies to the legacy
+            // version too: a v1 signature covers only the host, so accepting a
+            // body whose founder differs would let it carry an unsigned pin.
             return Err(CoreError::InvalidInput(
                 "invite host is not the commune founder".to_string(),
             ));
@@ -167,7 +169,13 @@ impl Invite {
         })?;
         // Try the current shape first. A version 1 code has no founder field,
         // so it fails to decode here and falls through to the legacy reader.
-        if let Ok(invite) = decode_canonical::<Self>(&bytes) {
+        if let Ok(mut invite) = decode_canonical::<Self>(&bytes) {
+            // A body tagged version 1 can still decode as the current shape if
+            // it also carries a founder field. That field is outside the v1
+            // signature, so force the pin back to the signed host.
+            if invite.body.version == INVITE_VERSION_LEGACY {
+                invite.body.founder = invite.body.host;
+            }
             return Ok(invite);
         }
         let legacy: InviteV1 = decode_canonical(&bytes)?;
