@@ -2084,10 +2084,8 @@ fn reconnect_after_an_offline_settings_write_asks_for_settings_once() {
     run.click_label_or_fail("[T]");
     assert_eq!(run.state().screen, ScreenView::Settings);
     assert_eq!(run.state().settings_tab, SettingsTab::Preferences);
-    run.click_label_or_fail("[U] user");
-    assert_eq!(run.state().settings_tab, SettingsTab::User);
-    // Notifications are an advanced row, so the harness asks for that level
-    // before it exercises the setting write.
+    // Notifications are an advanced row and sit near the top of Preferences, so
+    // the write stays reachable without scrolling the list.
     run.harness.state_mut().state.detail_level = DetailLevel::Advanced;
     run.step();
 

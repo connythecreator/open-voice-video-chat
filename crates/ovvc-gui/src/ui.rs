@@ -22,6 +22,7 @@ use ovvc_frontend::{Presence, VOICE_CAPACITY, format_date, reaction_label};
 use ovvc_ipc::{AudioDeviceDto, PolicyView, SearchHit, VoiceAudioStats};
 
 use crate::markdown;
+use crate::metrics as m;
 use crate::state::{
     Action, AppState, DetailLevel, Dialog, MessageView, ScreenView, SettingsTab, WizardCommune,
     WizardStep, short_id,
@@ -262,19 +263,19 @@ fn draw_top_bar(
     t: &theme::Palette,
 ) {
     egui::Panel::top("top")
-        .exact_size(34.0)
+        .exact_size(m::TOP_BAR_H)
         .frame(
             egui::Frame::new()
                 .fill(t.panel)
                 .stroke(Stroke::new(1.0, t.border))
-                .inner_margin(egui::Margin::symmetric(10, 5)),
+                .inner_margin(egui::Margin::symmetric(m::TOP_BAR_PAD_X, m::TOP_BAR_PAD_Y)),
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 // The brand keeps its `//` separator at every connection
                 // state. It is identity, not daemon state, so it no longer
                 // appears and disappears with the socket.
-                ui.label(RichText::new("ovvc").size(15.0).strong().color(t.accent));
+                ui.label(RichText::new("ovvc").size(16.0).strong().color(t.accent));
                 ui.label(RichText::new("//").size(11.0).color(t.faint));
                 ui.add_space(6.0);
 
@@ -293,7 +294,7 @@ fn draw_top_bar(
                     }
                     let search_width = (ui.available_width() - 10.0).clamp(60.0, 160.0);
                     let response = ui.add_sized(
-                        [search_width, 22.0],
+                        [search_width, m::SEARCH_H],
                         egui::TextEdit::singleline(&mut state.search_query)
                             .frame(field_frame(t))
                             .hint_text("..."),
@@ -479,7 +480,7 @@ fn guild_unread(state: &AppState, guild_id: GuildId) -> usize {
 
 fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
     egui::Panel::bottom("status")
-        .exact_size(22.0)
+        .exact_size(m::STATUS_H)
         .frame(
             egui::Frame::new()
                 .fill(t.panel)
@@ -559,13 +560,13 @@ fn draw_channel_sidebar(
     t: &theme::Palette,
 ) {
     egui::Panel::left("channels")
-        .exact_size(216.0)
+        .exact_size(m::SIDEBAR_W)
         .resizable(false)
         .frame(
             egui::Frame::new()
                 .fill(t.panel)
                 .stroke(Stroke::new(1.0, t.border))
-                .inner_margin(egui::Margin::symmetric(8, 6)),
+                .inner_margin(egui::Margin::symmetric(m::SIDEBAR_PAD_X, m::SIDEBAR_PAD_Y)),
         )
         .show(ui, |ui| {
             let guild_name = state
@@ -654,8 +655,10 @@ fn channel_row(
     let selected = state.selected_channel == Some(channel.id);
     let unread = state.unread_for(channel.id);
     let muted = state.is_muted_channel(channel.id);
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), m::CHANNEL_ROW_H),
+        Sense::click(),
+    );
     let fill = if selected {
         t.select_bg
     } else if response.hovered() {
@@ -756,7 +759,11 @@ fn draw_member_panel(
     // When the rail is collapsed it stays a narrow strip rather than vanishing,
     // so `[M]` still has a home and the panel can be reopened without another
     // top-bar control.
-    let width = if state.show_members { 186.0 } else { 32.0 };
+    let width = if state.show_members {
+        m::MEMBER_W
+    } else {
+        m::MEMBER_COLLAPSED_W
+    };
     egui::Panel::right("members")
         .exact_size(width)
         .resizable(false)
@@ -764,7 +771,7 @@ fn draw_member_panel(
             egui::Frame::new()
                 .fill(t.panel)
                 .stroke(Stroke::new(1.0, t.border))
-                .inner_margin(egui::Margin::symmetric(8, 6)),
+                .inner_margin(egui::Margin::symmetric(m::MEMBER_PAD_X, m::MEMBER_PAD_Y)),
         )
         .show(ui, |ui| {
             if !state.show_members {
@@ -877,7 +884,7 @@ fn current_user_card(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    let width = ui.available_width().min(170.0);
+    let width = ui.available_width().min(m::MEMBER_CARD_W);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 50.0), Sense::hover());
     ui.painter()
         .rect_filled(rect, egui::CornerRadius::ZERO, t.panel);
@@ -3481,16 +3488,16 @@ fn page_header(
 ) -> bool {
     let mut close = false;
     egui::Panel::top(egui::Id::unique(id))
-        .exact_size(34.0)
+        .exact_size(m::TOP_BAR_H)
         .frame(
             egui::Frame::new()
                 .fill(t.panel)
                 .stroke(Stroke::new(1.0, t.border))
-                .inner_margin(egui::Margin::symmetric(10, 5)),
+                .inner_margin(egui::Margin::symmetric(m::TOP_BAR_PAD_X, m::TOP_BAR_PAD_Y)),
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(title).size(14.0).strong().color(t.bright));
+                ui.label(RichText::new(title).size(16.0).strong().color(t.bright));
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
@@ -3513,12 +3520,12 @@ fn settings_label(
     tag: Option<&str>,
     t: &theme::Palette,
 ) -> egui::Response {
-    ui.add_space(5.0);
+    ui.add_space(m::SETTINGS_ROW_GAP_HALF);
     ui.horizontal(|ui| {
-        let response = ui.label(RichText::new(label).size(11.0).color(t.muted));
+        let response = ui.label(RichText::new(label).size(m::SETTINGS_NAME).color(t.text));
         if let Some(tag) = tag {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(tag).size(9.0).color(t.faint));
+                ui.label(RichText::new(tag).size(m::SETTINGS_METADATA).color(t.faint));
             });
         }
         response
@@ -3527,7 +3534,7 @@ fn settings_label(
 }
 
 fn settings_value(ui: &mut egui::Ui, value: &str, t: &theme::Palette) {
-    ui.label(RichText::new(value).size(12.0).color(t.text));
+    ui.label(RichText::new(value).size(m::SETTINGS_DESC).color(t.text));
 }
 
 /// Change the global level and persist it. Only a real change pushes an
@@ -3550,6 +3557,7 @@ fn detail_slider(
     let width = ui.available_width().min(300.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click_and_drag());
     let track_y = rect.top() + 8.0;
+    let half = m::SLIDER_TRACK / 2.0;
     let left = rect.left() + 4.0;
     let right = rect.right() - 4.0;
     let current = state.detail_level.index();
@@ -3558,16 +3566,16 @@ fn detail_slider(
     let painter = ui.painter();
     painter.rect_filled(
         egui::Rect::from_min_max(
-            egui::pos2(left, track_y - 2.0),
-            egui::pos2(right, track_y + 2.0),
+            egui::pos2(left, track_y - half),
+            egui::pos2(right, track_y + half),
         ),
         egui::CornerRadius::ZERO,
         t.border,
     );
     painter.rect_filled(
         egui::Rect::from_min_max(
-            egui::pos2(left, track_y - 2.0),
-            egui::pos2(thumb_x, track_y + 2.0),
+            egui::pos2(left, track_y - half),
+            egui::pos2(thumb_x, track_y + half),
         ),
         egui::CornerRadius::ZERO,
         t.accent,
@@ -3585,7 +3593,10 @@ fn detail_slider(
         );
     }
     painter.rect_filled(
-        egui::Rect::from_center_size(egui::pos2(thumb_x, track_y), egui::vec2(8.0, 12.0)),
+        egui::Rect::from_center_size(
+            egui::pos2(thumb_x, track_y),
+            egui::vec2(m::SLIDER_ACTIVE, 12.0),
+        ),
         egui::CornerRadius::ZERO,
         t.accent,
     );
@@ -3601,12 +3612,20 @@ fn detail_slider(
                 Align2::CENTER_BOTTOM
             },
             level.label(),
-            FontId::monospace(10.0),
+            FontId::monospace(m::SLIDER_LABEL),
             if *level == state.detail_level {
-                t.accent
+                t.bright
             } else {
                 t.faint
             },
+        );
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::ZERO,
+            Stroke::new(m::SLIDER_FOCUS, t.accent),
+            egui::StrokeKind::Inside,
         );
     }
 
@@ -3664,7 +3683,7 @@ fn level_rail(
         ui.set_max_width(width);
         ui.label(
             RichText::new("detail level (global)")
-                .size(13.0)
+                .size(m::SETTINGS_RAIL_HEADING)
                 .strong()
                 .color(t.bright),
         );
@@ -3673,7 +3692,7 @@ fn level_rail(
         for level in DetailLevel::ALL {
             ui.label(
                 RichText::new(format!("{:<10} {}", level.label(), detail_prose(level)))
-                    .size(10.0)
+                    .size(m::SETTINGS_RAIL_LABEL)
                     .color(if state.detail_level == level {
                         t.bright
                     } else {
@@ -3686,7 +3705,7 @@ fn level_rail(
             RichText::new(
                 "the level changes which detail is visible globally, as opposed to changing its values.",
             )
-            .size(10.0)
+            .size(m::SETTINGS_RAIL_LABEL)
             .color(t.muted),
         );
         ui.label(
@@ -3702,7 +3721,7 @@ fn level_rail(
             RichText::new(
                 "tab / shift+tab move focus\nleft / right change tab\nenter opens the focused tab, esc closes",
             )
-            .size(10.0)
+            .size(m::SETTINGS_KEYBOARD)
             .color(t.muted),
         );
         ui.add_space(8.0);
@@ -3712,7 +3731,7 @@ fn level_rail(
                 state.settings_tab.label(),
                 state.detail_level.label()
             ))
-            .size(9.0)
+            .size(m::SETTINGS_METADATA)
             .color(t.faint),
         );
     });
@@ -3894,9 +3913,10 @@ fn settings_list(
     ui.vertical(|ui| {
         ui.set_min_width(width);
         ui.set_max_width(width);
+        ui.spacing_mut().item_spacing.y = m::SETTINGS_NAME_DESC_GAP;
         ui.label(
             RichText::new(state.settings_tab.label())
-                .size(14.0)
+                .size(m::SETTINGS_PAGE_HEADING)
                 .strong()
                 .color(t.bright),
         );
@@ -3912,8 +3932,8 @@ fn settings_list(
                 "installed plugins, permissions, enable and disable, directory and sandbox state"
             }
         };
-        ui.label(RichText::new(description).size(10.0).color(t.muted));
-        ui.add_space(4.0);
+        ui.label(RichText::new(description).size(m::SETTINGS_DESC).color(t.muted));
+        ui.add_space(m::SETTINGS_HEADING_GAP);
 
         match state.settings_tab {
             SettingsTab::User => {
@@ -4667,7 +4687,7 @@ fn draw_settings_page(
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new("tab / shift+tab: focus  left / right: tab  esc: close")
-                                .size(9.0)
+                                .size(m::SETTINGS_KEYBOARD)
                                 .color(t.faint),
                         );
                     });
@@ -4680,15 +4700,27 @@ fn draw_settings_page(
             egui::Frame::new()
                 .fill(t.chat)
                 .stroke(Stroke::new(1.0, t.border))
-                .inner_margin(egui::Margin::symmetric(12, 8)),
+                .inner_margin(egui::Margin {
+                    left: m::SETTINGS_PAD_X,
+                    right: m::SETTINGS_PAD_X,
+                    top: m::SETTINGS_PAD_TOP,
+                    bottom: m::SETTINGS_PAD_BOTTOM,
+                }),
         )
         .show(ui, |ui| {
             let wide = ui.available_width() >= 900.0;
             if wide {
-                let rail = 380.0_f32.min(ui.available_width() * 0.4);
-                let list = (ui.available_width() - rail - 16.0).max(240.0);
+                let rail = m::SETTINGS_RAIL_MAX.min(ui.available_width() * 0.4);
+                let list = (ui.available_width() - rail - 16.0)
+                    .min(m::SETTINGS_CONTENT_MAX)
+                    .max(240.0);
                 ui.horizontal_top(|ui| {
-                    settings_list(ui, state, actions, t, list);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_width(list)
+                        .show(ui, |ui| {
+                            settings_list(ui, state, actions, t, list);
+                        });
                     ui.add_space(16.0);
                     level_rail(ui, state, actions, t, rail);
                 });

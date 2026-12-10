@@ -29,7 +29,7 @@ pub fn separator(ui: &mut Ui, t: &Palette) {
 
 /// A hairline rule below a list row.
 pub fn row_divider(ui: &mut Ui, t: &Palette) {
-    ui.add_space(4.0);
+    ui.add_space(crate::metrics::SETTINGS_ROW_GAP_HALF);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter()
         .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));

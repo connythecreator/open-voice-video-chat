@@ -187,7 +187,8 @@ impl Palette {
         style.interaction.tooltip_delay = 3.0;
         style.spacing.item_spacing = egui::vec2(6.0, 3.0);
         style.spacing.button_padding = egui::vec2(5.0, 2.0);
-        style.spacing.interact_size = egui::vec2(20.0, 18.0);
+        style.spacing.interact_size =
+            egui::vec2(crate::metrics::INTERACT_W, crate::metrics::INTERACT_H);
         // A hairline scroll bar matches the terminal rules rather than the
         // rounded floating bar egui draws by default. egui 0.37 has no
         // per-palette bar fill or corner radius fields on `ScrollStyle`; the
@@ -258,6 +259,14 @@ mod tests {
             ctx.style_of(egui::Theme::Dark).interaction.tooltip_delay,
             3.0
         );
+    }
+
+    #[test]
+    fn interaction_targets_meet_the_24px_floor() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let target = ctx.style_of(egui::Theme::Dark).spacing.interact_size;
+        assert!(target.x >= 24.0 && target.y >= 24.0, "{target:?}");
     }
 
     #[test]
