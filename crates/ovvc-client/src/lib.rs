@@ -1190,10 +1190,14 @@ impl Client {
             .get_guild(guild_id)?
             .ok_or_else(|| CoreError::NotFound(format!("commune {guild_id}")))?;
         let expires_at = expires_in_secs.map(|seconds| now_unix().saturating_add(seconds));
-        Ok(Invite::new(
+        // The invite carries and is authorised by the guild's founder. A
+        // non-founder cannot mint one until delegated admins land with the
+        // roster.
+        Ok(Invite::new_with_founder(
             guild.id,
             guild.name,
             &self.runtime.identity,
+            guild.founder,
             peers,
             expires_at,
         )?)
@@ -1225,20 +1229,36 @@ impl Client {
         // no-op), and waiting out the timeout would only tear down a healthy
         // connection. The invite's addresses are already covered by the
         // running node's want-list.
-        let already_connected = self.is_connected(guild_id);
+        let mut already_connected = self.is_connected(guild_id);
         if already_connected {
             // Read the guild before taking the storage lock again: a guard
             // held in an `if` condition would outlive the call inside the
             // body and deadlock on the non-reentrant mutex.
             let existing = self.store().get_guild(guild_id)?;
             if let Some(guild) = existing {
+                if guild.founder != invite.body.founder {
+                    return Err(CoreError::InvalidInput(
+                        "invite founder does not match the local commune".into(),
+                    )
+                    .into());
+                }
                 self.ensure_joined_membership(guild_id)?;
                 return Ok(guild);
             }
+            // A live node with no local guild record cannot enforce the
+            // invite's founder pin, so restart it as a pinned join instead of
+            // reusing it.
+            self.disconnect(guild_id);
+            already_connected = false;
         }
 
         let mut events = self.subscribe();
-        self.connect(guild_id, options).await?;
+        // Pin the founder for the life of this node. A fresh store must not
+        // accept a `GuildCreated` from anyone else, or a peer that knows the
+        // guild id could claim it before the real history arrives.
+        self.runtime
+            .connect(guild_id, options, Some(invite.body.founder))
+            .await?;
 
         // Phase one: an unreachable inviter produces nothing at all. Any event
         // imported from this guild is proof that the peer is there.
@@ -1350,7 +1370,7 @@ impl Client {
     /// # }
     /// ```
     pub async fn connect(&self, guild_id: GuildId, options: NetworkOptions) -> Result<()> {
-        self.runtime.connect(guild_id, options).await
+        self.runtime.connect(guild_id, options, None).await
     }
 
     /// Stop the network node for a guild. Local history stays available.
@@ -1560,7 +1580,12 @@ impl Runtime {
         Ok(())
     }
 
-    async fn connect(self: &Arc<Self>, guild_id: GuildId, options: NetworkOptions) -> Result<()> {
+    async fn connect(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        options: NetworkOptions,
+        expected_founder: Option<AuthorId>,
+    ) -> Result<()> {
         let _guard = self.connect_lock.lock().await;
         {
             let mut nodes = self.nodes();
@@ -1583,7 +1608,7 @@ impl Runtime {
         config.enable_upnp = options.upnp;
         config.enable_natpmp = options.natpmp;
         config.stun_servers = options.stun_servers.clone();
-        let node = ovvc_net::node::start(config, event_tx)
+        let node = ovvc_net::node::start_with_expected_founder(config, expected_founder, event_tx)
             .await
             .context("starting network node")?;
 
@@ -1658,7 +1683,7 @@ impl Runtime {
                 options.dial = node.known_addrs(peer_id);
             }
         }
-        self.connect(dm, options).await
+        self.connect(dm, options, None).await
     }
 
     /// Imported-event hook for the per-guild node loop.
