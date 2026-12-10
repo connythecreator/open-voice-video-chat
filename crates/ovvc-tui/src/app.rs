@@ -11,7 +11,7 @@ use ovvc_core::{
     ErrorClass, EventId, EventKind, EventPage, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
     MemberInfo, MemberProfile, NotificationSettings, QuietHours, SignedEvent, SyncCursor,
-    parse_mentions,
+    parse_mentions, toggle_id,
 };
 use ovvc_frontend::{Presence, parse_minute};
 use ovvc_ipc::{AudioDeviceDto, PolicyView};
@@ -3500,16 +3500,6 @@ fn policy_lines(view: &PolicyView) -> Vec<String> {
     };
     lines.push(format!("raised by client: {raised}"));
     lines
-}
-
-fn toggle_id<T: PartialEq + Copy>(list: &mut Vec<T>, id: T, mute: bool) {
-    if mute {
-        if !list.contains(&id) {
-            list.push(id);
-        }
-    } else {
-        list.retain(|item| *item != id);
-    }
 }
 
 fn is_dialable(address: &str) -> bool {

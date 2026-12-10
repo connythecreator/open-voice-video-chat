@@ -723,6 +723,21 @@ impl ControlSession {
         effects
     }
 
+    /// True when the session holds nothing worth keeping: no live voice call,
+    /// no unexpired typing marker, and no online roster presence.
+    ///
+    /// Everything here is ephemeral and rebuilt from a fresh `Join` or
+    /// `VoiceJoin`, so the daemon can drop such a session instead of letting a
+    /// peer that guessed the guild id pin one per random session id forever.
+    pub fn is_idle(&self, now_ms: u64) -> bool {
+        self.voice.calls().next().is_none()
+            && !self.typing.values().any(|until| *until > now_ms)
+            && self
+                .roster
+                .values()
+                .all(|member| member.presence == PresenceStatus::Offline)
+    }
+
     pub fn snapshot(&self, now_ms: u64) -> ControlSnapshot {
         let election = self.election.view(now_ms);
         let voice = self

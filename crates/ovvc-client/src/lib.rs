@@ -70,7 +70,7 @@ pub use ovvc_core::{
     MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, NotificationSettings,
     QuietHours, Reaction, ReplyRef, SearchHit, SharedStorage, SignedEvent, Storage, SyncCursor,
     TimelineEntry, direct_guild_id, has_mention_syntax, hash_bytes, human_size, parse_mentions,
-    shared_storage, timeline,
+    shared_storage, timeline, toggle_id,
 };
 pub use ovvc_core::{Diagnostic, ErrorClass};
 pub use ovvc_media::VoiceAudioStats;
@@ -122,9 +122,12 @@ pub struct ConnectionState {
 }
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
-/// Largest page [`Client::events_since`] and [`Client::history_before`] return
-/// from one call, so a typo cannot ask the store for an unbounded walk.
-const MAX_PAGE: usize = 500;
+/// Largest page [`Client::events_since`], [`Client::history`] and
+/// [`Client::history_before`] return from one call, so a typo cannot ask the
+/// store for an unbounded walk. The daemon clamps to this before the store
+/// sees a limit, so a caller cannot turn a history read into a
+/// `VecDeque::with_capacity(usize::MAX)`.
+pub const MAX_PAGE: usize = 500;
 /// How long a blob download may take before the caller gets a timeout. A
 /// 25 MiB attachment is fetched in 256 KiB chunks, so a slow link can spend
 /// several minutes on one file, but a peer that stops answering must not leave
@@ -911,7 +914,9 @@ impl Client {
         channel_id: ChannelId,
         limit: usize,
     ) -> Result<Vec<SignedEvent>> {
-        Ok(self.store().history(guild_id, channel_id, limit)?)
+        Ok(self
+            .store()
+            .history(guild_id, channel_id, limit.min(MAX_PAGE))?)
     }
 
     /// Walk a channel's history backwards from `cursor`; `None` starts at the
@@ -1897,17 +1902,6 @@ fn map_event(guild_id: GuildId, event: NodeEvent) -> ClientEvent {
             guild_id: Some(guild_id),
             message,
         },
-    }
-}
-
-/// Add an id to a preference list, or remove it, without duplicating it.
-fn toggle_id<T: PartialEq>(list: &mut Vec<T>, id: T, present: bool) {
-    if present {
-        if !list.contains(&id) {
-            list.push(id);
-        }
-    } else if let Some(index) = list.iter().position(|item| *item == id) {
-        list.remove(index);
     }
 }
 

@@ -15,7 +15,7 @@ use ovvc_core::{
     DirectConversation, ErrorClass, EventKind, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
     MemberProfile, SignedEvent, TimelineEntry, direct_guild_id, hash_bytes, parse_mentions,
-    timeline,
+    safe_file_name, timeline,
 };
 use ovvc_frontend::{
     Presence, append_marker, human_size, media_label, member_markers, policy_axis_rows,
@@ -946,7 +946,7 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
                     attachment.hash
                 );
             }
-            let target = out.unwrap_or_else(|| PathBuf::from(safe_download_name(&attachment.name)));
+            let target = out.unwrap_or_else(|| PathBuf::from(safe_file_name(&attachment.name)));
             if let Some(parent) = target.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -2821,31 +2821,6 @@ fn collect_attachments(
         }
     }
     Ok(found)
-}
-
-/// A file name a download can use without escaping the current directory.
-///
-/// The announced name comes from a peer, so path separators and leading dots
-/// are replaced rather than trusted.
-fn safe_download_name(name: &str) -> String {
-    let mut out: String = name
-        .chars()
-        .take(80)
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | ' ') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    while out.starts_with('.') {
-        out.remove(0);
-    }
-    if out.trim().is_empty() {
-        out = "attachment".to_string();
-    }
-    out
 }
 
 /// The short event id shown in history, so `/reply`, `/edit` and `/delete`

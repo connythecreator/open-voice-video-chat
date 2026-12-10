@@ -15,7 +15,7 @@ pub mod timeline;
 pub use attachment::{
     Attachment, AttachmentId, BLOB_CHUNK_BYTES, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MIME_BYTES,
     MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, attachment_for_file, hash_bytes,
-    hash_reader, human_size, mime_for_path, validate_attachments,
+    hash_reader, human_size, mime_for_path, safe_file_name, validate_attachments,
 };
 pub use diagnostic::{Diagnostic, ErrorClass};
 pub use error::{CoreError, Result};
@@ -41,3 +41,17 @@ pub use policy::{
 pub use settings::{NotificationSettings, QuietHours};
 pub use storage::{CreatedGuild, EventPage, SharedStorage, Storage, SyncCursor, shared_storage};
 pub use timeline::{Reaction, ReplyRef, TimelineEntry, timeline};
+
+/// Add an id to a preference list, or remove it, without duplicating it.
+///
+/// A frontend that sends the same toggle twice (a double click, or a retry
+/// after a dropped connection) must not leave two copies in the file.
+pub fn toggle_id<T: PartialEq>(list: &mut Vec<T>, id: T, present: bool) {
+    if present {
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    } else if let Some(index) = list.iter().position(|item| *item == id) {
+        list.remove(index);
+    }
+}

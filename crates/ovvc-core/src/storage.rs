@@ -45,8 +45,8 @@ pub struct CreatedGuild {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct SyncCursor {
     pub lamport: u64,
-    /// `None` means "before every event"; otherwise only events strictly after
-    /// this `(lamport, event_id)` pair are returned.
+    /// `None` means "before every event at this Lamport"; otherwise only events
+    /// strictly after this `(lamport, event_id)` pair are returned.
     pub event_id: Option<EventId>,
 }
 
@@ -80,7 +80,13 @@ impl SyncCursor {
     /// True when `(lamport, event_id)` sorts strictly after this cursor.
     pub fn is_before(&self, lamport: u64, event_id: EventId) -> bool {
         match self.event_id {
-            None => true,
+            // A cursor with no event id sits before every event at its own
+            // Lamport. Returning `true` for every event, as this used to do,
+            // let a peer-supplied `{ lamport: N, event_id: None }` rewind a
+            // sync to the beginning of the guild. `start()` is still the
+            // position before the first event, because nothing sorts below
+            // Lamport zero.
+            None => lamport >= self.lamport,
             Some(cursor_id) => {
                 lamport > self.lamport || (lamport == self.lamport && event_id > cursor_id)
             }

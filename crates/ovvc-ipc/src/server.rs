@@ -12,6 +12,18 @@ use std::path::Path;
 pub async fn bind_socket(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt;
 
+    // The socket mode is one boundary. The other is the kernel's peer
+    // credential check, which is the only one that cannot be raced by another
+    // local user connecting between bind and chmod. Refuse to start when this
+    // build has no such check, instead of pretending the socket is protected.
+    if !peer_credential_check_available() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "ovvc refuses to start: peer credential checking is not compiled in \
+             on this platform, so any local user could attach to the daemon",
+        ));
+    }
+
     if let Some(parent) = path.parent() {
         let existed = parent.exists();
         std::fs::create_dir_all(parent)?;
@@ -51,9 +63,41 @@ pub async fn bind_socket(path: &Path) -> std::io::Result<tokio::net::UnixListene
             }
         }
     }
-    let listener = tokio::net::UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    // Bind to a name that cannot collide with the real socket, restrict it,
+    // then rename it into place. A bind at the real path would leave the
+    // socket at the umask mode until chmod ran, which is a window another
+    // local user can connect through.
+    let temporary = temporary_socket_path(path);
+    let _ = std::fs::remove_file(&temporary);
+    let listener = tokio::net::UnixListener::bind(&temporary)?;
+    if let Err(error) = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+    {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     Ok(listener)
+}
+
+/// A bind name beside `path`, used so the final socket never exists with the
+/// umask mode.
+#[cfg(unix)]
+fn temporary_socket_path(path: &Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("daemon.sock");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".{name}.{}.tmp", std::process::id()))
+}
+
+/// True when this build can verify the connecting process's OS user.
+#[cfg(unix)]
+pub const fn peer_credential_check_available() -> bool {
+    cfg!(any(target_os = "linux", target_os = "android"))
 }
 
 /// True when the connecting process runs as the same OS user as the daemon.
@@ -68,10 +112,15 @@ pub fn peer_uid_allowed(stream: &tokio::net::UnixStream) -> std::io::Result<bool
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        // Other Unixes expose peer credentials through different APIs; until
-        // that is wired up, the 0600 socket permissions remain the boundary.
+        // Other Unixes expose peer credentials through different APIs, and
+        // this build does not compile one in. Returning `true` here used to
+        // silently disable the check; bind_socket now refuses to start on
+        // such a platform, and this stays an error in case a caller reaches it.
         let _ = stream;
-        Ok(true)
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "peer credential checking is not implemented on this platform",
+        ))
     }
 }
 

@@ -24,10 +24,20 @@ pub struct HubOutcome {
     pub snapshot: ControlSnapshot,
 }
 
+/// Hard ceiling on sessions one hub keeps, independent of the expire pass.
+///
+/// A guild needs one session plus one per live call, so this is far above any
+/// real workspace and only bounds a peer that churns session ids faster than
+/// `expire` runs.
+const MAX_SESSIONS: usize = 4_096;
+
 #[derive(Debug)]
 struct SessionState {
     session: ControlSession,
     nonce: NonceSource,
+    /// Monotonic use counter, used to evict the least recently touched
+    /// session when the map is at its cap.
+    touched: u64,
 }
 
 pub struct ControlHub {
@@ -43,6 +53,8 @@ pub struct ControlHub {
     /// CPU, memory, transport and failure samples.
     local_priority: Priority,
     sessions: HashMap<(GuildId, SessionId), SessionState>,
+    /// Counter behind `SessionState::touched`.
+    touch: u64,
 }
 
 impl ControlHub {
@@ -65,6 +77,7 @@ impl ControlHub {
             election_config,
             local_priority: Priority::local(),
             sessions: HashMap::new(),
+            touch: 0,
         }
     }
 
@@ -96,6 +109,28 @@ impl ControlHub {
         self.local_priority
     }
 
+    /// Evict one session when the map is at its cap.
+    ///
+    /// An idle session goes first, oldest first, because it rebuilds from one
+    /// frame. Only when every session is busy does the least recently touched
+    /// one go, which still bounds memory without ever crossing the cap.
+    fn evict_to_cap(&mut self) {
+        if self.sessions.len() < MAX_SESSIONS {
+            return;
+        }
+        let now = ovvc_control::now_ms();
+        let victim = self
+            .sessions
+            .iter()
+            .filter(|(_, state)| state.session.is_idle(now))
+            .min_by_key(|(_, state)| state.touched)
+            .or_else(|| self.sessions.iter().min_by_key(|(_, state)| state.touched))
+            .map(|(key, _)| *key);
+        if let Some(key) = victim {
+            self.sessions.remove(&key);
+        }
+    }
+
     fn ensure_session(
         &mut self,
         guild_id: GuildId,
@@ -103,6 +138,11 @@ impl ControlHub {
         members: &[AuthorId],
     ) -> &mut SessionState {
         let key = (guild_id, session_id);
+        if !self.sessions.contains_key(&key) {
+            self.evict_to_cap();
+        }
+        self.touch = self.touch.wrapping_add(1);
+        let touched = self.touch;
         let media_policy = self.media_policy.clone();
         let election_config = self.election_config;
         let entry = self.sessions.entry(key).or_insert_with(|| SessionState {
@@ -114,7 +154,9 @@ impl ControlHub {
                 media_policy,
             ),
             nonce: NonceSource::new(),
+            touched,
         });
+        entry.touched = touched;
         entry.session.replace_members(members.iter().copied());
         entry
     }
@@ -567,15 +609,32 @@ impl ControlHub {
         })
     }
 
-    /// Expire typing markers, leases and stale presence in every session.
+    /// Expire typing markers, leases and stale presence in every session, and
+    /// drop the sessions that are left with nothing in them.
+    ///
+    /// Dropping an idle session is safe: its state is ephemeral and a peer
+    /// rebuilds it from the next `Join` or `VoiceJoin`. Without this, a peer
+    /// that knows the guild id could pin one empty session per random session
+    /// id for the lifetime of the daemon.
     pub fn expire(&mut self, now: u64) -> Vec<DaemonEvent> {
         let identity = self.identity.clone();
         let mut events = Vec::new();
-        for ((guild_id, session_id), state) in &mut self.sessions {
+        let keys: Vec<(GuildId, SessionId)> = self.sessions.keys().copied().collect();
+        let mut drop_keys = Vec::new();
+        for key in keys {
+            let state = self
+                .sessions
+                .get_mut(&key)
+                .expect("session key came from this map");
             let effects = state.session.expire(now);
-            let (mut produced, _) =
-                effects_for(&identity, state, *guild_id, *session_id, effects, now);
+            let (mut produced, _) = effects_for(&identity, state, key.0, key.1, effects, now);
             events.append(&mut produced);
+            if state.session.is_idle(now) {
+                drop_keys.push(key);
+            }
+        }
+        for key in drop_keys {
+            self.sessions.remove(&key);
         }
         events
     }
