@@ -96,16 +96,18 @@ state. A lost packet reaches the decoder as an empty payload, which runs Opus
 loss concealment for exactly one frame so the decoder state advances across the
 gap.
 
-The shipped tiers are `voice-standard` (Opus fullband at 10 kbps) and
-`voice-low` (Opus narrowband at 6 kbps), both 20 ms frames. Every decoder and
-every capture and playback graph stays at 48 kHz, because an Opus narrowband
-packet already decodes at that rate, so no resampler is needed. Each sender
-chooses between the tiers in its allowed set from signed receiver loss
-reports, and in a star the hub chooses a profile for each listener, so one
-weak leaf does not narrow everyone's mix. `voice-minimal` (Codec 2 at 2 kbps,
-push-to-talk only) remains a known configuration name but has no backend, and
-the configuration rejects it. The daemon capability report claims only
-`opus`.
+The shipped tiers are `voice-standard` (Opus 48 kHz encoder, up to fullband,
+10 kbps) and `voice-low` (Opus narrowband at 6 kbps), both 20 ms frames. Every
+decoder and every capture and playback graph stays at 48 kHz, because an Opus
+narrowband packet already decodes at that rate, so no resampler is needed.
+The standard tier caps the encoder at fullband but leaves the mode choice to
+Opus, so its TOC may name any non-narrowband mode, and the receiver maps every
+such mode to Standard. Each sender chooses between the tiers in its allowed
+set from signed receiver loss reports, and in a star the hub chooses a profile
+for each listener, so one weak leaf does not narrow everyone's mix.
+`voice-minimal` (Codec 2 at 2 kbps, push-to-talk only) remains a known
+configuration name but has no backend, and the configuration rejects it. The
+daemon capability report claims only `opus`.
 
 Camera and screen capture feed a realtime VP9 encoder, and the access units
 travel over the same encrypted media transports as voice. The GUI exposes
@@ -273,7 +275,8 @@ playback side without tearing down audio state.
 * No STUN or TURN and no IPv6 ICE candidates in this phase. The manager gathers
   IPv4 host and loopback candidates only, and rejects a non-empty `ice_servers`
   or `force_relay` instead of silently falling back.
-* No simulcast and no multi-resolution video, because there is no video path.
+* No simulcast and no multi-resolution video. The shipped video path is
+  single-layer VP9.
 * One audio device per daemon. Two clients on one machine share the microphone
   and speaker, so a repeatable call test uses the null backend and separate
   processes.
