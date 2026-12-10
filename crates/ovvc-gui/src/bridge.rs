@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use ovvc_core::{
     Attachment, AuthorId, ChannelId, EventId, GuildId, MAX_ATTACHMENT_BYTES, attachment_for_file,
+    safe_file_name,
 };
 use ovvc_ipc::{DaemonClient, Endpoint, Op, Reply};
 
@@ -412,28 +413,6 @@ fn write_cached(
         return Err(format!("could not finish {}: {error}", path.display()));
     }
     Ok(path)
-}
-
-/// Keep the characters a file manager will display without escaping anything.
-fn safe_file_name(name: &str) -> String {
-    let mut out: String = name
-        .chars()
-        .take(80)
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | ' ') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    while out.starts_with('.') {
-        out.remove(0);
-    }
-    if out.trim().is_empty() {
-        out = "attachment".to_string();
-    }
-    out
 }
 
 #[cfg(test)]

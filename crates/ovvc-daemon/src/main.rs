@@ -34,13 +34,18 @@ use ovvc_ipc::{
     write_daemon_info, write_frame, write_frame_limited,
 };
 use tokio::io::AsyncWrite;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::time::timeout;
 
 use crate::daemon::Daemon;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_QUEUE: usize = 256;
+/// Most requests one connection may have in flight.
+///
+/// A local client is trusted enough to talk to the daemon, but it must not be
+/// able to turn one socket into unbounded tasks and mutex waiters.
+const REQUEST_CONCURRENCY: usize = 8;
 const CONTROL_TICK: Duration = Duration::from_secs(1);
 /// How often a guild that should be online but is not gets another try.
 const NETWORK_REPAIR_INTERVAL: Duration = Duration::from_secs(30);
@@ -718,6 +723,7 @@ async fn serve_connection(stream: Stream, daemon: Arc<Daemon>) -> anyhow::Result
         }
     });
 
+    let request_slots = Arc::new(Semaphore::new(REQUEST_CONCURRENCY));
     loop {
         let frame = match read_frame(&mut reader).await {
             Ok(frame) => frame,
@@ -725,9 +731,15 @@ async fn serve_connection(stream: Stream, daemon: Arc<Daemon>) -> anyhow::Result
         };
         match frame {
             Frame::Request { id, op } => {
+                // Acquire before spawning, so a saturated connection stops
+                // reading instead of stacking tasks and mutex waiters.
+                let Ok(permit) = Arc::clone(&request_slots).acquire_owned().await else {
+                    break;
+                };
                 let daemon = Arc::clone(&daemon);
                 let outbound = outbound_tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let shutdown_after = matches!(op, Op::ShutdownDaemon);
                     let result = daemon.dispatch(op).await;
                     let _ = outbound.send(Frame::Response { id, result }).await;

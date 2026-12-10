@@ -15,14 +15,14 @@ use ovvc_audio::{
     AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
     BackendKind, EngineConfig, HubMixer, ListenerFrame, ListenerOutcome, SendOutcome,
 };
-use ovvc_client::{Client, ClientError, ClientEvent, Invite, NetworkOptions};
+use ovvc_client::{Client, ClientError, ClientEvent, Invite, MAX_PAGE, NetworkOptions};
 use ovvc_control::{
     ControlFrame, ControlKind, Priority, SessionId, VoiceChange, VoiceSnapshot, now_ms,
 };
 use ovvc_core::model::now_unix;
 use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, Diagnostic, ErrorClass, EventKind, GuildId, GuildPolicy,
-    SearchHit as CoreSearchHit, has_mention_syntax,
+    SearchHit as CoreSearchHit, has_mention_syntax, toggle_id,
 };
 use ovvc_crypto::StreamSealer;
 use ovvc_crypto::{CryptoError, KeyTopology, MediaKeyring};
@@ -5049,7 +5049,7 @@ impl Daemon {
                 limit,
             } => Ok(Reply::Events(
                 self.client
-                    .history(guild_id, channel_id, limit)
+                    .history(guild_id, channel_id, limit.min(MAX_PAGE))
                     .map_err(to_ipc)?,
             )),
             Op::HistoryBefore {
@@ -5059,7 +5059,7 @@ impl Daemon {
                 limit,
             } => Ok(Reply::HistoryPage(
                 self.client
-                    .history_before(guild_id, channel_id, cursor, limit)
+                    .history_before(guild_id, channel_id, cursor, limit.min(MAX_PAGE))
                     .map_err(to_ipc)?,
             )),
             Op::GetEvent { guild_id, event_id } => Ok(Reply::OptionalEvent(
@@ -5798,6 +5798,23 @@ impl Daemon {
             .any(|view| view.id == channel_id && view.kind == ChannelKind::Voice))
     }
 
+    /// True when `session_id` is derived from a real voice channel in this
+    /// guild.
+    ///
+    /// Coordinator frames carry no channel id, so the only way to validate
+    /// their session is to recompute it for every voice channel.
+    fn is_known_voice_session(&self, guild_id: GuildId, session_id: SessionId) -> bool {
+        self.client
+            .list_channel_views(guild_id)
+            .map(|views| {
+                views.iter().any(|view| {
+                    view.kind == ChannelKind::Voice
+                        && SessionId::for_voice_channel(guild_id, view.id) == session_id
+                })
+            })
+            .unwrap_or(false)
+    }
+
     pub fn connection_state(&self, guild_id: GuildId) -> ConnectionStateDto {
         let members = self.client.list_members(guild_id).unwrap_or_default();
         // Read the node's own snapshot rather than the daemon's event-fed
@@ -6229,6 +6246,24 @@ impl Daemon {
                 );
                 return;
             }
+        } else if frame.session_id != SessionId::for_guild(guild_id)
+            && !self.is_known_voice_session(guild_id, frame.session_id)
+        {
+            // Coordinator frames such as `Heartbeat` carry no channel id, but
+            // they still travel on a session derived from a real voice
+            // channel. Anything else is a peer-chosen id: rejecting it here
+            // stops `hub.on_remote` from inserting an empty session that
+            // membership will then refuse, forever.
+            self.report(
+                ErrorClass::Security,
+                Some(guild_id),
+                "control session",
+                format!(
+                    "rejected control frame on unknown session {}",
+                    frame.session_id
+                ),
+            );
+            return;
         }
         let members = self.members(guild_id);
         // A late guild joiner and the members already in the call hold two
@@ -6786,20 +6821,6 @@ fn author_for_peer(peer: &str, members: &[ovvc_core::MemberInfo]) -> Option<Auth
                 .unwrap_or(false)
         })
         .map(|member| member.author)
-}
-
-/// Add an id to a preference list, or remove it, without duplicating it.
-///
-/// A frontend that sends the op twice (a double click, or a retry after a
-/// dropped connection) must not leave two copies in the file.
-fn toggle_id<T: PartialEq>(list: &mut Vec<T>, id: T, present: bool) {
-    if present {
-        if !list.contains(&id) {
-            list.push(id);
-        }
-    } else if let Some(index) = list.iter().position(|item| *item == id) {
-        list.remove(index);
-    }
 }
 
 /// Axis names the client floor raised, in a stable display order.

@@ -37,6 +37,12 @@ use ovvc_ipc::{default_socket_path, read_daemon_info};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
+/// Default deadline for one daemon request.
+const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Blob ops move the whole attachment over the socket or a peer link, so they
+/// get a much longer deadline than a control request.
+const BLOB_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
 impl Frontend for RemoteClient {
     fn author_id(&self) -> AuthorId {
         RemoteClient::author_id(self)
@@ -1263,16 +1269,19 @@ impl RemoteClient {
     }
 
     pub fn put_blob(&self, bytes: &[u8]) -> ClientResult<AttachmentId> {
-        match self.call(Op::PutBlob {
-            bytes: bytes.to_vec(),
-        })? {
+        match self.call_timeout(
+            Op::PutBlob {
+                bytes: bytes.to_vec(),
+            },
+            BLOB_CALL_TIMEOUT,
+        )? {
             Reply::BlobId(id) => Ok(id),
             other => Err(unexpected(other)),
         }
     }
 
     pub fn get_blob(&self, id: AttachmentId) -> ClientResult<Option<Vec<u8>>> {
-        match self.call(Op::GetBlob { hash: id })? {
+        match self.call_timeout(Op::GetBlob { hash: id }, BLOB_CALL_TIMEOUT)? {
             Reply::Blob(bytes) => Ok(bytes),
             other => Err(unexpected(other)),
         }
@@ -1288,7 +1297,7 @@ impl RemoteClient {
     pub fn fetch_blob(&self, guild_id: GuildId, id: AttachmentId) -> ClientResult<Vec<u8>> {
         // The daemon holds the node, so the download happens there and only the
         // finished bytes cross the socket. See the trait doc for why this blocks.
-        match self.call(Op::FetchBlob { guild_id, hash: id })? {
+        match self.call_timeout(Op::FetchBlob { guild_id, hash: id }, BLOB_CALL_TIMEOUT)? {
             Reply::Blob(Some(bytes)) => Ok(bytes),
             Reply::Blob(None) => Err(ClientError::Network(anyhow!(
                 "the daemon returned no bytes for {id}"
@@ -1459,11 +1468,23 @@ impl RemoteClient {
     }
 
     fn call(&self, op: Op) -> ClientResult<Reply> {
+        self.call_timeout(op, DEFAULT_CALL_TIMEOUT)
+    }
+
+    /// Send one request with an explicit deadline.
+    ///
+    /// `DaemonClient::call_timeout` turns the deadline into
+    /// [`ovvc_ipc::IpcError::timeout`], so a daemon that is stopped mid-call
+    /// surfaces as an error instead of hanging the frontend forever.
+    fn call_timeout(&self, op: Op, timeout: Duration) -> ClientResult<Reply> {
         let runtime = self
             .runtime
             .as_ref()
             .expect("remote client used after drop");
-        drive(runtime, async { self.client.call(op).await }).map_err(to_client_error)
+        drive(runtime, async {
+            self.client.call_timeout(op, timeout).await
+        })
+        .map_err(to_client_error)
     }
 }
 
