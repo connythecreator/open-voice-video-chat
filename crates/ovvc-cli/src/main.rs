@@ -302,7 +302,8 @@ enum Command {
     Policy { guild: String },
     /// Show or choose the theme preset written to theme.toml.
     Theme {
-        /// phosphor, amber, ice or paper. Omit to print the current setting.
+        /// phosphor, amber, ice, paper, ember, ash, void or moss. Omit to print
+        /// the current setting.
         preset: Option<String>,
         #[arg(long)]
         list: bool,
@@ -2717,7 +2718,7 @@ fn theme_command(preset: Option<String>, list: bool) -> Result<()> {
     match preset {
         Some(name) => {
             let Some(preset) = Preset::from_name(&name) else {
-                bail!("unknown theme preset {name:?}; try phosphor, amber, ice or paper");
+                bail!("unknown theme preset {name:?}; try phosphor, amber, ice, paper, ember, ash, void or moss");
             };
             let path = ovvc_theme::save_preset(preset)?;
             outln!("theme set to {} ({})", preset.label(), path.display());
