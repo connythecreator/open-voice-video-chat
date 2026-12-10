@@ -16,7 +16,13 @@ use crate::error::{ControlError, Result};
 /// appends `NatCandidate`, a signed UDP media endpoint for NAT traversal.
 /// Version 10 appends `VoiceQuality`, a signed receiver loss report, and adds
 /// the source profile to `VoiceHeartbeat`.
-pub const CONTROL_VERSION: u16 = 10;
+pub const CONTROL_VERSION: u16 = 11;
+
+/// Exact length of an X-Wing encapsulation key in a [`ControlKind::VoiceKey`].
+pub const ENCAPSULATION_KEY_BYTES: usize = 1216;
+
+/// Exact length of a KEM ciphertext in a [`ControlKind::VoiceKeyCiphertext`].
+pub const VOICE_KEY_CIPHERTEXT_BYTES: usize = 1120;
 /// Control frames carry a roster, a codec decision, a typing marker or an
 /// SDP/ICE signal, never media itself. A frame larger than this is a protocol
 /// error, not a big payload.
@@ -294,16 +300,17 @@ pub enum ControlKind {
         channel_id: ChannelId,
         to: AuthorId,
     },
-    /// A call member's ephemeral X25519 media public key for one key epoch.
+    /// A call member's X-Wing encapsulation key for one key epoch.
     ///
-    /// The control frame's signature is what binds the key to its author, so
-    /// peers can trust the key for as long as they trust the sender's identity.
-    /// The frame is broadcast to the members of the call; the control plane
-    /// verifies and routes it but never stores the key.
+    /// The key is 1216 bytes and combines X25519 with ML-KEM-768. The control
+    /// frame's signature binds the key to its author, so peers can trust it
+    /// for as long as they trust the sender's identity. The frame is
+    /// broadcast to the members of the call; the control plane verifies and
+    /// routes it but never stores the key.
     VoiceKey {
         channel_id: ChannelId,
         epoch: u32,
-        public_key: [u8; 32],
+        encapsulation_key: Vec<u8>,
     },
     /// Ask the other members of a live call to re-announce their membership and
     /// current epoch key.
@@ -340,6 +347,27 @@ pub enum ControlKind {
         /// One sample per sender, bounded by [`MAX_VOICE_QUALITY_REPORTS`].
         reports: Vec<PeerQuality>,
     },
+    /// A hybrid KEM ciphertext addressed to one call member.
+    ///
+    /// Exactly one side of each pair encapsulates, using the peer's
+    /// encapsulation key. The ciphertext is 1120 bytes and is the public KEM
+    /// message the receiver decapsulates.
+    VoiceKeyCiphertext {
+        channel_id: ChannelId,
+        epoch: u32,
+        to: AuthorId,
+        ciphertext: Vec<u8>,
+    },
+    /// A key-confirmation tag addressed to one call member.
+    ///
+    /// The sender direction is part of the tag, so a reflected confirmation
+    /// cannot satisfy the peer. Media is accepted only after this verifies.
+    VoiceKeyConfirm {
+        channel_id: ChannelId,
+        epoch: u32,
+        to: AuthorId,
+        tag: [u8; 32],
+    },
 }
 
 impl ControlKind {
@@ -358,6 +386,8 @@ impl ControlKind {
             | ControlKind::RtcCandidate { channel_id, .. }
             | ControlKind::RtcBye { channel_id, .. }
             | ControlKind::VoiceKey { channel_id, .. }
+            | ControlKind::VoiceKeyCiphertext { channel_id, .. }
+            | ControlKind::VoiceKeyConfirm { channel_id, .. }
             | ControlKind::VoiceSyncRequest { channel_id }
             | ControlKind::NatCandidate { channel_id, .. }
             | ControlKind::VoiceQuality { channel_id, .. } => Some(*channel_id),
@@ -383,6 +413,15 @@ impl ControlKind {
     pub fn nat_target(&self) -> Option<(ChannelId, AuthorId)> {
         match self {
             ControlKind::NatCandidate { channel_id, to, .. } => Some((*channel_id, *to)),
+            _ => None,
+        }
+    }
+
+    /// The call and peer a hybrid key handshake frame is addressed to.
+    pub fn voice_key_target(&self) -> Option<(ChannelId, AuthorId)> {
+        match self {
+            ControlKind::VoiceKeyCiphertext { channel_id, to, .. }
+            | ControlKind::VoiceKeyConfirm { channel_id, to, .. } => Some((*channel_id, *to)),
             _ => None,
         }
     }
@@ -625,16 +664,42 @@ fn validate_kind(kind: &ControlKind) -> Result<()> {
             }
         }
         ControlKind::VoiceKey {
-            epoch, public_key, ..
+            epoch,
+            encapsulation_key,
+            ..
         } => {
             if *epoch == 0 {
                 return Err(ControlError::Invalid(
                     "media key epoch must be greater than zero".to_string(),
                 ));
             }
-            if public_key.iter().all(|byte| *byte == 0) {
+            if encapsulation_key.len() != ENCAPSULATION_KEY_BYTES {
+                return Err(ControlError::Invalid(format!(
+                    "voice key is {} bytes, expected {ENCAPSULATION_KEY_BYTES}",
+                    encapsulation_key.len()
+                )));
+            }
+        }
+        ControlKind::VoiceKeyCiphertext {
+            epoch, ciphertext, ..
+        } => {
+            if *epoch == 0 {
                 return Err(ControlError::Invalid(
-                    "media public key cannot be all zeros".to_string(),
+                    "media key epoch must be greater than zero".to_string(),
+                ));
+            }
+            if ciphertext.len() != VOICE_KEY_CIPHERTEXT_BYTES {
+                return Err(ControlError::Invalid(format!(
+                    "voice key ciphertext is {} bytes, expected \
+                     {VOICE_KEY_CIPHERTEXT_BYTES}",
+                    ciphertext.len()
+                )));
+            }
+        }
+        ControlKind::VoiceKeyConfirm { epoch, .. } => {
+            if *epoch == 0 {
+                return Err(ControlError::Invalid(
+                    "media key epoch must be greater than zero".to_string(),
                 ));
             }
         }
@@ -935,7 +1000,7 @@ mod tests {
         let valid = ControlKind::VoiceKey {
             channel_id: ChannelId([2; 16]),
             epoch: 1,
-            public_key: [9; 32],
+            encapsulation_key: vec![9; ENCAPSULATION_KEY_BYTES],
         };
         let frame = sign(valid).unwrap();
         frame.verify().unwrap();
@@ -944,16 +1009,63 @@ mod tests {
         let zero_epoch = ControlKind::VoiceKey {
             channel_id: ChannelId([2; 16]),
             epoch: 0,
-            public_key: [9; 32],
+            encapsulation_key: vec![9; ENCAPSULATION_KEY_BYTES],
         };
         assert!(matches!(sign(zero_epoch), Err(ControlError::Invalid(_))));
 
-        let zero_key = ControlKind::VoiceKey {
+        let wrong_size = ControlKind::VoiceKey {
             channel_id: ChannelId([2; 16]),
             epoch: 1,
-            public_key: [0; 32],
+            encapsulation_key: vec![9; ENCAPSULATION_KEY_BYTES - 1],
         };
-        assert!(matches!(sign(zero_key), Err(ControlError::Invalid(_))));
+        assert!(matches!(sign(wrong_size), Err(ControlError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_voice_key_handshake_frame_routes_to_one_peer() {
+        let identity = Identity::generate();
+        let peer = AuthorId([3; 32]);
+        let channel = ChannelId([2; 16]);
+        let sign = |kind| {
+            ControlFrame::sign(
+                &identity,
+                guild(),
+                SessionId::for_guild(guild()),
+                0,
+                kind,
+                1,
+            )
+        };
+
+        let ciphertext = sign(ControlKind::VoiceKeyCiphertext {
+            channel_id: channel,
+            epoch: 1,
+            to: peer,
+            ciphertext: vec![4; VOICE_KEY_CIPHERTEXT_BYTES],
+        })
+        .expect("sign");
+        ciphertext.verify().expect("verify");
+        assert_eq!(ciphertext.kind.voice_channel(), Some(channel));
+        assert_eq!(ciphertext.kind.voice_key_target(), Some((channel, peer)));
+
+        let confirm = sign(ControlKind::VoiceKeyConfirm {
+            channel_id: channel,
+            epoch: 1,
+            to: peer,
+            tag: [5; 32],
+        })
+        .expect("sign");
+        confirm.verify().expect("verify");
+        assert_eq!(confirm.kind.voice_channel(), Some(channel));
+        assert_eq!(confirm.kind.voice_key_target(), Some((channel, peer)));
+
+        let short = sign(ControlKind::VoiceKeyCiphertext {
+            channel_id: channel,
+            epoch: 1,
+            to: peer,
+            ciphertext: vec![4; 10],
+        });
+        assert!(matches!(short, Err(ControlError::Invalid(_))));
     }
 
     #[test]
@@ -1048,7 +1160,7 @@ mod tests {
         .expect("sign");
         frame.verify().expect("verify");
         assert_eq!(frame.kind.voice_channel(), Some(channel));
-        assert_eq!(CONTROL_VERSION, 10);
+        assert_eq!(CONTROL_VERSION, 11);
     }
 
     #[test]
