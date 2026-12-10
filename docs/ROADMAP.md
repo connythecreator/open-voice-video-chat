@@ -15,6 +15,9 @@ The v0.1 line is feature-complete enough to use for a small commune on Linux.
 * End-to-end encrypted voice with Opus, a direct pair for two members, a mesh
   up to six members, and a flat star with an elected hub and per-listener
   mixing above that.
+* Adaptive Opus Standard and Low voice profiles, with each sender choosing
+  from signed loss reports and the star hub choosing per listener, both
+  decoded at 48 kHz.
 * WebRTC and libp2p media transports, a libp2p relay server, and a null audio
   backend for tests.
 * CLI, TUI and GUI frontends over one daemon and one local protocol, with the
@@ -39,8 +42,8 @@ engineering, not new product surface:
 
 ### Media
 
-* The lower voice profiles and Codec 2, so a weak link can fall back below
-  48 kHz Opus instead of dropping the call.
+* Codec 2, so a link too weak for narrowband Opus can use the 2 kbps
+  push-to-talk tier.
 * IPv6 ICE candidates, a cheaper per-peer stats path, and clearer recovery when
   a hub changes mid-call.
 * Key confirmation and a per-message ratchet for media keys.

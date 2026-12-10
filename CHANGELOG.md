@@ -38,6 +38,14 @@ The first coherent release line. No tag or published artifact exists yet.
   per listener and excludes the listener and the hub microphone.
 * Opus 48 kHz mono encoding, one decoder per peer, jitter buffering, Opus loss
   concealment, level detection and push-to-talk, mute and deafen.
+* Adaptive Opus voice profiles: `voice-standard` (fullband at 10 kbps) and
+  `voice-low` (narrowband at 6 kbps), chosen per sender from signed receiver
+  loss reports, with the star hub choosing a profile for each listener.
+* A signed `VoiceQuality` control frame, the live source profile in
+  `VoiceHeartbeat`, and `profile`, `allowed_profiles` and `downlink_profile`
+  in `VoiceAudioStats`.
+* `voice-minimal` is a configuration error that names the missing Codec 2
+  backend rather than silently encoding the wrong tier.
 * WebRTC audio through `webrtc-rs` and a libp2p media fallback, both carrying
   the same encrypted packet.
 * A null audio backend for CI and multi-daemon tests, and a PipeWire backend
@@ -59,9 +67,11 @@ The first coherent release line. No tag or published artifact exists yet.
 * Version 2 events use a tagged event kind, so an unknown kind is preserved and
   ignored instead of making the log undecodable. Version 1 events remain
   readable.
-* The control protocol is version 7, the local IPC protocol is 6.0 with flat
-  counter 17, the policy format is version 2 and the configuration format is
-  version 2.
+* The control protocol is version 10 and the local IPC protocol is 10.0 with
+  flat counter 26. The policy format is version 2 and the configuration
+  format is version 2.
+* The WebRTC audio bitrate floor is 6 kbps, so SDP advertises the low tier
+  while the adaptive profile stays under the ceiling.
 * The flat star replaced the earlier tree-shaped forwarding topology, so the
   leaf-to-hub key rule can key it directly.
 

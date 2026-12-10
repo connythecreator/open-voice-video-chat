@@ -96,14 +96,16 @@ state. A lost packet reaches the decoder as an empty payload, which runs Opus
 loss concealment for exactly one frame so the decoder state advances across the
 gap.
 
-The voice profile table describes three tiers: `voice-standard` (Opus, 48 kHz,
-10 kbps), `voice-low` (Opus, 8 kHz, 6 kbps) and `voice-minimal` (Codec 2,
-8 kHz, 2 kbps, push-to-talk only). The v0.1 audio backend implements 48 kHz
-mono Opus only. The lower tiers exist in the negotiation types and in the
-configuration names, but there is no 8 kHz Opus or Codec 2 encoder, and the
-daemon capability report claims only `opus`, so a frontend must not assume
-either tier is available. Profile sets are still negotiated deterministically
-from the roster, which is what the later tiers will use.
+The shipped tiers are `voice-standard` (Opus fullband at 10 kbps) and
+`voice-low` (Opus narrowband at 6 kbps), both 20 ms frames. Every decoder and
+every capture and playback graph stays at 48 kHz, because an Opus narrowband
+packet already decodes at that rate, so no resampler is needed. Each sender
+chooses between the tiers in its allowed set from signed receiver loss
+reports, and in a star the hub chooses a profile for each listener, so one
+weak leaf does not narrow everyone's mix. `voice-minimal` (Codec 2 at 2 kbps,
+push-to-talk only) remains a known configuration name but has no backend, and
+the configuration rejects it. The daemon capability report claims only
+`opus`.
 
 A `Video` or `Screen` packet kind exists in the format, and VP8 is named when a
 member asks for video, but there is no capture, track, screen-share operation
@@ -261,8 +263,8 @@ playback side without tearing down audio state.
   one access unit is not supported. Camera capture on Linux needs the daemon
   built with the `v4l2` feature, and screen capture uses the desktop portal or
   FFmpeg.
-* No live Codec 2 or 8 kHz path. The lower voice profiles are types for future
-  work, not a shipped backend.
+* No live Codec 2 path. `voice-low` ships as narrowband Opus, but the Codec 2
+  `voice-minimal` tier has no backend and the configuration rejects it.
 * No per-message ratchet and no explicit key confirmation. An install of the
   wrong key fails later at authentication.
 * No STUN or TURN and no IPv6 ICE candidates in this phase. The manager gathers
