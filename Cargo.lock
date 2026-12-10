@@ -5839,6 +5839,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ovvc-irc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "directories",
+ "ovvc-core",
+ "ovvc-remote",
+ "serde",
+ "subtle",
+ "time",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "ovvc-media"
 version = "0.1.0"
 dependencies = [
