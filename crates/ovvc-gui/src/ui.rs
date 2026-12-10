@@ -8,8 +8,8 @@
 //! [`theme::Palette`] installed for the context.
 
 use crate::widgets::{
-    Tone, bordered_button, field_frame, icon_button, icon_text_button, primary_button, row_divider,
-    separator, tooltip,
+    Tone, bordered_button, field_frame, focus_ring, icon_button, icon_text_button, primary_button,
+    row_divider, separator, tooltip,
 };
 use egui::text::LayoutJob;
 use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
@@ -478,7 +478,9 @@ fn guild_tab(
     if amount > 0.0 {
         button = button.fill(motion::blend(Color32::TRANSPARENT, t.accent_dim, amount));
     }
-    ui.add(button)
+    let response = ui.add(button);
+    focus_ring(ui, &response, t);
+    response
 }
 
 fn guild_unread(state: &AppState, guild_id: GuildId) -> usize {
@@ -615,7 +617,10 @@ fn draw_channel_sidebar(
                         }
                     }
                     for category in &categories {
-                        ui.add_space(4.0);
+                        // Half the density padding keeps the default 4px gap
+                        // above a category header and opens it up when the
+                        // density preference is spacious.
+                        ui.add_space(preferences::padding(ui.ctx()) * 0.5);
                         section_header(ui, &category.name, t);
                         let mut any = false;
                         for channel in channels
@@ -720,6 +725,7 @@ fn channel_row(
             if selected { t.select_fg } else { t.yellow },
         );
     }
+    focus_ring(ui, &response, t);
     response.context_menu(|ui| {
         if icon_text_button(ui, "=", "settings", "Rename, move or mute this channel", t).clicked() {
             state.begin_channel_settings(channel.id);
@@ -791,10 +797,16 @@ fn draw_member_panel(
     t: &theme::Palette,
 ) {
     let direct = state.selected_dm().is_some();
+    // At a narrow logical viewport — a 760x480 window at 200% text scale is
+    // 380 points wide — the fixed 200px rail plus the 216px sidebar would leave
+    // no usable transcript. Reuse the rail's existing collapsed strip below a
+    // width threshold rather than adding a second responsive layout.
+    let narrow = ui.ctx().content_rect().width() < m::SIDEBAR_W + m::MEMBER_W + m::MIN_CENTRAL_W;
     // When the rail is collapsed it stays a narrow strip rather than vanishing,
     // so `[M]` still has a home and the panel can be reopened without another
     // top-bar control.
-    let width = if state.show_members {
+    let expanded = state.show_members && !narrow;
+    let width = if expanded {
         m::MEMBER_W
     } else {
         m::MEMBER_COLLAPSED_W
@@ -809,14 +821,17 @@ fn draw_member_panel(
                 .inner_margin(egui::Margin::symmetric(m::MEMBER_PAD_X, m::MEMBER_PAD_Y)),
         )
         .show(ui, |ui| {
-            if !state.show_members {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("[M]").size(11.0).color(t.muted))
-                            .frame(false),
-                    )
-                    .on_hover_text("open the member panel")
-                    .clicked()
+            if !expanded {
+                // The expand control is inert at a narrow width because the
+                // rail is being auto-collapsed, so do not offer a dead button.
+                if !narrow
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("[M]").size(11.0).color(t.muted))
+                                .frame(false),
+                        )
+                        .on_hover_text("open the member panel")
+                        .clicked()
                 {
                     state.show_members = true;
                 }
@@ -854,10 +869,12 @@ fn draw_member_panel(
                 section_header(ui, &label, t);
             });
 
+            let row_height = preferences::row_height(ui.ctx());
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .max_height((ui.available_height() - 66.0).max(60.0))
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = preferences::row_gap(ui.ctx());
                     if state.members.is_empty() {
                         ui.label(RichText::new("-- no members --").size(11.0).color(t.faint));
                     }
@@ -877,6 +894,7 @@ fn draw_member_panel(
                         };
                         let response = ui
                             .horizontal(|ui| {
+                                ui.set_min_height(row_height);
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(
                                     RichText::new(Presence::from(status).glyph())
@@ -890,6 +908,7 @@ fn draw_member_panel(
                                 .on_hover_text("open profile")
                             })
                             .inner;
+                        focus_ring(ui, &response, t);
                         if response.clicked()
                             && let Some(guild_id) = guild_id
                         {
@@ -1134,6 +1153,9 @@ fn draw_central(
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    // Message rows and day rules inherit the density gap so the
+                    // transcript breathes with the rest of the list rows.
+                    ui.spacing_mut().item_spacing.y = preferences::row_gap(ui.ctx());
                     if state.history_loading {
                         ui.vertical_centered(|ui| {
                             ui.horizontal(|ui| {
@@ -1659,6 +1681,7 @@ fn voice_flag_button(
         }))
         .frame(false),
     );
+    focus_ring(ui, &response, t);
     tooltip(response, help, t)
 }
 
@@ -1969,6 +1992,7 @@ fn draw_search_results(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = preferences::row_gap(ui.ctx());
             for hit in &state.search_hits {
                 search_hit_row(ui, state, hit, actions, t);
             }
@@ -1992,17 +2016,23 @@ fn search_hit_row(
         .unwrap_or_else(|| "#channel".to_string());
     let preview = markdown::plain(&hit.body);
     let preview = preview.replace('\n', " ");
-    if ui
-        .add(
-            egui::Button::new(
-                RichText::new(format!("{channel} <{name}>\n  {preview}"))
-                    .size(12.0)
-                    .color(t.text),
+    let row_height = preferences::row_height(ui.ctx());
+    let response = ui
+        .horizontal(|ui| {
+            ui.set_min_height(row_height);
+            ui.add(
+                egui::Button::new(
+                    RichText::new(format!("{channel} <{name}>\n  {preview}"))
+                        .size(12.0)
+                        .color(t.text),
+                )
+                .frame(false)
+                .wrap(),
             )
-            .frame(false)
-            .wrap(),
-        )
-        .clicked()
+        })
+        .inner;
+    focus_ring(ui, &response, t);
+    if response.clicked()
         && let Ok(event_id) = hit.event.id()
     {
         actions.push(Action::OpenSearchHit {
@@ -3835,6 +3865,7 @@ fn presence_buttons(
                 &format!("Set presence to {}", Presence::from(status).name()),
                 t,
             );
+            focus_ring(ui, &response, t);
             if response.clicked()
                 && let Some(guild_id) = state.selected_guild
             {
@@ -4651,15 +4682,15 @@ fn settings_list(
 
                 settings_label(ui, "increased contrast", Some("simple"), t);
                 let contrast = state.increased_contrast;
-                if ui
+                let contrast_toggle = ui
                     .add(egui::Button::new(
                         RichText::new(if contrast { "[ on ]" } else { "[ off ]" })
                             .size(11.0)
                             .color(if contrast { t.accent } else { t.muted }),
                     ))
-                    .on_hover_text("Raise faint text and borders for lower-vision readers")
-                    .clicked()
-                {
+                    .on_hover_text("Raise faint text and borders for lower-vision readers");
+                focus_ring(ui, &contrast_toggle, t);
+                if contrast_toggle.clicked() {
                     actions.push(Action::SetIncreasedContrast(!contrast));
                     ui.ctx().request_repaint();
                 }
@@ -4683,7 +4714,9 @@ fn settings_list(
                         if selected {
                             button = button.fill(t.select_bg);
                         }
-                        if ui.add(button).clicked() {
+                        let response = ui.add(button);
+                        focus_ring(ui, &response, t);
+                        if response.clicked() {
                             actions.push(Action::SetDensity(choice));
                         }
                     }
@@ -4871,6 +4904,7 @@ fn draw_settings_page(
                         &format!("Open the {} settings tab", tab.label()),
                         t,
                     );
+                    focus_ring(ui, &response, t);
                     if response.clicked() {
                         state.settings_tab = tab;
                     }

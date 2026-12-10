@@ -9,6 +9,23 @@ use egui::{
 
 use crate::theme::Palette;
 
+/// Draw a 1px square keyboard focus ring around `response`.
+///
+/// The ring uses the accent token, the same convention as the detail slider,
+/// so every custom-painted control reads the same when reached by Tab. Call it
+/// after the control has painted itself. Do not call it for a control that
+/// already paints an egui focus stroke of its own (for example a text field).
+pub fn focus_ring(ui: &Ui, response: &Response, t: &Palette) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            egui::CornerRadius::ZERO,
+            Stroke::new(1.0, t.accent),
+            StrokeKind::Inside,
+        );
+    }
+}
+
 /// A borderless input surface with a hairline edge, used around text fields.
 pub fn field_frame(t: &Palette) -> egui::Frame {
     egui::Frame::new()
@@ -76,6 +93,7 @@ pub fn bracket_button(ui: &mut Ui, label: &str, t: &Palette) -> Response {
         painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
         painter.galley(rect.min + padding, galley, color);
     }
+    focus_ring(ui, &response, t);
     response
 }
 
@@ -122,6 +140,7 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tooltip_text: &str, t: &Palette) -> 
             foreground,
         );
     }
+    focus_ring(ui, &response, t);
     tooltip(response, tooltip_text, t)
 }
 
@@ -166,6 +185,7 @@ pub fn icon_text_button(
         painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
         painter.galley(rect.min + padding, galley, foreground);
     }
+    focus_ring(ui, &response, t);
     tooltip(response, tooltip_text, t)
 }
 
@@ -246,6 +266,7 @@ pub fn bordered_button(ui: &mut Ui, label: &str, t: &Palette, tone: Tone) -> Res
         );
         painter.galley(rect.center() - galley.size() / 2.0, galley, foreground);
     }
+    focus_ring(ui, &response, t);
     response
 }
 

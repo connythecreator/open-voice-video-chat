@@ -61,3 +61,18 @@ pub fn row_height(ctx: &Context) -> f32 {
 pub fn padding(ctx: &Context) -> f32 {
     density(ctx).padding()
 }
+
+/// The vertical gap between stacked dense list rows, in points.
+///
+/// This is separate from [`row_height`] because message rows and category
+/// headers grow with their content rather than a fixed height. `comfortable`
+/// keeps the 3px gap the transcript used before density reached these lists,
+/// so the default screen does not move; compact tightens it and spacious
+/// opens it up.
+pub fn row_gap(ctx: &Context) -> f32 {
+    match density(ctx) {
+        Density::Compact => 2.0,
+        Density::Comfortable => 3.0,
+        Density::Spacious => 6.0,
+    }
+}
