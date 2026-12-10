@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,8 +27,12 @@ use ovvc_core::timeline::{TimelineEntry, timeline};
 use ovvc_core::{CreatedGuild, EventPage, Storage, SyncCursor};
 
 use crate::error::Result;
-use crate::fsutil::{create_dir_private, restrict};
+use crate::fsutil::create_dir_private;
 use crate::log::{AppendLog, EventLocation, read_event, scan_guild_streaming};
+use crate::shard::{
+    AUTHOR_STATE, BLOBS, CATEGORIES, CHANNEL_LAYOUT, CHANNELS, EVENTS_BY_CHANNEL, EVENTS_BY_GUILD,
+    EVENTS_BY_ID, EventRef, GUILD_CLOCK, GUILDS, MEMBERS, META_SOURCE, READ_STATE, ShardRouter,
+};
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_NAME_BYTES: usize = 100;
@@ -259,27 +264,6 @@ const MAX_LAMPORT_JUMP: u64 = 1_000_000;
 /// disagree between machines; a day is well beyond any plausible skew.
 const MAX_FUTURE_SKEW_SECS: u64 = 86_400;
 
-const GUILDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("guilds");
-const CHANNELS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("channels");
-const MEMBERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("members");
-const EVENTS_BY_ID: TableDefinition<&[u8], &[u8]> = TableDefinition::new("events_by_id");
-const EVENTS_BY_GUILD: TableDefinition<&[u8], &[u8]> = TableDefinition::new("events_by_guild");
-const EVENTS_BY_CHANNEL: TableDefinition<&[u8], &[u8]> = TableDefinition::new("events_by_channel");
-const AUTHOR_STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("author_state");
-const GUILD_CLOCK: TableDefinition<&[u8], &[u8]> = TableDefinition::new("guild_clock");
-/// The `(lamport, event_id)` that last won each guild/channel/member metadata
-/// row. Without it, two peers that receive the same events in different orders
-/// would disagree about names.
-const META_SOURCE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta_source");
-const READ_STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("read_state");
-/// Attachment bytes, keyed by the 32-byte BLAKE3 hash that names them.
-const BLOBS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("blobs");
-/// Channel categories, keyed by guild and category id.
-const CATEGORIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("categories");
-/// A channel's kind and parent category, kept beside `CHANNELS` so the frozen
-/// `ChannelMeta` encoding never has to change under an existing store.
-const CHANNEL_LAYOUT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("channel_layout");
-
 /// One channel's sidebar placement.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct ChannelLayout {
@@ -297,7 +281,7 @@ impl Default for ChannelLayout {
 }
 
 pub struct Store {
-    db: Database,
+    shards: ShardRouter,
     root: PathBuf,
     logs: HashMap<GuildId, AppendLog>,
     /// A test-only fault injector for the index commit. It lets the durability
@@ -318,17 +302,10 @@ impl Store {
 
     fn open_inner(root: &Path) -> Result<Self> {
         create_dir_private(root)?;
-        let db_path = root.join("index.redb");
-        let db = if db_path.exists() {
-            Database::open(&db_path)?
-        } else {
-            Database::create(&db_path)?
-        };
-        // The index holds guild, channel and member metadata in the clear.
-        restrict(&db_path, 0o600)?;
+        let shards = ShardRouter::open(root)?;
 
         let mut store = Self {
-            db,
+            shards,
             root: root.to_path_buf(),
             logs: HashMap::new(),
             #[cfg(test)]
@@ -336,32 +313,17 @@ impl Store {
             #[cfg(test)]
             recoveries: AtomicUsize::new(0),
         };
-        store.initialize_tables()?;
         store.recover()?;
         Ok(store)
     }
 
-    fn initialize_tables(&self) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        txn.open_table(GUILDS)?;
-        txn.open_table(CHANNELS)?;
-        txn.open_table(MEMBERS)?;
-        txn.open_table(EVENTS_BY_ID)?;
-        txn.open_table(EVENTS_BY_GUILD)?;
-        txn.open_table(EVENTS_BY_CHANNEL)?;
-        txn.open_table(AUTHOR_STATE)?;
-        txn.open_table(GUILD_CLOCK)?;
-        txn.open_table(META_SOURCE)?;
-        txn.open_table(READ_STATE)?;
-        txn.open_table(BLOBS)?;
-        txn.open_table(CATEGORIES)?;
-        txn.open_table(CHANNEL_LAYOUT)?;
-        txn.commit()?;
-        Ok(())
-    }
-
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The index shard for `guild_id`, opened on first use.
+    fn guild_db(&self, guild_id: GuildId) -> Result<Arc<Database>> {
+        self.shards.guild_db(guild_id)
     }
 }
 
@@ -390,7 +352,7 @@ impl Store {
     ) -> Result<CreatedGuild> {
         let name = validate_name(name, "commune name")?;
         let display_name = validate_name(display_name, "display name")?;
-        if self.get_guild_inner(guild_id)?.is_some() {
+        if self.get_guild_inner(guild_id)?.is_some() || self.shards.guild_shard_exists(guild_id) {
             return Err(
                 CoreError::InvalidInput(format!("commune {guild_id} already exists")).into(),
             );
@@ -823,7 +785,8 @@ impl Store {
         channel_id: ChannelId,
         author: AuthorId,
     ) -> Result<SyncCursor> {
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(READ_STATE)?;
         let key = read_key(guild_id, channel_id, author);
         match table.get(key.as_slice())? {
@@ -839,7 +802,8 @@ impl Store {
         channel_id: ChannelId,
         cursor: SyncCursor,
     ) -> Result<Vec<SignedEvent>> {
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(EVENTS_BY_CHANNEL)?;
         let prefix = channel_prefix(guild_id, channel_id);
         let mut locations = Vec::new();
@@ -1397,7 +1361,7 @@ impl Store {
     }
 
     fn has_event_inner(&self, event_id: EventId) -> Result<bool> {
-        let txn = self.db.begin_read()?;
+        let txn = self.shards.meta().begin_read()?;
         let table = txn.open_table(EVENTS_BY_ID)?;
         Ok(table.get(event_id.as_bytes().as_slice())?.is_some())
     }
@@ -1416,7 +1380,8 @@ impl Store {
             });
         }
 
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(EVENTS_BY_GUILD)?;
         let prefix = guild_id.as_bytes().as_slice();
 
@@ -1479,7 +1444,8 @@ impl Store {
     }
 
     fn get_member_inner(&self, guild_id: GuildId, author: AuthorId) -> Result<Option<MemberInfo>> {
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(MEMBERS)?;
         let Some(value) = table.get(member_key(guild_id, author).as_slice())? else {
             return Ok(None);
@@ -1488,7 +1454,8 @@ impl Store {
     }
 
     fn has_departed_inner(&self, guild_id: GuildId, author: AuthorId) -> Result<bool> {
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(META_SOURCE)?;
         let Some(value) = table.get(member_meta_key(guild_id, author).as_slice())? else {
             return Ok(false);
@@ -1710,7 +1677,7 @@ impl Store {
     }
 
     fn list_guilds_inner(&self) -> Result<Vec<GuildMeta>> {
-        let txn = self.db.begin_read()?;
+        let txn = self.shards.meta().begin_read()?;
         let table = txn.open_table(GUILDS)?;
         let mut guilds = Vec::new();
         for item in table.iter()? {
@@ -1726,7 +1693,7 @@ impl Store {
     }
 
     fn get_guild_inner(&self, guild_id: GuildId) -> Result<Option<GuildMeta>> {
-        let txn = self.db.begin_read()?;
+        let txn = self.shards.meta().begin_read()?;
         let table = txn.open_table(GUILDS)?;
         let Some(value) = table.get(guild_id.as_bytes().as_slice())? else {
             return Ok(None);
@@ -1735,7 +1702,8 @@ impl Store {
     }
 
     fn list_channels_inner(&self, guild_id: GuildId) -> Result<Vec<ChannelMeta>> {
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(CHANNELS)?;
         let prefix = guild_id.as_bytes().as_slice();
         let mut channels = Vec::new();
@@ -1755,7 +1723,8 @@ impl Store {
         guild_id: GuildId,
         channel_id: ChannelId,
     ) -> Result<Option<ChannelMeta>> {
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(CHANNELS)?;
         let Some(value) = table.get(channel_key(guild_id, channel_id).as_slice())? else {
             return Ok(None);
@@ -1768,7 +1737,8 @@ impl Store {
         guild_id: GuildId,
         category_id: ChannelId,
     ) -> Result<Option<CategoryMeta>> {
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(CATEGORIES)?;
         let Some(value) = table.get(channel_key(guild_id, category_id).as_slice())? else {
             return Ok(None);
@@ -1777,7 +1747,8 @@ impl Store {
     }
 
     fn list_categories_inner(&self, guild_id: GuildId) -> Result<Vec<CategoryMeta>> {
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(CATEGORIES)?;
         let prefix = guild_id.as_bytes().as_slice();
         let mut categories = Vec::new();
@@ -1804,7 +1775,8 @@ impl Store {
             .map(|category| (category.id, (category.created_at, category.name.clone())))
             .collect();
 
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let layouts = txn.open_table(CHANNEL_LAYOUT)?;
         let mut views = Vec::with_capacity(channels.len());
         for channel in channels {
@@ -1837,7 +1809,8 @@ impl Store {
     }
 
     fn list_members_inner(&self, guild_id: GuildId) -> Result<Vec<MemberInfo>> {
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(MEMBERS)?;
         let prefix = guild_id.as_bytes().as_slice();
         let mut members = Vec::new();
@@ -1866,7 +1839,8 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(EVENTS_BY_CHANNEL)?;
         let prefix = channel_prefix(guild_id, channel_id);
         // Keep only the last `limit` locations instead of collecting the whole
@@ -1910,7 +1884,8 @@ impl Store {
             });
         }
 
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(EVENTS_BY_CHANNEL)?;
         let prefix = channel_prefix(guild_id, channel_id);
         // An exclusive upper bound. A cursor names its event exactly; without
@@ -1958,19 +1933,22 @@ impl Store {
     }
 
     fn get_event_inner(&self, guild_id: GuildId, event_id: EventId) -> Result<Option<SignedEvent>> {
-        let location = {
-            let txn = self.db.begin_read()?;
+        let event_ref = {
+            let txn = self.shards.meta().begin_read()?;
             let table = txn.open_table(EVENTS_BY_ID)?;
             let Some(value) = table.get(event_id.as_bytes().as_slice())? else {
                 return Ok(None);
             };
-            EventLocation::from_bytes(value.value())?
+            EventRef::from_bytes(value.value())?
         };
-        let event = read_event(&self.guild_dir(guild_id), location)?;
-        // `EVENTS_BY_ID` is global while locations are guild-local. A location
-        // that happens to exist in the requested guild (every guild's first
-        // record starts at the same offset) must not turn into an id-confusion
-        // bug that returns somebody else's event.
+        // The id directory is global while locations are guild-local. A
+        // location that happens to exist in the requested guild (every guild's
+        // first record starts at the same offset) must not turn into an
+        // id-confusion bug that returns somebody else's event.
+        if event_ref.guild_id != guild_id {
+            return Ok(None);
+        }
+        let event = read_event(&self.guild_dir(guild_id), event_ref.location)?;
         if event.verify()? != event_id || event.body.guild_id != guild_id {
             return Ok(None);
         }
@@ -1994,7 +1972,8 @@ impl Store {
             ))
             .into());
         }
-        let txn = self.db.begin_write()?;
+        let db = self.shards.blob_db(id)?;
+        let txn = db.begin_write()?;
         {
             let mut table = txn.open_table(BLOBS)?;
             table.insert(id.as_bytes().as_slice(), bytes)?;
@@ -2004,7 +1983,8 @@ impl Store {
     }
 
     fn get_blob_inner(&self, id: AttachmentId) -> Result<Option<Vec<u8>>> {
-        let txn = self.db.begin_read()?;
+        let db = self.shards.blob_db(id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(BLOBS)?;
         let Some(value) = table.get(id.as_bytes().as_slice())? else {
             return Ok(None);
@@ -2104,22 +2084,30 @@ impl Store {
         location: EventLocation,
         event: &SignedEvent,
     ) -> Result<()> {
+        let guild_id = event.body.guild_id;
+        let guild_db = self.guild_db(guild_id)?;
+        let guild_txn = guild_db.begin_write()?;
+        insert_guild_event_indexes(&guild_txn, event_id, location, event)?;
+        let meta_txn = self.shards.meta().begin_write()?;
+        insert_meta_event_indexes(&meta_txn, event_id, guild_id, location, event)?;
+
         #[cfg(test)]
         if self.fail_index_commit.swap(false, Ordering::SeqCst) {
-            // Leave the rows in an uncommitted transaction, exactly as a
-            // failed commit does, then report the failure.
-            let txn = self.db.begin_write()?;
-            insert_event_indexes(&txn, event_id, location, event)?;
+            // Leave both transactions uncommitted, exactly as a failed commit
+            // does, then report the failure.
             return Err(CoreError::Backend("injected index commit failure".to_string()).into());
         }
-        let txn = self.db.begin_write()?;
-        insert_event_indexes(&txn, event_id, location, event)?;
-        txn.commit()?;
+
+        // The guild shard commits first: the payload is already durable in
+        // that guild's log, so recovery can rebuild the meta directory from it.
+        guild_txn.commit()?;
+        meta_txn.commit()?;
         Ok(())
     }
 
     fn read_author_state(&self, guild_id: GuildId, author: AuthorId) -> Result<AuthorState> {
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(AUTHOR_STATE)?;
         let Some(value) = table.get(author_key(guild_id, author).as_slice())? else {
             return Ok(AuthorState::default());
@@ -2128,7 +2116,8 @@ impl Store {
     }
 
     fn read_guild_clock(&self, guild_id: GuildId) -> Result<GuildClock> {
-        let txn = self.db.begin_read()?;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
         let table = txn.open_table(GUILD_CLOCK)?;
         let Some(value) = table.get(guild_id.as_bytes().as_slice())? else {
             return Ok(GuildClock::default());
@@ -2184,18 +2173,28 @@ impl Store {
             guilds.push((guild_id, path));
         }
 
+        // Drop index shards whose event log directory disappeared entirely.
+        // The logs are canonical, so a shard without a log is an orphan.
+        let visited_guilds: HashSet<[u8; 32]> = guilds
+            .iter()
+            .map(|(guild_id, _)| *guild_id.as_bytes())
+            .collect();
+        for (guild_id, _) in self.shards.guild_shard_files()? {
+            if !visited_guilds.contains(guild_id.as_bytes()) {
+                self.shards.remove_guild_shard(guild_id)?;
+            }
+        }
+
         // Pass one repairs each segment tail, streams the surviving records and
-        // prunes stale index rows. Events are dropped as soon as their id and
-        // location have been read; only the compact id/location pairs survive
-        // this pass, never the event bodies.
-        let mut valid_ids: HashMap<[u8; 32], [u8; 16]> = HashMap::new();
-        let mut visited_guilds: HashSet<[u8; 32]> = HashSet::new();
+        // prunes stale index rows in that guild's shard. Events are dropped as
+        // soon as their id and location have been read; only the compact
+        // id/location pairs survive this pass, never the event bodies.
+        let mut valid_ids: HashMap<[u8; 32], ([u8; 32], [u8; 16])> = HashMap::new();
         for (guild_id, path) in &guilds {
             // Repair a crash-torn tail now, not on the first append. A store
             // opened only for reading would otherwise keep a partial record
             // forever, and every recovery pass would have to skip it.
             AppendLog::open(path)?;
-            visited_guilds.insert(*guild_id.as_bytes());
 
             let mut valid_locations: HashSet<[u8; 16]> = HashSet::new();
             scan_guild_streaming(path, false, |location, event| {
@@ -2212,36 +2211,33 @@ impl Store {
                 }
                 let location = location.to_bytes();
                 valid_locations.insert(location);
-                valid_ids.insert(*event_id.as_bytes(), location);
+                valid_ids.insert(*event_id.as_bytes(), (*guild_id.as_bytes(), location));
                 Ok(())
             })?;
 
             // Locations are unique only within a guild: every guild's first
             // record lives at the same segment and offset. Pruning while this
-            // guild's own set is in hand keeps the check exact, and the set is
-            // dropped before the next guild is scanned.
-            let txn = self.db.begin_write()?;
+            // guild's own set is in hand keeps the check exact.
+            let db = self.guild_db(*guild_id)?;
+            let txn = db.begin_write()?;
             prune_stale_guild_indexes(&txn, *guild_id, &valid_locations)?;
             txn.commit()?;
         }
 
-        // A torn tail is truncated before this runs, but the index may still
-        // point at records that no longer exist (or never existed). Drop those
-        // before anything is validated: validation resolves reply, edit and
-        // reaction targets through the index, and a dangling row would turn a
-        // harmless stale reference into a read failure.
+        // A torn tail is truncated before this runs, but the meta directory
+        // may still point at records that no longer exist (or never existed).
+        // Drop those before anything is validated: validation resolves reply,
+        // edit and reaction targets through the index, and a dangling row
+        // would turn a harmless stale reference into a read failure.
         {
-            let txn = self.db.begin_write()?;
-            // A guild directory that disappeared entirely is never visited by
-            // the per-guild prune above, so sweep its rows out here.
-            prune_unvisited_guild_indexes(&txn, &visited_guilds)?;
+            let txn = self.shards.meta().begin_write()?;
+            prune_unvisited_guilds(&txn, &visited_guilds)?;
             prune_stale_event_ids(&txn, &valid_ids)?;
             txn.commit()?;
         }
         // The global sets are needed only for the prunes above; free them
         // before the validation pass so they do not sit alongside it.
         drop(valid_ids);
-        drop(visited_guilds);
 
         // Pass two validates and indexes one event at a time. Structural
         // problems still stop the open: a record that belongs to another guild
@@ -2251,6 +2247,11 @@ impl Store {
         // new record that current rules reject is logged and skipped rather
         // than indexed. Already indexed records are left exactly as they were.
         for (guild_id, path) in &guilds {
+            // A shard that did not exist is rebuilt from the log even when the
+            // meta directory still claims the events are indexed: the two
+            // shards can diverge if one file is lost on its own.
+            let fresh_shard = !self.shards.guild_shard_exists(*guild_id);
+            let db = self.guild_db(*guild_id)?;
             scan_guild_streaming(path, false, |location, event| {
                 let event_id = event.id()?;
                 if event.body.guild_id != *guild_id {
@@ -2263,7 +2264,7 @@ impl Store {
                     }
                     .into());
                 }
-                if self.has_event_inner(event_id)? {
+                if !fresh_shard && self.has_event_inner(event_id)? {
                     return Ok(());
                 }
                 if let Err(error) = self.validate_import(&event) {
@@ -2273,9 +2274,12 @@ impl Store {
                     return Ok(());
                 }
                 event.verify()?;
-                let txn = self.db.begin_write()?;
-                insert_event_indexes(&txn, event_id, location, &event)?;
-                txn.commit()?;
+                let guild_txn = db.begin_write()?;
+                insert_guild_event_indexes(&guild_txn, event_id, location, &event)?;
+                guild_txn.commit()?;
+                let meta_txn = self.shards.meta().begin_write()?;
+                insert_meta_event_indexes(&meta_txn, event_id, *guild_id, location, &event)?;
+                meta_txn.commit()?;
                 Ok(())
             })?;
         }
@@ -2336,44 +2340,30 @@ fn prune_location_table(
     Ok(())
 }
 
-/// Remove guild-scoped rows whose guild directory was not recovered at all.
+/// Remove `GUILDS` rows whose guild directory was not recovered at all.
 ///
-/// A per-guild prune cannot see a guild whose directory vanished, and with no
-/// guild directories at all it would never run. Locations are guild-scoped, so
-/// every row for a guild with no recovered log is dangling by definition.
-fn prune_unvisited_guild_indexes(
-    txn: &WriteTransaction,
-    visited: &HashSet<[u8; 32]>,
-) -> Result<()> {
-    prune_unvisited_table(txn, EVENTS_BY_GUILD, visited)?;
-    prune_unvisited_table(txn, EVENTS_BY_CHANNEL, visited)?;
-    Ok(())
-}
-
-fn prune_unvisited_table(
-    txn: &WriteTransaction,
-    table: TableDefinition<&[u8], &[u8]>,
-    visited: &HashSet<[u8; 32]>,
-) -> Result<()> {
+/// The guild event logs are canonical, so a directory that vanished takes its
+/// index shard with it; the meta directory must not keep advertising it.
+fn prune_unvisited_guilds(txn: &WriteTransaction, visited: &HashSet<[u8; 32]>) -> Result<()> {
     let stale: Vec<Vec<u8>> = {
-        let table = txn.open_table(table)?;
+        let table = txn.open_table(GUILDS)?;
         let mut stale = Vec::new();
         for item in table.iter()? {
             let (key, _) = item?;
             let key = key.value();
-            let Some(guild) = key.get(..32) else {
-                stale.push(key.to_vec());
-                continue;
+            let valid = key.len() == 32 && {
+                let mut guild = [0u8; 32];
+                guild.copy_from_slice(key);
+                visited.contains(&guild)
             };
-            let guild: [u8; 32] = guild.try_into().expect("length checked");
-            if !visited.contains(&guild) {
+            if !valid {
                 stale.push(key.to_vec());
             }
         }
         stale
     };
     if !stale.is_empty() {
-        let mut table = txn.open_table(table)?;
+        let mut table = txn.open_table(GUILDS)?;
         for key in stale {
             table.remove(key.as_slice())?;
         }
@@ -2385,11 +2375,11 @@ fn prune_unvisited_table(
 /// guild log.
 ///
 /// The table has no guild in its key, so it is checked against the exact
-/// id/location pair. Another guild having a record at the same location must
-/// not keep a lost guild's row alive.
+/// guild/id/location triple. Another guild having a record at the same location
+/// must not keep a lost guild's row alive.
 fn prune_stale_event_ids(
     txn: &WriteTransaction,
-    valid_ids: &HashMap<[u8; 32], [u8; 16]>,
+    valid_ids: &HashMap<[u8; 32], ([u8; 32], [u8; 16])>,
 ) -> Result<()> {
     let stale: Vec<Vec<u8>> = {
         let table = txn.open_table(EVENTS_BY_ID)?;
@@ -2397,16 +2387,17 @@ fn prune_stale_event_ids(
         for item in table.iter()? {
             let (key, value) = item?;
             let key = key.value();
-            let value: &[u8] = value.value();
-            let valid = if value.len() == 16 {
-                let location = <[u8; 16]>::try_from(value).expect("length checked");
-                <[u8; 32]>::try_from(key)
-                    .ok()
-                    .and_then(|event_id| valid_ids.get(&event_id).copied())
-                    == Some(location)
-            } else {
-                false
-            };
+            let valid = EventRef::from_bytes(value.value())
+                .ok()
+                .is_some_and(|event_ref| {
+                    <[u8; 32]>::try_from(key)
+                        .ok()
+                        .and_then(|event_id| valid_ids.get(&event_id).copied())
+                        == Some((
+                            *event_ref.guild_id.as_bytes(),
+                            event_ref.location.to_bytes(),
+                        ))
+                });
             if !valid {
                 stale.push(key.to_vec());
             }
@@ -2520,7 +2511,55 @@ fn claim_metadata(txn: &WriteTransaction, key: &[u8], source: EventSource) -> Re
     Ok(true)
 }
 
-fn insert_event_indexes(
+/// Write the meta-shard rows for one event.
+///
+/// Every event contributes its global id directory entry. A creation event
+/// additionally owns the guild's row in `GUILDS`; the claim is kept in the same
+/// shard so the two can be written in one transaction and a wiped meta shard
+/// rebuilds both together.
+fn insert_meta_event_indexes(
+    txn: &WriteTransaction,
+    event_id: EventId,
+    guild_id: GuildId,
+    location: EventLocation,
+    event: &SignedEvent,
+) -> Result<()> {
+    let body = &event.body;
+    {
+        let event_ref = EventRef { guild_id, location };
+        let mut table = txn.open_table(EVENTS_BY_ID)?;
+        table.insert(
+            event_id.as_bytes().as_slice(),
+            event_ref.to_bytes().as_slice(),
+        )?;
+    }
+
+    if let EventKind::GuildCreated { name } = &body.kind {
+        let source = EventSource {
+            lamport: body.lamport,
+            event_id,
+            removed: false,
+        };
+        if claim_metadata(txn, &guild_meta_key(guild_id), source)? {
+            let guild = GuildMeta {
+                id: guild_id,
+                name: name.trim().to_string(),
+                founder: body.author,
+                created_at: body.timestamp,
+            };
+            let mut table = txn.open_table(GUILDS)?;
+            let value = postcard::to_allocvec(&guild)?;
+            table.insert(guild_id.as_bytes().as_slice(), value.as_slice())?;
+        }
+    }
+    Ok(())
+}
+
+/// Write the per-guild index rows for one event into that guild's shard.
+///
+/// The global `EVENTS_BY_ID` directory and the `GUILDS` row are written by
+/// [`insert_meta_event_indexes`] instead, because they live in the meta shard.
+fn insert_guild_event_indexes(
     txn: &WriteTransaction,
     event_id: EventId,
     location: EventLocation,
@@ -2534,10 +2573,6 @@ fn insert_event_indexes(
         removed: false,
     };
 
-    {
-        let mut table = txn.open_table(EVENTS_BY_ID)?;
-        table.insert(event_id.as_bytes().as_slice(), location_bytes.as_slice())?;
-    }
     {
         let mut table = txn.open_table(EVENTS_BY_GUILD)?;
         let key = guild_event_key(body.guild_id, body.lamport, event_id);
@@ -2593,20 +2628,10 @@ fn insert_event_indexes(
     let member_meta_key = member_meta_key(body.guild_id, body.author);
 
     match &body.kind {
-        EventKind::GuildCreated { name } => {
-            let key = guild_meta_key(body.guild_id);
-            if claim_metadata(txn, &key, source)? {
-                let guild = GuildMeta {
-                    id: body.guild_id,
-                    name: name.trim().to_string(),
-                    founder: body.author,
-                    created_at: body.timestamp,
-                };
-                let mut table = txn.open_table(GUILDS)?;
-                let value = postcard::to_allocvec(&guild)?;
-                table.insert(body.guild_id.as_bytes().as_slice(), value.as_slice())?;
-            }
-        }
+        // The guild directory row lives in the meta shard, written by
+        // `insert_meta_event_indexes`; the guild shard only records the
+        // generic indexes above for a creation event.
+        EventKind::GuildCreated { .. } => {}
         EventKind::ChannelCreated { name } => {
             if let Some(channel_id) = body.channel_id {
                 let key = channel_meta_key(body.guild_id, channel_id);
