@@ -1,9 +1,10 @@
 # Hybrid post-quantum signature envelope
 
 Date: 2026-12-11
-Status: envelope and Ed25519 backend implemented on `pq-signatures`. **No
-post-quantum signature is produced or verified.** The ML-DSA-65 backend is
-declared and refused.
+Status: envelope and both backends (Ed25519 and ML-DSA-65) implemented on
+`pq-ml-dsa`. Event wiring is **pending**: events, identity and control frames
+are still Ed25519-only, so no event-level post-quantum signature protection is
+claimed.
 
 ## Intent
 
@@ -13,15 +14,15 @@ today and, with a future quantum computer, forge a signature under an
 later" signature risk.
 
 The media KEM was already upgraded to X-Wing (X25519 + ML-KEM-768, merged
-`03b3e25`). Signatures are the remaining classical-only part of the protocol.
-This pass ships the envelope that will carry a hybrid signature, plus the
-Ed25519 backend and the refusal machinery. It deliberately does **not** ship an
-ML-DSA backend, because the RustCrypto `ml-dsa` crate is not available in this
-environment: there is no registry copy and crates.io returns 403 for it.
+`03b3e25`). Signatures were the remaining classical-only part of the protocol.
+The RustCrypto `ml-dsa` crate is now available here and pinned at `0.1.3`; a
+probe generated `MlDsa65` keys, signed and verified, and reported the expected
+`pk=1952`, `sig=3309` sizes. This pass adds the real ML-DSA-65 backend behind
+the envelope fixed in the earlier pass, so no wire change was needed.
 
-The point of this pass is that adding ML-DSA later is a backend change, not
-another wire change. Today a future hybrid signature is structurally accepted
-by the decoder and refused by verification. It is never silently trusted.
+The backend is not event wiring. `ovvc-core` still signs events, identity and
+control frames with Ed25519 only, so the harvest-now, forge-later risk for
+event signatures is **not** closed by this pass.
 
 ## Non-goals
 
@@ -75,7 +76,7 @@ canonical encoder emits them in `available_schemes()` order.
 | Id | Name | `as_str()` | State | Body bytes |
 | --- | --- | --- | --- | --- |
 | `1` | Ed25519 | `ed25519` | available | 64 |
-| `2` | ML-DSA-65 (FIPS 204) | `ml-dsa-65` | declared, unavailable | 3309 (future) |
+| `2` | ML-DSA-65 (FIPS 204) | `ml-dsa-65` | available | 3309 |
 
 The ids are stable and must never be reused. `SignatureScheme::from_id` maps
 only these two ids; any other id is an unknown scheme.
@@ -101,11 +102,23 @@ pub enum SignatureScheme { Ed25519 = 1, MlDsa65 = 2 }
 pub struct SignaturePart { pub scheme: SignatureScheme, pub bytes: Vec<u8> }
 pub struct HybridSignature { pub parts: Vec<SignaturePart> }
 
-pub fn available_schemes() -> &'static [SignatureScheme]; // [Ed25519]
+pub struct HybridKeypair {
+    pub ed25519: SigningKey,
+    pub ml_dsa: ml_dsa::SigningKey<MlDsa65>,
+}
+pub struct HybridPublicKey {
+    pub ed25519: VerifyingKey,
+    pub ml_dsa: ml_dsa::VerifyingKey<MlDsa65>,
+}
+
+pub trait HybridSigner { /* fn sign_parts(...) */ }
+pub trait HybridVerifier { /* fn requires(...), fn verify_part(...) */ }
+
+pub fn available_schemes() -> &'static [SignatureScheme]; // [Ed25519, MlDsa65]
 pub fn scheme_available(scheme: SignatureScheme) -> SignatureResult<()>;
-pub fn sign_hybrid(key: &SigningKey, message: &[u8]) -> HybridSignature;
-pub fn verify_hybrid(
-    key: &VerifyingKey,
+pub fn sign_hybrid<K: HybridSigner + ?Sized>(key: &K, message: &[u8]) -> HybridSignature;
+pub fn verify_hybrid<V: HybridVerifier + ?Sized>(
+    keys: &V,
     message: &[u8],
     signature: &HybridSignature,
 ) -> SignatureResult<()>;
@@ -113,17 +126,27 @@ pub fn verify_hybrid(
 
 - `SignatureScheme::as_str()` returns `ed25519` or `ml-dsa-65`. `from_id` is a
   stable inverse for the two declared ids.
-- `available_schemes()` returns exactly `[Ed25519]`.
-- `scheme_available(Ed25519)` is `Ok`. `scheme_available(MlDsa65)` is the stable
-  error `signature scheme unavailable: ml-dsa-65`.
-- `sign_hybrid` iterates `available_schemes()` and emits one Ed25519 part. It
-  cannot emit an ML-DSA-65 part or a placeholder.
-- `verify_hybrid` verifies **every** declared part. It refuses an empty part
-  list, a duplicate scheme, an empty part, an unavailable scheme and an
-  unknown scheme id. A single failing part fails the whole signature.
+- `available_schemes()` returns exactly `[Ed25519, MlDsa65]`, Ed25519 first so
+  every earlier Ed25519 wire byte is unchanged.
+- `scheme_available` is `Ok` for both declared schemes.
+- `HybridKeypair::generate()` fills one 32-byte seed from the system RNG.
+  `from_seed(&[u8; 32])` derives both halves deterministically: Ed25519 uses
+  the seed directly and the ML-DSA-65 seed is BLAKE3 domain-separated from the
+  same input. `public()` returns both verifying keys.
+- `sign_hybrid` produces one part per scheme the key can provide, in
+  `available_schemes()` order. A `HybridKeypair` emits `[Ed25519, MlDsa65]`. A
+  bare Ed25519 `SigningKey` still emits only the Ed25519 part, so the earlier
+  classical-only API keeps working.
+- `verify_hybrid` verifies **every** declared part. A `HybridPublicKey`
+  requires both parts: a missing ML-DSA-65 part is `hybrid signature is
+  missing required scheme: ml-dsa-65`. A bare Ed25519 `VerifyingKey` refuses an
+  ML-DSA-65 part with `no verifying key for signature scheme: ml-dsa-65`; a
+  bare ML-DSA-65 verifying key does the inverse. Every part is still verified
+  independently and a single failure fails the whole signature.
 - Ed25519 verification uses `ed25519-dalek` 2.2's `verify_strict` on the full
-  64-byte body. The crate does not implement or reimplement Ed25519, and the
-  verification does not branch on secret key bytes.
+  64-byte body. ML-DSA-65 verification uses the RustCrypto `ml-dsa` crate on
+  the full 3309-byte body. The crate does not implement or reimplement either
+  primitive, and neither verification branches on secret key bytes.
 
 ### Refusal rules
 
@@ -140,125 +163,99 @@ pub fn verify_hybrid(
 | Envelope over 16 KiB | `hybrid signature envelope is too large` |
 | Body over `u16::MAX` on encode | `signature part is too large: <scheme>` |
 | Wrong Ed25519 body length | `signature part has the wrong length: ed25519` |
-| Ed25519 verification failure | `signature verification failed` |
-| Declared but unavailable scheme | `signature scheme unavailable: ml-dsa-65` |
+| Wrong ML-DSA-65 body length or undecodable body | `signature part has the wrong length: ml-dsa-65` |
+| Ed25519 or ML-DSA-65 verification failure | `signature verification failed` |
+| Part whose scheme has no key in the verifier | `no verifying key for signature scheme: <scheme>` |
+| Verifier requires a scheme the signature omits | `hybrid signature is missing required scheme: <scheme>` |
+| Declared but unavailable scheme (future) | `signature scheme unavailable: <scheme>` |
 
 The encoder applies the same duplicate, empty and size checks as the decoder,
 so a signature that cannot be decoded is also not produced. Construction of
-`HybridSignature::new` remains infallible so a future two-part signature can be
-built for testing before a backend exists; verification is the trust gate.
+`HybridSignature::new` remains infallible; verification is the trust gate.
+
+## Dependency
+
+| Crate | Version | Features | Notes |
+| --- | --- | --- | --- |
+| `ml-dsa` | `=0.1.3` | `alloc`, `getrandom`, `zeroize` | RustCrypto ML-DSA (FIPS 204). Default features are off, so `pkcs8` is not compiled. The crate has not been independently audited; the exact pin is deliberate. |
+
+The dev and test profiles optimise `ml-dsa`, `module-lattice` and `shake` at
+`opt-level = 3`, matching the existing treatment of `ed25519-dalek` and
+`sha2`, because the default debug speed makes a sign/verify budget meaningless.
 
 ## What this pass proves
 
-- Ed25519 through `sign_hybrid` verifies through `verify_hybrid`.
-- Flipping one signature byte fails with `signature verification failed`.
-- Flipping one message byte fails with the same error.
-- A canonical envelope round-trips byte-for-byte.
+- A generated `HybridKeypair` signs and verifies both parts together, and each
+  part verifies individually through the matching verifying key.
+- Flipping the Ed25519 part, flipping the ML-DSA-65 part, and flipping the
+  message each fail with `signature verification failed`.
+- A signature verified with the correct Ed25519 key but a different ML-DSA-65
+  key is refused.
+- An Ed25519-only signature is refused with `hybrid signature is missing
+  required scheme: ml-dsa-65` when the verifier requires both parts.
+- A bare Ed25519 verifier refuses an ML-DSA-65 part with `no verifying key for
+  signature scheme: ml-dsa-65`.
+- A two-part canonical envelope round-trips byte-for-byte.
 - Empty part lists, duplicate schemes, unknown scheme ids, truncated input,
   trailing bytes and over-long input are each rejected with a distinct,
   stable error.
-- A hand-built `[Ed25519, MlDsa65]` signature encodes and decodes structurally
-  (both schemes are known and length-delimited), but `verify_hybrid` refuses it
-  with `signature scheme unavailable: ml-dsa-65`. A future hybrid is therefore
-  neither a parse error nor falsely trusted.
-- `available_schemes()` is exactly `[Ed25519]`.
+- ML-DSA-65 sizes are asserted: 1952-byte verifying key, 3309-byte signature.
+  A dependency change that moves either size fails the test.
+- A 1 KiB message signs and verifies. In the dev/test profile with the optimised
+  crate tree the measured cost is about **9–10 ms per sign and 0.9–1.0 ms per
+  verify**, with a 3381-byte two-part envelope. Measure the release binary
+  before committing to an event-rate budget.
 
-Evidence was produced with a temporary example under
-`crates/ovvc-crypto/examples/` and the example was deleted before commit. The
-transcript is in the commit report. No test was added or run in this pass.
+These are behavioural tests, not FIPS 204 known-answer vectors. KAT vectors
+and an independent implementation cross-check remain requirements before the
+scheme is enabled on events.
 
-## What is blocked, and why
+## Backend implemented, event wiring pending
 
-**No post-quantum signature exists in this build.** Concretely:
-
-1. The RustCrypto `ml-dsa` crate is not present in the local registry and
-   crates.io returns 403. It cannot be added without network access to a
-   registry copy that does not exist here.
-2. Hand-writing ML-DSA is not acceptable for a security primitive. It would
-   be unaudited, unreviewed and almost certainly wrong on side channels.
-3. Vendoring an unaudited ML-DSA crate is out of scope and would bypass the
-   project's dependency review.
-4. Emitting an empty or dummy ML-DSA part would make the signature *look*
-   post-quantum while providing no post-quantum security. That is worse than
-   Ed25519 alone, because it would hide the remaining risk.
-
-Consequences today:
+**No event-level post-quantum signature exists in this build.** The backend is
+real, but `ovvc-core` is untouched, so:
 
 - Event, invite, identity and control-frame signatures remain Ed25519 only.
 - The harvest-now, forge-later risk for signatures is **not** closed.
 - Media key agreement is hybrid post-quantum already; media confidentiality is
   protected, but the signed control frames that authorise a media key are
   still Ed25519.
-- `ovvc-core` is untouched, so `AuthorId`, the identity file and the event
-  signature stay as they are in this lane.
+- `AuthorId`, the identity file, the event signature and every verifier stay as
+  they are in this lane.
 
-## Exact steps to fill the ML-DSA backend
+The event-wiring lane must:
 
-Do these when a reviewed, available `ml-dsa` crate exists. The envelope does
-not change.
-
-1. **Add the dependency.** Add `ml-dsa` to `[workspace.dependencies]` in the
-   root `Cargo.toml` with an exact pin and no `hazmat` feature in release
-   builds, then add `ml-dsa.workspace = true` to
-   `crates/ovvc-crypto/Cargo.toml`. Record the version and audit status in
-   `SECURITY.md` and the dependency notes.
-2. **Pick the parameter set.** Use ML-DSA-65 (FIPS 204) to match the declared
-   id `2`. Its signature body is 3309 bytes and its verifying key is 1952
-   bytes. Do not silently choose ML-DSA-44 or ML-DSA-87 under the same id.
-3. **Implement `sign_hybrid`.** In the `SignatureScheme::MlDsa65` arm, sign the
-   same `message` with the ML-DSA-65 signing key and push a
-   `SignaturePart { scheme: MlDsa65, bytes }`. The part order should follow
-   `available_schemes()`, with Ed25519 first for a stable byte layout.
-4. **Implement `verify_hybrid`.** Replace the refusal arm with an ML-DSA-65
-   verification. Parse the body with an explicit 3309-byte length check
-   (reject other lengths as `signature part has the wrong length`), verify
-   against the ML-DSA public key, and map failure to
-   `signature verification failed`. Every declared part must still verify.
-5. **Publish the scheme.** Add `MlDsa65` to the `AVAILABLE` slice in
-   `available_schemes()`. `scheme_available` then needs no ML-DSA refusal arm;
-   the compiler will force the decision when the enum changes.
-6. **Carry the PQ key.** A hybrid *signature* needs a hybrid *identity*. This
-   is the `ovvc-core` change intentionally excluded here:
-   - extend the identity file and event signature with the 1952-byte ML-DSA-65
-     verifying key and the 3309-byte signature body;
-   - bump the identity and event version;
-   - keep `AuthorId` as the Ed25519 key for compatibility, or introduce a new
-     identity version that binds both keys. Do not silently change the
-     `AuthorId` derivation;
-   - carry both parts through postcard and through every verifier.
-7. **Add known-answer tests.** Before enabling the scheme in production, add
-   FIPS 204 known-answer vectors, cross-check against an independent
-   implementation, and test:
-   - sign/verify with both parts;
-   - a flipped ML-DSA signature byte fails;
-   - a flipped message byte fails;
-   - a wrong ML-DSA body length is refused;
-   - a missing ML-DSA part fails when the verifier requires both;
-   - an Ed25519-only signature is still accepted only by callers that allow
-     the classical-only policy.
-8. **Keep the envelope version at `1`.** Adding a part does not change the
-   layout because bodies are length-delimited and scheme-tagged. Bump the
-   version only for an incompatible envelope change, such as a new count width
-   or an ordered-part rule.
-9. **State the policy.** Decide whether a hybrid verifier requires both parts
-   or accepts Ed25519-only from an older peer, and encode that decision at the
-   event/identity version boundary. This envelope does not make that policy
-   choice.
+1. **Carry both verifying keys.** Extend the identity file with the 1952-byte
+   ML-DSA-65 verifying key and bump the identity version. Keep `AuthorId` as
+   the Ed25519 key for compatibility, or introduce a new identity version that
+   binds both keys; do not silently change the `AuthorId` derivation.
+2. **Carry the signature.** Replace or extend the fixed 64-byte event signature
+   with the `HybridSignature` envelope (or equivalent two-part fields), bump
+   `EVENT_VERSION`, and carry both parts through postcard and every verifier.
+3. **State the policy.** Decide whether every new event requires both parts or
+   whether a dual-read window accepts Ed25519-only from older peers, and encode
+   that decision at the event/identity version boundary. The envelope supports
+   both; it does not choose.
+4. **Keep the envelope version at `1`.** Adding a part did not change the
+   layout because bodies are length-delimited and scheme-tagged. Bump it only
+   for an incompatible envelope change.
+5. **Add FIPS 204 known-answer vectors** and an independent implementation
+   cross-check before production enablement.
 
 ## Files
 
 - `crates/ovvc-crypto/src/signature.rs`: envelope, scheme enum, encoder,
-  decoder, Ed25519 backend, refusal errors.
+  decoder, Ed25519 and ML-DSA-65 backends, hybrid keypair, refusal errors.
 - `crates/ovvc-crypto/src/lib.rs`: module docs and exports.
-- `crates/ovvc-crypto/Cargo.toml`: adds the already-locked
-  `ed25519-dalek` workspace dependency.
+- `crates/ovvc-crypto/Cargo.toml`: adds the `ml-dsa` workspace dependency.
+- `Cargo.toml`: pins `ml-dsa = 0.1.3` and optimises its crate tree for dev/test.
 
 ## Alternatives considered
 
 1. **Write ML-DSA by hand.** Rejected. A hand-written lattice signature is not
    reviewable here and has no business protecting event authenticity.
-2. **Vendor a crate from a URL.** Rejected. No audit trail, and the requested
-   crate is not available.
+2. **Vendor a crate from a URL.** Rejected. No audit trail; the registry
+   `ml-dsa` crate is now available and pinned instead.
 3. **Send a zero-length ML-DSA part now.** Rejected. It would make the wire
    format look hybrid while the security stays classical, and it would train
    verifiers to accept a meaningless part.
