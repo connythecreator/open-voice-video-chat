@@ -306,8 +306,12 @@ and visible but not yet enforced. Video is single-layer VP9 over the same media
 transports as
 voice, the GUI exposes camera and screen-share controls, and the TUI does not
 yet. Camera capture needs the `v4l2` feature, and real-hardware capture is
-unverified. There is no plugin loader or sandbox, no server-authoritative mode
-and no relay-only path, and the frontends hide those controls as well. Media
+unverified. The plugin sandbox and host runtime now exist as a library
+(`crates/ovvc-plugin`): signed manifests, a capability allowlist, and a
+bubblewrap profile with a tmpfs root, no network namespace and no access to the
+host home or data dir. It is not wired into the daemon yet, so the frontends
+still hide plugin controls, and there is no server-authoritative mode or
+relay-only path. Media
 keys rotate per epoch, not per message, so there is forward secrecy for an old
 epoch but no full ratchet; key confirmation is explicit. Media keys are hybrid,
 but identity and event signatures are still Ed25519 only. The live audio backend
