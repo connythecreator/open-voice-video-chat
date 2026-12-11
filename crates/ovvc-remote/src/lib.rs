@@ -25,7 +25,7 @@ use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
     ChannelView, CoreError, DirectConversation, EventId, EventPage, GuildId, GuildMeta, Invite,
-    MemberInfo, MemberProfile, QuietHours, SignedEvent, SyncCursor,
+    MemberInfo, MemberProfile, QuietHours, SignedEvent, SyncCursor, ThreadView,
 };
 use ovvc_ipc::{
     CAP_AUDIO_DEVICES, CAP_CAPABILITIES, CAP_CHANNEL_EVENTS_AFTER, CAP_EVENTS_AFTER,
@@ -803,6 +803,38 @@ impl RemoteClient {
             parent,
         })? {
             Reply::Channel(channel) => Ok(channel),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn create_thread(
+        &self,
+        guild_id: GuildId,
+        name: &str,
+        parent_message: EventId,
+    ) -> ClientResult<ChannelMeta> {
+        match self.call(Op::CreateThread {
+            guild_id,
+            name: name.to_string(),
+            parent_message,
+        })? {
+            Reply::Channel(channel) => Ok(channel),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn list_threads(
+        &self,
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: Option<EventId>,
+    ) -> ClientResult<Vec<ThreadView>> {
+        match self.call(Op::ListThreads {
+            guild_id,
+            parent_channel,
+            parent_message,
+        })? {
+            Reply::Threads(threads) => Ok(threads),
             other => Err(unexpected(other)),
         }
     }

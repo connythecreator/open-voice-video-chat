@@ -12,10 +12,10 @@ use ovvc_config::{
 use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, ChannelId, ChannelKind, ChannelMeta, Diagnostic,
-    DirectConversation, ErrorClass, EventKind, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES,
-    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
-    MemberProfile, SignedEvent, SyncCursor, TimelineEntry, direct_guild_id, hash_bytes,
-    parse_mentions, safe_file_name, timeline,
+    DirectConversation, ErrorClass, EventId, EventKind, GuildId, GuildMeta, Invite,
+    MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    MAX_PROFILE_PRONOUNS_BYTES, MemberProfile, SignedEvent, SyncCursor, TimelineEntry,
+    direct_guild_id, hash_bytes, parse_mentions, safe_file_name, timeline,
 };
 use ovvc_frontend::{
     Presence, append_marker, human_size, media_label, member_markers, policy_axis_rows,
@@ -186,6 +186,11 @@ enum Command {
     Channel {
         #[command(subcommand)]
         command: ChannelCommand,
+    },
+    /// List the threads opened under a message.
+    Thread {
+        #[command(subcommand)]
+        command: ThreadCommand,
     },
     /// Send a message to a channel.
     Send {
@@ -496,9 +501,24 @@ enum ChannelCommand {
         /// Create a voice channel instead of a text channel.
         #[arg(long)]
         voice: bool,
+        /// Open a thread under this message (event id or unique prefix)
+        /// instead of creating an ordinary channel.
+        #[arg(long = "thread-of", alias = "thread", value_name = "EVENT")]
+        thread_of: Option<String>,
     },
     /// List channels in a commune.
     List { guild: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ThreadCommand {
+    /// List the threads under one message.
+    List {
+        guild: String,
+        channel: String,
+        /// The parent message: event id or unique prefix.
+        message: String,
+    },
 }
 
 fn main() {
@@ -558,6 +578,7 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
         }
         Command::Guild { command } => guild_command(session, command),
         Command::Channel { command } => channel_command(session, command),
+        Command::Thread { command } => thread_command(session, command),
         Command::Send {
             guild,
             channel,
@@ -1130,8 +1151,27 @@ fn guild_command(session: &Session, command: GuildCommand) -> Result<()> {
 fn channel_command(session: &Session, command: ChannelCommand) -> Result<()> {
     let client = session.open()?;
     match command {
-        ChannelCommand::Create { guild, name, voice } => {
+        ChannelCommand::Create {
+            guild,
+            name,
+            voice,
+            thread_of,
+        } => {
             let guild = client.find_guild(&guild)?;
+            if let Some(parent) = thread_of {
+                if voice {
+                    bail!("--voice cannot be combined with --thread-of");
+                }
+                let parent = resolve_parent_message(&client, guild.id, &parent)?;
+                let channel = client.create_thread(guild.id, &name, parent.id()?)?;
+                outln!(
+                    "created thread #{} ({}) under message {}",
+                    safe(&channel.name),
+                    channel.id,
+                    parent.id()?
+                );
+                return Ok(());
+            }
             let kind = if voice {
                 ChannelKind::Voice
             } else {
@@ -1144,6 +1184,38 @@ fn channel_command(session: &Session, command: ChannelCommand) -> Result<()> {
         ChannelCommand::List { guild } => {
             let guild = client.find_guild(&guild)?;
             print_channels(&client, guild.id)
+        }
+    }
+}
+
+fn thread_command(session: &Session, command: ThreadCommand) -> Result<()> {
+    let client = session.open()?;
+    match command {
+        ThreadCommand::List {
+            guild,
+            channel,
+            message,
+        } => {
+            let guild = client.find_guild(&guild)?;
+            let channel = client.find_channel(guild.id, &channel)?;
+            let parent = resolve_message(&client, guild.id, channel.id, &message)?;
+            let threads = client.list_threads(guild.id, channel.id, Some(parent.id()?))?;
+            if threads.is_empty() {
+                outln!(
+                    "no threads under message {} in #{}",
+                    parent.id()?,
+                    safe(&channel.name)
+                );
+            }
+            for thread in threads {
+                outln!(
+                    "#{}  {}  parent message {}",
+                    safe(&thread.channel.name),
+                    thread.channel.id,
+                    thread.parent_message
+                );
+            }
+            Ok(())
         }
     }
 }
@@ -2957,6 +3029,44 @@ fn resolve_message(
         .collect();
     match matches.len() {
         0 => bail!("no message with id '{needle}' in this channel"),
+        1 => Ok(matches.into_iter().next().expect("one match")),
+        _ => bail!("message id '{needle}' is ambiguous"),
+    }
+}
+
+/// Resolve a thread parent by exact event id or unique prefix anywhere in the
+/// commune. `channel create --thread-of` has no channel argument, so unlike
+/// [`resolve_message`] it searches every channel the local store knows.
+fn resolve_parent_message(
+    client: &RemoteClient,
+    guild_id: GuildId,
+    needle: &str,
+) -> Result<SignedEvent> {
+    let needle = needle.trim();
+    if let Ok(id) = needle.parse::<EventId>() {
+        let Some(event) = client.get_event(guild_id, id)? else {
+            bail!("no message with id '{needle}' in this commune");
+        };
+        if !event.body.kind.is_message() {
+            bail!("parent message '{needle}' is not a message");
+        }
+        return Ok(event);
+    }
+
+    let mut matches = Vec::new();
+    for view in client.list_channel_views(guild_id)? {
+        let events = recent_events(client, guild_id, view.id, 1000)?;
+        for event in events {
+            if !event.body.kind.is_message() {
+                continue;
+            }
+            if event.id()?.to_hex().starts_with(needle) {
+                matches.push(event);
+            }
+        }
+    }
+    match matches.len() {
+        0 => bail!("no message with id '{needle}' in this commune"),
         1 => Ok(matches.into_iter().next().expect("one match")),
         _ => bail!("message id '{needle}' is ambiguous"),
     }

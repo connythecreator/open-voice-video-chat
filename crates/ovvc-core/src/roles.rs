@@ -87,7 +87,7 @@ impl Permission {
     /// Reserved: guild name, audit policy, roster adoption.
     pub const MANAGE_GUILD: u64 = 1 << 11;
     pub const CREATE_INVITE: u64 = 1 << 12;
-    /// Reserved for Phase 2.5.
+    /// Open a thread under a message in a text channel (Phase 2.5).
     pub const CREATE_THREADS: u64 = 1 << 13;
     /// Reserved for Phase 2.6.
     pub const MANAGE_EMOJI: u64 = 1 << 14;
@@ -396,6 +396,7 @@ pub mod denied {
     pub const MANAGE_MESSAGES: &str = "manage messages";
     pub const TIME_MEMBERS_OUT: &str = "time members out";
     pub const MANAGE_CHANNELS: &str = "manage channels";
+    pub const CREATE_THREADS: &str = "create threads";
     pub const KICK_MEMBERS: &str = "kick members";
     pub const BAN_MEMBERS: &str = "ban members";
     pub const MANAGE_ROLES: &str = "manage roles";
@@ -576,6 +577,15 @@ pub fn authorize(
         | EventKind::ChannelRenamed { .. }
         | EventKind::ChannelMoved { .. } => {
             require(Permission::MANAGE_CHANNELS, denied::MANAGE_CHANNELS)
+        }
+        // Opening a thread is a send-side act, not channel management: the
+        // dedicated `CREATE_THREADS` bit is in `DEFAULT_EVERYONE`, so any
+        // member may open one unless a role or channel override denies it.
+        // A guild can therefore let people talk in threads without letting
+        // them rename or create channels. This is the one gate; the import and
+        // local write paths both call it (§5.1).
+        EventKind::ChannelCreatedV3 { .. } => {
+            require(Permission::CREATE_THREADS, denied::CREATE_THREADS)
         }
 
         // Role definitions and assignments: MANAGE_ROLES plus the hierarchy

@@ -5152,6 +5152,24 @@ impl Daemon {
                     .permissions(guild_id, channel_id)
                     .map_err(to_ipc)?,
             }),
+            Op::CreateThread {
+                guild_id,
+                name,
+                parent_message,
+            } => Ok(Reply::Channel(
+                self.client
+                    .create_thread(guild_id, &name, parent_message)
+                    .map_err(to_ipc)?,
+            )),
+            Op::ListThreads {
+                guild_id,
+                parent_channel,
+                parent_message,
+            } => Ok(Reply::Threads(
+                self.client
+                    .list_threads(guild_id, parent_channel, parent_message)
+                    .map_err(to_ipc)?,
+            )),
             Op::History {
                 guild_id,
                 channel_id,
