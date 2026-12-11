@@ -159,6 +159,57 @@ impl From<VoiceProfile> for ProfileSet {
     }
 }
 
+/// The local media caps a call must not exceed.
+///
+/// A call intersects every member's advertised profiles and then applies this
+/// ceiling, so a Standard-capable member is still held to Low when the local
+/// profile says so. Video and screen sharing are refused rather than silently
+/// dropped, because a member asking for a camera needs to know it will not
+/// start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaLimits {
+    /// The best voice profile this call may negotiate.
+    pub ceiling: VoiceProfile,
+    /// Whether a member may start video.
+    pub allow_video: bool,
+    /// Whether a member may share a screen.
+    pub allow_screen_share: bool,
+}
+
+impl Default for MediaLimits {
+    fn default() -> Self {
+        Self {
+            ceiling: VoiceProfile::Standard,
+            allow_video: true,
+            allow_screen_share: true,
+        }
+    }
+}
+
+impl MediaLimits {
+    /// The low-bandwidth cap: narrowband Opus only and no camera or screen.
+    ///
+    /// Push-to-talk stays available; this does not force the PTT-only
+    /// `voice-minimal` tier.
+    pub const fn low_bandwidth() -> Self {
+        Self {
+            ceiling: VoiceProfile::Low,
+            allow_video: false,
+            allow_screen_share: false,
+        }
+    }
+
+    /// The profile set this ceiling admits.
+    pub fn profile_set(self) -> ProfileSet {
+        ProfileSet::at_or_below(self.ceiling)
+    }
+
+    /// Apply this ceiling to an already-intersected member set.
+    pub fn cap(self, common: ProfileSet) -> ProfileSet {
+        common.intersection(self.profile_set())
+    }
+}
+
 /// The codec decision a call converges on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NegotiatedCodec {
@@ -182,6 +233,21 @@ pub fn negotiate(
     profiles: impl IntoIterator<Item = ProfileSet>,
     video: bool,
 ) -> Result<NegotiatedCodec> {
+    negotiate_with_limits(profiles, video, MediaLimits::default())
+}
+
+/// Intersect every member's profile set, apply the local [`MediaLimits`]
+/// ceiling, then pick the highest-quality profile left.
+///
+/// The cap is applied after the intersection so a Standard-only member is
+/// still usable at Low; it is not an error that a member advertises more than
+/// the local link can carry. Video is offered only when a member asked for it
+/// *and* the limits allow it.
+pub fn negotiate_with_limits(
+    profiles: impl IntoIterator<Item = ProfileSet>,
+    video: bool,
+    limits: MediaLimits,
+) -> Result<NegotiatedCodec> {
     let mut common: Option<ProfileSet> = None;
     for set in profiles {
         common = Some(match common {
@@ -191,6 +257,7 @@ pub fn negotiate(
     }
 
     let profile = common
+        .map(|set| limits.cap(set))
         .and_then(ProfileSet::preferred)
         .ok_or(MediaError::NoCommonCodec)?;
 
@@ -201,7 +268,11 @@ pub fn negotiate(
         frame_ms: profile.frame_ms(),
         sample_rate: profile.sample_rate(),
         ptt_only: profile.ptt_only(),
-        video: if video { Some("vp8".to_string()) } else { None },
+        video: if video && limits.allow_video {
+            Some("vp8".to_string())
+        } else {
+            None
+        },
     })
 }
 

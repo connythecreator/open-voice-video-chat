@@ -19,9 +19,9 @@ refused at the boundary instead of being misread.
 | --- | --- | --- |
 | Event log | 2, with version 1 readable forever | `EVENT_VERSION` |
 | Invite | `1.0.0` (release-aligned string), with u8 versions 1–3 decodable | `INVITE_VERSION` |
-| Guild sync protocol | `/ovvc/4`, with `/ovvc/3` refused at the handshake | `PROTOCOL` |
+| Guild sync protocol | `/ovvc/5`, with `/ovvc/4` refused at the handshake | `PROTOCOL` |
 | Control plane | 11 | `CONTROL_VERSION` |
-| Local IPC | 11.6, flat counter 33 | `IPC_PROTOCOL`, `IPC_VERSION` |
+| Local IPC | 11.7, flat counter 34 | `IPC_PROTOCOL`, `IPC_VERSION` |
 | Guild policy | 2 | `POLICY_VERSION` |
 | Configuration file | 2 | `CONFIG_VERSION` |
 | Media packet | 1 | `MEDIA_VERSION` |
@@ -213,10 +213,21 @@ SignedEvent {
 ## 2. Peer sync and forwarding
 
 `ovvc-net` uses libp2p. The transport is TCP with Noise and Yamux, and the
-request-response behaviour carries the sync exchange on protocol `/ovvc/4`
+request-response behaviour carries the sync exchange on protocol `/ovvc/5`
 (`PROTOCOL`). Kademlia uses `/ovvc/kad/1` and identify uses `/ovvc/identify/1`.
-A peer that speaks only `/ovvc/3` (`PROTOCOL_LEGACY`) is refused, and the
+A peer that speaks only `/ovvc/4` (`PROTOCOL_LEGACY`) is refused, and the
 diagnostic names both versions so an operator knows to upgrade both ends.
+
+Version 5 adds one optional response variant, `Compressed { algorithm,
+original_len, payload }`. It is a transport wrapper: `payload` is the DEFLATE
+(Zlib) encoding of the postcard bytes of an inner `WireResponse`, which the
+receiver decompresses and decodes before handling. It is used only by a peer
+that enabled the low-bandwidth profile and only when the inner frame is above
+the threshold and actually shrinks. The signed event bodies inside are
+untouched and verify exactly as before. A corrupt frame is refused with a
+diagnostic, and a nested wrapper is refused. Because the wrapper is a new
+variant, an older peer would misdecode it, so the major version moves and an
+`/ovvc/4` peer is refused at negotiation instead.
 
 The libp2p peer id is derived from the same Ed25519 key as the author id, so a
 dial can be pinned to the expected author and a relay cannot substitute a
@@ -431,9 +442,11 @@ another user on the same host cannot attach.
 * **Capabilities.** The registry is closed and both ends only advertise known
   names. The daemon advertises `voice`, `voice-audio`, `control`, `presence`,
   `typing`, `dm`, `attachments`, `notifications`, `policy`, `capabilities`,
-  `pq-hybrid`, `threads`, `role-write` and `moderation`. A frontend also
-  advertises `theme`. An unknown client capability
+  `pq-hybrid`, `threads`, `role-write`, `moderation` and `low-bandwidth`. A
+  frontend also advertises `theme`. An unknown client capability
   is rejected so a new client cannot assume an old daemon understands it.
+  `low-bandwidth` gates `Op::SetLowBandwidth` (IPC 11.7): it toggles transport
+  coalescing/compression and media caps, never event signatures.
 * **Runtime report.** `Op::Capabilities` returns what this build actually
   compiled and selected: audio backends, the selected backend, implemented
   codecs, media transports, feature flags and whether video is descriptor only.

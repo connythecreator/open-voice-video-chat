@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -34,8 +34,8 @@ use ovvc_ipc::{
 use ovvc_media::call::CallId;
 use ovvc_media::rtp::{FrameMeta, FrameSource};
 use ovvc_media::{
-    CallTopology, MediaKind, MediaPacket, PeerQuality, ProfileSet, VideoReassembler, VoiceProfile,
-    common_profiles,
+    CallTopology, MediaKind, MediaLimits, MediaPacket, PeerQuality, ProfileSet, VideoReassembler,
+    VoiceProfile, common_profiles,
 };
 use ovvc_rtc::nat_punch::punch_nonce;
 use ovvc_rtc::udp_media::{
@@ -562,6 +562,9 @@ pub struct Daemon {
     voice_resync_at: Mutex<HashMap<(GuildId, ChannelId), u64>>,
     /// The bounded diagnostic log beside the store.
     log: DaemonLog,
+    /// Whether the low-bandwidth transport/media profile is on. Start value
+    /// comes from the configuration; [`Op::SetLowBandwidth`] may toggle it.
+    low_bandwidth: AtomicBool,
     shutdown: watch::Sender<bool>,
 }
 
@@ -580,8 +583,18 @@ impl Daemon {
         let (rtc_events, rtc_event_rx) = mpsc::channel(RTC_EVENT_CAPACITY);
         let (video_events, video_event_rx) = mpsc::channel(VIDEO_EVENT_CAPACITY);
         let (udp_frames, udp_frame_rx) = mpsc::channel(VIDEO_EVENT_CAPACITY);
-        let control =
-            ControlHub::with_media_policy(client.identity().clone(), config.policy.media.clone());
+        let low_bandwidth_enabled = config.low_bandwidth.enabled;
+        let media_limits = if low_bandwidth_enabled {
+            MediaLimits::low_bandwidth()
+        } else {
+            MediaLimits::default()
+        };
+        client.set_low_bandwidth(config.low_bandwidth_transport());
+        let control = ControlHub::with_media_policy_and_limits(
+            client.identity().clone(),
+            config.effective_media_policy(),
+            media_limits,
+        );
         let settings = Arc::new(Mutex::new(settings::load(&data_dir)));
         let saved_network = Mutex::new(network_state::load(&data_dir));
         let audio_devices = Mutex::new(audio_devices::load(&data_dir));
@@ -631,6 +644,7 @@ impl Daemon {
             session_offline: Mutex::new(HashSet::new()),
             voice_resync_at: Mutex::new(HashMap::new()),
             log,
+            low_bandwidth: AtomicBool::new(low_bandwidth_enabled),
             shutdown,
         };
         // Plugin refusals and start failures are logged with their distinct
@@ -1077,10 +1091,11 @@ fn nat_profile_dto(profile: ovvc_net::NatProfile) -> NatProfileDto {
 fn engine_config(
     config: &ovvc_config::Config,
     allowed: ProfileSet,
+    profile_name: &str,
 ) -> Result<EngineConfig, String> {
     let settings = &config.audio;
-    let profile = ovvc_media::VoiceProfile::from_name(&settings.profile)
-        .ok_or_else(|| format!("unknown voice profile {:?}", settings.profile))?;
+    let profile = ovvc_media::VoiceProfile::from_name(profile_name)
+        .ok_or_else(|| format!("unknown voice profile {profile_name:?}"))?;
     let pipelines = match &settings.pipeline {
         Some(path) => ovvc_audio::pipeline_config::load(path).map_err(|error| {
             format!(
@@ -1226,7 +1241,8 @@ impl Daemon {
             return Ok(());
         }
 
-        let mut engine = match engine_config(&self.config, allowed) {
+        let mut engine = match engine_config(&self.config, allowed, self.effective_audio_profile())
+        {
             Ok(engine) => engine,
             Err(message) => {
                 self.report(
@@ -3171,7 +3187,11 @@ impl Daemon {
         if rtc.contains_key(&(guild_id, channel_id)) {
             return true;
         }
-        let audio = match engine_config(&self.config, ProfileSet::ALL) {
+        let audio = match engine_config(
+            &self.config,
+            ProfileSet::ALL,
+            self.effective_audio_profile(),
+        ) {
             Ok(audio) => audio,
             Err(message) => {
                 self.report(ErrorClass::User, Some(guild_id), "webrtc media", message);
@@ -4490,7 +4510,8 @@ impl Daemon {
         };
         let mut mixers = self.hub_mixers();
         if let std::collections::hash_map::Entry::Vacant(entry) = mixers.entry(key) {
-            let config = match engine_config(&self.config, allowed) {
+            let config = match engine_config(&self.config, allowed, self.effective_audio_profile())
+            {
                 Ok(config) => config,
                 Err(message) => {
                     self.log_only(
@@ -5678,6 +5699,10 @@ impl Daemon {
                 Ok(Reply::Unit)
             }
             Op::ShutdownDaemon => Ok(Reply::Unit),
+            Op::SetLowBandwidth { enabled } => {
+                self.set_low_bandwidth(enabled).await?;
+                Ok(Reply::Unit)
+            }
             Op::Capabilities => Ok(Reply::Capabilities(self.capabilities())),
             Op::ListAudioDevices => Ok(self.audio_devices_reply()),
             Op::SetAudioDevices {
@@ -5798,6 +5823,56 @@ impl Daemon {
     /// and [`resolved_backend`](ovvc_audio::resolved_backend) only names
     /// `null` when the build has no live backend to try. Video reports the
     /// capture path as available and names the camera feature separately.
+    /// The voice profile the audio engine should run.
+    ///
+    /// The low-bandwidth profile caps at `voice-low` whether it came from the
+    /// configuration or the runtime toggle.
+    fn effective_audio_profile(&self) -> &str {
+        if self.low_bandwidth.load(Ordering::Acquire) {
+            "voice-low"
+        } else {
+            &self.config.audio.profile
+        }
+    }
+
+    /// Apply or clear the low-bandwidth profile at runtime.
+    ///
+    /// Transport coalescing/compression takes effect for the next guild
+    /// connect (or, for a node already running, its next start). Media caps are
+    /// applied to live sessions immediately. Event signatures are not touched:
+    /// the Ed25519-only choice is a startup configuration option.
+    async fn set_low_bandwidth(&self, enabled: bool) -> std::result::Result<(), IpcError> {
+        self.low_bandwidth.store(enabled, Ordering::Release);
+        self.client.set_low_bandwidth(if enabled {
+            Some(self.config.low_bandwidth_transport().unwrap_or_default())
+        } else {
+            None
+        });
+        let (media, limits) = if enabled {
+            (
+                ovvc_core::MediaPolicy::low_bandwidth(),
+                MediaLimits::low_bandwidth(),
+            )
+        } else {
+            (self.config.effective_media_policy(), MediaLimits::default())
+        };
+        self.control
+            .lock()
+            .await
+            .set_media_policy(media, limits, ovvc_control::now_ms());
+        if enabled {
+            self.report(
+                ErrorClass::Operational,
+                None,
+                "low bandwidth",
+                "low-bandwidth mode on: voice capped at voice-low, video and screen sharing \
+                 disabled, ephemeral sends coalesced and sync responses compressed"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn capabilities(&self) -> DaemonCapabilities {
         let requested = BackendKind::parse(&self.config.audio.backend).unwrap_or_default();
         let mut features = Vec::new();
@@ -5815,11 +5890,16 @@ impl Daemon {
             features.push("camera".to_string());
         }
         features.push("e2ee".to_string());
-        // Event signatures are Ed25519 + ML-DSA-65 (hybrid-v1). This is a
-        // report line, not a `Welcome` negotiation capability: a peer that
-        // predates hybrid signatures cannot decode the new records anyway, and
-        // the signature bytes are the only wire change.
-        features.push("signatures: hybrid-v1".to_string());
+        // Event signatures report the shape this daemon actually writes. The
+        // low-bandwidth profile's Ed25519 choice is visible here as
+        // `signatures: ed25519`, so a frontend can say the PQ claim is gone.
+        features.push(format!(
+            "signatures: {}",
+            self.client.identity().event_signatures().report_name()
+        ));
+        if self.low_bandwidth.load(Ordering::Acquire) {
+            features.push("low-bandwidth".to_string());
+        }
         features.push(format!("membership-auth: {}", self.membership_auth_model()));
         DaemonCapabilities {
             audio_backends_compiled: ovvc_audio::compiled_backends()
@@ -8793,6 +8873,43 @@ mod tests {
                 .iter()
                 .any(|feature| feature == "signatures: hybrid-v1"),
             "the report must name the event signature format"
+        );
+    }
+
+    #[test]
+    fn the_capability_report_names_ed25519_under_the_low_bandwidth_profile() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let identity = ovvc_core::Identity::from_seed([33u8; 32])
+            .with_event_signatures(ovvc_core::EventSignaturePolicy::Ed25519);
+        let client = Arc::new(
+            Client::open(ovvc_client::ClientConfig {
+                identity,
+                storage: ovvc_client::StorageConfig::Directory(dir.path().to_path_buf()),
+            })
+            .expect("in-process client"),
+        );
+        let (shutdown, _) = watch::channel(false);
+        let mut config = ovvc_config::Config::default();
+        config.low_bandwidth.enabled = true;
+        config.low_bandwidth.signatures = ovvc_core::EventSignaturePolicy::Ed25519;
+        let daemon = Daemon::new(
+            client,
+            Arc::new(config),
+            dir.path().to_path_buf(),
+            Endpoint::Unix(dir.path().join("daemon.sock")),
+            shutdown,
+            None,
+        );
+        let features = daemon.capabilities().features;
+        assert!(
+            features
+                .iter()
+                .any(|feature| feature == "signatures: ed25519"),
+            "{features:?}"
+        );
+        assert!(
+            features.iter().any(|feature| feature == "low-bandwidth"),
+            "{features:?}"
         );
     }
 

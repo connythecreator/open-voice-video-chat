@@ -12,6 +12,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+flate2.workspace = true
 futures = "0.3"
 libp2p = { version = "0.56", features = [
     "tokio",

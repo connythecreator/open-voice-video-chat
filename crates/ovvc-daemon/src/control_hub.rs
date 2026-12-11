@@ -16,7 +16,7 @@ use ovvc_control::{
 use ovvc_core::{AuthorId, ChannelId, GuildId, Identity, MediaPolicy};
 use ovvc_ipc::DaemonEvent;
 use ovvc_media::PeerQuality;
-use ovvc_media::VoiceProfile;
+use ovvc_media::{MediaLimits, VoiceProfile};
 
 pub struct HubOutcome {
     pub events: Vec<DaemonEvent>,
@@ -47,6 +47,8 @@ pub struct ControlHub {
     /// provisional per-commune policy, so every peer started with the same
     /// profile derives the same call scope and hub choice.
     media_policy: MediaPolicy,
+    /// The local media caps a call may not exceed.
+    media_limits: MediaLimits,
     election_config: ElectionConfig,
     /// The latest measured local capacity, before the per-call member count is
     /// stamped on it. The daemon replaces this every control tick from real
@@ -69,16 +71,44 @@ impl ControlHub {
     }
 
     /// A hub whose calls use `media_policy` for their scope and hub choice.
+    #[cfg(test)]
     pub fn with_media_policy(identity: Identity, media_policy: MediaPolicy) -> Self {
+        Self::with_media_policy_and_limits(identity, media_policy, MediaLimits::default())
+    }
+
+    /// A hub whose calls also apply local [`MediaLimits`].
+    pub fn with_media_policy_and_limits(
+        identity: Identity,
+        media_policy: MediaPolicy,
+        media_limits: MediaLimits,
+    ) -> Self {
         let election_config = ElectionConfig::default().with_hub_policy(&media_policy.hub);
         Self {
             identity,
             media_policy,
+            media_limits,
             election_config,
             local_priority: Priority::local(),
             sessions: HashMap::new(),
             touch: 0,
         }
+    }
+
+    /// Replace the media policy and caps for new and live sessions.
+    pub fn set_media_policy(
+        &mut self,
+        media_policy: MediaPolicy,
+        media_limits: MediaLimits,
+        now_ms: u64,
+    ) {
+        self.election_config = ElectionConfig::default().with_hub_policy(&media_policy.hub);
+        for state in self.sessions.values_mut() {
+            state
+                .session
+                .set_media_policy(media_policy.clone(), media_limits, now_ms);
+        }
+        self.media_policy = media_policy;
+        self.media_limits = media_limits;
     }
 
     /// Replace the measured local capacity advertised in `Claim` and
@@ -144,14 +174,16 @@ impl ControlHub {
         self.touch = self.touch.wrapping_add(1);
         let touched = self.touch;
         let media_policy = self.media_policy.clone();
+        let media_limits = self.media_limits;
         let election_config = self.election_config;
         let entry = self.sessions.entry(key).or_insert_with(|| SessionState {
-            session: ControlSession::with_policy(
+            session: ControlSession::with_policy_and_limits(
                 guild_id,
                 session_id,
                 election_config,
                 members.iter().copied(),
                 media_policy,
+                media_limits,
             ),
             nonce: NonceSource::new(),
             touched,

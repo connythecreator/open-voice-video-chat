@@ -37,7 +37,7 @@ mismatch fails the check. The gate runs it before tagging.
 
 | Constant | Meaning | Consumer |
 | --- | --- | --- |
-| `PROTOCOL` | guild request-response protocol (`/ovvc/4`; `/ovvc/3` is refused at the handshake, `PROTOCOL_LEGACY`) | `ovvc-net` |
+| `PROTOCOL` | guild request-response protocol (`/ovvc/5`; `/ovvc/4` is refused at the handshake, `PROTOCOL_LEGACY`) | `ovvc-net` |
 | `KAD_PROTOCOL` | DHT protocol id | `ovvc-net` |
 | `IDENTIFY_PROTOCOL` | Identify protocol id | `ovvc-net` |
 | `ANNOUNCE_VERSION` | peer announcement format | `ovvc-net` |
@@ -60,6 +60,13 @@ mismatch fails the check. The gate runs it before tagging.
 `SDK_VERSION` pins the Rust SDK crate. The wire contract it speaks is
 `IPC_PROTOCOL`; the crate version moves independently of the wire.
 
+The low-bandwidth profile added `WireResponse::Compressed` at guild protocol
+`/ovvc/5`, so `/ovvc/4` is refused at the handshake. It is a transport wrapper
+around a response frame, not a change to the signed event body, so
+`EVENT_VERSION` and `SIGNATURE_ENVELOPE_VERSION` stay put. `IPC_PROTOCOL` 11.7
+appends `Op::SetLowBandwidth`; the daemon-only `low-bandwidth` capability keeps
+an older daemon from ever receiving it.
+
 Hybrid event signatures did **not** move `EVENT_VERSION` or
 `SIGNATURE_ENVELOPE_VERSION`. The signature is outside the signed body, so the
 body encoding and its version are unchanged; the new shape is carried inside
@@ -72,12 +79,12 @@ in `CHANGELOG.md`.
 ## Machine-readable pins
 
 ```pins
-PROTOCOL=/ovvc/4
+PROTOCOL=/ovvc/5
 KAD_PROTOCOL=/ovvc/kad/1
 IDENTIFY_PROTOCOL=/ovvc/identify/1
 ANNOUNCE_VERSION=1
-IPC_PROTOCOL=11.6
-IPC_VERSION=33
+IPC_PROTOCOL=11.7
+IPC_VERSION=34
 CONTROL_VERSION=11
 EVENT_VERSION=2
 INVITE_VERSION=1.0.0

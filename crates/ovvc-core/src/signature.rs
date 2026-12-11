@@ -48,6 +48,7 @@ use ml_dsa::{
     Signature as MlDsaSignature, SignatureEncoding as _, Signer as _,
     SigningKey as MlDsaSigningKey, Verifier as _, VerifyingKey as MlDsaVerifyingKey,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Version byte of the hybrid signature envelope.
@@ -79,6 +80,69 @@ pub const ML_DSA65_SIGNATURE_BYTES: usize = 3309;
 /// Domain-separation context for deriving the ML-DSA-65 seed from the hybrid
 /// seed.
 const ML_DSA65_SEED_CONTEXT: &str = "ovvc hybrid signature ml-dsa-65 seed v1";
+
+/// How new event writes are signed.
+///
+/// The default is [`EventSignaturePolicy::Hybrid`] and must stay the default:
+/// it is the post-quantum authenticity claim. [`EventSignaturePolicy::Ed25519`]
+/// is an explicit low-bandwidth choice that produces the 64-byte legacy shape
+/// and gives up that claim. No caller may switch to it silently; the
+/// configuration layer refuses it unless the low-bandwidth profile enabled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EventSignaturePolicy {
+    /// Ed25519 plus ML-DSA-65 plus the carried ML-DSA-65 verifying key
+    /// (5336 bytes for the full envelope).
+    #[default]
+    Hybrid,
+    /// Ed25519 only (64 bytes), the legacy event shape. Events written this way
+    /// carry no post-quantum authentication.
+    Ed25519,
+}
+
+impl EventSignaturePolicy {
+    pub const ALL: [Self; 2] = [Self::Hybrid, Self::Ed25519];
+
+    /// The configuration/wire name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::Ed25519 => "ed25519",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|policy| policy.name() == name.trim().to_ascii_lowercase())
+    }
+
+    /// The line the daemon reports in its capability list.
+    pub const fn report_name(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid-v1",
+            Self::Ed25519 => "ed25519",
+        }
+    }
+
+    /// Whether new events carry a post-quantum signature.
+    pub const fn is_post_quantum(self) -> bool {
+        matches!(self, Self::Hybrid)
+    }
+
+    /// The size of a signature this policy writes for an event body of no
+    /// variable length.
+    pub const fn signature_bytes(self) -> usize {
+        match self {
+            Self::Hybrid => {
+                2 + (1 + 2 + ED25519_SIGNATURE_BYTES)
+                    + (1 + 2 + ML_DSA65_SIGNATURE_BYTES)
+                    + (1 + 2 + ML_DSA65_PUBLIC_KEY_BYTES)
+            }
+            Self::Ed25519 => ED25519_SIGNATURE_BYTES,
+        }
+    }
+}
 
 /// A signature scheme named by a hybrid signature part.
 ///
@@ -1043,6 +1107,41 @@ mod tests {
                 SignatureScheme::MlDsa65VerifyingKey
             ))
         );
+    }
+
+    #[test]
+    fn event_signature_policies_name_their_wire_cost() {
+        assert_eq!(
+            EventSignaturePolicy::default(),
+            EventSignaturePolicy::Hybrid
+        );
+        assert_eq!(EventSignaturePolicy::Hybrid.name(), "hybrid");
+        assert_eq!(EventSignaturePolicy::Ed25519.name(), "ed25519");
+        assert_eq!(
+            EventSignaturePolicy::from_name("ed25519"),
+            Some(EventSignaturePolicy::Ed25519)
+        );
+        assert_eq!(
+            EventSignaturePolicy::Hybrid.signature_bytes(),
+            2 + 3
+                + ED25519_SIGNATURE_BYTES
+                + 3
+                + ML_DSA65_SIGNATURE_BYTES
+                + 3
+                + ML_DSA65_PUBLIC_KEY_BYTES
+        );
+        assert_eq!(
+            EventSignaturePolicy::Hybrid.signature_bytes(),
+            ML_DSA65_PUBLIC_KEY_BYTES + ML_DSA65_SIGNATURE_BYTES + ED25519_SIGNATURE_BYTES + 11
+        );
+        assert_eq!(
+            EventSignaturePolicy::Ed25519.signature_bytes(),
+            ED25519_SIGNATURE_BYTES
+        );
+        assert!(EventSignaturePolicy::Hybrid.is_post_quantum());
+        assert!(!EventSignaturePolicy::Ed25519.is_post_quantum());
+        assert_eq!(EventSignaturePolicy::Hybrid.report_name(), "hybrid-v1");
+        assert_eq!(EventSignaturePolicy::Ed25519.report_name(), "ed25519");
     }
 
     #[test]

@@ -28,6 +28,15 @@ pub enum MediaError {
     /// The jitter buffer already holds [`crate::jitter::MAX_BUFFERED`] packets.
     #[error("jitter buffer is full")]
     BufferFull,
+
+    /// The active media profile disables video, so a member cannot start the
+    /// camera. The message is stable so a frontend can show it verbatim.
+    #[error("video is disabled by the low-bandwidth profile")]
+    VideoDisabledByProfile,
+
+    /// The active media profile disables screen sharing.
+    #[error("screen sharing is disabled by the low-bandwidth profile")]
+    ScreenShareDisabledByProfile,
 }
 
 pub type Result<T> = std::result::Result<T, MediaError>;

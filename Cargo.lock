@@ -5909,6 +5909,7 @@ name = "ovvc-net"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "futures",
  "libp2p",
  "ovvc-control",

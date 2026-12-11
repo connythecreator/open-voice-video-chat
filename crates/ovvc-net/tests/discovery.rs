@@ -35,6 +35,7 @@ async fn dht_lookup_finds_announced_peer() {
             enable_upnp: false,
             enable_natpmp: false,
             stun_servers: Vec::new(),
+            low_bandwidth: None,
         },
         alice_tx,
     )
@@ -67,6 +68,7 @@ async fn dht_lookup_finds_announced_peer() {
             enable_upnp: false,
             enable_natpmp: false,
             stun_servers: Vec::new(),
+            low_bandwidth: None,
         },
         bob_tx,
     )

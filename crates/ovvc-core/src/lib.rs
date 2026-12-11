@@ -1,4 +1,5 @@
 pub mod attachment;
+pub mod coalesce;
 pub mod diagnostic;
 pub mod error;
 pub mod identity;
@@ -19,6 +20,7 @@ pub use attachment::{
     MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, attachment_for_file, hash_bytes,
     hash_reader, human_size, mime_for_path, safe_file_name, validate_attachments,
 };
+pub use coalesce::{CoalesceAction, Coalescer, DEFAULT_COALESCE_MS};
 pub use diagnostic::{Diagnostic, ErrorClass};
 pub use error::{CoreError, Result};
 pub use identity::Identity;
@@ -39,8 +41,9 @@ pub use model::{
 };
 pub use policy::{
     CallScope, ClientPolicyFloor, Discovery, GuildPolicy, GuildTopology, HardwareKeys, HubMode,
-    HubPolicy, HubTrust, IdentityPolicy, KeyCustody, MediaPolicy, MediaTopology, POLICY_VERSION,
-    PaddingPolicy, PluginPolicy, RetentionPolicy, StoragePolicy, TimestampPolicy, TransportPolicy,
+    HubPolicy, HubTrust, IdentityPolicy, KeyCustody, LowBandwidthTransport, MediaPolicy,
+    MediaTopology, POLICY_VERSION, PaddingPolicy, PluginPolicy, RetentionPolicy, StoragePolicy,
+    TimestampPolicy, TransportPolicy,
 };
 pub use roles::{
     AuthorizeFacts, BanStatus, DEFAULT_EVERYONE, MAX_OVERRIDES_PER_TARGET, MAX_REASON_BYTES,
@@ -52,11 +55,11 @@ pub use roles::{
 };
 pub use settings::{NotificationSettings, QuietHours};
 pub use signature::{
-    ED25519_SIGNATURE_BYTES, HybridKeypair, HybridPublicKey, HybridSignature, HybridSigner,
-    HybridVerifier, MAX_HYBRID_SIGNATURE_BYTES, MAX_SIGNATURE_PARTS, ML_DSA65_PUBLIC_KEY_BYTES,
-    ML_DSA65_SIGNATURE_BYTES, SIGNATURE_ENVELOPE_VERSION, SignatureError, SignaturePart,
-    SignatureResult, SignatureScheme, available_schemes, scheme_available, sign_hybrid,
-    verify_hybrid, verify_ml_dsa65_encoded,
+    ED25519_SIGNATURE_BYTES, EventSignaturePolicy, HybridKeypair, HybridPublicKey, HybridSignature,
+    HybridSigner, HybridVerifier, MAX_HYBRID_SIGNATURE_BYTES, MAX_SIGNATURE_PARTS,
+    ML_DSA65_PUBLIC_KEY_BYTES, ML_DSA65_SIGNATURE_BYTES, SIGNATURE_ENVELOPE_VERSION,
+    SignatureError, SignaturePart, SignatureResult, SignatureScheme, available_schemes,
+    scheme_available, sign_hybrid, verify_hybrid, verify_ml_dsa65_encoded,
 };
 pub use storage::{
     CreatedGuild, EventPage, IndexedDirectAnnouncement, SearchPage, SharedStorage, Storage,

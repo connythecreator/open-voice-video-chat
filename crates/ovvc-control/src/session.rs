@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ovvc_core::{AuthorId, ChannelId, GuildId, HubMode, MediaPolicy};
 use ovvc_media::{
-    MediaError, VoiceAction, VoiceChange, VoiceMemberState, VoicePlane, VoiceSnapshot, VoiceUpdate,
+    MediaError, MediaLimits, VoiceAction, VoiceChange, VoiceMemberState, VoicePlane, VoiceSnapshot,
+    VoiceUpdate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +110,25 @@ impl ControlSession {
         members: impl IntoIterator<Item = AuthorId>,
         media_policy: MediaPolicy,
     ) -> Self {
+        Self::with_policy_and_limits(
+            guild_id,
+            session_id,
+            config,
+            members,
+            media_policy,
+            MediaLimits::default(),
+        )
+    }
+
+    /// A session whose voice calls also apply local [`MediaLimits`].
+    pub fn with_policy_and_limits(
+        guild_id: GuildId,
+        session_id: SessionId,
+        config: ElectionConfig,
+        members: impl IntoIterator<Item = AuthorId>,
+        media_policy: MediaPolicy,
+        limits: MediaLimits,
+    ) -> Self {
         Self {
             guild_id,
             session_id,
@@ -116,12 +136,29 @@ impl ControlSession {
             election: Election::new(guild_id, session_id, config),
             members: members.into_iter().collect(),
             typing: HashMap::new(),
-            voice: VoicePlane::with_policy(media_policy.call_scope, media_policy.hub),
+            voice: VoicePlane::with_policy_limit_and_caps(
+                media_policy.call_scope,
+                media_policy.hub,
+                ovvc_media::MESH_LIMIT,
+                limits,
+            ),
             media_policy,
             voice_epochs: HashMap::new(),
             replay: ReplayGuard::new(),
             rate: RateLimiter::default(),
         }
+    }
+
+    /// Replace the media policy and caps, including on live calls.
+    pub fn set_media_policy(
+        &mut self,
+        media_policy: MediaPolicy,
+        limits: MediaLimits,
+        now_ms: u64,
+    ) {
+        self.voice.set_scope(media_policy.call_scope, now_ms);
+        self.voice.set_limits(limits, now_ms);
+        self.media_policy = media_policy;
     }
 
     /// The newest media key epoch seen for `channel_id`, zero when none has

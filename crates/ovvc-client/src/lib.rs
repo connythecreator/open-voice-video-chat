@@ -64,14 +64,14 @@ pub use ovvc_core::error::CoreError;
 pub use ovvc_core::{
     AdmissionProof, Attachment, AttachmentId, AuthorId, BLOB_CHUNK_BYTES, CategoryMeta, ChannelId,
     ChannelKind, ChannelMeta, ChannelView, DirectConversation, EventBody, EventId, EventKind,
-    EventPage, GuildId, GuildMeta, Identity, Invite, InviteBody, MAX_ATTACHMENT_BYTES,
-    MAX_ATTACHMENT_MIME_BYTES, MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_MESSAGE,
-    MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
-    MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, ModerationAction,
-    ModerationState, NotificationSettings, QuietHours, Reaction, ReplyRef, RoleWrite, SearchHit,
-    SearchPage, SharedStorage, SignedEvent, Storage, SyncCursor, ThreadView, TimelineEntry,
-    direct_guild_id, has_mention_syntax, hash_bytes, human_size, parse_mentions, shared_storage,
-    timeline, toggle_id,
+    EventPage, EventSignaturePolicy, GuildId, GuildMeta, Identity, Invite, InviteBody,
+    LowBandwidthTransport, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MIME_BYTES,
+    MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOJI_BYTES, MAX_MENTIONS,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
+    MemberInfo, MemberProfile, ModerationAction, ModerationState, NotificationSettings, QuietHours,
+    Reaction, ReplyRef, RoleWrite, SearchHit, SearchPage, SharedStorage, SignedEvent, Storage,
+    SyncCursor, ThreadView, TimelineEntry, direct_guild_id, has_mention_syntax, hash_bytes,
+    human_size, parse_mentions, shared_storage, timeline, toggle_id,
 };
 pub use ovvc_core::{Diagnostic, ErrorClass};
 pub use ovvc_media::VoiceAudioStats;
@@ -185,6 +185,9 @@ struct Runtime {
     /// guild can both pass the "already connected" check across the await and
     /// start two nodes that share one peer id.
     connect_lock: tokio::sync::Mutex<()>,
+    /// The opt-in low-bandwidth transport profile for nodes this client
+    /// starts. `None` is the default and keeps every byte unchanged.
+    low_bandwidth: Mutex<Option<LowBandwidthTransport>>,
 }
 
 /// A DM mapping recovered from a `DirectMessageOpened` event in some guild
@@ -223,6 +226,7 @@ impl Client {
                 events,
                 nodes: Mutex::new(HashMap::new()),
                 connect_lock: tokio::sync::Mutex::new(()),
+                low_bandwidth: Mutex::new(None),
             }),
             settings: Mutex::new(NotificationSettings::default()),
         })
@@ -235,6 +239,19 @@ impl Client {
     /// `store` feature (enabled by default).
     #[cfg(feature = "store")]
     pub fn open_local(data_dir: impl AsRef<Path>) -> Result<Self> {
+        Self::open_local_with_event_signatures(data_dir, EventSignaturePolicy::Hybrid)
+    }
+
+    /// Open the default on-disk client, choosing how new events are signed.
+    ///
+    /// The daemon uses this for the explicit low-bandwidth profile. A caller
+    /// that passes [`EventSignaturePolicy::Hybrid`] gets the same client as
+    /// [`Self::open_local`].
+    #[cfg(feature = "store")]
+    pub fn open_local_with_event_signatures(
+        data_dir: impl AsRef<Path>,
+        signatures: EventSignaturePolicy,
+    ) -> Result<Self> {
         let data_dir = data_dir.as_ref();
         std::fs::create_dir_all(data_dir).context("creating data directory")?;
         // The store holds plaintext signed events and the guild index. On a
@@ -247,7 +264,7 @@ impl Client {
         }
         let (identity, _) = Identity::load_or_create(&data_dir.join("identity.key"))?;
         Self::open(ClientConfig {
-            identity,
+            identity: identity.with_event_signatures(signatures),
             storage: StorageConfig::Directory(data_dir.to_path_buf()),
         })
     }
@@ -265,6 +282,20 @@ impl Client {
 
     pub fn identity(&self) -> &Identity {
         &self.runtime.identity
+    }
+
+    /// Apply or clear the low-bandwidth transport profile for future connects.
+    ///
+    /// This only changes what this process sends: a default client keeps
+    /// `None` and every existing byte of behaviour. An already-running node
+    /// keeps the profile it started with.
+    pub fn set_low_bandwidth(&self, profile: Option<LowBandwidthTransport>) {
+        *lock_unpoisoned(&self.runtime.low_bandwidth) = profile;
+    }
+
+    /// The low-bandwidth transport profile this client applies to new nodes.
+    pub fn low_bandwidth(&self) -> Option<LowBandwidthTransport> {
+        *lock_unpoisoned(&self.runtime.low_bandwidth)
     }
 
     pub fn author_id(&self) -> AuthorId {
@@ -1854,6 +1885,7 @@ impl Runtime {
         config.enable_upnp = options.upnp;
         config.enable_natpmp = options.natpmp;
         config.stun_servers = options.stun_servers.clone();
+        config.low_bandwidth = *lock_unpoisoned(&self.low_bandwidth);
         let node = ovvc_net::node::start_with_expected_founder_and_admission(
             config,
             expected_founder,

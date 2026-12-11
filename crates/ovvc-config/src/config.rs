@@ -95,6 +95,9 @@ pub struct Config {
     pub media: MediaConfig,
     pub plugins: PluginsConfig,
     pub policy: PolicyDefaults,
+    /// The opt-in low-bandwidth profile. Off by default; when off every other
+    /// section behaves exactly as before.
+    pub low_bandwidth: LowBandwidthConfig,
 }
 
 impl Default for Config {
@@ -111,6 +114,7 @@ impl Default for Config {
             media: MediaConfig::default(),
             plugins: PluginsConfig::default(),
             policy: PolicyDefaults::default(),
+            low_bandwidth: LowBandwidthConfig::default(),
         }
     }
 }
@@ -144,7 +148,74 @@ impl Config {
             .media
             .validate()
             .map_err(|error| ConfigError::Invalid(format!("policy.media: {error}")))?;
+        self.low_bandwidth.validate()?;
         Ok(())
+    }
+
+    /// The audio profile the daemon should actually run.
+    ///
+    /// A low-bandwidth profile caps the configured profile at `voice-low`
+    /// rather than rejecting a higher one: the user asked for a link that
+    /// cannot carry more, and the cap belongs to that profile.
+    pub fn effective_audio_profile(&self) -> &str {
+        if self.low_bandwidth.enabled {
+            "voice-low"
+        } else {
+            &self.audio.profile
+        }
+    }
+
+    /// The media policy a commune runs with.
+    ///
+    /// Low bandwidth replaces the configured media policy with the capped
+    /// preset. It never relaxes a stricter one: this is the local profile's
+    /// own decision, and the preset is the stricter media plane.
+    pub fn effective_media_policy(&self) -> ovvc_core::MediaPolicy {
+        if self.low_bandwidth.enabled {
+            ovvc_core::MediaPolicy::low_bandwidth()
+        } else {
+            self.policy.media.clone()
+        }
+    }
+
+    /// The transport settings a low-bandwidth node starts with.
+    pub fn low_bandwidth_transport(&self) -> Option<ovvc_core::LowBandwidthTransport> {
+        self.low_bandwidth
+            .enabled
+            .then_some(ovvc_core::LowBandwidthTransport {
+                coalesce_ms: self.low_bandwidth.coalesce_ms,
+                compress: self.low_bandwidth.compression,
+            })
+    }
+
+    /// The `signatures: ...` line the capability report carries.
+    pub fn signature_report(&self) -> String {
+        format!(
+            "signatures: {}",
+            self.low_bandwidth.signatures.report_name()
+        )
+    }
+
+    /// Human-readable warnings a low-bandwidth profile must print at start.
+    ///
+    /// Empty for the default configuration, so no existing run grows output.
+    pub fn low_bandwidth_warnings(&self) -> Vec<String> {
+        if !self.low_bandwidth.enabled {
+            return Vec::new();
+        }
+        let mut warnings = vec![format!(
+            "low-bandwidth profile on: voice capped at {}, video and screen sharing disabled",
+            self.effective_audio_profile()
+        )];
+        if self.low_bandwidth.signatures == ovvc_core::EventSignaturePolicy::Ed25519 {
+            warnings.push(
+                "low-bandwidth signatures = \"ed25519\": new events use a 64-byte classical \
+                 signature and have NO post-quantum authenticity claim. This is an explicit \
+                 downgrade, not the default."
+                    .to_string(),
+            );
+        }
+        warnings
     }
 
     /// A commented, fully populated file that can be written by `ovvc config
@@ -732,6 +803,57 @@ pub struct PolicyDefaults {
     pub media: ovvc_core::MediaPolicy,
 }
 
+/// The opt-in low-bandwidth profile.
+///
+/// Every field is inert until `enabled = true`. The default is off, and a
+/// default configuration produces the same event signatures, media policy and
+/// transport bytes as before this section existed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LowBandwidthConfig {
+    /// Turn the profile on for this device.
+    pub enabled: bool,
+    /// How new events are signed. `hybrid` (the default) keeps Ed25519 +
+    /// ML-DSA-65. `ed25519` is the 64-byte classical shape and is refused
+    /// unless `enabled = true`, so it can never be selected silently.
+    pub signatures: ovvc_core::EventSignaturePolicy,
+    /// At most one typing/presence/read-marker send per this many
+    /// milliseconds.
+    pub coalesce_ms: u64,
+    /// Compress `Sync` response payloads above the transport threshold.
+    pub compression: bool,
+}
+
+impl Default for LowBandwidthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            signatures: ovvc_core::EventSignaturePolicy::Hybrid,
+            coalesce_ms: ovvc_core::DEFAULT_COALESCE_MS,
+            compression: true,
+        }
+    }
+}
+
+impl LowBandwidthConfig {
+    fn validate(&self) -> Result<()> {
+        if !(100..=60_000).contains(&self.coalesce_ms) {
+            return Err(ConfigError::Invalid(format!(
+                "low_bandwidth.coalesce_ms: expected 100 to 60000, got {}",
+                self.coalesce_ms
+            )));
+        }
+        if self.signatures == ovvc_core::EventSignaturePolicy::Ed25519 && !self.enabled {
+            return Err(ConfigError::Invalid(
+                "low_bandwidth.signatures = \"ed25519\" is an explicit downgrade: set \
+                 low_bandwidth.enabled = true as well, or leave signatures = \"hybrid\""
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Reject `Some(path)` when the path is the empty string.
 fn validate_optional_nonempty(field: &str, path: &Option<PathBuf>) -> Result<()> {
     if let Some(path) = path
@@ -761,6 +883,80 @@ fn validate_absolute(field: &str, path: &Option<PathBuf>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_bandwidth_is_off_by_default_and_inert() {
+        let config = Config::default();
+        assert!(!config.low_bandwidth.enabled);
+        assert_eq!(
+            config.low_bandwidth.signatures,
+            ovvc_core::EventSignaturePolicy::Hybrid
+        );
+        assert_eq!(config.effective_audio_profile(), "voice-standard");
+        assert_eq!(config.effective_media_policy(), config.policy.media);
+        assert!(config.low_bandwidth_transport().is_none());
+        assert!(config.low_bandwidth_warnings().is_empty());
+        assert_eq!(config.signature_report(), "signatures: hybrid-v1");
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn low_bandwidth_caps_media_and_reports_its_signature_policy() {
+        let mut config = Config::default();
+        config.low_bandwidth.enabled = true;
+        config.low_bandwidth.signatures = ovvc_core::EventSignaturePolicy::Ed25519;
+        config.validate().unwrap();
+
+        assert_eq!(config.effective_audio_profile(), "voice-low");
+        let media = config.effective_media_policy();
+        assert_eq!(media.max_audio_bitrate_kbps, 32);
+        assert_eq!(media.max_video_bitrate_kbps, 0);
+        assert!(!media.video_enabled());
+        assert_eq!(
+            config.low_bandwidth_transport(),
+            Some(ovvc_core::LowBandwidthTransport {
+                coalesce_ms: 1_000,
+                compress: true,
+            })
+        );
+        assert_eq!(config.signature_report(), "signatures: ed25519");
+        let warnings = config.low_bandwidth_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("NO post-quantum")),
+            "{warnings:?}"
+        );
+
+        let text = Config::default_toml();
+        assert!(text.contains("[low_bandwidth]"), "{text}");
+        assert!(text.contains("enabled = false"), "{text}");
+    }
+
+    #[test]
+    fn ed25519_signatures_cannot_be_selected_without_enabling_the_profile() {
+        let mut config = Config::default();
+        config.low_bandwidth.signatures = ovvc_core::EventSignaturePolicy::Ed25519;
+        let error = config
+            .validate()
+            .expect_err("a silent downgrade must be refused");
+        assert!(error.to_string().contains("explicit downgrade"), "{error}");
+
+        config.low_bandwidth.enabled = true;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn low_bandwidth_coalescing_is_bounded() {
+        let mut config = Config::default();
+        config.low_bandwidth.enabled = true;
+        config.low_bandwidth.coalesce_ms = 0;
+        assert!(config.validate().is_err());
+        config.low_bandwidth.coalesce_ms = 60_001;
+        assert!(config.validate().is_err());
+        config.low_bandwidth.coalesce_ms = 1_000;
+        config.validate().unwrap();
+    }
 
     #[test]
     fn defaults_validate_and_default_toml_round_trips() {

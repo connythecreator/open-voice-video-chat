@@ -8,7 +8,7 @@ use rand::rngs::OsRng;
 
 use crate::error::{CoreError, Result};
 use crate::model::{AuthorId, EventBody, SignedEvent};
-use crate::signature::{HybridKeypair, HybridPublicKey};
+use crate::signature::{EventSignaturePolicy, HybridKeypair, HybridPublicKey};
 
 #[derive(Clone)]
 pub struct Identity {
@@ -17,6 +17,9 @@ pub struct Identity {
     /// 32-byte seed as the Ed25519 key, so an existing identity file (the seed
     /// alone) gains ML-DSA-65 signing without a format change or a new file.
     hybrid: HybridKeypair,
+    /// How this identity signs new event writes. Hybrid unless a caller
+    /// explicitly opted into the low-bandwidth Ed25519-only profile.
+    event_signatures: EventSignaturePolicy,
 }
 
 impl Identity {
@@ -30,6 +33,7 @@ impl Identity {
         Self {
             hybrid: HybridKeypair::from_seed(&seed),
             signing_key: SigningKey::from_bytes(&seed),
+            event_signatures: EventSignaturePolicy::Hybrid,
         }
     }
 
@@ -123,12 +127,32 @@ impl Identity {
         hex::encode(self.signing_key.verifying_key().to_bytes())
     }
 
-    /// Sign a new event with the hybrid (Ed25519 + ML-DSA-65) envelope.
+    /// Sign a new event with the policy this identity was configured for.
     ///
-    /// The `AuthorId` stays the Ed25519 verifying key, so existing identities,
-    /// logs and lookup keys are unchanged.
+    /// The default is the hybrid (Ed25519 + ML-DSA-65) envelope. A low-bandwidth
+    /// profile may set [`EventSignaturePolicy::Ed25519`], which writes the
+    /// 64-byte legacy shape and gives up post-quantum authenticity. The
+    /// `AuthorId` stays the Ed25519 verifying key either way, so existing
+    /// identities, logs and lookup keys are unchanged.
     pub fn sign_body(&self, body: EventBody) -> Result<SignedEvent> {
-        SignedEvent::sign_hybrid(body, &self.hybrid)
+        match self.event_signatures {
+            EventSignaturePolicy::Hybrid => SignedEvent::sign_hybrid(body, &self.hybrid),
+            EventSignaturePolicy::Ed25519 => SignedEvent::sign(body, &self.signing_key),
+        }
+    }
+
+    /// Choose how subsequent event writes are signed.
+    ///
+    /// This never changes an event already written: both shapes remain readable
+    /// under the dual-read rule.
+    pub fn with_event_signatures(mut self, policy: EventSignaturePolicy) -> Self {
+        self.event_signatures = policy;
+        self
+    }
+
+    /// How this identity signs new event writes.
+    pub fn event_signatures(&self) -> EventSignaturePolicy {
+        self.event_signatures
     }
 
     /// Sign a body with the legacy Ed25519-only shape.
@@ -161,6 +185,43 @@ impl Identity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_signature_policy_controls_the_written_shape() {
+        use crate::signature::{ED25519_SIGNATURE_BYTES, ML_DSA65_PUBLIC_KEY_BYTES};
+        let identity = Identity::from_seed([9u8; 32]);
+        assert_eq!(
+            identity.event_signatures(),
+            EventSignaturePolicy::Hybrid,
+            "the default must stay hybrid"
+        );
+        let body = EventBody {
+            version: crate::model::EVENT_VERSION,
+            guild_id: crate::model::GuildId([1u8; 32]),
+            channel_id: None,
+            author: identity.author_id(),
+            seq: 0,
+            lamport: 0,
+            timestamp: 0,
+            prev: None,
+            kind: crate::model::EventKind::Message {
+                body: "low bandwidth".to_string(),
+            },
+        };
+        let hybrid = identity.sign_body(body.clone()).unwrap();
+        assert_eq!(
+            hybrid.signature.len(),
+            EventSignaturePolicy::Hybrid.signature_bytes()
+        );
+        assert!(hybrid.signature.len() > ML_DSA65_PUBLIC_KEY_BYTES);
+
+        let ed = identity.with_event_signatures(EventSignaturePolicy::Ed25519);
+        let legacy = ed.sign_body(body).unwrap();
+        assert_eq!(legacy.signature.len(), ED25519_SIGNATURE_BYTES);
+        // Both shapes verify under the dual-read rule.
+        hybrid.verify().unwrap();
+        legacy.verify().unwrap();
+    }
 
     #[test]
     fn load_rejects_wrong_size_and_symlinks() {
