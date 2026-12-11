@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use ovvc_control::{ControlSnapshot, PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView,
-    DEFAULT_EVERYONE, Diagnostic, DirectConversation, ErrorClass, EventId, EventKind, GuildId,
-    GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    DEFAULT_EVERYONE, Diagnostic, DirectConversation, ErrorClass, EventId, EventKind, EventPage,
+    GuildId, GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
     MAX_PROFILE_PRONOUNS_BYTES, MAX_ROLE_POSITION, MemberInfo, MemberProfile, NotificationSettings,
     Permission, QuietHours, Rank, Role, RoleId, RoleOverride, SignedEvent, SyncCursor, ThreadView,
     TimelineEntry, can_manage_definition, can_manage_role, effective_permissions, everyone_role_id,
@@ -24,6 +24,61 @@ use ovvc_ipc::{
     VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_video::{DecoderPixelFormat, DecoderSettings, EncodedUnit, VideoDecoder};
+
+/// The stable refusal prefix for a channel this account may not view.
+///
+/// The text is the `denied::VIEW_CHANNEL` contract (`ovvc_core::roles`), so a
+/// frontend must not reword it. The store reports authorisation refusals as
+/// `CoreError::InvalidInput`, which arrives as `ErrorKind::InvalidInput`, so
+/// the class cannot be recovered from the error kind alone.
+const VIEW_CHANNEL_DENIED: &str = "permission denied: view channel";
+
+/// The stable refusal from the peer sync layer when a blob has no visible
+/// channel. The classed error travels verbatim through the daemon.
+const BLOB_NOT_VISIBLE: &str = "attachment is not visible in any channel";
+
+/// Whether an error message is a channel-visibility refusal rather than a
+/// missing or transient failure.
+///
+/// The daemon keeps these strings stable on purpose, so this is the one place
+/// the GUI recognises a refusal class that the IPC error kind cannot express.
+/// The check is a containment test because a store refusal arrives as
+/// `invalid input: permission denied: view channel (...)`.
+pub fn is_visibility_refusal(message: &str) -> bool {
+    message.contains(VIEW_CHANNEL_DENIED) || message.contains(BLOB_NOT_VISIBLE)
+}
+
+/// Why a downloaded attachment could not be fetched or written.
+///
+/// The bridge flattens an `IpcError` to its message on the download path; this
+/// keeps the kind and the local write failures apart so the window can say
+/// "not available to you" rather than "missing" for a visibility refusal.
+#[derive(Debug)]
+pub enum AttachmentSaveError {
+    /// The daemon refused the fetch, or the fetch failed.
+    Fetch(IpcError),
+    /// The daemon answered with no bytes. The peer may have them later.
+    Missing,
+    /// The bytes arrived but could not be written to the local cache.
+    Local(String),
+}
+
+/// The line the window shows when an attachment download fails.
+pub fn attachment_save_message(name: &str, error: &AttachmentSaveError) -> String {
+    match error {
+        AttachmentSaveError::Fetch(error) if is_visibility_refusal(&error.message) => {
+            format!("{name} is not available to you: {}", error.message)
+        }
+        AttachmentSaveError::Fetch(error) if error.kind == ovvc_ipc::ErrorKind::NotFound => {
+            format!("{name} is missing: {}", error.message)
+        }
+        AttachmentSaveError::Fetch(error) => format!("could not fetch {name}: {}", error.message),
+        AttachmentSaveError::Missing => {
+            format!("{name} is missing: the daemon does not have these bytes yet")
+        }
+        AttachmentSaveError::Local(error) => format!("could not save {name}: {error}"),
+    }
+}
 
 /// Which request a reply belongs to. The daemon allows several requests in
 /// flight, so the tag is how a reply finds the piece of state it updates.
@@ -225,7 +280,7 @@ pub enum Message {
     /// not be fetched or written.
     AttachmentSaved {
         name: String,
-        result: Result<PathBuf, String>,
+        result: Result<PathBuf, AttachmentSaveError>,
     },
 }
 
@@ -243,6 +298,12 @@ pub enum Action {
     Refresh,
     SelectGuild(GuildId),
     SelectChannel {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// Re-ask for a channel whose last history load was refused. Used by the
+    /// denied state, so a role change can be picked up without a restart.
+    RetryChannelAccess {
         guild_id: GuildId,
         channel_id: ChannelId,
     },
@@ -2016,6 +2077,18 @@ pub struct AppState {
     pub history_loading: bool,
     /// Position of the oldest loaded event, used as the next page cursor.
     pub history_oldest: Option<SyncCursor>,
+    /// The last history page was empty but the daemon said more events exist.
+    /// The transcript shows a filtered-page state instead of an empty one.
+    pub history_filtered: bool,
+    /// A history load failed for a reason other than a visibility refusal.
+    pub history_error: Option<String>,
+    /// A role change lifted a refusal on the selected channel, so the next
+    /// request pass must ask for its history again.
+    pub history_reload: bool,
+    /// Channels the daemon refused to show this account, with the classed
+    /// refusal text. Their content is not visible, so the transcript says so
+    /// instead of showing an empty channel.
+    pub denied_channels: HashMap<ChannelId, String>,
     /// The message that was first on screen before an older page was
     /// prepended. The transcript scrolls back to it so loading history does
     /// not yank the reader somewhere else.
@@ -2386,6 +2459,36 @@ impl AppState {
             .find(|channel| channel.id == channel_id)
     }
 
+    /// Why this account may not see `channel_id`, when the daemon said so.
+    pub fn channel_denied(&self, channel_id: ChannelId) -> Option<&str> {
+        self.denied_channels.get(&channel_id).map(String::as_str)
+    }
+
+    /// The classed refusal for the channel on screen, if its load was refused.
+    pub fn selected_channel_denied(&self) -> Option<&str> {
+        self.selected_channel
+            .and_then(|channel_id| self.channel_denied(channel_id))
+    }
+
+    /// Whether this window can show `channel_id`.
+    ///
+    /// A refusal from the daemon is authoritative. Before the role fold has
+    /// finished the local bits are incomplete, so only the refusal hides a
+    /// channel; once the fold is loaded, a missing `VIEW_CHANNEL` keeps a
+    /// channel out of the sidebar even if the tree still carries its row.
+    pub fn can_view_channel(&self, channel_id: ChannelId) -> bool {
+        if self.denied_channels.contains_key(&channel_id) {
+            return false;
+        }
+        if !self.roles.loaded || self.identity.is_none() {
+            return true;
+        }
+        let Some(guild_id) = self.selected_guild else {
+            return true;
+        };
+        self.channel_role_bits(guild_id, channel_id) & Permission::VIEW_CHANNEL != 0
+    }
+
     /// The live call snapshot for the selected channel, from either a `Voice`
     /// event or the control snapshot's voice entries.
     pub fn selected_voice_call(&self) -> Option<&VoiceSnapshot> {
@@ -2443,6 +2546,7 @@ impl AppState {
     /// reader can open it; a loaded count adds the replies already seen.
     pub fn thread_indicator_count(&self, parent_message: EventId) -> usize {
         self.threads_for_message(parent_message)
+            .filter(|thread| self.can_view_channel(thread.channel.id))
             .map(|thread| {
                 self.thread_message_counts
                     .get(&thread.channel.id)
@@ -2582,6 +2686,11 @@ impl AppState {
     }
 
     pub fn unread_for(&self, channel: ChannelId) -> usize {
+        // A channel this account cannot view has no readable content, so it
+        // must not advertise a count that would leak its existence.
+        if !self.can_view_channel(channel) {
+            return 0;
+        }
         self.unread.get(&channel).copied().unwrap_or(0)
     }
 
@@ -3179,7 +3288,7 @@ impl AppState {
                         ));
                     }
                 }
-                Err(error) => self.error = Some(format!("could not fetch {name}: {error}")),
+                Err(error) => self.error = Some(attachment_save_message(&name, &error)),
             },
         }
     }
@@ -3258,7 +3367,31 @@ impl AppState {
                             .to_string(),
                     );
                 }
-                self.error = Some(error.message);
+                // A refused history load is a state of its channel, not a
+                // banner. A visibility refusal clears the transcript and draws
+                // the denied state; any other failure draws "could not load"
+                // instead of letting the window look empty.
+                if let RequestTag::HistoryBefore {
+                    guild_id,
+                    channel_id,
+                    ..
+                } = &tag
+                {
+                    self.handle_history_error(*guild_id, *channel_id, &error);
+                    return;
+                }
+                // A failed DM history must stop its own spinner; the commune's
+                // `history_loading` was already cleared above.
+                if matches!(&tag, RequestTag::DmHistory { .. }) {
+                    self.dm.history_loading = false;
+                }
+                // A visibility refusal on a blob reads as "not available to
+                // you", never as a missing file or a retry prompt.
+                self.error = Some(if is_visibility_refusal(&error.message) {
+                    format!("not available to you: {}", error.message)
+                } else {
+                    error.message
+                });
                 return;
             }
         };
@@ -3378,17 +3511,23 @@ impl AppState {
                     }
                     self.roles.pages = self.roles.pages.saturating_add(1);
                     if page.more {
-                        self.roles.next_cursor = page
-                            .events
-                            .last()
-                            .and_then(|event| SyncCursor::after(event).ok());
-                        // A cursor that cannot be built would loop on the same
-                        // page, so stop rather than asking forever.
-                        self.roles.loading = self.roles.next_cursor.is_some();
+                        // The page carries its own resume position (the last
+                        // event the daemon examined). An empty page with more
+                        // still advances; it never marks the fold loaded.
+                        let next = Self::next_page_cursor(&page.events, false, None);
+                        self.roles.next_cursor = next;
+                        self.roles.loading = next.is_some();
+                        if next.is_none() {
+                            self.roles.note = Some(
+                                "the commune log returned a page with no events; the rest of the log cannot be paged"
+                                    .to_string(),
+                            );
+                        }
                     } else {
                         self.roles.loading = false;
                         self.roles.loaded = true;
                         self.roles.next_cursor = None;
+                        self.reconcile_denied_channels();
                     }
                 }
             }
@@ -3407,26 +3546,10 @@ impl AppState {
                 },
                 Reply::HistoryPage(page),
             ) => {
-                if self.selected_guild == Some(guild_id)
-                    && self.selected_channel == Some(channel_id)
-                {
-                    let prepend = cursor.is_some();
-                    let anchor = if prepend {
-                        self.messages.first().map(|message| message.event_id)
-                    } else {
-                        None
-                    };
-                    self.load_page(page.events, prepend, page.more);
-                    self.loaded_channel = Some(channel_id);
-                    self.history_loading = false;
-                    if anchor.is_some() {
-                        self.anchor_to = anchor;
-                    }
-                    if self.thread_for(channel_id).is_some() {
-                        let count = self.messages.len();
-                        self.thread_message_counts.insert(channel_id, count);
-                    }
-                }
+                // The bridge has no `Events::next` to pass, so a page that
+                // filtered every event stops at a filtered-page state instead
+                // of being folded as an empty channel.
+                self.apply_history_page(guild_id, channel_id, cursor, page, None);
             }
             (RequestTag::Unread(guild_id), Reply::Unread(counts)) => {
                 if self.selected_guild == Some(guild_id) {
@@ -4001,39 +4124,52 @@ impl AppState {
         let keep = self
             .selected_channel
             .filter(|id| channels.iter().any(|channel| channel.id == *id));
-        let chosen = keep
-            .or_else(|| {
-                channels
-                    .iter()
-                    .find(|channel| {
-                        channel.name == "general" && channel.kind != ChannelKind::Thread
-                    })
-                    .map(|channel| channel.id)
-            })
-            .or_else(|| {
-                channels
-                    .iter()
-                    .find(|channel| channel.kind == ChannelKind::Text)
-                    .map(|channel| channel.id)
-            })
-            .or_else(|| {
-                channels
-                    .iter()
-                    .find(|channel| channel.kind != ChannelKind::Thread)
-                    .map(|channel| channel.id)
-            });
+        // Install the tree first so a category override can be resolved while
+        // choosing the default channel below.
+        self.categories = categories;
+        self.channels = channels;
         // A thread's channel row is authoritative in the tree; keep the
         // resolved thread pointed at the same name and kind.
         for thread in &mut self.threads {
-            if let Some(channel) = channels
+            if let Some(channel) = self
+                .channels
                 .iter()
                 .find(|channel| channel.id == thread.channel.id)
             {
                 thread.channel = channel.clone();
             }
         }
-        self.categories = categories;
-        self.channels = channels;
+        // A hidden channel is a reachable id only if something else names it,
+        // so the default selection must come from a channel this account can
+        // view. An already selected hidden channel is kept: its denied state
+        // is the honest answer for a reachable id.
+        let chosen = keep
+            .or_else(|| {
+                self.channels
+                    .iter()
+                    .find(|channel| {
+                        channel.name == "general"
+                            && channel.kind != ChannelKind::Thread
+                            && self.can_view_channel(channel.id)
+                    })
+                    .map(|channel| channel.id)
+            })
+            .or_else(|| {
+                self.channels
+                    .iter()
+                    .find(|channel| {
+                        channel.kind == ChannelKind::Text && self.can_view_channel(channel.id)
+                    })
+                    .map(|channel| channel.id)
+            })
+            .or_else(|| {
+                self.channels
+                    .iter()
+                    .find(|channel| {
+                        channel.kind != ChannelKind::Thread && self.can_view_channel(channel.id)
+                    })
+                    .map(|channel| channel.id)
+            });
         self.sort_sidebar();
         if chosen != self.selected_channel {
             self.select_channel(chosen);
@@ -4484,6 +4620,9 @@ impl AppState {
         // into it.
         if in_guild {
             self.roles.apply_event(guild_id, &event);
+            // A live role or override change may grant VIEW_CHANNEL to a
+            // channel that was refused a moment ago.
+            self.reconcile_denied_channels();
         }
         // A profile event is an ordinary signed event, so the profile panel
         // refetches when one lands for the member it is showing.
@@ -4749,6 +4888,9 @@ impl AppState {
         self.history_more = false;
         self.history_loading = false;
         self.history_oldest = None;
+        self.history_filtered = false;
+        self.history_error = None;
+        self.history_reload = false;
         self.anchor_to = None;
         self.jump_to = None;
         self.unread_marker = marker;
@@ -4816,6 +4958,151 @@ impl AppState {
         self.select_channel(None);
     }
 
+    /// The cursor a page hands back for the next request.
+    ///
+    /// A wire `Events` page carries `next` even when it filtered every event,
+    /// because the responder advances past content the requester may not see.
+    /// The IPC `EventPage` has no such field, so `next` is taken when a caller
+    /// can supply one and the page's own boundary event is the fallback: the
+    /// first event of a backwards page, the last of a forward one.
+    fn next_page_cursor(
+        events: &[SignedEvent],
+        backward: bool,
+        next: Option<SyncCursor>,
+    ) -> Option<SyncCursor> {
+        next.or_else(|| {
+            let boundary = if backward {
+                events.first()
+            } else {
+                events.last()
+            };
+            boundary.and_then(|event| SyncCursor::after(event).ok())
+        })
+    }
+
+    /// Fold a history reply without confusing a filtered page for an empty
+    /// channel.
+    ///
+    /// An empty page with `more` means the page boundary fell on content this
+    /// account may not see. It is neither loaded nor empty: the window keeps
+    /// the page's resume cursor (when it named one) and shows a filtered-page
+    /// state. `next` is explicit because the IPC reply does not carry
+    /// `Events::next`; the ordinary call passes `None`.
+    fn apply_history_page(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        page: EventPage,
+        next: Option<SyncCursor>,
+    ) {
+        if self.selected_guild != Some(guild_id) || self.selected_channel != Some(channel_id) {
+            return;
+        }
+        // A successful page is the proof the refusal was lifted.
+        self.denied_channels.remove(&channel_id);
+        self.history_error = None;
+        self.history_reload = false;
+        let prepend = cursor.is_some();
+        let next = Self::next_page_cursor(&page.events, prepend, next);
+        self.history_loading = false;
+        if page.events.is_empty() && page.more {
+            // Do not fold an empty window and do not mark the channel loaded.
+            self.history_filtered = true;
+            // A backwards page resumes from its `next`; a fresh forward page
+            // has no usable backwards position here.
+            self.history_oldest = if prepend { next } else { None };
+            self.history_more = next.is_some();
+            return;
+        }
+        let anchor = if prepend {
+            self.messages.first().map(|message| message.event_id)
+        } else {
+            None
+        };
+        self.load_page(page.events, prepend, page.more);
+        self.loaded_channel = Some(channel_id);
+        self.history_filtered = false;
+        if prepend {
+            if let Some(next) = next {
+                self.history_oldest = Some(next);
+            }
+            if anchor.is_some() {
+                self.anchor_to = anchor;
+            }
+        }
+        if self.thread_for(channel_id).is_some() {
+            let count = self.messages.len();
+            self.thread_message_counts.insert(channel_id, count);
+        }
+    }
+
+    /// Record a visibility refusal and clear the window if it is on screen.
+    fn deny_channel(&mut self, guild_id: GuildId, channel_id: ChannelId, message: &str) {
+        self.denied_channels.insert(channel_id, message.to_string());
+        self.unread.remove(&channel_id);
+        self.thread_message_counts.remove(&channel_id);
+        if self.selected_guild == Some(guild_id) && self.selected_channel == Some(channel_id) {
+            self.events.clear();
+            self.messages.clear();
+            self.loaded_channel = None;
+            self.history_more = false;
+            self.history_loading = false;
+            self.history_oldest = None;
+            self.history_filtered = false;
+            self.history_error = None;
+            self.anchor_to = None;
+            self.jump_to = None;
+            self.unread_marker = None;
+        }
+    }
+
+    /// Turn a failed history reply into either a denial or a load-failed state.
+    fn handle_history_error(&mut self, guild_id: GuildId, channel_id: ChannelId, error: &IpcError) {
+        if is_visibility_refusal(&error.message) {
+            self.deny_channel(guild_id, channel_id, &error.message);
+            return;
+        }
+        if self.selected_guild == Some(guild_id) && self.selected_channel == Some(channel_id) {
+            self.history_loading = false;
+            self.loaded_channel = None;
+            self.history_filtered = false;
+            self.history_error = Some(error.message.clone());
+        }
+    }
+
+    /// Mark a refused channel as being asked for again.
+    ///
+    /// The previous refusal stays on screen until a reply arrives: clearing it
+    /// here would show the channel as empty while the request is in flight.
+    pub fn retry_channel_access(&mut self, channel_id: ChannelId) {
+        if self.selected_channel == Some(channel_id) {
+            self.history_loading = true;
+        }
+    }
+
+    /// Drop refusals that the freshly folded role state now allows.
+    fn reconcile_denied_channels(&mut self) {
+        if !self.roles.loaded || self.identity.is_none() {
+            return;
+        }
+        let Some(guild_id) = self.selected_guild else {
+            return;
+        };
+        let denied: Vec<ChannelId> = self.denied_channels.keys().copied().collect();
+        for channel_id in denied {
+            if self.channel_role_bits(guild_id, channel_id) & Permission::VIEW_CHANNEL != 0 {
+                self.denied_channels.remove(&channel_id);
+                if self.selected_channel == Some(channel_id) {
+                    self.loaded_channel = None;
+                    self.history_filtered = false;
+                    self.history_error = None;
+                    self.history_reload = true;
+                }
+            }
+        }
+    }
+
     /// Install a page of history. An older page is prepended and de-duplicated
     /// against the window already in memory; a fresh load replaces it.
     fn load_page(&mut self, events: Vec<SignedEvent>, prepend: bool, more: bool) {
@@ -4851,6 +5138,9 @@ impl AppState {
         self.history_more = false;
         self.history_loading = false;
         self.history_oldest = None;
+        self.history_filtered = false;
+        self.history_error = None;
+        self.history_reload = false;
         self.anchor_to = None;
         self.unread_marker = None;
     }
@@ -5275,6 +5565,105 @@ mod tests {
         assert!(!state.history_more);
         assert!(!state.history_loading);
         assert_eq!(state.history_oldest, Some(SyncCursor::at(&older).unwrap()));
+    }
+
+    #[test]
+    fn an_empty_filtered_history_page_advances_and_is_not_loaded() {
+        let mut state = AppState::new();
+        let guild_id = GuildId([1; 32]);
+        let channel_id = ChannelId([2; 16]);
+        state.selected_guild = Some(guild_id);
+        state.selected_channel = Some(channel_id);
+        let requested = SyncCursor {
+            lamport: 7,
+            event_id: Some(EventId([3; 32])),
+        };
+        let next = SyncCursor {
+            lamport: 4,
+            event_id: Some(EventId([4; 32])),
+        };
+        state.apply_history_page(
+            guild_id,
+            channel_id,
+            Some(requested),
+            EventPage {
+                events: Vec::new(),
+                more: true,
+            },
+            Some(next),
+        );
+        assert_eq!(
+            state.history_oldest,
+            Some(next),
+            "the named next position becomes the resume cursor"
+        );
+        assert!(state.history_more, "the page can continue from next");
+        assert!(state.history_filtered);
+        assert!(
+            state.messages.is_empty(),
+            "nothing was folded from the filtered page"
+        );
+        assert_eq!(
+            state.loaded_channel, None,
+            "a filtered page must not mark the channel loaded"
+        );
+    }
+
+    #[test]
+    fn a_blob_refusal_reads_as_denied_and_not_found_reads_as_missing() {
+        let refused = AttachmentSaveError::Fetch(IpcError::invalid(
+            "attachment is not visible in any channel this author can view",
+        ));
+        let message = attachment_save_message("notes.pdf", &refused);
+        assert!(message.contains("not available to you"), "{message}");
+        assert!(!message.contains("missing"), "{message}");
+
+        let missing =
+            AttachmentSaveError::Fetch(IpcError::not_found("attachment is not in the store"));
+        let message = attachment_save_message("notes.pdf", &missing);
+        assert!(message.contains("missing"), "{message}");
+        assert!(!message.contains("not available to you"), "{message}");
+
+        let absent = AttachmentSaveError::Missing;
+        let message = attachment_save_message("notes.pdf", &absent);
+        assert!(message.contains("missing"), "{message}");
+
+        // The store wraps its refusals in `invalid input: ...`, so the class
+        // test must survive that prefix as well.
+        let wrapped = AttachmentSaveError::Fetch(IpcError::invalid(
+            "invalid input: permission denied: view channel (commune 1, channel 2)",
+        ));
+        let message = attachment_save_message("notes.pdf", &wrapped);
+        assert!(message.contains("not available to you"), "{message}");
+    }
+
+    #[test]
+    fn a_denied_history_reply_clears_the_transcript_and_keeps_the_channel_id() {
+        let mut state = AppState::new();
+        let guild_id = GuildId([1; 32]);
+        let channel_id = ChannelId([2; 16]);
+        state.selected_guild = Some(guild_id);
+        state.selected_channel = Some(channel_id);
+        state.history_loading = true;
+        state.apply_reply(
+            RequestTag::HistoryBefore {
+                guild_id,
+                channel_id,
+                cursor: None,
+            },
+            Err(IpcError::invalid(
+                "invalid input: permission denied: view channel (commune 1, channel 2)",
+            )),
+        );
+        assert_eq!(
+            state.selected_channel_denied(),
+            Some("invalid input: permission denied: view channel (commune 1, channel 2)")
+        );
+        assert!(!state.history_loading);
+        assert!(state.messages.is_empty());
+        assert_eq!(state.loaded_channel, None);
+        assert!(!state.can_view_channel(channel_id));
+        assert_eq!(state.unread_for(channel_id), 0);
     }
 
     #[test]

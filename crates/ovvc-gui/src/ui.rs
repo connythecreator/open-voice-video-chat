@@ -236,7 +236,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
     draw_alerts(ui, state, &t);
     draw_guild_tabs(ui, state, actions, &t);
     draw_status_bar(ui, state, &t);
-    if state.selected_channel.is_some() {
+    if state.selected_channel.is_some() && state.selected_channel_denied().is_none() {
         draw_composer(ui, state, actions, &t);
     }
     if state.selected_guild.is_some() {
@@ -601,7 +601,16 @@ fn draw_channel_sidebar(
             // tabs keep them, and a direct conversation has no membership row.
             ui.add_space(2.0);
 
-            let channels = state.channels.clone();
+            // A channel this account may not view stays out of the sidebar,
+            // even when the tree still carries its row. Its unread count is
+            // also suppressed in `unread_for`, so the row cannot leak that
+            // content exists behind it.
+            let channels: Vec<ChannelView> = state
+                .channels
+                .iter()
+                .filter(|channel| state.can_view_channel(channel.id))
+                .cloned()
+                .collect();
             let categories = state.categories.clone();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -1137,6 +1146,20 @@ fn draw_central(
             }
             draw_channel_header(ui, state, actions, t);
             section_header(ui, "", t);
+            let Some(channel_id) = state.selected_channel else {
+                return;
+            };
+            // A refusal is the state of any channel kind: a hidden voice
+            // channel must not draw a call panel it cannot support.
+            let retrying = state.history_loading;
+            if let Some(refusal) = state.selected_channel_denied().map(str::to_string) {
+                draw_channel_denied(ui, actions, guild_id, channel_id, &refusal, retrying, t);
+                return;
+            }
+            if let Some(error) = state.history_error.clone() {
+                draw_channel_history_failed(ui, actions, guild_id, channel_id, &error, retrying, t);
+                return;
+            }
             let selected = state
                 .selected_channel_meta()
                 .map(|channel| (channel.id, channel.name.clone(), channel.kind));
@@ -1221,7 +1244,34 @@ fn draw_central(
                             }
                         });
                     }
-                    if state.messages.is_empty() {
+                    if state.history_filtered && state.messages.is_empty() && !state.history_loading
+                    {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("-- no visible messages on this page --")
+                                    .size(t.body)
+                                    .color(t.muted),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "the daemon has more events here than this account can see",
+                                )
+                                .size(t.small)
+                                .color(t.faint),
+                            );
+                        });
+                    }
+                    if state.history_filtered && !state.messages.is_empty() {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("-- older history is not visible to this account --")
+                                    .size(t.small)
+                                    .color(t.faint),
+                            );
+                        });
+                    }
+                    if state.messages.is_empty() && !state.history_filtered {
                         ui.add_space(24.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
@@ -1302,6 +1352,96 @@ fn draw_central(
                 );
             }
         });
+}
+
+/// A channel the daemon refused to show this account.
+///
+/// This is not an empty channel: nothing was loaded, so the copy names the
+/// refusal and offers the one safe action, asking again after a role change.
+/// It never says "no messages" and never shows a spinner.
+#[allow(clippy::too_many_arguments)]
+fn draw_channel_denied(
+    ui: &mut egui::Ui,
+    actions: &mut Vec<Action>,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    refusal: &str,
+    retrying: bool,
+    t: &theme::Palette,
+) {
+    ui.add_space(24.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new("-- channel not visible --")
+                .size(t.body)
+                .color(t.muted),
+        );
+        ui.label(
+            RichText::new("this channel is not visible to this account")
+                .size(t.small)
+                .color(t.faint),
+        );
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(RichText::new(refusal).size(t.small).color(t.muted)).wrap());
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("ask a role holder for view channel in this channel")
+                .size(t.small)
+                .color(t.faint),
+        );
+        ui.add_space(8.0);
+        if icon_text_button(ui, "r", "retry", "Ask the daemon for this channel again", t).clicked()
+        {
+            actions.push(Action::RetryChannelAccess {
+                guild_id,
+                channel_id,
+            });
+        }
+        if retrying {
+            ui.label(
+                RichText::new("-- asking the daemon again --")
+                    .size(t.small)
+                    .color(t.muted),
+            );
+        }
+    });
+}
+
+/// A history load that failed for a reason other than a visibility refusal.
+fn draw_channel_history_failed(
+    ui: &mut egui::Ui,
+    actions: &mut Vec<Action>,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    error: &str,
+    retrying: bool,
+    t: &theme::Palette,
+) {
+    ui.add_space(24.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new("-- could not load this channel --")
+                .size(t.body)
+                .color(t.muted),
+        );
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(error).size(t.small).color(t.muted)).wrap());
+        ui.add_space(8.0);
+        if icon_text_button(ui, "r", "retry", "Ask the daemon for this channel again", t).clicked()
+        {
+            actions.push(Action::RetryChannelAccess {
+                guild_id,
+                channel_id,
+            });
+        }
+        if retrying {
+            ui.label(
+                RichText::new("-- asking the daemon again --")
+                    .size(t.small)
+                    .color(t.muted),
+            );
+        }
+    });
 }
 
 fn onboarding(

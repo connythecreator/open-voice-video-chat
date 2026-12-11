@@ -32,7 +32,7 @@ use ovvc_gui::state::{
     Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardStep,
 };
 use ovvc_ipc::{
-    CAP_ROLE_WRITE, ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit,
+    CAP_ROLE_WRITE, ConnectionStateDto, DaemonEvent, IpcError, PeerSnapshot, Reply, SearchHit,
     VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_media::{CallId, ProfileSet, VoiceMember, VoiceProfile};
@@ -832,6 +832,53 @@ fn visible_texts(harness: &egui_kittest::Harness<'_, AppState>) -> Vec<String> {
         }
     }
     texts
+}
+
+/// A populated window whose selected channel load was refused for visibility.
+fn denied_channel_state() -> AppState {
+    let mut state = populated_state();
+    state.apply_reply(
+        RequestTag::HistoryBefore {
+            guild_id: GUILD,
+            channel_id: GENERAL,
+            cursor: None,
+        },
+        Err(IpcError::invalid(
+            "permission denied: view channel (commune 1, channel 2)",
+        )),
+    );
+    state
+}
+
+#[test]
+fn a_channel_view_refusal_renders_denied_at_both_sizes() {
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut harness = harness_with(denied_channel_state(), size);
+        harness.run();
+        let texts = visible_texts(&harness);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("this channel is not visible to this account")),
+            "the denied state must name the condition at {size:?}: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("permission denied: view channel")),
+            "the classed refusal must be shown at {size:?}: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("no messages")),
+            "a refused channel must not read as empty at {size:?}: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("loading older messages")),
+            "a refused channel must not read as loading at {size:?}: {texts:?}"
+        );
+    }
 }
 
 #[test]

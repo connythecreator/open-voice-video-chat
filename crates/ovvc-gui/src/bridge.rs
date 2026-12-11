@@ -12,7 +12,7 @@ use ovvc_core::{
 };
 use ovvc_ipc::{DaemonClient, DaemonEvent, Endpoint, Op, Reply};
 
-use crate::state::{Message, RequestTag, StagedAttachment};
+use crate::state::{AttachmentSaveError, Message, RequestTag, StagedAttachment};
 
 /// How many messages may wait for the UI. A stalled window applies
 /// backpressure to the daemon rather than growing a video-sized inbox without
@@ -359,34 +359,39 @@ async fn save_attachment(
     cache_dir: &Path,
     guild_id: GuildId,
     attachment: Attachment,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, AttachmentSaveError> {
     let bytes = match client
         .call(Op::FetchBlob {
             guild_id,
             hash: attachment.hash,
         })
         .await
-        .map_err(|error| error.message)?
+        .map_err(AttachmentSaveError::Fetch)?
     {
         Reply::Blob(Some(bytes)) => bytes,
         Reply::Blob(None) => {
-            return Err("the daemon does not have these bytes yet".to_string());
+            return Err(AttachmentSaveError::Missing);
         }
-        _ => return Err("the daemon sent an unexpected reply to a blob fetch".to_string()),
+        _ => {
+            return Err(AttachmentSaveError::Local(
+                "the daemon sent an unexpected reply to a blob fetch".to_string(),
+            ));
+        }
     };
     // The network layer already checks a fetched blob against its hash, but the
     // bytes cross the socket on the way here, so check once more before they
     // are written under a name that claims that hash.
     if ovvc_core::hash_bytes(&bytes) != attachment.hash {
-        return Err(format!(
+        return Err(AttachmentSaveError::Local(format!(
             "the daemon returned bytes that do not match {}",
             attachment.hash
-        ));
+        )));
     }
     let directory = cache_dir.to_path_buf();
     tokio::task::spawn_blocking(move || write_cached(&directory, &attachment, &bytes))
         .await
-        .map_err(|error| format!("the download task failed: {error}"))?
+        .map_err(|error| AttachmentSaveError::Local(format!("the download task failed: {error}")))?
+        .map_err(AttachmentSaveError::Local)
 }
 
 /// Where downloaded attachments land.
