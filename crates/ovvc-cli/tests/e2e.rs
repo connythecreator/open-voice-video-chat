@@ -29,7 +29,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ovvc_client::{Client, direct_guild_id};
-use ovvc_ipc::default_socket_path;
+use ovvc_ipc::{daemon_log_path, default_socket_path};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc");
@@ -238,13 +238,15 @@ impl Machine {
     #[allow(clippy::zombie_processes)]
     fn start_daemon(&mut self) {
         let dir = self.dir.path().to_path_buf();
+        let stderr_path = dir.join("daemon.stderr");
+        let stderr = std::fs::File::create(&stderr_path).expect("create daemon stderr file");
         let mut command = Command::new(daemon_binary());
         command
             .arg("--data-dir")
             .arg(&dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::from(stderr));
         harden(&mut command);
         let mut child = command
             .spawn()
@@ -283,6 +285,15 @@ impl Machine {
     fn restart_daemon(&mut self) {
         self.stop_daemon();
         self.start_daemon();
+    }
+
+    /// Daemon diagnostic log plus captured stderr, for failure messages.
+    fn diagnostics(&self) -> String {
+        let log = std::fs::read_to_string(daemon_log_path(self.dir.path()))
+            .unwrap_or_else(|error| format!("<no daemon log: {error}>"));
+        let stderr = std::fs::read_to_string(self.dir.path().join("daemon.stderr"))
+            .unwrap_or_else(|error| format!("<no daemon stderr: {error}>"));
+        format!("--- daemon log ---\n{log}\n--- daemon stderr ---\n{stderr}")
     }
 
     fn path(&self) -> &std::path::Path {
@@ -925,9 +936,12 @@ fn three_processes_propagate() {
         let join = machine.join_guild(&invite);
         assert!(
             join.status.success(),
-            "{} failed to join the guild:\n{}",
+            "{} failed to join the guild:\n{}\n--- A ---\n{}\n--- B ---\n{}\n--- C ---\n{}",
             machine.label,
-            join.describe()
+            join.describe(),
+            a.diagnostics(),
+            b.diagnostics(),
+            c.diagnostics()
         );
         assert!(
             join.stdout.contains(guild),
