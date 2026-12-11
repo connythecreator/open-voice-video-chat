@@ -1254,6 +1254,15 @@ impl App {
                 },
             );
         }
+        // A role change can lift a channel refusal. The state marks the
+        // selected channel for a reload; forget what was requested so the
+        // ordinary request below asks again.
+        if self.state.history_reload {
+            self.state.history_reload = false;
+            if self.requested_history == Some((guild_id, channel_id)) {
+                self.requested_history = None;
+            }
+        }
         if self.requested_history != Some((guild_id, channel_id)) {
             self.request_history(guild_id, channel_id);
         }
@@ -1349,6 +1358,11 @@ impl App {
         let Some(channel_id) = self.state.selected_channel else {
             return;
         };
+        // A channel this account cannot see has no composer and must not
+        // announce typing into it.
+        if self.state.selected_channel_denied().is_some() {
+            return;
+        }
         let active = !self.state.composer.trim().is_empty() && self.state.editing.is_none();
         let refresh = self
             .last_typing
@@ -1539,6 +1553,21 @@ impl App {
                     return;
                 }
                 self.state.select_channel(Some(channel_id));
+            }
+            Action::RetryChannelAccess {
+                guild_id,
+                channel_id,
+            } => {
+                // Ask again without clearing the refusal. It stays on screen
+                // until the reply says it was lifted, so the channel never
+                // flashes as empty while the request is in flight.
+                self.state.retry_channel_access(channel_id);
+                if self.state.selected_guild == Some(guild_id)
+                    && self.state.selected_channel == Some(channel_id)
+                    && self.requested_history == Some((guild_id, channel_id))
+                {
+                    self.requested_history = None;
+                }
             }
             Action::OpenThread {
                 guild_id,

@@ -39,8 +39,8 @@ use ovvc_ipc::{
 
 use crate::app::{App, Backend};
 use crate::state::{
-    AppState, DetailLevel, Dialog, Message, RequestTag, ScreenView, SettingsTab, StagedAttachment,
-    WizardCommune, WizardStep,
+    AppState, AttachmentSaveError, DetailLevel, Dialog, Message, RequestTag, ScreenView,
+    SettingsTab, StagedAttachment, WizardCommune, WizardStep,
 };
 
 const GUILD_A: GuildId = GuildId([1; 32]);
@@ -999,7 +999,7 @@ impl Fake {
         // test must not launch an external viewer.
         self.queue(Message::AttachmentSaved {
             name: attachment.name,
-            result: Err("the fake cache has no blob".to_string()),
+            result: Err(AttachmentSaveError::Missing),
         });
     }
 }
