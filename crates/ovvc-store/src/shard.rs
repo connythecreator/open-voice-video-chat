@@ -15,7 +15,11 @@
 //!
 //! The event segment logs are unchanged: they already lived under
 //! `guilds/<guild_hex>/events`, one directory per guild. Those logs remain the
-//! source of truth; every redb shard is an index that can be rebuilt from them.
+//! source of truth for everything except attachment bytes: a guild shard is an
+//! index that can be rebuilt from them, while a `blobs/<nn>.redb` shard holds
+//! the only copy of the files its events name. A pre-sharding `index.redb` is
+//! therefore copied into the blob shards before it is moved aside, and the
+//! legacy file is kept until those attachments have been verified.
 //! See `docs/superpowers/specs/2026-12-11-store-sharding.md` for the design.
 
 use std::cell::RefCell;
@@ -24,9 +28,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
-use ovvc_core::attachment::AttachmentId;
+use ovvc_core::attachment::{AttachmentId, hash_bytes};
 use ovvc_core::error::CoreError;
 use ovvc_core::model::GuildId;
 
@@ -70,6 +74,22 @@ pub(crate) const CATEGORIES: TableDefinition<&[u8], &[u8]> = TableDefinition::ne
 /// A channel's kind and parent category.
 pub(crate) const CHANNEL_LAYOUT: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("channel_layout");
+/// How far recovery has validated a guild's log. Lives in the meta shard, so
+/// losing `index.redb` forces a rebuild rather than leaving the guild shards
+/// claiming an index the meta directory no longer has.
+pub(crate) const RECOVERY_STATE: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("recovery_state");
+/// Per-author join/leave timeline, keyed by guild, author and position. It is
+/// what lets `author_was_member_at` answer "roster as of an event" without
+/// walking the whole log.
+pub(crate) const MEMBER_HISTORY: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("member_history");
+/// The roster marker a guild adopted, keyed by guild id.
+pub(crate) const ROSTER_ADOPTION: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("roster_adoption");
+/// The last refused `prev` link per author, keyed by guild and author.
+pub(crate) const AUTHOR_CONFLICT: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("author_conflict");
 
 /// A location in one guild's segment log, paired with the guild that owns it.
 ///
@@ -114,32 +134,36 @@ pub(crate) struct ShardRouter {
 impl ShardRouter {
     /// Open the meta shard and prepare the shard directories, migrating a
     /// pre-sharding `index.redb` out of the way.
+    ///
+    /// Attachment bytes are the one thing the event logs cannot reproduce: a
+    /// pre-sharding index is the only copy of them. They are copied into the
+    /// blob shards *before* the old file is moved aside, and a previous
+    /// `index.legacy.redb` is migrated before it is replaced, so an upgrade or
+    /// an interrupted upgrade cannot make an attachment unreachable.
     pub fn open(root: &Path) -> Result<Self> {
         create_dir_private(root)?;
-        let meta_path = root.join("index.redb");
-
-        if meta_path.exists() {
-            let stale = {
-                let db = Database::open(&meta_path)?;
-                let stale = shard_format(&db)?.is_none();
-                drop(db);
-                stale
-            };
-            if stale {
-                let legacy = root.join("index.legacy.redb");
-                if legacy.exists() {
-                    fs::remove_file(&legacy)?;
-                }
-                fs::rename(&meta_path, &legacy)?;
-            }
-        }
-
-        let meta = open_or_create(&meta_path)?;
-        initialize_meta(&meta)?;
-        stamp_format(&meta)?;
-
         create_dir_private(&root.join("shards"))?;
         create_dir_private(&root.join("blobs"))?;
+        let meta_path = root.join("index.redb");
+
+        if meta_path.exists() && shard_format_of_path(&meta_path)?.is_none() {
+            migrate_legacy_blobs(&meta_path, root)?;
+            let legacy = root.join("index.legacy.redb");
+            if legacy.exists() {
+                // An earlier upgrade left a legacy index behind. Its blobs are
+                // migrated before it is replaced; everything else in it is
+                // rebuilt from the logs.
+                migrate_legacy_blobs(&legacy, root)?;
+                fs::remove_file(&legacy)?;
+            }
+            fs::rename(&meta_path, &legacy)?;
+        }
+
+        let (meta, created) = open_or_create(&meta_path)?;
+        if created || !table_exists(&meta, GUILDS)? {
+            initialize_meta(&meta)?;
+        }
+        stamp_format(&meta)?;
 
         Ok(Self {
             root: root.to_path_buf(),
@@ -170,13 +194,19 @@ impl ShardRouter {
     ///
     /// The first open initializes that shard's tables. The handle is cached for
     /// the process lifetime so repeated operations do not re-open the file.
+    /// Opening an existing shard does not open its tables for writing; only a
+    /// newly created file (or one whose tables are missing after an interrupted
+    /// creation) pays for initialization.
     pub fn guild_db(&self, guild_id: GuildId) -> Result<Arc<Database>> {
         if let Some(db) = self.guilds.borrow().get(&guild_id) {
             return Ok(Arc::clone(db));
         }
         let path = self.guild_shard_path(guild_id);
-        let db = Arc::new(open_or_create(&path)?);
-        initialize_guild(&db)?;
+        let (db, created) = open_or_create(&path)?;
+        let db = Arc::new(db);
+        if created || !table_exists(&db, EVENTS_BY_GUILD)? {
+            initialize_guild(&db)?;
+        }
         self.guilds.borrow_mut().insert(guild_id, Arc::clone(&db));
         Ok(db)
     }
@@ -188,8 +218,11 @@ impl ShardRouter {
             return Ok(Arc::clone(db));
         }
         let path = self.blob_shard_path(id);
-        let db = Arc::new(open_or_create(&path)?);
-        initialize_blobs(&db)?;
+        let (db, created) = open_or_create(&path)?;
+        let db = Arc::new(db);
+        if created || !table_exists(&db, BLOBS)? {
+            initialize_blobs(&db)?;
+        }
         self.blobs.borrow_mut().insert(bucket, Arc::clone(&db));
         Ok(db)
     }
@@ -239,14 +272,87 @@ impl ShardRouter {
     }
 }
 
-fn open_or_create(path: &Path) -> Result<Database> {
-    let db = if path.exists() {
-        Database::open(path)?
-    } else {
+fn open_or_create(path: &Path) -> Result<(Database, bool)> {
+    let created = !path.exists();
+    let db = if created {
         Database::create(path)?
+    } else {
+        Database::open(path)?
     };
     restrict(path, 0o600)?;
-    Ok(db)
+    Ok((db, created))
+}
+
+/// Whether a table has been created in this database.
+fn table_exists(db: &Database, table: TableDefinition<&[u8], &[u8]>) -> Result<bool> {
+    let txn = db.begin_read()?;
+    match txn.open_table(table) {
+        Ok(_) => Ok(true),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn shard_format_of_path(path: &Path) -> Result<Option<u32>> {
+    let db = Database::open(path)?;
+    shard_format(&db)
+}
+
+/// Copy every attachment out of a pre-sharding index into the blob shards.
+///
+/// Attachments are the only data the event logs cannot rebuild: an event names
+/// a blob by hash, and the bytes live nowhere else. A legacy index is therefore
+/// primary storage for them until the copy has been made, which is why the file
+/// is only moved aside after this succeeds.
+fn migrate_legacy_blobs(legacy_path: &Path, root: &Path) -> Result<()> {
+    let db = Database::open(legacy_path)?;
+    let txn = db.begin_read()?;
+    let table = match txn.open_table(BLOBS) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+
+    let mut shards: HashMap<u8, Database> = HashMap::new();
+    let mut copied = 0usize;
+    for item in table.iter()? {
+        let (key, value) = item?;
+        let id = AttachmentId::from_slice(key.value())?;
+        let bytes = value.value();
+        if hash_bytes(bytes) != id {
+            return Err(CoreError::CorruptLog {
+                path: legacy_path.to_path_buf(),
+                reason: format!("legacy blob {} does not hash to its key", id.short()),
+            }
+            .into());
+        }
+        let bucket = id.as_bytes()[0] >> 4;
+        if !shards.contains_key(&bucket) {
+            let path = root.join("blobs").join(format!("{bucket:02x}.redb"));
+            let (shard, created) = open_or_create(&path)?;
+            if created || !table_exists(&shard, BLOBS)? {
+                initialize_blobs(&shard)?;
+            }
+            shards.insert(bucket, shard);
+        }
+        let shard = shards.get(&bucket).expect("inserted above");
+        let write = shard.begin_write()?;
+        {
+            let mut table = write.open_table(BLOBS)?;
+            table.insert(id.as_bytes().as_slice(), bytes)?;
+        }
+        write.commit()?;
+        copied += 1;
+    }
+    drop(table);
+    drop(txn);
+    if copied > 0 {
+        eprintln!(
+            "ovvc-store: copied {copied} attachments out of {} into the blob shards",
+            legacy_path.display()
+        );
+    }
+    Ok(())
 }
 
 fn shard_format(db: &Database) -> Result<Option<u32>> {
@@ -286,6 +392,7 @@ fn initialize_meta(db: &Database) -> Result<()> {
     txn.open_table(GUILDS)?;
     txn.open_table(EVENTS_BY_ID)?;
     txn.open_table(META_SOURCE)?;
+    txn.open_table(RECOVERY_STATE)?;
     txn.commit()?;
     Ok(())
 }
@@ -302,6 +409,9 @@ fn initialize_guild(db: &Database) -> Result<()> {
     txn.open_table(READ_STATE)?;
     txn.open_table(CATEGORIES)?;
     txn.open_table(CHANNEL_LAYOUT)?;
+    txn.open_table(MEMBER_HISTORY)?;
+    txn.open_table(ROSTER_ADOPTION)?;
+    txn.open_table(AUTHOR_CONFLICT)?;
     txn.commit()?;
     Ok(())
 }
