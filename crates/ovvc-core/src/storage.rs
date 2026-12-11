@@ -595,6 +595,18 @@ pub trait Storage: Send {
         Ok(None)
     }
 
+    /// Whether this guild enforces roster admission.
+    ///
+    /// True once the founder recorded a `RosterAdopted` marker or the log has
+    /// applied a proof-backed `MemberJoinedV2`. A false answer is a legacy
+    /// guild: it keeps working, but imported content is not authenticated
+    /// against a roster. Backends that do not model admission report `false`
+    /// rather than pretending to enforce.
+    fn roster_established(&self, guild_id: GuildId) -> Result<bool> {
+        let _ = guild_id;
+        Ok(false)
+    }
+
     /// Adopt the current roster as the admitted set.
     ///
     /// Only the guild's founder may record the marker. It is a signed event, so

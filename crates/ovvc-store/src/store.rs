@@ -36,11 +36,64 @@ use crate::log::{
 use crate::shard::{
     AUTHOR_CONFLICT, AUTHOR_STATE, BLOBS, CATEGORIES, CHANNEL_LAYOUT, CHANNELS, EVENTS_BY_CHANNEL,
     EVENTS_BY_GUILD, EVENTS_BY_ID, EventRef, GUILD_CLOCK, GUILDS, MEMBER_HISTORY, MEMBERS,
-    META_SOURCE, READ_STATE, RECOVERY_STATE, ROSTER_ADOPTION, ShardRouter,
+    META_SOURCE, READ_STATE, RECOVERY_STATE, ROSTER_ADOPTION, ROSTER_MARKER, ShardRouter,
 };
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_NAME_BYTES: usize = 100;
+
+/// `ROSTER_MARKER` value for a guild a one-time scan found to be legacy.
+const ROSTER_MARKER_LEGACY: &[u8] = b"legacy";
+
+/// Stable text for an event refused because its author is not on the roster.
+///
+/// The wording is a contract: the CLI prints peer errors verbatim, and the
+/// membership tests assert on this text, so append detail after a colon rather
+/// than rewording it.
+pub(crate) const ROSTER_NOT_MEMBER_ERROR: &str = "author not on the roster";
+/// Stable text for a legacy `MemberJoined` arriving after a guild adopted a
+/// roster: it carries no admission proof, so it cannot create a member.
+pub(crate) const ADMISSION_PROOF_REQUIRED_ERROR: &str = "admission proof required";
+/// Stable text for a single-use invite redeemed by a second author.
+pub(crate) const INVITE_ALREADY_USED_ERROR: &str = "invite already used";
+/// Stable text for an admission proof that names a founder other than the
+/// guild's.
+pub(crate) const ADMISSION_WRONG_FOUNDER_ERROR: &str = "admission proof names another founder";
+
+/// Whether an event kind is a membership event whose own proof admits it.
+///
+/// These skip the "author was already on the roster" check: a join is exactly
+/// the event that puts an author there, and the founder-signed `RosterAdopted`
+/// marker is itself the roster. `MemberLeft` and `MemberRenamed` are *not* in
+/// this set: they must be authored by an existing member.
+fn kind_is_admission_event(kind: &EventKind) -> bool {
+    match kind {
+        EventKind::MemberJoined { .. } | EventKind::MemberJoinedV2 { .. } => true,
+        EventKind::Unknown { tag, .. } => *tag == ROSTER_ADOPTED_KIND_TAG,
+        _ => false,
+    }
+}
+
+/// Say once, per guild, that a legacy log is running without a roster.
+///
+/// This is deliberately visible on stderr rather than only under
+/// `OVVC_NET_TRACE`: a user upgrading an existing commune has to know that
+/// imported events are not checked against a roster until the founder adopts
+/// one. The name of the command to fix it is part of the message.
+fn log_legacy_membership(guild_id: GuildId) {
+    use std::sync::{Mutex, OnceLock};
+    static LOGGED: OnceLock<Mutex<HashSet<GuildId>>> = OnceLock::new();
+    let logged = LOGGED.get_or_init(|| Mutex::new(HashSet::new()));
+    let first = match logged.lock() {
+        Ok(mut set) => set.insert(guild_id),
+        Err(poisoned) => poisoned.into_inner().insert(guild_id),
+    };
+    if first {
+        eprintln!(
+            "ovvc-store: commune {guild_id} has no roster marker (no RosterAdopted and no MemberJoinedV2); running legacy membership mode: imported events are not checked against a roster. Run `ovvc guild adopt-roster {guild_id}` as the founder to freeze the current roster and enforce admission."
+        );
+    }
+}
 
 /// Characters that must never reach a terminal or a log line.
 ///
@@ -1095,6 +1148,16 @@ impl Store {
             );
         }
 
+        // An event already in the log was accepted under the rules in force
+        // when it arrived. Re-syncing it must be idempotent even if a later
+        // release tightened a rule (for example admitting a legacy
+        // `MemberJoined` only before the roster marker): otherwise a member
+        // that already holds the history can never finish a sync again.
+        let event_id = event.id()?;
+        if self.has_event_inner(event_id)? {
+            return Ok(());
+        }
+
         let guild = self.get_guild_inner(body.guild_id)?;
         let local_clock = self.guild_lamport_inner(body.guild_id)?;
         if local_clock != 0 {
@@ -1121,6 +1184,34 @@ impl Store {
                 return Err(CoreError::InvalidInput(format!(
                     "first event for commune {} has lamport clock {}",
                     body.guild_id, body.lamport
+                ))
+                .into());
+            }
+        }
+
+        // A guild that has adopted a roster refuses content from anybody who
+        // was not on that roster at this event's position. Membership events
+        // are the documented exception: their own proof (a signed admission, or
+        // the author's existing roster row) is what admits them. The founder is
+        // exempt too: the creation event predates its own later `MemberJoined`,
+        // and the founder is the root of the guild's authority, so re-syncing
+        // that history must not read as an intruder.
+        let roster_established = self.roster_established_inner(body.guild_id)?;
+        if !roster_established {
+            log_legacy_membership(body.guild_id);
+        }
+        let founder_is_author = guild
+            .as_ref()
+            .is_some_and(|guild| guild.founder == body.author);
+        if roster_established && !founder_is_author && !kind_is_admission_event(&body.kind) {
+            let position = SyncCursor {
+                lamport: body.lamport,
+                event_id: Some(event_id),
+            };
+            if !self.author_was_member_at_inner(body.guild_id, body.author, position)? {
+                return Err(CoreError::InvalidInput(format!(
+                    "{ROSTER_NOT_MEMBER_ERROR}: {} is not a member of commune {} at this position",
+                    body.author, body.guild_id
                 ))
                 .into());
             }
@@ -1285,8 +1376,24 @@ impl Store {
                     .into());
                 }
             }
-            EventKind::MemberJoined { display_name }
-            | EventKind::MemberRenamed { display_name } => {
+            EventKind::MemberJoined { display_name } => {
+                validate_name(display_name, "display name")?;
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                // After adoption a plain `MemberJoined` carries no admission
+                // proof, so any keypair could bootstrap itself into an
+                // enforcing guild. It stays readable only in a legacy log,
+                // before the marker exists.
+                if roster_established {
+                    return Err(CoreError::InvalidInput(format!(
+                        "{ADMISSION_PROOF_REQUIRED_ERROR}: {} cannot join commune {} with a pre-admission MemberJoined; a MemberJoinedV2 admission proof is required",
+                        body.author, body.guild_id
+                    ))
+                    .into());
+                }
+            }
+            EventKind::MemberRenamed { display_name } => {
                 validate_name(display_name, "display name")?;
                 if guild.is_none() {
                     return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
@@ -1297,15 +1404,63 @@ impl Store {
                 admission,
             } => {
                 validate_name(display_name, "display name")?;
-                if guild.is_none() {
+                let Some(guild) = guild.as_ref() else {
                     return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
-                }
-                // Stage 1 checks the proof's structure only: the code is
-                // signed, pinned to this guild and, when it names one, to this
-                // author, and it had not expired when the event was written.
-                // Whether the host was on the roster at this position is the
-                // admission import rule and is deliberately not checked here.
+                };
+                // The structural proof covers version, host signature, guild,
+                // invitee and expiry. It does not prove that the host is this
+                // guild's founder, because any keypair can sign an invite for
+                // any guild id it knows.
                 admission.verify_for(body.guild_id, body.author, body.timestamp)?;
+                if admission.invite.body.founder != guild.founder {
+                    return Err(CoreError::InvalidInput(format!(
+                        "{ADMISSION_WRONG_FOUNDER_ERROR}: invite names {}, commune {} belongs to {}",
+                        admission.invite.body.founder, body.guild_id, guild.founder
+                    ))
+                    .into());
+                }
+                // A single-use code admits one author. Replaying the exact
+                // event is idempotent because it names the same author; a
+                // second distinct author is refused. Multi-use codes stay
+                // replayable by any bearer.
+                if let Some(invite_id) = admission.invite_id()
+                    && let Some(existing) =
+                        self.admission_for_invite_inner(body.guild_id, invite_id)?
+                    && existing.single_use
+                    && existing.author != body.author
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "{INVITE_ALREADY_USED_ERROR}: invite {} in commune {} was already redeemed by {}",
+                        invite_id
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>(),
+                        body.guild_id,
+                        existing.author
+                    ))
+                    .into());
+                }
+                // The admission authority is durable: whoever signed the code
+                // must have been on the roster at this position. In legacy
+                // mode there is no roster to consult yet; the founder equality
+                // above is what pins the first proof.
+                if roster_established {
+                    let position = SyncCursor {
+                        lamport: body.lamport,
+                        event_id: Some(event_id),
+                    };
+                    if !self.author_was_member_at_inner(
+                        body.guild_id,
+                        admission.invite.body.host,
+                        position,
+                    )? {
+                        return Err(CoreError::InvalidInput(format!(
+                            "{ROSTER_NOT_MEMBER_ERROR}: admission host {} was not a member of commune {} at this position",
+                            admission.invite.body.host, body.guild_id
+                        ))
+                        .into());
+                    }
+                }
             }
             EventKind::MemberLeft => {
                 if guild.is_none() {
@@ -1738,6 +1893,81 @@ impl Store {
             return Ok(None);
         };
         Ok(Some(postcard::from_bytes(value.value())?))
+    }
+
+    /// Whether this guild enforces roster admission.
+    ///
+    /// True once the founder recorded a `RosterAdopted` marker or the log has
+    /// applied a proof-backed `MemberJoinedV2`. A guild with neither is a
+    /// legacy event log: it keeps working, but it is not authenticated against
+    /// a roster and logs that fact the first time an event is imported.
+    fn roster_established_inner(&self, guild_id: GuildId) -> Result<bool> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        if txn
+            .open_table(ROSTER_ADOPTION)?
+            .get(guild_id.as_bytes().as_slice())?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let Some(marker) = txn
+            .open_table(ROSTER_MARKER)?
+            .get(guild_id.as_bytes().as_slice())?
+        else {
+            return Ok(false);
+        };
+        Ok(marker.value() != ROSTER_MARKER_LEGACY)
+    }
+
+    /// One-time scan that classifies a guild written by an older release.
+    ///
+    /// A shard written before this table existed has no marker, and recovery
+    /// resumes from its cursor without replaying the old join events. Scanning
+    /// once and writing `legacy` or the first `MemberJoinedV2` event id keeps
+    /// the answer correct without making every later import walk the log.
+    fn backfill_roster_marker(&mut self, guild_id: GuildId) -> Result<()> {
+        {
+            let db = self.guild_db(guild_id)?;
+            let txn = db.begin_read()?;
+            if txn
+                .open_table(ROSTER_MARKER)?
+                .get(guild_id.as_bytes().as_slice())?
+                .is_some()
+            {
+                return Ok(());
+            }
+        }
+        let mut found = None;
+        let mut cursor = SyncCursor::start();
+        loop {
+            let page = self.events_after_inner(guild_id, cursor, 500, 8 * 1024 * 1024)?;
+            for event in &page.events {
+                if matches!(event.body.kind, EventKind::MemberJoinedV2 { .. }) {
+                    found = Some(event.id()?);
+                    break;
+                }
+            }
+            if found.is_some() || !page.more {
+                break;
+            }
+            let Some(last) = page.events.last() else {
+                break;
+            };
+            cursor = SyncCursor::after(last)?;
+        }
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_write()?;
+        {
+            let mut table = txn.open_table(ROSTER_MARKER)?;
+            let value: &[u8] = match found.as_ref() {
+                Some(event_id) => event_id.as_bytes(),
+                None => ROSTER_MARKER_LEGACY,
+            };
+            table.insert(guild_id.as_bytes().as_slice(), value)?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// Read back the admission a `MemberJoinedV2` recorded for `invite_id`.
@@ -2601,6 +2831,13 @@ impl Store {
             }
         }
 
+        // Classify pre-existing guilds only after stale index rows are gone:
+        // the scan reads through `events_after`, and a location pointing at a
+        // repaired-away tail would fail with UnexpectedEof.
+        for (guild_id, _) in &guilds {
+            self.backfill_roster_marker(*guild_id)?;
+        }
+
         // The global id directory is checked in one streaming pass: a row is
         // dropped when its guild vanished, or when it belongs to a replayed
         // guild and its log record is gone. Validation resolves reply, edit and
@@ -3044,6 +3281,20 @@ fn write_member_history(
     Ok(())
 }
 
+/// Record that this guild applies proof-backed admission.
+///
+/// The value is the establishing event id. The writer runs inside the same
+/// shard transaction as the join, so the marker and the roster entry change
+/// atomically.
+fn write_roster_marker(txn: &WriteTransaction, guild_id: GuildId, event_id: EventId) -> Result<()> {
+    let mut table = txn.open_table(ROSTER_MARKER)?;
+    table.insert(
+        guild_id.as_bytes().as_slice(),
+        event_id.as_bytes().as_slice(),
+    )?;
+    Ok(())
+}
+
 fn layout_meta_key(guild_id: GuildId, channel_id: ChannelId) -> Vec<u8> {
     let mut key = Vec::with_capacity(49);
     key.push(b'l');
@@ -3247,8 +3498,14 @@ fn insert_guild_event_indexes(
     // Membership as a timeline, independent of renames: it answers "was this
     // author on the roster at this position" without folding the whole log.
     match &body.kind {
-        EventKind::MemberJoined { .. } | EventKind::MemberJoinedV2 { .. } => {
+        EventKind::MemberJoined { .. } => {
             write_member_history(txn, body, event_id, true)?;
+        }
+        EventKind::MemberJoinedV2 { .. } => {
+            write_member_history(txn, body, event_id, true)?;
+            // The first proof-backed join is the point this guild starts
+            // enforcing admission, even when no `RosterAdopted` marker exists.
+            write_roster_marker(txn, body.guild_id, event_id)?;
         }
         EventKind::MemberLeft => {
             write_member_history(txn, body, event_id, false)?;
@@ -3841,6 +4098,10 @@ impl Storage for Store {
 
     fn roster_adoption(&self, guild_id: GuildId) -> CoreResult<Option<RosterAdoption>> {
         core_result(self.roster_adoption_inner(guild_id))
+    }
+
+    fn roster_established(&self, guild_id: GuildId) -> CoreResult<bool> {
+        core_result(self.roster_established_inner(guild_id))
     }
 
     fn adopt_roster(

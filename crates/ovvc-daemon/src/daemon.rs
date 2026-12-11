@@ -5559,6 +5559,31 @@ impl Daemon {
         }
     }
 
+    /// The membership model this daemon actually enforces, for `doctor`.
+    ///
+    /// `roster-v3` means every local commune has a roster marker (an adopted
+    /// roster or a proof-backed join), so imported content and requests are
+    /// checked against the roster. `legacy` means at least one commune has no
+    /// marker and still accepts the old, unauthenticated model; saying so is
+    /// more useful than implying enforcement that is not there.
+    fn membership_auth_model(&self) -> &'static str {
+        let storage = self.client.storage();
+        let store = storage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(guilds) = store.list_guilds() else {
+            return "legacy";
+        };
+        if guilds.is_empty()
+            || !guilds
+                .iter()
+                .all(|guild| store.roster_established(guild.id).unwrap_or(false))
+        {
+            return "legacy";
+        }
+        "roster-v3"
+    }
+
     /// What this build actually compiled and selected.
     ///
     /// `auto` is reported as `auto` on a build that can try PipeWire, because
@@ -5584,6 +5609,7 @@ impl Daemon {
             features.push("camera".to_string());
         }
         features.push("e2ee".to_string());
+        features.push(format!("membership-auth: {}", self.membership_auth_model()));
         DaemonCapabilities {
             audio_backends_compiled: ovvc_audio::compiled_backends()
                 .into_iter()

@@ -87,6 +87,15 @@ pub(crate) const MEMBER_HISTORY: TableDefinition<&[u8], &[u8]> =
 /// The roster marker a guild adopted, keyed by guild id.
 pub(crate) const ROSTER_ADOPTION: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("roster_adoption");
+/// Whether a guild enforces roster admission, keyed by guild id.
+///
+/// The value is the first `MemberJoinedV2` event id once a proof-backed join
+/// has been applied, or the literal `legacy` after a one-time scan found none.
+/// It exists so `validate_import` can answer "does this guild have a roster"
+/// without walking the log on every event, and so a legacy guild is scanned
+/// once per upgrade rather than on every open.
+pub(crate) const ROSTER_MARKER: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("roster_marker");
 /// The last refused `prev` link per author, keyed by guild and author.
 pub(crate) const AUTHOR_CONFLICT: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("author_conflict");
@@ -204,7 +213,11 @@ impl ShardRouter {
         let path = self.guild_shard_path(guild_id);
         let (db, created) = open_or_create(&path)?;
         let db = Arc::new(db);
-        if created || !table_exists(&db, EVENTS_BY_GUILD)? {
+        // A shard written by an older release has every pre-existing table but
+        // not the ones this release added. Re-running the idempotent open
+        // sequence creates them instead of failing the first read that needs
+        // one.
+        if created || !table_exists(&db, EVENTS_BY_GUILD)? || !table_exists(&db, ROSTER_MARKER)? {
             initialize_guild(&db)?;
         }
         self.guilds.borrow_mut().insert(guild_id, Arc::clone(&db));
@@ -411,6 +424,7 @@ fn initialize_guild(db: &Database) -> Result<()> {
     txn.open_table(CHANNEL_LAYOUT)?;
     txn.open_table(MEMBER_HISTORY)?;
     txn.open_table(ROSTER_ADOPTION)?;
+    txn.open_table(ROSTER_MARKER)?;
     txn.open_table(AUTHOR_CONFLICT)?;
     txn.commit()?;
     Ok(())
