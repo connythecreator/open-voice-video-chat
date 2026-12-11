@@ -429,3 +429,188 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEED: [u8; 32] = [7u8; 32];
+
+    fn signing_key() -> SigningKey {
+        SigningKey::from_bytes(&SEED)
+    }
+
+    fn signed(message: &[u8]) -> HybridSignature {
+        sign_hybrid(&signing_key(), message)
+    }
+
+    #[test]
+    fn sign_then_verify_succeeds_and_a_changed_byte_fails() {
+        let key = signing_key();
+        let verifying = key.verifying_key();
+        let message = b"ovvc hybrid signature test";
+        let signature = sign_hybrid(&key, message);
+
+        verify_hybrid(&verifying, message, &signature).expect("valid signature");
+        assert_eq!(signature.parts.len(), 1);
+        assert_eq!(signature.parts[0].scheme, SignatureScheme::Ed25519);
+        assert_eq!(signature.parts[0].bytes.len(), ED25519_SIGNATURE_BYTES);
+
+        let mut flipped_signature = signature.clone();
+        flipped_signature.parts[0].bytes[0] ^= 0x01;
+        assert_eq!(
+            verify_hybrid(&verifying, message, &flipped_signature),
+            Err(SignatureError::Invalid)
+        );
+
+        let mut flipped_message = message.to_vec();
+        flipped_message[0] ^= 0x01;
+        assert_eq!(
+            verify_hybrid(&verifying, &flipped_message, &signature),
+            Err(SignatureError::Invalid)
+        );
+    }
+
+    #[test]
+    fn only_ed25519_is_available_and_ml_dsa_is_refused_by_name() {
+        assert_eq!(available_schemes(), &[SignatureScheme::Ed25519]);
+        assert_eq!(scheme_available(SignatureScheme::Ed25519), Ok(()));
+
+        let error = scheme_available(SignatureScheme::MlDsa65).expect_err("unavailable");
+        assert_eq!(
+            error,
+            SignatureError::SchemeUnavailable(SignatureScheme::MlDsa65)
+        );
+        assert_eq!(error.to_string(), "signature scheme unavailable: ml-dsa-65");
+    }
+
+    #[test]
+    fn canonical_envelope_round_trip_is_byte_identical() {
+        let signature = signed(b"canonical envelope");
+        let encoded = signature.encode().expect("encode");
+        let decoded = HybridSignature::decode(&encoded).expect("decode");
+        assert_eq!(decoded, signature);
+        assert_eq!(decoded.encode().expect("re-encode"), encoded);
+    }
+
+    #[test]
+    fn every_decoder_refusal_is_a_distinct_error() {
+        // Version 1, no parts.
+        assert_eq!(
+            HybridSignature::decode(&[SIGNATURE_ENVELOPE_VERSION, 0]),
+            Err(SignatureError::Empty)
+        );
+
+        // Two Ed25519 parts.
+        let duplicate = [
+            SIGNATURE_ENVELOPE_VERSION,
+            2,
+            SignatureScheme::Ed25519.id(),
+            0,
+            1,
+            7,
+            SignatureScheme::Ed25519.id(),
+            0,
+            1,
+            8,
+        ];
+        assert_eq!(
+            HybridSignature::decode(&duplicate),
+            Err(SignatureError::DuplicateScheme(SignatureScheme::Ed25519))
+        );
+
+        // A scheme id this version does not define.
+        let unknown = [SIGNATURE_ENVELOPE_VERSION, 1, 99, 0, 1, 7];
+        assert_eq!(
+            HybridSignature::decode(&unknown),
+            Err(SignatureError::UnknownScheme(99))
+        );
+
+        // A part body shorter than its declared length.
+        let truncated = [SIGNATURE_ENVELOPE_VERSION, 1, 1, 0, 64, 1, 2, 3];
+        assert_eq!(
+            HybridSignature::decode(&truncated),
+            Err(SignatureError::Truncated)
+        );
+
+        // One valid part followed by a byte nobody claimed.
+        let mut trailing = vec![SIGNATURE_ENVELOPE_VERSION, 1, 1, 0, 1, 7];
+        trailing.push(9);
+        assert_eq!(
+            HybridSignature::decode(&trailing),
+            Err(SignatureError::TrailingBytes)
+        );
+
+        let over_long = vec![0u8; MAX_HYBRID_SIGNATURE_BYTES + 1];
+        assert_eq!(
+            HybridSignature::decode(&over_long),
+            Err(SignatureError::TooLarge)
+        );
+
+        // The refusals are different values, not one catch-all.
+        let refusals = [
+            SignatureError::Empty,
+            SignatureError::DuplicateScheme(SignatureScheme::Ed25519),
+            SignatureError::UnknownScheme(99),
+            SignatureError::Truncated,
+            SignatureError::TrailingBytes,
+            SignatureError::TooLarge,
+        ];
+        for (index, left) in refusals.iter().enumerate() {
+            for right in &refusals[index + 1..] {
+                assert_ne!(left, right);
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_built_hybrid_decodes_but_verify_refuses_the_pq_part() {
+        let key = signing_key();
+        let verifying = key.verifying_key();
+        let message = b"hand-built hybrid";
+        let ed25519 = sign_hybrid(&key, message);
+        let hybrid = HybridSignature::new(vec![
+            ed25519.parts[0].clone(),
+            SignaturePart {
+                scheme: SignatureScheme::MlDsa65,
+                bytes: vec![0u8; 3309],
+            },
+        ]);
+
+        let encoded = hybrid.encode().expect("the envelope can carry two parts");
+        let decoded = HybridSignature::decode(&encoded).expect("the envelope decodes");
+        assert_eq!(decoded, hybrid);
+        assert_eq!(
+            verify_hybrid(&verifying, message, &decoded),
+            Err(SignatureError::SchemeUnavailable(SignatureScheme::MlDsa65))
+        );
+
+        // Signing this build can only produce the Ed25519 part.
+        let produced = signed(message);
+        assert_eq!(produced.parts.len(), 1);
+        assert!(produced.part(SignatureScheme::MlDsa65).is_none());
+    }
+
+    #[test]
+    fn encode_refuses_an_empty_or_duplicate_part_list() {
+        assert_eq!(
+            HybridSignature::new(Vec::new()).encode(),
+            Err(SignatureError::Empty)
+        );
+
+        let duplicate = HybridSignature::new(vec![
+            SignaturePart {
+                scheme: SignatureScheme::Ed25519,
+                bytes: vec![1u8; ED25519_SIGNATURE_BYTES],
+            },
+            SignaturePart {
+                scheme: SignatureScheme::Ed25519,
+                bytes: vec![2u8; ED25519_SIGNATURE_BYTES],
+            },
+        ]);
+        assert_eq!(
+            duplicate.encode(),
+            Err(SignatureError::DuplicateScheme(SignatureScheme::Ed25519))
+        );
+    }
+}

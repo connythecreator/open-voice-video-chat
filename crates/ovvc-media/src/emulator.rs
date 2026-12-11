@@ -260,3 +260,88 @@ impl SplitMix64 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::courier::{BundleId, CourierBundle, CourierPayload, CourierReceiver, PayloadId};
+
+    const SEED: u64 = 42;
+    const LOSS_PERCENT: u8 = 10;
+
+    fn config() -> LinkConfig {
+        LinkConfig {
+            bandwidth_bps: 8_000,
+            base_latency_ms: 20,
+            jitter_ms: 5,
+            loss_percent: LOSS_PERCENT,
+            duty: DutyCycle::CONTINUOUS,
+        }
+    }
+
+    fn bundle() -> CourierBundle {
+        CourierBundle::new(
+            BundleId::splat(0xCC),
+            600_000,
+            vec![
+                CourierPayload::new(PayloadId(1), b"emulated transfer".to_vec()).expect("payload"),
+                CourierPayload::new(PayloadId(2), vec![0x5A; 6_000]).expect("payload"),
+            ],
+        )
+        .expect("bundle")
+    }
+
+    /// Run one transfer to convergence and return what arrived plus the
+    /// counters. The clock is the only thing that advances, so a run is
+    /// exactly reproducible.
+    fn transfer(seed: u64) -> (Vec<CourierFragment>, LinkStats) {
+        let bundle = bundle();
+        let fragments = bundle.fragment(64).expect("fragment");
+        let mut link = CourierLink::new(config(), seed).expect("link");
+        for fragment in &fragments {
+            link.submit(fragment.clone(), 0).expect("submit");
+        }
+
+        let mut delivered = Vec::new();
+        let mut now_ms = 0;
+        while delivered.len() < fragments.len() && now_ms < 600_000 {
+            now_ms += 100;
+            delivered.extend(link.poll(now_ms));
+        }
+        (delivered, link.stats())
+    }
+
+    #[test]
+    fn the_same_seed_produces_the_same_transcript() {
+        let (first, first_stats) = transfer(SEED);
+        let (second, second_stats) = transfer(SEED);
+
+        let summary = |fragments: &[CourierFragment]| {
+            fragments
+                .iter()
+                .map(|fragment| (fragment.bundle_id, fragment.index, fragment.checksum))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(summary(&first), summary(&second));
+        assert_eq!(first_stats, second_stats);
+    }
+
+    #[test]
+    fn ten_percent_loss_still_converges_with_retries_counted() {
+        let expected = bundle();
+        let fragment_count = expected.fragment(64).expect("fragment").len();
+        let (delivered, stats) = transfer(SEED);
+
+        assert_eq!(delivered.len(), fragment_count, "every fragment arrives");
+        assert!(stats.dropped > 0, "the lossy run actually dropped attempts");
+        assert!(stats.retried > 0, "a dropped attempt was retried");
+        assert_eq!(stats.attempts, stats.delivered + stats.dropped);
+        assert_eq!(stats.abandoned, 0);
+
+        let mut receiver = CourierReceiver::new();
+        for fragment in delivered {
+            receiver.accept(fragment).expect("accept");
+        }
+        assert_eq!(receiver.take_completed(), vec![expected]);
+    }
+}

@@ -194,3 +194,40 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_burst_is_allowed_then_refused_then_refills() {
+        // A fixed instant stands in for the clock, so this never sleeps.
+        let base = Instant::now();
+        let mut window = Window::new(3);
+
+        assert!(window.allow_at(base));
+        assert!(window.allow_at(base));
+        assert!(window.allow_at(base));
+        assert!(!window.allow_at(base), "the burst is spent");
+
+        // A refused hit is not recorded, and 59.999 s is still inside the
+        // one-minute window.
+        assert!(!window.allow_at(base + Duration::from_millis(59_999)));
+
+        // At exactly one minute every earlier hit has aged out.
+        let later = base + Duration::from_secs(60);
+        assert!(window.allow_at(later));
+        assert!(window.allow_at(later));
+        assert!(window.allow_at(later));
+        assert!(!window.allow_at(later));
+    }
+
+    #[test]
+    fn a_single_slot_refills_as_it_ages() {
+        let base = Instant::now();
+        let mut window = Window::new(1);
+        assert!(window.allow_at(base));
+        assert!(!window.allow_at(base + Duration::from_millis(50)));
+        assert!(window.allow_at(base + Duration::from_secs(60)));
+    }
+}
