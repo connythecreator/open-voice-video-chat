@@ -63,3 +63,6 @@ __pycache__/
 
 # Superpowers execution workspace (ledger and review scratch).
 /.superpowers/
+
+# manual dev runner state
+.dev-run/
