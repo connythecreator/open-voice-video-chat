@@ -14,7 +14,6 @@
 #![allow(clippy::await_holding_lock)]
 
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use ovvc_ipc::{DaemonClient, Op, Reply};
@@ -24,12 +23,9 @@ const SHUTDOWN: Duration = Duration::from_secs(10);
 /// A startup that is going to fail must do so promptly; a hang is a failure.
 const FAILURE_BUDGET: Duration = Duration::from_secs(10);
 
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Serialize this binary's daemons and fail the test if one is left running.
+fn serial() -> support::SerialGuard {
+    support::serial()
 }
 
 #[path = "support/mod.rs"]

@@ -10,8 +10,11 @@
 //! Run with:
 //!
 //! ```text
-//! cargo test -p ovvc-cli --test e2e -- --test-threads=1
+//! cargo test -p ovvc-cli --test e2e
 //! ```
+//!
+//! The default harness thread count is safe because every test holds
+//! [`serial`], which also fails a test that leaves an `ovvc-daemon` behind.
 
 #![cfg(unix)]
 #![allow(clippy::type_complexity)]
@@ -45,13 +48,102 @@ const BULK: Duration = Duration::from_secs(30);
 /// Cargo runs integration tests in parallel by default. mDNS, DHT records and
 /// fixed loopback addresses all cross-test global state, so serialize every
 /// test in this file. The lock is poison-tolerant: a failed test must not stop
-/// the remaining scenarios from running.
+/// the remaining scenarios from running. The guard also fails a test that
+/// leaves an `ovvc-daemon` behind, so a leak is named instead of poisoning the
+/// next run.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
+/// Pids of daemons this test binary started and has not reaped.
+static LIVE_DAEMONS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn track_daemon(pid: u32) {
+    LIVE_DAEMONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(pid);
+}
+
+fn untrack_daemon(pid: u32) {
+    LIVE_DAEMONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|tracked| *tracked != pid);
+}
+
+/// Signal 0 reports whether a pid still exists (`EPERM` also means alive).
+fn process_alive(pid: u32) -> bool {
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Fail the test if it left an `ovvc-daemon` behind, and kill it so the next
+/// test cannot collide with it.
+#[track_caller]
+fn assert_no_live_daemons() {
+    let mut registry = LIVE_DAEMONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let leaked: Vec<u32> = registry
+        .iter()
+        .copied()
+        .filter(|pid| process_alive(*pid))
+        .collect();
+    registry.clear();
+    if leaked.is_empty() {
+        return;
+    }
+    for pid in &leaked {
+        unsafe {
+            libc::kill(*pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    panic!("test left ovvc-daemon process(es) running: {leaked:?}; they were killed");
+}
+
+/// Make the child die with the test process even when the harness is killed
+/// without unwinding. The per-child `Drop` teardown only covers panics.
+fn harden(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `prctl` and `getppid` are async-signal-safe, as required of
+        // a `pre_exec` hook.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() == 1 {
+                    return Err(std::io::Error::other(
+                        "the test process exited while spawning the daemon",
+                    ));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+    }
+}
+
+struct SerialGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Drop for SerialGuard {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_no_live_daemons();
+        }
+    }
+}
+
+fn serial() -> SerialGuard {
+    SerialGuard(
+        SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -146,12 +238,15 @@ impl Machine {
     #[allow(clippy::zombie_processes)]
     fn start_daemon(&mut self) {
         let dir = self.dir.path().to_path_buf();
-        let mut child = Command::new(daemon_binary())
+        let mut command = Command::new(daemon_binary());
+        command
             .arg("--data-dir")
             .arg(&dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        harden(&mut command);
+        let mut child = command
             .spawn()
             .unwrap_or_else(|error| panic!("[{}] starting ovvc-daemon: {error}", self.label));
 
@@ -159,6 +254,7 @@ impl Machine {
         let deadline = Instant::now() + STARTUP;
         loop {
             if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+                track_daemon(child.id());
                 self.daemon = Some(child);
                 return;
             }
@@ -179,6 +275,7 @@ impl Machine {
         if let Some(mut child) = self.daemon.take() {
             let _ = child.kill();
             let _ = child.wait();
+            untrack_daemon(child.id());
         }
         let _ = std::fs::remove_file(self.dir.path().join("daemon.json"));
     }
@@ -352,6 +449,7 @@ impl ChatProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        harden(&mut command);
 
         let mut child = command.spawn().unwrap_or_else(|error| {
             panic!(

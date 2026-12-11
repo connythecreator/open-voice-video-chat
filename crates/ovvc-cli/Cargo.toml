@@ -31,5 +31,6 @@ time.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "sync", "time"] }
 
 [dev-dependencies]
+libc.workspace = true
 ovvc-client = { path = "../ovvc-client" }
 tempfile.workspace = true

@@ -15,7 +15,6 @@
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_core::{AuthorId, ChannelId, ChannelKind, GuildId};
@@ -28,12 +27,9 @@ const SHUTDOWN: Duration = Duration::from_secs(10);
 /// The synthetic source's tone, in hertz, passed to the daemon explicitly.
 const TEST_TONE_HZ: &str = "440";
 
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Serialize this binary's daemons and fail the test if one is left running.
+fn serial() -> support::SerialGuard {
+    support::serial()
 }
 
 #[path = "support/mod.rs"]

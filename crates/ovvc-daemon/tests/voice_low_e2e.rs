@@ -14,13 +14,15 @@
 //! Run with:
 //!
 //! ```text
-//! cargo test -p ovvc-daemon --test voice_low_e2e -- --test-threads=1
+//! cargo test -p ovvc-daemon --test voice_low_e2e
 //! ```
+//!
+//! The test holds [`support::serial`], so the default harness thread count is
+//! safe even though this binary is part of the timing-sensitive voice set.
 
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_core::{AuthorId, ChannelId, ChannelKind, GuildId};
@@ -36,12 +38,9 @@ const SHUTDOWN: Duration = Duration::from_secs(10);
 /// The synthetic source's tone, in hertz, passed to the daemon explicitly.
 const TEST_TONE_HZ: &str = "440";
 
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Serialize this binary's daemons and fail the test if one is left running.
+fn serial() -> support::SerialGuard {
+    support::serial()
 }
 
 #[path = "support/mod.rs"]
