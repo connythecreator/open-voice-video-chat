@@ -48,8 +48,9 @@
 //! `is_founder`, because the pure function has no author identity.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
-use crate::model::{ChannelId, GuildId, RoleId};
+use crate::model::{AuthorId, ChannelId, EventKind, GuildId, RoleId};
 
 /// The frozen permission bit set (§4.1).
 ///
@@ -287,22 +288,48 @@ pub fn can_manage_role(
     guild_id: GuildId,
     target: &Role,
 ) -> bool {
+    can_manage_definition(
+        is_founder,
+        guild_id,
+        actor_bits,
+        actor_highest,
+        target.id,
+        target.position,
+        target.permissions,
+    )
+}
+
+/// The definition-level form of [`can_manage_role`].
+///
+/// The event carries a role's id, position and bits before any `Role` row has
+/// been built (a `RoleCreated` cannot read the row it is about to write), so
+/// the same three checks are expressed over those fields directly.
+#[allow(clippy::too_many_arguments)]
+pub fn can_manage_definition(
+    is_founder: bool,
+    guild_id: GuildId,
+    actor_bits: u64,
+    actor_highest: Option<Rank>,
+    role_id: RoleId,
+    position: u32,
+    permissions: u64,
+) -> bool {
     if is_founder {
         return true;
     }
     if actor_bits & Permission::MANAGE_ROLES == 0 {
         return false;
     }
-    if target.id == everyone_role_id(guild_id) {
+    if role_id == everyone_role_id(guild_id) {
         // `@everyone` is derived and implicit; it is not a manageable row.
         return false;
     }
     let Some(actor_rank) = actor_highest else {
         return false;
     };
-    let target_rank = Rank::of(target);
     // Strictly below: equal rank and a higher target are both refused.
-    target_rank < actor_rank && target.permissions & !actor_bits == 0
+    // `@everyone` is position zero, which every real role outranks.
+    Rank { position, role_id } < actor_rank && permissions & !actor_bits == 0
 }
 
 /// Whether `actor` may kick, ban, time out or purge `target` (§2.6).
@@ -329,7 +356,9 @@ pub fn can_moderate(
     }
     match (actor_highest, target_highest) {
         (Some(actor), Some(target)) => actor > target,
-        // A member with no roles has no rank and cannot moderate anyone.
+        // A member with no roles ranks below every real role, so any ranked
+        // actor outranks them. An unranked actor still cannot moderate anyone.
+        (Some(_), None) => true,
         _ => false,
     }
 }
@@ -351,6 +380,293 @@ pub fn roles_of(
         }
     }
     roles
+}
+
+/// Stable refusal classes, one per refusal (§5.1).
+///
+/// The wording is a contract: the CLI prints store and peer errors verbatim,
+/// and tests assert on these strings, so append detail after a colon rather
+/// than rewording one.
+pub mod denied {
+    pub const SEND_MESSAGES: &str = "send messages";
+    pub const EDIT_MESSAGES: &str = "edit messages";
+    pub const DELETE_MESSAGES: &str = "delete messages";
+    pub const ADD_REACTIONS: &str = "add reactions";
+    pub const MARK_READ: &str = "mark channel read";
+    pub const MANAGE_MESSAGES: &str = "manage messages";
+    pub const TIME_MEMBERS_OUT: &str = "time members out";
+    pub const MANAGE_CHANNELS: &str = "manage channels";
+    pub const KICK_MEMBERS: &str = "kick members";
+    pub const BAN_MEMBERS: &str = "ban members";
+    pub const MANAGE_ROLES: &str = "manage roles";
+    pub const VIEW_CHANNEL: &str = "view channel";
+    pub const VOICE_CONNECT: &str = "connect to voice";
+    pub const VOICE_SPEAK: &str = "speak in voice";
+    pub const TRANSFER_OWNERSHIP: &str = "transfer ownership";
+}
+
+/// A refused authorization, carrying the refusal class and enough context to
+/// name what was refused (§5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionDenied {
+    pub class: &'static str,
+    pub guild_id: GuildId,
+    pub channel_id: Option<ChannelId>,
+}
+
+impl PermissionDenied {
+    pub const fn new(
+        class: &'static str,
+        guild_id: GuildId,
+        channel_id: Option<ChannelId>,
+    ) -> Self {
+        Self {
+            class,
+            guild_id,
+            channel_id,
+        }
+    }
+}
+
+impl fmt::Display for PermissionDenied {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("permission denied: ")?;
+        formatter.write_str(self.class)?;
+        write!(formatter, " (commune {}", self.guild_id)?;
+        if let Some(channel_id) = self.channel_id {
+            write!(formatter, ", channel {channel_id}")?;
+        }
+        formatter.write_str(")")
+    }
+}
+
+impl std::error::Error for PermissionDenied {}
+
+/// The moderation target, resolved by the store at the evaluation position.
+///
+/// `is_founder` and `highest` are the two facts [`can_moderate`] needs and the
+/// pure function cannot derive from the actor's side.
+#[derive(Debug, Clone, Copy)]
+pub struct ModerationTarget {
+    pub is_founder: bool,
+    pub highest: Option<Rank>,
+}
+
+/// Facts the store resolves from the event and the role state.
+///
+/// Defaults are the shape most kinds need: no target role, no moderation
+/// target and no ownership answer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AuthorizeFacts<'a> {
+    /// The role this event defines, updates, deletes, assigns or revokes.
+    pub target_role: Option<&'a Role>,
+    /// The same role as it stood before a `RoleUpdated`, when it existed.
+    pub prior_role: Option<&'a Role>,
+    /// `Some(false)` refuses an edit/delete of another author's message;
+    /// `None` means the target has not synced yet, so ownership is unknown and
+    /// the import stays an inert orphan.
+    pub owns_target: Option<bool>,
+    /// Present for the moderation kinds that name an author.
+    pub target: Option<ModerationTarget>,
+}
+
+/// The shared authorization gate for both write paths (§5.1, §5.3).
+///
+/// `roles` is the actor's role list including `@everyone`, `overrides` holds
+/// every override for `channel` and `category`, and `channel`/`category` are
+/// `None` for a guild-level check. Membership is deliberately **not** checked
+/// here: both callers check it first so a refusal never reveals that a role
+/// exists (§5.3's ordering).
+///
+/// The founder is decided first and absolutely (§2.5 step 1, §4.3), so a role
+/// change can never lock the founder out (F8).
+#[allow(clippy::too_many_arguments)]
+pub fn authorize(
+    kind: &EventKind,
+    guild_id: GuildId,
+    founder: AuthorId,
+    author: AuthorId,
+    roles: &[Role],
+    overrides: &[RoleOverride],
+    channel: Option<ChannelId>,
+    category: Option<ChannelId>,
+    facts: &AuthorizeFacts<'_>,
+) -> std::result::Result<(), PermissionDenied> {
+    // 1. Founder floor. Absolute, non-revocable.
+    if author == founder {
+        return Ok(());
+    }
+
+    let bits = effective_permissions(false, roles, overrides, channel, category);
+    let highest = highest_rank(guild_id, roles);
+    let deny = |class: &'static str| Err(PermissionDenied::new(class, guild_id, channel));
+    let require = |required: u64, class: &'static str| {
+        if bits & required == 0 {
+            deny(class)
+        } else {
+            Ok(())
+        }
+    };
+    let moderate = |required: u64, class: &'static str| {
+        let Some(target) = facts.target else {
+            return deny(class);
+        };
+        if can_moderate(
+            false,
+            target.is_founder,
+            bits,
+            required,
+            highest,
+            target.highest,
+        ) {
+            Ok(())
+        } else {
+            deny(class)
+        }
+    };
+
+    match kind {
+        // Admission events carry their own proof and must not be role-gated:
+        // a join is the event that puts its author on the roster. A guild
+        // creation is checked structurally against the recorded founder.
+        // Self-edits (profile, display-name) and an unknown future tag are
+        // likewise not role decisions.
+        EventKind::GuildCreated { .. }
+        | EventKind::MemberJoined { .. }
+        | EventKind::MemberJoinedV2 { .. }
+        | EventKind::MemberLeft
+        | EventKind::MemberRenamed { .. }
+        | EventKind::MemberProfileUpdated { .. }
+        | EventKind::MemberProfileUpdatedV2 { .. }
+        | EventKind::DirectMessageOpened { .. }
+        | EventKind::Unknown { .. } => Ok(()),
+
+        // Posting, replying, attaching: the send bit (§4.1 bit 1).
+        EventKind::Message { .. } | EventKind::MessageV2 { .. } | EventKind::MessageV3 { .. } => {
+            require(Permission::SEND_MESSAGES, denied::SEND_MESSAGES)
+        }
+        // Edit and delete stay author-ownership first, then the send bit. An
+        // unsynced target has no ownership answer; the fold ignores it, so the
+        // bit is the only durable requirement.
+        EventKind::MessageEdited { .. } => {
+            if facts.owns_target == Some(false) {
+                return deny(denied::EDIT_MESSAGES);
+            }
+            require(Permission::SEND_MESSAGES, denied::EDIT_MESSAGES)
+        }
+        EventKind::MessageDeleted { .. } => {
+            if facts.owns_target == Some(false) {
+                return deny(denied::DELETE_MESSAGES);
+            }
+            require(Permission::SEND_MESSAGES, denied::DELETE_MESSAGES)
+        }
+        // Reactions are part of the send bit; `ADD_REACTIONS` is reserved and
+        // nothing reads it yet (§4.1).
+        EventKind::ReactionAdded { .. } | EventKind::ReactionRemoved { .. } => {
+            require(Permission::SEND_MESSAGES, denied::ADD_REACTIONS)
+        }
+        // A read marker is the author's own row. `VIEW_CHANNEL` gates the
+        // affordance only; history itself is not gated (D1, Q1).
+        EventKind::ReadUpTo { .. } => require(Permission::VIEW_CHANNEL, denied::MARK_READ),
+
+        // Channel and category management (§4.2's deliberate change).
+        EventKind::ChannelCreated { .. }
+        | EventKind::ChannelCreatedV2 { .. }
+        | EventKind::CategoryCreated { .. }
+        | EventKind::ChannelRenamed { .. }
+        | EventKind::ChannelMoved { .. } => {
+            require(Permission::MANAGE_CHANNELS, denied::MANAGE_CHANNELS)
+        }
+
+        // Role definitions and assignments: MANAGE_ROLES plus the hierarchy
+        // rule (`can_manage_role`: strictly below and a permission subset).
+        EventKind::RoleCreated {
+            role_id,
+            position,
+            permissions,
+            ..
+        } => {
+            // Re-creating an existing id overwrites that row, so the role as
+            // it stood must be manageable too: otherwise a manager could take
+            // over a role above their own rank by redefining it low.
+            let prior_ok = match facts.prior_role {
+                Some(role) => can_manage_role(false, bits, highest, guild_id, role),
+                None => true,
+            };
+            if prior_ok
+                && can_manage_definition(
+                    false,
+                    guild_id,
+                    bits,
+                    highest,
+                    *role_id,
+                    *position,
+                    *permissions,
+                )
+            {
+                Ok(())
+            } else {
+                deny(denied::MANAGE_ROLES)
+            }
+        }
+        EventKind::RoleUpdated {
+            role_id,
+            position,
+            permissions,
+            ..
+        } => {
+            // Both the role as it stood (so a manager cannot edit a role above
+            // them) and the incoming definition (so they cannot raise it above
+            // themselves or add a bit they lack) must be manageable.
+            let prior_ok = match facts.prior_role {
+                Some(role) => can_manage_role(false, bits, highest, guild_id, role),
+                None => true,
+            };
+            if prior_ok
+                && can_manage_definition(
+                    false,
+                    guild_id,
+                    bits,
+                    highest,
+                    *role_id,
+                    *position,
+                    *permissions,
+                )
+            {
+                Ok(())
+            } else {
+                deny(denied::MANAGE_ROLES)
+            }
+        }
+        EventKind::RoleDeleted { .. } => match facts.prior_role {
+            Some(role) if can_manage_role(false, bits, highest, guild_id, role) => Ok(()),
+            _ => deny(denied::MANAGE_ROLES),
+        },
+        EventKind::RoleAssigned { .. } | EventKind::RoleRevoked { .. } => match facts.target_role {
+            Some(role) if can_manage_role(false, bits, highest, guild_id, role) => Ok(()),
+            _ => deny(denied::MANAGE_ROLES),
+        },
+        // Overrides are a guild-level MANAGE_ROLES right; the role they name is
+        // not itself being managed, so the hierarchy rule does not apply.
+        EventKind::ChannelOverrideSet { .. } | EventKind::ChannelOverrideCleared { .. } => {
+            require(Permission::MANAGE_ROLES, denied::MANAGE_ROLES)
+        }
+
+        // Moderation: the action's bit plus a strictly higher rank.
+        EventKind::MemberKicked { .. } => moderate(Permission::KICK_MEMBERS, denied::KICK_MEMBERS),
+        EventKind::MemberBanned { .. } => moderate(Permission::BAN_MEMBERS, denied::BAN_MEMBERS),
+        EventKind::MemberTimedOut { .. } => {
+            moderate(Permission::MANAGE_MESSAGES, denied::TIME_MEMBERS_OUT)
+        }
+        // The fold decides whether a purge applies (stage 5); the gate only
+        // requires the same bit that will authorize the fold's predicate.
+        EventKind::MessagePurged { .. } => {
+            require(Permission::MANAGE_MESSAGES, denied::MANAGE_MESSAGES)
+        }
+
+        // Only the founder may transfer ownership; the founder returned above.
+        EventKind::OwnershipTransferred { .. } => deny(denied::TRANSFER_OWNERSHIP),
+    }
 }
 
 #[cfg(test)]
@@ -649,7 +965,7 @@ mod tests {
         ));
         // The actor is the founder.
         assert!(can_moderate(true, false, 0, 0, None, target_rank));
-        // No role means no rank.
+        // No role means no rank: an unranked actor cannot moderate anyone.
         assert!(!can_moderate(
             false,
             false,
@@ -657,6 +973,15 @@ mod tests {
             Permission::KICK_MEMBERS,
             None,
             target_rank
+        ));
+        // A roleless target ranks below every real role.
+        assert!(can_moderate(
+            false,
+            false,
+            actor.permissions,
+            Permission::KICK_MEMBERS,
+            actor_rank,
+            None
         ));
         let _ = guild;
     }
@@ -698,6 +1023,134 @@ mod tests {
         assert_eq!(
             highest_rank(guild, &[everyone, real.clone()]),
             Some(Rank::of(&real))
+        );
+    }
+
+    fn everyone_role(guild: GuildId, permissions: u64) -> Role {
+        Role {
+            id: everyone_role_id(guild),
+            name: "@everyone".to_string(),
+            colour: 0,
+            position: 0,
+            permissions,
+            hoist: false,
+        }
+    }
+
+    fn message() -> EventKind {
+        EventKind::Message {
+            body: "hello".to_string(),
+        }
+    }
+
+    /// The send bit is what a message needs; the founder floor and the
+    /// administrator bypass both return `u64::MAX`.
+    #[test]
+    fn a_message_needs_the_send_bit_and_administrators_bypass_it() {
+        let guild = sample_guild();
+        let founder = AuthorId([1u8; 32]);
+        let author = AuthorId([2u8; 32]);
+        let no_send = everyone_role(guild, DEFAULT_EVERYONE & !Permission::SEND_MESSAGES);
+        let overrides: [RoleOverride; 0] = [];
+
+        let denied = authorize(
+            &message(),
+            guild,
+            founder,
+            author,
+            std::slice::from_ref(&no_send),
+            &overrides,
+            Some(sample_channel()),
+            None,
+            &AuthorizeFacts::default(),
+        )
+        .expect_err("a member without the send bit is refused");
+        assert_eq!(denied.class, denied::SEND_MESSAGES);
+        assert!(
+            denied
+                .to_string()
+                .starts_with("permission denied: send messages")
+        );
+        assert!(denied.to_string().contains(&guild.to_string()));
+
+        assert!(
+            authorize(
+                &message(),
+                guild,
+                founder,
+                founder,
+                std::slice::from_ref(&no_send),
+                &overrides,
+                Some(sample_channel()),
+                None,
+                &AuthorizeFacts::default(),
+            )
+            .is_ok(),
+            "the founder is never gated"
+        );
+
+        let admin = role(71, 1, Permission::ADMINISTRATOR);
+        assert!(
+            authorize(
+                &message(),
+                guild,
+                founder,
+                author,
+                &[no_send, admin],
+                &overrides,
+                Some(sample_channel()),
+                None,
+                &AuthorizeFacts::default(),
+            )
+            .is_ok(),
+            "ADMINISTRATOR ignores the base bits and overrides"
+        );
+    }
+
+    /// `can_manage_definition` is the event-side form of `can_manage_role`:
+    /// strictly below and a permission subset.
+    #[test]
+    fn a_role_definition_must_be_below_the_actor_and_a_subset_of_their_bits() {
+        let guild = sample_guild();
+        let bits = Permission::MANAGE_ROLES | Permission::SEND_MESSAGES;
+        let actor = Some(Rank::of(&role(72, 5, bits)));
+
+        assert!(can_manage_definition(
+            false,
+            guild,
+            bits,
+            actor,
+            RoleId([73u8; 16]),
+            4,
+            Permission::SEND_MESSAGES,
+        ));
+        assert!(
+            !can_manage_definition(
+                false,
+                guild,
+                bits,
+                actor,
+                RoleId([74u8; 16]),
+                5,
+                Permission::SEND_MESSAGES,
+            ),
+            "a role at the actor's own rank is refused"
+        );
+        assert!(
+            !can_manage_definition(
+                false,
+                guild,
+                bits,
+                actor,
+                RoleId([75u8; 16]),
+                4,
+                Permission::BAN_MEMBERS,
+            ),
+            "a bit the actor does not hold cannot be granted"
+        );
+        assert!(
+            !can_manage_definition(false, guild, bits, actor, everyone_role_id(guild), 1, 0,),
+            "@everyone is never a manageable definition"
         );
     }
 }
