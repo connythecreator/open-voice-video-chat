@@ -1,6 +1,7 @@
 //! The plugin host wired into the daemon: a locally configured, signed plugin
-//! answers a slash command, and a notification rule only changes the local
-//! notification decision.
+//! may react to a slash command as the invoking user but can never post a
+//! message, and a notification rule only changes the local notification
+//! decision.
 //!
 //! Run with:
 //!
@@ -17,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
-use ovvc_core::{AuthorId, ChannelId, GuildId};
+use ovvc_core::{AuthorId, ChannelId, EventId, EventKind, GuildId};
 use ovvc_ipc::{DaemonClient, DaemonEvent, IpcError, NetworkOptionsDto, Op, Reply};
 use ovvc_plugin::{Capability, PluginManifest, SignedManifest};
 use tokio::sync::broadcast;
@@ -28,7 +29,7 @@ const SYNC_BUDGET: Duration = Duration::from_secs(45);
 const SHUTDOWN: Duration = Duration::from_secs(10);
 
 const REPLY_FAST: &str = r#"while IFS= read -r line; do
-  printf '%s\n' '{"kind":"command","payload":{"type":"command","output":"pong from plugin"}}'
+  printf '%s\n' '{"kind":"command","payload":{"type":"command","reaction":"👍"}}'
 done
 "#;
 
@@ -202,6 +203,38 @@ async fn post(
         .expect("post message")
 }
 
+async fn post_target(
+    client: &DaemonClient,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    body: &str,
+) -> EventId {
+    match post(client, guild_id, channel_id, body).await {
+        Reply::Event(event) => event.id().expect("target event id"),
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+async fn channel_history(
+    client: &DaemonClient,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+) -> Vec<ovvc_core::SignedEvent> {
+    expect(
+        client
+            .call(Op::History {
+                guild_id,
+                channel_id,
+                limit: 50,
+            })
+            .await,
+        |reply| match reply {
+            Reply::Events(events) => Some(events.clone()),
+            _ => None,
+        },
+    )
+}
+
 async fn shutdown(daemon: &mut DaemonProcess, client: &DaemonClient) {
     let _ = client.call(Op::ShutdownDaemon).await;
     assert!(
@@ -242,17 +275,17 @@ async fn a_stock_daemon_posts_slash_text_as_before() {
     shutdown(&mut daemon, &client).await;
 }
 
-/// A signed plugin with the command capability answers `/ping`; the daemon
-/// signs the result as the invoking author.
+/// A signed plugin with `read-messages` answers `/ping` by asking the daemon to
+/// add the invoking user's reaction. No message event may be written.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_signed_plugin_answers_ping_as_the_invoking_author() {
+async fn a_signed_plugin_reacts_as_the_invoking_author_and_writes_no_message() {
     let _guard = serial();
     let plugins = tempfile::tempdir().expect("plugin root");
     let signer = key(7);
     let dir = write_plugin(
         plugins.path(),
         "ping",
-        &[Capability::SendMessages],
+        &[Capability::ReadMessages],
         REPLY_FAST,
         &signer,
         true,
@@ -265,7 +298,7 @@ async fn a_signed_plugin_answers_ping_as_the_invoking_author() {
                 socket,
                 std::slice::from_ref(&dir),
                 Some(&signer),
-                &[Capability::SendMessages],
+                &[Capability::ReadMessages],
                 2_000,
             )
         },
@@ -276,26 +309,69 @@ async fn a_signed_plugin_answers_ping_as_the_invoking_author() {
     let guild = create_guild(&client, "plugin").await;
     let channel = general_channel(&client, guild).await;
 
-    let event = match post(&client, guild, channel, "/ping").await {
-        Reply::Event(event) => event,
-        other => panic!("unexpected reply: {other:?}"),
-    };
-    assert_eq!(
-        event.body.author, author,
-        "the plugin cannot choose an author; the daemon signs as the local author"
+    let target = post_target(&client, guild, channel, "target message").await;
+
+    let reaction = expect(
+        client
+            .call(Op::PostMessageFull {
+                guild_id: guild,
+                channel_id: channel,
+                body: "/ping".to_string(),
+                reply_to: Some(target),
+                mentions: Vec::new(),
+            })
+            .await,
+        |reply| match reply {
+            Reply::Event(event) => Some(event.clone()),
+            _ => None,
+        },
     );
     assert_eq!(
-        event.body.kind.message_body(),
-        Some("pong from plugin"),
-        "the posted body must be the plugin's returned text"
+        reaction.body.author, author,
+        "the reaction must be the invoking user's, never another author"
+    );
+    match &reaction.body.kind {
+        EventKind::ReactionAdded {
+            target: reacted_to,
+            emoji,
+        } => {
+            assert_eq!(*reacted_to, target);
+            assert_eq!(emoji, "👍");
+        }
+        other => panic!("expected ReactionAdded, got {other:?}"),
+    }
+    assert_eq!(
+        reaction.body.kind.message_body(),
+        None,
+        "a plugin command must not produce a message body"
     );
 
-    // The stored event is the same ordinary signed event.
+    // The slash text never became a message, and the target is untouched.
+    let history = channel_history(&client, guild, channel).await;
+    assert!(
+        history
+            .iter()
+            .all(|event| event.body.kind.message_body() != Some("/ping")),
+        "a command hook must not write a message: {:?}",
+        history
+            .iter()
+            .map(|event| event.body.kind.message_body())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.body.kind.message_body() == Some("target message"))
+            .count(),
+        1
+    );
+
+    // The stored reaction is the same event the reply carried.
     let stored = expect(
         client
             .call(Op::GetEvent {
                 guild_id: guild,
-                event_id: event.id().expect("event id"),
+                event_id: reaction.id().expect("event id"),
             })
             .await,
         |reply| match reply {
@@ -304,7 +380,61 @@ async fn a_signed_plugin_answers_ping_as_the_invoking_author() {
         },
     );
     assert_eq!(stored.body.author, author);
-    assert_eq!(stored.body.kind.message_body(), Some("pong from plugin"));
+    assert_eq!(stored.body.kind, reaction.body.kind);
+
+    shutdown(&mut daemon, &client).await;
+}
+
+/// A plugin that does not declare `read-messages` cannot cause a reaction, even
+/// when the daemon's floor would grant it. The slash command stays unknown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_without_the_capability_cannot_react() {
+    let _guard = serial();
+    let plugins = tempfile::tempdir().expect("plugin root");
+    let signer = key(7);
+    let dir = write_plugin(plugins.path(), "bare", &[], REPLY_FAST, &signer, true);
+
+    let mut daemon = DaemonProcess::start_with_config(
+        |data_dir, socket| {
+            plugin_config(
+                data_dir,
+                socket,
+                std::slice::from_ref(&dir),
+                Some(&signer),
+                &[Capability::ReadMessages],
+                2_000,
+            )
+        },
+        &[],
+        false,
+    );
+    let (client, _author) = connect(&mut daemon).await;
+    let guild = create_guild(&client, "gate").await;
+    let channel = general_channel(&client, guild).await;
+    let target = post_target(&client, guild, channel, "target message").await;
+
+    let error = client
+        .call(Op::PostMessageFull {
+            guild_id: guild,
+            channel_id: channel,
+            body: "/ping".to_string(),
+            reply_to: Some(target),
+            mentions: Vec::new(),
+        })
+        .await
+        .expect_err("a plugin without read-messages must not answer");
+    assert!(
+        error.message.contains("unknown command: /ping"),
+        "unexpected error: {error:?}"
+    );
+
+    let history = channel_history(&client, guild, channel).await;
+    assert!(
+        history
+            .iter()
+            .all(|event| !matches!(event.body.kind, EventKind::ReactionAdded { .. })),
+        "no reaction may be written without the capability: {history:?}"
+    );
 
     shutdown(&mut daemon, &client).await;
 }
@@ -319,7 +449,7 @@ async fn unsigned_refusal_is_unknown_and_the_daemon_stays_responsive() {
     let dir = write_plugin(
         plugins.path(),
         "unsigned",
-        &[Capability::SendMessages],
+        &[Capability::ReadMessages],
         REPLY_FAST,
         &signer,
         false,
@@ -331,7 +461,7 @@ async fn unsigned_refusal_is_unknown_and_the_daemon_stays_responsive() {
                 socket,
                 std::slice::from_ref(&dir),
                 Some(&signer),
-                &[Capability::SendMessages],
+                &[Capability::ReadMessages],
                 2_000,
             )
         },
@@ -373,7 +503,7 @@ async fn a_sleeping_plugin_times_out_without_blocking_the_post_path() {
     let dir = write_plugin(
         plugins.path(),
         "slow",
-        &[Capability::SendMessages],
+        &[Capability::ReadMessages],
         SLEEP_FOREVER,
         &signer,
         true,
@@ -385,7 +515,7 @@ async fn a_sleeping_plugin_times_out_without_blocking_the_post_path() {
                 socket,
                 std::slice::from_ref(&dir),
                 Some(&signer),
-                &[Capability::SendMessages],
+                &[Capability::ReadMessages],
                 400,
             )
         },

@@ -598,20 +598,19 @@ fn is_turn_url(server: &str) -> bool {
 /// misspelt capability instead of silently granting nothing. `ovvc-config`
 /// deliberately does not depend on `ovvc-plugin`; the names are the stable
 /// on-disk/wire contract, not an internal enum.
-const PLUGIN_CAPABILITIES: [&str; 6] = [
-    "read-messages",
-    "send-messages",
-    "read-members",
-    "storage",
-    "network",
-    "ui",
-];
+const PLUGIN_CAPABILITIES: [&str; 5] =
+    ["read-messages", "read-members", "storage", "network", "ui"];
 
 /// Plugin loading policy, search paths and the local policy floor.
 ///
 /// A stock configuration is empty: no directory, no trusted author and no
 /// capability, so the daemon loads nothing and behaves exactly as before. The
 /// floor is local-only; there is no network install and no remote registry.
+///
+/// A plugin can never post a message. A command hook may ask the daemon to add
+/// the invoking user's reaction, and a notification rule may only suppress or
+/// allow a notification the daemon already decided on. There is no
+/// `send-messages` capability and no command-to-`post_message` path.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PluginsConfig {
@@ -803,6 +802,12 @@ mod tests {
         );
 
         config.plugins.allowed_capabilities = vec!["send-messages".to_string()];
+        assert!(
+            config.validate().is_err(),
+            "the removed send-messages capability must be refused"
+        );
+
+        config.plugins.allowed_capabilities = vec!["read-messages".to_string()];
         config.plugins.hook_timeout_ms = 0;
         assert!(
             config.validate().is_err(),

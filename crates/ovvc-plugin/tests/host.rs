@@ -25,7 +25,7 @@ static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 const HARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 const REPLY_FAST: &str = r#"while IFS= read -r line; do
-  printf '%s\n' '{"kind":"command","payload":{"type":"command","output":"fast: pong"}}'
+  printf '%s\n' '{"kind":"command","payload":{"type":"command","reaction":"👍"}}'
 done
 "#;
 
@@ -196,7 +196,7 @@ fn sleeping_plugin_times_out_and_next_plugin_runs() {
         };
         let scratch = Scratch::new("timeout");
         let signer = key(7);
-        let send = capabilities(&[Capability::SendMessages]);
+        let send = capabilities(&[Capability::ReadMessages]);
         let config = HostConfig::new(Duration::from_millis(500), 64 * 1024);
         let mut host = PluginHost::new(config, support).expect("host");
 
@@ -243,7 +243,7 @@ fn sleeping_plugin_times_out_and_next_plugin_runs() {
                 assert_eq!(
                     reply.payload,
                     ReplyPayload::Command {
-                        output: "fast: pong".to_string()
+                        reaction: Some("👍".to_string())
                     }
                 );
             }
@@ -269,7 +269,7 @@ fn crashing_plugin_is_disabled_and_does_not_stop_others() {
             };
             let scratch = Scratch::new("crash");
             let signer = key(7);
-            let send = capabilities(&[Capability::SendMessages]);
+            let send = capabilities(&[Capability::ReadMessages]);
             let config = HostConfig::new(Duration::from_secs(2), 64 * 1024);
             let mut host = PluginHost::new(config, support).expect("host");
 
@@ -336,33 +336,42 @@ fn capability_gating_skips_with_reason() {
         let scratch = Scratch::new("gate");
         let signer = key(7);
         let read = capabilities(&[Capability::ReadMessages]);
-        let send = capabilities(&[Capability::SendMessages]);
         let mut host =
             PluginHost::new(HostConfig::default(), SandboxSupport::none()).expect("host");
 
         register(&mut host, scratch.path(), "reader", 20, read, "", &signer);
-        register(&mut host, scratch.path(), "sender", 10, send, "", &signer);
+        // A command hook only reads the command and returns a reaction, so a
+        // plugin that declares no capability must be skipped.
+        register(
+            &mut host,
+            scratch.path(),
+            "bare",
+            10,
+            CapabilitySet::EMPTY,
+            "",
+            &signer,
+        );
 
         let report = host.dispatch(&command_hook(), &HookGrants::all());
-        assert_eq!(
-            report.entries[0].outcome,
-            DispatchOutcome::Skipped(SkipReason::CapabilityNotDeclared {
-                required: Capability::SendMessages,
-            })
-        );
-        // `sender` declares the capability but is not started, so the manifest
+        // `reader` declares the capability but is not started, so the manifest
         // and guild gates pass and the lifecycle gate records `NotRunning`.
         assert_eq!(
-            report.entries[1].outcome,
+            report.entries[0].outcome,
             DispatchOutcome::Skipped(SkipReason::NotRunning)
+        );
+        assert_eq!(
+            report.entries[1].outcome,
+            DispatchOutcome::Skipped(SkipReason::CapabilityNotDeclared {
+                required: Capability::ReadMessages,
+            })
         );
 
         let no_grant = HookGrants::with_allowed_capabilities(CapabilitySet::EMPTY);
         let report = host.dispatch(&command_hook(), &no_grant);
         assert_eq!(
-            report.entries[1].outcome,
+            report.entries[0].outcome,
             DispatchOutcome::Skipped(SkipReason::CapabilityNotGranted {
-                required: Capability::SendMessages,
+                required: Capability::ReadMessages,
             })
         );
 
@@ -389,7 +398,7 @@ fn drop_leaves_no_child_processes() {
         }
         let scratch = Scratch::new("drop");
         let signer = key(7);
-        let send = capabilities(&[Capability::SendMessages]);
+        let send = capabilities(&[Capability::ReadMessages]);
         let config = HostConfig::new(Duration::from_secs(2), 64 * 1024);
         let mut host = PluginHost::new(config, support).expect("host");
         register(
@@ -521,7 +530,7 @@ fn hook_reply_carries_no_authority() {
     let reply = HookReply::new(
         HookKind::Command,
         ReplyPayload::Command {
-            output: "hello".to_string(),
+            reaction: Some("👍".to_string()),
         },
     );
     let json = serde_json::to_string(&reply).expect("encode reply");
@@ -530,9 +539,19 @@ fn hook_reply_carries_no_authority() {
         reply
     );
 
-    let smuggled = r#"{"kind":"command","payload":{"type":"command","output":"x"},"signature":[1,2,3],"author":"ff"}"#;
+    let smuggled = r#"{"kind":"command","payload":{"type":"command","reaction":"👍"},"signature":[1,2,3],"author":"ff"}"#;
     assert!(
         serde_json::from_str::<HookReply>(smuggled).is_err(),
         "unknown authority fields must be refused"
+    );
+
+    // The old message-shaped payload has no field to land in: it decodes as
+    // "no reaction" and can never become an event body.
+    let legacy = r#"{"kind":"command","payload":{"type":"command","output":"hello"}}"#;
+    let decoded: HookReply = serde_json::from_str(legacy).expect("legacy reply decodes");
+    assert_eq!(
+        decoded.payload,
+        ReplyPayload::Command { reaction: None },
+        "a legacy output field must not become action"
     );
 }

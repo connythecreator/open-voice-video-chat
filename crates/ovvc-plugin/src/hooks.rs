@@ -4,6 +4,14 @@
 //! reply the plugin sends back. The request carries the data a plugin needs to
 //! make a suggestion; the reply carries **data only**.
 //!
+//! # A plugin may not post
+//!
+//! A command reply can ask the daemon to add the **invoking user's** reaction
+//! to a message, and a notification reply can suppress or allow a local
+//! notification. There is deliberately no payload that carries a message body:
+//! a plugin cannot propose text for the daemon to send, and the daemon has no
+//! command-to-message path to wire one into.
+//!
 //! # The reply is data, never authority
 //!
 //! [`HookReply`] has no field for a signature, no field naming an author to
@@ -30,8 +38,8 @@ use crate::capability::CapabilitySet;
 #[repr(u8)]
 #[serde(rename_all = "kebab-case")]
 pub enum HookKind {
-    /// A slash command: the plugin may contribute a message for the local
-    /// author to send.
+    /// A slash command: the plugin may ask the daemon to react as the invoking
+    /// user. It may not produce a message.
     Command,
     /// Decoration and render hints for text the user can already see.
     Decorate,
@@ -66,15 +74,16 @@ impl HookKind {
 
     /// The capability a plugin must declare before this hook may run.
     ///
-    /// This is the narrowest of the six capabilities that covers the action:
-    /// a command may contribute a message, so it needs `send-messages`;
-    /// decoration, notification rules and moderation suggestions read text, so
-    /// they need `read-messages`; a scheduled job may also contribute a
-    /// message, so it needs `send-messages` as well.
+    /// Every v1 hook only reads what the user can already see. A command reads
+    /// the command text and may ask for a reaction, which the daemon applies
+    /// under the invoking user's own authority; it cannot write an event as
+    /// itself. There is therefore no write capability: all five hooks need
+    /// `read-messages`.
     pub const fn required_capability(self) -> Capability {
         match self {
-            Self::Command | Self::Schedule => Capability::SendMessages,
-            Self::Decorate | Self::Notify | Self::Moderate => Capability::ReadMessages,
+            Self::Command | Self::Decorate | Self::Notify | Self::Schedule | Self::Moderate => {
+                Capability::ReadMessages
+            }
         }
     }
 
@@ -131,7 +140,8 @@ pub enum HookRequest {
         name: String,
         /// The arguments after the command name.
         args: Vec<String>,
-        /// The local author the daemon would sign for. Data, not authority.
+        /// The invoking user's author id. Data, not authority: the plugin
+        /// cannot choose who a reaction is attributed to.
         author: String,
         /// The channel the command was typed in.
         channel: String,
@@ -203,10 +213,15 @@ impl HookReply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ReplyPayload {
-    /// Text the daemon may choose to send as the local author.
+    /// A reaction the daemon may apply as the invoking author.
+    ///
+    /// There is intentionally no text field: a command cannot suggest a
+    /// message, so a future implementer has nothing here to pass to
+    /// `post_message`.
     Command {
-        /// The message text the plugin suggests.
-        output: String,
+        /// The emoji to add to the message the user replied to, or `None` for
+        /// "no action".
+        reaction: Option<String>,
     },
     /// Render hints for the text.
     Decorate {
