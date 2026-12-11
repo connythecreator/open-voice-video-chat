@@ -5898,6 +5898,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ovvc-plugin"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ovvc-remote"
 version = "0.1.0"
 dependencies = [
