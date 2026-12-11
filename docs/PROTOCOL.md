@@ -18,6 +18,7 @@ refused at the boundary instead of being misread.
 | Surface | Current version | Constant |
 | --- | --- | --- |
 | Event log | 2, with version 1 readable forever | `EVENT_VERSION` |
+| Invite | 2, with version 1 decodable | `INVITE_VERSION` |
 | Control plane | 11 | `CONTROL_VERSION` |
 | Local IPC | 11.0, flat counter 27 | `IPC_PROTOCOL`, `IPC_VERSION` |
 | Guild policy | 2 | `POLICY_VERSION` |
@@ -71,11 +72,18 @@ SignedEvent {
   `checked_add` is used at the top of the range, so a guild fails cleanly
   instead of wrapping.
 * **Validation.** The store checks the supported version, the guild and channel
-  relationship, the per-kind structural rules, the Lamport range, the
-  `seq`/`prev` chain, the timestamp inside a 24-hour future-skew window, and
+  relationship, the per-kind structural rules, the Lamport range, the shape of
+  the `seq`/`prev` pair, the timestamp inside a 24-hour future-skew window, and
   the size caps before indexing. The first imported event in a guild must be
   its creation event with a bounded clock, so a peer cannot park the clock at
   `u64::MAX` on an empty store.
+* **`seq`/`prev` is shape-checked only.** The import rule is that `seq == 0`
+  carries no `prev` and every later event carries one
+  (`crates/ovvc-store/src/store.rs`, `validate_import`). The store does not
+  prove that `prev` names the author's actual previous event, nor that `seq`
+  increments by exactly one, so a peer can sign a self-consistent but
+  discontinuous chain and it will be indexed. Closing that needs a per-author
+  head check, not just the shape check.
 * **Edits and deletes.** An edit or delete names its target event and must
   match the target author and channel. A delete is a tombstone, not a rewrite
   of history.
@@ -90,11 +98,24 @@ SignedEvent {
 * **Profiles.** About text is at most 2000 bytes, pronouns at most 64 bytes,
   and a profile has at most 5 links of at most 512 bytes each.
 * **Invites.** An invite is a signed `InviteBody` with a guild id, guild name,
-  host author id, dial addresses, creation time and optional expiry. The
-  signing domain is `ovvc/invite/v1\0`, the invite version is 1, and the
-  encoded form is limited to 8192 characters. The signature binds the guild id
-  and name to the addresses, so a peer cannot rewrite the destination of an
-  invite.
+  host author id, dial addresses, creation time, optional expiry and the
+  **founder** author id it pins. Version 2 is the current shape: the signer is
+  `host`, the signing domain is `ovvc/invite/v2\0`, and the signed body covers
+  `founder`. Minting (`Invite::new_with_founder`) and verification both require
+  `host == founder`, so a member cannot mint a code that looks authoritative
+  for a commune they do not own; the pin also stops a stranger who knows the
+  guild id from claiming a fresh `GuildCreated` before the real history
+  arrives. The encoded form is limited to 8192 characters, and the signature
+  binds the guild id, name, founder and addresses together, so a peer cannot
+  rewrite the destination or the pin of an invite.
+* **Version 1 invites.** A v1 code still decodes. Its body has no `founder`
+  field, so `Invite::decode` reads it with the legacy reader under the
+  `ovvc/invite/v1\0` domain and normalises `founder = host`: the host is the
+  only authority the code names, so it is the safest available pin. A v1 body
+  cannot carry a delegated admin. Its signature covers only the v1 fields, so a
+  body whose `founder` differs from `host` would carry an unsigned pin;
+  `verify` rejects every such body for all versions. Delegated admin invites
+  are not modelled yet and need the roster roles plus a v2-signed founder pin.
 
 ## 2. Peer sync and forwarding
 
@@ -120,12 +141,41 @@ converges without a direct link between every pair. A failed or timed-out sync
 clears its marker and retries with exponential backoff, and a periodic
 low-priority resync fills any gap left by a missed forward.
 
-Address hygiene is part of the protocol, not a cosmetic detail. A dial accepts
-only IP and TCP or QUIC components, rejects unspecified, link-local, multicast
-and reserved addresses, removes the node's own listen and external addresses,
-deduplicates, ranks, and caps the announce list. Every dial uses the expected
-peer id and a disconnected-and-not-dialling condition, so a peer is never
-dialled twice for the same reason.
+**Inbound request budget.** Both `Sync` and `Deliver` pass through one
+per-peer token bucket (burst 32, refill 16/s) and a capped number of in-flight
+requests: at most 4 per peer and 16 globally. A request that cannot get a slot
+waits in one bounded global queue (64 entries, at most 8 per peer) and is
+dropped once it is 30 s old, because the request-response channel has closed
+by then. Known limits in this pass: an in-flight slot is released only after
+the response has been written, and the queue drains strict FIFO, so a few
+non-reading peers can delay everyone else; `Blob` is not charged to this
+governor at all. Both are open and assigned to the `net-hardening` lane
+(WIP checkpoint `d426b3d`, unmerged).
+
+Address hygiene is source-aware, not a cosmetic detail. A configured `dial` or
+relay target is user/founder-authorised and may be any class, including
+loopback and DNS. A peer-discovered address goes through `address_allowed`:
+
+* the address must be a structurally usable IP literal or DNS name plus TCP
+  (this transport does not dial QUIC or WebSocket; a wildcard, multicast,
+  reserved or link-local address is rejected by the usability check);
+* a DNS name from an untrusted source is refused outright, because it can
+  resolve anywhere and can change between the check and the dial;
+* an own-host target (loopback, `0.0.0.0`/`::`, `localhost`) from an untrusted
+  source is refused unless `OVVC_NET_ALLOW_LOCAL` is set, so a remote peer
+  cannot make this node dial a service on its own host;
+* RFC1918 and IPv6 ULA (`fc00::/7`) peers are allowed, because they are
+  ordinary guild peers on a LAN.
+
+Link-local (`169.254/16`, `fe80::/10`) is still filtered by the multiaddr
+usability check even though the class policy would allow it: a multiaddr cannot
+carry the interface scope a link-local dial needs. The node's own listen and
+external addresses are removed, duplicates are dropped, and the announce list
+is ranked and capped. Every dial uses the expected peer id and a
+disconnected-and-not-dialling condition. The libp2p DNS transport is enabled
+(`324fc59`) so a configured hostname can be dialled; untrusted names never
+reach it. Before that commit the swarm had a comment claiming DNS was enabled
+while it was not.
 
 ## 3. Control plane
 
@@ -149,6 +199,14 @@ ControlFrame {
   presence and typing. `SessionId::for_voice_channel` hashes the guild and
   channel ids, so every member computes the same call session with no round
   trip and two channels never share a replay namespace.
+* **Session admission and cap.** A remote frame is refused before it reaches
+  the hub unless its session id is the guild-wide id, a voice-channel id the
+  daemon can verify, or an existing known voice session. A peer-chosen id is
+  logged as a security event and dropped instead of creating an empty session
+  that membership would then refuse forever. The hub keeps at most
+  `MAX_SESSIONS = 4096`; when full it evicts the oldest idle session first and
+  only then the least recently touched one. The control tick's `expire` drops
+  idle sessions too.
 * **Replay and rate limits.** A frame outside a 5-minute clock-skew window is
   refused. A per-session replay guard holds at most 256 nonces and tracks at
   most 4096 sessions. A rate limiter bounds how often a peer may send.
@@ -229,8 +287,24 @@ another user on the same host cannot attach.
   This is the honest answer a frontend uses instead of guessing from its own
   feature flags.
 * **Events.** The daemon fans events out to attached frontends over a bounded
-  broadcast channel. A slow frontend sees a lag notification and reloads
-  history from storage, so the queue cannot grow without bound.
+  broadcast channel (`EVENT_CAPACITY = 512`). In this pass a slow frontend does
+  **not** see a lag notification: the daemon's per-connection forwarder and
+  `ovvc-remote` both receive `Lagged` and continue, so events are dropped
+  silently and a frontend can miss them without being told to reload history.
+  The `lag-resync` lane is meant to replace that silent drop with a resync
+  signal and is unmerged.
+* **Concurrency and timeouts.** Each attached connection runs at most
+  `REQUEST_CONCURRENCY = 8` requests at once; further requests wait their turn,
+  so one frontend cannot flood the daemon. A frontend call defaults to a 30 s
+  deadline (stopping the daemon makes `daemon_status()` fail with `daemon
+  request timed out after 30s`); `GetBlob` and `FetchBlob` get 120 s. A refused
+  or dropped daemon surfaces as a classified error, not an indefinite hang.
+* **Socket and platform.** The socket is bound to a temporary path, chmod
+  `0600`, then renamed into place, so another user cannot connect between bind
+  and chmod. The uid check is compiled on Linux and Android. On any other
+  Unix, `bind_socket` refuses to start rather than serve a socket it cannot
+  authenticate, because the kernel peer-credential call is not implemented
+  there.
 
 ## Compatibility rules
 
@@ -243,6 +317,9 @@ another user on the same host cannot attach.
   outcomes must be treated as a refusal.
 * An IPC handshake compares the major protocol number. A major mismatch is
   refused before any request is parsed.
+* An invite is version 2. Version 1 codes stay decodable and normalise
+  `founder` to the signed host; a v1 code cannot name a founder other than its
+  host, and a v2 body with `host != founder` is refused at verify.
 * A configuration file is migrated from version 1 to version 2 before
   deserialisation. A missing additive table takes its default and does not
   force a rewrite.

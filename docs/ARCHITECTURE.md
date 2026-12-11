@@ -23,7 +23,10 @@ Frontends never open the event store. They send requests and receive events
 over the local protocol in `ovvc-ipc`, and `ovvc-remote` wraps that protocol in
 the same facade shape as the in-process `ovvc-client` API. The GUI starts a
 daemon when none is listening, while the CLI and TUI attach to an existing one
-or start a sibling daemon.
+or start a sibling daemon. `ovvc-irc` is an optional IRCv3 frontend over
+`ovvc-remote`: it attaches like any other frontend, does not own identity or
+open the store, and never writes a new event kind, because every accepted IRC
+line becomes an ordinary event signed by the daemon's author.
 
 ```
 +---------+   +---------+   +---------+
@@ -70,6 +73,7 @@ can each be replaced without dragging the others along.
 | `ovvc-cli` | Headless CLI binary |
 | `ovvc-tui` | Terminal frontend |
 | `ovvc-gui` | egui desktop frontend |
+| `ovvc-irc` | Optional IRCv3 gateway frontend over `ovvc-remote` |
 | `ovvc-server` | Optional libp2p relay server |
 
 Dependency direction is downwards in that table. `ovvc-core` has no internal
@@ -96,14 +100,42 @@ envelope.
   varint cannot claim an identity it does not have.
 * **Validation before indexing.** The store verifies the signature, the
   supported version, the guild and channel relationship, per-kind structural
-  rules, size caps, the Lamport range, the sequence and previous-hash chain,
-  and the timestamp skew window before an event enters the index.
-* **Storage layout.** redb holds the index and the verification state, and
-  per-guild append-only segment files hold the events. Opening a store scans
-  and verifies the log before serving it.
+  rules, size caps, the Lamport range, the shape of the `seq`/`prev` pair, and
+  the timestamp skew window before an event enters the index. The `seq`/`prev`
+  check is a shape check only: the first event of an author has no predecessor
+  and every later one must carry one, but the importer does not prove that
+  `prev` is the author's actual previous event or that `seq` increments by one.
+* **Storage layout.** The event segment logs are canonical: one append-only
+  directory per commune under `guilds/<guild_hex>/events`, unchanged by
+  sharding. The redb files are indexes and can be rebuilt from those logs;
+  opening a store scans and verifies the log before serving it.
+* **Sharded index.** `index.redb` is a small meta shard holding `GUILDS`, the
+  global `EVENTS_BY_ID` directory and guild metadata claims. Each commune's
+  channels, members, per-guild event indexes, clocks, read markers, categories
+  and layout live in `shards/<guild_hex>.redb`, created on demand. Attachment
+  bytes live in `blobs/<nn>.redb`, one of 16 buckets chosen by the high nibble
+  of the BLAKE3 content hash. `EVENTS_BY_ID` maps an event id to a 48-byte
+  `EventRef` (32-byte guild id plus 16-byte `EventLocation`), because a
+  location is unique only inside one guild's log.
 * **Sync cursor.** Pagination uses `(lamport, event_id)` as an exclusive lower
   bound, not a bare Lamport clock, so a tie group that straddles a page
   boundary cannot lose events.
+
+The shard invariant is that the guild and meta shards are indexes over the
+canonical logs, so a lost guild or meta shard is meant to be rebuilt by
+rescanning that guild's events. Two limits matter today. First,
+`EVENTS_BY_ID` is still one global table in `index.redb`, so a lookup by event
+id is not sharded even though the guild tables are. Second, the blob shards
+are the exception to the invariant and are **primary storage**: `BLOBS` holds
+the attachment bytes and cannot be rebuilt from the event logs. The pre-sharding `index.redb` is therefore renamed to
+`index.legacy.redb` and must be kept until a migration copies its blobs; the
+current open only renames it, so every attachment stored before the upgrade is
+unreachable through the new layout (open bug, assigned to `store-security`,
+WIP checkpoint `92b0332`). A second open bug is that a deleted guild shard is
+not rebuilt on open: pass one calls `guild_db` (which creates the file) before
+pass two reads `fresh_shard`, so the rebuild branch never runs. There is no
+erasure coding and no history split across peers yet; every member still
+replicates the full event log.
 
 The `Storage` trait is the boundary a different backend implements. The default
 redb backend is one implementation, and a frontend can supply a custom backend
@@ -117,11 +149,27 @@ sync protocol, mDNS for local discovery, Kademlia for wider discovery, relay
 and DCUtR for NAT traversal, and `ovvc-nat` for explicit port mapping over
 UPnP, PCP and NAT-PMP.
 
-Connections are deliberately conservative. Every dial is pinned to an expected
-peer id, a connected or dialling peer is never dialled again, addresses are
-filtered to IP and TCP, own and unusable addresses are removed, and the
-announce list is ranked and capped. Connection limits bound established and
-pending connections per peer and across the node.
+Connections are deliberately conservative, and the address policy is
+source-aware. Every dial is pinned to an expected peer id, a connected or
+dialling peer is never dialled again, own and unusable addresses are removed,
+and the announce list is ranked and capped. A configured `dial` or relay target
+is trusted and may be any class. A peer-discovered target must be a usable IP
+literal or DNS name plus TCP; from an untrusted source a DNS name is refused
+outright, an own-host target (loopback, unspecified, `localhost`) is refused
+unless `OVVC_NET_ALLOW_LOCAL` is set, and RFC1918 or IPv6 ULA peers are allowed
+because they are ordinary LAN guild peers. Link-local (`169.254/16`,
+`fe80::/10`) is still dropped by the multiaddr usability check, because a
+multiaddr cannot carry the interface scope a link-local dial needs. Connection
+limits bound established and pending connections per peer and across the node.
+
+The daemon also bounds inbound work. Both `Sync` and `Deliver` pass one
+per-peer token bucket (burst 32, refill 16/s) and at most 4 in flight per peer
+and 16 globally; overflow waits in a bounded queue (64 total, 8 per peer) and
+is dropped at 30 s. In this pass an in-flight slot is released only after the
+response is written and the queue drains strict FIFO, so non-reading peers can
+delay others (`net-hardening`, WIP `d426b3d`, unmerged). A frontend IPC call
+defaults to a 30 s deadline (120 s for blobs), and each connection runs at most
+8 requests at once.
 
 After an import, a newly learned event is forwarded to the other connected
 members of that commune, with retry and backoff. A line topology A to B to C
@@ -170,12 +218,12 @@ frame.
 
 ## Frontends and configuration
 
-The CLI, TUI and GUI share the same daemon and the same resolved configuration.
-The configuration loader applies built-in defaults, the system file, system
-drop-ins in name order, the user file, the active named profile, environment
-variables and explicit flags. Every struct uses serde defaults and rejects
-unknown fields, so a misspelt key is an error, not a setting that silently
-does nothing.
+The CLI, TUI, GUI and optional IRC gateway share the same daemon and the same
+resolved configuration. The configuration loader applies built-in defaults, the
+system file, system drop-ins in name order, the user file, the active named
+profile, environment variables and explicit flags. Every struct uses serde
+defaults and rejects unknown fields, so a misspelt key is an error, not a
+setting that silently does nothing.
 
 The GUI and TUI render the same phosphor terminal aesthetic and the same
 detail levels. The GUI is an egui application, the TUI uses ratatui, and both
@@ -183,14 +231,27 @@ load a `theme.toml` or a named preset from `ovvc-theme`.
 
 The visible v0.1 surface is text communes and direct messages, presence,
 attachments, search, reactions, replies, edit and delete, themes, settings, the
-setup flow, the network map and star voice. The frontends do not show video,
-camera, screen share, relay-only, hide-my-IP, plugin, sandbox, avatar-picking or
-channel-deletion controls, and the policy view is read-only.
+setup flow, the network map, avatars, star voice, video and an optional IRCv3
+gateway. The GUI exposes camera and
+screen-share controls in a call and an avatar picker; the TUI does not expose
+video controls. Both frontends hide relay-only, hide-my-IP, plugin, sandbox and
+channel-deletion controls, and the policy view is read-only. The IRC gateway
+exposes text channels over IRCv3 (see [README](../README.md)); its TLS listener
+and typing indicator are not implemented in this pass.
 
 ## Security boundaries
 
 * **Local socket.** The daemon checks the peer's OS uid before accepting a
-  frontend, so another user on the same host cannot attach.
+  frontend, so another user on the same host cannot attach. The uid check is
+  compiled on Linux and Android; any other Unix refuses to start rather than
+  serve a socket it cannot authenticate. The socket is bound to a temporary
+  path, chmod `0600` and renamed into place.
+* **Daemon limits.** Control frames must name a derived or known session, and
+  an unknown id is rejected before the hub can create state. The hub keeps at
+  most 4096 sessions and evicts the oldest idle one. Inbound `Sync`/`Deliver`
+  is token-bucketed and capped per peer and globally, with a bounded deferred
+  queue. A frontend call times out after 30 s (120 s for blobs), and each
+  connection runs at most 8 requests at once.
 * **Wire input.** Every event, control frame and IPC frame is bounded and
   parsed with a maximum size. Signatures are checked before state changes.
 * **Display input.** Names and message bodies are sanitised before they reach a
@@ -208,15 +269,27 @@ channel-deletion controls, and the policy view is read-only.
 
 ## Current limits
 
-v0.1 replicates the full history of a commune and does not shard it. Guild
-policy is a read model, so the axes are signed and visible but not yet
-enforced. Video is single-layer VP9 over the same media transports as voice,
-the GUI exposes camera and screen-share controls, and the TUI does not yet.
-Camera capture needs the `v4l2` feature. There
-is no plugin loader or sandbox, no server-authoritative mode and no relay-only
-path, and the frontends hide those controls as well. Media keys rotate per
-epoch, not per message, so there is forward secrecy for an old epoch but no
-full ratchet. Media keys are hybrid, but identity and event signatures are
-still Ed25519 only. The live audio backend is PipeWire on Linux and is compiled
-only with the `pipewire` feature, while the default build uses the null
-backend.
+The index is sharded by commune (`index.redb`, `shards/<guild_hex>.redb`,
+`blobs/<nn>.redb`), but every member still replicates the full event log; there
+is no erasure coding and no split of history across peers. `EVENTS_BY_ID` stays
+one global table, and the two sharding data-loss bugs above are still open in
+this pass. Guild policy is a read model, so the axes are signed and visible but
+not yet enforced. Video is single-layer VP9 over the same media transports as
+voice, the GUI exposes camera and screen-share controls, and the TUI does not
+yet. Camera capture needs the `v4l2` feature, and real-hardware capture is
+unverified. There is no plugin loader or sandbox, no server-authoritative mode
+and no relay-only path, and the frontends hide those controls as well. Media
+keys rotate per epoch, not per message, so there is forward secrecy for an old
+epoch but no full ratchet; key confirmation is explicit. Media keys are hybrid,
+but identity and event signatures are still Ed25519 only. The live audio backend
+is PipeWire on Linux and is compiled only with the `pipewire` feature, while the
+default build uses the null backend.
+
+The IRC gateway binds loopback only in this pass: the TLS listener is not
+implemented, so a non-loopback bind fails closed, and `+typing` is a NOTICE
+because `ovvc-remote` has no `set_typing`. Static musl is proven manually for
+the four headless binaries (`fd1d2db`); the GUI is a dynamic musl companion
+because eframe `dlopen`s X11, Wayland and Vulkan, and there is no CI musl job.
+Packaging files exist, but no packaged or signed release has been built or
+published. A physical three-machine star, a distro first-run matrix and
+real-hardware audio/video capture are unverified.

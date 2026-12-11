@@ -12,8 +12,9 @@ The first coherent release line. No tag or published artifact exists yet.
 ### Added
 
 * A signed, append-only event log with Ed25519 identity, canonical postcard
-  encoding, Lamport clocks, author sequence and previous-hash chains, and
-  verify-before-index storage.
+  encoding, Lamport clocks, author sequence and previous-event links (the
+  links are shape-checked on import, not proven against the author's head; see
+  Known limits), and verify-before-index storage.
 * The redb storage backend with per-guild append-only segment files, torn-tail
   recovery and a `(lamport, event_id)` sync cursor.
 * Communes, categories, text and voice channels, messages, replies, mentions,
@@ -62,6 +63,24 @@ The first coherent release line. No tag or published artifact exists yet.
   profiles, environment variables and flags.
 * Shared themes and a `theme.toml` palette.
 * The optional `ovvc-server` libp2p relay.
+* Per-guild redb index sharding (`d7d7d41`, merged `3a8fc2e`): `index.redb` is
+  a meta shard, each commune's tables live in `shards/<guild_hex>.redb`, and
+  attachment bytes live in 16 `blobs/<nn>.redb` buckets. The global
+  `EVENTS_BY_ID` directory stores a 48-byte `EventRef` (guild id plus log
+  location). The event logs stay canonical, and the guild and meta redb files
+  are indexes over them; the blob shards are primary storage.
+* An opt-in IRCv3 gateway, `ovvc-irc` (`1c01c32`, merged `e62dcab`), a frontend
+  over `ovvc-remote` that never writes a new event kind. This pass binds
+  loopback only; the TLS listener and typing indicator are not implemented.
+* Ember, Ash, Void and Moss terminal themes (`7496b6a`, merged `30353f2`) and
+  persisted text scale, increased contrast and density preferences (`ac3daa3`,
+  merged `5224839`).
+* AccessKit over AT-SPI plus button roles and names for custom-painted controls
+  (`0e0daa6`, `66238d5`), and density, focus rings and narrow reflow across the
+  dense rows (`77d748b`, merged `8b7aa2b`) with the settings tab/hint overlap
+  fixed at narrow widths (`ce527de`, merged `f1fb6fc`).
+* GUI motion with a reduced-motion path and persisted animation levels
+  (`a9d31e1`, `5d76ffd`).
 * Fuzz targets for announcements, invites, events, media packets, audio
   decode, the audio loopback and the GUI.
 * Documentation for the architecture, the protocol, the media plane and the
@@ -79,14 +98,44 @@ The first coherent release line. No tag or published artifact exists yet.
   while the adaptive profile stays under the ceiling.
 * The flat star replaced the earlier tree-shaped forwarding topology, so the
   leaf-to-hub key rule can key it directly.
+* Address policy is source-aware (`324fc59`, merged `31e47d5`): configured
+  `dial`/relay targets stay trusted, RFC1918 and IPv6 ULA peers are allowed,
+  untrusted DNS names are refused, and own-host targets are denied from
+  untrusted sources unless `OVVC_NET_ALLOW_LOCAL` is set. Link-local is still
+  filtered by the multiaddr usability check.
+* The daemon hardens its boundaries (`04640c9`, merged `4ca9c71`): control
+  frames on an unknown session are rejected before the hub, idle sessions
+  expire, the hub caps at `MAX_SESSIONS = 4096`, history is clamped to
+  `MAX_PAGE = 500`, remote calls time out at 30 s (120 s for blobs), each IPC
+  connection runs at most 8 requests at once, the socket is temp-bound,
+  chmod `0600` and renamed, and non-Linux Unix refuses to start without a
+  peer-credential check.
+
+### Fixed
+
+* Version 1 invites could forge the founder pin (`f3b41e9`, merged `4bc46be`):
+  `verify` exempted version 1 from `host == founder` and the v1 signature
+  covered no founder, so a re-encoded body could pin an attacker. Every
+  version now requires `host == founder`, and `decode` normalises a canonical
+  v1 body to `founder = host`.
 
 ### Security
 
 * Canonical postcard decoding at every trust boundary rejects trailing bytes
   and overlong varints.
 * Event validation covers the version, guild and channel relationship,
-  per-kind structure, size caps, Lamport range, sequence chain and timestamp
-  skew before indexing.
+  per-kind structure, size caps, Lamport range, the shape of the
+  sequence/predecessor pair and the timestamp skew before indexing. It does not
+  prove the chain against the author's head (see Known limits).
+* Invite version 2 signs a `founder` pin and both mint and verify require
+  `host == founder` (`91c9938`, merged `cb6047a`), so a member cannot mint an
+  authoritative-looking code for a commune they do not own. Version 1 codes
+  still decode with the signed host as the pin; a v1 code cannot carry a
+  delegated admin because its signature does not cover `founder`.
+* Inbound `Sync`/`Deliver` is bounded by a per-peer token bucket (burst 32,
+  refill 16/s) and at most 4 in-flight requests per peer and 16 globally, with
+  a 64-entry deferred queue (8 per peer) that drops a request at 30 s
+  (`91c9938`, merged `cb6047a`).
 * Control frames are signed, bounded, timestamped and nonce-tagged, with a
   replay guard and a rate limiter.
 * The local socket checks the peer's OS uid before accepting a frontend.
@@ -98,14 +147,33 @@ The first coherent release line. No tag or published artifact exists yet.
 ### Known limits
 
 * Video and screen sharing use VP9 over the encrypted media path. Real-hardware
-  capture is unproven in CI, and the source picker is unbacked-ui.
+  capture is unverified, and the source picker is unbacked-ui.
 * Plugins have no loader or sandbox, and the frontends hide the controls.
 * Relay-only mode and hiding your IP are not implemented, and the frontends
   hide the controls.
-* Avatar picking and channel deletion are not implemented, and the frontends
-  hide the controls.
+* Channel deletion is not implemented, and the frontends hide the control.
+  Avatar picking ships in the GUI and setup wizard.
 * Guild policy is a read model and is not enforced.
-* Communes replicate the full history and do not shard it.
-* Media keys rotate per epoch, not per message.
+* The local index is sharded by commune, but every member still replicates the
+  full event log: there is no erasure coding, no history split across peers,
+  and `EVENTS_BY_ID` remains one global table. Two sharding data-loss bugs are
+  still open on `main` (`store-security` WIP `92b0332`): a deleted guild shard
+  is not rebuilt on open, and the legacy migration does not copy `BLOBS`, so
+  pre-upgrade attachments are unreachable until `index.legacy.redb` is
+  migrated.
+* `seq` and `prev` are shape-checked only; the importer does not prove that
+  `prev` is the author's actual previous event or that `seq` increments by one.
+* A slow frontend loses events silently: the daemon and `ovvc-remote` both
+  continue on `Lagged`, so there is no reload-from-storage notification yet
+  (`lag-resync` unmerged).
+* The IRC gateway binds loopback only. The TLS listener is not implemented, so
+  a non-loopback bind fails closed, and `+typing` is a NOTICE because
+  `ovvc-remote` has no `set_typing`.
+* Media keys rotate per epoch, not per message; key confirmation is explicit.
 * Windows and WSL parity are not part of this release line.
 * Linux is the supported platform.
+* Static musl is proven manually for the four headless binaries (`fd1d2db`);
+  the GUI is a dynamic musl companion and there is no CI musl job. Packaging
+  files exist, but no packaged or signed release has been built or published.
+* A physical three-machine star, a distro first-run matrix and real-hardware
+  audio/video capture are unverified.

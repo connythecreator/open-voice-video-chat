@@ -290,8 +290,9 @@ playback side without tearing down audio state.
   FFmpeg.
 * No live Codec 2 path. `voice-low` ships as narrowband Opus, but the Codec 2
   `voice-minimal` tier has no backend and the configuration rejects it.
-* No per-message ratchet and no explicit key confirmation. An install of the
-  wrong key fails later at authentication.
+* No per-message ratchet. Key confirmation is explicit: media stays refused in
+  both directions until the 32-byte `VoiceKeyConfirm` tag verifies (see
+  [Encryption and key topology](#encryption-and-key-topology)).
 * No STUN or TURN and no IPv6 ICE candidates in this phase. The manager gathers
   IPv4 host and loopback candidates only, and rejects a non-empty `ice_servers`
   or `force_relay` instead of silently falling back.
@@ -300,6 +301,9 @@ playback side without tearing down audio state.
 * One audio device per daemon. Two clients on one machine share the microphone
   and speaker, so a repeatable call test uses the null backend and separate
   processes.
+* Real-hardware capture is unverified. The automated audio tests use the null
+  backend, and the video test needs a `v4l2` device; no captured frame or
+  recorded call from a physical camera or microphone is part of the evidence.
 * A hub is a single point of failure for the duration of a takeover. The
   election promotes a backup and the key epoch rotates, but there is a short
   media gap while the new hub reconnects the leaves.
