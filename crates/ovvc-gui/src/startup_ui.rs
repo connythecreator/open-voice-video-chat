@@ -8,6 +8,7 @@
 use std::time::Instant;
 
 use crate::loading;
+use crate::metrics as m;
 use crate::widgets::{self, StageTone, Tone};
 use egui::{Align, Layout, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
 
@@ -140,11 +141,16 @@ fn draw_strip(ui: &mut egui::Ui, full: Rect, startup: &Startup, t: &theme::Palet
         |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.add_space(12.0);
-            ui.label(RichText::new("ovvc").size(12.0).strong().color(t.bright));
+            ui.label(
+                RichText::new("ovvc")
+                    .size(m::TYPE_LABEL)
+                    .strong()
+                    .color(t.bright),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.0);
                 let count = format!("{} / 4", startup.done_count());
-                ui.label(RichText::new(count).size(10.0).color(t.muted));
+                ui.label(RichText::new(count).size(m::TYPE_MICRO).color(t.muted));
             });
         },
     );
@@ -181,13 +187,22 @@ fn draw_progress_header(
             Layout::top_down(Align::Min),
             |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                ui.label(RichText::new(title).size(14.0).strong().color(t.bright));
+                ui.label(
+                    RichText::new(title)
+                        .size(m::TYPE_BODY_READ)
+                        .strong()
+                        .color(t.bright),
+                );
                 let action_color = if phase == Phase::Slow {
                     t.yellow
                 } else {
                     t.text
                 };
-                ui.label(RichText::new(action).size(10.0).color(action_color));
+                ui.label(
+                    RichText::new(action)
+                        .size(m::TYPE_MICRO)
+                        .color(action_color),
+                );
             },
         );
     });
@@ -208,20 +223,35 @@ fn draw_failure_header(
     let class = format!("! {}", failure.class.label());
     ui.horizontal(|ui| {
         ui.add_space(16.0);
-        ui.label(RichText::new("!").size(18.0).strong().color(t.yellow));
+        ui.label(
+            RichText::new("!")
+                .size(m::TYPE_HEADING)
+                .strong()
+                .color(t.yellow),
+        );
         ui.add_space(8.0);
         ui.allocate_ui_with_layout(
             vec2(width - 60.0, 24.0),
             Layout::top_down(Align::Min),
             |ui| {
-                ui.label(RichText::new(title).size(13.0).strong().color(t.bright));
+                ui.label(
+                    RichText::new(title)
+                        .size(m::TYPE_READ)
+                        .strong()
+                        .color(t.bright),
+                );
             },
         );
     });
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.add_space(16.0);
-        ui.label(RichText::new(class).size(10.0).strong().color(t.yellow));
+        ui.label(
+            RichText::new(class)
+                .size(m::TYPE_MICRO)
+                .strong()
+                .color(t.yellow),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(16.0);
             let (icon, label, help) = if startup.details_open() {
@@ -242,8 +272,12 @@ fn draw_failure_header(
             Layout::top_down(Align::Min),
             |ui| {
                 ui.add(
-                    egui::Label::new(RichText::new(&failure.message).size(10.0).color(t.text))
-                        .wrap(),
+                    egui::Label::new(
+                        RichText::new(&failure.message)
+                            .size(m::TYPE_MICRO)
+                            .color(t.text),
+                    )
+                    .wrap(),
                 );
             },
         );
@@ -279,10 +313,15 @@ fn stage_row(stage: Stage, startup: &Startup) -> (&'static str, String, StageTon
 fn draw_log(ui: &mut egui::Ui, startup: &Startup, height: f32, t: &theme::Palette) {
     widgets::log_pane(ui, "startup-log", height, t, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("log").size(11.0).strong().color(t.bright));
+            ui.label(
+                RichText::new("log")
+                    .size(m::TYPE_SMALL)
+                    .strong()
+                    .color(t.bright),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let count = format!("{} events", startup.log().len());
-                ui.label(RichText::new(count).size(9.0).color(t.muted));
+                ui.label(RichText::new(count).size(m::TYPE_MICRO).color(t.muted));
             });
         });
         ui.add_space(2.0);

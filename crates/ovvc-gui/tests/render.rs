@@ -786,6 +786,23 @@ fn harness_with(state: AppState, size: [f32; 2]) -> egui_kittest::Harness<'stati
         )
 }
 
+/// Rest the pointer on the only parent-channel message so its hover action
+/// band exists. The band is absent at rest by design, so a test that wants the
+/// reply/thread controls must reveal them first.
+fn reveal_message_actions(harness: &mut egui_kittest::Harness<'_, AppState>) {
+    let body = harness
+        .query_all_by_label("Morning all, the daemon build is green again.")
+        .next()
+        .expect("the parent message")
+        .rect();
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(body.center()));
+    harness.step();
+    harness.step();
+}
+
 /// A harness that keeps the intents the UI emits, for tests that check the
 /// action rather than a state write the application now owns.
 fn harness_collecting(
@@ -1739,75 +1756,260 @@ fn a_failed_profile_read_renders_the_unavailable_state() {
 // control's rectangle to stay put.
 
 #[test]
-fn the_reply_band_is_reserved_and_does_not_oscillate_on_hover() {
-    use egui_kittest::Harness;
+fn the_message_actions_are_hidden_at_rest_and_revealed_on_hover_and_focus() {
     use egui_kittest::kittest::{NodeT, Queryable};
 
-    let mut state = populated_state();
-    let mut harness = Harness::builder()
-        .with_size(egui::vec2(1180.0, 760.0))
-        .with_context_setup(ovvc_gui::theme::install)
-        .with_max_steps(8)
-        .build_ui(move |ui| {
-            let mut actions = Vec::new();
-            ovvc_gui::ui::draw(ui, &mut state, &mut actions);
-        });
-    harness.run();
+    // The newest row is the one that is certainly on screen at 760x480, where
+    // the transcript starts scrolled to the bottom.
+    let last_event = event(
+        &me(),
+        3,
+        EventKind::Message {
+            body: "Here is the snippet:\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```"
+                .to_string(),
+        },
+    )
+    .id()
+    .expect("event id");
+    let row_id = ovvc_gui::ui::message_row_focus_id(last_event);
 
-    let body_rect = harness
-        .query_by_label("Morning all, the daemon build is green again.")
-        .expect("the first message body should be in the tree")
-        .rect();
-    // The band exists at rest, before the pointer enters the row. That is what
-    // keeps a hover from reflowing the transcript.
-    let first = harness
-        .query_all_by_label("[<] reply")
-        .next()
-        .expect("the reply band should be in the layout at rest")
-        .rect();
-    assert!(
-        !harness
-            .query_all_by_label("[<] reply")
-            .next()
-            .expect("reply control")
-            .accesskit_node()
-            .is_disabled(),
-        "the reply control should be live at rest"
-    );
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut harness = harness_with(populated_state(), size);
+        harness.run();
 
-    // Rest the pointer on the control itself. The old implementation used a
-    // plain `hovered()` row response, which went false under a child and made
-    // the button disappear and come back on alternating frames.
-    {
-        let events = harness.input_mut();
-        events
+        // At rest the band is absent: no fill, no border and, most importantly,
+        // no controls in the accessibility tree.
+        assert!(
+            harness.query_all_by_label("[<] reply").next().is_none(),
+            "the action band must be absent at rest at {size:?}"
+        );
+
+        // The last `Conleth` label is the newest message's username; the
+        // current-user card has the same name earlier in the tree.
+        let anchor_rect = harness
+            .query_all_by_label("Conleth")
+            .last()
+            .unwrap_or_else(|| panic!("the newest message is missing at {size:?}"))
+            .rect();
+
+        // Hover shows the band on the row that the pointer is over.
+        harness
+            .input_mut()
             .events
-            .push(egui::Event::PointerMoved(first.center()));
-    }
-    harness.step();
-
-    for frame in 0..12 {
+            .push(egui::Event::PointerMoved(anchor_rect.center()));
         harness.step();
-        let reply = harness
+        harness.step();
+        let first = harness
             .query_all_by_label("[<] reply")
             .next()
-            .unwrap_or_else(|| panic!("the reply control vanished on frame {frame}"));
+            .unwrap_or_else(|| panic!("the band did not appear on hover at {size:?}"))
+            .rect();
+        assert!(
+            !harness
+                .query_all_by_label("[<] reply")
+                .next()
+                .expect("reply control")
+                .accesskit_node()
+                .is_disabled(),
+            "the reply control should be live on hover at {size:?}"
+        );
+
+        // Hover must not oscillate: the row height and the control stay put.
+        for frame in 0..6 {
+            harness.step();
+            let reply = harness
+                .query_all_by_label("[<] reply")
+                .next()
+                .unwrap_or_else(|| panic!("the band vanished on frame {frame} at {size:?}"));
+            assert_eq!(reply.rect(), first, "the band moved on frame {frame}");
+            assert_eq!(
+                harness
+                    .query_all_by_label("Conleth")
+                    .last()
+                    .expect("newest message")
+                    .rect(),
+                anchor_rect,
+                "the message row moved on frame {frame}"
+            );
+        }
+
+        // Leaving the row hides it again.
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(1.0, 1.0)));
+        harness.step();
+        harness.step();
+        assert!(
+            harness.query_all_by_label("[<] reply").next().is_none(),
+            "the band must hide when the pointer leaves the row at {size:?}"
+        );
+
+        // Keyboard focus on the row reveals the same controls.
+        harness
+            .ctx
+            .memory_mut(|memory| memory.request_focus(row_id));
+        harness.step();
+        harness.step();
+        assert!(
+            harness.query_all_by_label("[<] reply").next().is_some(),
+            "keyboard focus must reveal the band at {size:?}"
+        );
+        harness
+            .ctx
+            .memory_mut(|memory| memory.surrender_focus(row_id));
+    }
+}
+
+#[test]
+fn the_type_scale_has_no_literal_sizes_in_the_gui_source() {
+    for (name, source) in [
+        ("ui.rs", include_str!("../src/ui.rs")),
+        ("widgets.rs", include_str!("../src/widgets.rs")),
+        ("startup_ui.rs", include_str!("../src/startup_ui.rs")),
+        ("dm_window.rs", include_str!("../src/dm_window.rs")),
+    ] {
+        for (line_no, line) in source.lines().enumerate() {
+            let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            for needle in [".size(", "FontId::monospace(", "FontId::new("] {
+                if let Some(position) = compact.find(needle) {
+                    let rest = &compact[position + needle.len()..];
+                    assert!(
+                        !rest
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_digit() || c == '.'),
+                        "{name}:{} still has a literal text size: {}",
+                        line_no + 1,
+                        line.trim()
+                    );
+                }
+            }
+        }
+        // The gate's own acceptance grep: no off-scale size survives.
+        for banned in [".size(9.0)", ".size(15.0)", ".size(18.0)", ".size(24.0)"] {
+            assert!(
+                !source.replace(' ', "").contains(banned),
+                "{name} still contains {banned}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_top_bar_reads_dms_find_then_the_field_at_280() {
+    use egui_kittest::kittest::Queryable;
+
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut harness = harness_with(populated_state(), size);
+        harness.run();
+        let dms = harness
+            .query_by_label("[dms]")
+            .expect("the direct-message entry")
+            .rect();
+        let find = harness
+            .query_by_label("find:")
+            .expect("the find label")
+            .rect();
+        let field = harness
+            .query_by_role(egui::accesskit::Role::TextInput)
+            .expect("the search field")
+            .rect();
+        assert!(
+            dms.min.x < find.min.x && find.min.x < field.min.x,
+            "the top bar order should be `[dms] find: field`, got dms {dms:?}, find {find:?}, field {field:?} at {size:?}"
+        );
         assert_eq!(
-            reply.rect(),
-            first,
-            "the reply control moved on frame {frame}"
+            field.width(),
+            ovvc_gui::metrics::SEARCH_W,
+            "the search field should be 280 wide at {size:?}"
+        );
+    }
+}
+
+#[test]
+fn the_guild_rail_badges_the_unread_communes_and_not_the_selected_one() {
+    let studio = GuildId([2; 32]);
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut state = populated_state();
+        state.apply_reply(
+            RequestTag::Guilds,
+            Ok(Reply::Guilds(vec![
+                guild(),
+                GuildMeta {
+                    id: studio,
+                    name: "studio".to_string(),
+                    founder: me().author_id(),
+                    created_at: 1_700_000_000,
+                },
+            ])),
+        );
+        state.apply_reply(
+            RequestTag::Unread(studio),
+            Ok(Reply::Unread(HashMap::from([(ChannelId([9; 16]), 2)]))),
+        );
+        let mut harness = harness_with(state, size);
+        harness.run();
+        let texts = visible_texts(&harness);
+        assert!(
+            texts.iter().any(|text| text == "[2] studio (2)"),
+            "the unselected commune should carry its unread count at {size:?}: {texts:?}"
         );
         assert!(
-            !reply.accesskit_node().is_disabled(),
-            "the reply control went inactive on frame {frame}"
+            !texts.iter().any(|text| text.contains("[1] The Guild (")),
+            "the selected commune tab must stay plain at {size:?}: {texts:?}"
         );
+    }
+}
+
+#[test]
+fn the_invite_dialog_is_centred_and_has_a_close_control() {
+    use egui_kittest::kittest::Queryable;
+
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut state = populated_state();
+        state.dialog = Dialog::Invite;
+        state.invite_code = "ovvc1-invite-code-that-is-long-enough-to-wrap".to_string();
+        let mut harness = harness_with(state, size);
+        harness.run();
+        let close = harness
+            .query_by_label("[ close ]")
+            .unwrap_or_else(|| panic!("the invite dialog has no close control at {size:?}"))
+            .rect();
+        assert!(
+            close.min.x > size[0] * 0.2,
+            "the invite dialog is still pinned to the left at {size:?}: {close:?}"
+        );
+        harness
+            .query_by_label("[ close ]")
+            .expect("close control")
+            .click();
+        harness.run();
         assert_eq!(
-            harness
-                .query_by_label("Morning all, the daemon build is green again.")
-                .expect("message body")
-                .rect(),
-            body_rect,
-            "the message body moved on frame {frame}"
+            harness.state().dialog,
+            Dialog::None,
+            "closing the invite should dismiss the dialog at {size:?}"
+        );
+    }
+}
+
+#[test]
+fn setup_collects_pronouns_and_a_bio() {
+    use egui_kittest::kittest::Queryable;
+
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut identity = harness_with(wizard_state(WizardStep::Identity), size);
+        identity.run();
+        assert!(
+            identity.query_all_by_label("pronouns").next().is_some(),
+            "step 01 is missing the pronouns row at {size:?}"
+        );
+
+        let mut profile = harness_with(wizard_state(WizardStep::Profile), size);
+        profile.run();
+        assert!(
+            profile.query_all_by_label("bio").next().is_some(),
+            "step 02 is missing the bio field at {size:?}"
         );
     }
 }
@@ -2865,7 +3067,7 @@ fn the_setup_and_settings_avatar_rows_do_not_overflow() {
             settings_state(SettingsTab::User, DetailLevel::Simple),
             "display name",
         ),
-        (wizard_state(WizardStep::Profile), "bio and links"),
+        (wizard_state(WizardStep::Profile), "bio"),
     ] {
         let mut harness = harness_with(state, [1180.0, 760.0]);
         harness.run();
@@ -2874,7 +3076,8 @@ fn the_setup_and_settings_avatar_rows_do_not_overflow() {
             .expect("the avatar tile")
             .rect();
         let next_rect = harness
-            .query_by_label(next_label)
+            .query_all_by_label(next_label)
+            .next()
             .expect("the row after the avatar")
             .rect();
         assert!(
@@ -3695,6 +3898,7 @@ fn create_thread_is_disabled_with_the_permission_reason() {
     state.identity = Some(other().author_id());
     let mut harness = harness_with(state, [1180.0, 760.0]);
     harness.run();
+    reveal_message_actions(&mut harness);
     let node = harness
         .query_by_label("Create a thread on this message")
         .expect("the create-thread control is present");
@@ -3809,6 +4013,7 @@ fn the_thread_controls_expose_button_roles_and_names() {
 
     let mut parent = harness_with(thread_parent_state(), [1180.0, 760.0]);
     parent.run();
+    reveal_message_actions(&mut parent);
     for label in [">>2", "Create a thread on this message"] {
         let node = parent
             .query_by_label(label)
@@ -3843,6 +4048,7 @@ fn create_thread_emits_the_prompt_and_a_reply_opens_the_thread() {
 
     let (mut harness, actions) = harness_collecting(thread_parent_state(), [1180.0, 760.0]);
     harness.run();
+    reveal_message_actions(&mut harness);
     harness
         .query_by_label("Create a thread on this message")
         .expect("the create-thread control is enabled for a member with CREATE_THREADS")

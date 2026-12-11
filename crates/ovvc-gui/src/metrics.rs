@@ -10,7 +10,22 @@ pub const TOP_BAR_H: f32 = 36.0;
 pub const TOP_BAR_PAD_X: i8 = 12;
 pub const TOP_BAR_PAD_Y: i8 = 6;
 pub const SEARCH_H: f32 = 28.0;
+/// The search field's width at the design width (frame `737286375:14`).
+pub const SEARCH_W: f32 = 280.0;
 pub const STATUS_H: f32 = 24.0;
+
+// Named paddings from gate 3.2.
+pub const CENTRAL_PAD_X: i8 = 16;
+pub const CENTRAL_PAD_Y: i8 = 8;
+pub const COMPOSER_PAD_X: i8 = 16;
+pub const COMPOSER_PAD_Y: i8 = 8;
+pub const FIELD_PAD_X: i8 = 8;
+pub const FIELD_PAD_Y: i8 = 4;
+
+/// The message action band. Gate 3.2 fixes its height at 18px; it is painted
+/// only on row hover or focus, and its space is always reserved so revealing
+/// it never reflows the transcript.
+pub const MESSAGE_BAND_H: f32 = 18.0;
 
 // The three columns.
 pub const SIDEBAR_W: f32 = 216.0;
@@ -43,6 +58,18 @@ pub const SETTINGS_RAIL_MAX: f32 = 360.0;
 pub const SETTINGS_ROW_GAP_HALF: f32 = 6.0;
 pub const SETTINGS_NAME_DESC_GAP: f32 = 4.0;
 pub const SETTINGS_HEADING_GAP: f32 = 8.0;
+
+// The closed type scale (gate 3.1), one token per step. Every literal size in
+// the GUI reads one of these or a role below, so the acceptance grep stays
+// empty and the scale cannot drift.
+pub const TYPE_MICRO: f32 = 10.0;
+pub const TYPE_SMALL: f32 = 11.0;
+pub const TYPE_LABEL: f32 = 12.0;
+pub const TYPE_READ: f32 = 13.0;
+pub const TYPE_BODY_READ: f32 = 14.0;
+pub const TYPE_HEADING: f32 = 16.0;
+pub const TYPE_DISPLAY: f32 = 22.0;
+pub const TYPE_DISPLAY_LARGE: f32 = 26.0;
 
 // Settings type scale.
 pub const SETTINGS_PAGE_HEADING: f32 = 22.0;
@@ -89,5 +116,31 @@ mod tests {
             "the settings rail stays in 340..=360"
         );
         assert_eq!(MEMBER_CARD_W, 176.0);
+        assert_eq!(SEARCH_W, 280.0);
+        assert_eq!(
+            (CENTRAL_PAD_X, CENTRAL_PAD_Y, COMPOSER_PAD_X, COMPOSER_PAD_Y),
+            (16, 8, 16, 8)
+        );
+        assert_eq!((FIELD_PAD_X, FIELD_PAD_Y), (8, 4));
+        assert_eq!(MESSAGE_BAND_H, 18.0);
+    }
+
+    #[test]
+    fn the_type_scale_is_the_gate_scale() {
+        let scale = [
+            TYPE_MICRO,
+            TYPE_SMALL,
+            TYPE_LABEL,
+            TYPE_READ,
+            TYPE_BODY_READ,
+            TYPE_HEADING,
+            TYPE_DISPLAY,
+            TYPE_DISPLAY_LARGE,
+        ];
+        assert_eq!(scale, [10.0, 11.0, 12.0, 13.0, 14.0, 16.0, 22.0, 26.0]);
+        assert!(!scale.contains(&9.0), "9px is banned by gate 3.1");
+        assert!(!scale.contains(&15.0), "15px is off the gate scale");
+        assert!(!scale.contains(&18.0), "18px is off the gate scale");
+        assert!(!scale.contains(&24.0), "24px is off the gate scale");
     }
 }

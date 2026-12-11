@@ -1882,6 +1882,12 @@ fn profile_edit_rejects_an_invalid_link_and_saves_a_valid_one() {
     run.click_label_or_fail("[e] edit profile");
     assert!(run.state().profile_editing);
 
+    // The dialogue is centred, so give its async rows a few frames to settle
+    // before capturing a field rect.
+    for _ in 0..4 {
+        run.step();
+    }
+
     // The links field is the second multiline input in the profile window.
     let links = run
         .text_targets()
@@ -1912,7 +1918,15 @@ fn profile_edit_rejects_an_invalid_link_and_saves_a_valid_one() {
         state_summary(run.state())
     );
 
-    // Clear the bad line and save a valid one.
+    // Clear the bad line and save a valid one. The dialogue is centred, so its
+    // geometry settles after the role rows arrive; refetch the field instead of
+    // reusing the rect captured before the first save.
+    let links = run
+        .text_targets()
+        .into_iter()
+        .filter(|target| target.role == Role::MultilineTextInput)
+        .nth(1)
+        .expect("the profile links field");
     run.click_target(&links);
     run.step();
     run.select_all_and_delete();

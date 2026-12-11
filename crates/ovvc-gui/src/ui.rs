@@ -8,14 +8,14 @@
 //! [`theme::Palette`] installed for the context.
 
 use crate::widgets::{
-    Tone, bordered_button, field_frame, focus_ring, icon_button, icon_text_button, primary_button,
-    row_divider, separator, tooltip,
+    Tone, bordered_button, bracket_button, field_frame, focus_ring, icon_button, icon_text_button,
+    primary_button, row_divider, separator, tooltip,
 };
 use egui::text::LayoutJob;
 use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
 use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelKind, ChannelView, ErrorClass, GuildId, GuildMeta,
+    AuthorId, ChannelId, ChannelKind, ChannelView, ErrorClass, EventId, GuildId, GuildMeta,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_ROLE_NAME_BYTES,
     MAX_ROLE_POSITION, MAX_ROLES_PER_GUILD, Role, RoleId, ThreadView, everyone_role_id,
 };
@@ -286,24 +286,22 @@ fn draw_top_bar(
                 // The brand keeps its `//` separator at every connection
                 // state. It is identity, not daemon state, so it no longer
                 // appears and disappears with the socket.
-                ui.label(RichText::new("ovvc").size(16.0).strong().color(t.accent));
-                ui.label(RichText::new("//").size(11.0).color(t.faint));
+                ui.label(
+                    RichText::new("ovvc")
+                        .size(m::TYPE_HEADING)
+                        .strong()
+                        .color(t.accent),
+                );
+                ui.label(RichText::new("//").size(m::TYPE_SMALL).color(t.faint));
                 ui.add_space(6.0);
 
                 // `[members]` and `[config]` have moved into the member rail:
                 // `[M]` in its header and `[T]` in the current-user card.
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("[dms]").size(11.0).color(t.muted))
-                                .frame(false),
-                        )
-                        .on_hover_text("Open direct messages")
-                        .clicked()
-                    {
-                        actions.push(Action::OpenDmWindow);
-                    }
-                    let search_width = (ui.available_width() - 10.0).clamp(60.0, 160.0);
+                    // The design order reads `[dms] find: field` left to right.
+                    // A right-to-left layout adds the rightmost widget first, so
+                    // the field, then the label, then `[dms]`.
+                    let search_width = ui.available_width().min(m::SEARCH_W);
                     let response = ui.add_sized(
                         [search_width, m::SEARCH_H],
                         egui::TextEdit::singleline(&mut state.search_query)
@@ -320,7 +318,19 @@ fn draw_top_bar(
                             query: state.search_query.trim().to_string(),
                         });
                     }
-                    ui.label(RichText::new("find:").size(12.0).color(t.muted));
+                    ui.label(RichText::new("find:").size(m::TYPE_LABEL).color(t.muted));
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("[dms]").size(m::TYPE_SMALL).color(t.muted),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Open direct messages")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenDmWindow);
+                    }
                 });
             });
         });
@@ -379,8 +389,13 @@ fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(kind).size(11.0).strong().color(colour));
-                ui.label(RichText::new(text).size(11.0).color(t.text));
+                ui.label(
+                    RichText::new(kind)
+                        .size(m::TYPE_SMALL)
+                        .strong()
+                        .color(colour),
+                );
+                ui.label(RichText::new(text).size(m::TYPE_SMALL).color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_text_button(ui, "x", "dismiss", "Dismiss this notice", t).clicked() {
                         if state.error.is_some() {
@@ -471,7 +486,7 @@ fn guild_tab(
     } else {
         t.text
     };
-    let mut button = egui::Button::new(RichText::new(label).size(13.0).color(color));
+    let mut button = egui::Button::new(RichText::new(label).size(m::TYPE_READ).color(color));
     let amount = ui.ctx().animate_bool_with_time(
         egui::Id::unique(("guild_tab", guild.id)),
         selected,
@@ -486,14 +501,13 @@ fn guild_tab(
 }
 
 fn guild_unread(state: &AppState, guild_id: GuildId) -> usize {
-    if state.selected_guild != Some(guild_id) {
+    // The design badges the communes you are *not* reading; the selected tab
+    // stays plain. The count comes from the guild total, because the channel
+    // map only exists for the selected commune.
+    if state.selected_guild == Some(guild_id) {
         return 0;
     }
-    state
-        .channels
-        .iter()
-        .map(|channel| state.unread_for(channel.id))
-        .sum()
+    state.unread_by_guild.get(&guild_id).copied().unwrap_or(0)
 }
 
 fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
@@ -513,7 +527,7 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                 let facts = connection_facts(state);
                 ui.label(
                     RichText::new(facts.net_label())
-                        .size(11.0)
+                        .size(m::TYPE_SMALL)
                         .color(if facts.online { t.green } else { t.red }),
                 );
                 // `connect_requested` stays set until a listen address arrives,
@@ -524,43 +538,55 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
                 }
                 if !state.connected || state.daemon_error.is_some() {
                     separator(ui, t);
-                    ui.label(RichText::new("! daemon").size(11.0).color(t.red));
+                    ui.label(RichText::new("! daemon").size(m::TYPE_SMALL).color(t.red));
                 }
                 if facts.online {
                     separator(ui, t);
-                    ui.label(RichText::new(facts.peer_label()).size(11.0).color(t.muted));
+                    ui.label(
+                        RichText::new(facts.peer_label())
+                            .size(m::TYPE_SMALL)
+                            .color(t.muted),
+                    );
                 }
                 separator(ui, t);
                 if let Some(dm) = state.selected_dm() {
                     ui.label(
                         RichText::new(format!("dm:{}", state.dm_name(dm)))
-                            .size(11.0)
+                            .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
                 } else if let Some(guild) = state.selected_guild_meta() {
                     ui.label(
                         RichText::new(format!("commune:{}", guild.name))
-                            .size(11.0)
+                            .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
                 } else {
-                    ui.label(RichText::new("commune:-").size(11.0).color(t.faint));
+                    ui.label(
+                        RichText::new("commune:-")
+                            .size(m::TYPE_SMALL)
+                            .color(t.faint),
+                    );
                 }
                 separator(ui, t);
                 if let Some(channel) = state.selected_channel_meta() {
                     ui.label(
                         RichText::new(format!("{}{}", channel.kind.glyph(), channel.name))
-                            .size(11.0)
+                            .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
                 } else {
-                    ui.label(RichText::new("channel:-").size(11.0).color(t.faint));
+                    ui.label(
+                        RichText::new("channel:-")
+                            .size(m::TYPE_SMALL)
+                            .color(t.faint),
+                    );
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if let Some(identity) = state.identity {
                         ui.label(
                             RichText::new(format!("@{}", state.display_name(identity)))
-                                .size(11.0)
+                                .size(m::TYPE_SMALL)
                                 .color(t.muted),
                         );
                     }
@@ -617,7 +643,11 @@ fn draw_channel_sidebar(
                 .max_height((ui.available_height() - 96.0).max(80.0))
                 .show(ui, |ui| {
                     if channels.is_empty() {
-                        ui.label(RichText::new("-- no channels --").size(12.0).color(t.faint));
+                        ui.label(
+                            RichText::new("-- no channels --")
+                                .size(m::TYPE_LABEL)
+                                .color(t.faint),
+                        );
                     }
                     // A thread is reached through its parent message or the
                     // thread list, never as a top-level sidebar channel.
@@ -653,7 +683,11 @@ fn draw_channel_sidebar(
                             }
                         }
                         if !any {
-                            ui.label(RichText::new("-- empty --").size(11.0).color(t.faint));
+                            ui.label(
+                                RichText::new("-- empty --")
+                                    .size(m::TYPE_SMALL)
+                                    .color(t.faint),
+                            );
                         }
                     }
                     if state.selected_guild.is_some() && !direct {
@@ -730,7 +764,7 @@ fn channel_row(
         rect.left_center() + egui::vec2(padding, 0.0),
         Align2::LEFT_CENTER,
         format!("{} {}{suffix}", channel.kind.glyph(), channel.name),
-        FontId::monospace(13.0),
+        FontId::monospace(m::TYPE_READ),
         color,
     );
     if unread > 0 {
@@ -738,7 +772,7 @@ fn channel_row(
             rect.right_center() - egui::vec2(padding, 0.0),
             Align2::RIGHT_CENTER,
             format!("[{unread}]"),
-            FontId::monospace(11.0),
+            FontId::monospace(m::TYPE_SMALL),
             if selected { t.select_fg } else { t.yellow },
         );
     }
@@ -778,7 +812,7 @@ fn presence_menu(
     let label = format!("{glyph} {}", Presence::from(current).name());
     ui.menu_button(
         RichText::new(label)
-            .size(11.0)
+            .size(m::TYPE_SMALL)
             .color(t.presence_color(current)),
         |ui| {
             for status in [
@@ -844,8 +878,10 @@ fn draw_member_panel(
                 if !narrow
                     && ui
                         .add(
-                            egui::Button::new(RichText::new("[M]").size(11.0).color(t.muted))
-                                .frame(false),
+                            egui::Button::new(
+                                RichText::new("[M]").size(m::TYPE_SMALL).color(t.muted),
+                            )
+                            .frame(false),
                         )
                         .on_hover_text("open the member panel")
                         .clicked()
@@ -854,7 +890,7 @@ fn draw_member_panel(
                 }
                 ui.label(
                     RichText::new(format!("m\n{}", state.members.len()))
-                        .size(10.0)
+                        .size(m::TYPE_MICRO)
                         .color(t.faint),
                 );
                 return;
@@ -870,7 +906,7 @@ fn draw_member_panel(
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("[M]").size(11.0).color(t.muted))
+                        egui::Button::new(RichText::new("[M]").size(m::TYPE_SMALL).color(t.muted))
                             .frame(false),
                     )
                     .on_hover_text("collapse the member panel")
@@ -893,7 +929,11 @@ fn draw_member_panel(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = preferences::row_gap(ui.ctx());
                     if state.members.is_empty() {
-                        ui.label(RichText::new("-- no members --").size(11.0).color(t.faint));
+                        ui.label(
+                            RichText::new("-- no members --")
+                                .size(m::TYPE_SMALL)
+                                .color(t.faint),
+                        );
                     }
                     let members = state.members.clone();
                     let guild_id = state.selected_guild;
@@ -922,12 +962,12 @@ fn draw_member_panel(
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(
                                     RichText::new(Presence::from(status).glyph())
-                                        .size(12.0)
+                                        .size(m::TYPE_LABEL)
                                         .color(t.presence_color(status)),
                                 );
                                 let name = ui.add(
                                     egui::Button::new(
-                                        RichText::new(name).size(12.0).color(role_tint),
+                                        RichText::new(name).size(m::TYPE_LABEL).color(role_tint),
                                     )
                                     .frame(false),
                                 );
@@ -1028,11 +1068,15 @@ fn current_user_card(
         .identity
         .map(|author| state.display_name(author))
         .unwrap_or_else(|| "offline".to_string());
-    text_ui.label(RichText::new(name).size(12.0).color(t.bright));
+    text_ui.label(RichText::new(name).size(m::TYPE_LABEL).color(t.bright));
     if state.connect_requested.is_some() {
         text_ui.horizontal(|ui| {
             crate::loading::spinner(ui);
-            ui.label(RichText::new("connecting").size(10.0).color(t.muted));
+            ui.label(
+                RichText::new("connecting")
+                    .size(m::TYPE_MICRO)
+                    .color(t.muted),
+            );
         });
     } else if state.connected {
         presence_menu(&mut text_ui, state, actions, t);
@@ -1043,7 +1087,7 @@ fn current_user_card(
                 Presence::from(PresenceStatus::Offline).glyph(),
                 Presence::from(PresenceStatus::Offline).name()
             ))
-            .size(10.0)
+            .size(m::TYPE_MICRO)
             .color(t.red),
         );
     }
@@ -1058,7 +1102,10 @@ fn current_user_card(
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
     if theme_ui
-        .add(egui::Button::new(RichText::new("[T]").size(10.0).color(t.accent)).frame(false))
+        .add(
+            egui::Button::new(RichText::new("[T]").size(m::TYPE_SMALL).color(t.accent))
+                .frame(false),
+        )
         .on_hover_text("open theme settings")
         .on_hover_text("open theme settings")
         .clicked()
@@ -1080,12 +1127,12 @@ fn expert_connection_block(ui: &mut egui::Ui, state: &AppState, t: &theme::Palet
     let facts = connection_facts(state);
     ui.label(
         RichText::new(format!("trust signed · {}", facts.epoch_label()))
-            .size(10.0)
+            .size(m::TYPE_MICRO)
             .color(t.muted),
     );
     ui.label(
         RichText::new(format!("transport {}", facts.transport))
-            .size(10.0)
+            .size(m::TYPE_MICRO)
             .color(t.muted),
     );
     if let Some(connection) = &state.connection
@@ -1096,7 +1143,7 @@ fn expert_connection_block(ui: &mut egui::Ui, state: &AppState, t: &theme::Palet
                 "nat {} · {} ({} samples)",
                 nat.mapping, nat.allocation, nat.observations
             ))
-            .size(10.0)
+            .size(m::TYPE_MICRO)
             .color(t.muted),
         );
     }
@@ -1108,7 +1155,7 @@ fn section_header(ui: &mut egui::Ui, title: &str, t: &theme::Palette) {
         ui.spacing_mut().item_spacing.x = 5.0;
         ui.label(
             RichText::new(title.to_lowercase())
-                .size(11.0)
+                .size(m::TYPE_SMALL)
                 .color(t.muted),
         );
         let (rect, _) =
@@ -1133,7 +1180,7 @@ fn draw_central(
             egui::Frame::new()
                 .fill(t.chat)
                 .stroke(Stroke::new(1.0, t.border))
-                .inner_margin(egui::Margin::symmetric(12, 6)),
+                .inner_margin(egui::Margin::symmetric(m::CENTRAL_PAD_X, m::CENTRAL_PAD_Y)),
         )
         .show(ui, |ui| {
             let Some(guild_id) = state.selected_guild else {
@@ -1452,17 +1499,17 @@ fn onboarding(
 ) {
     ui.add_space(40.0);
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new("ovvc").size(26.0).strong().color(t.accent));
+        ui.label(RichText::new("ovvc").size(m::TYPE_DISPLAY_LARGE).strong().color(t.accent));
         ui.label(
             RichText::new("a terminal for peers")
-                .size(12.0)
+                .size(m::TYPE_LABEL)
                 .color(t.faint),
         );
         ui.add_space(16.0);
         if !state.connected {
             ui.label(
                 RichText::new("starting the local service...")
-                    .size(14.0)
+                    .size(m::TYPE_BODY_READ)
                     .color(t.bright),
             );
             ui.add_space(4.0);
@@ -1470,25 +1517,25 @@ fn onboarding(
                 RichText::new(
                     "ovvc starts it for you. if this message stays, close the window and open ovvc again.",
                 )
-                .size(12.0)
+                .size(m::TYPE_LABEL)
                 .color(t.muted),
             );
             if let Some(error) = &state.daemon_error {
                 ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(error).color(t.red).size(11.0)).wrap());
+                ui.add(egui::Label::new(RichText::new(error).color(t.red).size(m::TYPE_SMALL)).wrap());
             }
             ui.add_space(10.0);
             if icon_text_button(ui, "r", "retry", "Ask the daemon again", t).clicked() {
                 actions.push(Action::Refresh);
             }
         } else if state.guilds.is_empty() {
-            ui.label(RichText::new("welcome to ovvc").size(14.0).color(t.bright));
+            ui.label(RichText::new("welcome to ovvc").size(m::TYPE_BODY_READ).color(t.bright));
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
                     "your identity is already on this machine. start a commune of your own, or join a friend who sent you an invite.",
                 )
-                .size(12.0)
+                .size(m::TYPE_LABEL)
                 .color(t.muted),
             );
             ui.add_space(10.0);
@@ -1505,7 +1552,7 @@ fn onboarding(
         } else if state.selected_dm().is_some() {
             ui.label(
                 RichText::new("direct message has no channel yet")
-                    .size(14.0)
+                    .size(m::TYPE_BODY_READ)
                     .color(t.yellow),
             );
             ui.add_space(4.0);
@@ -1513,7 +1560,7 @@ fn onboarding(
                 RichText::new(
                     "the daemon may still be creating it; retry, or pick another commune",
                 )
-                .size(12.0)
+                .size(m::TYPE_LABEL)
                 .color(t.muted),
             );
             ui.add_space(10.0);
@@ -1521,7 +1568,7 @@ fn onboarding(
                 actions.push(Action::Refresh);
             }
         } else {
-            ui.label(RichText::new("pick a commune").size(14.0).color(t.bright));
+            ui.label(RichText::new("pick a commune").size(m::TYPE_BODY_READ).color(t.bright));
         }
     });
 }
@@ -1623,7 +1670,7 @@ fn draw_voice_panel(
         }
         ui.label(
             RichText::new(format!("#{channel_name}"))
-                .size(11.0)
+                .size(m::TYPE_SMALL)
                 .color(t.faint),
         );
     });
@@ -1660,13 +1707,13 @@ fn draw_voice_panel(
             RichText::new(
                 "not in this call; the flags above are remembered and published when you join",
             )
-            .size(10.0)
+            .size(m::TYPE_MICRO)
             .color(t.faint),
         );
     } else if push_to_talk {
         ui.label(
             RichText::new("push-to-talk is on: hold F8 to transmit")
-                .size(10.0)
+                .size(m::TYPE_MICRO)
                 .color(t.faint),
         );
     }
@@ -1698,7 +1745,7 @@ fn draw_voice_panel(
     // The topology note explains the shape; it never restates live counters.
     ui.label(
         RichText::new("1:1 direct · 3+ star hub + backup · mesh above six")
-            .size(10.0)
+            .size(m::TYPE_MICRO)
             .color(t.faint),
     );
 
@@ -1715,7 +1762,7 @@ fn draw_voice_panel(
                         "{capacity} {} [hub] {hub} [master] {master} [backup] {backup}",
                         voice_topology(&snapshot.topology)
                     ))
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.muted),
                 );
                 ui.label(
@@ -1723,7 +1770,7 @@ fn draw_voice_panel(
                         &snapshot.topology,
                         snapshot.hub_policy,
                     ))
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.muted),
                 );
                 ui.label(
@@ -1739,12 +1786,12 @@ fn draw_voice_panel(
                             .map(|profile| profile.name())
                             .unwrap_or("none")
                     ))
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.muted),
                 );
                 let link = voice_link_line(audio);
                 let color = transport_colour(audio, t);
-                ui.label(RichText::new(link).size(10.0).color(color));
+                ui.label(RichText::new(link).size(m::TYPE_MICRO).color(color));
                 let e2ee = voice_e2ee_line(audio);
                 let e2ee_color = if audio.e2ee && audio.epoch > 0 {
                     t.green
@@ -1757,7 +1804,7 @@ fn draw_voice_panel(
                     } else {
                         e2ee
                     })
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(e2ee_color),
                 );
                 let (keys, keys_colour) = if audio.key_confirmed {
@@ -1771,14 +1818,14 @@ fn draw_voice_panel(
                         t.yellow,
                     )
                 };
-                ui.label(RichText::new(keys).size(10.0).color(keys_colour));
+                ui.label(RichText::new(keys).size(m::TYPE_MICRO).color(keys_colour));
             } else {
                 // Simple and advanced keep the call readable without raw
                 // transport internals: the link line is the one transport
                 // datum they show, and the compact E2EE state stays visible.
                 let link = voice_link_line(audio);
                 let color = transport_colour(audio, t);
-                ui.label(RichText::new(link).size(10.0).color(color));
+                ui.label(RichText::new(link).size(m::TYPE_MICRO).color(color));
                 let active = audio.e2ee && audio.epoch > 0;
                 ui.label(
                     RichText::new(if active {
@@ -1786,21 +1833,21 @@ fn draw_voice_panel(
                     } else {
                         voice_e2ee_line(audio)
                     })
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(if active { t.green } else { t.red }),
                 );
             }
             // A missing media key or dropped frames is essential state at every
             // level, not an expert detail.
             if let Some(error) = voice_e2ee_error(audio) {
-                ui.label(RichText::new(error).size(10.0).color(t.red));
+                ui.label(RichText::new(error).size(m::TYPE_MICRO).color(t.red));
             }
         } else if visible(DetailItem::Roles, state.detail_level) {
             ui.add_space(3.0);
             section_header(ui, "connection", t);
             ui.label(
                 RichText::new("audio: waiting for the daemon's audio service")
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.faint),
             );
         }
@@ -1810,7 +1857,7 @@ fn draw_voice_panel(
         if let Some(error) = &state.voice.error {
             ui.label(
                 RichText::new(format!("! media: {error}"))
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.red),
             );
         }
@@ -1857,7 +1904,7 @@ fn voice_flag_button(
     };
     let text = format!("[{icon}] {label}: {}", if on { "on" } else { "off" });
     let response = ui.add(
-        egui::Button::new(RichText::new(text).size(11.0).color(if on {
+        egui::Button::new(RichText::new(text).size(m::TYPE_SMALL).color(if on {
             t.bright
         } else {
             t.muted
@@ -1922,7 +1969,7 @@ pub(crate) fn draw_call_stage(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("[sharing] {}", state.display_name(sharer.author)))
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.cyan),
             );
         });
@@ -1969,7 +2016,7 @@ pub(crate) fn draw_call_stage(
                                 let initial = name.chars().next().unwrap_or('?');
                                 ui.label(
                                     RichText::new(initial.to_string())
-                                        .size(24.0)
+                                        .size(m::TYPE_DISPLAY)
                                         .strong()
                                         .color(t.accent),
                                 );
@@ -1990,7 +2037,7 @@ pub(crate) fn draw_call_stage(
                 });
                 ui.label(
                     RichText::new(format!("{name} {marks}"))
-                        .size(10.0)
+                        .size(m::TYPE_MICRO)
                         .color(t.muted),
                 );
             }
@@ -2014,7 +2061,7 @@ pub(crate) fn draw_call_stage(
         .join("  ");
     ui.label(
         RichText::new(format!("participants  {strip}"))
-            .size(10.0)
+            .size(m::TYPE_MICRO)
             .color(t.muted),
     );
 }
@@ -2137,7 +2184,7 @@ fn draw_channel_header(
             // name the peer instead of framing it as a normal commune.
             ui.label(
                 RichText::new(format!("dm:{name}"))
-                    .size(14.0)
+                    .size(m::TYPE_BODY_READ)
                     .strong()
                     .color(t.bright),
             );
@@ -2145,7 +2192,11 @@ fn draw_channel_header(
         if let Some(channel) = channel {
             ui.label(
                 RichText::new(format!("{} {}", channel.kind.glyph(), channel.name))
-                    .size(if direct.is_some() { t.small } else { 14.0 })
+                    .size(if direct.is_some() {
+                        t.small
+                    } else {
+                        m::TYPE_BODY_READ
+                    })
                     .strong()
                     .color(if direct.is_some() { t.muted } else { t.bright }),
             );
@@ -2159,13 +2210,17 @@ fn draw_channel_header(
             {
                 ui.label(
                     RichText::new(format!("[{} unread]", state.unread_for(channel_id)))
-                        .size(11.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.yellow),
                 );
             }
             if let Some(channel_id) = state.selected_channel
                 && ui
-                    .button(RichText::new("[=] channel").size(11.0).color(t.muted))
+                    .button(
+                        RichText::new("[=] channel")
+                            .size(m::TYPE_SMALL)
+                            .color(t.muted),
+                    )
                     .on_hover_text("rename, move or mute this channel")
                     .clicked()
             {
@@ -2195,7 +2250,7 @@ fn draw_thread_header(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("> {}", thread.channel.name))
-                    .size(14.0)
+                    .size(m::TYPE_BODY_READ)
                     .strong()
                     .color(t.bright),
             );
@@ -2223,7 +2278,7 @@ fn draw_thread_header(
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(
                 RichText::new(format!("in #{parent}"))
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
             let origin = match context {
@@ -2242,7 +2297,7 @@ fn draw_thread_header(
                 },
                 None => format!("· message {}", short_id(&thread.parent_message.to_string())),
             };
-            ui.label(RichText::new(origin).size(11.0).color(t.muted));
+            ui.label(RichText::new(origin).size(m::TYPE_SMALL).color(t.muted));
         });
     });
 }
@@ -2306,7 +2361,7 @@ fn search_hit_row(
         .horizontal(|ui| {
             ui.set_min_height(row_height);
             ui.add(
-                egui::Button::new(RichText::new(&text).size(12.0).color(t.text))
+                egui::Button::new(RichText::new(&text).size(m::TYPE_LABEL).color(t.text))
                     .frame(false)
                     .wrap(),
             )
@@ -2346,6 +2401,31 @@ pub(crate) fn message_row(
         .identity
         .is_some_and(|me| message.mentions.contains(&me));
 
+    // The row is a focus target before any of its content or controls, so Tab
+    // reaches it in visual order and its children keep click priority. Its
+    // rect comes from the previous frame, which is stable because the band's
+    // space is always reserved.
+    let row_top = ui.cursor().top();
+    let row_left = ui.cursor().left();
+    let previous_row = ui.ctx().data(|data| {
+        data.get_temp::<egui::Rect>(message_row_rect_id(message.event_id))
+            .unwrap_or(egui::Rect::NOTHING)
+    });
+    // Never register an inverted rect: `Rect::NOTHING` turns the interaction
+    // rect into an infinite one and poisons the scroll area's content size.
+    // Before the first row rect exists, a zero-size target at the cursor is
+    // enough to keep the id in the focus order for one frame.
+    let interaction_rect = if previous_row.is_positive() {
+        previous_row
+    } else {
+        egui::Rect::from_min_size(egui::pos2(row_left, row_top), egui::Vec2::ZERO)
+    };
+    let row_response = ui.interact(
+        interaction_rect,
+        message_row_focus_id(message.event_id),
+        Sense::click(),
+    );
+
     let response = ui
         .scope(|ui| {
             ui.horizontal_top(|ui| {
@@ -2367,8 +2447,13 @@ pub(crate) fn message_row(
                         ui.set_width(width);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(RichText::new(name).size(t.body).strong().color(color))
-                                .on_hover_text(format!("identity {}", message.author));
+                            ui.label(
+                                RichText::new(name)
+                                    .size(m::TYPE_BODY_READ)
+                                    .extra_letter_spacing(0.3)
+                                    .color(color),
+                            )
+                            .on_hover_text(format!("identity {}", message.author));
                             if message.edited {
                                 ui.label(RichText::new("[edited]").size(t.small).color(t.faint));
                             }
@@ -2378,7 +2463,7 @@ pub(crate) fn message_row(
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format_time(message.timestamp))
-                                        .size(t.small)
+                                        .size(m::TYPE_MICRO)
                                         .color(t.muted),
                                 );
                             });
@@ -2411,10 +2496,21 @@ pub(crate) fn message_row(
                         if !state.dm.open || channel_id != state.dm.channel {
                             thread_marker(ui, state, guild_id, message, actions, t);
                         }
-                        // The reply band is always in the layout, visible or
-                        // not, so the hover state can never change the row
+                        // The band's space is always in the layout, visible or
+                        // not, so hover or focus can never change the row
                         // height or move the message body.
-                        message_control_band(ui, state, guild_id, channel_id, message, actions, t);
+                        message_control_band(
+                            ui,
+                            state,
+                            guild_id,
+                            channel_id,
+                            message,
+                            actions,
+                            t,
+                            previous_row,
+                            row_top,
+                            row_left,
+                        );
                         if !message.attachments.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
@@ -2520,7 +2616,13 @@ pub(crate) fn message_row(
         })
         .response;
 
-    response.context_menu(|ui| {
+    // Remember the full row, including attachments and reactions drawn after
+    // the band, so the next frame's hover region is the whole message.
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(message_row_rect_id(message.event_id), response.rect);
+    });
+
+    row_response.context_menu(|ui| {
         if ui.button("[<] reply").clicked() {
             actions.push(Action::Reply {
                 event_id: message.event_id,
@@ -2563,7 +2665,38 @@ pub(crate) fn message_row(
             }
         }
     });
-    response
+    // The row response is the focus target; the band's own response only says
+    // whether something inside it was clicked.
+    row_response
+}
+
+/// The id that makes one transcript row a keyboard focus target.
+///
+/// Tab reaches it after the previous row, focus reveals its action band, and
+/// Shift+F10 opens the same menu as a right click.
+pub fn message_row_focus_id(event_id: EventId) -> egui::Id {
+    egui::Id::unique(("message_row", event_id))
+}
+
+fn message_row_rect_id(event_id: EventId) -> egui::Id {
+    egui::Id::unique(("message_row_rect", event_id))
+}
+
+fn message_band_ids_id(event_id: EventId) -> egui::Id {
+    egui::Id::unique(("message_band_ids", event_id))
+}
+
+/// True while one of the band's controls still holds keyboard focus, so Tab
+/// travel into the band does not hide the control that was just focused.
+fn band_holds_focus(ctx: &egui::Context, event_id: EventId) -> bool {
+    let ids = ctx.data(|data| data.get_temp::<Vec<egui::Id>>(message_band_ids_id(event_id)));
+    ids.is_some_and(|ids| {
+        ctx.memory(|memory| {
+            memory
+                .focused()
+                .is_some_and(|focused| ids.contains(&focused))
+        })
+    })
 }
 
 /// A small square `>>N` marker on a message that already has a thread.
@@ -2591,7 +2724,7 @@ fn thread_marker(
         return;
     }
     let text = format!(">>{count}");
-    let font = FontId::monospace(10.0);
+    let font = FontId::monospace(m::TYPE_MICRO);
     let galley = ui
         .painter()
         .layout_no_wrap(text.clone(), font, Color32::PLACEHOLDER);
@@ -2630,12 +2763,13 @@ fn thread_marker(
     }
 }
 
-/// The fixed 18 px message control band.
+/// The 18 px message control band, revealed by row hover or keyboard focus.
 ///
-/// The band is allocated on every frame, so a pointer entering or leaving it
-/// changes its fill and never its height. Reply, react and more share one
-/// micro-text row; the menu buttons use a flat `Button` so no submenu arrow
-/// changes the band's geometry.
+/// The strip is allocated on every frame so revealing it never reflows the
+/// transcript, but at rest it paints nothing and creates no controls. It is a
+/// `hover` fill only — no border — as the approved focused-row frame shows.
+/// Reply, react and more share one micro-text row; the menu buttons use a flat
+/// `Button` so no submenu arrow changes the band's geometry.
 fn message_control_band(
     ui: &mut egui::Ui,
     state: &AppState,
@@ -2644,20 +2778,35 @@ fn message_control_band(
     message: &MessageView,
     actions: &mut Vec<Action>,
     t: &theme::Palette,
+    previous_row: egui::Rect,
+    row_top: f32,
+    row_left: f32,
 ) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::hover());
-    let hovered = ui.ctx().rect_contains_pointer(ui.layer_id(), rect);
-    let painter = ui.painter();
-    if hovered {
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, t.hover);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, m::MESSAGE_BAND_H), Sense::hover());
+    // The previous frame's rect covers the whole message, including the
+    // attachments and reactions drawn after this band.
+    let row_rect = if previous_row.is_positive() {
+        previous_row
+    } else {
+        egui::Rect::from_min_max(
+            egui::pos2(row_left, row_top),
+            egui::pos2(rect.right(), rect.bottom()),
+        )
+    };
+    let row_id = message_row_focus_id(message.event_id);
+    let hovered = ui.ctx().rect_contains_pointer(ui.layer_id(), row_rect);
+    let focused = ui.memory(|memory| memory.has_focus(row_id));
+    if !(hovered || focused || band_holds_focus(ui.ctx(), message.event_id)) {
+        return;
     }
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::ZERO,
-        Stroke::new(1.0, t.border),
-        egui::StrokeKind::Inside,
-    );
+    if focused && ui.input(|input| input.key_pressed(egui::Key::F10) && input.modifiers.shift) {
+        // The gate's Shift+F10 path opens the row's menu without a pointer.
+        egui::Popup::open_id(ui.ctx(), row_id.with("popup"));
+    }
+
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::ZERO, t.hover);
 
     let inner = rect.shrink2(egui::vec2(6.0, 0.0));
     let mut band = ui.new_child(
@@ -2666,13 +2815,16 @@ fn message_control_band(
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
     band.spacing_mut().item_spacing.x = 8.0;
+    let mut control_ids = Vec::new();
 
-    if !message.deleted
-        && icon_text_button(&mut band, "<", "reply", "Reply to this message", t).clicked()
-    {
-        actions.push(Action::Reply {
-            event_id: message.event_id,
-        });
+    if !message.deleted {
+        let reply = icon_text_button(&mut band, "<", "reply", "Reply to this message", t);
+        control_ids.push(reply.id);
+        if reply.clicked() {
+            actions.push(Action::Reply {
+                event_id: message.event_id,
+            });
+        }
     }
 
     if !message.deleted
@@ -2692,6 +2844,7 @@ fn message_control_band(
             &reason,
             t,
         );
+        control_ids.push(response.id);
         if response.clicked() {
             actions.push(Action::BeginCreateThread {
                 guild_id,
@@ -2702,8 +2855,12 @@ fn message_control_band(
     }
 
     if !message.deleted {
-        let react =
-            egui::Button::new(RichText::new("[+] react").size(10.0).color(t.muted)).frame(false);
+        let react = egui::Button::new(
+            RichText::new("[+] react")
+                .size(m::TYPE_SMALL)
+                .color(t.muted),
+        )
+        .frame(false);
         let (response, _) =
             egui::containers::menu::MenuButton::from_button(react).ui(&mut band, |ui| {
                 for (emoji, label) in [
@@ -2726,10 +2883,12 @@ fn message_control_band(
                     }
                 }
             });
+        control_ids.push(response.id);
         tooltip(response, "Add a reaction", t);
     }
 
-    let more = egui::Button::new(RichText::new("[=] more").size(10.0).color(t.muted)).frame(false);
+    let more = egui::Button::new(RichText::new("[=] more").size(m::TYPE_SMALL).color(t.muted))
+        .frame(false);
     let (response, _) = egui::containers::menu::MenuButton::from_button(more).ui(&mut band, |ui| {
         if !message.deleted && ui.button("[<] reply").clicked() {
             actions.push(Action::Reply {
@@ -2763,7 +2922,14 @@ fn message_control_band(
             ui.close();
         }
     });
+    control_ids.push(response.id);
     tooltip(response, "More actions for this message", t);
+
+    // Remember this frame's controls so a control that still holds keyboard
+    // focus keeps the band visible after the row loses focus.
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(message_band_ids_id(message.event_id), control_ids);
+    });
 }
 
 /// A small deterministic identicon. The pattern is mirrored left to right so
@@ -2944,7 +3110,7 @@ fn draw_composer(
             egui::Frame::new()
                 .fill(t.bg)
                 .stroke(Stroke::new(1.0, t.border))
-                .inner_margin(egui::Margin::symmetric(12, 6)),
+                .inner_margin(egui::Margin::symmetric(m::COMPOSER_PAD_X, m::COMPOSER_PAD_Y)),
         )
         .show(ui, |ui| {
             let now = now_ms();
@@ -2965,7 +3131,7 @@ fn draw_composer(
                 let pulse = motion::pulse(ui.ctx());
                 ui.label(
                     RichText::new(text)
-                        .size(11.0)
+                        .size(m::TYPE_SMALL)
                         .color(motion::blend(t.faint, t.muted, pulse)),
                 );
             }
@@ -2978,7 +3144,7 @@ fn draw_composer(
                             state.display_name(author),
                             elide(&markdown::plain(&body), 70)
                         ))
-                        .size(11.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.muted),
                     );
                     if icon_button(ui, "x", "Cancel the reply", t).clicked() {
@@ -2990,7 +3156,7 @@ fn draw_composer(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("| edit: {}", elide(&body, 70)))
-                            .size(11.0)
+                            .size(m::TYPE_SMALL)
                             .color(t.yellow),
                     );
                     if icon_button(ui, "x", "Cancel the edit", t).clicked() {
@@ -3011,7 +3177,7 @@ fn draw_composer(
                             "-- sending {files} attachment{} --",
                             if files == 1 { "" } else { "s" }
                         ))
-                        .size(11.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.muted),
                     );
                 });
@@ -3028,7 +3194,7 @@ fn draw_composer(
                     for (index, (name, size)) in staged.into_iter().enumerate() {
                         ui.label(
                             RichText::new(format!("[file: {name}  {}]", file_size(size)))
-                                .size(11.0)
+                                .size(m::TYPE_SMALL)
                                 .color(t.cyan),
                         );
                         if icon_button(ui, "x", "Remove this file", t).clicked() {
@@ -3053,7 +3219,7 @@ fn draw_composer(
             });
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new(">").size(15.0).strong().color(t.accent));
+                ui.label(RichText::new(">").size(m::TYPE_HEADING).strong().color(t.accent));
                 let width = (ui.available_width() - 76.0).max(120.0);
                 let response = ui.add_sized(
                     [width, 42.0],
@@ -3098,8 +3264,8 @@ fn draw_composer(
             });
             ui.label(
                 RichText::new("enter: send   shift+enter: newline")
-                    .size(10.0)
-                    .color(t.faint),
+                    .size(m::TYPE_SMALL)
+                    .color(t.muted),
             );
         });
 }
@@ -3206,6 +3372,9 @@ fn draw_dialogs(
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
+        // The dialog is centred in the window rather than pinned to the
+        // top-left of the viewport.
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .default_width(match state.dialog {
             Dialog::Profile => 460.0,
             _ => 420.0,
@@ -3213,7 +3382,7 @@ fn draw_dialogs(
         .show(ctx, |ui| {
             match state.dialog {
                 Dialog::CreateGuild => {
-                    ui.label(RichText::new("commune name").size(12.0).color(t.muted));
+                    ui.label(RichText::new("commune name").size(m::TYPE_LABEL).color(t.muted));
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut state.dialog_input).frame(field_frame(t)),
                     );
@@ -3228,7 +3397,7 @@ fn draw_dialogs(
                     }
                 }
                 Dialog::CreateChannel => {
-                    ui.label(RichText::new("channel name").size(12.0).color(t.muted));
+                    ui.label(RichText::new("channel name").size(m::TYPE_LABEL).color(t.muted));
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut state.dialog_input).frame(field_frame(t)),
                     );
@@ -3255,7 +3424,7 @@ fn draw_dialogs(
                     }
                 }
                 Dialog::CreateCategory => {
-                    ui.label(RichText::new("category name").size(12.0).color(t.muted));
+                    ui.label(RichText::new("category name").size(m::TYPE_LABEL).color(t.muted));
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut state.dialog_input).frame(field_frame(t)),
                     );
@@ -3275,7 +3444,7 @@ fn draw_dialogs(
                     let Some((parent_channel, parent_message)) = state.thread_parent else {
                         ui.label(
                             RichText::new("no message is selected for a thread")
-                                .size(11.0)
+                                .size(m::TYPE_SMALL)
                                 .color(t.muted),
                         );
                         return;
@@ -3286,11 +3455,11 @@ fn draw_dialogs(
                         .unwrap_or_else(|| short_id(&parent_channel.to_string()));
                     ui.label(
                         RichText::new(format!("thread under #{parent}"))
-                            .size(12.0)
+                            .size(m::TYPE_LABEL)
                             .color(t.muted),
                     );
                     let name_label =
-                        ui.label(RichText::new("thread name").size(12.0).color(t.muted));
+                        ui.label(RichText::new("thread name").size(m::TYPE_LABEL).color(t.muted));
                     let response = ui
                         .add(
                             egui::TextEdit::singleline(&mut state.dialog_input)
@@ -3332,16 +3501,16 @@ fn draw_dialogs(
                             channel.name,
                             channel.kind.label()
                         ))
-                        .size(12.0)
+                        .size(m::TYPE_LABEL)
                         .color(t.bright),
                     );
                     ui.label(
                         RichText::new(format!("identity {}", channel.id))
-                            .size(10.0)
+                            .size(m::TYPE_MICRO)
                             .color(t.faint),
                     );
                     ui.separator();
-                    ui.label(RichText::new("name").size(12.0).color(t.muted));
+                    ui.label(RichText::new("name").size(m::TYPE_LABEL).color(t.muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut state.rename_input).frame(field_frame(t)),
                     );
@@ -3396,7 +3565,7 @@ fn draw_dialogs(
                         RichText::new(
                             "paste the invite your friend sent, then press [ join ]. the code is the whole invitation.",
                         )
-                        .size(11.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.text),
                     );
                     ui.add(
@@ -3416,7 +3585,7 @@ fn draw_dialogs(
                         RichText::new(
                             "your friend's commune must be online while you join. after that, this machine remembers the commune and brings it back online next launch.",
                         )
-                        .size(9.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.faint),
                     );
                 }
@@ -3429,7 +3598,7 @@ fn draw_dialogs(
                         RichText::new(
                             "this code is the whole invitation. send it to your friend, then have them open ovvc, choose [ join a friend ] in setup, paste it, and press [ join ].",
                         )
-                        .size(11.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.text),
                     );
                     ui.add_space(4.0);
@@ -3438,7 +3607,7 @@ fn draw_dialogs(
                             RichText::new(
                                 "ovvc puts one of these addresses into the code. your friend's app dials the first one it can reach.",
                             )
-                            .size(10.0)
+                            .size(m::TYPE_MICRO)
                             .color(t.muted),
                         );
                         if !can_invite {
@@ -3446,7 +3615,7 @@ fn draw_dialogs(
                                 RichText::new(
                                     "take the commune online from settings > network first, then come back. a wildcard or loopback address is not put into an invite.",
                                 )
-                                .size(10.0)
+                                .size(m::TYPE_MICRO)
                                 .color(t.yellow),
                             );
                         } else if addresses.is_empty() {
@@ -3454,7 +3623,7 @@ fn draw_dialogs(
                                 RichText::new(
                                     "no shareable address yet: wait a moment for the daemon to report a listener, or set the public invite address in settings > network.",
                                 )
-                                .size(10.0)
+                                .size(m::TYPE_MICRO)
                                 .color(t.yellow),
                             );
                         }
@@ -3462,7 +3631,7 @@ fn draw_dialogs(
                             for address in &addresses {
                                 ui.label(
                                     RichText::new(format!("  {address}"))
-                                        .size(9.0)
+                                        .size(m::TYPE_MICRO)
                                         .color(t.muted),
                                 );
                             }
@@ -3471,7 +3640,7 @@ fn draw_dialogs(
                         let create = ui.add_enabled(
                             can_invite,
                             egui::Button::new(
-                                RichText::new("[i] create invite").size(12.0).color(
+                                RichText::new("[i] create invite").size(m::TYPE_LABEL).color(
                                     if can_invite { t.select_fg } else { t.faint },
                                 ),
                             )
@@ -3486,7 +3655,7 @@ fn draw_dialogs(
                             RichText::new(
                                 "same network: a local address is enough. different networks: forward the listen port on the router and set the public invite address in settings > network.",
                             )
-                            .size(9.0)
+                            .size(m::TYPE_SMALL)
                             .color(t.faint),
                         );
                     } else {
@@ -3514,15 +3683,28 @@ fn draw_dialogs(
                             RichText::new(
                                 "the commune must stay online while your friend joins. the code is a bearer code: anyone holding it can join.",
                             )
-                            .size(9.0)
+                            .size(m::TYPE_SMALL)
                             .color(t.faint),
                         );
                     }
                     ui.add_space(4.0);
-                    if icon_text_button(ui, ">", "join a friend instead", "Close this and paste an invite", t).clicked() {
-                        state.join_code.clear();
-                        state.dialog = Dialog::Join;
-                    }
+                    ui.horizontal(|ui| {
+                        if bracket_button(ui, "close", t).clicked() {
+                            state.dialog = Dialog::None;
+                        }
+                        if icon_text_button(
+                            ui,
+                            ">",
+                            "join a friend instead",
+                            "Close this and paste an invite",
+                            t,
+                        )
+                        .clicked()
+                        {
+                            state.join_code.clear();
+                            state.dialog = Dialog::Join;
+                        }
+                    });
                 }
                 Dialog::Profile => profile_panel(ui, state, actions, t),
                 Dialog::None => {}
@@ -3542,7 +3724,7 @@ fn draw_dialogs(
 fn kind_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new("kind").size(11.0).color(t.muted));
+        ui.label(RichText::new("kind").size(m::TYPE_SMALL).color(t.muted));
         #[allow(unused_mut)]
         let mut kinds = vec![
             ChannelKind::Text,
@@ -3554,7 +3736,7 @@ fn kind_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
         for kind in kinds {
             let mut button = egui::Button::new(
                 RichText::new(format!("[{} {}]", kind.glyph(), kind.label()))
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(if state.channel_kind == kind {
                         t.select_fg
                     } else {
@@ -3580,9 +3762,9 @@ fn category_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) 
         .unwrap_or_else(|| "root".to_string());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new("category").size(11.0).color(t.muted));
+        ui.label(RichText::new("category").size(m::TYPE_SMALL).color(t.muted));
         egui::ComboBox::from_id_salt("category-picker")
-            .selected_text(RichText::new(format!("-- {current} --")).size(11.0))
+            .selected_text(RichText::new(format!("-- {current} --")).size(m::TYPE_SMALL))
             .show_ui(ui, |ui| {
                 if ui
                     .selectable_label(state.channel_parent.is_none(), "root")
@@ -3629,7 +3811,7 @@ fn audio_device_picker(
         current
     };
     let response = egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(RichText::new(selected_text).size(11.0))
+        .selected_text(RichText::new(selected_text).size(m::TYPE_SMALL))
         .width(240.0)
         .show_ui(ui, |ui| {
             if ui
@@ -3673,7 +3855,7 @@ fn theme_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
             let selected = current == *preset;
             let mut button = egui::Button::new(
                 RichText::new(format!("[ {} ]", preset.label()))
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(if selected { t.select_fg } else { t.text }),
             );
             if selected {
@@ -3689,7 +3871,7 @@ fn theme_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
     });
     ui.label(
         RichText::new(current.description())
-            .size(10.0)
+            .size(m::TYPE_MICRO)
             .color(t.muted),
     );
     ui.label(
@@ -3699,7 +3881,7 @@ fn theme_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "the built-in palette".to_string())
         ))
-        .size(10.0)
+        .size(m::TYPE_MICRO)
         .color(t.faint),
     );
 }
@@ -3718,7 +3900,7 @@ fn profile_panel(
     let Some(author) = state.profile_author else {
         ui.label(
             RichText::new("no profile selected")
-                .size(12.0)
+                .size(m::TYPE_LABEL)
                 .color(t.faint),
         );
         return;
@@ -3743,13 +3925,13 @@ fn profile_panel(
             } else {
                 name
             })
-            .size(14.0)
+            .size(m::TYPE_BODY_READ)
             .strong()
             .color(name_tint),
         );
         ui.label(
             RichText::new(format!("id {}", short_id(&author.to_string())))
-                .size(10.0)
+                .size(m::TYPE_MICRO)
                 .color(t.faint),
         );
     });
@@ -3845,12 +4027,12 @@ fn profile_panel(
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(
                 RichText::new(format!("joined {}", format_date(profile.joined_at)))
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.muted),
             );
             ui.label(
                 RichText::new(format!("messages {}", profile.message_count))
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.muted),
             );
             if profile.last_activity > 0 {
@@ -3860,13 +4042,13 @@ fn profile_panel(
                         format_date(profile.last_activity),
                         format_time(profile.last_activity)
                     ))
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.muted),
                 );
             } else {
                 ui.label(
                     RichText::new("last activity never")
-                        .size(10.0)
+                        .size(m::TYPE_MICRO)
                         .color(t.faint),
                 );
             }
@@ -3874,7 +4056,7 @@ fn profile_panel(
         if profile.updated_at == 0 {
             ui.label(
                 RichText::new("this profile has never been published")
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.faint),
             );
         }
@@ -3883,7 +4065,7 @@ fn profile_panel(
             crate::loading::spinner(ui);
             ui.label(
                 RichText::new("-- loading profile --")
-                    .size(12.0)
+                    .size(m::TYPE_LABEL)
                     .color(t.muted),
             );
         });
@@ -3891,7 +4073,7 @@ fn profile_panel(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("-- profile unavailable --")
-                    .size(12.0)
+                    .size(m::TYPE_LABEL)
                     .color(t.yellow),
             );
             if icon_text_button(ui, "r", "retry", "Try again", t).clicked() {
@@ -3903,7 +4085,7 @@ fn profile_panel(
     ui.separator();
 
     if state.profile_editing {
-        ui.label(RichText::new("about").size(12.0).color(t.muted));
+        ui.label(RichText::new("about").size(m::TYPE_LABEL).color(t.muted));
         ui.add(
             egui::TextEdit::multiline(&mut state.profile_about)
                 .frame(field_frame(t))
@@ -3913,7 +4095,7 @@ fn profile_panel(
         );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("pronouns").size(12.0).color(t.muted));
+            ui.label(RichText::new("pronouns").size(m::TYPE_LABEL).color(t.muted));
             ui.add(
                 egui::TextEdit::singleline(&mut state.profile_pronouns)
                     .frame(field_frame(t))
@@ -3924,7 +4106,7 @@ fn profile_panel(
         ui.add_space(4.0);
         ui.label(
             RichText::new("links (one http(s) link per line)")
-                .size(12.0)
+                .size(m::TYPE_LABEL)
                 .color(t.muted),
         );
         ui.add(
@@ -3939,7 +4121,7 @@ fn profile_panel(
                 "about {} / {MAX_PROFILE_ABOUT_BYTES} bytes, up to {MAX_PROFILE_LINKS} links of {MAX_PROFILE_LINK_BYTES} bytes",
                 state.profile_about.len()
             ))
-            .size(10.0)
+            .size(m::TYPE_MICRO)
             .color(t.faint),
         );
         ui.add_space(4.0);
@@ -3948,7 +4130,11 @@ fn profile_panel(
             let save = if saving {
                 ui.add_enabled(
                     false,
-                    egui::Button::new(RichText::new("[~] saving...").size(12.0).color(t.muted)),
+                    egui::Button::new(
+                        RichText::new("[~] saving...")
+                            .size(m::TYPE_LABEL)
+                            .color(t.muted),
+                    ),
                 )
             } else {
                 primary_button(ui, "[ save ]", t)
@@ -3971,7 +4157,11 @@ fn profile_panel(
     if let Some(profile) = &profile {
         section_header(ui, "about", t);
         if profile.about.trim().is_empty() {
-            ui.label(RichText::new("(no about)").size(12.0).color(t.faint));
+            ui.label(
+                RichText::new("(no about)")
+                    .size(m::TYPE_LABEL)
+                    .color(t.faint),
+            );
         } else {
             ui.add(
                 egui::Label::new(
@@ -3984,26 +4174,31 @@ fn profile_panel(
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("pronouns").size(11.0).color(t.muted));
+            ui.label(RichText::new("pronouns").size(m::TYPE_SMALL).color(t.muted));
             ui.label(
                 RichText::new(if profile.pronouns.trim().is_empty() {
                     "(none)".to_string()
                 } else {
                     profile.pronouns.clone()
                 })
-                .size(11.0)
+                .size(m::TYPE_SMALL)
                 .color(t.bright),
             );
         });
         section_header(ui, "links", t);
         if profile.links.is_empty() {
-            ui.label(RichText::new("(none)").size(11.0).color(t.faint));
+            ui.label(RichText::new("(none)").size(m::TYPE_SMALL).color(t.faint));
         } else {
             // This frontend has no link-opening helper, so links are shown as
             // text instead of shelling out to a browser.
             for link in &profile.links {
                 ui.add(
-                    egui::Label::new(RichText::new(link.clone()).size(11.0).color(t.cyan)).wrap(),
+                    egui::Label::new(
+                        RichText::new(link.clone())
+                            .size(m::TYPE_SMALL)
+                            .color(t.cyan),
+                    )
+                    .wrap(),
                 );
             }
         }
@@ -4018,7 +4213,7 @@ fn profile_panel(
                     can_edit,
                     egui::Button::new(
                         RichText::new("[e] edit profile")
-                            .size(12.0)
+                            .size(m::TYPE_LABEL)
                             .color(if can_edit { t.bright } else { t.faint }),
                     ),
                 )
@@ -4038,11 +4233,13 @@ fn profile_panel(
                 if ui
                     .add_enabled(
                         !opening,
-                        egui::Button::new(RichText::new(label).size(12.0).color(if opening {
-                            t.muted
-                        } else {
-                            t.bright
-                        })),
+                        egui::Button::new(
+                            RichText::new(label).size(m::TYPE_LABEL).color(if opening {
+                                t.muted
+                            } else {
+                                t.bright
+                            }),
+                        ),
                     )
                     .clicked()
                 {
@@ -4093,12 +4290,21 @@ fn page_header(
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(title).size(16.0).strong().color(t.bright));
+                ui.label(
+                    RichText::new(title)
+                        .size(m::TYPE_HEADING)
+                        .strong()
+                        .color(t.bright),
+                );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(close_label).size(11.0).color(t.muted))
-                                .frame(false),
+                            egui::Button::new(
+                                RichText::new(close_label)
+                                    .size(m::TYPE_SMALL)
+                                    .color(t.muted),
+                            )
+                            .frame(false),
                         )
                         .clicked()
                     {
@@ -4319,7 +4525,7 @@ fn level_rail(
             RichText::new(
                 "simple and advanced keep the clean detail; expert adds one connection block per screen. the level persists.",
             )
-            .size(10.0)
+            .size(m::TYPE_MICRO)
             .color(t.muted),
         );
         ui.add_space(8.0);
@@ -4365,7 +4571,7 @@ fn presence_buttons(
                 Presence::from(status).name()
             );
             let mut button =
-                egui::Button::new(RichText::new(label).size(11.0).color(if selected {
+                egui::Button::new(RichText::new(label).size(m::TYPE_SMALL).color(if selected {
                     t.select_fg
                 } else {
                     t.muted
@@ -4481,7 +4687,7 @@ fn notifications_rows(
     }
     ui.label(
         RichText::new("dnd and quiet hours suppress in-app alerts as well as desktop popups")
-            .size(9.0)
+            .size(m::TYPE_SMALL)
             .color(t.faint),
     );
     ui.horizontal(|ui| {
@@ -4491,7 +4697,7 @@ fn notifications_rows(
                 .desired_width(64.0)
                 .hint_text("22:00"),
         );
-        ui.label(RichText::new("to").size(11.0).color(t.muted));
+        ui.label(RichText::new("to").size(m::TYPE_SMALL).color(t.muted));
         let end = ui.add(
             egui::TextEdit::singleline(&mut state.quiet_end)
                 .frame(field_frame(t))
@@ -4506,7 +4712,7 @@ fn notifications_rows(
     });
     ui.label(
         RichText::new("quiet hours are UTC; the daemon has no timezone database")
-            .size(9.0)
+            .size(m::TYPE_SMALL)
             .color(t.faint),
     );
 }
@@ -4587,7 +4793,7 @@ fn role_action_named(
     reason: &str,
     t: &theme::Palette,
 ) -> egui::Response {
-    let font = FontId::monospace(10.0);
+    let font = FontId::monospace(m::TYPE_SMALL);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
@@ -4604,7 +4810,7 @@ fn role_action_named(
             .stroke(Stroke::new(1.0, t.border))
             .inner_margin(egui::Margin::symmetric(6, 3))
             .show(ui, |ui| {
-                ui.label(RichText::new(reason).size(10.0).color(t.text));
+                ui.label(RichText::new(reason).size(m::TYPE_MICRO).color(t.text));
             });
     });
     ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -4696,7 +4902,7 @@ fn permission_toggle(
             rect.left_center() + egui::vec2(0.0, 0.0),
             Align2::LEFT_CENTER,
             format!("{mark} {}", row.label),
-            FontId::monospace(11.0),
+            FontId::monospace(m::TYPE_SMALL),
             colour,
         );
         if !enabled {
@@ -4704,7 +4910,7 @@ fn permission_toggle(
                 rect.right_center(),
                 Align2::RIGHT_CENTER,
                 "unavailable",
-                FontId::monospace(10.0),
+                FontId::monospace(m::TYPE_MICRO),
                 t.muted,
             );
         }
@@ -4768,7 +4974,7 @@ fn override_tri(
             rect.center(),
             Align2::CENTER_CENTER,
             glyph,
-            FontId::monospace(10.0),
+            FontId::monospace(m::TYPE_SMALL),
             if !enabled {
                 t.muted
             } else if selected {
@@ -4832,13 +5038,13 @@ fn roles_tab(
     let Some(guild_id) = state.selected_guild else {
         ui.label(
             RichText::new("select a commune before editing roles")
-                .size(11.0)
+                .size(m::TYPE_SMALL)
                 .color(t.muted),
         );
         return;
     };
     if let Some(note) = state.roles.note.clone() {
-        ui.label(RichText::new(note).size(11.0).color(t.yellow));
+        ui.label(RichText::new(note).size(m::TYPE_SMALL).color(t.yellow));
         ui.add_space(4.0);
     }
     if state.roles.loading {
@@ -4846,7 +5052,7 @@ fn roles_tab(
             crate::loading::spinner(ui);
             ui.label(
                 RichText::new("reading the commune log for roles and the audit trail")
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
         });
@@ -4866,7 +5072,7 @@ fn roles_tab(
             RichText::new(
                 "read-only: this daemon does not advertise role-write, so role changes cannot be saved from here",
             )
-            .size(11.0)
+            .size(m::TYPE_SMALL)
             .color(t.yellow),
         );
         ui.add_space(4.0);
@@ -4899,7 +5105,7 @@ fn roles_tab(
     if roles.is_empty() {
         ui.label(
             RichText::new("-- no roles beyond @everyone --")
-                .size(11.0)
+                .size(m::TYPE_SMALL)
                 .color(t.faint),
         );
     }
@@ -5093,7 +5299,7 @@ fn roles_tab(
     let Some(role) = selected else {
         ui.label(
             RichText::new("select a role above to edit its name, colour and permissions")
-                .size(11.0)
+                .size(m::TYPE_SMALL)
                 .color(t.muted),
         );
         roles_audit(ui, state, guild_id, t);
@@ -5326,7 +5532,7 @@ fn roles_tab(
     if state.channels.is_empty() {
         ui.label(
             RichText::new("-- no channels to override --")
-                .size(11.0)
+                .size(m::TYPE_SMALL)
                 .color(t.faint),
         );
     } else {
@@ -5565,7 +5771,7 @@ fn roles_audit(ui: &mut egui::Ui, state: &AppState, guild_id: GuildId, t: &theme
     if state.roles.audit.is_empty() {
         ui.label(
             RichText::new("-- no role or moderation events --")
-                .size(11.0)
+                .size(m::TYPE_SMALL)
                 .color(t.faint),
         );
         return;
@@ -5681,7 +5887,7 @@ fn settings_list(
                         } else {
                             "identicon by default"
                         })
-                        .size(10.0)
+                        .size(m::TYPE_MICRO)
                         .color(t.muted),
                     );
                 });
@@ -5709,7 +5915,7 @@ fn settings_list(
                 });
                 ui.label(
                     RichText::new("shown instead of your key")
-                        .size(9.0)
+                        .size(m::TYPE_MICRO)
                         .color(t.faint),
                 );
                 row_divider(ui, t);
@@ -5746,7 +5952,7 @@ fn settings_list(
                         } else {
                             bio
                         })
-                        .size(11.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.text),
                     )
                     .wrap(),
@@ -5755,7 +5961,7 @@ fn settings_list(
                     RichText::new(format!(
                         "{MAX_PROFILE_ABOUT_BYTES} bytes, up to {MAX_PROFILE_LINKS} links of {MAX_PROFILE_LINK_BYTES} bytes"
                     ))
-                    .size(9.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.faint),
                 );
                 row_divider(ui, t);
@@ -5820,7 +6026,7 @@ fn settings_list(
                     RichText::new(
                         "display name and bio are shown instead of your key. the level changes visibility, not values.",
                     )
-                    .size(9.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.faint),
                 );
             }
@@ -5876,7 +6082,7 @@ fn settings_list(
                     {
                         actions.push(Action::SetPushToTalk(!on));
                     }
-                    ui.label(RichText::new("key: F8").size(10.0).color(t.faint));
+                    ui.label(RichText::new("key: F8").size(m::TYPE_MICRO).color(t.faint));
                 });
                 row_divider(ui, t);
 
@@ -5926,7 +6132,7 @@ fn settings_list(
                     RichText::new(
                         "these choices are stored by the daemon and apply to the next call; a live call switches without dropping it.",
                     )
-                    .size(9.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.faint),
                 );
             }
@@ -5937,7 +6143,7 @@ fn settings_list(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(facts.net_label())
-                            .size(11.0)
+                            .size(m::TYPE_SMALL)
                             .color(if facts.online { t.green } else { t.red }),
                     );
                     if let Some(guild_id) = selected {
@@ -5968,7 +6174,7 @@ fn settings_list(
                     RichText::new(
                         "this machine listens on the address above when the commune is online. the invite contains the address your friend dials.",
                     )
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.muted),
                 );
                 if let Some(guild_id) = selected {
@@ -5976,7 +6182,7 @@ fn settings_list(
                     if ui
                         .add_enabled(
                             ready,
-                            egui::Button::new(RichText::new("[i] open invite").size(11.0).color(
+                            egui::Button::new(RichText::new("[i] open invite").size(m::TYPE_SMALL).color(
                                 if ready { t.accent } else { t.faint },
                             )),
                         )
@@ -5995,7 +6201,7 @@ fn settings_list(
                     RichText::new(
                         "same network: the local address in the invite is enough. different networks: forward the listen port on the router and set the public invite address below.",
                     )
-                    .size(9.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.faint),
                 );
                 row_divider(ui, t);
@@ -6017,7 +6223,7 @@ fn settings_list(
                         RichText::new(
                             "keep the listen port fixed so the router forward and the invite keep pointing at the same place.",
                         )
-                        .size(9.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.faint),
                     );
                     row_divider(ui, t);
@@ -6039,7 +6245,7 @@ fn settings_list(
                         RichText::new(
                             "used first in the invite. the daemon cannot discover the router's public address, and this window does not enable UPnP or NAT-PMP, so enter it yourself.",
                         )
-                        .size(9.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.faint),
                     );
                     row_divider(ui, t);
@@ -6076,7 +6282,7 @@ fn settings_list(
                         RichText::new(
                             "the daemon supports a relay circuit. ovvc runs no relay service, so leave this empty unless you have a relay to point at.",
                         )
-                        .size(9.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.faint),
                     );
                     row_divider(ui, t);
@@ -6114,13 +6320,13 @@ fn settings_list(
                     settings_label(ui, "listen addresses", Some(detail_tag(DetailItem::Transport)), t);
                     if let Some(connection) = &state.connection {
                         if connection.listen_addresses.is_empty() {
-                            ui.label(RichText::new("(none yet)").size(10.0).color(t.faint));
+                            ui.label(RichText::new("(none yet)").size(m::TYPE_MICRO).color(t.faint));
                         }
                         for address in &connection.listen_addresses {
-                            ui.label(RichText::new(address).size(10.0).color(t.muted));
+                            ui.label(RichText::new(address).size(m::TYPE_MICRO).color(t.muted));
                         }
                     } else {
-                        ui.label(RichText::new("(not reported yet)").size(10.0).color(t.faint));
+                        ui.label(RichText::new("(not reported yet)").size(m::TYPE_MICRO).color(t.faint));
                     }
                     row_divider(ui, t);
 
@@ -6133,12 +6339,12 @@ fn settings_list(
                                     if peer.connected { "*" } else { "-" },
                                     peer.peer
                                 ))
-                                .size(10.0)
+                                .size(m::TYPE_MICRO)
                                 .color(if peer.connected { t.text } else { t.faint }),
                             );
                         }
                     } else {
-                        ui.label(RichText::new("(none yet)").size(10.0).color(t.faint));
+                        ui.label(RichText::new("(none yet)").size(m::TYPE_MICRO).color(t.faint));
                     }
                     row_divider(ui, t);
                 }
@@ -6167,7 +6373,7 @@ fn settings_list(
                                     view.guild.profile.name(),
                                     view.guild.topology.name()
                                 ))
-                                .size(10.0)
+                                .size(m::TYPE_MICRO)
                                 .color(t.text),
                             );
                             for row in ovvc_frontend::policy_axis_rows(view) {
@@ -6180,7 +6386,7 @@ fn settings_list(
                                         row.effective,
                                         if row.raised { " *" } else { "" }
                                     ))
-                                    .size(9.0)
+                                    .size(m::TYPE_MICRO)
                                     .color(if row.raised { t.yellow } else { t.muted }),
                                 );
                             }
@@ -6191,12 +6397,12 @@ fn settings_list(
                             };
                             ui.label(
                                 RichText::new(format!("client floor: {floor}"))
-                                    .size(9.0)
+                                    .size(m::TYPE_MICRO)
                                     .color(t.faint),
                             );
                             ui.label(
                                 RichText::new("this is a read-only view")
-                                    .size(9.0)
+                                    .size(m::TYPE_MICRO)
                                     .color(t.faint),
                             );
                         }
@@ -6209,7 +6415,7 @@ fn settings_list(
                     RichText::new(
                         "a configured relay is used for a circuit; ovvc itself runs no relay service.",
                     )
-                    .size(9.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.faint),
                 );
             }
@@ -6226,7 +6432,7 @@ fn settings_list(
                 let reduced_toggle = ui
                     .add(egui::Button::new(
                         RichText::new(if on { "[ on ]" } else { "[ off ]" })
-                            .size(11.0)
+                            .size(m::TYPE_SMALL)
                             .color(if on { t.accent } else { t.muted }),
                     ))
                     .on_hover_text("Stop the loader and remove non-essential transitions");
@@ -6243,7 +6449,7 @@ fn settings_list(
                 }
                 ui.label(
                     RichText::new("stops the loader and disables state transitions")
-                        .size(9.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.faint),
                 );
                 row_divider(ui, t);
@@ -6255,7 +6461,7 @@ fn settings_list(
                         let selected = state.motion_level == level;
                         let mut button = egui::Button::new(
                             RichText::new(format!("[ {} ]", level.label()))
-                                .size(11.0)
+                                .size(m::TYPE_SMALL)
                                 .color(if selected { t.select_fg } else { t.muted }),
                         );
                         if selected {
@@ -6270,7 +6476,7 @@ fn settings_list(
                     RichText::new(
                         "minimal stops transitions and the loader; ridiculous exaggerates them",
                     )
-                    .size(9.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.faint),
                 );
                 row_divider(ui, t);
@@ -6282,7 +6488,7 @@ fn settings_list(
                         let selected = state.text_scale == scale;
                         let mut button = egui::Button::new(
                             RichText::new(format!("[ {} ]", scale.label()))
-                                .size(11.0)
+                                .size(m::TYPE_SMALL)
                                 .color(if selected { t.select_fg } else { t.muted }),
                         );
                         if selected {
@@ -6297,7 +6503,7 @@ fn settings_list(
                     RichText::new(
                         "scales the whole window; type, rows and scroll areas grow together",
                     )
-                    .size(9.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.faint),
                 );
                 row_divider(ui, t);
@@ -6307,7 +6513,7 @@ fn settings_list(
                 let contrast_toggle = ui
                     .add(egui::Button::new(
                         RichText::new(if contrast { "[ on ]" } else { "[ off ]" })
-                            .size(11.0)
+                            .size(m::TYPE_SMALL)
                             .color(if contrast { t.accent } else { t.muted }),
                     ))
                     .on_hover_text("Raise faint text and borders for lower-vision readers");
@@ -6321,7 +6527,7 @@ fn settings_list(
                 }
                 ui.label(
                     RichText::new("lifts faint text toward muted and strengthens the hairline border")
-                        .size(9.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.faint),
                 );
                 row_divider(ui, t);
@@ -6333,7 +6539,7 @@ fn settings_list(
                         let selected = state.density == choice;
                         let mut button = egui::Button::new(
                             RichText::new(format!("[ {} ]", choice.label()))
-                                .size(11.0)
+                                .size(m::TYPE_SMALL)
                                 .color(if selected { t.select_fg } else { t.muted }),
                         );
                         if selected {
@@ -6350,7 +6556,7 @@ fn settings_list(
                     RichText::new(
                         "row heights 24 / 28 / 32 and padding 6 / 8 / 12; never below the 24px floor",
                     )
-                    .size(9.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.faint),
                 );
                 row_divider(ui, t);
@@ -6364,7 +6570,7 @@ fn settings_list(
                     RichText::new(
                         "runs the first-run steps again without deleting any commune or message.",
                     )
-                    .size(9.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.faint),
                 );
                 row_divider(ui, t);
@@ -6405,7 +6611,7 @@ fn settings_list(
                     RichText::new(
                         "desktop notifications and quiet hours are stored by the daemon; the GUI reads the daemon copy when settings opens.",
                     )
-                    .size(9.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.faint),
                 );
                 ui.label(
@@ -6415,7 +6621,7 @@ fn settings_list(
                             .map(|path| path.display().to_string())
                             .unwrap_or_else(|| "the built-in palette".to_string())
                     ))
-                    .size(9.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.faint),
                 );
             }
@@ -6521,12 +6727,13 @@ fn draw_settings_page(
                     } else {
                         format!("{} {}", tab.icon(), tab.label())
                     };
-                    let mut button =
-                        egui::Button::new(RichText::new(text).size(11.0).color(if selected {
+                    let mut button = egui::Button::new(
+                        RichText::new(text).size(m::TYPE_SMALL).color(if selected {
                             t.select_fg
                         } else {
                             t.muted
-                        }));
+                        }),
+                    );
                     let amount = ui.ctx().animate_bool_with_time(
                         egui::Id::unique(("settings_tab", tab.label())),
                         selected,
@@ -6613,7 +6820,7 @@ fn setup_step_content(
             WizardStep::steps().len(),
             step.label()
         ))
-        .size(14.0)
+        .size(m::TYPE_BODY_READ)
         .strong()
         .color(t.bright),
     );
@@ -6630,6 +6837,16 @@ fn setup_step_content(
             );
             row_divider(ui, t);
 
+            let pronouns_label = settings_label(ui, "pronouns", Some("optional"), t);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.wizard_pronouns)
+                    .frame(field_frame(t))
+                    .desired_width(320.0)
+                    .hint_text("for example: they/them"),
+            )
+            .labelled_by(pronouns_label.id);
+            row_divider(ui, t);
+
             settings_label(ui, "identity key", Some("read only"), t);
             settings_value(
                 ui,
@@ -6643,14 +6860,14 @@ fn setup_step_content(
                 RichText::new(
                     "your key is generated locally. nothing is sent anywhere during setup.",
                 )
-                .size(9.0)
-                .color(t.faint),
+                .size(m::TYPE_SMALL)
+                .color(t.muted),
             );
             row_divider(ui, t);
             ui.label(
                 RichText::new("next is disabled until a display name is entered. no name or presence is prefilled.")
-                    .size(9.0)
-                    .color(t.faint),
+                    .size(m::TYPE_SMALL)
+                    .color(t.muted),
             );
         }
         WizardStep::Commune => {
@@ -6658,7 +6875,7 @@ fn setup_step_content(
                 RichText::new(
                     "this is your first commune. start one here, or join the one a friend invited you to.",
                 )
-                .size(10.0)
+                .size(m::TYPE_MICRO)
                 .color(t.muted),
             );
             ui.add_space(4.0);
@@ -6668,7 +6885,7 @@ fn setup_step_content(
                     let selected = state.wizard_commune == choice;
                     let mut button = egui::Button::new(
                         RichText::new(format!("[ {} ]", choice.label()))
-                            .size(12.0)
+                            .size(m::TYPE_LABEL)
                             .color(if selected { t.select_fg } else { t.text }),
                     );
                     if selected {
@@ -6694,14 +6911,14 @@ fn setup_step_content(
                         RichText::new(
                             "the commune is created on this machine and starts with a #general channel. it is not sent to a server.",
                         )
-                        .size(9.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.faint),
                     );
                     ui.label(
                         RichText::new(
                             "after you finish, ovvc brings it online and shows the invite to send a friend.",
                         )
-                        .size(9.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.faint),
                     );
                 }
@@ -6719,7 +6936,7 @@ fn setup_step_content(
                         RichText::new(
                             "the friend's app must be running and their commune online while you join. the code is the whole invitation.",
                         )
-                        .size(9.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.faint),
                     );
                 }
@@ -6753,25 +6970,42 @@ fn setup_step_content(
                     } else {
                         "identicon by default"
                     })
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.muted),
                 );
             });
             row_divider(ui, t);
 
-            settings_label(ui, "bio and links", Some("after setup"), t);
-            settings_value(ui, "set them from your profile editor", t);
+            settings_label(ui, "bio", Some("optional"), t);
+            let bio = ui.add(
+                egui::TextEdit::multiline(&mut state.wizard_bio)
+                    .frame(field_frame(t))
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("a sentence about you"),
+            );
+            ui.ctx().accesskit_node_builder(bio.id, |builder| {
+                builder.set_label("bio");
+            });
             ui.label(
-                RichText::new("setup does not publish a profile; the profile editor does.")
-                    .size(9.0)
-                    .color(t.faint),
+                RichText::new(format!(
+                    "{} bytes  ·  up to {MAX_PROFILE_LINKS} links of {MAX_PROFILE_LINK_BYTES} bytes in the profile editor",
+                    MAX_PROFILE_ABOUT_BYTES
+                ))
+                .size(m::SETTINGS_METADATA)
+                .color(t.faint),
+            );
+            ui.label(
+                RichText::new("published to the commune profile when setup finishes.")
+                    .size(m::TYPE_SMALL)
+                    .color(t.muted),
             );
             row_divider(ui, t);
         }
         WizardStep::Theme => {
             ui.label(
                 RichText::new("no theme is selected until you choose one")
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.muted),
             );
             ui.add_space(4.0);
@@ -6781,7 +7015,7 @@ fn setup_step_content(
                     let selected = state.wizard_theme_index == Some(index);
                     let mut button = egui::Button::new(
                         RichText::new(format!("[ {} ]", preset.label()))
-                            .size(12.0)
+                            .size(m::TYPE_LABEL)
                             .color(if selected { t.select_fg } else { t.text }),
                     );
                     if selected {
@@ -6803,12 +7037,16 @@ fn setup_step_content(
                 Some(preset) => {
                     ui.label(
                         RichText::new(preset.description())
-                            .size(10.0)
+                            .size(m::TYPE_MICRO)
                             .color(t.muted),
                     );
                 }
                 None => {
-                    ui.label(RichText::new("no theme selected").size(10.0).color(t.faint));
+                    ui.label(
+                        RichText::new("no theme selected")
+                            .size(m::TYPE_MICRO)
+                            .color(t.faint),
+                    );
                 }
             }
             row_divider(ui, t);
@@ -6842,7 +7080,7 @@ fn setup_step_content(
             }
             ui.label(
                 RichText::new("the daemon opens the default audio device; the call panel owns the live voice controls.")
-                    .size(9.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.faint),
             );
         }
@@ -6858,7 +7096,7 @@ fn setup_step_content(
                 RichText::new(
                     "ovvc listens on the address above. a friend on the same network can reach it directly.",
                 )
-                .size(9.0)
+                .size(m::TYPE_SMALL)
                 .color(t.faint),
             );
             row_divider(ui, t);
@@ -6874,7 +7112,7 @@ fn setup_step_content(
                 RichText::new(
                     "a friend outside your network dials this. forward the listen port on the router and put the public IP or DNS name here. this window does not enable UPnP or NAT-PMP, so the forward is manual.",
                 )
-                .size(9.0)
+                .size(m::TYPE_SMALL)
                 .color(t.faint),
             );
             row_divider(ui, t);
@@ -6899,7 +7137,7 @@ fn setup_step_content(
                 RichText::new(
                     "the daemon can reserve a circuit on a relay. ovvc does not run a relay service, so leave this empty unless you have one.",
                 )
-                .size(9.0)
+                .size(m::TYPE_SMALL)
                 .color(t.faint),
             );
             row_divider(ui, t);
@@ -6980,10 +7218,10 @@ fn setup_step_content(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("{label:<10}"))
-                            .size(11.0)
+                            .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
-                    ui.label(RichText::new(value).size(11.0).color(t.text));
+                    ui.label(RichText::new(value).size(m::TYPE_SMALL).color(t.text));
                 });
             }
             row_divider(ui, t);
@@ -6991,12 +7229,12 @@ fn setup_step_content(
                 RichText::new(
                     "the review lists every choice, including the ones left off, so nothing is hidden.",
                 )
-                .size(9.0)
+                .size(m::TYPE_SMALL)
                 .color(t.faint),
             );
             ui.label(
                 RichText::new("finish is enabled when the identity and theme steps are complete.")
-                    .size(9.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.faint),
             );
         }
@@ -7028,17 +7266,24 @@ fn draw_setup_page(
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(RichText::new("setup").size(14.0).strong().color(t.bright));
+                ui.label(
+                    RichText::new("setup")
+                        .size(m::TYPE_BODY_READ)
+                        .strong()
+                        .color(t.bright),
+                );
                 ui.label(
                     RichText::new(format!("{} / {}", step.index(), WizardStep::steps().len()))
-                        .size(11.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("[x] cancel").size(11.0).color(t.muted),
+                                RichText::new("[x] cancel")
+                                    .size(m::TYPE_SMALL)
+                                    .color(t.muted),
                             )
                             .frame(false),
                         )
@@ -7108,7 +7353,7 @@ fn draw_setup_page(
         .show(ui, |ui| {
             ui.label(
                 RichText::new("nothing is assumed")
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.faint),
             );
             ui.add_space(6.0);
@@ -7135,7 +7380,7 @@ fn draw_setup_page(
                                 candidate.index(),
                                 candidate.label()
                             ))
-                            .size(12.0)
+                            .size(m::TYPE_LABEL)
                             .color(color),
                         )
                         .frame(false),
@@ -7148,8 +7393,8 @@ fn draw_setup_page(
             ui.add_space(6.0);
             ui.label(
                 RichText::new("steps select by keyboard or mouse\nnext validates the current step")
-                    .size(9.0)
-                    .color(t.faint),
+                    .size(m::TYPE_SMALL)
+                    .color(t.muted),
             );
         });
 
@@ -7189,7 +7434,7 @@ fn map_node(
         rect.center_top() + egui::vec2(0.0, 7.0),
         Align2::CENTER_TOP,
         title,
-        FontId::monospace(11.0),
+        FontId::monospace(m::TYPE_SMALL),
         accent,
     );
     if !subtitle.is_empty() {
@@ -7197,7 +7442,7 @@ fn map_node(
             rect.center_bottom() - egui::vec2(0.0, 7.0),
             Align2::CENTER_BOTTOM,
             subtitle,
-            FontId::monospace(9.0),
+            FontId::monospace(m::TYPE_MICRO),
             border,
         );
     }
@@ -7385,7 +7630,7 @@ fn draw_network_map_page(
                     egui::pos2(canvas.left() + 4.0, y),
                     Align2::LEFT_TOP,
                     text,
-                    FontId::monospace(9.0),
+                    FontId::monospace(m::TYPE_MICRO),
                     color,
                 );
                 y += 13.0;
@@ -7399,28 +7644,28 @@ fn draw_network_map_page(
             panel_ui.set_width(panel_area.width());
             panel_ui.label(
                 RichText::new("connection")
-                    .size(12.0)
+                    .size(m::TYPE_LABEL)
                     .strong()
                     .color(t.bright),
             );
             panel_ui.label(
                 RichText::new(facts.net_label())
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(if facts.online { t.green } else { t.red }),
             );
             panel_ui.label(
                 RichText::new(facts.peer_label())
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
             panel_ui.label(
                 RichText::new(facts.transport)
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
             panel_ui.label(
                 RichText::new(facts.epoch_label())
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
             if icon_text_button(ui, "r", "refresh", "Refresh this screen", t).clicked() {
@@ -7430,8 +7675,8 @@ fn draw_network_map_page(
             let swarms_heading = format!("swarms {}", swarm_nodes.len());
             section_header(&mut panel_ui, &swarms_heading, t);
             for (title, subtitle, _) in &swarm_nodes {
-                panel_ui.label(RichText::new(title).size(11.0).color(t.text));
-                panel_ui.label(RichText::new(subtitle).size(9.0).color(t.faint));
+                panel_ui.label(RichText::new(title).size(m::TYPE_SMALL).color(t.text));
+                panel_ui.label(RichText::new(subtitle).size(m::TYPE_MICRO).color(t.faint));
             }
             if visible(DetailItem::Transport, state.detail_level) {
                 panel_ui.add_space(6.0);
@@ -7440,17 +7685,17 @@ fn draw_network_map_page(
                     if let Some(peer) = &connection.peer_id {
                         panel_ui.label(
                             RichText::new(format!("id {peer}"))
-                                .size(9.0)
+                                .size(m::TYPE_MICRO)
                                 .color(t.muted),
                         );
                     }
                     for address in &connection.listen_addresses {
-                        panel_ui.label(RichText::new(address).size(9.0).color(t.muted));
+                        panel_ui.label(RichText::new(address).size(m::TYPE_MICRO).color(t.muted));
                     }
                 } else {
                     panel_ui.label(
                         RichText::new("no connection snapshot")
-                            .size(9.0)
+                            .size(m::TYPE_MICRO)
                             .color(t.faint),
                     );
                 }
@@ -7462,14 +7707,14 @@ fn draw_network_map_page(
                 "ring: swarm boundary",
                 "dot: peer device",
             ] {
-                panel_ui.label(RichText::new(text).size(9.0).color(t.muted));
+                panel_ui.label(RichText::new(text).size(m::TYPE_SMALL).color(t.muted));
             }
             panel_ui.add_space(6.0);
             panel_ui.label(
                 RichText::new(
                     "the circle is the readable form of the same data as the TUI tree. solid links are direct.",
                 )
-                .size(9.0)
+                .size(m::TYPE_SMALL)
                 .color(t.faint),
             );
         });
@@ -7505,14 +7750,14 @@ fn draw_diagnostics_page(
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new("diagnostics stay out of the main chat")
-                            .size(10.0)
+                            .size(m::TYPE_MICRO)
                             .color(t.muted),
                     );
                     ui.label(
                         RichText::new(
                             "the alert strip keeps one line; the log path, classes and detail live here. expert settings link to this screen.",
                         )
-                        .size(9.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.faint),
                     );
                     ui.add_space(6.0);
@@ -7525,8 +7770,8 @@ fn draw_diagnostics_page(
                         ("! error", t.bright, "a user-facing failure"),
                     ] {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(label).size(10.0).strong().color(colour));
-                            ui.label(RichText::new(text).size(10.0).color(t.muted));
+                            ui.label(RichText::new(label).size(m::TYPE_MICRO).strong().color(colour));
+                            ui.label(RichText::new(text).size(m::TYPE_MICRO).color(t.muted));
                         });
                     }
                     ui.add_space(6.0);
@@ -7537,7 +7782,7 @@ fn draw_diagnostics_page(
                                 alert_style(state.error_class, t);
                             ui.label(
                                 RichText::new(format!("{kind}  {error}"))
-                                    .size(10.0)
+                                    .size(m::TYPE_MICRO)
                                     .color(colour),
                             );
                             if let Some(log) = &state.error_log
@@ -7545,7 +7790,7 @@ fn draw_diagnostics_page(
                             {
                                 ui.label(
                                     RichText::new(format!("log {log}"))
-                                        .size(9.0)
+                                        .size(m::TYPE_MICRO)
                                         .color(t.muted),
                                 );
                             }
@@ -7553,14 +7798,14 @@ fn draw_diagnostics_page(
                         (None, Some(notice)) => {
                             ui.label(
                                 RichText::new(format!("notice  {notice}"))
-                                    .size(10.0)
+                                    .size(m::TYPE_MICRO)
                                     .color(t.accent),
                             );
                         }
                         (None, None) => {
                             ui.label(
                                 RichText::new("-- no current alert --")
-                                    .size(10.0)
+                                    .size(m::TYPE_MICRO)
                                     .color(t.faint),
                             );
                         }
@@ -7572,32 +7817,32 @@ fn draw_diagnostics_page(
                             "version   {}",
                             state.daemon_version.as_deref().unwrap_or("unknown")
                         ))
-                        .size(10.0)
+                        .size(m::TYPE_MICRO)
                         .color(t.text),
                     );
                     if visible(DetailItem::Connection, state.detail_level) {
                         if let Some(status) = &state.status {
                             ui.label(
                                 RichText::new(format!("data      {}", status.data_dir))
-                                    .size(10.0)
+                                    .size(m::TYPE_MICRO)
                                     .color(t.muted),
                             );
                             ui.label(
                                 RichText::new(format!("socket    {}", status.socket))
-                                    .size(10.0)
+                                    .size(m::TYPE_MICRO)
                                     .color(t.muted),
                             );
                         }
                         if let Some(log) = &state.error_log {
                             ui.label(
                                 RichText::new(format!("log       {log}"))
-                                    .size(10.0)
+                                    .size(m::TYPE_MICRO)
                                     .color(t.muted),
                             );
                         } else {
                             ui.label(
                                 RichText::new("log       (no bug has named a path this session)")
-                                    .size(10.0)
+                                    .size(m::TYPE_MICRO)
                                     .color(t.faint),
                             );
                         }
@@ -7607,13 +7852,13 @@ fn draw_diagnostics_page(
                     let facts = connection_facts(state);
                     ui.label(
                         RichText::new(facts.net_label())
-                            .size(10.0)
+                            .size(m::TYPE_MICRO)
                             .color(if facts.online { t.green } else { t.red }),
                     );
                     if visible(DetailItem::Connection, state.detail_level) {
                         ui.label(
                             RichText::new(facts.peer_label())
-                                .size(10.0)
+                                .size(m::TYPE_MICRO)
                                 .color(t.muted),
                         );
                     }
@@ -7621,7 +7866,7 @@ fn draw_diagnostics_page(
                         && let Some(connection) = &state.connection
                     {
                         for address in &connection.listen_addresses {
-                            ui.label(RichText::new(address).size(9.0).color(t.muted));
+                            ui.label(RichText::new(address).size(m::TYPE_MICRO).color(t.muted));
                         }
                         for peer in &connection.peers {
                             ui.label(
@@ -7630,7 +7875,7 @@ fn draw_diagnostics_page(
                                     if peer.connected { "*" } else { "-" },
                                     peer.peer
                                 ))
-                                .size(9.0)
+                                .size(m::TYPE_MICRO)
                                 .color(t.muted),
                             );
                         }
@@ -7638,7 +7883,7 @@ fn draw_diagnostics_page(
                     if visible(DetailItem::MediaKeys, state.detail_level) {
                         ui.label(
                             RichText::new(facts.epoch_label())
-                                .size(10.0)
+                                .size(m::TYPE_MICRO)
                                 .color(t.muted),
                         );
                     }
@@ -7649,7 +7894,7 @@ fn draw_diagnostics_page(
                             None => {
                                 ui.label(
                                     RichText::new("not loaded yet")
-                                        .size(10.0)
+                                        .size(m::TYPE_MICRO)
                                         .color(t.faint),
                                 );
                             }
@@ -7660,7 +7905,7 @@ fn draw_diagnostics_page(
                                         view.guild.profile.name(),
                                         view.guild.topology.name()
                                     ))
-                                    .size(10.0)
+                                    .size(m::TYPE_MICRO)
                                     .color(t.text),
                                 );
                                 for row in ovvc_frontend::policy_axis_rows(view) {
@@ -7673,13 +7918,13 @@ fn draw_diagnostics_page(
                                             row.effective,
                                             if row.raised { " *" } else { "" }
                                         ))
-                                        .size(9.0)
+                                        .size(m::TYPE_MICRO)
                                         .color(if row.raised { t.yellow } else { t.muted }),
                                     );
                                 }
                                 ui.label(
                                     RichText::new("this is a read-only view")
-                                        .size(9.0)
+                                        .size(m::TYPE_MICRO)
                                         .color(t.faint),
                                 );
                             }
@@ -7713,13 +7958,13 @@ fn draw_diagnostics_page(
                         RichText::new(
                             "diagnostics is the only place for the log path and the policy read-model note. the main chat stays clean.",
                         )
-                        .size(9.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.faint),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("TUI / diagnostics: /status /config /policy, same data, text only")
-                            .size(9.0)
+                            .size(m::TYPE_SMALL)
                             .color(t.faint),
                     );
                 });

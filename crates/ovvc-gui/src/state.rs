@@ -2241,6 +2241,9 @@ pub struct AppState {
     /// Unread counts for direct conversations that are not selected, so their
     /// sidebar rows can be badged without loading each guild.
     pub dm_unread: HashMap<GuildId, usize>,
+    /// Unread totals for commune guilds, so an unselected guild tab can carry
+    /// its badge without loading that guild's channel tree.
+    pub unread_by_guild: HashMap<GuildId, usize>,
     /// A profile or direct-message list change arrived; ask again next frame.
     pub direct_messages_stale: bool,
 
@@ -2280,6 +2283,10 @@ pub struct AppState {
     /// `Some` while the full-page setup flow is open.
     pub wizard_step: Option<WizardStep>,
     pub wizard_name: String,
+    /// Step 01's optional pronouns row.
+    pub wizard_pronouns: String,
+    /// Step 02's editable bio, published once a commune exists.
+    pub wizard_bio: String,
     /// Start a commune here or join the one a friend already invited us to.
     pub wizard_commune: WizardCommune,
     pub wizard_commune_name: String,
@@ -3552,10 +3559,14 @@ impl AppState {
                 self.apply_history_page(guild_id, channel_id, cursor, page, None);
             }
             (RequestTag::Unread(guild_id), Reply::Unread(counts)) => {
+                // Keep a per-guild total so the guild tabs can badge the
+                // communes that are not selected. The channel map itself only
+                // ever describes the selected guild.
+                let total = counts.values().sum();
+                self.unread_by_guild.insert(guild_id, total);
                 if self.selected_guild == Some(guild_id) {
                     self.unread = counts;
                     if self.is_direct_guild(guild_id) {
-                        let total = self.unread.values().sum();
                         self.dm_unread.insert(guild_id, total);
                     }
                 }
@@ -4809,6 +4820,11 @@ impl AppState {
             // another guild keeps its own badge count here.
             if self.is_direct_guild(guild_id) {
                 *self.dm_unread.entry(guild_id).or_insert(0) += 1;
+            }
+            // A commune that is not on screen keeps its guild-tab badge in the
+            // per-guild total until the next poll replaces it.
+            if self.selected_guild != Some(guild_id) {
+                *self.unread_by_guild.entry(guild_id).or_insert(0) += 1;
             }
         }
         if let Some(thread) = thread_channel
