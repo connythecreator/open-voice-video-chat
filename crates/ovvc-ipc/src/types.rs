@@ -1055,6 +1055,19 @@ pub enum DaemonEvent {
         keyframe: bool,
         payload: Vec<u8>,
     },
+    /// This connection's forwarder fell behind the daemon's event ring and the
+    /// daemon dropped `skipped` events before it could write them.
+    ///
+    /// The loss happens between the daemon's broadcast and this connection's
+    /// socket, so the frontend cannot observe it on its own receiver. A
+    /// frontend that receives this must reload its history and control state
+    /// from storage instead of trusting the incremental events it did get.
+    /// Lags that a frontend can detect itself (its local receiver reports
+    /// `Lagged`) already have their own resync path and are not signalled
+    /// twice.
+    Resync {
+        skipped: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -690,6 +690,7 @@ async fn serve_connection(stream: Stream, daemon: Arc<Daemon>) -> anyhow::Result
     let mut events = daemon.subscribe();
     let mut video_frames = daemon.subscribe_video();
     let event_tx = outbound_tx.clone();
+    let forward_daemon = Arc::clone(&daemon);
     let forward_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -705,7 +706,28 @@ async fn serve_connection(stream: Stream, daemon: Arc<Daemon>) -> anyhow::Result
                             return;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        // The event ring overwrote `skipped` events before this
+                        // connection's writer could take them, and the frontend
+                        // only sees its own receiver, so it cannot detect the
+                        // gap. Tell it to reload instead of continuing from a
+                        // silently broken sequence.
+                        forward_daemon.log_only(
+                            ovvc_core::ErrorClass::Operational,
+                            None,
+                            "event stream",
+                            format!(
+                                "frontend fell behind by {skipped} events; requested a resync"
+                            ),
+                        );
+                        if event_tx
+                            .send(Frame::Event(DaemonEvent::Resync { skipped }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
                 result = video_frames.recv() => match result {
@@ -716,6 +738,9 @@ async fn serve_connection(stream: Stream, daemon: Arc<Daemon>) -> anyhow::Result
                             return;
                         }
                     }
+                    // Video frames are best-effort media, not history: a lost
+                    // frame is repaired by the next keyframe, so a history
+                    // resync here would reload storage for no benefit.
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => return,
                 },

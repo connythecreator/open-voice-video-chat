@@ -586,7 +586,13 @@ impl RemoteClient {
                             let _ = forward.send(event);
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        // The daemon client's ring overwrote events before this
+                        // forwarder could relay them. The frontend only sees
+                        // this crate's broadcast, so it cannot detect that gap
+                        // itself; ask it to reload from storage.
+                        let _ = forward.send(ClientEvent::Resync { skipped });
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -1782,6 +1788,7 @@ fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
                 NotificationReason::Reply => NotificationKind::Reply,
             },
         },
+        DaemonEvent::Resync { skipped } => ClientEvent::Resync { skipped },
         // `DaemonEvent` is non-exhaustive: a frontend ignores variants its
         // event surface cannot represent, including ones added by a newer
         // daemon.

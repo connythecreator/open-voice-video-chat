@@ -2894,17 +2894,24 @@ impl App {
     ) {
         match result {
             Ok(event) => self.on_client_event(event),
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                self.status = format!("skipped {skipped} network events");
-                self.guilds_dirty = true;
-                self.channels_dirty = true;
-                self.messages_dirty = true;
-                self.members_dirty = true;
-            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => self.reload_after_lag(skipped),
             Err(broadcast::error::RecvError::Closed) => {
                 self.status = "event stream closed".to_string();
             }
         }
+    }
+
+    /// Drop every cached list and reload it from storage after events were
+    /// lost. The gap is invisible to the incremental event handlers, so a
+    /// page that only merges the events it did receive could stay stale
+    /// forever. This is the same reload path a fresh sync uses.
+    fn reload_after_lag(&mut self, skipped: u64) {
+        self.status = format!("history may be stale: {skipped} events were dropped; reloading");
+        self.guilds_dirty = true;
+        self.channels_dirty = true;
+        self.messages_dirty = true;
+        self.members_dirty = true;
+        self.unread_dirty = true;
     }
 
     /// Put a classified daemon diagnostic on the error strip.
@@ -3194,6 +3201,10 @@ impl App {
                 channel_id,
                 stats,
             } => self.voice_on_audio(guild_id, channel_id, stats),
+            // The forwarder between the daemon and this process dropped
+            // events. Reload everything from storage; the same handler covers
+            // a lag this process detects on its own receiver.
+            ClientEvent::Resync { skipped } => self.reload_after_lag(skipped),
             // `ClientEvent` is non-exhaustive so a newer daemon can add an
             // event this binary has nothing to render for.
             _ => {}

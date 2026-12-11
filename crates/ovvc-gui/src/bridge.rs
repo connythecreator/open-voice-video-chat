@@ -10,7 +10,7 @@ use ovvc_core::{
     Attachment, AuthorId, ChannelId, EventId, GuildId, MAX_ATTACHMENT_BYTES, attachment_for_file,
     safe_file_name,
 };
-use ovvc_ipc::{DaemonClient, Endpoint, Op, Reply};
+use ovvc_ipc::{DaemonClient, DaemonEvent, Endpoint, Op, Reply};
 
 use crate::state::{Message, RequestTag, StagedAttachment};
 
@@ -224,7 +224,15 @@ async fn supervisor(
             event = events.recv() => {
                 match event {
                     Ok(event) => {
-                        let _ = messages.send(Message::Event(event)).await;
+                        // The daemon lost events between its ring and this
+                        // socket, which the local receiver cannot see. Reuse
+                        // the same refetch path as our own `Lagged` instead of
+                        // folding the signal into the incremental view.
+                        if matches!(event, DaemonEvent::Resync { .. }) {
+                            let _ = messages.send(Message::Resync).await;
+                        } else {
+                            let _ = messages.send(Message::Event(event)).await;
+                        }
                         ctx.request_repaint();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
