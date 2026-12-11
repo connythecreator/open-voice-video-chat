@@ -28,6 +28,12 @@ members = [
     "crates/ovvc-server",
     "crates/ovvc-gui",
 ]
+# `cargo run` at the workspace root launches the GUI. Because this is a virtual
+# manifest, `cargo run` needs exactly one package selected; the default member
+# provides it. Note the consequence: a bare `cargo build`/`cargo test` at the
+# root now acts on the GUI only. Use `--workspace` (or `-p <crate>`) for the
+# rest; the gate scripts already pass `--workspace`.
+default-members = ["crates/ovvc-gui"]
 
 [workspace.package]
 version = "0.1.0"

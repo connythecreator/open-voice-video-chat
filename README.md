@@ -190,6 +190,12 @@ controls. The policy view is read-only.
 cargo build --release
 ```
 
+`cargo run` at the workspace root launches the GUI, because `ovvc-gui` is the
+workspace's default member and a virtual manifest needs exactly one package for
+`cargo run`. The consequence is that a bare `cargo build` or `cargo test` at the
+root also acts on the GUI only; use `--workspace` (or `-p <crate>`) for anything
+else. The gate scripts already pass `--workspace`.
+
 The binaries land in `target/release`:
 
 | Binary | Purpose |

@@ -5,6 +5,9 @@ installed and no remote is touched.
 
 ## Build and run
 
+`cargo run` from the repository root launches the GUI. A bare `cargo build` or
+`cargo test` at the root acts on the GUI only; add `--workspace` for the rest.
+
 ```sh
 scripts/dev-run.sh build      # release binaries into /home/conleth/.cache/ovvc-manual-target/release
 scripts/dev-run.sh solo       # daemon + GUI, fresh profile, guild "demo"
