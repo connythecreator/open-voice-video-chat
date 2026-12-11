@@ -592,13 +592,60 @@ fn is_turn_url(server: &str) -> bool {
     server.starts_with("turn:") || server.starts_with("turns:")
 }
 
-/// Plugin loading policy and search paths.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+/// Capability names a manifest may declare.
+///
+/// This mirrors `ovvc_plugin::Capability::ALL` so configuration can reject a
+/// misspelt capability instead of silently granting nothing. `ovvc-config`
+/// deliberately does not depend on `ovvc-plugin`; the names are the stable
+/// on-disk/wire contract, not an internal enum.
+const PLUGIN_CAPABILITIES: [&str; 6] = [
+    "read-messages",
+    "send-messages",
+    "read-members",
+    "storage",
+    "network",
+    "ui",
+];
+
+/// Plugin loading policy, search paths and the local policy floor.
+///
+/// A stock configuration is empty: no directory, no trusted author and no
+/// capability, so the daemon loads nothing and behaves exactly as before. The
+/// floor is local-only; there is no network install and no remote registry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PluginsConfig {
+    /// Which third-party code this device accepts. `BuiltInOnly` (the shipped
+    /// default) loads nothing regardless of `dirs`.
     pub policy: ovvc_core::PluginPolicy,
+    /// Plugin directories. Each directory contains a `manifest.json` (a signed
+    /// manifest) and the files it hashes. The daemon admits each directory
+    /// through the floor before it starts it.
     pub dirs: Vec<PathBuf>,
+    /// Retained for compatibility with the pre-wiring field. It is not a trust
+    /// control: trust is `trusted_authors`, because a plugin name is spoofable.
     pub allowed: Vec<String>,
+    /// Ed25519 public keys (64 lowercase hex characters) trusted to sign
+    /// manifests. Empty trusts nobody, the safe default.
+    pub trusted_authors: Vec<String>,
+    /// Capability names any plugin may declare. Empty allows nothing, so a
+    /// plugin that asks for any capability is refused at admission.
+    pub allowed_capabilities: Vec<String>,
+    /// Per-invocation wall-clock budget for one hook, in milliseconds.
+    pub hook_timeout_ms: u64,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            policy: ovvc_core::PluginPolicy::default(),
+            dirs: Vec::new(),
+            allowed: Vec::new(),
+            trusted_authors: Vec::new(),
+            allowed_capabilities: Vec::new(),
+            hook_timeout_ms: 2_000,
+        }
+    }
 }
 
 impl PluginsConfig {
@@ -630,8 +677,52 @@ impl PluginsConfig {
                 )));
             }
         }
+        if self.trusted_authors.len() > 256 {
+            return Err(ConfigError::Invalid(format!(
+                "plugins.trusted_authors: at most 256 keys, got {}",
+                self.trusted_authors.len()
+            )));
+        }
+        for author in &self.trusted_authors {
+            if !is_ed25519_hex(author) {
+                return Err(ConfigError::Invalid(format!(
+                    "plugins.trusted_authors: {author:?} is not a 64-character lowercase hex \
+                     ed25519 public key"
+                )));
+            }
+        }
+        if self.allowed_capabilities.len() > PLUGIN_CAPABILITIES.len() {
+            return Err(ConfigError::Invalid(format!(
+                "plugins.allowed_capabilities: at most {} entries, got {}",
+                PLUGIN_CAPABILITIES.len(),
+                self.allowed_capabilities.len()
+            )));
+        }
+        for capability in &self.allowed_capabilities {
+            if !PLUGIN_CAPABILITIES.contains(&capability.as_str()) {
+                return Err(ConfigError::Invalid(format!(
+                    "plugins.allowed_capabilities: {capability:?} is not a known capability \
+                     (one of {})",
+                    PLUGIN_CAPABILITIES.join(", ")
+                )));
+            }
+        }
+        if !(1..=60_000).contains(&self.hook_timeout_ms) {
+            return Err(ConfigError::Invalid(format!(
+                "plugins.hook_timeout_ms: expected 1 to 60000, got {}",
+                self.hook_timeout_ms
+            )));
+        }
         Ok(())
     }
+}
+
+/// Whether `value` is a canonical 64-character lowercase hex ed25519 key.
+fn is_ed25519_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Policy floors a member applies on top of whatever a guild requires.
@@ -680,6 +771,46 @@ mod tests {
         let text = Config::default_toml();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed, defaults);
+    }
+
+    #[test]
+    fn a_stock_plugin_section_loads_nothing() {
+        let plugins = PluginsConfig::default();
+        assert_eq!(plugins.policy, ovvc_core::PluginPolicy::BuiltInOnly);
+        assert!(plugins.dirs.is_empty());
+        assert!(plugins.trusted_authors.is_empty());
+        assert!(plugins.allowed_capabilities.is_empty());
+        assert_eq!(plugins.hook_timeout_ms, 2_000);
+        Config::default()
+            .validate()
+            .expect("a stock config validates");
+    }
+
+    #[test]
+    fn plugin_floor_values_are_validated() {
+        let mut config = Config::default();
+        config.plugins.trusted_authors = vec!["not-a-key".to_string()];
+        assert!(
+            config.validate().is_err(),
+            "a trusted author must be a 64-character lowercase hex key"
+        );
+
+        config.plugins.trusted_authors = vec!["0".repeat(64)];
+        config.plugins.allowed_capabilities = vec!["teleport".to_string()];
+        assert!(
+            config.validate().is_err(),
+            "an unknown capability must be refused, not silently ignored"
+        );
+
+        config.plugins.allowed_capabilities = vec!["send-messages".to_string()];
+        config.plugins.hook_timeout_ms = 0;
+        assert!(
+            config.validate().is_err(),
+            "a zero budget would fail every hook"
+        );
+
+        config.plugins.hook_timeout_ms = 2_000;
+        config.validate().expect("a valid floor");
     }
 
     #[test]

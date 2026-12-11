@@ -49,8 +49,11 @@ ovvc-ipc = { path = "../ovvc-ipc" }
 ovvc-media = { path = "../ovvc-media" }
 ovvc-nat = { path = "../ovvc-nat" }
 ovvc-net = { path = "../ovvc-net" }
+ovvc-plugin = { path = "../ovvc-plugin" }
 ovvc-rtc = { path = "../ovvc-rtc" }
 ovvc-video = { path = "../ovvc-video" }
+ed25519-dalek.workspace = true
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
