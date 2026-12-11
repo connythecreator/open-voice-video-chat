@@ -59,6 +59,7 @@ use crate::control_hub::{ControlHub, HubOutcome};
 use crate::daemon_log::DaemonLog;
 use crate::network_state::{self, SavedNetwork};
 use crate::notifications::{NotificationFilter, notification_reason};
+use crate::plugins::{CommandRequest, PluginRuntime, parse_slash};
 use crate::settings;
 use crate::video::{VideoEventEnvelope, VideoServiceConfig, VideoServiceEvent};
 
@@ -534,6 +535,9 @@ pub struct Daemon {
     /// Notification preferences, shared with the desktop notifier so a mute
     /// applies to both the in-app alert and the popup.
     settings: Arc<Mutex<NotificationSettings>>,
+    /// The locally configured plugin host. Inactive (and doing no work) unless
+    /// `plugins.dirs` names a directory and the policy allows third-party code.
+    plugins: PluginRuntime,
     /// Which guilds were online when the daemon last stopped, so a restart
     /// rejoins the peer network instead of silently going offline.
     saved_network: Mutex<Vec<SavedNetwork>>,
@@ -570,7 +574,8 @@ impl Daemon {
         let saved_network = Mutex::new(network_state::load(&data_dir));
         let audio_devices = Mutex::new(audio_devices::load(&data_dir));
         let log = DaemonLog::new(&data_dir, env!("CARGO_PKG_VERSION"), std::process::id());
-        Self {
+        let (plugins, plugin_messages) = PluginRuntime::load(&config.plugins);
+        let daemon = Self {
             client,
             config,
             data_dir,
@@ -609,12 +614,19 @@ impl Daemon {
             control: tokio::sync::Mutex::new(control),
             notifications: Mutex::new(NotificationFilter::new()),
             settings,
+            plugins,
             saved_network,
             session_offline: Mutex::new(HashSet::new()),
             voice_resync_at: Mutex::new(HashMap::new()),
             log,
             shutdown,
+        };
+        // Plugin refusals and start failures are logged with their distinct
+        // error and never stop the daemon.
+        for message in plugin_messages {
+            daemon.log_only(ErrorClass::Operational, None, "plugin", message);
         }
+        daemon
     }
 
     /// The shared settings handle, for the desktop notifier.
@@ -4889,6 +4901,55 @@ impl Daemon {
 
     // --- request dispatch ------------------------------------------------
 
+    /// Resolve a message body through the plugin command hook.
+    ///
+    /// A body that does not start with `/`, or a daemon with no plugin
+    /// directory configured, is returned unchanged, so a stock daemon behaves
+    /// exactly as before. When the runtime is active and the body is a slash
+    /// command, the first command-capable plugin that answers supplies the
+    /// text. The plugin never names an author: the caller posts the result
+    /// through the ordinary `post_message` path, which signs as the local
+    /// author after the normal local write checks.
+    ///
+    /// The blocking host call runs on `spawn_blocking`, so a sleeping plugin
+    /// cannot park a tokio worker. A timeout disables the plugin and the
+    /// command falls through to "unknown command".
+    async fn resolve_plugin_command(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        body: &str,
+    ) -> Result<String, IpcError> {
+        if !self.plugins.is_active() {
+            return Ok(body.to_string());
+        }
+        let Some(command) = parse_slash(body) else {
+            return Ok(body.to_string());
+        };
+        let request = CommandRequest {
+            author: self.client.author_id().to_string(),
+            channel: channel_id.to_string(),
+            name: command.name.clone(),
+            args: command.args,
+        };
+        let outcome = self.plugins.command(request).await;
+        if let Some(output) = outcome.output {
+            return Ok(output);
+        }
+        if let Some(reason) = outcome.reason {
+            self.log_only(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "plugin command",
+                reason,
+            );
+        }
+        Err(IpcError::invalid(format!(
+            "unknown command: /{}",
+            command.name
+        )))
+    }
+
     pub async fn dispatch(&self, op: Op) -> Result<Reply, IpcError> {
         match op {
             Op::Identity => Ok(self.identity_reply()),
@@ -5077,22 +5138,35 @@ impl Daemon {
                 guild_id,
                 channel_id,
                 body,
-            } => Ok(Reply::Event(
-                self.client
-                    .post_message(guild_id, channel_id, &body)
-                    .map_err(to_ipc)?,
-            )),
+            } => {
+                // A slash command is resolved by the plugin hook, then posted
+                // as an ordinary message signed by the invoking author. An
+                // unmatched command is an error, never a raw message.
+                let body = self
+                    .resolve_plugin_command(guild_id, channel_id, &body)
+                    .await?;
+                Ok(Reply::Event(
+                    self.client
+                        .post_message(guild_id, channel_id, &body)
+                        .map_err(to_ipc)?,
+                ))
+            }
             Op::PostMessageFull {
                 guild_id,
                 channel_id,
                 body,
                 reply_to,
                 mentions,
-            } => Ok(Reply::Event(
-                self.client
-                    .post_message_full(guild_id, channel_id, &body, reply_to, &mentions)
-                    .map_err(to_ipc)?,
-            )),
+            } => {
+                let body = self
+                    .resolve_plugin_command(guild_id, channel_id, &body)
+                    .await?;
+                Ok(Reply::Event(
+                    self.client
+                        .post_message_full(guild_id, channel_id, &body, reply_to, &mentions)
+                        .map_err(to_ipc)?,
+                ))
+            }
             Op::PostMessageRich {
                 guild_id,
                 channel_id,
@@ -5100,18 +5174,23 @@ impl Daemon {
                 reply_to,
                 mentions,
                 attachments,
-            } => Ok(Reply::Event(
-                self.client
-                    .post_message_rich(
-                        guild_id,
-                        channel_id,
-                        &body,
-                        reply_to,
-                        &mentions,
-                        &attachments,
-                    )
-                    .map_err(to_ipc)?,
-            )),
+            } => {
+                let body = self
+                    .resolve_plugin_command(guild_id, channel_id, &body)
+                    .await?;
+                Ok(Reply::Event(
+                    self.client
+                        .post_message_rich(
+                            guild_id,
+                            channel_id,
+                            &body,
+                            reply_to,
+                            &mentions,
+                            &attachments,
+                        )
+                        .map_err(to_ipc)?,
+                ))
+            }
             Op::PutBlob { bytes } => {
                 Ok(Reply::BlobId(self.client.put_blob(&bytes).map_err(to_ipc)?))
             }
@@ -5985,7 +6064,7 @@ impl Daemon {
                     event: event.clone(),
                     local,
                 });
-                self.maybe_notify(guild_id, &event);
+                self.maybe_notify(guild_id, &event).await;
             }
             ClientEvent::Control { guild_id, frame } => {
                 self.apply_remote_control(guild_id, frame).await;
@@ -6026,7 +6105,7 @@ impl Daemon {
 
     /// Broadcast a notification when a newly imported message mentions the
     /// local author or replies to one of their messages.
-    fn maybe_notify(&self, guild_id: GuildId, event: &ovvc_core::SignedEvent) {
+    async fn maybe_notify(&self, guild_id: GuildId, event: &ovvc_core::SignedEvent) {
         let local_author = self.client.author_id();
         if event.body.author == local_author {
             return;
@@ -6043,7 +6122,8 @@ impl Daemon {
 
         // A muted channel, a muted guild, do-not-disturb or quiet hours all
         // stop here: no frontend learns about it, so the in-app badge and the
-        // desktop popup stay silent together.
+        // desktop popup stay silent together. A plugin rule can neither
+        // override nor be consulted before this, which is the spec's rule.
         if settings::suppresses(
             &self.notification_settings(),
             guild_id,
@@ -6072,13 +6152,39 @@ impl Daemon {
                 .map(|target| target.body.author)
         });
 
-        let Some(reason) = notification_reason(
+        let reason = notification_reason(
             event,
             local_author,
             &local_display_name,
             &roster,
             reply_author,
-        ) else {
+        );
+
+        // Ask the notification rules. The plugin receives metadata only: the
+        // author, channel and mention ids, never the message body. The reply
+        // is a bool; it can suppress or allow the decision the daemon already
+        // made, and it can never alter the event. `true` cannot invent a reason
+        // the frontend does not have, so it only preserves the built-in one.
+        let plugin_event = format!(
+            "message from {} in channel {}",
+            event.body.author, channel_id
+        );
+        let mentions: Vec<String> = event
+            .body
+            .kind
+            .mentions()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let plugin_decision = self
+            .plugins
+            .notification_decision(&plugin_event, &channel_id.to_string(), &mentions)
+            .await;
+        let reason = match plugin_decision {
+            Some(false) => return,
+            Some(true) | None => reason,
+        };
+        let Some(reason) = reason else {
             return;
         };
 

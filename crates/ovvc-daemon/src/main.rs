@@ -13,6 +13,7 @@ mod daemon_log;
 mod fsutil;
 mod network_state;
 mod notifications;
+mod plugins;
 mod settings;
 mod tray;
 mod udp_call;
