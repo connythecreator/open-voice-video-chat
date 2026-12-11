@@ -15,9 +15,10 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "kebab-case")]
 pub enum Capability {
     /// Read the channel transcript the user can already see.
+    ///
+    /// Also the capability for the command hook: a plugin reads the command
+    /// text and may ask for a reaction, but it never writes an event itself.
     ReadMessages,
-    /// Contribute messages and other events as its own author identity.
-    SendMessages,
     /// Read the roster of the guilds the user is in.
     ReadMembers,
     /// Keep durable state under the plugin's own directory.
@@ -30,9 +31,8 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability, in the canonical order the manifest encodes them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::ReadMessages,
-        Self::SendMessages,
         Self::ReadMembers,
         Self::Storage,
         Self::Network,
@@ -43,7 +43,6 @@ impl Capability {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ReadMessages => "read-messages",
-            Self::SendMessages => "send-messages",
             Self::ReadMembers => "read-members",
             Self::Storage => "storage",
             Self::Network => "network",

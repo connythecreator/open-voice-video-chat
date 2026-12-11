@@ -7,11 +7,12 @@
 //! sandboxed process per admitted plugin, and dispatches the two hooks this
 //! increment wires:
 //!
-//! * [`HookKind::Command`] — the daemon asks every command-capable plugin for
-//!   the reply a slash command should produce. The reply is **data**; the
-//!   daemon posts it through the ordinary `post_message` path, which signs as
-//!   the local author. A plugin cannot name an author or a signed event because
-//!   [`HookReply`] has no field for either.
+//! * [`HookKind::Command`] — the daemon asks every command-capable plugin for a
+//!   **reaction**, never a message. The reply is data: an optional emoji. The
+//!   daemon applies it as the invoking user through the ordinary
+//!   `add_reaction` path, so the invoking user's own permissions and identity
+//!   govern it. [`HookReply`] cannot carry a message body, and this module has
+//!   no command-to-`post_message` path.
 //! * [`HookKind::Notify`] — a notification rule returns a bool. It can only
 //!   suppress or allow the notification the daemon already decided on; the
 //!   event is never modified.
@@ -47,7 +48,8 @@ use ovvc_plugin::{
 /// One request to the command hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandRequest {
-    /// The local author the daemon will sign for. Data, not authority.
+    /// The invoking user's author id. Data, not authority: the plugin cannot
+    /// name another author, and any reaction is applied as this user.
     pub author: String,
     /// The channel the command was typed in.
     pub channel: String,
@@ -60,10 +62,11 @@ pub struct CommandRequest {
 /// What the command hook produced.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CommandOutcome {
-    /// The text a plugin suggested, if one answered with a non-empty body.
-    pub output: Option<String>,
+    /// The reaction a plugin asked the daemon to add as the invoking author.
+    /// There is deliberately no text field.
+    pub reaction: Option<String>,
     /// Why no plugin answered, when one was recorded. This is a diagnostic;
-    /// the caller turns an empty `output` into "unknown command".
+    /// the caller turns an empty `reaction` into "unknown command".
     pub reason: Option<String>,
 }
 
@@ -252,7 +255,8 @@ impl PluginRuntime {
             .unwrap_or_default()
     }
 
-    /// Dispatch a command hook and return the first non-empty output.
+    /// Dispatch a command hook and return the first reaction a plugin asked
+    /// for. A plugin can never return a message body here.
     pub fn dispatch_command(&self, request: &CommandRequest) -> CommandOutcome {
         if !self.inner.active {
             return CommandOutcome::default();
@@ -266,7 +270,7 @@ impl PluginRuntime {
         let mut guard = self.lock_host();
         let Some(host) = guard.as_mut() else {
             return CommandOutcome {
-                output: None,
+                reaction: None,
                 reason: Some("no plugin host is running".to_string()),
             };
         };
@@ -274,10 +278,10 @@ impl PluginRuntime {
         let mut first_reason = None;
         for entry in &report.entries {
             match &entry.outcome {
-                DispatchOutcome::Replied(reply) => match command_text(reply) {
-                    Ok(Some(output)) if !output.trim().is_empty() => {
+                DispatchOutcome::Replied(reply) => match command_reaction(reply) {
+                    Ok(Some(reaction)) if !reaction.trim().is_empty() => {
                         return CommandOutcome {
-                            output: Some(output.to_string()),
+                            reaction: Some(reaction.to_string()),
                             reason: None,
                         };
                     }
@@ -296,7 +300,7 @@ impl PluginRuntime {
             }
         }
         CommandOutcome {
-            output: None,
+            reaction: None,
             reason: first_reason.or_else(|| Some("no plugin answered the command".to_string())),
         }
     }
@@ -338,7 +342,7 @@ impl PluginRuntime {
         match tokio::task::spawn_blocking(move || runtime.dispatch_command(&request)).await {
             Ok(outcome) => outcome,
             Err(error) => CommandOutcome {
-                output: None,
+                reaction: None,
                 reason: Some(format!("plugin dispatch task failed: {error}")),
             },
         }
@@ -439,12 +443,13 @@ fn describe_outcome(plugin: &str, outcome: &DispatchOutcome) -> String {
 }
 
 /// A reply is data only. This is the boundary assertion the daemon relies on:
-/// the only thing it can read from a command reply is text, and the only thing
-/// from a notification reply is a bool. It returns an error for any other
-/// payload so a future protocol change cannot silently widen the boundary.
-pub fn command_text(reply: &HookReply) -> Result<Option<&str>, String> {
+/// the only thing it can read from a command reply is an optional reaction, and
+/// the only thing from a notification reply is a bool. It returns an error for
+/// any other payload so a future protocol change cannot silently widen the
+/// boundary. There is no arm that can yield a message body.
+pub fn command_reaction(reply: &HookReply) -> Result<Option<&str>, String> {
     match (&reply.kind, &reply.payload) {
-        (HookKind::Command, ReplyPayload::Command { output }) => Ok(Some(output.as_str())),
+        (HookKind::Command, ReplyPayload::Command { reaction }) => Ok(reaction.as_deref()),
         (HookKind::Command, other) => Err(format!("command reply carried {other:?}")),
         (kind, _) => Err(format!("expected a command reply, got {kind}")),
     }
@@ -498,13 +503,35 @@ mod tests {
         let reply = HookReply::new(
             HookKind::Command,
             ReplyPayload::Command {
-                output: "hello".into(),
+                reaction: Some("👍".into()),
             },
         );
-        assert_eq!(command_text(&reply).unwrap(), Some("hello"));
+        assert_eq!(command_reaction(&reply).unwrap(), Some("👍"));
+
+        // A command reply with no action is data, not an error.
+        let idle = HookReply::new(HookKind::Command, ReplyPayload::Command { reaction: None });
+        assert_eq!(command_reaction(&idle).unwrap(), None);
 
         let wrong = HookReply::new(HookKind::Command, ReplyPayload::Notify { notify: true });
-        assert!(command_text(&wrong).is_err());
+        assert!(command_reaction(&wrong).is_err());
+    }
+
+    #[test]
+    fn a_command_reply_cannot_carry_a_message_body() {
+        // The old `output` wire shape must not become a reaction or anything
+        // the daemon can post. Unknown keys inside the tagged payload are
+        // ignored, so the reply decodes to "no action" and is never text.
+        let legacy =
+            r#"{"kind":"command","payload":{"type":"command","output":"posted as the author"}}"#;
+        let reply: HookReply = serde_json::from_str(legacy).expect("legacy reply decodes");
+        assert_eq!(command_reaction(&reply).unwrap(), None);
+
+        let encoded = serde_json::to_value(&reply).expect("encode reply");
+        let payload = encoded.get("payload").expect("payload");
+        assert!(
+            payload.get("output").is_none() && payload.get("body").is_none(),
+            "the reply type has no message field: {payload}"
+        );
     }
 
     #[cfg(unix)]
@@ -522,7 +549,7 @@ mod tests {
         static SCRATCH: AtomicU64 = AtomicU64::new(0);
 
         const REPLY_FAST: &str = r#"while IFS= read -r line; do
-  printf '%s\n' '{"kind":"command","payload":{"type":"command","output":"fast: pong"}}'
+  printf '%s\n' '{"kind":"command","payload":{"type":"command","reaction":"👍"}}'
 done
 "#;
 
@@ -632,17 +659,12 @@ done
             let dir = write_plugin(
                 scratch.path(),
                 "reader",
-                [Capability::ReadMessages].into_iter().collect(),
+                CapabilitySet::EMPTY,
                 "",
                 &signer,
                 true,
             );
-            let config = config(
-                vec![dir],
-                Some(&signer),
-                &[Capability::ReadMessages, Capability::SendMessages],
-                2_000,
-            );
+            let config = config(vec![dir], Some(&signer), &[Capability::ReadMessages], 2_000);
             let (runtime, messages) =
                 PluginRuntime::load_with_support(&config, SandboxSupport::none());
             assert!(runtime.is_active());
@@ -662,10 +684,10 @@ done
                 name: "ping".into(),
                 args: Vec::new(),
             });
-            assert_eq!(outcome.output, None);
+            assert_eq!(outcome.reaction, None);
             let reason = outcome.reason.expect("a skip reason");
             assert!(
-                reason.contains("does not declare capability send-messages"),
+                reason.contains("does not declare capability read-messages"),
                 "{reason}"
             );
         }
@@ -677,12 +699,12 @@ done
             let dir = write_plugin(
                 scratch.path(),
                 "unsigned",
-                [Capability::SendMessages].into_iter().collect(),
+                [Capability::ReadMessages].into_iter().collect(),
                 REPLY_FAST,
                 &signer,
                 false,
             );
-            let config = config(vec![dir], Some(&signer), &[Capability::SendMessages], 2_000);
+            let config = config(vec![dir], Some(&signer), &[Capability::ReadMessages], 2_000);
             let (runtime, messages) =
                 PluginRuntime::load_with_support(&config, SandboxSupport::none());
             assert!(
@@ -704,14 +726,14 @@ done
                     args: Vec::new(),
                 }),
                 CommandOutcome {
-                    output: None,
+                    reaction: None,
                     reason: Some("no plugin answered the command".to_string()),
                 }
             );
         }
 
         #[test]
-        fn signed_plugin_answers_the_command() {
+        fn signed_plugin_answers_the_command_with_a_reaction() {
             let Some(support) = bwrap() else {
                 eprintln!("skipping: bwrap unavailable");
                 return;
@@ -721,12 +743,12 @@ done
             let dir = write_plugin(
                 scratch.path(),
                 "ping",
-                [Capability::SendMessages].into_iter().collect(),
+                [Capability::ReadMessages].into_iter().collect(),
                 REPLY_FAST,
                 &signer,
                 true,
             );
-            let config = config(vec![dir], Some(&signer), &[Capability::SendMessages], 2_000);
+            let config = config(vec![dir], Some(&signer), &[Capability::ReadMessages], 2_000);
             let (runtime, messages) = PluginRuntime::load_with_support(&config, support);
             assert!(
                 messages.iter().any(|message| message.contains("started")),
@@ -738,7 +760,7 @@ done
                 name: "ping".into(),
                 args: Vec::new(),
             });
-            assert_eq!(outcome.output.as_deref(), Some("fast: pong"));
+            assert_eq!(outcome.reaction.as_deref(), Some("👍"));
         }
 
         #[test]
@@ -752,12 +774,12 @@ done
             let dir = write_plugin(
                 scratch.path(),
                 "slow",
-                [Capability::SendMessages].into_iter().collect(),
+                [Capability::ReadMessages].into_iter().collect(),
                 SLEEP_FOREVER,
                 &signer,
                 true,
             );
-            let config = config(vec![dir], Some(&signer), &[Capability::SendMessages], 300);
+            let config = config(vec![dir], Some(&signer), &[Capability::ReadMessages], 300);
             let (runtime, _) = PluginRuntime::load_with_support(&config, support);
             let started = std::time::Instant::now();
             let outcome = runtime.dispatch_command(&CommandRequest {
@@ -767,7 +789,7 @@ done
                 args: Vec::new(),
             });
             assert!(started.elapsed() < Duration::from_secs(5));
-            assert_eq!(outcome.output, None);
+            assert_eq!(outcome.reaction, None);
             assert!(
                 outcome
                     .reason

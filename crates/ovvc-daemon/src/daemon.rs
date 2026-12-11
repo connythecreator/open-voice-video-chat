@@ -449,6 +449,18 @@ fn key_publication_due(
     }
 }
 
+/// What a slash command resolved to.
+///
+/// The only action a plugin can request is the invoking user's reaction; there
+/// is no message-body variant, so a resolved command can never post.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommandAction {
+    /// Not a plugin command (or no plugin surface): post the body unchanged.
+    Pass(String),
+    /// Add this reaction as the invoking author through the reaction path.
+    React(String),
+}
+
 pub struct Daemon {
     pub client: Arc<Client>,
     /// The layered configuration this process started with.
@@ -4904,12 +4916,11 @@ impl Daemon {
     /// Resolve a message body through the plugin command hook.
     ///
     /// A body that does not start with `/`, or a daemon with no plugin
-    /// directory configured, is returned unchanged, so a stock daemon behaves
-    /// exactly as before. When the runtime is active and the body is a slash
-    /// command, the first command-capable plugin that answers supplies the
-    /// text. The plugin never names an author: the caller posts the result
-    /// through the ordinary `post_message` path, which signs as the local
-    /// author after the normal local write checks.
+    /// directory configured, is returned unchanged as [`CommandAction::Pass`],
+    /// so a stock daemon behaves exactly as before. When the runtime is active
+    /// and the body is a slash command, a plugin may ask for a reaction; the
+    /// result is [`CommandAction::React`]. There is no variant that carries a
+    /// message body, so this path cannot post text.
     ///
     /// The blocking host call runs on `spawn_blocking`, so a sleeping plugin
     /// cannot park a tokio worker. A timeout disables the plugin and the
@@ -4919,12 +4930,12 @@ impl Daemon {
         guild_id: GuildId,
         channel_id: ChannelId,
         body: &str,
-    ) -> Result<String, IpcError> {
+    ) -> Result<CommandAction, IpcError> {
         if !self.plugins.is_active() {
-            return Ok(body.to_string());
+            return Ok(CommandAction::Pass(body.to_string()));
         }
         let Some(command) = parse_slash(body) else {
-            return Ok(body.to_string());
+            return Ok(CommandAction::Pass(body.to_string()));
         };
         let request = CommandRequest {
             author: self.client.author_id().to_string(),
@@ -4933,8 +4944,8 @@ impl Daemon {
             args: command.args,
         };
         let outcome = self.plugins.command(request).await;
-        if let Some(output) = outcome.output {
-            return Ok(output);
+        if let Some(reaction) = outcome.reaction {
+            return Ok(CommandAction::React(reaction));
         }
         if let Some(reason) = outcome.reason {
             self.log_only(
@@ -5215,17 +5226,23 @@ impl Daemon {
                 channel_id,
                 body,
             } => {
-                // A slash command is resolved by the plugin hook, then posted
-                // as an ordinary message signed by the invoking author. An
-                // unmatched command is an error, never a raw message.
-                let body = self
+                // A slash command is resolved by the plugin hook. A plugin can
+                // only ask for a reaction, and a plain post has no message to
+                // react to, so an active plugin command here is an error. It
+                // never posts text on a plugin's behalf.
+                match self
                     .resolve_plugin_command(guild_id, channel_id, &body)
-                    .await?;
-                Ok(Reply::Event(
-                    self.client
-                        .post_message(guild_id, channel_id, &body)
-                        .map_err(to_ipc)?,
-                ))
+                    .await?
+                {
+                    CommandAction::Pass(body) => Ok(Reply::Event(
+                        self.client
+                            .post_message(guild_id, channel_id, &body)
+                            .map_err(to_ipc)?,
+                    )),
+                    CommandAction::React(_) => Err(IpcError::invalid(
+                        "plugin commands can only react; reply to a message to let one react",
+                    )),
+                }
             }
             Op::PostMessageFull {
                 guild_id,
@@ -5233,16 +5250,30 @@ impl Daemon {
                 body,
                 reply_to,
                 mentions,
-            } => {
-                let body = self
-                    .resolve_plugin_command(guild_id, channel_id, &body)
-                    .await?;
-                Ok(Reply::Event(
+            } => match self
+                .resolve_plugin_command(guild_id, channel_id, &body)
+                .await?
+            {
+                CommandAction::Pass(body) => Ok(Reply::Event(
                     self.client
                         .post_message_full(guild_id, channel_id, &body, reply_to, &mentions)
                         .map_err(to_ipc)?,
-                ))
-            }
+                )),
+                CommandAction::React(emoji) => {
+                    let target = reply_to.ok_or_else(|| {
+                        IpcError::invalid(
+                            "plugin commands can only react; reply to a message to let one react",
+                        )
+                    })?;
+                    // The existing reaction path signs as the local identity,
+                    // which is the invoking user, and applies its own checks.
+                    Ok(Reply::Event(
+                        self.client
+                            .add_reaction(guild_id, target, &emoji)
+                            .map_err(to_ipc)?,
+                    ))
+                }
+            },
             Op::PostMessageRich {
                 guild_id,
                 channel_id,
@@ -5250,11 +5281,11 @@ impl Daemon {
                 reply_to,
                 mentions,
                 attachments,
-            } => {
-                let body = self
-                    .resolve_plugin_command(guild_id, channel_id, &body)
-                    .await?;
-                Ok(Reply::Event(
+            } => match self
+                .resolve_plugin_command(guild_id, channel_id, &body)
+                .await?
+            {
+                CommandAction::Pass(body) => Ok(Reply::Event(
                     self.client
                         .post_message_rich(
                             guild_id,
@@ -5265,8 +5296,20 @@ impl Daemon {
                             &attachments,
                         )
                         .map_err(to_ipc)?,
-                ))
-            }
+                )),
+                CommandAction::React(emoji) => {
+                    let target = reply_to.ok_or_else(|| {
+                        IpcError::invalid(
+                            "plugin commands can only react; reply to a message to let one react",
+                        )
+                    })?;
+                    Ok(Reply::Event(
+                        self.client
+                            .add_reaction(guild_id, target, &emoji)
+                            .map_err(to_ipc)?,
+                    ))
+                }
+            },
             Op::PutBlob { bytes } => {
                 Ok(Reply::BlobId(self.client.put_blob(&bytes).map_err(to_ipc)?))
             }

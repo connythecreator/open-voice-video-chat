@@ -83,12 +83,18 @@ A capability is a **declaration**, and three different gates read it:
 
 | Capability | Declared by | Enforced by this increment |
 | --- | --- | --- |
-| `read-messages` | plugin | daemon IPC (not built yet); declaration only |
-| `send-messages` | plugin | daemon IPC (not built yet); declaration only |
+| `read-messages` | plugin | daemon IPC (not built yet); declaration only. Also gates the command hook: a plugin reads the command and may ask for a reaction, but never writes an event |
 | `read-members` | plugin | daemon IPC (not built yet); declaration only |
 | `storage` | plugin | **nothing** — the bwrap profile mounts the plugin dir read-only and has no persistent data dir |
 | `network` | plugin | **nothing** — the bwrap profile has no network namespace |
 | `ui` | plugin | client (not built yet); declaration only |
+
+There is deliberately no `send-messages` capability. A plugin **cannot post**:
+not as itself, and not as the local author. The command hook can only request a
+reaction, which the daemon applies as the invoking user through the ordinary
+reaction path, and the notification hook can only suppress or allow the local
+decision. Removing the capability is a manifest-vocabulary change: a manifest
+that still declares `send-messages` is refused as an unknown capability.
 
 `CapabilitySet` is a `u8` bitset so subset checks are one mask operation, with
 a deterministic sorted encoding. `Storage` and `Network` are OS-level rights
@@ -286,17 +292,27 @@ Each hook is capability-gated and returns data only:
 
 | Request | Fields | Required capability | Reply payload |
 | --- | --- | --- | --- |
-| `Command` | `name`, `args`, `author`, `channel` | `send-messages` | `output` text |
+| `Command` | `name`, `args`, `author`, `channel` | `read-messages` | `reaction: Option<emoji>` |
 | `Decorate` | `text`, `hints` | `read-messages` | render hints |
 | `Notify` | `event`, `channel`, `mentions` | `read-messages` | `notify: bool` |
-| `Schedule` | `job` | `send-messages` | `accepted: bool` |
+| `Schedule` | `job` | `read-messages` | `accepted: bool` |
 | `Moderate` | `event` | `read-messages` | advisory `suggestion` |
+
+Every v1 hook is read-only from the plugin's side. A command reply names an
+optional emoji; the daemon adds it as the **invoking user's** reaction through
+`add_reaction`, so the invoking identity and its checks govern the write. There
+is no message-body variant in `ReplyPayload`, so a command cannot propose text
+and the daemon has no command-to-`post_message` path to wire one into. A slash
+command with no message to reply to therefore has nothing to react to and is
+refused rather than posted.
 
 `HookReply` has no field for a signature, no field naming an author to sign as,
 and no field holding an event body to import. That is a compile-time property of
-the type, not a convention: the daemon can only read a string or a list of
-strings from a reply and signs only on behalf of the local author after its own
-checks. The outer reply struct also denies unknown fields at decode time.
+the type, not a convention: the daemon can only read an optional emoji or a
+bool from a reply and signs only on behalf of the local author after its own
+checks. The outer reply struct also denies unknown fields at decode time, and a
+legacy `output` field decodes as "no reaction" because the type has no field to
+hold it.
 
 ### Deterministic ordering
 
@@ -424,11 +440,11 @@ root, `/home`, `$XDG_*`, the ovvc data directory, key material, `/etc`,
   A test-only probe must not be the thing that claims enforcement.
 * **A per-plugin data directory** for `Storage`: a writable bind, sized and
   quota'd, so `Storage` can stop being refused.
-* **The daemon side.** The host runtime exists as a library (`PluginHost`) but
-  is not wired into the daemon: no loader call site, no `ovvc-config` wiring,
-  and no IPC channel carrying `read-messages` / `send-messages` /
-  `read-members` / `ui` to a plugin. The declarations above are not honoured by
-  the daemon yet.
+* **The daemon side beyond commands and notifications.** The daemon loads
+  configured plugins (`PluginRuntime`) and dispatches the command and notify
+  hooks. There is still no IPC channel carrying `read-members` / `ui` to a
+  plugin, and scheduled jobs and moderation are not dispatched. The
+  declarations above are not honoured beyond those two hooks.
 * **The signed guild allowlist.** `SignedAllowlist` needs the
   `plugin_allowlist_hash` / `plugin_allowlist_sequence` document that
   `PluginPolicy` already reserves fields for. `PolicyFloor` is the shape that
@@ -455,7 +471,11 @@ root, `/home`, `$XDG_*`, the ovvc data directory, key material, `/etc`,
 it covers deterministic ordering, a real `bwrap` `Command` reply, wall-clock
 timeout with kill-and-continue, crash isolation and disablement, capability
 gating, `Drop` process teardown via `pgrep`, the admission refusals, and the
-refusal of a memory cap the host cannot enforce.
+refusal of a memory cap the host cannot enforce. The daemon wiring evidence is
+`crates/ovvc-daemon/tests/plugin_wire.rs`: a signed plugin's command adds the
+invoking user's reaction and writes no message, a plugin without
+`read-messages` is refused, a stock config still posts slash text unchanged,
+and the notification rule only changes the local decision.
 
 The sandbox profile evidence is `crates/ovvc-plugin/tests/sandbox_profile.rs`:
 `profile_arguments_are_minimal` always runs, and the process tests cover the

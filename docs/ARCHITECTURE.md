@@ -331,10 +331,11 @@ runtime exist (`crates/ovvc-plugin`, `5ea05a6`): signed manifests, a capability
 allowlist, a minimal-root bubblewrap profile with a tmpfs root, no network
 namespace and no access to the host home or data dir, plus a host that enforces
 a wall-clock budget and refuses an unenforced memory limit. The daemon loads
-configured plugins (`93b4c2b`) and exposes a slash-command hook, where the
-daemon signs the reply as the invoking author, and a notification rule that can
-only suppress the local decision. Scheduled jobs, moderation and a UI for
-plugins are not wired, so the frontends still hide plugin controls, and there
+configured plugins (`93b4c2b`) and exposes a slash-command hook that can only
+request the invoking user's reaction, never post a message, plus a
+notification rule that can only suppress the local decision. Scheduled jobs,
+moderation and a UI for plugins are not wired, so the frontends still hide
+plugin controls, and there
 is no server-authoritative mode or relay-only path. Media
 keys rotate per epoch, not per message, so there is forward secrecy for an old
 epoch but no full ratchet; key confirmation is explicit. Media keys are hybrid,
