@@ -607,6 +607,41 @@ async fn a_restart_does_not_surface_stale_voice_control_errors() {
         .then_some(())
     })
     .await;
+    // B is already talking when A restarts. The speaking flag is published on
+    // an edge, so this transition reaches A now and must be republished later
+    // rather than lost with the restarted daemon's memory.
+    expect(
+        client_b
+            .call(Op::SetVoiceState {
+                guild_id,
+                channel_id: voice_channel,
+                muted: false,
+                deafened: false,
+                push_to_talk: false,
+                speaking: true,
+                video: false,
+                screen_share: false,
+            })
+            .await,
+        |reply| matches!(reply, Reply::Voice(_)).then_some(()),
+    );
+    wait_for(
+        BUDGET,
+        "B speaking to reach A before the restart",
+        || async {
+            let snapshot = voice_snapshot(&client_a, guild_id, voice_channel).await;
+            snapshot
+                .as_ref()
+                .is_some_and(|call| {
+                    call.members
+                        .iter()
+                        .any(|member| member.author == author_b && member.state.speaking)
+                })
+                .then_some(())
+        },
+    )
+    .await;
+
     // Let the heartbeat loop run at least once before the restart.
     tokio::time::sleep(Duration::from_millis(1100)).await;
 
@@ -656,6 +691,43 @@ async fn a_restart_does_not_surface_stale_voice_control_errors() {
     wait_members(&client_a2, guild_id, 2).await;
     wait_members(&client_b, guild_id, 2).await;
     voice_join(&client_a2, guild_id, voice_channel).await;
+
+    // The restarted daemon must also converge to the peer that never left:
+    // its control hub starts empty, so the rejoin and the resync are the only
+    // way it can learn the established call again.
+    wait_for(
+        BUDGET,
+        "the restarted daemon to see both call members",
+        || async {
+            let snapshot = voice_snapshot(&client_a2, guild_id, voice_channel).await;
+            snapshot
+                .as_ref()
+                .is_some_and(|call| has_both(call, author_a, author_b))
+                .then_some(())
+        },
+    )
+    .await;
+
+    // A speaking transition is edge-triggered and `VoiceJoin` carries no
+    // speaking flag. B started speaking before A restarted, so without a state
+    // republish in the resync A would only learn it when B stopped and spoke
+    // again; the panel would show one `[spk]` for two talking people.
+    wait_for(
+        BUDGET,
+        "the restarted daemon to see the established peer speaking",
+        || async {
+            let snapshot = voice_snapshot(&client_a2, guild_id, voice_channel).await;
+            snapshot
+                .as_ref()
+                .is_some_and(|call| {
+                    call.members
+                        .iter()
+                        .any(|member| member.author == author_b && member.state.speaking)
+                })
+                .then_some(())
+        },
+    )
+    .await;
 
     // The rejection window is during convergence. Collect for a few seconds
     // instead of waiting on audio counters, which are not the subject here.

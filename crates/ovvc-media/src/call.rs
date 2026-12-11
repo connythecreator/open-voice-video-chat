@@ -685,7 +685,16 @@ impl VoicePlane {
                 match call.members.get_mut(&author) {
                     Some(member) => {
                         member.last_seen_ms = now_ms;
+                        // A join frame carries no speaking flag. A duplicate
+                        // join is how a daemon re-announces itself after a
+                        // restart or a late-join repair, so keep the speaking
+                        // the media plane already knows rather than clearing
+                        // it until the next detector transition. Otherwise a
+                        // peer that was talking keeps its `[spk]` only on the
+                        // side that never re-announced.
+                        let speaking = member.state.speaking && !state.muted;
                         member.state = state;
+                        member.state.speaking = speaking;
                         member.profiles = profiles;
                     }
                     None => {
@@ -920,6 +929,39 @@ mod tests {
         let member = plane.member(channel(), author(1)).expect("member");
         assert_eq!(member.joined_at_ms, 100);
         assert_eq!(member.last_seen_ms, 500);
+    }
+
+    #[test]
+    fn a_duplicate_join_keeps_the_speaking_flag() {
+        let mut plane = VoicePlane::new();
+        plane
+            .apply(
+                channel(),
+                author(1),
+                VoiceAction::Join {
+                    profiles: ProfileSet::ALL,
+                    state: state(false, true),
+                },
+                100,
+            )
+            .expect("join");
+        // A re-announcement is a `VoiceJoin`, which carries no speaking flag.
+        plane
+            .apply(
+                channel(),
+                author(1),
+                VoiceAction::Join {
+                    profiles: ProfileSet::ALL,
+                    state: VoiceMemberState::default(),
+                },
+                500,
+            )
+            .expect("rejoin");
+        let member = plane.member(channel(), author(1)).expect("member");
+        assert!(
+            member.state.speaking,
+            "a duplicate join cleared the speaking flag"
+        );
     }
 
     #[test]

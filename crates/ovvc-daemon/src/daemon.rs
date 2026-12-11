@@ -6569,12 +6569,21 @@ impl Daemon {
             .members
             .iter()
             .any(|member| member.author == frame.from);
-        if !local_in_call || sender_in_call {
+        if !local_in_call {
             return None;
         }
+        // A `VoiceJoin` is answered with our own membership even when we still
+        // hold the sender in a stale roster. A daemon that restarts keeps the
+        // same author, so the peer that never left still "has" it; treating
+        // that as converged is what left the restarted side in a one-member
+        // call. Every other frame is answered only when it proves the sender
+        // is in a call we are missing.
         let action = if matches!(&frame.kind, ControlKind::VoiceJoin { .. }) {
             VoiceResync::Announce
         } else {
+            if sender_in_call {
+                return None;
+            }
             VoiceResync::Request
         };
         Some(VoiceResyncDue {
@@ -6591,12 +6600,27 @@ impl Daemon {
     /// taught it this daemon is in the call.
     async fn announce_call_membership(&self, guild_id: GuildId, channel_id: ChannelId) {
         let members = self.members(guild_id);
+        let local = self.client.author_id();
         let outcome = {
             let mut hub = self.control.lock().await;
             hub.reannounce_voice_join(guild_id, channel_id, &members, now_ms())
         };
-        match outcome {
-            Ok(Some(outcome)) => self.broadcast_outcome(outcome).await,
+        let state = match outcome {
+            Ok(Some(outcome)) => {
+                // The join frame carries no speaking flag, and a speaking
+                // transition is edge-triggered. A peer that joined after we
+                // started talking would never learn that we already are,
+                // because the detector has no new edge to publish. Send the
+                // current full state in the same exchange as the join.
+                let state = voice_call(&outcome.snapshot, channel_id).and_then(|call| {
+                    call.members
+                        .iter()
+                        .find(|member| member.author == local)
+                        .map(|member| member.state)
+                });
+                self.broadcast_outcome(outcome).await;
+                state
+            }
             Ok(None) => return,
             Err(error) => {
                 self.report(
@@ -6606,6 +6630,21 @@ impl Daemon {
                     format!("could not re-announce the call membership: {error}"),
                 );
                 return;
+            }
+        };
+        if let Some(state) = state {
+            let outcome = {
+                let mut hub = self.control.lock().await;
+                hub.set_voice_state(guild_id, channel_id, &members, state, now_ms())
+            };
+            match outcome {
+                Ok(outcome) => self.broadcast_outcome(outcome).await,
+                Err(error) => self.log_only(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "voice resync",
+                    format!("could not republish the local call state: {error}"),
+                ),
             }
         }
         if let Some(keyring) = self.call_keyring(guild_id, channel_id).await {
