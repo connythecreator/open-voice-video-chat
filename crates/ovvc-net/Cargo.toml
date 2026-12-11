@@ -37,6 +37,7 @@ ovvc-media = { path = "../ovvc-media" }
 ovvc-nat = { path = "../ovvc-nat" }
 postcard.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]

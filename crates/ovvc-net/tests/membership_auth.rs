@@ -51,6 +51,7 @@ fn config(identity: &Identity, guild_id: GuildId, store: ovvc_core::SharedStorag
         enable_natpmp: false,
         stun_servers: Vec::new(),
         low_bandwidth: None,
+        courier: Default::default(),
     }
 }
 

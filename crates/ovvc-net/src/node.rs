@@ -32,6 +32,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::announce::{Announcement, MAX_ANNOUNCED_ADDRESSES};
+use crate::courier::CourierConfig;
 use crate::{author_for_peer, peer_id_for_author};
 
 /// Set `OVVC_NET_TRACE` (to any value) to print discovery and dial decisions
@@ -414,6 +415,10 @@ pub struct NodeConfig {
     /// The opt-in low-bandwidth transport profile. `None` (the default) keeps
     /// every frame and ephemeral send exactly as before.
     pub low_bandwidth: Option<ovvc_core::LowBandwidthTransport>,
+    /// The opt-in store-and-forward text path over a packet-radio link. Off by
+    /// default; when disabled this field is never consulted and the ordinary
+    /// request-response path is unchanged.
+    pub courier: CourierConfig,
 }
 
 impl NodeConfig {
@@ -434,6 +439,7 @@ impl NodeConfig {
             enable_natpmp: false,
             stun_servers: Vec::new(),
             low_bandwidth: None,
+            courier: CourierConfig::default(),
         }
     }
 }
@@ -542,6 +548,10 @@ pub struct NodeHandle {
     /// same guild with a different pin must restart the node rather than reuse
     /// this one.
     expected_founder: Option<AuthorId>,
+    /// The store-and-forward courier settings this node was started with. A
+    /// caller drives the courier path itself; the node never opens one on the
+    /// swarm.
+    courier: CourierConfig,
 }
 
 impl NodeHandle {
@@ -569,6 +579,15 @@ impl NodeHandle {
     /// Whether the node loop is still running.
     pub fn is_alive(&self) -> bool {
         self.status.is_alive()
+    }
+
+    /// The store-and-forward courier configuration this node was started with.
+    ///
+    /// The node does not drive the courier path itself; this is the setting a
+    /// caller uses to decide whether to run a [`crate::courier::CourierBridge`]
+    /// over a simulated or real packet radio. The default is disabled.
+    pub fn courier_config(&self) -> CourierConfig {
+        self.courier
     }
 
     pub fn broadcast(&self, event: SignedEvent) {
@@ -850,6 +869,7 @@ pub async fn start_with_expected_founder_and_admission(
         command_tx,
         status,
         expected_founder,
+        courier: config.courier,
     })
 }
 
