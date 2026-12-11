@@ -5709,6 +5709,7 @@ dependencies = [
  "ovvc-core",
  "ovvc-frontend",
  "ovvc-ipc",
+ "ovvc-net",
  "ovvc-remote",
  "ovvc-theme",
  "serde",

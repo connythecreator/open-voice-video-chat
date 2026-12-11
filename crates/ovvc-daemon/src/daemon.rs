@@ -557,6 +557,13 @@ pub struct Daemon {
     /// one of these back while it is still working through its list: the click
     /// wins over the saved intent, and the intent is kept for the next start.
     session_offline: Mutex<HashSet<GuildId>>,
+    /// Filesystem root the firewall check reads. Production is `/`; a unit test
+    /// swaps in a fixture directory so the check is deterministic without
+    /// touching the host.
+    firewall_root: PathBuf,
+    /// Ports already reported as firewall-blocked, so a repair retry does not
+    /// repeat the same warning every interval.
+    firewall_warned: Mutex<HashSet<u16>>,
     /// Last automatic voice resync per call, so a burst of diverging frames
     /// produces one announcement rather than one per frame.
     voice_resync_at: Mutex<HashMap<(GuildId, ChannelId), u64>>,
@@ -642,6 +649,8 @@ impl Daemon {
             plugins,
             saved_network,
             session_offline: Mutex::new(HashSet::new()),
+            firewall_root: PathBuf::from("/"),
+            firewall_warned: Mutex::new(HashSet::new()),
             voice_resync_at: Mutex::new(HashMap::new()),
             log,
             low_bandwidth: AtomicBool::new(low_bandwidth_enabled),
@@ -748,6 +757,42 @@ impl Daemon {
 
     pub fn request_shutdown(&self) {
         let _ = self.shutdown.send(true);
+    }
+
+    /// Warn once when an active host firewall would block the inbound listen
+    /// port a node was started with.
+    ///
+    /// This never blocks startup and never changes a rule. It reads the files
+    /// a non-root user can read and reports `Blocked` or `Unknown` with the
+    /// exact command a person can run. A port already warned in this process
+    /// is skipped, so the repair tick cannot repeat the line.
+    fn warn_if_firewall_blocks(&self, guild_id: Option<GuildId>, listen: &[String]) {
+        for port in ovvc_net::firewall::concrete_tcp_ports(listen) {
+            let report = ovvc_net::firewall::check_in(&self.firewall_root, port);
+            if !report.verdict.needs_warning() {
+                continue;
+            }
+            let first = self
+                .firewall_warned
+                .lock()
+                .expect("firewall warning mutex poisoned")
+                .insert(port);
+            if !first {
+                continue;
+            }
+            let mut message = format!(
+                "host firewall may block inbound TCP {port}: {}",
+                report.summary_line()
+            );
+            if let ovvc_net::firewall::Verdict::Unknown(reason) = &report.verdict {
+                message.push_str(&format!(" ({reason})"));
+            }
+            let commands = report.commands_line();
+            if !commands.is_empty() {
+                message.push_str(&format!("; allow it with: {commands}"));
+            }
+            self.report(ErrorClass::Operational, guild_id, "firewall", message);
+        }
     }
 
     // --- peer-network intent ----------------------------------------------
@@ -902,6 +947,7 @@ impl Daemon {
                     continue;
                 }
             };
+            let listen = intent.listen.clone();
             match self.client.connect(guild_id, options).await {
                 Ok(()) => {
                     // The connect itself takes time. A frontend may have sent
@@ -916,6 +962,7 @@ impl Daemon {
                             .remove(guild_id);
                         continue;
                     }
+                    self.warn_if_firewall_blocks(Some(guild_id), &listen);
                     self.network
                         .lock()
                         .expect("network state mutex poisoned")
@@ -992,6 +1039,7 @@ impl Daemon {
                     continue;
                 }
             };
+            let listen = intent.listen.clone();
             match self.client.connect(guild_id, options).await {
                 Ok(()) => {
                     if self.is_session_offline(guild_id) {
@@ -1001,6 +1049,7 @@ impl Daemon {
                             .expect("network state mutex poisoned")
                             .remove(guild_id);
                     } else {
+                        self.warn_if_firewall_blocks(Some(guild_id), &listen);
                         self.network
                             .lock()
                             .expect("network state mutex poisoned")
@@ -5434,6 +5483,7 @@ impl Daemon {
                         intent.dial.push(address.clone());
                     }
                 }
+                let listen = options.listen.clone();
                 let options = network_options(options)?;
                 let guild = self
                     .client
@@ -5441,6 +5491,7 @@ impl Daemon {
                     .await
                     .map_err(to_ipc)?;
                 let guild_id = guild.id;
+                self.warn_if_firewall_blocks(Some(guild_id), &listen);
                 self.network
                     .lock()
                     .expect("network state mutex poisoned")
@@ -5451,11 +5502,13 @@ impl Daemon {
             }
             Op::Connect { guild_id, options } => {
                 let intent = SavedNetwork::new(guild_id, true, &options);
+                let listen = options.listen.clone();
                 let options = network_options(options)?;
                 self.client
                     .connect(guild_id, options)
                     .await
                     .map_err(to_ipc)?;
+                self.warn_if_firewall_blocks(Some(guild_id), &listen);
                 self.network
                     .lock()
                     .expect("network state mutex poisoned")
@@ -5901,6 +5954,13 @@ impl Daemon {
             features.push("low-bandwidth".to_string());
         }
         features.push(format!("membership-auth: {}", self.membership_auth_model()));
+        let firewall_port =
+            ovvc_net::firewall::concrete_tcp_ports(&self.config.daemon.network.listen)
+                .first()
+                .copied()
+                .unwrap_or(ovvc_net::firewall::DEFAULT_PORT);
+        let firewall =
+            ovvc_net::firewall::check_in(&self.firewall_root, firewall_port).summary_line();
         DaemonCapabilities {
             audio_backends_compiled: ovvc_audio::compiled_backends()
                 .into_iter()
@@ -5915,6 +5975,7 @@ impl Daemon {
             ],
             media_transport_selected: self.config.media.transport.clone(),
             features,
+            firewall,
             video_descriptor_only: false,
         }
     }
@@ -8911,6 +8972,74 @@ mod tests {
             features.iter().any(|feature| feature == "low-bandwidth"),
             "{features:?}"
         );
+    }
+
+    #[test]
+    fn a_blocked_firewall_warns_once_and_does_not_stop_the_daemon() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = tempfile::tempdir().expect("fixture root");
+        std::fs::create_dir_all(root.path().join("etc/ufw")).expect("ufw dir");
+        std::fs::write(root.path().join("etc/ufw/ufw.conf"), "ENABLED=yes\n").expect("ufw.conf");
+        std::fs::write(
+            root.path().join("etc/ufw/user.rules"),
+            "-A ufw-user-input -p tcp --dport 22 -j ACCEPT\n",
+        )
+        .expect("user.rules");
+
+        let mut daemon = test_daemon(dir.path());
+        daemon.firewall_root = root.path().to_path_buf();
+        let mut events = daemon.subscribe();
+        let listen = vec!["/ip4/0.0.0.0/tcp/41000".to_string()];
+
+        // The repair tick calls this on every retry; only one line may land.
+        daemon.warn_if_firewall_blocks(None, &listen);
+        daemon.warn_if_firewall_blocks(None, &listen);
+
+        let mut warnings = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let DaemonEvent::Diagnostic(diagnostic) = event {
+                warnings.push(diagnostic.message);
+            }
+        }
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("41000"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("sudo ufw allow 41000/tcp"),
+            "{warnings:?}"
+        );
+
+        // The daemon still answers after the warning, so startup was not
+        // blocked and the process is not in a failed state.
+        let firewall = daemon.capabilities().firewall;
+        assert!(
+            firewall.contains("ufw active, port 41000 blocked"),
+            "{firewall}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_firewall_warns_once_as_unknown() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = tempfile::tempdir().expect("fixture root");
+        std::fs::create_dir_all(root.path().join("etc/ufw")).expect("ufw dir");
+        std::fs::write(root.path().join("etc/ufw/ufw.conf"), "ENABLED=yes\n").expect("ufw.conf");
+
+        let mut daemon = test_daemon(dir.path());
+        daemon.firewall_root = root.path().to_path_buf();
+        let mut events = daemon.subscribe();
+        let listen = vec!["/ip4/0.0.0.0/tcp/41000".to_string()];
+
+        daemon.warn_if_firewall_blocks(None, &listen);
+        daemon.warn_if_firewall_blocks(None, &listen);
+
+        let mut warnings = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let DaemonEvent::Diagnostic(diagnostic) = event {
+                warnings.push(diagnostic.message);
+            }
+        }
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("need root"), "{warnings:?}");
     }
 
     fn membership_feature(daemon: &Daemon) -> String {
