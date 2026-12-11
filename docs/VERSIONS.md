@@ -1,0 +1,79 @@
+# Protocol and format versions
+
+Every wire protocol, on-disk format and compatibility contract carries an
+explicit version. At **v1.0.0 these values are pinned**: the numbers below are
+the v1.0.0 contract. They are not reset at the release; they are frozen and
+incremented from here.
+
+`scripts/check-version-pins.sh` parses the machine-readable block at the bottom
+of this file and verifies each value against the constant in the source tree. A
+mismatch fails the check. The gate runs it before tagging.
+
+## Rules
+
+- **Pinned at v1.0.0.** The values in the block are the v1.0.0 values. A release
+  never renumbers a protocol to match its own version; it records the current
+  numbers and moves them only when the contract changes.
+- **Increment by change, not by release.** A release that changes no wire,
+  format or compatibility contract leaves every number alone, however large the
+  version bump.
+- **Breaking change** → bump the major component (or the numeric version by one
+  where the type is a plain `u8`/`u16` counter) and state the incompatibility in
+  `CHANGELOG.md` and the relevant protocol doc.
+- **Additive change** → bump the minor component where the type has one
+  (`IPC_PROTOCOL` is `major.minor`); otherwise bump the counter and keep the
+  decoder accepting the old shape.
+- **No silent change.** A PR that alters a shape but not its version is a bug,
+  and the check script cannot catch it: review must.
+- **Deprecation window.** An old shape is decoded for at least one minor release
+  after the replacement ships, unless it is a security fix, which may be removed
+  immediately and must be named in `CHANGELOG.md`.
+
+## The pinned set
+
+| Constant | Meaning | Consumer |
+| --- | --- | --- |
+| `PROTOCOL` | guild request-response protocol | `ovvc-net` |
+| `KAD_PROTOCOL` | DHT protocol id | `ovvc-net` |
+| `IDENTIFY_PROTOCOL` | Identify protocol id | `ovvc-net` |
+| `ANNOUNCE_VERSION` | peer announcement format | `ovvc-net` |
+| `IPC_PROTOCOL` | daemon/client major.minor | `ovvc-ipc` |
+| `IPC_VERSION` | monotonic IPC op counter | `ovvc-ipc` |
+| `CONTROL_VERSION` | control frame version | `ovvc-control` |
+| `EVENT_VERSION` | signed event body version | `ovvc-core` |
+| `INVITE_VERSION` | invite code version | `ovvc-core` |
+| `POLICY_VERSION` | guild policy schema | `ovvc-core` |
+| `CONFIG_VERSION` | layered config schema | `ovvc-config` |
+| `SHARD_FORMAT_VERSION` | redb shard layout | `ovvc-store` |
+| `MEDIA_VERSION` | media packet version | `ovvc-media` |
+| `VIDEO_FRAGMENT_VERSION` | video fragment version | `ovvc-media` |
+| `COURIER_VERSION` | courier bundle version | `ovvc-media` |
+| `MEDIA_KEY_VERSION` | media key schedule version | `ovvc-crypto` |
+| `SIGNATURE_ENVELOPE_VERSION` | hybrid signature envelope | `ovvc-crypto` |
+| `ABI_VERSION` | plugin manifest ABI | `ovvc-plugin` |
+
+`SDK_VERSION` is added to this set when the `ovvc-sdk` crate lands, and pinned
+in the same commit that creates it.
+
+## Machine-readable pins
+
+```pins
+PROTOCOL=/ovvc/2
+KAD_PROTOCOL=/ovvc/kad/1
+IDENTIFY_PROTOCOL=/ovvc/identify/1
+ANNOUNCE_VERSION=1
+IPC_PROTOCOL=11.0
+IPC_VERSION=27
+CONTROL_VERSION=11
+EVENT_VERSION=2
+INVITE_VERSION=3
+POLICY_VERSION=2
+CONFIG_VERSION=2
+SHARD_FORMAT_VERSION=1
+MEDIA_VERSION=1
+VIDEO_FRAGMENT_VERSION=1
+COURIER_VERSION=1
+MEDIA_KEY_VERSION=2
+SIGNATURE_ENVELOPE_VERSION=1
+ABI_VERSION=1
+```
