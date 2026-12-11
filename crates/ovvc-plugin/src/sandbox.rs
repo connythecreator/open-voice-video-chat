@@ -17,8 +17,10 @@
 //! [`SandboxSupport::best`] walks this list and returns the first entry that is
 //! available:
 //!
-//! 1. [`Sandbox::Bubblewrap`], which unshares namespaces and mounts a
-//!    read-only root;
+//! 1. [`Sandbox::Bubblewrap`], which unshares namespaces and builds a
+//!    **minimal** root (an empty tmpfs plus the plugin directory and the
+//!    runtime files a process needs to start), never a read-only view of the
+//!    host root;
 //! 2. no backend at all, in which case a third-party plugin is refused.
 //!
 //! Landlock and seccomp will be inserted after bubblewrap once they can be
@@ -192,7 +194,7 @@ impl fmt::Display for SandboxSupport {
 /// A backend that can actually run a plugin process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sandbox {
-    /// Unprivileged namespaces and a read-only root via `bwrap`.
+    /// Unprivileged namespaces and a minimal, allowlisted root via `bwrap`.
     Bubblewrap,
 }
 
@@ -224,16 +226,47 @@ impl Sandbox {
 
     /// Build the `bwrap` command for one plugin.
     ///
-    /// The profile is fixed: no network, a read-only host root, a private
-    /// `/tmp`, fresh PID, IPC, UTS and cgroup namespaces, a fresh `/proc` and
-    /// `/dev`, a cleared environment, and the plugin directory as the only
-    /// working directory. `--die-with-parent` ties the plugin's lifetime to
-    /// this process.
+    /// The profile is a **minimal root**, not a read-only view of the host:
     ///
-    /// The plugin directory is bound onto itself after the private `/tmp` so a
-    /// plugin installed under `/tmp` still exists inside the sandbox. That
-    /// bind is also the only host path named explicitly; everything else is
-    /// read-only through `--ro-bind / /`.
+    /// ```text
+    /// --tmpfs /                             (empty root, not --ro-bind / /)
+    /// --tmpfs /tmp
+    /// --proc /proc  --dev /dev
+    /// --ro-bind <plugin-dir> <plugin-dir>   (the only host data path)
+    /// --ro-bind /bin/sh /bin/sh             (the one script interpreter)
+    /// --ro-bind /lib /lib                   (loader + libraries, if present)
+    /// --ro-bind /lib64 /lib64
+    /// --ro-bind /usr/lib /usr/lib
+    /// --ro-bind /usr/lib64 /usr/lib64
+    /// --clearenv --setenv PATH /usr/bin:/bin
+    /// --chdir <plugin-dir> -- <plugin-dir>/<entrypoint>
+    /// ```
+    ///
+    /// `--ro-bind / /` was the old profile and it was wrong: read-only is not
+    /// isolation. Running as the same uid, a plugin could still read every
+    /// world-readable file and, because mode bits were the only gate, a `0600`
+    /// file owned by that same uid, including the ovvc data directory and
+    /// `identity.key`. An empty root removes those paths entirely; only the
+    /// plugin directory and the runtime files a process needs to start exist.
+    ///
+    /// The rule for what is bound:
+    ///
+    /// * a static entrypoint needs **nothing** beyond the plugin directory;
+    /// * a dynamically linked entrypoint needs the loader and its libraries,
+    ///   which is why `/lib`, `/lib64`, `/usr/lib` and `/usr/lib64` are bound
+    ///   read-only when they exist;
+    /// * a shell script needs its interpreter, and `/bin/sh` is the one this
+    ///   profile provides. `/usr/bin` is not bound wholesale, so a plugin that
+    ///   calls an external utility must ship a static binary (or wait for a
+    ///   per-plugin runtime decision); it does not silently inherit the host's
+    ///   PATH contents.
+    ///
+    /// `/home`, the ovvc data directory, `$XDG_*`, `/etc` and any key material
+    /// are not bound, so they do not exist inside the sandbox.
+    ///
+    /// The profile still unshares the network, PID, IPC and UTS namespaces,
+    /// clears the environment and drops every capability. `--die-with-parent`
+    /// ties the plugin's lifetime to this process.
     pub fn command(self, dir: &Path, entrypoint: &Path) -> Command {
         let mut command = Command::new("bwrap");
         command
@@ -245,8 +278,10 @@ impl Sandbox {
             .arg("--unshare-uts")
             .arg("--cap-drop")
             .arg("ALL")
-            .arg("--ro-bind")
-            .arg("/")
+            // An empty root. This is the security boundary: the host root is
+            // never visible, so no host file outside the explicit binds below
+            // can be read.
+            .arg("--tmpfs")
             .arg("/")
             .arg("--tmpfs")
             .arg("/tmp")
@@ -254,9 +289,24 @@ impl Sandbox {
             .arg("/proc")
             .arg("--dev")
             .arg("/dev")
+            // The plugin directory is the only host data path. It is read-only.
             .arg("--ro-bind")
             .arg(dir)
             .arg(dir)
+            // The one interpreter provided for shell-script plugins.
+            .arg("--ro-bind")
+            .arg("/bin/sh")
+            .arg("/bin/sh");
+
+        // A dynamically linked entrypoint needs the loader and its libraries.
+        // Bind each runtime directory that exists on this host, read-only.
+        for runtime in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
+            if Path::new(runtime).exists() {
+                command.arg("--ro-bind").arg(runtime).arg(runtime);
+            }
+        }
+
+        command
             .arg("--clearenv")
             .arg("--setenv")
             .arg("PATH")

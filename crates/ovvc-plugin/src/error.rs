@@ -100,6 +100,94 @@ pub enum PluginError {
     #[error("no sandbox backend available")]
     NoSandboxBackend,
 
+    /// A plugin with this id is already registered on the host.
+    #[error("plugin {name:?} is already registered")]
+    AlreadyRegistered {
+        /// The plugin id (its manifest name).
+        name: String,
+    },
+
+    /// `start` was called for a plugin that is already running. This is a
+    /// distinct error, not a no-op, so a caller cannot accidentally start a
+    /// second sandboxed process for one plugin.
+    #[error("plugin {name:?} is already running")]
+    AlreadyRunning {
+        /// The plugin id.
+        name: String,
+    },
+
+    /// `stop` was called for a plugin that is not running.
+    #[error("plugin {name:?} is not running")]
+    NotRunning {
+        /// The plugin id.
+        name: String,
+    },
+
+    /// No plugin with this id is registered on the host.
+    #[error("plugin {name:?} is unknown to this host")]
+    UnknownPlugin {
+        /// The plugin id.
+        name: String,
+    },
+
+    /// The plugin failed earlier and is disabled until the host restarts it.
+    #[error("plugin {name:?} failed and is disabled: {reason}")]
+    PluginFailed {
+        /// The plugin id.
+        name: String,
+        /// The recorded failure reason.
+        reason: String,
+    },
+
+    /// A hook exceeded the per-invocation wall-clock budget. The host killed
+    /// the plugin process before returning this error.
+    #[error("plugin {plugin:?} exceeded the {wall_clock_ms} ms hook budget and was killed")]
+    HookTimeout {
+        /// The plugin id.
+        plugin: String,
+        /// The budget it exceeded, in milliseconds.
+        wall_clock_ms: u64,
+    },
+
+    /// The plugin process exited or closed its reply stream mid-dispatch.
+    #[error("plugin {plugin:?} crashed: {reason}")]
+    PluginCrashed {
+        /// The plugin id.
+        plugin: String,
+        /// What the host observed.
+        reason: String,
+    },
+
+    /// A plugin reply exceeded the host's output cap.
+    #[error("plugin {plugin:?} reply exceeded the {limit}-byte output cap")]
+    OutputTooLarge {
+        /// The plugin id.
+        plugin: String,
+        /// The configured cap, in bytes.
+        limit: usize,
+    },
+
+    /// A plugin reply could not be decoded as a [`crate::HookReply`], or did
+    /// not answer the hook it was sent.
+    #[error("plugin {plugin:?} protocol error: {reason}")]
+    Protocol {
+        /// The plugin id.
+        plugin: String,
+        /// What was wrong with the reply.
+        reason: String,
+    },
+
+    /// The host cannot enforce a memory cap without a cgroup it does not
+    /// create, so it refuses rather than reporting a limit it does not have.
+    #[error(
+        "cannot enforce a {requested}-byte memory limit without a cgroup; \
+         refusing to claim a limit the host does not have"
+    )]
+    MemoryLimitUnsupported {
+        /// The requested cap, in bytes.
+        requested: u64,
+    },
+
     /// Reading a manifest, a plugin file, or probing the host failed.
     #[error("i/o: {0}")]
     Io(#[from] io::Error),
