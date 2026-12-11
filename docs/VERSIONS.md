@@ -33,7 +33,7 @@ mismatch fails the check. The gate runs it before tagging.
 
 | Constant | Meaning | Consumer |
 | --- | --- | --- |
-| `PROTOCOL` | guild request-response protocol | `ovvc-net` |
+| `PROTOCOL` | guild request-response protocol (`/ovvc/3`; `/ovvc/2` is refused at the handshake, `PROTOCOL_LEGACY`) | `ovvc-net` |
 | `KAD_PROTOCOL` | DHT protocol id | `ovvc-net` |
 | `IDENTIFY_PROTOCOL` | Identify protocol id | `ovvc-net` |
 | `ANNOUNCE_VERSION` | peer announcement format | `ovvc-net` |
@@ -58,7 +58,7 @@ in the same commit that creates it.
 ## Machine-readable pins
 
 ```pins
-PROTOCOL=/ovvc/2
+PROTOCOL=/ovvc/3
 KAD_PROTOCOL=/ovvc/kad/1
 IDENTIFY_PROTOCOL=/ovvc/identify/1
 ANNOUNCE_VERSION=1
