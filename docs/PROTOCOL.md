@@ -18,13 +18,18 @@ refused at the boundary instead of being misread.
 | Surface | Current version | Constant |
 | --- | --- | --- |
 | Event log | 2, with version 1 readable forever | `EVENT_VERSION` |
-| Invite | 2, with version 1 decodable | `INVITE_VERSION` |
+| Invite | 3, with versions 1 and 2 decodable | `INVITE_VERSION` |
+| Guild sync protocol | `/ovvc/3`, with `/ovvc/2` refused at the handshake | `PROTOCOL` |
 | Control plane | 11 | `CONTROL_VERSION` |
-| Local IPC | 11.0, flat counter 27 | `IPC_PROTOCOL`, `IPC_VERSION` |
+| Local IPC | 11.1, flat counter 28 | `IPC_PROTOCOL`, `IPC_VERSION` |
 | Guild policy | 2 | `POLICY_VERSION` |
 | Configuration file | 2 | `CONFIG_VERSION` |
 | Media packet | 1 | `MEDIA_VERSION` |
 | Media key schedule | 2 | `MEDIA_KEY_VERSION` |
+
+The full pinned set of 18 values, including the plugin manifest ABI, is in
+[VERSIONS.md](VERSIONS.md) and is checked mechanically by
+`scripts/check-version-pins.sh`.
 
 ## 1. Signed event log
 
@@ -62,8 +67,9 @@ SignedEvent {
   pair, so an unknown tag is preserved and ignored. A reader accepts versions 1
   and 2.
 * **Event kinds.** `GuildCreated`, `ChannelCreated`, `CategoryCreated`,
-  `MemberJoined`, `MemberRenamed`, `MemberLeft`, `Message` and its later
-  versions, `MessageEdited`, `MessageDeleted`, `ReactionAdded`,
+  `MemberJoined`, `MemberJoinedV2` (the proof-backed admission join),
+  `MemberRenamed`, `MemberLeft`, `Message` and its later versions,
+  `MessageEdited`, `MessageDeleted`, `ReactionAdded`,
   `ReactionRemoved`, `ReadUpTo`, `MemberProfileUpdated`, `DirectMessageOpened`
   and an `Unknown` carrier for a newer tag.
 * **Causality.** `seq` is the author's sequence number and `prev` is the
@@ -89,12 +95,20 @@ SignedEvent {
   is reported as a duplicate before the head check, so recovery and retry stay
   idempotent. Local writes build `seq`/`prev` from the same state and apply the
   per-kind field rules at the call sites, but `append_new_event` does not run
-  `validate_import`; the write path still relies on the membership/roles gate.
-* **Roster is a record, not a gate.** The store keeps `MEMBER_HISTORY` and
+  `validate_import`; a local write is trusted because the caller holds the
+  identity, not because it passed the roster gate.
+* **Roster admission is enforced.** The store keeps `MEMBER_HISTORY` and
   answers `author_was_member_at(guild, author, (lamport, event_id))`, and a
-  founder can write a `RosterAdopted` marker (reserved tag 20 `Unknown`). The
-  marker records the admitted set; it does not enforce admission. A guild id
-  alone still reads and writes the log until membership-auth Stage 2 lands.
+  founder can write a `RosterAdopted` marker (reserved tag 20 `Unknown`). When
+  the marker exists, or when a `MemberJoinedV2` has been applied,
+  `validate_import` refuses any non-membership event whose author was not on the
+  roster strictly before the event's `(lamport, event_id)` position
+  (`343e123`). `MemberJoined`, `MemberJoinedV2` and `RosterAdopted` are the
+  exception, because the join is what admits the author; the founder is exempt
+  because guild creation predates its own join. A guild with no marker is legacy:
+  it imports and serves as before and logs one warning, and `Store::adopt_roster`
+  freezes the current roster. The warning names `ovvc guild adopt-roster <guild>`;
+  that CLI subcommand is not in this tree yet, so adoption is a library call.
 * **Log recovery.** Each record carries a trailing CRC32C. A torn tail is
   truncated to the last good record; an interior checksum failure is a hard
   `corrupt event log` error instead of a silent skip. A durable recovery cursor
@@ -126,35 +140,43 @@ SignedEvent {
   there is no erasure coding.
 * **Invites.** An invite is a signed `InviteBody` with a guild id, guild name,
   host author id, dial addresses, creation time, optional expiry and the
-  **founder** author id it pins. Version 2 is the current shape: the signer is
-  `host`, the signing domain is `ovvc/invite/v2\0`, and the signed body covers
-  `founder`. Minting (`Invite::new_with_founder`) and verification both require
-  `host == founder`, so a member cannot mint a code that looks authoritative
-  for a commune they do not own; the pin also stops a stranger who knows the
-  guild id from claiming a fresh `GuildCreated` before the real history
-  arrives. An unpinned connect for an existing guild reads the pin from the
-  stored guild, so resume and repair keep the same founder. The encoded form is
-  limited to 8192 characters, and the signature
-  binds the guild id, name, founder and addresses together, so a peer cannot
-  rewrite the destination or the pin of an invite.
-* **Version 1 invites.** A v1 code still decodes. Its body has no `founder`
-  field, so `Invite::decode` reads it with the legacy reader under the
-  `ovvc/invite/v1\0` domain and normalises `founder = host`: the host is the
-  only authority the code names, so it is the safest available pin. A v1 body
-  cannot carry a delegated admin. Its signature covers only the v1 fields, so a
-  body whose `founder` differs from `host` would carry an unsigned pin;
-  `verify` rejects every such body for all versions. Delegated admin invites
-  are not modelled yet and need the roster roles plus a v2-signed founder pin.
-* **Version 3 is in flight, not shipped.** The membership-auth lane is adding a
-  v3 body with `founder`, `invite_id`, `single_use` and `invitee`, while v1 and
-  v2 still decode. It is not in this tree; v2 remains the current shipped
-  shape.
+  **founder** author id it pins. Version 3 is the current shape (`INVITE_VERSION
+  = 3`): every version 2 field plus `invite_id` (16 random bytes),
+  `single_use` and an optional `invitee`. The signing domain is
+  `ovvc/invite/v3\0`, and the signed body covers the founder, the id and the
+  admission options, so none of them can be edited after minting. Minting
+  (`Invite::new_with_founder`, `new_with_admission`) and verification both
+  require `host == founder`, so a member cannot mint a code that looks
+  authoritative for a commune they do not own; the pin also stops a stranger
+  who knows the guild id from claiming a fresh `GuildCreated` before the real
+  history arrives. An unpinned connect for an existing guild reads the pin from
+  the stored guild, so resume and repair keep the same founder. The encoded
+  form is limited to 8192 characters.
+* **Admission proof.** A version 3 join carries an `AdmissionProof` in its
+  `MemberJoinedV2` event and optionally in `Hello`. The proof binds the guild,
+  the author, the invite and the local clock; the store refuses a proof that
+  names a founder other than the guild's, and refuses a single-use `invite_id`
+  when it has already admitted a **different** author. Replaying the exact same
+  event is idempotent; a multi-use code stays redeemable by any bearer, and an
+  `invitee` is checked when the code names one. A version 2 proof is rejected on
+  sight because it carries no `invite_id`.
+* **Version 1 and 2 invites.** Both still decode and verify. A v1 body has no
+  `founder` field, so `Invite::decode` reads it under `ovvc/invite/v1\0` and
+  normalises `founder = host`: the host is the only authority the code names, so
+  it is the safest available pin. A v1 body cannot carry a delegated admin, and
+  `verify` rejects a body whose `founder` differs from `host` for every version.
+  A v2 body keeps its `ovvc/invite/v2\0` domain and decodes with an all-zero
+  `invite_id`, `single_use = false` and no `invitee`.
+* **Delegated admin invites** are not modelled yet and need roster roles plus
+  the v3-signed founder pin.
 
 ## 2. Peer sync and forwarding
 
 `ovvc-net` uses libp2p. The transport is TCP with Noise and Yamux, and the
-request-response behaviour carries the sync exchange on protocol `/ovvc/1`.
-Kademlia uses `/ovvc/kad/1` and identify uses `/ovvc/identify/1`.
+request-response behaviour carries the sync exchange on protocol `/ovvc/3`
+(`PROTOCOL`). Kademlia uses `/ovvc/kad/1` and identify uses `/ovvc/identify/1`.
+A peer that speaks only `/ovvc/2` (`PROTOCOL_LEGACY`) is refused, and the
+diagnostic names both versions so an operator knows to upgrade both ends.
 
 The libp2p peer id is derived from the same Ed25519 key as the author id, so a
 dial can be pinned to the expected author and a relay cannot substitute a
@@ -173,6 +195,15 @@ members of the same commune, with retry and backoff, so a line topology
 converges without a direct link between every pair. A failed or timed-out sync
 clears its marker and retries with exponential backoff, and a periodic
 low-priority resync fills any gap left by a missed forward.
+
+**Membership gate.** `Sync`, `Deliver`, `Control`, `Blob` and `Media` require the
+connection's author to be on the guild roster, or the connection to have
+presented a valid `Hello` admission proof (`343e123`). The peer id pins the
+author key, so the gate cannot be satisfied by naming someone else. A guild with
+no roster marker is legacy: it is allowed through after a one-time warning, so
+an upgrade does not lock the commune out before its founder adopts a roster. A
+request that fails the gate is answered with a stable `membership required`
+error.
 
 **Inbound request budget.** `Sync`, `Deliver`, `Blob` and `Media` pass through
 one per-peer token bucket (burst 32, refill 16/s), a process-wide bucket (burst
@@ -310,13 +341,14 @@ another user on the same host cannot attach.
   After the handshake the limit is `MAX_ATTACHMENT_BYTES` plus 1 MiB, because
   `PutBlob` carries a whole attachment in one frame, so neither end needs a
   chunked upload protocol.
-* **Compatibility.** `IPC_PROTOCOL` is 11.0 and the flat `IPC_VERSION` counter
-  is 27. Compatibility is decided on the major number alone, so an 11.x client
+* **Compatibility.** `IPC_PROTOCOL` is 11.1 and the flat `IPC_VERSION` counter
+  is 28. Compatibility is decided on the major number alone, so an 11.x client
   and an 11.y daemon keep talking when only additive frames changed. A
   postcard-incompatible shape change bumps the major number. Version 10.0
   added the adaptive voice-profile fields to `VoiceAudioStats`; version 11.0
   added `media_key_schedule` and `key_confirmed`, a postcard shape change that
-  a 10.x frontend cannot decode.
+  a 10.x frontend cannot decode; version 11.1 adds `DaemonEvent::Resync
+  { skipped }` (`91a5575`), an additive frame.
 * **Capabilities.** The registry is closed and both ends only advertise known
   names. The daemon advertises `voice`, `voice-audio`, `control`, `presence`,
   `typing`, `dm`, `attachments`, `notifications`, `policy`, `capabilities` and
@@ -328,12 +360,13 @@ another user on the same host cannot attach.
   This is the honest answer a frontend uses instead of guessing from its own
   feature flags.
 * **Events.** The daemon fans events out to attached frontends over a bounded
-  broadcast channel (`EVENT_CAPACITY = 512`). In this pass a slow frontend does
-  **not** see a lag notification: the daemon's per-connection forwarder and
-  `ovvc-remote` both receive `Lagged` and continue, so events are dropped
-  silently and a frontend can miss them without being told to reload history.
-  The `lag-resync` lane is meant to replace that silent drop with a resync
-  signal and is unmerged.
+  broadcast channel (`EVENT_CHANNEL_CAPACITY = 512`). A frontend that falls
+  behind is not dropped silently: the daemon's per-connection forwarder sees
+  `Lagged(skipped)`, writes `DaemonEvent::Resync { skipped }`, and the frontend
+  reloads history and control state from storage instead of trusting the
+  incremental events it did get (`91a5575`, `245e550`). `ovvc-remote` maps a
+  lag it detects itself to `ClientEvent::Resync { skipped }`, so the GUI and TUI
+  both react to the gap.
 * **Concurrency and timeouts.** Each attached connection runs at most
   `REQUEST_CONCURRENCY = 8` requests at once; further requests wait their turn,
   so one frontend cannot flood the daemon. A frontend call defaults to a 30 s
@@ -358,9 +391,10 @@ another user on the same host cannot attach.
   outcomes must be treated as a refusal.
 * An IPC handshake compares the major protocol number. A major mismatch is
   refused before any request is parsed.
-* An invite is version 2. Version 1 codes stay decodable and normalise
-  `founder` to the signed host; a v1 code cannot name a founder other than its
-  host, and a v2 body with `host != founder` is refused at verify.
+* An invite is version 3. Versions 1 and 2 stay decodable: v1 normalises
+  `founder` to the signed host, and v2 keeps its own signing domain and
+  decodes with an all-zero `invite_id`. A proof for a pre-v3 body is refused.
+  A body with `host != founder` is refused at verify for every version.
 * A configuration file is migrated from version 1 to version 2 before
   deserialisation. A missing additive table takes its default and does not
   force a rewrite.

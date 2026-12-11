@@ -23,6 +23,13 @@ the network map, star voice, video, avatars and an optional IRCv3 gateway.
   replies, mentions, edits, deletes, reactions, reads, member profiles and
   direct messages are Ed25519-signed events in an append-only log. A peer
   verifies and validates an event before it enters the local store.
+* **Enforced membership admission.** The guild protocol is `/ovvc/3`. A guild
+  that has adopted a roster refuses content from an author who was not on it at
+  the event's `(lamport, event_id)` position, `Hello` may carry a signed
+  admission proof from a version 3 invite, and `Sync`, `Deliver`, `Control`,
+  `Blob` and `Media` require a roster member or that proof. A single-use invite
+  is refused on a second author, and a `/ovvc/2` peer is refused with a message
+  naming both versions.
 * **Local-first operation.** A commune with no reachable peer still works from
   the local store, and the next sync fills the gaps.
 * **Peer-to-peer networking.** libp2p over TCP with Noise and Yamux, a
@@ -83,13 +90,18 @@ controls. The policy view is read-only.
 * **Video in the TUI.** The GUI carries camera and screen share, the TUI does
   not. Video is single-layer VP9, and a hardware encoder that emits several
   spatial layers in one access unit is not supported.
-* **Plugins.** There is no plugin loader, sandbox or directory browser.
+* **Plugins.** `ovvc-plugin` provides signed manifests, a policy floor, a
+  minimal-root bubblewrap sandbox and a host runtime as a library (`5ea05a6`,
+  `b4dca30`). It is not wired into the daemon, so there is no plugin loader,
+  plugin control or directory browser yet.
 * **Policy enforcement.** Guild policy is a signed, versioned read model. The
   settings and policy views are read-only, and enforcement, signed policy
   events and policy-driven media keys are not in v0.1.
-* **Membership admission.** The store records a roster (`MEMBER_HISTORY`, the
-  `RosterAdopted` marker) but does not enforce it. Knowing a guild id is still
-  enough to read and write its log until membership-auth Stage 2 lands.
+* **Roster adoption.** A guild with no roster marker (`RosterAdopted` or an
+  applied `MemberJoinedV2`) keeps working in legacy mode and logs a warning the
+  first time it imports or serves a request. `Store::adopt_roster` freezes the
+  current roster; the warning names `ovvc guild adopt-roster <guild>`, but that
+  CLI subcommand is not in this tree yet, so adoption is a library call for now.
 * **Server-authoritative communes and history sharding.**
   The storage trait and the event model leave room for a server-authoritative
   mode, but it is not implemented. The local index is sharded by commune
@@ -103,9 +115,10 @@ controls. The policy view is read-only.
   exercised. `+typing` is a NOTICE.
 * **Relay-only mode, hiding your IP and channel deletion.**
 * **Windows and WSL parity.** The daemon and the CLI, TUI and GUI cross-check
-  for `x86_64-pc-windows-msvc` and attach over a per-user named pipe in this
-  tree.
-  WASAPI audio, WGC capture, a Windows tray, packaging and a two-machine
+  for `x86_64-pc-windows-msvc` and attach over a per-user named pipe, with a
+  DACL and SID check that is compile-checked and a named-pipe end-to-end test
+  that is `#![cfg(windows)]`. The Windows runtime is unproven in this release
+  line: WASAPI audio, WGC capture, a Windows tray, packaging and a two-machine
   Windows test are still open, so Linux remains the supported platform for
   v0.1.
 * **Mobile and web frontends.**
@@ -208,6 +221,10 @@ The other machine joins with the printed code:
 cargo run -p ovvc-cli -- guild join '<invite code>'
 ```
 
+A join waits up to 30 s for the inviter's first answer (a cold daemon start
+plus the first dial), then up to 180 s for a large history to finish before it
+gives up.
+
 `ovvc doctor` prints local health checks, `ovvc config show` prints the
 resolved configuration, and `ovvc --help` lists the rest. Data lives in the
 platform data directory, or wherever `OVVC_DATA_DIR` or the configuration
@@ -221,15 +238,16 @@ Voice channels are created from the GUI or TUI, then joined with
 The unit and integration suite runs with:
 
 ```sh
-cargo test --workspace
+OVVC_NET_ALLOW_LOCAL=1 cargo test --workspace -- --test-threads=1
 ```
 
-Several daemon tests start real processes and real libp2p links. They are
-slower than the library tests, and a few are clearer with one test thread:
-
-```sh
-cargo test -p ovvc-daemon -- --test-threads=1
-```
+`OVVC_NET_ALLOW_LOCAL=1` lets the loopback libp2p tests dial two daemons on one
+host; the network address policy refuses an own-host target without it. The
+recorded result on `92844eb` is **1460 passed, 0 failed, 0 ignored, exit 0**,
+with no leaked daemons, when run single-threaded. Run it that way: several
+daemon tests start real processes and real libp2p links, and parallel or
+overlapping runs can flake on the star/voice media tests, which is why the gate
+runs the suite single-threaded.
 
 Focused media verification:
 
@@ -267,6 +285,7 @@ between them.
 
 * [Architecture](docs/ARCHITECTURE.md)
 * [Protocol](docs/PROTOCOL.md)
+* [Protocol and format versions](docs/VERSIONS.md)
 * [Media](docs/MEDIA.md)
 * [Roadmap](docs/ROADMAP.md)
 * [Contributing](CONTRIBUTING.md)

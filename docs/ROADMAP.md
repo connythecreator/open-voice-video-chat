@@ -11,6 +11,9 @@ The v0.1 line is feature-complete enough to use for a small commune on Linux.
 
 * Signed, replicated communes, channels, categories, messages, replies,
   mentions, edits, deletes, reactions, read markers, search and attachments.
+* Roster admission enforced on imports and on every inbound sync, delivery,
+  control, blob and media request, with signed admission proofs for a v3 invite
+  and a legacy path for a guild that has not adopted a roster.
 * Member profiles, presence, typing and direct messages.
 * End-to-end encrypted voice with Opus, hybrid X-Wing key agreement (X25519
   plus ML-KEM-768) and explicit key confirmation, a direct pair for two
@@ -95,5 +98,6 @@ engineering, not new product surface:
 * Telemetry.
 * A mobile or web frontend.
 * Full Windows and WSL parity.
-* Plugin loading or a plugin sandbox.
+* Plugin loading in the daemon. The signed-manifest, sandbox and host runtime
+  library exists (`ovvc-plugin`), but it is not wired into the daemon.
 * Relay-only mode or hiding your IP.

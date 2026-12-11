@@ -69,6 +69,7 @@ can each be replaced without dragging the others along.
 | `ovvc-remote` | Daemon-attached facade shared by the three frontends |
 | `ovvc-config` | Layered TOML configuration, profiles and validation |
 | `ovvc-theme` | Shared `theme.toml` palette for the frontends |
+| `ovvc-plugin` | Signed plugin manifests, the policy floor, the bubblewrap sandbox and the host runtime (library only, no daemon wiring) |
 | `ovvc-daemon` | The per-user process that owns state, networking, audio and the control session |
 | `ovvc-cli` | Headless CLI binary |
 | `ovvc-tui` | Terminal frontend |
@@ -107,8 +108,8 @@ envelope.
   a replay of an already-stored event is a duplicate before the head check.
   Local writes build `seq`/`prev` from the same state and apply the per-kind
   field rules at the call sites, but `append_new_event` does not run
-  `validate_import`, so the write path still depends on the membership/roles
-  gate.
+  `validate_import`, so a local write is trusted because the caller holds the
+  identity, not because it passed the roster gate.
 * **Bounded history.** An `EventKind::Unknown` payload is capped at the 16 KiB
   message-body limit, and one author may add at most 200,000 events to a
   commune, after which imports fail with the stable `author log budget
@@ -119,11 +120,20 @@ envelope.
   `corrupt event log` error instead of a silent skip. A durable recovery cursor
   lets a reopen index only the missing suffix (2.0 ms versus 454-596 ms for a
   full 4006-event replay in the proof run).
-* **Roster foundation, not enforcement.** The store keeps `MEMBER_HISTORY` and
-  answers `author_was_member_at(guild, author, (lamport, event_id))`, and a
-  founder can write a `RosterAdopted` marker (reserved tag 20 `Unknown`). The
-  marker records the admitted set; it does not gate reads or writes. A guild id
-  alone still reads and writes the log until membership-auth Stage 2.
+* **Roster admission, enforced.** The store keeps `MEMBER_HISTORY` and answers
+  `author_was_member_at(guild, author, (lamport, event_id))`, and a founder can
+  write a `RosterAdopted` marker (reserved tag 20 `Unknown`). Once a guild has
+  adopted a roster (the marker, or an applied `MemberJoinedV2`), `validate_import`
+  refuses any non-membership event whose author was not on the roster strictly
+  before that `(lamport, event_id)` position. Membership events are the
+  exception, because the join itself is what admits the author; the founder is
+  exempt because the creation event predates its own join. A `MemberJoinedV2`
+  carries an `AdmissionProof` from a version 3 invite: the proof must bind the
+  guild, author and invite, name this guild's founder, and (for a single-use
+  code) not already have admitted a different author. A guild with no marker
+  runs legacy mode: it keeps working, prints one warning, and `Store::adopt_roster`
+  freezes the current roster. The warning names `ovvc guild adopt-roster
+  <guild>`, but that CLI subcommand is not in this tree yet.
 * **Storage layout.** The event segment logs are canonical: one append-only
   directory per commune under `guilds/<guild_hex>/events`, unchanged by
   sharding. The redb files are indexes and can be rebuilt from those logs;
@@ -162,7 +172,8 @@ through `ovvc-client`.
 
 `ovvc-net` builds one libp2p node per connected commune. The node uses TCP with
 Noise encryption and Yamux multiplexing, a request-response behaviour for the
-sync protocol, mDNS for local discovery, Kademlia for wider discovery, relay
+sync protocol (`/ovvc/3`; a `/ovvc/2` peer is refused with a message naming both
+versions), mDNS for local discovery, Kademlia for wider discovery, relay
 and DCUtR for NAT traversal, and `ovvc-nat` for explicit port mapping over
 UPnP, PCP and NAT-PMP.
 
@@ -193,6 +204,13 @@ resync covers the other peers. `Media` is accepted only from a peer that proved
 the guild and whose peer id pins the packet's author; a mismatch is dropped and
 rate-limited. A frontend IPC call defaults to a 30 s deadline (120 s for blobs),
 and each connection runs at most 8 requests at once.
+
+Every inbound `Sync`, `Deliver`, `Control`, `Blob` and `Media` request also
+passes a membership gate. An author derived from the peer id must be on the
+guild roster, or the connection must have presented a valid `Hello` admission
+proof (`343e123`). A peer that is neither is refused on every one of those
+paths, so a known guild id alone no longer reads or writes the log. A guild
+with no roster marker is legacy and is let through after the one-time warning.
 
 After an import, a newly learned event is forwarded to the other connected
 members of that commune, with retry and backoff. A line topology A to B to C
@@ -275,8 +293,9 @@ is not implemented in this pass.
   most 4096 sessions and evicts the oldest idle one. Inbound `Sync`, `Deliver`,
   `Blob` and `Media` are token-bucketed per peer, per remote IP and
   process-wide, capped in flight, and queued through one bounded deferred
-  queue. A frontend call times out after 30 s (120 s for blobs), and each
-  connection runs at most 8 requests at once.
+  queue; they and `Control` also pass the membership gate. A frontend call
+  times out after 30 s (120 s for blobs), and each connection runs at most 8
+  requests at once.
 * **Wire input.** Every event, control frame and IPC frame is bounded and
   parsed with a maximum size. Signatures are checked before state changes.
 * **Display input.** Names and message bodies are sanitised before they reach a
@@ -298,20 +317,22 @@ The index is sharded by commune (`index.redb`, `shards/<guild_hex>.redb`,
 `blobs/<nn>.redb`), and a deleted guild shard is rebuilt from the log; but every
 member still replicates the full event log, there is no erasure coding and no
 split of history across peers, `EVENTS_BY_ID` stays one global table, and the
-blob bucket count is fixed at 16. The roster is recorded (`MEMBER_HISTORY`,
-`RosterAdopted`) but not enforced: a guild id alone still reads and writes the
-log until membership-auth Stage 2. Sync imports still commit per event, so a
-large join remains slow. Guild policy is a read model, so the axes are signed
-and visible but not yet enforced. Video is single-layer VP9 over the same media
-transports as
-voice, the GUI exposes camera and screen-share controls, and the TUI does not
-yet. Camera capture needs the `v4l2` feature, and real-hardware capture is
-unverified. The plugin sandbox and host runtime now exist as a library
-(`crates/ovvc-plugin`): signed manifests, a capability allowlist, and a
-bubblewrap profile with a tmpfs root, no network namespace and no access to the
-host home or data dir. It is not wired into the daemon yet, so the frontends
-still hide plugin controls, and there is no server-authoritative mode or
-relay-only path. Media
+blob bucket count is fixed at 16. Roster admission is enforced on imports and on
+every inbound network request (`343e123`), but a local write through
+`append_new_event` still does not run `validate_import`, so the local path relies
+on the caller having the identity rather than on the roster gate. A guild that
+has not adopted a roster stays in legacy mode. Sync imports still commit per
+event, so a large join remains slow. Guild policy is a read model, so the axes
+are signed and visible but not yet enforced. Video is single-layer VP9 over the
+same media transports as voice, the GUI exposes camera and screen-share
+controls, and the TUI does not yet. Camera capture needs the `v4l2` feature, and
+real-hardware capture is unverified. The plugin sandbox and host
+runtime exist as a library (`crates/ovvc-plugin`, `5ea05a6`): signed manifests,
+a capability allowlist, a minimal-root bubblewrap profile with a tmpfs root, no
+network namespace and no access to the host home or data dir, plus a host that
+enforces a wall-clock budget and refuses an unenforced memory limit. It is not
+wired into the daemon yet, so the frontends still hide plugin controls, and
+there is no server-authoritative mode or relay-only path. Media
 keys rotate per epoch, not per message, so there is forward secrecy for an old
 epoch but no full ratchet; key confirmation is explicit. Media keys are hybrid,
 but identity and event signatures are still Ed25519 only. The live audio backend
@@ -326,4 +347,5 @@ the four headless binaries (`fd1d2db`); the GUI is a dynamic musl companion
 because eframe `dlopen`s X11, Wayland and Vulkan, and there is no CI musl job.
 Packaging files exist, but no packaged or signed release has been built or
 published. A physical three-machine star, a distro first-run matrix and
-real-hardware audio/video capture are unverified.
+real-hardware audio/video capture are unverified, as is the Windows named-pipe
+runtime (`#![cfg(windows)]` tests are not run in this line).

@@ -11,6 +11,30 @@ The first coherent release line. No tag or published artifact exists yet.
 
 ### Added
 
+* **Membership admission is enforced and the supporting surface is in the tree.**
+  `343e123` moves the guild protocol to `/ovvc/3`: `validate_import` refuses a
+  non-membership event from an author who was not on the roster at the event's
+  `(lamport, event_id)` position, `Hello` may carry a signed admission proof,
+  and `Sync`/`Deliver`/`Control`/`Blob`/`Media` are gated. A single-use invite
+  is refused on a second author, a `/ovvc/2` peer is refused with a message
+  naming both versions, and a guild with no roster marker keeps running in
+  legacy mode with a one-time warning until the founder adopts a roster. The
+  warning names `ovvc guild adopt-roster <guild>`; that CLI subcommand is not in
+  this tree, so `Store::adopt_roster` is the callable path. IPC moves to
+  11.1/28 for `DaemonEvent::Resync { skipped }` (`91a5575`), so a frontend that
+  lags reloads history instead of losing events silently. `ovvc-plugin` adds
+  signed manifests, a policy floor, a minimal-root bubblewrap sandbox and a host
+  runtime as a library with no daemon wiring (`b4dca30`, `5ea05a6`), and
+  `ovvc-irc` terminates TLS for a non-loopback listener (`b9baa0f`). The
+  store/sharding data-loss fixes (`39524e2`, merged `dfaa3af`) keep a rebuilt
+  guild shard and migrated blobs readable. The workspace suite is green again
+  (`83baf79`, `194cea8`): 1460 passed, 0 failed, 0 ignored, exit 0,
+  single-threaded with `OVVC_NET_ALLOW_LOCAL=1`; parallel or overlapping runs
+  can flake on the star/voice media tests, so the suite is gated
+  single-threaded. `ovvc-sdk` is not in this tree yet: no SDK crate or spec has
+  landed here, and `docs/VERSIONS.md` reserves `SDK_VERSION` for the commit that
+  adds it.
+
 * A signed, append-only event log with Ed25519 identity, canonical postcard
   encoding, Lamport clocks, author sequence and previous-event links (imports
   are shape-checked and linked to the author's head; local writes still bypass
@@ -34,7 +58,8 @@ The first coherent release line. No tag or published artifact exists yet.
 * End-to-end encrypted voice with per-call X-Wing hybrid key agreement
   (X25519 plus ML-KEM-768), explicit key confirmation, ChaCha20-Poly1305,
   per-direction counters, a replay window and key epochs.
-* Control protocol 11, media key schedule 2 and IPC 11.0/27 for the hybrid
+* Control protocol 11, media key schedule 2 and IPC 11.0/27 (since moved to
+  11.1/28 for `DaemonEvent::Resync`) for the hybrid
   handshake frames and the `pq-hybrid` capability, with the hybrid schedule
   and confirmation state reported in `VoiceAudioStats`.
 * A direct pair for two members, a mesh up to six members, and a flat star
@@ -76,7 +101,7 @@ The first coherent release line. No tag or published artifact exists yet.
 * The membership roster foundation (`39524e2`, merged `dfaa3af`):
   `MEMBER_HISTORY`, `author_was_member_at(guild, author, (lamport, event_id))`
   and a founder-signed `RosterAdopted` marker (reserved tag 20 `Unknown`). It
-  records the admitted set but does not enforce admission.
+  recorded the admitted set; admission enforcement followed in `343e123`.
 * Ember, Ash, Void and Moss terminal themes (`7496b6a`, merged `30353f2`) and
   persisted text scale, increased contrast and density preferences (`ac3daa3`,
   merged `5224839`).
@@ -96,8 +121,8 @@ The first coherent release line. No tag or published artifact exists yet.
 * Version 2 events use a tagged event kind, so an unknown kind is preserved and
   ignored instead of making the log undecodable. Version 1 events remain
   readable.
-* The control protocol is version 11 and the local IPC protocol is 11.0 with
-  flat counter 27. The policy format is version 2 and the configuration
+* The control protocol is version 11 and the local IPC protocol is 11.1 with
+  flat counter 28. The policy format is version 2 and the configuration
   format is version 2.
 * The WebRTC audio bitrate floor is 6 kbps, so SDP advertises the low tier
   while the adaptive profile stays under the ceiling.
@@ -175,7 +200,9 @@ The first coherent release line. No tag or published artifact exists yet.
 
 * Video and screen sharing use VP9 over the encrypted media path. Real-hardware
   capture is unverified, and the source picker is unbacked-ui.
-* Plugins have no loader or sandbox, and the frontends hide the controls.
+* Plugins are a library (`ovvc-plugin`): signed manifests, a policy floor, a
+  minimal-root bubblewrap sandbox and a host runtime, but no daemon wiring and no
+  loader, so the frontends hide the controls.
 * Relay-only mode and hiding your IP are not implemented, and the frontends
   hide the controls.
 * Channel deletion is not implemented, and the frontends hide the control.
@@ -188,23 +215,30 @@ The first coherent release line. No tag or published artifact exists yet.
   is kept until an operator verifies the migrated blobs.
 * `seq`/`prev` is enforced for imported events (shape plus author-head linkage,
   with a recorded `PrevConflict`), but local writes still go through
-  `append_new_event`, which does not run `validate_import`; the write path
-  depends on membership/roles work to reach the shared gate.
-* The roster is recorded (`MEMBER_HISTORY`, `RosterAdopted`) but not enforced:
-  a guild id alone still reads and writes the log until membership-auth Stage 2.
-  Sync imports also still commit per event, so a large join is slow.
-* Invite version 3 (`founder`, `invite_id`, `single_use`, `invitee`) is in
-  flight on the membership-auth lane and is not shipped in this tree; v2 stays
-  the current shape and v1/v2 still decode.
-* A slow frontend loses events silently: the daemon and `ovvc-remote` both
-  continue on `Lagged`, so there is no reload-from-storage notification yet
-  (`lag-resync` unmerged).
+  `append_new_event`, which does not run `validate_import`; the local path still
+  relies on the writer holding the identity rather than on the roster gate.
+* Roster admission is enforced (`343e123`) on imports and on every inbound
+  `Sync`/`Deliver`/`Control`/`Blob`/`Media` request, but a guild with no roster
+  marker runs in legacy mode until `Store::adopt_roster` is called. The daemon's
+  warning names `ovvc guild adopt-roster <guild>`, a CLI subcommand that is not
+  in this tree. Sync imports also still commit per event, so a large join is
+  slow.
+* Invite version 3 (`founder`, `invite_id`, `single_use`, `invitee`) is the
+  current shape (`INVITE_VERSION = 3`); v1 and v2 still decode, and a pre-v3
+  admission proof is refused. Single-use is enforced at import. The CLI does not
+  expose `--single-use` or `--for <author>` yet.
+* A lagging frontend is now told: the daemon writes `DaemonEvent::Resync
+  { skipped }` (IPC 11.1/28, `91a5575`) and `ovvc-remote` maps its own `Lagged`
+  to `ClientEvent::Resync`, so GUI and TUI reload instead of losing events
+  silently (`245e550`).
 * The IRC gateway terminates TLS and fails closed on a non-loopback bind
   without a certificate, a key and a token file (`b9baa0f`); a real
   non-loopback bind is not yet exercised. `+typing` is a NOTICE because
   `ovvc-remote` has no `set_typing`.
 * Media keys rotate per epoch, not per message; key confirmation is explicit.
-* Windows and WSL parity are not part of this release line.
+* The Windows transport is compile-checked and its named-pipe tests are gated
+  to `#![cfg(windows)]`; the Windows runtime is not verified in this release
+  line.
 * Linux is the supported platform.
 * Static musl is proven manually for the four headless binaries (`fd1d2db`);
   the GUI is a dynamic musl companion and there is no CI musl job. Packaging
