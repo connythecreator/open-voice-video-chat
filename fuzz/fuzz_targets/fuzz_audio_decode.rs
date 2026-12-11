@@ -14,6 +14,7 @@ use ovvc_audio::backend::{EngineConfig, NullBackend};
 use ovvc_audio::codec::OpusCodec;
 use ovvc_audio::engine::AudioEngine;
 use ovvc_core::AuthorId;
+use ovvc_media::VoiceProfile;
 use ovvc_media::call::CallId;
 use ovvc_media::packet::MediaPacket;
 
@@ -26,8 +27,8 @@ fn config() -> EngineConfig {
         sample_rate: 48_000,
         frame_ms: 20,
         channels: 1,
-        bitrate_kbps: 16,
         jitter_depth: 1,
+        ..EngineConfig::default()
     }
 }
 
@@ -37,7 +38,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    if let Ok(mut codec) = OpusCodec::new(48_000, 20, 16)
+    if let Ok(mut codec) = OpusCodec::new(48_000, 20, VoiceProfile::Standard)
         && let Ok(samples) = codec.decode(data)
     {
         assert_eq!(

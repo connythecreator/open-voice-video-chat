@@ -12,12 +12,12 @@ use std::sync::OnceLock;
 use egui::{Context, RawInput, Rect, pos2, vec2};
 use libfuzzer_sys::fuzz_target;
 use ovvc_core::{
-    ChannelId, ChannelMeta, EventBody, EventKind, GuildId, GuildMeta, Identity, MemberInfo,
-    SignedEvent,
+    ChannelId, ChannelKind, ChannelView, EventBody, EventKind, EventPage, GuildId, GuildMeta,
+    Identity, MemberInfo, SignedEvent,
 };
 use ovvc_gui::markdown;
-use ovvc_gui::state::{AppState, Dialog, RequestTag};
-use ovvc_ipc::{DaemonEvent, Reply};
+use ovvc_gui::state::{AppState, Dialog, RequestTag, ScreenView};
+use ovvc_ipc::{ChannelTreeDto, DaemonEvent, Reply};
 
 const GUILD: GuildId = GuildId([1; 32]);
 const CHANNEL: ChannelId = ChannelId([2; 16]);
@@ -99,14 +99,19 @@ fuzz_target!(|data: &[u8]| {
         }])),
     );
     state.apply_reply(
-        RequestTag::Channels(GUILD),
-        Ok(Reply::Channels(vec![ChannelMeta {
-            id: CHANNEL,
-            guild_id: GUILD,
-            name: preview.chars().take(32).collect(),
-            created_by: me().author_id(),
-            created_at: 1_700_000_000,
-        }])),
+        RequestTag::ChannelTree(GUILD),
+        Ok(Reply::ChannelTree(ChannelTreeDto {
+            categories: Vec::new(),
+            channels: vec![ChannelView {
+                id: CHANNEL,
+                guild_id: GUILD,
+                name: preview.chars().take(32).collect(),
+                created_by: me().author_id(),
+                created_at: 1_700_000_000,
+                kind: ChannelKind::Text,
+                parent: None,
+            }],
+        })),
     );
     state.apply_reply(
         RequestTag::Members(GUILD),
@@ -148,11 +153,15 @@ fuzz_target!(|data: &[u8]| {
         state.reply_to = Some((target, other().author_id(), preview.clone()));
     }
     state.apply_reply(
-        RequestTag::History {
+        RequestTag::HistoryBefore {
             guild_id: GUILD,
             channel_id: CHANNEL,
+            cursor: None,
         },
-        Ok(Reply::Events(events)),
+        Ok(Reply::HistoryPage(EventPage {
+            events,
+            more: false,
+        })),
     );
 
     state.composer = preview.clone();
@@ -168,7 +177,10 @@ fuzz_target!(|data: &[u8]| {
         2 => Dialog::CreateChannel,
         3 => Dialog::Join,
         4 => Dialog::Invite,
-        _ => Dialog::Settings,
+        _ => {
+            state.screen = ScreenView::Settings;
+            Dialog::None
+        }
     };
     state.show_members = data.get(1).copied().unwrap_or(0) % 2 == 0;
 
