@@ -64,6 +64,7 @@ ksni = { workspace = true, optional = true }
 
 [dev-dependencies]
 egui.workspace = true
+libc.workspace = true
 ovvc-gui = { path = "../ovvc-gui", default-features = false, features = ["ui"] }
 ovvc-remote = { path = "../ovvc-remote" }
 tempfile.workspace = true

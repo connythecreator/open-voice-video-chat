@@ -20,7 +20,6 @@
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_control::{CallTopology, VoiceSnapshot};
@@ -34,12 +33,9 @@ const FAILOVER_BUDGET: Duration = Duration::from_secs(30);
 /// The synthetic source's tone, in hertz.
 const TEST_TONE_HZ: &str = "440";
 
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Serialize this binary's daemons and fail the test if one is left running.
+fn serial() -> support::SerialGuard {
+    support::serial()
 }
 
 #[path = "support/mod.rs"]

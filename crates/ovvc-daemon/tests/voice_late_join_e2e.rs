@@ -16,14 +16,19 @@
 //! Run with:
 //!
 //! ```text
-//! cargo test -p ovvc-daemon --test voice_late_join_e2e -- --test-threads=1
+//! cargo test -p ovvc-daemon --test voice_late_join_e2e
 //! ```
+//!
+//! Every test holds [`support::serial`], so the default harness thread count
+//! is safe. They are serial because the scenarios share the loopback
+//! interface, libp2p discovery and the host CPU, and their convergence budgets
+//! assume only one pair is talking. The same guard fails the test if its
+//! daemons are still alive when it returns.
 
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
 use std::process::{Child, Command};
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_core::{AuthorId, ChannelId, ChannelKind, GuildId};
@@ -38,12 +43,9 @@ const SHUTDOWN: Duration = Duration::from_secs(10);
 /// The synthetic source's tone, in hertz, passed to the daemon explicitly.
 const TEST_TONE_HZ: &str = "440";
 
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Serialize this binary's daemons and fail the test if one is left running.
+fn serial() -> support::SerialGuard {
+    support::serial()
 }
 
 #[path = "support/mod.rs"]
@@ -94,12 +96,10 @@ impl DaemonProcess {
 
     /// Restart this daemon with the same data directory, identity and config.
     async fn restart(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        self.kill();
         let _ = std::fs::remove_file(&self.socket);
         self.child = Self::spawn(&self.dir);
+        support::track_child(&self.child);
     }
 }
 
@@ -520,6 +520,15 @@ async fn b_joins_the_call_before_a() {
     run_late_join("B").await;
 }
 
+/// Pick an unused TCP port on 127.0.0.1 for a daemon that must rebind the same
+/// address after a restart.
+///
+/// This cannot collide with the other daemon tests: every test in this binary
+/// holds [`support::serial`], every other daemon suite listens on `/tcp/0` so
+/// the kernel assigns it per daemon, the CLI suite binds 127.0.0.2/3/4, and
+/// Cargo runs one test binary at a time. The probe listener is released before
+/// the daemon binds, so keep any new `127.0.0.1:fixed` test behind the same
+/// guard instead of calling this from a parallel test.
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a free port");
     listener.local_addr().expect("local addr").port()

@@ -8,13 +8,19 @@
 //! Run with:
 //!
 //! ```text
-//! cargo test -p ovvc-daemon --test star_hub_e2e -- --test-threads=1 --nocapture
+//! cargo test -p ovvc-daemon --test star_hub_e2e -- --nocapture
 //! ```
+//!
+//! The default harness thread count is safe: every test holds
+//! [`support::serial`], so only one three-daemon star is active at a time.
+//! They still have to be serial because they share the loopback interface,
+//! libp2p mDNS discovery and the host CPU, and their election budgets assume a
+//! single star is running. The same guard fails the test if its daemons are
+//! still alive when it returns.
 
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_control::{CallTopology, ControlSnapshot, SessionId, VoiceSnapshot};
@@ -46,12 +52,9 @@ allow_video_forwarding = true
 min_trust_tier = 0
 "#;
 
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Serialize this binary's daemons and fail the test if one is left running.
+fn serial() -> support::SerialGuard {
+    support::serial()
 }
 
 #[path = "support/mod.rs"]

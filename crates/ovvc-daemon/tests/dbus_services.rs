@@ -14,6 +14,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -174,7 +177,8 @@ fn tray_publishes_status_notifier_item_and_menu_actions_work() {
         || ready.is_file().then_some(()),
     );
 
-    let daemon = Command::new(DAEMON)
+    let mut command = Command::new(DAEMON);
+    command
         .arg("--data-dir")
         .arg(dir.path())
         .arg("--socket")
@@ -204,9 +208,9 @@ fn tray_publishes_status_notifier_item_and_menu_actions_work() {
         .stdout(Stdio::null())
         .stderr(Stdio::from(
             File::create(&daemon_stderr).expect("daemon stderr"),
-        ))
-        .spawn()
-        .expect("start ovvc-daemon");
+        ));
+    support::harden(&mut command);
+    let daemon = command.spawn().expect("start ovvc-daemon");
     let mut daemon = Guard(daemon);
 
     wait_until("the daemon socket", Duration::from_secs(15), || {
@@ -339,16 +343,17 @@ fn a_daemon_with_the_tray_disabled_does_not_register() {
     )
     .expect("write daemon config");
 
-    let daemon = Command::new(DAEMON)
+    let mut command = Command::new(DAEMON);
+    command
         .arg("--config")
         .arg(&config)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(
             File::create(&daemon_stderr).expect("daemon stderr"),
-        ))
-        .spawn()
-        .expect("start ovvc-daemon");
+        ));
+    support::harden(&mut command);
+    let daemon = command.spawn().expect("start ovvc-daemon");
     let mut daemon = Guard(daemon);
 
     wait_until("the daemon socket", Duration::from_secs(15), || {
