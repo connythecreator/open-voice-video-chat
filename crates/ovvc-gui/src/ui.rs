@@ -28,7 +28,8 @@ use crate::motion;
 use crate::preferences;
 use crate::state::{
     Action, AppState, DetailLevel, Dialog, MessageView, PERMISSION_ROWS, PermissionGroup,
-    ScreenView, SettingsTab, WizardCommune, WizardStep, permission_summary, short_id,
+    ROLE_WRITE_MISSING, ScreenView, SettingsTab, WizardCommune, WizardStep, permission_summary,
+    short_id,
 };
 use crate::theme;
 
@@ -3364,6 +3365,9 @@ fn profile_panel(
     // the role's own colour with a revoke control only when this actor may
     // manage that role. Assigning is the matching list below.
     if let Some(guild_id) = state.profile_guild {
+        // Assignment controls follow the same capability gate as the roles
+        // tab: an older daemon has no write op, so the chips are display-only.
+        let writable = state.can_write_roles();
         let held = state.member_roles(guild_id, author);
         let held_ids: Vec<RoleId> = held.iter().map(|role| role.id).collect();
         let revocable: Vec<(Role, bool)> = held
@@ -3396,7 +3400,7 @@ fn profile_panel(
                         .size(m::SETTINGS_RAIL_LABEL)
                         .color(role_colour(role.colour, t)),
                 );
-                if *manageable {
+                if *manageable && writable {
                     let revoke = role_action_named(
                         ui,
                         "[-]",
@@ -3415,7 +3419,7 @@ fn profile_panel(
                 }
             }
         });
-        if !assignable.is_empty() {
+        if writable && !assignable.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(
@@ -4460,6 +4464,20 @@ fn roles_tab(
     let founder = state.founder(guild_id);
     let actor_bits = state.role_bits(guild_id);
     let manage_roles = state.can_manage_roles(guild_id);
+    // `CAP_ROLE_WRITE` is the daemon's own statement that `Op::RoleWrite`
+    // exists. Without it the tab stays a read-only view: no control may offer
+    // a write an older daemon would refuse as an unknown op.
+    let writable = state.can_write_roles();
+    if !writable {
+        ui.label(
+            RichText::new(
+                "read-only: this daemon does not advertise role-write, so role changes cannot be saved from here",
+            )
+            .size(11.0)
+            .color(t.yellow),
+        );
+        ui.add_space(4.0);
+    }
     let everyone_id = everyone_role_id(guild_id);
 
     // 1. role list --------------------------------------------------------
@@ -4534,7 +4552,9 @@ fn roles_tab(
                 "{} · {} · {}",
                 role.name,
                 summary,
-                if manageable {
+                if !writable {
+                    "read-only"
+                } else if manageable {
                     "editable"
                 } else {
                     "above your rank or not yours to edit"
@@ -4617,7 +4637,9 @@ fn roles_tab(
         );
     let name_empty = state.roles.draft_name.trim().is_empty();
     let name_too_long = state.roles.draft_name.trim().len() > MAX_ROLE_NAME_BYTES;
-    let create_problem = if state.roles.roles.len() >= MAX_ROLES_PER_GUILD {
+    let create_problem = if !writable {
+        Some(ROLE_WRITE_MISSING)
+    } else if state.roles.roles.len() >= MAX_ROLES_PER_GUILD {
         Some("the commune already has the maximum of 250 roles")
     } else if !can_create {
         Some(if manage_roles {
@@ -4662,7 +4684,6 @@ fn roles_tab(
                 colour: state.roles.draft_colour,
                 position: next_position,
                 permissions: 0,
-                hoist: false,
             });
         }
     });
@@ -4686,13 +4707,19 @@ fn roles_tab(
         return;
     };
     let manageable = state.can_manage_role_id(guild_id, &role);
+    let editable = writable && manageable;
     section_header(ui, &format!("selected role · {}", role.name), t);
     ui.label(
         RichText::new(format!(
-            "position {:03} · {} · id {}",
+            "position {:03} · {} · id {}{}",
             role.position,
             permission_summary(role.permissions),
-            short_id(&role.id.to_string())
+            short_id(&role.id.to_string()),
+            if role.hoist {
+                " · hoisted (read-only)"
+            } else {
+                ""
+            }
         ))
         .size(m::SETTINGS_METADATA)
         .color(t.faint),
@@ -4702,27 +4729,31 @@ fn roles_tab(
     // Rename.
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let reason = if manageable {
+        let reason = if !writable {
+            ROLE_WRITE_MISSING
+        } else if manageable {
             "Save a new name for this role"
         } else {
             "requires MANAGE_ROLES and a role ranked strictly below yours"
         };
         ui.add_enabled(
-            manageable,
+            editable,
             egui::TextEdit::singleline(&mut state.roles.rename_to)
                 .frame(field_frame(t))
                 .desired_width(180.0)
                 .hint_text("role name"),
         );
-        let rename = role_action(ui, "[ok] save name", manageable, reason, t);
+        let rename = role_action(ui, "[ok] save name", editable, reason, t);
         if rename.clicked() {
             let name = state.roles.rename_to.trim().to_string();
             if !name.is_empty() && name.len() <= MAX_ROLE_NAME_BYTES {
-                let mut next = role.clone();
-                next.name = name;
                 actions.push(Action::UpdateRole {
                     guild_id,
-                    role: next,
+                    role_id: role.id,
+                    name,
+                    colour: role.colour,
+                    position: role.position,
+                    permissions: role.permissions,
                 });
             } else if name.is_empty() {
                 state.error = Some("a role name cannot be empty".to_string());
@@ -4742,19 +4773,23 @@ fn roles_tab(
         );
         for (label, colour) in role_colour_choices(t) {
             let selected = role.colour == colour;
-            let reason = if manageable {
+            let reason = if !writable {
+                ROLE_WRITE_MISSING.to_string()
+            } else if manageable {
                 format!("Set the role colour to {label}")
             } else {
                 "requires MANAGE_ROLES and a role ranked strictly below yours".to_string()
             };
-            let response = role_picker_swatch(ui, label, colour, selected, manageable, t);
+            let response = role_picker_swatch(ui, label, colour, selected, editable, t);
             let response = tooltip(response, &reason, t);
             if response.clicked() {
-                let mut next = role.clone();
-                next.colour = colour;
                 actions.push(Action::UpdateRole {
                     guild_id,
-                    role: next,
+                    role_id: role.id,
+                    name: role.name.clone(),
+                    colour,
+                    position: role.position,
+                    permissions: role.permissions,
                 });
             }
         }
@@ -4765,13 +4800,15 @@ fn roles_tab(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let is_everyone = role.id == everyone_id;
-        let can_move = manageable && !is_everyone;
+        let can_move = editable && !is_everyone;
         let up = role_action(
             ui,
             "[^] up",
             can_move && role.position < MAX_ROLE_POSITION,
             if can_move {
                 "Move this role one position higher"
+            } else if !writable {
+                ROLE_WRITE_MISSING
             } else if is_everyone {
                 "@everyone is the hierarchy floor and cannot move"
             } else {
@@ -4780,11 +4817,13 @@ fn roles_tab(
             t,
         );
         if up.clicked() {
-            let mut next = role.clone();
-            next.position = role.position.saturating_add(1).min(MAX_ROLE_POSITION);
             actions.push(Action::UpdateRole {
                 guild_id,
-                role: next,
+                role_id: role.id,
+                name: role.name.clone(),
+                colour: role.colour,
+                position: role.position.saturating_add(1).min(MAX_ROLE_POSITION),
+                permissions: role.permissions,
             });
         }
         let down = role_action(
@@ -4793,6 +4832,8 @@ fn roles_tab(
             can_move && role.position > 0,
             if can_move {
                 "Move this role one position lower"
+            } else if !writable {
+                ROLE_WRITE_MISSING
             } else if is_everyone {
                 "@everyone is the hierarchy floor and cannot move"
             } else {
@@ -4801,11 +4842,13 @@ fn roles_tab(
             t,
         );
         if down.clicked() {
-            let mut next = role.clone();
-            next.position = role.position.saturating_sub(1);
             actions.push(Action::UpdateRole {
                 guild_id,
-                role: next,
+                role_id: role.id,
+                name: role.name.clone(),
+                colour: role.colour,
+                position: role.position.saturating_sub(1),
+                permissions: role.permissions,
             });
         }
         if !is_everyone {
@@ -4817,8 +4860,10 @@ fn roles_tab(
                 } else {
                     "[x] delete"
                 },
-                manageable,
-                if manageable {
+                editable,
+                if !writable {
+                    ROLE_WRITE_MISSING
+                } else if manageable {
                     "Delete this role; its assignments and overrides stay and become inert"
                 } else {
                     "requires MANAGE_ROLES and a role ranked strictly below yours"
@@ -4852,17 +4897,23 @@ fn roles_tab(
         settings_label(ui, group.label(), Some("permissions"), t);
         for row in rows {
             let on = role.permissions & row.bit != 0;
-            let unavailable = permission_unavailable(&role, row, manageable, actor_bits, guild_id);
+            let unavailable = if !writable {
+                Some(ROLE_WRITE_MISSING.to_string())
+            } else {
+                permission_unavailable(&role, row, manageable, actor_bits, guild_id)
+            };
             let reason = unavailable
                 .clone()
                 .unwrap_or_else(|| format!("{} · {}", row.name, row.label));
             let response = permission_toggle(ui, row, on, unavailable.is_none(), &reason, t);
             if response.clicked() {
-                let mut next = role.clone();
-                next.permissions ^= row.bit;
                 actions.push(Action::UpdateRole {
                     guild_id,
-                    role: next,
+                    role_id: role.id,
+                    name: role.name.clone(),
+                    colour: role.colour,
+                    position: role.position,
+                    permissions: role.permissions ^ row.bit,
                 });
             }
         }
@@ -4941,8 +4992,10 @@ fn roles_tab(
             for row in PERMISSION_ROWS.iter() {
                 let allow = existing.0 & row.bit != 0;
                 let deny = existing.1 & row.bit != 0;
-                let enabled = manage_roles && !row.reserved;
-                let reason = if row.reserved {
+                let enabled = writable && manage_roles && !row.reserved;
+                let reason = if !writable {
+                    ROLE_WRITE_MISSING.to_string()
+                } else if row.reserved {
                     format!(
                         "{} is reserved: an override on it changes nothing",
                         row.name

@@ -32,8 +32,8 @@ use ovvc_gui::state::{
     Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardStep,
 };
 use ovvc_ipc::{
-    ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit, VideoSourceKind,
-    VoiceAudioStats,
+    CAP_ROLE_WRITE, ConnectionStateDto, DaemonEvent, PeerSnapshot, Reply, SearchHit,
+    VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_media::{CallId, ProfileSet, VoiceMember, VoiceProfile};
 
@@ -577,6 +577,49 @@ fn roles_tab_is_hidden_without_roles_or_a_manage_right() {
     assert!(
         harness.query_by_label("[R] roles").is_some(),
         "the founder must be able to create the first role"
+    );
+}
+
+#[test]
+fn roles_tab_is_read_only_without_the_write_capability() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let ctx = context();
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut state = roles_state();
+        state.capabilities.clear();
+        render(&ctx, &mut state, size);
+    }
+
+    let mut state = roles_state();
+    state.capabilities.clear();
+    let mut harness = harness_with(state, [1180.0, 1600.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("read-only")),
+        "the tab must say it is read-only: {texts:?}"
+    );
+    let create = harness
+        .query_by_label("[+] create role")
+        .expect("the create control stays visible");
+    assert!(
+        create.accesskit_node().is_disabled(),
+        "no create may be offered without role-write"
+    );
+    let toggle = harness
+        .query_by_label("toggle SEND_MESSAGES")
+        .expect("the permission editor stays visible");
+    assert!(
+        toggle.accesskit_node().is_disabled(),
+        "no permission may be toggled without role-write"
+    );
+    assert!(
+        toggle
+            .accesskit_node()
+            .description()
+            .is_some_and(|text| text.contains("role-write")),
+        "the disabled row must name the missing capability"
     );
 }
 
@@ -2211,6 +2254,7 @@ fn role_created(
 /// role, so she (not the founder) is the manager in most role tests.
 fn roles_state() -> AppState {
     let mut state = populated_state();
+    state.capabilities.push(CAP_ROLE_WRITE.to_string());
     role_created(
         &mut state,
         100,

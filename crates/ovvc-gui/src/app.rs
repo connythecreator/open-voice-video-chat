@@ -10,15 +10,15 @@ use ovvc_control::SessionId;
 use ovvc_core::Attachment;
 use ovvc_core::{AttachmentId, AuthorId, ErrorClass};
 use ovvc_core::{ChannelId, EventId, GuildId};
-use ovvc_ipc::{CAP_AUDIO_DEVICES, NetworkOptionsDto, Op, Reply};
+use ovvc_ipc::{CAP_AUDIO_DEVICES, NetworkOptionsDto, Op, Reply, RoleWrite};
 
 use crate::bridge::Bridge;
 use crate::startup::{Progress, Startup, StartupAction};
 #[cfg(test)]
 use crate::state::StagedAttachment;
 use crate::state::{
-    Action, AppState, Message, RequestTag, ScreenView, SettingsTab, WizardCommune, WizardStep,
-    address_problem, parse_addresses,
+    Action, AppState, Message, ROLE_WRITE_MISSING, RequestTag, ScreenView, SettingsTab,
+    WizardCommune, WizardStep, address_problem, parse_addresses,
 };
 use crate::theme;
 use crate::ui;
@@ -1444,14 +1444,21 @@ impl App {
         self.state.voice.clear_call();
     }
 
-    /// Report a role write this daemon cannot accept. No local role state is
-    /// changed, so a refused action can never look like it succeeded; the next
-    /// refresh still shows the stored rows.
-    fn refuse_role_write(&mut self, what: &str, reason: &str) {
-        self.state.error = Some(format!(
-            "could not {what}: {reason}. nothing was changed, and the stored roles are unchanged."
-        ));
-        self.state.error_class = Some(ErrorClass::User);
+    /// Send one confirmed role write. The capability is checked here as well
+    /// as in the editor, so a stale frame or a future caller cannot send an op
+    /// an older daemon would refuse as an unknown discriminant.
+    fn send_role_write(&mut self, guild_id: GuildId, write: RoleWrite) {
+        if !self.state.can_write_roles() {
+            self.state.error = Some(format!(
+                "could not write the role: {ROLE_WRITE_MISSING}. nothing was changed."
+            ));
+            self.state.error_class = Some(ErrorClass::User);
+            return;
+        }
+        self.bridge.send(
+            Op::RoleWrite { guild_id, write },
+            RequestTag::RoleWrite(guild_id),
+        );
     }
 
     fn handle_action(&mut self, action: Action) {
@@ -2435,34 +2442,91 @@ impl App {
                     self.roles_guild = None;
                 }
             }
-            Action::CreateRole { .. } => self.refuse_role_write(
-                "create a role",
-                "the daemon this window is connected to has no role-write operation",
-            ),
-            Action::UpdateRole { .. } => self.refuse_role_write(
-                "save the role",
-                "the daemon this window is connected to has no role-write operation",
-            ),
-            Action::DeleteRole { .. } => self.refuse_role_write(
-                "delete the role",
-                "the daemon this window is connected to has no role-write operation",
-            ),
-            Action::AssignRole { .. } => self.refuse_role_write(
-                "assign the role",
-                "the daemon this window is connected to has no role-write operation",
-            ),
-            Action::RevokeRole { .. } => self.refuse_role_write(
-                "revoke the role",
-                "the daemon this window is connected to has no role-write operation",
-            ),
-            Action::SetRoleOverride { .. } => self.refuse_role_write(
-                "save the channel override",
-                "the daemon this window is connected to has no role-write operation",
-            ),
-            Action::ClearRoleOverride { .. } => self.refuse_role_write(
-                "clear the channel override",
-                "the daemon this window is connected to has no role-write operation",
-            ),
+            Action::CreateRole {
+                guild_id,
+                name,
+                colour,
+                position,
+                permissions,
+            } => {
+                // `hoist` is not in `RoleWrite::Create`; the daemon writes
+                // `hoist: false` and `Update` preserves the stored value.
+                self.send_role_write(
+                    guild_id,
+                    RoleWrite::Create {
+                        name,
+                        colour,
+                        position,
+                        permissions,
+                    },
+                );
+            }
+            Action::UpdateRole {
+                guild_id,
+                role_id,
+                name,
+                colour,
+                position,
+                permissions,
+            } => {
+                self.send_role_write(
+                    guild_id,
+                    RoleWrite::Update {
+                        role_id,
+                        name,
+                        colour,
+                        position,
+                        permissions,
+                    },
+                );
+            }
+            Action::DeleteRole { guild_id, role_id } => {
+                self.send_role_write(guild_id, RoleWrite::Delete { role_id });
+            }
+            Action::AssignRole {
+                guild_id,
+                role_id,
+                target,
+            } => {
+                self.send_role_write(guild_id, RoleWrite::Assign { role_id, target });
+            }
+            Action::RevokeRole {
+                guild_id,
+                role_id,
+                target,
+            } => {
+                self.send_role_write(guild_id, RoleWrite::Revoke { role_id, target });
+            }
+            Action::SetRoleOverride {
+                guild_id,
+                role_id,
+                target,
+                allow,
+                deny,
+            } => {
+                self.send_role_write(
+                    guild_id,
+                    RoleWrite::OverrideSet {
+                        role_id,
+                        target_channel: target,
+                        allow,
+                        deny,
+                    },
+                );
+            }
+            Action::ClearRoleOverride {
+                guild_id,
+                role_id,
+                target,
+            } => {
+                self.send_role_write(
+                    guild_id,
+                    RoleWrite::OverrideClear {
+                        role_id,
+                        target_channel: target,
+                    },
+                );
+            }
             Action::ShutdownDaemon => {
                 self.bridge.send(Op::ShutdownDaemon, RequestTag::Shutdown);
             }
@@ -2535,32 +2599,271 @@ fn save_png(image: &egui::ColorImage, path: &std::path::Path) -> Result<(), Stri
 #[cfg(test)]
 mod role_write_tests {
     use super::*;
-    use ovvc_core::{ErrorClass, RoleId};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
 
-    /// A role action the daemon cannot accept must leave the read model alone
-    /// and put a classed refusal on the existing alert strip. It must never
-    /// look like a silent toggle.
-    #[test]
-    fn a_refused_role_write_surfaces_the_error_and_changes_nothing() {
-        let mut app = App::with_backend(AppState::new(), Box::new(SilentBackend));
-        app.handle_action(Action::AssignRole {
-            guild_id: GuildId([1; 32]),
-            role_id: RoleId([2; 16]),
-            target: AuthorId([3; 32]),
+    use ovvc_core::{
+        ChannelId, EventBody, EventKind, GuildMeta, Identity, Permission, RoleId, SignedEvent,
+    };
+    use ovvc_ipc::{CAP_ROLE_WRITE, DaemonEvent, IpcError};
+
+    /// A backend that records the ops the app sends and answers a role write
+    /// with one prepared reply. The live event is queued separately, the way
+    /// the daemon's broadcast reaches the window.
+    #[derive(Clone, Default)]
+    struct RecordingBackend {
+        ops: Rc<RefCell<Vec<Op>>>,
+        outbox: Rc<RefCell<VecDeque<Message>>>,
+        reply: Rc<RefCell<Option<Result<Reply, IpcError>>>>,
+    }
+
+    impl RecordingBackend {
+        fn replying(result: Result<Reply, IpcError>) -> Self {
+            let backend = Self::default();
+            *backend.reply.borrow_mut() = Some(result);
+            backend
+        }
+
+        fn queue_event(&self, guild_id: GuildId, event: SignedEvent) {
+            self.outbox
+                .borrow_mut()
+                .push_back(Message::Event(DaemonEvent::Event {
+                    guild_id,
+                    event,
+                    local: true,
+                }));
+        }
+
+        fn ops(&self) -> Vec<Op> {
+            self.ops.borrow().clone()
+        }
+
+        fn take_messages(&self) -> Vec<Message> {
+            self.outbox.borrow_mut().drain(..).collect()
+        }
+    }
+
+    impl Backend for RecordingBackend {
+        fn send(&self, op: Op, tag: RequestTag) {
+            self.ops.borrow_mut().push(op);
+            if matches!(tag, RequestTag::RoleWrite(_))
+                && let Some(result) = self.reply.borrow_mut().take()
+            {
+                self.outbox
+                    .borrow_mut()
+                    .push_back(Message::Reply { tag, result });
+            }
+        }
+
+        fn stage_attachment(&self, _path: PathBuf) {}
+        fn send_rich(
+            &self,
+            _guild_id: GuildId,
+            _channel_id: ChannelId,
+            _body: String,
+            _reply_to: Option<EventId>,
+            _mentions: Vec<AuthorId>,
+            _attachments: Vec<StagedAttachment>,
+            _send_id: u64,
+        ) {
+        }
+        fn save_attachment(&self, _guild_id: GuildId, _attachment: Attachment) {}
+        fn poll(&mut self) -> Vec<Message> {
+            self.take_messages()
+        }
+    }
+
+    fn identity() -> Identity {
+        Identity::from_seed([7u8; 32])
+    }
+
+    fn guild() -> GuildId {
+        GuildId([1; 32])
+    }
+
+    fn role_state() -> AppState {
+        let mut state = AppState::new();
+        let me = identity();
+        state.identity = Some(me.author_id());
+        state.selected_guild = Some(guild());
+        state.guilds.push(GuildMeta {
+            id: guild(),
+            name: "Test".to_string(),
+            founder: me.author_id(),
+            created_at: 1,
         });
-        let error = app.state.error.as_deref().unwrap_or_default();
+        state.capabilities.push(CAP_ROLE_WRITE.to_string());
+        state
+    }
+
+    fn created_event(role_id: RoleId, name: &str) -> SignedEvent {
+        let me = identity();
+        me.sign_body(EventBody {
+            version: 2,
+            guild_id: guild(),
+            channel_id: None,
+            author: me.author_id(),
+            seq: 1,
+            lamport: 1,
+            timestamp: 1_700_000_000,
+            prev: None,
+            kind: EventKind::RoleCreated {
+                role_id,
+                name: name.to_string(),
+                colour: 0x00_11_22,
+                position: 3,
+                permissions: Permission::MANAGE_ROLES,
+                hoist: false,
+            },
+        })
+        .expect("sign role event")
+    }
+
+    /// The capability gate is enforced in the dispatcher too, not only in the
+    /// painted controls: no op is sent and the refusal is classed.
+    #[test]
+    fn the_dispatcher_refuses_a_role_write_without_the_capability() {
+        let backend = RecordingBackend::default();
+        let mut state = role_state();
+        state.capabilities.clear();
+        let mut app = App::with_backend(state, Box::new(backend.clone()));
+
+        app.handle_action(Action::CreateRole {
+            guild_id: guild(),
+            name: "moderator".to_string(),
+            colour: 0,
+            position: 1,
+            permissions: 0,
+        });
+        assert!(backend.ops().is_empty(), "no op may be sent");
         assert!(
-            error.contains("no role-write operation"),
-            "the refusal must name the missing operation: {error}"
-        );
-        assert!(
-            error.contains("nothing was changed"),
-            "the refusal must not imply success: {error}"
+            app.state.error.as_deref().is_some_and(
+                |error| error.contains("role-write") && error.contains("nothing was changed")
+            ),
+            "{:?}",
+            app.state.error
         );
         assert_eq!(app.state.error_class, Some(ErrorClass::User));
+    }
+
+    /// A successful write must reach `Op::RoleWrite`, leave the read model
+    /// untouched until the daemon answers, and fold the confirmed event from
+    /// the live stream (not optimistically at the action site).
+    #[test]
+    fn a_successful_role_write_folds_the_confirmed_event() {
+        let role_id = RoleId([9; 16]);
+        let event = created_event(role_id, "moderator");
+        let backend = RecordingBackend::replying(Ok(Reply::Event(event.clone())));
+        backend.queue_event(guild(), event);
+        let mut app = App::with_backend(role_state(), Box::new(backend.clone()));
+
+        app.handle_action(Action::CreateRole {
+            guild_id: guild(),
+            name: "moderator".to_string(),
+            colour: 0x00_11_22,
+            position: 3,
+            permissions: Permission::MANAGE_ROLES,
+        });
+
+        let ops = backend.ops();
         assert!(
-            app.state.roles.assignments.is_empty(),
-            "a refused assign must not mutate the folded role state"
+            matches!(
+                ops.first(),
+                Some(Op::RoleWrite {
+                    write: RoleWrite::Create { name, .. },
+                    ..
+                }) if name == "moderator"
+            ),
+            "the create must use the real op: {ops:?}"
+        );
+        assert!(
+            app.state.roles.roles.is_empty(),
+            "the action must not mutate the role list before the daemon confirms"
+        );
+
+        for message in backend.take_messages() {
+            app.state.apply_message(message);
+        }
+        assert!(
+            app.state
+                .roles
+                .roles
+                .iter()
+                .any(|role| role.name == "moderator"),
+            "the confirmed event on the live stream must fold into the role list"
+        );
+        assert!(app.state.error.is_none(), "{:?}", app.state.error);
+    }
+
+    /// A daemon refusal keeps the existing alert strip and the old rows. It
+    /// must never look like a silent toggle.
+    #[test]
+    fn a_refused_role_write_surfaces_the_error_and_changes_nothing() {
+        let backend =
+            RecordingBackend::replying(Err(IpcError::invalid("permission denied: manage roles")));
+        let mut app = App::with_backend(role_state(), Box::new(backend.clone()));
+
+        app.handle_action(Action::UpdateRole {
+            guild_id: guild(),
+            role_id: RoleId([2; 16]),
+            name: "renamed".to_string(),
+            colour: 0,
+            position: 1,
+            permissions: 0,
+        });
+        for message in backend.take_messages() {
+            app.state.apply_message(message);
+        }
+        assert!(
+            app.state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("permission denied: manage roles")),
+            "the refusal must keep its classed text: {:?}",
+            app.state.error
+        );
+        assert!(
+            app.state.roles.roles.is_empty(),
+            "a refused write must not mutate the folded role state"
+        );
+    }
+
+    /// Clearing an override answers `Reply::Unit`; the app must consume it
+    /// without expecting an event in the reply and without inventing rows.
+    #[test]
+    fn an_override_clear_sends_the_clear_and_accepts_a_unit_reply() {
+        let backend = RecordingBackend::replying(Ok(Reply::Unit));
+        let mut app = App::with_backend(role_state(), Box::new(backend.clone()));
+
+        app.handle_action(Action::ClearRoleOverride {
+            guild_id: guild(),
+            role_id: RoleId([3; 16]),
+            target: ChannelId([4; 16]),
+        });
+        let ops = backend.ops();
+        assert!(
+            matches!(
+                ops.first(),
+                Some(Op::RoleWrite {
+                    write: RoleWrite::OverrideClear { role_id, target_channel },
+                    ..
+                }) if *role_id == RoleId([3; 16]) && *target_channel == ChannelId([4; 16])
+            ),
+            "the clear must use OverrideClear: {ops:?}"
+        );
+
+        for message in backend.take_messages() {
+            app.state.apply_message(message);
+        }
+        assert!(
+            app.state.error.is_none(),
+            "a Unit reply is the accepted acknowledgement: {:?}",
+            app.state.error
+        );
+        assert!(
+            app.state.roles.overrides.is_empty(),
+            "the reply must not fabricate an override row"
         );
     }
 }

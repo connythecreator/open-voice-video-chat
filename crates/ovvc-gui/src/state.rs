@@ -19,9 +19,9 @@ use ovvc_core::{
     highest_rank, parse_mentions, timeline,
 };
 use ovvc_ipc::{
-    AudioDeviceDto, ConnectionState, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError,
-    NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit, VideoSourceKind,
-    VoiceAudioStats,
+    AudioDeviceDto, CAP_ROLE_WRITE, ConnectionState, ConnectionStateDto, DaemonEvent,
+    DaemonStatusDto, IpcError, NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit,
+    VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_video::{DecoderPixelFormat, DecoderSettings, EncodedUnit, VideoDecoder};
 
@@ -37,6 +37,9 @@ pub enum RequestTag {
     Members(GuildId),
     /// One page of the whole guild log, folded for roles and the audit view.
     GuildEvents(GuildId),
+    /// One role or moderation write, answered with the signed event (or Unit
+    /// for an override clear). The fold itself is driven by the live stream.
+    RoleWrite(GuildId),
     HistoryBefore {
         guild_id: GuildId,
         channel_id: ChannelId,
@@ -490,20 +493,26 @@ pub enum Action {
     Disconnect {
         guild_id: GuildId,
     },
-    /// Create a role. The daemon allocates the role id; `@everyone` is never a
-    /// valid target because it is derived, not created.
+    /// Create a role. The daemon allocates the role id and writes
+    /// `hoist: false`; `hoist` is not part of `RoleWrite::Create`.
     CreateRole {
         guild_id: GuildId,
         name: String,
         colour: u32,
         position: u32,
         permissions: u64,
-        hoist: bool,
     },
     /// Replace a role definition, including a rename, recolour or move.
+    ///
+    /// `hoist` is not part of `RoleWrite::Update`: it is rendering-only and
+    /// the daemon preserves the stored value on every update.
     UpdateRole {
         guild_id: GuildId,
-        role: Role,
+        role_id: RoleId,
+        name: String,
+        colour: u32,
+        position: u32,
+        permissions: u64,
     },
     /// Tombstone a role. Overrides naming it stay and are inert.
     DeleteRole {
@@ -1161,6 +1170,12 @@ impl DmWindowState {
         self.call_refresh = false;
     }
 }
+
+/// Why a role write cannot be offered when the daemon lacks
+/// `CAP_ROLE_WRITE`. Shared by the editor and the action dispatcher so the
+/// refusal and the disabled tooltip read the same.
+pub const ROLE_WRITE_MISSING: &str =
+    "this daemon does not advertise role-write; the view is read-only";
 
 /// One role or moderation event, kept for the read-only audit view.
 ///
@@ -2455,6 +2470,15 @@ impl AppState {
             || self.role_bits(guild_id) & Permission::MANAGE_ROLES != 0
     }
 
+    /// Whether the daemon advertises the role-write capability.
+    ///
+    /// An older daemon has neither the op nor the capability, and sending it
+    /// would be an unknown-discriminant refusal. The editor is read-only
+    /// unless this is true, so no control can imply a write it cannot make.
+    pub fn can_write_roles(&self) -> bool {
+        self.capabilities.iter().any(|name| name == CAP_ROLE_WRITE)
+    }
+
     /// Whether the settings page should offer the roles tab.
     ///
     /// A guild with no role events and a member who cannot manage roles would
@@ -3707,6 +3731,11 @@ impl AppState {
             }
             (RequestTag::Video { on: true, .. }, Reply::Unit) => {
                 self.voice.error = None;
+            }
+            (RequestTag::RoleWrite(_), _) => {
+                // A role write is folded from the live event stream. The reply
+                // only acknowledges it (an override clear answers `Unit`), so
+                // nothing is mutated here and a clear needs no event payload.
             }
             _ => {}
         }
