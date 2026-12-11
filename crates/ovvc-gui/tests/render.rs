@@ -3418,3 +3418,421 @@ fn the_dm_window_renders_its_list_transcript_and_profile() {
     let mut narrow = dm_harness(dm_window_state(), [320.0, 240.0]);
     narrow.run();
 }
+
+// --- threads ---------------------------------------------------------------
+
+const THREAD: ChannelId = ChannelId([12; 16]);
+
+fn thread_channel_view(name: &str) -> ovvc_core::ChannelView {
+    ovvc_core::ChannelView {
+        id: THREAD,
+        guild_id: GUILD,
+        name: name.to_string(),
+        created_by: me().author_id(),
+        created_at: 1_700_000_100,
+        kind: ChannelKind::Thread,
+        parent: None,
+    }
+}
+
+fn thread_view(name: &str, parent_message: EventId) -> ovvc_core::ThreadView {
+    ovvc_core::ThreadView {
+        channel: thread_channel_view(name),
+        parent_channel: GENERAL,
+        parent_message,
+    }
+}
+
+fn parent_message() -> SignedEvent {
+    event(
+        &other(),
+        1,
+        EventKind::Message {
+            body: "Morning all, the daemon build is green again.".to_string(),
+        },
+    )
+}
+
+/// The parent channel with one message and a thread under it, but with the
+/// parent channel open so the marker is on screen.
+fn thread_parent_state() -> AppState {
+    let mut state = populated_state();
+    state.capabilities.push(ovvc_ipc::CAP_THREADS.to_string());
+    let parent = parent_message();
+    state.apply_reply(
+        RequestTag::ListThreads {
+            guild_id: GUILD,
+            parent_channel: GENERAL,
+        },
+        Ok(Reply::Threads(vec![thread_view(
+            "follow-up",
+            parent.id().expect("parent id"),
+        )])),
+    );
+    // Loading the thread gives the marker its reply count, then the parent
+    // channel is opened again so the row is visible.
+    state.open_thread(THREAD);
+    let first = event_in(
+        &other(),
+        20,
+        THREAD,
+        EventKind::Message {
+            body: "first reply".to_string(),
+        },
+    );
+    let second = event_in(
+        &me(),
+        21,
+        THREAD,
+        EventKind::Message {
+            body: "second reply".to_string(),
+        },
+    );
+    state.apply_reply(
+        RequestTag::HistoryBefore {
+            guild_id: GUILD,
+            channel_id: THREAD,
+            cursor: None,
+        },
+        Ok(Reply::HistoryPage(ovvc_core::EventPage {
+            events: vec![first, second],
+            more: false,
+        })),
+    );
+    state.select_channel(Some(GENERAL));
+    state.apply_reply(
+        RequestTag::HistoryBefore {
+            guild_id: GUILD,
+            channel_id: GENERAL,
+            cursor: None,
+        },
+        Ok(Reply::HistoryPage(ovvc_core::EventPage {
+            events: vec![parent],
+            more: false,
+        })),
+    );
+    state
+}
+
+/// The same thread open in the transcript, with its parent context captured.
+fn thread_open_state() -> AppState {
+    let mut state = thread_parent_state();
+    state.open_thread(THREAD);
+    let first = event_in(
+        &other(),
+        20,
+        THREAD,
+        EventKind::Message {
+            body: "first reply".to_string(),
+        },
+    );
+    let second = event_in(
+        &me(),
+        21,
+        THREAD,
+        EventKind::Message {
+            body: "second reply".to_string(),
+        },
+    );
+    state.apply_reply(
+        RequestTag::HistoryBefore {
+            guild_id: GUILD,
+            channel_id: THREAD,
+            cursor: None,
+        },
+        Ok(Reply::HistoryPage(ovvc_core::EventPage {
+            events: vec![first, second],
+            more: false,
+        })),
+    );
+    state
+}
+
+#[test]
+fn a_thread_is_absent_from_the_ordinary_sidebar() {
+    let mut state = with_guilds();
+    let mut thread = thread_channel_view("follow-up");
+    thread.id = THREAD;
+    state.apply_reply(
+        RequestTag::ChannelTree(GUILD),
+        Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+            categories: Vec::new(),
+            channels: vec![channel_view(GENERAL, "general"), thread],
+        })),
+    );
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("general")),
+        "the text channel is missing from the sidebar: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("follow-up")),
+        "a thread must not appear as a top-level channel: {texts:?}"
+    );
+}
+
+#[test]
+fn a_parent_message_shows_the_thread_marker_and_opens_the_thread() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut harness = harness_with(thread_parent_state(), [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text == ">>2"),
+        "the parent row must show the thread reply count: {texts:?}"
+    );
+
+    let (mut harness, actions) = harness_collecting(thread_parent_state(), [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label(">>2")
+        .expect("the thread marker is a control")
+        .click();
+    harness.run();
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(
+            |action| matches!(action, Action::OpenThread { thread_id, .. } if *thread_id == THREAD)
+        ),
+        "clicking the marker must emit the open action: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
+fn the_thread_panel_renders_at_both_minimum_sizes() {
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut harness = harness_with(thread_open_state(), size);
+        harness.run();
+        let texts = visible_texts(&harness);
+        for expected in [
+            "follow-up",
+            "in #general",
+            "re <Ada>",
+            "[x] close",
+            "[>] send",
+        ] {
+            assert!(
+                texts.iter().any(|text| text.contains(expected)),
+                "the thread panel is missing {expected:?} at {size:?}: {texts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn create_thread_is_disabled_with_the_permission_reason() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut state = thread_parent_state();
+    let deny = event(
+        &other(),
+        30,
+        EventKind::ChannelOverrideSet {
+            role_id: ovvc_core::everyone_role_id(GUILD),
+            target: GENERAL,
+            allow: 0,
+            deny: ovvc_core::Permission::CREATE_THREADS,
+        },
+    );
+    state.apply_event(DaemonEvent::Event {
+        guild_id: GUILD,
+        event: deny,
+        local: false,
+    });
+    // The founder is exempt from permission checks, so read the row as an
+    // ordinary member whose @everyone override denies thread creation.
+    state.identity = Some(other().author_id());
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let node = harness
+        .query_by_label("Create a thread on this message")
+        .expect("the create-thread control is present");
+    assert_eq!(node.accesskit_node().role(), egui::accesskit::Role::Button);
+    assert!(
+        node.accesskit_node().is_disabled(),
+        "a member without CREATE_THREADS must not be able to create a thread"
+    );
+    assert!(
+        node.accesskit_node()
+            .description()
+            .unwrap_or_default()
+            .contains("CREATE_THREADS"),
+        "the disabled control must name the missing permission"
+    );
+    assert!(
+        !node
+            .accesskit_node()
+            .description()
+            .unwrap_or_default()
+            .is_empty(),
+        "the disabled control must carry the reason"
+    );
+}
+
+#[test]
+fn a_search_hit_inside_a_thread_names_and_opens_the_thread() {
+    use egui_kittest::kittest::Queryable;
+
+    let parent = parent_message();
+    let mut state = populated_state();
+    state.capabilities.push(ovvc_ipc::CAP_THREADS.to_string());
+    state.apply_reply(
+        RequestTag::ListThreads {
+            guild_id: GUILD,
+            parent_channel: GENERAL,
+        },
+        Ok(Reply::Threads(vec![thread_view(
+            "follow-up",
+            parent.id().expect("parent id"),
+        )])),
+    );
+    let reply = event_in(
+        &other(),
+        20,
+        THREAD,
+        EventKind::Message {
+            body: "first reply".to_string(),
+        },
+    );
+    state.search_query = "reply".to_string();
+    state.apply_reply(
+        RequestTag::Search(GUILD),
+        Ok(Reply::Search(vec![SearchHit {
+            guild_id: GUILD,
+            channel_id: THREAD,
+            event: reply.clone(),
+            body: "first reply".to_string(),
+        }])),
+    );
+    state.searched_query = Some("reply".to_string());
+    state.searching = false;
+
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("thread follow-up in #general")),
+        "the hit must say which thread it belongs to: {texts:?}"
+    );
+
+    let hit = harness
+        .query_all_by(|node| {
+            node.label()
+                .is_some_and(|label| label.contains("first reply"))
+        })
+        .next()
+        .expect("the hit row is on screen");
+    hit.click();
+    harness.run();
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::OpenSearchHit { channel_id, .. } if *channel_id == THREAD
+        )),
+        "a thread hit must open the thread channel, not the parent: {:?}",
+        actions.borrow()
+    );
+
+    let mut state = populated_state();
+    state.apply_reply(
+        RequestTag::ListThreads {
+            guild_id: GUILD,
+            parent_channel: GENERAL,
+        },
+        Ok(Reply::Threads(vec![thread_view(
+            "follow-up",
+            parent.id().expect("parent id"),
+        )])),
+    );
+    state.open_search_hit(THREAD, reply.id().expect("reply id"));
+    assert_eq!(state.selected_channel, Some(THREAD));
+    assert_eq!(state.open_thread, Some(THREAD));
+}
+
+#[test]
+fn the_thread_controls_expose_button_roles_and_names() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut parent = harness_with(thread_parent_state(), [1180.0, 760.0]);
+    parent.run();
+    for label in [">>2", "Create a thread on this message"] {
+        let node = parent
+            .query_by_label(label)
+            .unwrap_or_else(|| panic!("missing {label}"));
+        assert_eq!(node.accesskit_node().role(), egui::accesskit::Role::Button);
+        assert!(
+            !node
+                .accesskit_node()
+                .description()
+                .unwrap_or_default()
+                .is_empty(),
+            "{label} needs a description"
+        );
+    }
+
+    let mut open = harness_with(thread_open_state(), [1180.0, 760.0]);
+    open.run();
+    let close = open.query_by_label("[x] close").expect("the close control");
+    assert_eq!(close.accesskit_node().role(), egui::accesskit::Role::Button);
+    assert!(
+        close
+            .accesskit_node()
+            .description()
+            .unwrap_or_default()
+            .contains("return to the parent channel")
+    );
+}
+
+#[test]
+fn create_thread_emits_the_prompt_and_a_reply_opens_the_thread() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, actions) = harness_collecting(thread_parent_state(), [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("Create a thread on this message")
+        .expect("the create-thread control is enabled for a member with CREATE_THREADS")
+        .click();
+    harness.run();
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::BeginCreateThread { parent_message, .. }
+                if *parent_message == state_parent_id()
+        )),
+        "the control must ask for a name first: {:?}",
+        actions.borrow()
+    );
+
+    let mut state = thread_parent_state();
+    let created = ChannelMeta {
+        id: THREAD,
+        guild_id: GUILD,
+        name: "created".to_string(),
+        created_by: me().author_id(),
+        created_at: 1_700_000_300,
+    };
+    state.apply_reply(
+        RequestTag::CreateThread {
+            guild_id: GUILD,
+            parent_channel: GENERAL,
+            parent_message: state_parent_id(),
+        },
+        Ok(Reply::Channel(created)),
+    );
+    assert_eq!(state.selected_channel, Some(THREAD));
+    assert_eq!(state.open_thread, Some(THREAD));
+    assert!(state.thread_for(THREAD).is_some());
+}
+
+fn state_parent_id() -> EventId {
+    parent_message().id().expect("parent id")
+}

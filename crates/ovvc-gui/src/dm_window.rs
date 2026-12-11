@@ -472,7 +472,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             .show(ui, |ui| {
                 for message in &state.dm.messages {
                     let response = ui.scope(|ui| {
-                        crate::ui::message_row(ui, state, guild_id, message, actions, &t);
+                        crate::ui::message_row(
+                            ui,
+                            state,
+                            guild_id,
+                            state.dm.channel,
+                            message,
+                            actions,
+                            &t,
+                        );
                     });
                     if jump == Some(message.event_id) {
                         jump_rect = Some(response.response.rect);
