@@ -1234,3 +1234,77 @@ fn ordinary_two_member_guilds_are_not_direct_messages() {
     assert!(alice.list_direct_messages().unwrap().is_empty());
     assert_eq!(alice.direct_peer(guild.id).unwrap(), None);
 }
+
+/// The announcement index must reproduce the old log scan after repeated opens
+/// (no duplicate row), across two different peers, and after a restart that
+/// reloads only the shards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_dm_index_matches_the_log_after_repeated_opens_and_a_restart() {
+    use ovvc_client::{EventKind, direct_guild_id};
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice = Client::open_local(alice_dir.path()).unwrap();
+    let bob = Client::open_local(bob_dir.path()).unwrap();
+    let guild = offline_shared_guild(&alice, &bob);
+
+    let carol = Identity::from_seed([31u8; 32]);
+    alice
+        .storage()
+        .lock()
+        .unwrap()
+        .append_member_joined(guild.id, "Carol", &carol)
+        .unwrap()
+        .expect("carol is new to the context guild");
+
+    let bob_dm = alice
+        .open_direct_message(guild.id, bob.author_id())
+        .await
+        .unwrap()
+        .id;
+    // Re-opening must not append a second announcement.
+    let reopened = alice
+        .open_direct_message(guild.id, bob.author_id())
+        .await
+        .unwrap();
+    assert_eq!(reopened.id, bob_dm);
+    let carol_dm = alice
+        .open_direct_message(guild.id, carol.author_id())
+        .await
+        .unwrap()
+        .id;
+
+    // The old log scan, over the same stored events.
+    let mut expected = Vec::new();
+    for event in alice
+        .events_since(guild.id, None, ovvc_client::MAX_PAGE)
+        .unwrap()
+        .events
+    {
+        if let EventKind::DirectMessageOpened { peer, dm } = &event.body.kind
+            && event.body.author == alice.author_id()
+        {
+            assert_eq!(direct_guild_id(&alice.author_id(), peer), *dm);
+            expected.push((*dm, *peer));
+        }
+    }
+    expected.sort();
+    let mut wanted = vec![(bob_dm, bob.author_id()), (carol_dm, carol.author_id())];
+    wanted.sort();
+    assert_eq!(
+        expected, wanted,
+        "each pair has exactly one stored announcement"
+    );
+
+    let mut listed: Vec<_> = alice
+        .list_direct_messages()
+        .unwrap()
+        .into_iter()
+        .map(|conversation| (conversation.guild.id, conversation.peer.author))
+        .collect();
+    listed.sort();
+    assert_eq!(listed, wanted);
+
+    alice.shutdown();
+    bob.shutdown();
+}

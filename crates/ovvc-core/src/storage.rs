@@ -113,6 +113,37 @@ pub struct EventPage {
     pub more: bool,
 }
 
+/// One bounded search result, plus whether the walk stopped early.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPage {
+    pub hits: Vec<SearchHit>,
+    /// True when the walk ended with older events still unexamined, either
+    /// because a backend scan bound was reached or because `limit` filled the
+    /// page. The caller may ask for a deeper scan or treat the result as
+    /// partial.
+    pub more: bool,
+}
+
+/// One `DirectMessageOpened` announcement as a backend indexed it.
+///
+/// The store keeps the announcement rather than the client's view of it:
+/// which conversation an identity sees depends on what it is asking for, so
+/// the client filters these rows. [`Storage::indexed_direct_announcements`]
+/// returns `None` when the backend has no index, which tells the caller to
+/// scan the event log instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedDirectAnnouncement {
+    /// The guild whose channel carried the announcement.
+    pub context: GuildId,
+    /// The deterministic direct-message guild the announcement names.
+    pub dm: GuildId,
+    /// The announcement's author.
+    pub author: AuthorId,
+    /// The other member of the pair, as the announcement recorded it.
+    pub peer: AuthorId,
+    pub timestamp: u64,
+}
+
 /// Storage shared between the frontend, the transport, and the client facade.
 ///
 /// A `dyn Storage` behind a mutex is the minimum shared state every layer can
@@ -426,10 +457,27 @@ pub trait Storage: Send {
     /// order and folds edits, deletes, and reactions with [`timeline`], so a
     /// backend that only implements `events_after` still gets correct search.
     /// A backend with a text index can override it.
+    ///
+    /// The result is [`Self::search_page`] without its truncation flag; a
+    /// caller that needs to know whether a bounded backend stopped early uses
+    /// that method directly.
     fn search(&self, guild_id: GuildId, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        Ok(self.search_page(guild_id, query, limit)?.hits)
+    }
+
+    /// One page of [`Self::search`], plus whether the walk stopped early.
+    ///
+    /// `more` is true when older events were left unexamined, so results may
+    /// be missing. The default implementation walks the whole guild and
+    /// therefore always reports `false`; a bounded backend overrides this
+    /// method.
+    fn search_page(&self, guild_id: GuildId, query: &str, limit: usize) -> Result<SearchPage> {
         let query = query.trim();
         if query.is_empty() || limit == 0 {
-            return Ok(Vec::new());
+            return Ok(SearchPage {
+                hits: Vec::new(),
+                more: false,
+            });
         }
         let needle = query.to_lowercase();
         let mut events = Vec::new();
@@ -461,7 +509,7 @@ pub trait Storage: Send {
                 });
             }
         }
-        Ok(hits)
+        Ok(SearchPage { hits, more: false })
     }
 
     /// Import a signed event received from a peer.
@@ -769,6 +817,19 @@ pub trait Storage: Send {
         Err(CoreError::InvalidInput(
             "this storage backend does not support direct messages".to_string(),
         ))
+    }
+
+    /// Every stored `DirectMessageOpened` announcement, in context order.
+    ///
+    /// Rows are grouped by guild in [`Self::list_guilds`] order and, within a
+    /// guild, in `(lamport, event_id)` order, so a caller can reproduce the
+    /// log scan's "first announcement wins" rule without walking every event.
+    ///
+    /// `None` means this backend keeps no index; the caller must scan the
+    /// event log instead. The default is `None` so a custom backend that only
+    /// implements the event primitives keeps working unchanged.
+    fn indexed_direct_announcements(&self) -> Result<Option<Vec<IndexedDirectAnnouncement>>> {
+        Ok(None)
     }
 
     /// Append a signed `MemberLeft` for `identity` in a guild.
