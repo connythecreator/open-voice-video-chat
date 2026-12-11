@@ -62,8 +62,9 @@ the network map, star voice, video, avatars and an optional IRCv3 gateway.
 * **An optional IRCv3 gateway.** `ovvc-irc` is an opt-in frontend over
   `ovvc-remote`: it never owns identity and never writes a new event kind, and
   every accepted IRC line becomes an ordinary ovvc event signed by the daemon's
-  author. In this pass it binds loopback only: the TLS listener and the typing
-  indicator are not implemented (see below).
+  author. It terminates TLS when `tls_cert`/`tls_key` are configured and requires
+  TLS plus SASL for any non-loopback bind; the typing indicator is not
+  implemented (see below).
 * **Themes and settings.** Built-in defaults, a system file, system drop-ins, a
   user file, a named profile, environment variables and flags, in that order.
   Themes load from `theme.toml` or a named preset.
@@ -89,7 +90,7 @@ controls. The policy view is read-only.
 * **Membership admission.** The store records a roster (`MEMBER_HISTORY`, the
   `RosterAdopted` marker) but does not enforce it. Knowing a guild id is still
   enough to read and write its log until membership-auth Stage 2 lands.
-* **Server-authoritative communes, history sharding and IRC over TLS.**
+* **Server-authoritative communes and history sharding.**
   The storage trait and the event model leave room for a server-authoritative
   mode, but it is not implemented. The local index is sharded by commune
   (`index.redb`, `shards/<guild_hex>.redb`, `blobs/<nn>.redb`): a deleted guild
@@ -97,8 +98,9 @@ controls. The policy view is read-only.
   blobs into the blob shards. Every member still replicates the full event log,
   though: there is no erasure coding and no split of history across peers,
   `EVENTS_BY_ID` stays one global table, and the blob bucket count is fixed at
-  16. The IRC gateway has no TLS listener and refuses a non-loopback bind;
-  `+typing` is a NOTICE.
+  16. The IRC gateway terminates TLS and refuses a non-loopback bind without a
+  certificate, a key and a token file; a real non-loopback bind is not yet
+  exercised. `+typing` is a NOTICE.
 * **Relay-only mode, hiding your IP and channel deletion.**
 * **Windows and WSL parity.** The daemon and the CLI, TUI and GUI cross-check
   for `x86_64-pc-windows-msvc` and attach over a per-user named pipe in this

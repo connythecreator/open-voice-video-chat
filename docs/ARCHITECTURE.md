@@ -260,7 +260,8 @@ screen-share controls in a call and an avatar picker; the TUI does not expose
 video controls. Both frontends hide relay-only, hide-my-IP, plugin, sandbox and
 channel-deletion controls, and the policy view is read-only. The IRC gateway
 exposes text channels over IRCv3 (see [README](../README.md)); its TLS listener
-and typing indicator are not implemented in this pass.
+is implemented and required for a non-loopback bind, while the typing indicator
+is not implemented in this pass.
 
 ## Security boundaries
 
@@ -313,9 +314,10 @@ but identity and event signatures are still Ed25519 only. The live audio backend
 is PipeWire on Linux and is compiled only with the `pipewire` feature, while the
 default build uses the null backend.
 
-The IRC gateway binds loopback only in this pass: the TLS listener is not
-implemented, so a non-loopback bind fails closed, and `+typing` is a NOTICE
-because `ovvc-remote` has no `set_typing`. Static musl is proven manually for
+The IRC gateway terminates TLS (`b9baa0f`) and refuses a non-loopback bind
+without a certificate, a key and a token file; only the validation path is
+exercised, not a real non-loopback bind. `+typing` is a NOTICE because
+`ovvc-remote` has no `set_typing`. Static musl is proven manually for
 the four headless binaries (`fd1d2db`); the GUI is a dynamic musl companion
 because eframe `dlopen`s X11, Wayland and Vulkan, and there is no CI musl job.
 Packaging files exist, but no packaged or signed release has been built or

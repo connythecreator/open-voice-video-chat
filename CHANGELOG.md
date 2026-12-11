@@ -70,8 +70,9 @@ The first coherent release line. No tag or published artifact exists yet.
   location). The event logs stay canonical, and the guild and meta redb files
   are indexes over them; the blob shards are primary storage.
 * An opt-in IRCv3 gateway, `ovvc-irc` (`1c01c32`, merged `e62dcab`), a frontend
-  over `ovvc-remote` that never writes a new event kind. This pass binds
-  loopback only; the TLS listener and typing indicator are not implemented.
+  over `ovvc-remote` that never writes a new event kind. It terminates TLS
+  (`b9baa0f`, merged `2c7ad78`) and requires TLS plus SASL for a non-loopback
+  bind; the typing indicator is not implemented.
 * The membership roster foundation (`39524e2`, merged `dfaa3af`):
   `MEMBER_HISTORY`, `author_was_member_at(guild, author, (lamport, event_id))`
   and a founder-signed `RosterAdopted` marker (reserved tag 20 `Unknown`). It
@@ -198,8 +199,9 @@ The first coherent release line. No tag or published artifact exists yet.
 * A slow frontend loses events silently: the daemon and `ovvc-remote` both
   continue on `Lagged`, so there is no reload-from-storage notification yet
   (`lag-resync` unmerged).
-* The IRC gateway binds loopback only. The TLS listener is not implemented, so
-  a non-loopback bind fails closed, and `+typing` is a NOTICE because
+* The IRC gateway terminates TLS and fails closed on a non-loopback bind
+  without a certificate, a key and a token file (`b9baa0f`); a real
+  non-loopback bind is not yet exercised. `+typing` is a NOTICE because
   `ovvc-remote` has no `set_typing`.
 * Media keys rotate per epoch, not per message; key confirmation is explicit.
 * Windows and WSL parity are not part of this release line.
