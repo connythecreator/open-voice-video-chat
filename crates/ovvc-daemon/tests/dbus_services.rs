@@ -229,7 +229,7 @@ fn tray_publishes_status_notifier_item_and_menu_actions_work() {
         "title did not include the daemon version: {title}"
     );
     let icon = property(&item, "IconName");
-    assert!(icon.contains("utilities-terminal"), "icon was {icon}");
+    assert!(icon.contains("ovvc"), "icon was {icon}");
     let status = property(&item, "Status");
     assert!(status.contains("Active"), "status was {status}");
 

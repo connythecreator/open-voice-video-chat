@@ -11,6 +11,12 @@ The first coherent release line. No tag or published artifact exists yet.
 
 ### Added
 
+* **Brand icons.** The tray now carries the hex-terminal badge at 16/22/24/32 px
+  as ARGB32 pixmaps instead of a hand-drawn loading grid, the GUI window uses
+  the bracket-prompt mark as its icon, and the desktop entry names `ovvc`. All
+  of it is generated from the design SVGs by `scripts/gen-brand-icons.sh`;
+  `packaging/icons` holds the PNG set, SVG sources and a Windows ICO.
+
 * **Membership admission is enforced and the supporting surface is in the tree.**
   `343e123` moves the guild protocol to `/ovvc/3`: `validate_import` refuses a
   non-membership event from an author who was not on the roster at the event's
