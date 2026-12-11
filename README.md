@@ -216,6 +216,14 @@ cargo build --release -p ovvc --no-default-features \
     --features cli,daemon,tui,irc
 ```
 
+The default product build also compiles the V4L2 camera, so the camera control
+works without a second build. That needs `libclang` and the kernel headers;
+`--no-default-features --features all` is the same binary without the camera.
+Native PipeWire audio is opt-in with `--features pipewire` (it links
+`libpipewire` at build and run time); the default Linux daemon already carries
+the ALSA backend, which is loaded from `libasound` at run time and needs no
+build-time headers.
+
 For the musl build scripts, installation, the systemd user unit, the desktop
 entry and the signed-release skeleton, see
 [docs/PACKAGING.md](docs/PACKAGING.md). Static musl is proven manually for the

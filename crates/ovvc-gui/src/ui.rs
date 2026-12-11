@@ -1192,7 +1192,16 @@ fn draw_central(
             if let Some((channel_id, channel_name, kind)) = selected {
                 match kind {
                     ChannelKind::Voice => {
-                        draw_voice_panel(ui, state, channel_id, &channel_name, actions, t);
+                        // A call can hold a large screen share and a tile grid.
+                        // Scroll the panel, so the share grows to the window
+                        // instead of being clipped and the roster stays
+                        // reachable below it.
+                        egui::ScrollArea::vertical()
+                            .id_salt("voice-panel")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                draw_voice_panel(ui, state, channel_id, &channel_name, actions, t);
+                            });
                         return;
                     }
                     ChannelKind::Forum => {}
@@ -1773,6 +1782,12 @@ fn draw_voice_panel(
         }
     }
 
+    // Joined: the stage grid above is the participant list and carries the
+    // mute/deaf/PTT marks. Not joined: the roster is the only place the call
+    // is named member by member, so draw it here and nowhere else.
+    if joined_here {
+        return;
+    }
     ui.add_space(4.0);
     section_header(ui, "members", t);
     for member in &snapshot.members {
@@ -1884,23 +1899,35 @@ pub(crate) fn draw_call_stage(
             );
         });
         let texture = preview_texture(ui, state, sharer.author, ovvc_ipc::VideoSourceKind::Screen);
+        // The share owns the width. Its height follows the frame's aspect and
+        // is capped by the window, so it is a stage rather than a 170 px
+        // thumbnail; the scroll area above keeps the rest reachable.
+        let aspect = video_aspect(state, sharer.author, ovvc_ipc::VideoSourceKind::Screen);
         egui::Frame::new()
             .fill(t.input)
             .stroke(Stroke::new(1.0, t.border))
             .inner_margin(egui::Margin::symmetric(4, 4))
             .show(ui, |ui| {
-                ui.set_min_size(egui::vec2(ui.available_width(), 170.0));
+                let width = ui.available_width().max(120.0);
+                let cap = (ui.ctx().content_rect().height() * 0.55).max(200.0);
+                let height = (width / aspect).clamp(160.0, cap);
+                ui.set_min_size(egui::vec2(width, height));
                 if let Some(texture) = texture {
-                    ui.add(
-                        egui::Image::new(&texture)
-                            .fit_to_exact_size(egui::vec2(ui.available_width(), 170.0)),
-                    );
+                    ui.add(egui::Image::new(&texture).fit_to_exact_size(egui::vec2(width, height)));
                 }
             });
     }
 
     ui.add_space(6.0);
-    for chunk in snapshot.members.chunks(2) {
+    // The grid is the participant surface while joined. A member who is
+    // sharing but has no camera is already on the stage by name, so a bare
+    // initial tile for them would be a second copy of the same person.
+    let tiles: Vec<_> = snapshot
+        .members
+        .iter()
+        .filter(|member| !(member.state.screen_share && !member.state.video))
+        .collect();
+    for chunk in tiles.chunks(2) {
         ui.horizontal(|ui| {
             let width = ((ui.available_width() - 8.0) / 2.0).max(80.0);
             for member in chunk {
@@ -1933,47 +1960,35 @@ pub(crate) fn draw_call_stage(
                             });
                         }
                     });
-                let mut marks = String::new();
-                if member.state.speaking {
-                    marks.push_str("[spk] ");
+                let markers = voice_markers(member.state);
+                let mut caption = name;
+                if !markers.is_empty() {
+                    caption.push(' ');
+                    caption.push_str(&markers);
                 }
                 if state.identity == Some(member.author) {
-                    marks.push_str("[you] ");
+                    caption.push_str(" [you]");
                 }
-                marks.push_str(if member.state.video {
-                    "[camera on]"
-                } else {
-                    "[camera off]"
-                });
-                ui.label(
-                    RichText::new(format!("{name} {marks}"))
-                        .size(m::TYPE_MICRO)
-                        .color(t.muted),
-                );
+                ui.label(RichText::new(caption).size(m::TYPE_MICRO).color(t.muted));
             }
         });
     }
+}
 
-    let strip = snapshot
-        .members
-        .iter()
-        .map(|member| {
-            let mark = if member.state.speaking {
-                "[spk]"
-            } else if member.state.muted {
-                "[mute]"
-            } else {
-                ""
-            };
-            format!("{mark} {}", state.display_name(member.author))
-        })
-        .collect::<Vec<_>>()
-        .join("  ");
-    ui.label(
-        RichText::new(format!("participants  {strip}"))
-            .size(m::TYPE_MICRO)
-            .color(t.muted),
-    );
+/// The aspect of the last frame for a video source, defaulting to 16:9 until
+/// the first frame arrives.
+fn video_aspect(
+    state: &AppState,
+    author: ovvc_core::AuthorId,
+    source: ovvc_ipc::VideoSourceKind,
+) -> f32 {
+    state
+        .voice
+        .videos
+        .get(&(author, source))
+        .filter(|preview| preview.width > 0 && preview.height > 0)
+        .map(|preview| preview.width as f32 / preview.height as f32)
+        .unwrap_or(16.0 / 9.0)
 }
 
 fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
@@ -1990,6 +2005,13 @@ pub(crate) fn audio_status(audio: &VoiceAudioStats) -> (String, bool) {
     if audio.e2ee_errors > 0 {
         (
             "audio is not reaching you; some audio was dropped".to_string(),
+            false,
+        )
+    } else if audio.backend == "null" {
+        // A silent backend can still seal and forward nothing; saying "audio
+        // is flowing" would claim a microphone the call never opened.
+        (
+            "no live microphone or speaker; the call is silent".to_string(),
             false,
         )
     } else if audio.e2ee && audio.epoch > 0 {

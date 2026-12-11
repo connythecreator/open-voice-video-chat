@@ -15,8 +15,11 @@ name = "ovvc"
 path = "src/main.rs"
 
 [features]
-# A normal build carries every component, so one compile runs any of them.
-default = ["all"]
+# A normal build carries every component and the camera, so one compile gives
+# the product a person expects. `--no-default-features --features all` is the
+# same without the V4L2 camera bindings, for a machine without libclang.
+default = ["full"]
+full = ["all", "v4l2"]
 all = ["cli", "daemon", "tui", "irc", "gui", "notify", "tray"]
 cli = ["dep:ovvc-cli"]
 daemon = ["dep:ovvc-daemon"]
@@ -26,6 +29,13 @@ gui = ["dep:ovvc-gui", "ovvc-gui/desktop"]
 # The daemon's optional desktop integrations, off with `--no-default-features`.
 notify = ["daemon", "ovvc-daemon/notify"]
 tray = ["daemon", "ovvc-daemon/tray"]
+# The V4L2 camera source. It needs libclang and the kernel headers at build
+# time, which is why the product build opts in here rather than in the daemon's
+# own defaults; screen capture works without it.
+v4l2 = ["daemon", "ovvc-daemon/v4l2"]
+# Native PipeWire audio. It links libpipewire at build time and runtime, so it
+# stays opt-in; ALSA is compiled into the default Linux daemon and loaded at
+# runtime, so a default call still has a live device.
 pipewire = ["daemon", "ovvc-daemon/pipewire"]
 
 [dependencies]

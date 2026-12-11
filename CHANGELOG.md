@@ -245,6 +245,20 @@ The first coherent release line. No tag or published artifact exists yet.
 
 ### Fixed
 
+* **Voice call panel** (2026-12-11). The screen share was a fixed 170 px
+  thumbnail; it now takes the panel width, follows the frame's aspect and is
+  capped by the window, and the call panel scrolls so a stage and a tile grid
+  stay reachable. A joined call no longer printed every participant three
+  times: the duplicate `participants` line and the second `members` roster are
+  gone, the tile captions carry speaking/mute/deaf/PTT, and a member sharing
+  without a camera is no longer repeated as a blank tile. A caller watching a
+  call without joining still gets the member roster.
+* **Camera on by default** (2026-12-11). The multi-call `ovvc` product build
+  now includes the V4L2 camera (`v4l2`), so the camera control works after one
+  `cargo run` / `cargo build` instead of returning "this daemon build has no
+  camera backend". Build hosts without libclang can use
+  `--no-default-features --features all`; screen capture is unaffected.
+
 * Version 1 invites could forge the founder pin (`f3b41e9`, merged `4bc46be`):
   `verify` exempted version 1 from `host == founder` and the v1 signature
   covered no founder, so a re-encoded body could pin an attacker. Every

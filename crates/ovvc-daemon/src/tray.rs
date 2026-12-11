@@ -334,7 +334,9 @@ mod enabled {
         #[test]
         fn a_configured_gui_binary_is_used_and_spawn_failures_are_reported() {
             // No configured binary resolves the sibling or PATH entry.
-            assert!(default_gui_binary().to_string_lossy().ends_with("ovvc-gui"));
+            let (binary, via_front_door) = default_gui_binary();
+            assert!(binary.to_string_lossy().ends_with("ovvc-gui"));
+            assert!(!via_front_door);
 
             let mut tray = tray(0);
             tray.gui_binary = Some(PathBuf::from("/bin/true"));
