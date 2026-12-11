@@ -1267,7 +1267,12 @@ impl Client {
         // accept a `GuildCreated` from anyone else, or a peer that knows the
         // guild id could claim it before the real history arrives.
         self.runtime
-            .connect(guild_id, options, Some(invite.body.founder))
+            .connect(
+                guild_id,
+                options,
+                Some(invite.body.founder),
+                admission.clone(),
+            )
             .await?;
 
         // Phase one: an unreachable inviter produces nothing at all. Any event
@@ -1395,7 +1400,7 @@ impl Client {
     /// # }
     /// ```
     pub async fn connect(&self, guild_id: GuildId, options: NetworkOptions) -> Result<()> {
-        self.runtime.connect(guild_id, options, None).await
+        self.runtime.connect(guild_id, options, None, None).await
     }
 
     /// Stop the network node for a guild. Local history stays available.
@@ -1610,6 +1615,7 @@ impl Runtime {
         guild_id: GuildId,
         options: NetworkOptions,
         expected_founder: Option<AuthorId>,
+        admission: Option<AdmissionProof>,
     ) -> Result<()> {
         let _guard = self.connect_lock.lock().await;
         // An unpinned connect for an existing guild still takes the founder
@@ -1645,9 +1651,14 @@ impl Runtime {
         config.enable_upnp = options.upnp;
         config.enable_natpmp = options.natpmp;
         config.stun_servers = options.stun_servers.clone();
-        let node = ovvc_net::node::start_with_expected_founder(config, expected_founder, event_tx)
-            .await
-            .context("starting network node")?;
+        let node = ovvc_net::node::start_with_expected_founder_and_admission(
+            config,
+            expected_founder,
+            admission,
+            event_tx,
+        )
+        .await
+        .context("starting network node")?;
 
         let runtime = Arc::clone(self);
         tokio::spawn(forward_events(guild_id, event_rx, runtime));
@@ -1720,7 +1731,7 @@ impl Runtime {
                 options.dial = node.known_addrs(peer_id);
             }
         }
-        self.connect(dm, options, None).await
+        self.connect(dm, options, None, None).await
     }
 
     /// Imported-event hook for the per-guild node loop.

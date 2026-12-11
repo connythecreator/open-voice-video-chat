@@ -20,8 +20,9 @@ use libp2p::{
 };
 use ovvc_control::{ControlFrame, ReplayGuard, now_ms};
 use ovvc_core::{
-    AttachmentId, AuthorId, BLOB_CHUNK_BYTES, ChannelId, EventId, EventKind, GuildId, Identity,
-    MAX_ATTACHMENT_BYTES, SharedStorage, SignedEvent, SyncCursor, hash_bytes,
+    AdmissionProof, AttachmentId, AuthorId, BLOB_CHUNK_BYTES, ChannelId, EventId, EventKind,
+    GuildId, Identity, MAX_ATTACHMENT_BYTES, SharedStorage, SignedEvent, SyncCursor, hash_bytes,
+    now_unix,
 };
 use ovvc_media::{CallId, MediaPacket};
 use ovvc_nat::{MappingProtocols, TransportProtocol, map_port};
@@ -30,7 +31,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::announce::{Announcement, MAX_ANNOUNCED_ADDRESSES};
-use crate::peer_id_for_author;
+use crate::{author_for_peer, peer_id_for_author};
 
 /// Set `OVVC_NET_TRACE` (to any value) to print discovery and dial decisions
 /// to stderr. Off in normal runs; used to diagnose a peer that never appears
@@ -49,11 +50,17 @@ macro_rules! trace_net {
     };
 }
 
-/// Version 2 adds `WireResponse::GuildMismatch`. An older node cannot decode
-/// the variant, so the protocol name changes and the connection fails at
-/// negotiation instead of timing out on a response it cannot read. This node
-/// still understands the old `Error` text from a legacy peer.
-const PROTOCOL: &str = "/ovvc/2";
+/// The request/response protocol this build speaks.
+///
+/// Version 2 added `WireResponse::GuildMismatch`. Version 3 adds the admission
+/// feature: `Hello` carries an optional `AdmissionProof`, and `Sync`,
+/// `Deliver`, `Control`, `Blob` and `Media` require the connection's author to
+/// be a roster member or to have been admitted by that proof. The request
+/// shapes changed, so the protocol name changes and an older peer fails
+/// negotiation instead of reading a request it cannot answer.
+const PROTOCOL: &str = "/ovvc/3";
+/// The previous major, named in the refusal users see.
+const PROTOCOL_LEGACY: &str = "/ovvc/2";
 const SYNC_BATCH: u32 = 500;
 /// Keep one sync response comfortably below the request-response codec's
 /// response limit (10 MiB) and small enough that a slow page does not stall
@@ -194,6 +201,11 @@ enum WireRequest {
     Hello {
         guild_id: GuildId,
         listen_addrs: Vec<String>,
+        /// The signed invite this connection redeems, when it is a joiner.
+        ///
+        /// A member reconnecting after its `MemberJoinedV2` is on the roster
+        /// sends `None`; the responder admits it from the roster instead.
+        admission: Option<AdmissionProof>,
     },
     Sync {
         guild_id: GuildId,
@@ -680,6 +692,22 @@ pub async fn start_with_expected_founder(
     expected_founder: Option<AuthorId>,
     event_tx: mpsc::UnboundedSender<NodeEvent>,
 ) -> Result<NodeHandle> {
+    start_with_expected_founder_and_admission(config, expected_founder, None, event_tx).await
+}
+
+/// Start a node that presents an admission proof in its first `Hello`.
+///
+/// This is the join path: `Client::join_guild` created the local store from an
+/// invite, so the node has to prove that invite before the responder serves
+/// history. A member reconnecting after its `MemberJoinedV2` was applied uses
+/// [`start_with_expected_founder`] without a proof and is admitted from the
+/// roster.
+pub async fn start_with_expected_founder_and_admission(
+    config: NodeConfig,
+    expected_founder: Option<AuthorId>,
+    admission: Option<AdmissionProof>,
+    event_tx: mpsc::UnboundedSender<NodeEvent>,
+) -> Result<NodeHandle> {
     // The author identity and the transport identity are derived from the same
     // ed25519 seed, which is what lets a peer id pin an author id.
     let author = Identity::from_seed(config.identity_seed);
@@ -766,6 +794,7 @@ pub async fn start_with_expected_founder(
         enable_natpmp,
         status.clone(),
         expected_founder,
+        admission,
     ));
 
     Ok(NodeHandle {
@@ -792,11 +821,13 @@ async fn run(
     enable_natpmp: bool,
     status: NodeStatus,
     expected_founder: Option<AuthorId>,
+    admission: Option<AdmissionProof>,
 ) {
     let local_peer = *swarm.local_peer_id();
     let mut state = NodeState {
         tag: guild_id.short(),
         expected_founder,
+        admission_proof: admission,
         allow_local_addresses: allow_local_addresses_from_env(),
         ..NodeState::default()
     };
@@ -1110,6 +1141,16 @@ async fn run(
                         if !proof_remains {
                             state.proven_connections.remove(&peer_id);
                         }
+                        // An admission proof is also per connection.
+                        match state.admitted_connections.get_mut(&peer_id) {
+                            Some(admitted) => {
+                                admitted.remove(&connection_id);
+                                if admitted.is_empty() {
+                                    state.admitted_connections.remove(&peer_id);
+                                }
+                            }
+                            None => {}
+                        }
                         if peer_id == local_peer {
                             continue;
                         }
@@ -1153,6 +1194,7 @@ async fn run(
                         // entry still present is stale.
                         state.connections.remove(&peer_id);
                         state.proven_connections.remove(&peer_id);
+                        state.admitted_connections.remove(&peer_id);
                         state.peer_guilds.remove(&peer_id);
                         state.synced.remove(&peer_id);
                         state.sync_retry.remove(&peer_id);
@@ -1635,6 +1677,19 @@ struct NodeState {
     /// and an unproven one at the same time, and when the proven one closes
     /// the remaining connection must not inherit its guild.
     proven_connections: HashMap<PeerId, HashSet<ConnectionId>>,
+    /// Connections a valid Hello admission proof admitted to this guild.
+    ///
+    /// Kept per connection like `proven_connections`: a joiner may deliver its
+    /// `MemberJoinedV2` before the roster knows it, and that one request must
+    /// be allowed without admitting every other connection of the same peer
+    /// that never presented the proof.
+    admitted_connections: HashMap<PeerId, HashSet<ConnectionId>>,
+    /// The proof this node presents in its outbound Hello, set only for the
+    /// join that created its store. A member reconnecting sends none and is
+    /// admitted from the roster.
+    admission_proof: Option<AdmissionProof>,
+    /// Whether this node has already printed the legacy-membership diagnostic.
+    legacy_membership_logged: bool,
     /// Connections that must be closed after the refusal they carry has been
     /// flushed. See `handle_request`'s Hello mismatch path and the
     /// `ResponseSent` arm.
@@ -2095,6 +2150,7 @@ fn send_hello(
     let request = WireRequest::Hello {
         guild_id,
         listen_addrs: hello_addrs(swarm, listen_addrs),
+        admission: state.admission_proof.clone(),
     };
     let request_id = swarm.behaviour_mut().rr.send_request(peer, request);
     state.hello_in_flight.insert(request_id, *peer);
@@ -2717,6 +2773,14 @@ fn handle_request_response(
                     // peer id, so a peer-level disconnect would also tear
                     // down the connection that serves this guild on another
                     // port.
+                    if state.wanted.contains(&peer) && !state.peer_guilds.contains_key(&peer) {
+                        // Only say this for a peer this node was asked to
+                        // reach: routine mDNS neighbours that do not speak
+                        // ovvc at all are not the user's problem.
+                        let _ = event_tx.send(NodeEvent::Error(format!(
+                            "peer {peer} does not speak {PROTOCOL}; older ovvc daemons speak {PROTOCOL_LEGACY}, so upgrade both ends instead of mixing versions"
+                        )));
+                    }
                     state.hello_retry.remove(&peer);
                     state.hello_attempts.remove(&peer);
                     let _ = swarm.close_connection(connection_id);
@@ -2907,6 +2971,117 @@ fn serve_request(
     }
 }
 
+/// Check the admission proof a peer presented in Hello.
+///
+/// The proof is bound to the transport key (through the author its peer id
+/// pins), to this guild, to the invitee when the code names one, and to the
+/// local clock for expiry. The extra check the structural proof cannot make is
+/// that the invite names *this* guild's founder: any keypair can sign a code
+/// for an arbitrary guild id, so without it a stranger could mint themselves an
+/// admission and present it here.
+fn verify_hello_admission(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    peer: PeerId,
+    proof: &AdmissionProof,
+) -> std::result::Result<AuthorId, String> {
+    let Some(author) = author_for_peer(peer) else {
+        return Err(format!(
+            "admission proof rejected: peer {peer} does not pin a recoverable author"
+        ));
+    };
+    proof
+        .verify_for(guild_id, author, now_unix())
+        .map_err(|error| format!("admission proof rejected: {error}"))?;
+    let guild = {
+        let store = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store
+            .get_guild(guild_id)
+            .map_err(|error| format!("admission proof rejected: {error}"))?
+    };
+    if let Some(guild) = guild
+        && proof.invite.body.founder != guild.founder
+    {
+        return Err(format!(
+            "admission proof rejected: invite names founder {} for commune {guild_id}, which belongs to {}",
+            proof.invite.body.founder, guild.founder
+        ));
+    }
+    Ok(author)
+}
+
+/// Refuse a request whose connection has not been admitted to this guild.
+///
+/// Returns `None` when the connection's author is a current roster member or
+/// presented a valid Hello admission proof, and `Some(stable message)` when it
+/// did not. A guild with no roster marker is legacy: it is allowed through
+/// after printing the one-time diagnostic, because refusing would lock out an
+/// upgraded guild before the founder adopts a roster.
+fn membership_gate(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    state: &mut NodeState,
+    peer: &PeerId,
+    connection_id: ConnectionId,
+) -> Option<String> {
+    let Some(author) = author_for_peer(*peer) else {
+        let message = format!(
+            "membership required: cannot derive an author from peer {peer} for commune {guild_id}"
+        );
+        trace_net!("[{}] {peer} refused: {message}", state.tag);
+        return Some(message);
+    };
+    let (established, member) = {
+        let store = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match store.roster_established(guild_id) {
+            Err(error) => {
+                let message = format!(
+                    "membership required: cannot read the roster of commune {guild_id}: {error}"
+                );
+                trace_net!("[{}] {peer} refused: {message}", state.tag);
+                return Some(message);
+            }
+            Ok(false) => (false, false),
+            Ok(true) => match store.list_members(guild_id) {
+                Ok(members) => (true, members.iter().any(|member| member.author == author)),
+                Err(error) => {
+                    let message = format!(
+                        "membership required: cannot read the roster of commune {guild_id}: {error}"
+                    );
+                    trace_net!("[{}] {peer} refused: {message}", state.tag);
+                    return Some(message);
+                }
+            },
+        }
+    };
+    if !established {
+        if !state.legacy_membership_logged {
+            state.legacy_membership_logged = true;
+            eprintln!(
+                "ovvc-net: [{}] legacy membership mode: commune {guild_id} has no RosterAdopted marker and no MemberJoinedV2. Requests are NOT authenticated against a roster. Run `ovvc guild adopt-roster {guild_id}` as the founder to freeze the current roster and enforce admission.",
+                state.tag
+            );
+        }
+        return None;
+    }
+    if member
+        || state
+            .admitted_connections
+            .get(peer)
+            .is_some_and(|connections| connections.contains(&connection_id))
+    {
+        return None;
+    }
+    let message =
+        format!("membership required: author {author} is not on the roster of commune {guild_id}");
+    trace_net!("[{}] {peer} ({author}) refused: {message}", state.tag);
+    Some(message)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_request(
     swarm: &mut Swarm<Behaviour>,
@@ -2923,6 +3098,7 @@ fn handle_request(
         WireRequest::Hello {
             guild_id: peer_guild,
             listen_addrs: peer_addrs,
+            admission,
         } => {
             if peer_guild != guild_id {
                 // Do not answer a guild probe with our own guild id. Two
@@ -2937,6 +3113,24 @@ fn handle_request(
                 );
                 mark_wrong_guild(state, *peer, parse_addrs(&peer_addrs));
                 return (WireResponse::GuildMismatch, true);
+            }
+            if let Some(proof) = &admission {
+                match verify_hello_admission(store, guild_id, *peer, proof) {
+                    Ok(_author) => {
+                        state
+                            .admitted_connections
+                            .entry(*peer)
+                            .or_default()
+                            .insert(connection_id);
+                    }
+                    Err(message) => {
+                        // A bad proof is not a guild mismatch: the address may
+                        // still serve this guild, and the caller has to fix the
+                        // invite rather than dial elsewhere.
+                        trace_net!("[{}] hello from {peer} refused: {message}", state.tag);
+                        return (WireResponse::Error { message }, false);
+                    }
+                }
             }
             trace_net!(
                 "[{}] hello from {peer} accepted for guild {guild_id}",
@@ -2993,6 +3187,9 @@ fn handle_request(
             if requested_guild != guild_id {
                 return (WireResponse::GuildMismatch, false);
             }
+            if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
+                return (WireResponse::Error { message }, false);
+            }
             let limit = (limit.max(1) as usize).min(SYNC_BATCH as usize);
             match store
                 .lock()
@@ -3017,6 +3214,9 @@ fn handle_request(
         WireRequest::Control { frame } => {
             if frame.guild_id != guild_id {
                 return (WireResponse::GuildMismatch, false);
+            }
+            if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
+                return (WireResponse::Error { message }, false);
             }
             let now = now_ms();
             if let Err(error) = frame.verify().and_then(|()| frame.check_freshness(now)) {
@@ -3049,6 +3249,9 @@ fn handle_request(
                     },
                     false,
                 );
+            }
+            if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
+                return (WireResponse::Error { message }, false);
             }
             // A peer that moved to a different attachment has finished its
             // previous transfer; release that cache entry if nobody else is
@@ -3148,6 +3351,9 @@ fn handle_request(
                     false,
                 );
             }
+            if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
+                return (WireResponse::Error { message }, false);
+            }
             // The packet is not signed at this layer, but the call it claims
             // to belong to is checked against the channel the sender named.
             // A mismatch is a routing bug or a replay into the wrong call.
@@ -3169,6 +3375,9 @@ fn handle_request(
         WireRequest::Deliver { event } => {
             if event.body.guild_id != guild_id {
                 return (WireResponse::GuildMismatch, false);
+            }
+            if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
+                return (WireResponse::Error { message }, false);
             }
             match import_and_announce(
                 swarm,
@@ -3739,6 +3948,7 @@ fn parse_addrs(values: &[String]) -> Vec<Multiaddr> {
 fn reject_peer(state: &mut NodeState, peer: PeerId) {
     state.peer_guilds.remove(&peer);
     state.proven_connections.remove(&peer);
+    state.admitted_connections.remove(&peer);
     state.mismatch_retry.remove(&peer);
     let until = Instant::now() + HELLO_FAILURE_COOLDOWN;
     state.rejected.insert(peer, until);
@@ -3854,9 +4064,15 @@ fn replace_known_addrs(
     proving: Option<Multiaddr>,
 ) {
     let allow_local = state.allow_local_addresses;
+    // The proving address is the remote address of a connection that actually
+    // completed, not a value taken from a Hello, mDNS or DHT record. A peer
+    // cannot choose it the way it chooses an announced multiaddr, so it is
+    // trusted for the class check like a configured dial: only a structurally
+    // dialable address is kept, without the own-host refusal. It is still
+    // stripped of `/p2p/<peer>`, deduped and kept outside the announced cap.
     let proving = proving
         .map(|address| without_peer(&address))
-        .filter(|address| !address.is_empty() && address_allowed(address, allow_local));
+        .filter(|address| !address.is_empty() && is_dialable_addr(address));
     let mut seen = HashSet::new();
     let mut fresh: Vec<Multiaddr> = announced
         .into_iter()
