@@ -11,10 +11,10 @@
 #
 # Usage:
 #   scripts/e2e-two-machines-lan.sh            # use the current B binary
-#   scripts/e2e-two-machines-lan.sh --stage    # copy target/release/ovvc to B first
+#   scripts/e2e-two-machines-lan.sh --stage    # copy target/release/ovvc-cli to B first
 #
 # Environment overrides:
-#   OVVC_BIN   local binary            (default target/release/ovvc)
+#   OVVC_BIN   local binary            (default target/release/ovvc-cli)
 #   B_HOST     ssh destination         (required, for example user@host)
 #   B_BIN      remote binary path      (default ~/ovvc-lan/ovvc)
 #   B_DAEMON   remote daemon path      (default <B_BIN dir>/ovvc-daemon)
@@ -31,7 +31,7 @@ set -euo pipefail
 export OVVC_NET_ALLOW_LOCAL=1
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${OVVC_BIN:-$ROOT/target/release/ovvc}"
+BIN="${OVVC_BIN:-$ROOT/target/release/ovvc-cli}"
 DAEMON_BIN="$(dirname "$BIN")/ovvc-daemon"
 B_HOST="${B_HOST:?set B_HOST to the ssh destination for machine B}"
 B_BIN="${B_BIN:-~/ovvc-lan/ovvc}"

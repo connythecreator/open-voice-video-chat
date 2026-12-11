@@ -37,7 +37,7 @@ if (( BUILD )); then
     cargo build -p ovvc-cli -p ovvc-tui -p ovvc-gui -p ovvc-daemon
 fi
 
-for bin in ovvc ovvc-tui ovvc-gui ovvc-daemon; do
+for bin in ovvc-cli ovvc-tui ovvc-gui ovvc-daemon; do
     [[ -x "$BIN_DIR/$bin" ]] || {
         echo "frontend-config-check: missing $BIN_DIR/$bin" >&2
         exit 1
@@ -92,7 +92,7 @@ printed_field() {
 }
 
 echo "== CLI resolves the config =="
-CLI_JSON="$("$BIN_DIR/ovvc" --config "$CONFIG_DIR/config.toml" config show --json)"
+CLI_JSON="$("$BIN_DIR/ovvc-cli" --config "$CONFIG_DIR/config.toml" config show --json)"
 CLI_DATA="$(json_field data_dir <<<"$CLI_JSON")"
 CLI_SOCKET="$(json_field socket <<<"$CLI_JSON")"
 echo "cli  data_dir=$CLI_DATA"
@@ -143,7 +143,7 @@ ENV_GUI="$(OVVC_DATA_DIR="$ENV_DATA" OVVC_SOCKET="$ENV_SOCKET" \
 
 echo
 echo "== one daemon, one identity, one socket =="
-"$BIN_DIR/ovvc" --config "$CONFIG_DIR/config.toml" init
+"$BIN_DIR/ovvc-cli" --config "$CONFIG_DIR/config.toml" init
 [[ -f "$DATA_DIR/identity.key" ]] || fail "identity.key was not written to $DATA_DIR"
 [[ -S "$SOCKET" ]] || fail "the daemon did not listen on $SOCKET"
 [[ -f "$DATA_DIR/daemon.json" ]] || fail "daemon.json was not written to $DATA_DIR"
@@ -156,7 +156,7 @@ read -r DAEMON_PID DAEMON_DATA < <(
     || fail "daemon.json points at another data dir: $DAEMON_DATA"
 echo "daemon pid=$DAEMON_PID data_dir=$DAEMON_DATA socket=$SOCKET"
 
-CLI_ID="$("$BIN_DIR/ovvc" --config "$CONFIG_DIR/config.toml" id)"
+CLI_ID="$("$BIN_DIR/ovvc-cli" --config "$CONFIG_DIR/config.toml" id)"
 TUI_ID_FILE="$DATA_DIR/identity.key"
 [[ -f "$TUI_ID_FILE" ]] || fail "the TUI would not see the CLI identity"
 echo "identity=$CLI_ID"

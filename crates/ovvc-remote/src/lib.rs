@@ -1881,8 +1881,13 @@ fn spawn_daemon(
     config: Option<&Path>,
     profile: Option<&str>,
 ) -> ClientResult<()> {
-    let binary = daemon_binary()?;
+    let (binary, via_front_door) = daemon_binary()?;
     let mut command = std::process::Command::new(&binary);
+    // The multi-call `ovvc` binary needs its component word; a dedicated
+    // daemon binary must not receive one.
+    if via_front_door {
+        command.arg("daemon");
+    }
     command
         .arg("--data-dir")
         .arg(data_dir)
@@ -1915,9 +1920,11 @@ fn spawn_daemon(
     Ok(())
 }
 
-fn daemon_binary() -> ClientResult<PathBuf> {
+/// The daemon process to start, and whether it is the multi-call `ovvc`
+/// binary, which needs `daemon` as its first word.
+fn daemon_binary() -> ClientResult<(PathBuf, bool)> {
     if let Some(path) = std::env::var_os("OVVC_DAEMON") {
-        return Ok(PathBuf::from(path));
+        return Ok((PathBuf::from(path), false));
     }
     if let Some(sibling) = std::env::current_exe()
         .ok()
@@ -1927,14 +1934,29 @@ fn daemon_binary() -> ClientResult<PathBuf> {
         })
         .filter(|path| path.is_file())
     {
-        return Ok(sibling);
+        return Ok((sibling, false));
     }
     if let Some(found) = find_on_path("ovvc-daemon") {
-        return Ok(found);
+        return Ok((found, false));
+    }
+    // A one-file install: this executable is the front door, so run it again
+    // with the daemon word instead of looking for a file that does not exist.
+    if let Ok(exe) = std::env::current_exe()
+        && is_front_door(&exe)
+    {
+        return Ok((exe, true));
     }
     Err(ClientError::Network(anyhow!(
-        "could not find ovvc-daemon next to this executable or on PATH; set OVVC_DAEMON to its path"
+        "could not find ovvc-daemon next to this executable or on PATH, and this is not the \
+         multi-call ovvc binary; set OVVC_DAEMON to its path"
     )))
+}
+
+/// Whether this executable is the multi-call `ovvc` front door.
+fn is_front_door(exe: &Path) -> bool {
+    exe.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("ovvc"))
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {

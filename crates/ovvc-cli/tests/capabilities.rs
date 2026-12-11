@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc");
+const BIN: &str = env!("CARGO_BIN_EXE_ovvc-cli");
 const STARTUP: Duration = Duration::from_secs(15);
 
 static DAEMON_BINARY: OnceLock<PathBuf> = OnceLock::new();

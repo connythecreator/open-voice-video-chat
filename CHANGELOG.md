@@ -11,6 +11,16 @@ The first coherent release line. No tag or published artifact exists yet.
 
 ### Added
 
+* **One multi-call binary** (`ovvc`). The window, terminal client, daemon, CLI
+  and IRC gateway now live in one executable that picks a component from
+  `argv[0]` or its first word. `cargo run` at the root still opens the window,
+  and the installed `ovvc-gui`, `ovvc-daemon`, `ovvc-tui`, `ovvc-irc` and
+  `ovvc-cli` names are symlinks to it, so scripts, units and desktop entries
+  keep working. A headless build
+  (`-p ovvc --no-default-features --features cli,daemon,tui,irc`) drops the
+  graphics stack. Frontends still start the daemon as a separate process, so
+  the store keeps one writer and the sandbox boundary is unchanged.
+
 * **Host firewall awareness** (`95154ee`, merged `159e1b0`). `ovvc firewall
   check [--port N] [--json]` inspects ufw, firewalld, nftables and iptables
   read-only, prints the exact allow command, and exits `1` only for `Blocked`.

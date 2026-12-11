@@ -5,11 +5,14 @@ installed and no remote is touched.
 
 ## Build and run
 
-`cargo run` from the repository root launches the GUI. A bare `cargo build` or
-`cargo test` at the root acts on the GUI only; add `--workspace` for the rest.
+`cargo run` from the repository root launches the GUI. It builds the multi-call
+`ovvc` binary, which also runs the daemon, terminal client, CLI and IRC gateway
+as `ovvc daemon`, `ovvc tui`, `ovvc <command>` and `ovvc irc`. A bare
+`cargo build` or `cargo test` at the root acts on that binary; add
+`--workspace` for the rest.
 
 ```sh
-scripts/dev-run.sh build      # release binaries into /home/conleth/.cache/ovvc-manual-target/release
+scripts/dev-run.sh build      # one release `ovvc` plus entry-point symlinks
 scripts/dev-run.sh solo       # daemon + GUI, fresh profile, guild "demo"
 scripts/dev-run.sh solo --no-gui
 scripts/dev-run.sh pair       # A and B joined over loopback, both live

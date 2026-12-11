@@ -51,7 +51,7 @@ pub fn is_reserved_emoji_name(name: &str) -> bool {
 /// Validate a custom-emoji name, returning a stable error for every refusal.
 pub fn validate_emoji_name(name: &str) -> Result<()> {
     let length = name.len();
-    if length < MIN_EMOJI_NAME_LEN || length > MAX_EMOJI_NAME_LEN {
+    if !(MIN_EMOJI_NAME_LEN..=MAX_EMOJI_NAME_LEN).contains(&length) {
         return Err(CoreError::InvalidInput(format!(
             "emoji name must be {MIN_EMOJI_NAME_LEN} to {MAX_EMOJI_NAME_LEN} characters"
         )));

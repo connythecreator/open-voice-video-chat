@@ -1,0 +1,37 @@
+[package]
+name = "ovvc"
+description = "One binary that runs the ovvc window, terminal, daemon, CLI and IRC gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ovvc"
+path = "src/main.rs"
+
+[features]
+# A normal build carries every component, so one compile runs any of them.
+default = ["all"]
+all = ["cli", "daemon", "tui", "irc", "gui", "notify", "tray"]
+cli = ["dep:ovvc-cli"]
+daemon = ["dep:ovvc-daemon"]
+tui = ["dep:ovvc-tui"]
+irc = ["dep:ovvc-irc"]
+gui = ["dep:ovvc-gui", "ovvc-gui/desktop"]
+# The daemon's optional desktop integrations, off with `--no-default-features`.
+notify = ["daemon", "ovvc-daemon/notify"]
+tray = ["daemon", "ovvc-daemon/tray"]
+pipewire = ["daemon", "ovvc-daemon/pipewire"]
+
+[dependencies]
+anyhow.workspace = true
+ovvc-cli = { path = "../ovvc-cli", optional = true }
+ovvc-daemon = { path = "../ovvc-daemon", optional = true, default-features = false }
+ovvc-gui = { path = "../ovvc-gui", optional = true, default-features = false }
+ovvc-irc = { path = "../ovvc-irc", optional = true }
+ovvc-tui = { path = "../ovvc-tui", optional = true }

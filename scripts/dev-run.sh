@@ -181,7 +181,12 @@ cmd_status() {
 case "${1:-}" in
     build)
         CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/home/conleth/.cache/ovvc-manual-target}" \
-            cargo build --release -p ovvc-cli -p ovvc-daemon -p ovvc-gui -p ovvc-tui -p ovvc-irc ;;
+            cargo build --release -p ovvc
+        # The manual runner still uses the five historical names. They are
+        # symlinks to the multi-call binary, which reads argv[0].
+        for name in ovvc-daemon ovvc-gui ovvc-tui ovvc-irc; do
+            ln -sf ovvc "$BASE/$name"
+        done ;;
     solo) shift; cmd_solo "${1:-}" ;;
     pair) cmd_pair ;;
     status) cmd_status ;;

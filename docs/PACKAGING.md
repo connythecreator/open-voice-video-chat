@@ -10,18 +10,30 @@ gate passes; see `ovvc-local/notes/V1.0-RELEASE-GATE.local.md`.
 
 ## Binaries
 
-A normal release build produces five binaries in `target/release`:
+A normal release build produces one multi-call binary plus the optional relay
+in `target/release`:
 
 | Binary | Crate | Purpose |
 | --- | --- | --- |
-| `ovvc` | `ovvc-cli` | Headless CLI |
-| `ovvc-daemon` | `ovvc-daemon` | Local store, IPC server and network node |
-| `ovvc-tui` | `ovvc-tui` | Terminal client |
-| `ovvc-gui` | `ovvc-gui` | egui desktop client |
+| `ovvc` | `ovvc` | The window, terminal client, daemon, CLI and IRC gateway in one file |
 | `ovvc-server` | `ovvc-server` | Optional libp2p relay |
 
 ```sh
 cargo build --release --locked
+```
+
+The installed names `ovvc-gui`, `ovvc-daemon`, `ovvc-tui`, `ovvc-irc` and
+`ovvc-cli` are symlinks to `ovvc`. The binary reads `argv[0]`, so a script,
+systemd unit or desktop entry that execs one of them behaves exactly as before.
+The first word works too: `ovvc daemon --online`, `ovvc tui`, `ovvc irc`,
+`ovvc cli <command>`, and a plain `ovvc <command>` for the CLI.
+
+The window is compiled in by default. A headless build drops the graphics
+stack:
+
+```sh
+cargo build --release --locked -p ovvc --no-default-features \
+    --features cli,daemon,tui,irc
 ```
 
 `CARGO_TARGET_DIR` is respected by the build scripts and by Cargo itself.
@@ -44,8 +56,9 @@ scripts/build-musl.sh
 The script checks the Rust target and the musl C compiler before building. If
 either is missing it stops and prints the install command; it does not assume
 the target is present. It builds with `--locked`, honours `CARGO_TARGET_DIR`,
-and copies the four binaries to `dist/musl/<target>` by default
-(`OVVC_MUSL_OUT_DIR` overrides it).
+and copies the multi-call binary and the relay to `dist/musl/<target>`, with
+symlinks for the historical names, by default (`OVVC_MUSL_OUT_DIR` overrides
+it).
 
 The GUI is not part of the static build. A static musl binary has no dynamic
 loader, and the GUI window stack loads X11, Wayland, xkbcommon and Vulkan with
@@ -72,7 +85,10 @@ The examples install into the current user's home. Replace `~/.local` with
 target user.
 
 ```sh
-install -Dm755 ovvc ovvc-daemon ovvc-tui ovvc-gui ovvc-server ~/.local/bin/
+install -Dm755 ovvc ovvc-server ~/.local/bin/
+for name in ovvc-gui ovvc-daemon ovvc-tui ovvc-irc ovvc-cli; do
+    ln -sf ovvc ~/.local/bin/$name
+done
 install -Dm644 packaging/ovvc.desktop ~/.local/share/applications/ovvc.desktop
 install -Dm644 packaging/icons/ovvc.svg \
     ~/.local/share/icons/hicolor/scalable/apps/ovvc.svg
@@ -106,7 +122,8 @@ systemctl --user status ovvc-daemon.service
 journalctl --user -u ovvc-daemon.service -f
 ```
 
-The unit starts `ovvc-daemon --online` and restarts it on failure. Edit
+The unit starts `ovvc-daemon --online` (the symlink; `ovvc daemon --online`
+is equivalent) and restarts it on failure. Edit
 `ExecStart` if the binary is not in `~/.local/bin`. The unit is a user unit and
 runs inside the user manager; it needs a login session or lingering
 (`loginctl enable-linger "$USER"`) to stay up after logout.

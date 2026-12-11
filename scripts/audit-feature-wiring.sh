@@ -44,7 +44,7 @@ runtime_report() {
     local report=""
     if [ "$bound" -eq 1 ]; then
         report=$(HOME="$root/home" XDG_RUNTIME_DIR="$root/run" \
-            target/debug/ovvc --config "$config" doctor --json 2>/dev/null || true)
+            target/debug/ovvc-cli --config "$config" doctor --json 2>/dev/null || true)
     fi
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true

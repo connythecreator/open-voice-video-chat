@@ -96,7 +96,7 @@ jobs:
         run: cargo test --workspace --locked --exclude ovvc-daemon
 
       - name: Daemon unit tests
-        run: cargo test -p ovvc-daemon --bins --locked
+        run: cargo test -p ovvc-daemon --lib --locked
 
       # The daemon E2E suites start real daemons and share ports and the
       # camera. Run each file on one thread, as scripts/star-media-verify.sh

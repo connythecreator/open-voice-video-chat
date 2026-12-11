@@ -72,11 +72,16 @@ mod enabled {
         /// Start the GUI against this daemon. If the binary cannot be found or
         /// spawned, the menu item is a no-op apart from a log line.
         fn open_gui(&self) {
-            let binary = match &self.gui_binary {
-                Some(path) => path.clone(),
+            let (binary, via_front_door) = match &self.gui_binary {
+                Some(path) => (path.clone(), false),
                 None => default_gui_binary(),
             };
-            match Command::new(&binary)
+            let mut command = Command::new(&binary);
+            // A one-file install re-enters the same binary with the gui word.
+            if via_front_door {
+                command.arg("gui");
+            }
+            match command
                 .arg("--data-dir")
                 .arg(&self.data_dir)
                 .arg("--endpoint")
@@ -152,15 +157,24 @@ mod enabled {
 
     /// Resolve the GUI binary when the daemon was not given one: a sibling of
     /// this executable, then `ovvc-gui` on `PATH`.
-    fn default_gui_binary() -> PathBuf {
+    fn default_gui_binary() -> (PathBuf, bool) {
         if let Some(sibling) = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|parent| parent.join("ovvc-gui")))
             .filter(|path| path.is_file())
         {
-            return sibling;
+            return (sibling, false);
         }
-        PathBuf::from("ovvc-gui")
+        // A one-file install: this is the multi-call front door.
+        if let Ok(exe) = std::env::current_exe()
+            && exe
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case("ovvc"))
+        {
+            return (exe, true);
+        }
+        (PathBuf::from("ovvc-gui"), false)
     }
 
     /// Create the tray in a background task and keep the handle alive for the

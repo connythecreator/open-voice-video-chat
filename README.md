@@ -190,27 +190,36 @@ controls. The policy view is read-only.
 cargo build --release
 ```
 
-`cargo run` at the workspace root launches the GUI, because `ovvc-gui` is the
-workspace's default member and a virtual manifest needs exactly one package for
-`cargo run`. The consequence is that a bare `cargo build` or `cargo test` at the
-root also acts on the GUI only; use `--workspace` (or `-p <crate>`) for anything
-else. The gate scripts already pass `--workspace`.
+`cargo run` at the workspace root launches the GUI. The workspace builds one
+multi-call `ovvc` binary that carries the window, the terminal client, the
+daemon, the command line and the IRC gateway, and picks one from the name it is
+run as or the first word. `ovvc` with no arguments is the window; a bare
+`cargo build` or `cargo test` at the root acts on that binary, so use
+`--workspace` (or `-p <crate>`) for anything else. The gate scripts already
+pass `--workspace`.
 
-The binaries land in `target/release`:
+The release directory contains one executable plus symlinks for the historical
+entry points:
 
 | Binary | Purpose |
 | --- | --- |
-| `ovvc` | Headless CLI |
-| `ovvc-tui` | Terminal client |
-| `ovvc-gui` | egui desktop client |
-| `ovvc-daemon` | Local store, IPC server and network node |
-| `ovvc-irc` | Opt-in IRCv3 gateway over `ovvc-remote` |
+| `ovvc` | The window by default; `ovvc daemon`, `tui`, `irc` and `cli` select a component |
+| `ovvc-gui`, `ovvc-daemon`, `ovvc-tui`, `ovvc-irc`, `ovvc-cli` | Symlinks to `ovvc`, kept so existing scripts, units and desktop entries work |
 | `ovvc-server` | Optional libp2p relay |
+
+The separate crates still build standalone binaries for development
+(`cargo build -p ovvc-daemon`), and a headless build can drop the graphics
+stack entirely:
+
+```sh
+cargo build --release -p ovvc --no-default-features \
+    --features cli,daemon,tui,irc
+```
 
 For the musl build scripts, installation, the systemd user unit, the desktop
 entry and the signed-release skeleton, see
 [docs/PACKAGING.md](docs/PACKAGING.md). Static musl is proven manually for the
-four headless binaries (`fd1d2db`), but the GUI is a dynamic musl companion,
+headless multi-call binary and the relay (`fd1d2db`), but the GUI is a dynamic musl companion,
 there is no CI musl job, and no packaged or signed release has been built or
 published.
 
@@ -238,37 +247,39 @@ cargo build --release -p ovvc-daemon --features pipewire
 The desktop client starts its own daemon, so this is the shortest path:
 
 ```sh
-cargo run -p ovvc-gui
+cargo run                 # the window
+cargo run -- gui          # the same thing, named
 ```
 
 The terminal client attaches to the same daemon:
 
 ```sh
-cargo run -p ovvc-tui
+cargo run -- tui
 ```
 
-A headless first run looks like this:
+A headless first run looks like this. Plain commands are the CLI, so `ovvc
+send …` is the same as `ovvc cli send …`:
 
 ```sh
-cargo run -p ovvc-cli -- init
-cargo run -p ovvc-cli -- guild create "my commune"
-cargo run -p ovvc-cli -- channel create "my commune" general
-cargo run -p ovvc-cli -- send "my commune" general "hello"
-cargo run -p ovvc-cli -- chat "my commune" general
+cargo run -- init
+cargo run -- guild create "my commune"
+cargo run -- channel create "my commune" general
+cargo run -- send "my commune" general "hello"
+cargo run -- chat "my commune" general
 ```
 
 To invite a second machine, give the commune a dialable address and mint a
 signed invite:
 
 ```sh
-cargo run -p ovvc-cli -- guild invite "my commune" \
+cargo run -- guild invite "my commune" \
   --peer /ip4/203.0.113.10/tcp/41000
 ```
 
 The other machine joins with the printed code:
 
 ```sh
-cargo run -p ovvc-cli -- guild join '<invite code>'
+cargo run -- guild join '<invite code>'
 ```
 
 A join waits up to 30 s for the inviter's first answer (a cold daemon start

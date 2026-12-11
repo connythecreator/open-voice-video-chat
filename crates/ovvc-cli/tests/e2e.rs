@@ -32,7 +32,7 @@ use ovvc_client::{Client, direct_guild_id};
 use ovvc_ipc::{daemon_log_path, default_socket_path};
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc");
+const BIN: &str = env!("CARGO_BIN_EXE_ovvc-cli");
 
 const IP_A: &str = "127.0.0.2";
 const IP_B: &str = "127.0.0.3";
@@ -188,7 +188,7 @@ fn daemon_binary() -> PathBuf {
             if let Some(path) = std::env::var_os("OVVC_DAEMON") {
                 return PathBuf::from(path);
             }
-            let cli = PathBuf::from(env!("CARGO_BIN_EXE_ovvc"));
+            let cli = PathBuf::from(env!("CARGO_BIN_EXE_ovvc-cli"));
             let sibling = cli.with_file_name("ovvc-daemon");
             if sibling.is_file() {
                 return sibling;
