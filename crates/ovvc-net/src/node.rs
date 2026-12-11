@@ -181,7 +181,9 @@ const IP_REQUEST_REFILL_PER_SEC: f64 = 64.0;
 const MAX_INFLIGHT_DELIVERIES_PER_PEER: usize = 8;
 /// Recently served attachments kept in memory for the length of a chunked
 /// transfer. Without this every 256 KiB chunk of a 25 MiB attachment re-reads
-/// the whole file from the store.
+/// the whole file from the store. A store range API is the follow-up; this
+/// cache only removes the per-chunk amplification, it still reads the file once
+/// per transfer.
 const BLOB_CACHE_ENTRIES: usize = 2;
 /// A media frame that fails the guild or author check is dropped silently; this
 /// bounds how often the trace explains why for one peer.
@@ -2876,12 +2878,9 @@ fn serve_request(
         connection_id,
         request,
     );
-    let sent = swarm
-        .behaviour_mut()
-        .rr
-        .send_response(channel, response)
-        .is_ok();
     // The store read/import is complete; the slot no longer needs to guard it.
+    // Release it before the response is queued, because waiting for a peer to
+    // read it (`ResponseSent`) let non-reading peers hold the global cap.
     // `ResponseSent` and `InboundFailure` still call `finish`, which is an
     // idempotent no-op now.
     state.requests.finish(request_id);
@@ -2893,6 +2892,11 @@ fn serve_request(
             MAX_INFLIGHT_GLOBAL
         );
     }
+    let sent = swarm
+        .behaviour_mut()
+        .rr
+        .send_response(channel, response)
+        .is_ok();
     if close && sent {
         // Close only the connection that was refused, and only once the
         // refusal has actually been flushed. Calling `close_connection` here
