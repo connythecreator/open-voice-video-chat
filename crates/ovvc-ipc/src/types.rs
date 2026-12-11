@@ -61,7 +61,11 @@ use crate::transport::Endpoint;
 /// the minor number moves and an old frontend that never receives one keeps
 /// working; a frontend that does receive it fails at that event, which is why
 /// the numeric counter also moves.
-pub const IPC_PROTOCOL: &str = "11.1";
+/// Version 11.2 adds `Op::AdoptRoster`, which records the founder's roster
+/// marker so admission becomes enforced for an existing guild. It is appended
+/// after every older variant and reuses `Reply::OptionalEvent`, so no existing
+/// discriminant moves and an old daemon that never receives the op is fine.
+pub const IPC_PROTOCOL: &str = "11.2";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -158,7 +162,10 @@ pub const IPC_PROTOCOL: &str = "11.1";
 ///    at the handshake rather than fail on the first audio event.
 /// 28: protocol 11.1. `DaemonEvent::Resync { skipped }` reports a frontend
 ///    that fell behind the event ring; the frontend reloads from storage.
-pub const IPC_VERSION: u16 = 28;
+/// 29: protocol 11.2. `Op::AdoptRoster` lets the founder freeze the current
+///    roster and enforce admission for an existing guild. It is appended and
+///    returns `Reply::OptionalEvent`, so no older variant index moves.
+pub const IPC_VERSION: u16 = 29;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -862,6 +869,16 @@ pub enum Op {
     StartDmCall {
         guild_id: GuildId,
     },
+    /// Freeze the current roster as the admitted set for an existing guild.
+    ///
+    /// Only the guild's founder may record the marker. The reply is
+    /// [`Reply::OptionalEvent`]: `Some` carries the signed marker event that
+    /// was written, `None` means the roster was already adopted with the same
+    /// members and nothing changed. Appended after [`Op::StartDmCall`] so no
+    /// earlier variant index moves.
+    AdoptRoster {
+        guild_id: GuildId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1298,8 +1315,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "11.1");
-        assert_eq!(IPC_VERSION, 28);
+        assert_eq!(IPC_PROTOCOL, "11.2");
+        assert_eq!(IPC_VERSION, 29);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
         // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
         // both the audio event and the welcome are unsafe to decode from an
@@ -1706,8 +1723,8 @@ mod tests {
 
     #[test]
     fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.1");
-        assert_eq!(IPC_VERSION, 28);
+        assert_eq!(IPC_PROTOCOL, "11.2");
+        assert_eq!(IPC_VERSION, 29);
     }
 
     #[test]
@@ -1719,5 +1736,38 @@ mod tests {
                 .expect("resync serialises")
                 .contains("Resync")
         );
+    }
+
+    #[test]
+    fn the_adopt_roster_op_and_optional_event_reply_roundtrip() {
+        let request = Op::AdoptRoster {
+            guild_id: GuildId([5u8; 32]),
+        };
+        assert_eq!(roundtrip(&request), request);
+
+        let identity = ovvc_core::Identity::from_seed([6u8; 32]);
+        let marker = identity
+            .sign_body(ovvc_core::EventBody {
+                version: ovvc_core::EVENT_VERSION,
+                guild_id: GuildId([5u8; 32]),
+                channel_id: None,
+                author: identity.author_id(),
+                seq: 0,
+                lamport: 1,
+                timestamp: ovvc_core::now_unix(),
+                prev: None,
+                kind: ovvc_core::EventKind::Unknown {
+                    tag: ovvc_core::ROSTER_ADOPTED_KIND_TAG,
+                    payload: Vec::new(),
+                },
+            })
+            .expect("sign marker");
+
+        // `Some` is the marker that was written; `None` is the idempotent
+        // answer when the roster was already adopted.
+        let written = Reply::OptionalEvent(Some(marker));
+        assert_eq!(roundtrip(&written), written);
+        let already = Reply::OptionalEvent(None);
+        assert_eq!(roundtrip(&already), already);
     }
 }

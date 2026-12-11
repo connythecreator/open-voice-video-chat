@@ -480,6 +480,11 @@ enum GuildCommand {
     },
     /// Join an existing commune using a signed invite.
     Join { invite: String },
+    /// Freeze the current roster so admission is enforced from now on.
+    ///
+    /// Only the founder can do this. Existing history stays valid; content
+    /// from authors who are not on the roster is refused after this runs.
+    AdoptRoster { guild: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1094,6 +1099,28 @@ fn guild_command(session: &Session, command: GuildCommand) -> Result<()> {
             outln!("joined commune {} ({})", safe(&guild.name), guild.id);
             for channel in client.list_channels(guild.id)? {
                 outln!("#{}  {}", safe(&channel.name), channel.id);
+            }
+            Ok(())
+        }
+        GuildCommand::AdoptRoster { guild } => {
+            let guild = client.find_guild(&guild)?;
+            match client.adopt_roster(guild.id)? {
+                Some(event) => {
+                    outln!(
+                        "adopted roster for {} ({})",
+                        safe(&guild.name),
+                        guild.id.short()
+                    );
+                    outln!("marker: {}", event.id()?);
+                    outln!("admission is now enforced for this commune");
+                }
+                None => {
+                    outln!(
+                        "roster for {} ({}) is already adopted; admission is enforced",
+                        safe(&guild.name),
+                        guild.id.short()
+                    );
+                }
             }
             Ok(())
         }

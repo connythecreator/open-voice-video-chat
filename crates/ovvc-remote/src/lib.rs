@@ -1146,6 +1146,18 @@ impl RemoteClient {
         self.expect_unit(Op::LeaveGuild { guild_id })
     }
 
+    /// Freeze the current roster as the admitted set for an existing guild.
+    ///
+    /// `Some` is the signed marker the daemon wrote; `None` means the roster
+    /// was already adopted with the same members. Only the founder may do it;
+    /// anyone else gets the store's founder error.
+    pub fn adopt_roster(&self, guild_id: GuildId) -> ClientResult<Option<SignedEvent>> {
+        match self.call(Op::AdoptRoster { guild_id })? {
+            Reply::OptionalEvent(event) => Ok(event),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub fn set_profile(
         &self,
         guild_id: GuildId,
