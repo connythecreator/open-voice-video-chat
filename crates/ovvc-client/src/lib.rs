@@ -1454,10 +1454,11 @@ impl Client {
         }
 
         let guild_id = invite.body.guild_id;
-        // A version 3 invite carries the admission authority, so the join
-        // event records the code it redeemed. Older codes keep the self-signed
-        // `MemberJoined` path untouched.
-        let admission = (invite.body.version == ovvc_core::INVITE_VERSION)
+        // A release-aligned (or legacy v3) invite carries the admission
+        // authority, so the join event records the code it redeemed. Older
+        // codes keep the self-signed `MemberJoined` path untouched.
+        let admission = invite
+            .is_admission_capable()
             .then(|| AdmissionProof::new(invite.clone()));
         // The invite's founder is checked against the stored guild before any
         // network work, whether or not this client is already online. A live
