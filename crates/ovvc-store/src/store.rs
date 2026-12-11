@@ -9207,7 +9207,7 @@ mod tests {
         // An administrator role for the second author, so both authors are
         // allowed to write an expression and the two emoji events can arrive
         // in either order.
-        source
+        let role_created = source
             .append_role_write(
                 guild,
                 RoleWrite::Create {
@@ -9219,15 +9219,9 @@ mod tests {
                 &founder,
             )
             .unwrap();
-        let role_id = {
-            let roles = source
-                .roles_held_inner(guild, founder.author_id(), RoleLookup::Head)
-                .unwrap();
-            roles
-                .into_iter()
-                .find(|role| role.name == "admins")
-                .expect("the admin role was created")
-                .id
+        let role_id = match role_created.body.kind {
+            EventKind::RoleCreated { role_id, .. } => role_id,
+            other => panic!("expected RoleCreated, got {other:?}"),
         };
         source
             .append_role_write(
