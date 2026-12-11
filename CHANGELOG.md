@@ -135,15 +135,22 @@ The first coherent release line. No tag or published artifact exists yet.
 * **`ovvc guild adopt-roster`** (`839359c`, merged `21b1b93`) freezes a legacy
   guild's roster as its founder, flipping the capability line from
   `membership-auth: legacy` to `roster-v3` and enforcing admission from then on.
-  IPC is 11.2 with flat counter 29.
+  IPC is 11.3 with flat counter 30.
+
+* **SDK read surface** (`9bac915`, merged `612b929`): the SDK can page
+  history forward as well as backward, read the local author's read watermark
+  and mark it, and ask for the local author's effective permission bits in a
+  channel. Four additive IPC ops behind capability names; `ReadCursor` answers
+  only for the daemon's own identity and `Permissions` never returns another
+  member's bits.
 
 ### Changed
 
 * Version 2 events use a tagged event kind, so an unknown kind is preserved and
   ignored instead of making the log undecodable. Version 1 events remain
   readable.
-* The control protocol is version 11 and the local IPC protocol is 11.2 with
-  flat counter 29. The guild protocol is `/ovvc/3`. The policy format is
+* The control protocol is version 11 and the local IPC protocol is 11.3 with
+  flat counter 30. The guild protocol is `/ovvc/3`. The policy format is
   version 2 and the configuration format is version 2.
 * Channel rename now requires `MANAGE_CHANNELS`, as the event model promised
   once roles existed. A guild with no role events keeps allowing it through the
