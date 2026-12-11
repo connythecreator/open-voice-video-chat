@@ -2088,11 +2088,15 @@ fn the_window_close_button_drops_a_late_profile_reply() {
 fn reconnect_after_an_offline_settings_write_asks_for_settings_once() {
     // Tall enough to reach the notifications rows; the settings list is longer
     // than the default 760-point viewport once density and text scale exist.
-    let mut run = FuzzHarness::with_state_sized(47, {
-        let mut state = AppState::new();
-        state.wizard_done = true;
-        state
-    }, [1180.0, 1400.0]);
+    let mut run = FuzzHarness::with_state_sized(
+        47,
+        {
+            let mut state = AppState::new();
+            state.wizard_done = true;
+            state
+        },
+        [1180.0, 1400.0],
+    );
     run.fake.borrow_mut().error_chance = 0;
     run.click_label_or_fail("[T]");
     assert_eq!(run.state().screen, ScreenView::Settings);
