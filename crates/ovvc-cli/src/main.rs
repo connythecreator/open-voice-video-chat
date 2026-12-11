@@ -183,6 +183,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect the host firewall for an inbound TCP port.
+    Firewall {
+        #[command(subcommand)]
+        command: FirewallCommand,
+    },
     /// Print the local identity.
     Id,
     /// Manage communes.
@@ -530,6 +535,19 @@ enum ThreadCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum FirewallCommand {
+    /// Report whether the host firewall allows an inbound TCP port.
+    Check {
+        /// Port to check. Defaults to the configured listen port, else 41000.
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+        /// Print a stable JSON report instead of the human lines.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn main() {
     if let Err(error) = run() {
         errln!("{}: {error:#}", error_class(&error));
@@ -551,6 +569,7 @@ fn run() -> Result<()> {
     match cli.command {
         Command::Config { command } => config_command(&globals, command),
         Command::Doctor { json } => doctor_command(&globals, json),
+        Command::Firewall { command } => firewall_command(&globals, command),
         command => {
             // Load once, then reuse the configuration for the whole command,
             // so every subcommand sees the same data directory and socket.
@@ -574,8 +593,10 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
         // `run` handles configuration and doctor before it loads a
         // configuration, because those commands must report a broken one
         // rather than fail while loading it.
-        Command::Config { .. } | Command::Doctor { .. } => {
-            unreachable!("Config and Doctor are handled before the configuration is loaded")
+        Command::Config { .. } | Command::Doctor { .. } | Command::Firewall { .. } => {
+            unreachable!(
+                "Config, Doctor and Firewall are handled before the configuration is loaded"
+            )
         }
         Command::Init => init(session),
         Command::Id => {
@@ -1630,6 +1651,54 @@ fn doctor_sources(sources: &[ovvc_config::ConfigSource]) -> Vec<DoctorSource> {
         .collect()
 }
 
+fn firewall_command(globals: &Globals, command: FirewallCommand) -> Result<()> {
+    match command {
+        FirewallCommand::Check { port, json } => {
+            let port = port.unwrap_or_else(|| firewall_default_port(globals));
+            let report = ovvc_net::firewall::check(port);
+            if json {
+                outln!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .context("rendering firewall output as JSON")?
+                );
+            } else {
+                outln!("{}", report.summary_line());
+                for state in &report.backends {
+                    outln!(
+                        "  {}: {}: {}",
+                        state.backend.name(),
+                        state.status.word(),
+                        state.detail
+                    );
+                }
+                for command in &report.commands {
+                    outln!("  command: {command}");
+                }
+            }
+            if matches!(&report.verdict, ovvc_net::firewall::Verdict::Blocked) {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The port `firewall check` uses when `--port` is omitted: the configured
+/// listen port when it is concrete, else the LAN default.
+fn firewall_default_port(globals: &Globals) -> u16 {
+    globals
+        .paths()
+        .ok()
+        .and_then(|paths| config_load(&paths, globals.overrides()).ok())
+        .and_then(|loaded| {
+            ovvc_net::firewall::concrete_tcp_ports(&loaded.config.daemon.network.listen)
+                .first()
+                .copied()
+        })
+        .unwrap_or(ovvc_net::firewall::DEFAULT_PORT)
+}
+
 fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
     let mut checks = Vec::new();
     let mut sources = Vec::new();
@@ -1900,6 +1969,33 @@ fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
         audio_backend,
         media_transport,
     );
+
+    // The firewall cannot be inferred from a reachable daemon: the daemon may
+    // run on a different host, and a blocked inbound port is exactly the
+    // condition doctor exists to surface. Read the local host.
+    let firewall_port = config
+        .and_then(|config| {
+            ovvc_net::firewall::concrete_tcp_ports(&config.daemon.network.listen)
+                .first()
+                .copied()
+        })
+        .unwrap_or(ovvc_net::firewall::DEFAULT_PORT);
+    let firewall = ovvc_net::firewall::check(firewall_port);
+    let (level, mut detail) = match &firewall.verdict {
+        ovvc_net::firewall::Verdict::Allowed => ("ok", firewall.summary_line()),
+        ovvc_net::firewall::Verdict::Blocked | ovvc_net::firewall::Verdict::Unknown(_) => {
+            ("warn", firewall.summary_line())
+        }
+    };
+    // The check name already prints "firewall:"; drop the duplicate prefix so
+    // the human line reads `warn: firewall: ufw active, port 41000 blocked`.
+    if let Some(stripped) = detail.strip_prefix("firewall: ").map(str::to_string) {
+        detail = stripped;
+    }
+    if !firewall.commands.is_empty() {
+        detail.push_str(&format!("; to allow: {}", firewall.commands.join(" ; ")));
+    }
+    checks.push(check("firewall", level, detail));
 
     let failed = checks.iter().filter(|check| check.level == "fail").count();
     let warned = checks.iter().filter(|check| check.level == "warn").count();

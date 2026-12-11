@@ -23,6 +23,7 @@ ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
 ovvc-frontend = { path = "../ovvc-frontend" }
 ovvc-ipc = { path = "../ovvc-ipc" }
+ovvc-net = { path = "../ovvc-net" }
 ovvc-remote = { path = "../ovvc-remote" }
 ovvc-theme = { path = "../ovvc-theme" }
 serde.workspace = true

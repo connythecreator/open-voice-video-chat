@@ -1,6 +1,7 @@
 pub use libp2p::{Multiaddr, PeerId};
 
 pub mod announce;
+pub mod firewall;
 pub mod frame;
 pub mod wire_budget;
 // The generated `NetworkBehaviour` dispatch trips `unreachable_code` on recent

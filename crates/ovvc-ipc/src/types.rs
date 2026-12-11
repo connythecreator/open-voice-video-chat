@@ -595,6 +595,11 @@ pub struct DaemonCapabilities {
     /// `e2ee`. `live-audio` means a native device backend is compiled in, not
     /// that a call has one open.
     pub features: Vec<String>,
+    /// The stable host-firewall line for the configured listen port, for
+    /// example `firewall: ufw active, port 41000 blocked` or
+    /// `firewall: none detected`. Older daemons do not send it.
+    #[serde(default)]
+    pub firewall: String,
     /// Video is a descriptor only: no capture, track, screen-share op or live
     /// codec path exists in this build.
     pub video_descriptor_only: bool,
@@ -1700,6 +1705,7 @@ mod tests {
                 "live-audio".to_string(),
                 "e2ee".to_string(),
             ],
+            firewall: "firewall: none detected".to_string(),
             video_descriptor_only: true,
         };
         assert_eq!(roundtrip(&Op::Capabilities), Op::Capabilities);
