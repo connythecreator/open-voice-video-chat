@@ -10,6 +10,7 @@ pub mod model;
 pub mod policy;
 pub mod roles;
 pub mod settings;
+pub mod signature;
 pub mod storage;
 pub mod timeline;
 
@@ -30,10 +31,11 @@ pub use mentions::{has_mention_syntax, parse_mentions};
 pub use model::{
     AdmissionProof, AdmissionRecord, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
     ChannelView, DirectConversation, EVENT_VERSION, EventBody, EventId, EventKind, GuildId,
-    GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
-    MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MEMBER_JOINED_V2_KIND_TAG, MemberInfo,
-    MemberProfile, PrevConflict, ROSTER_ADOPTED_KIND_TAG, RoleId, RosterAdoption, SearchHit,
-    SignedEvent, ThreadView, decode_canonical, direct_guild_id, now_unix, supported_event_version,
+    GuildMeta, LEGACY_SIGNATURE_BYTES, MAX_EMOJI_BYTES, MAX_EVENT_SIGNATURE_BYTES, MAX_MENTIONS,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
+    MEMBER_JOINED_V2_KIND_TAG, MemberInfo, MemberProfile, PrevConflict, ROSTER_ADOPTED_KIND_TAG,
+    RoleId, RosterAdoption, SearchHit, SignedEvent, ThreadView, decode_canonical, direct_guild_id,
+    now_unix, supported_event_version,
 };
 pub use policy::{
     CallScope, ClientPolicyFloor, Discovery, GuildPolicy, GuildTopology, HardwareKeys, HubMode,
@@ -49,6 +51,13 @@ pub use roles::{
     everyone_role_id, highest_rank, roles_of,
 };
 pub use settings::{NotificationSettings, QuietHours};
+pub use signature::{
+    ED25519_SIGNATURE_BYTES, HybridKeypair, HybridPublicKey, HybridSignature, HybridSigner,
+    HybridVerifier, MAX_HYBRID_SIGNATURE_BYTES, MAX_SIGNATURE_PARTS, ML_DSA65_PUBLIC_KEY_BYTES,
+    ML_DSA65_SIGNATURE_BYTES, SIGNATURE_ENVELOPE_VERSION, SignatureError, SignaturePart,
+    SignatureResult, SignatureScheme, available_schemes, scheme_available, sign_hybrid,
+    verify_hybrid, verify_ml_dsa65_encoded,
+};
 pub use storage::{
     CreatedGuild, EventPage, IndexedDirectAnnouncement, SearchPage, SharedStorage, Storage,
     SyncCursor, shared_storage,

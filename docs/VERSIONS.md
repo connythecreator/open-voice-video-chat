@@ -53,12 +53,21 @@ mismatch fails the check. The gate runs it before tagging.
 | `VIDEO_FRAGMENT_VERSION` | video fragment version | `ovvc-media` |
 | `COURIER_VERSION` | courier bundle version | `ovvc-media` |
 | `MEDIA_KEY_VERSION` | media key schedule version | `ovvc-crypto` |
-| `SIGNATURE_ENVELOPE_VERSION` | hybrid signature envelope | `ovvc-crypto` |
+| `SIGNATURE_ENVELOPE_VERSION` | hybrid signature envelope | `ovvc-core` (re-exported by `ovvc-crypto`) |
 | `ABI_VERSION` | plugin manifest ABI | `ovvc-plugin` |
 | `SDK_VERSION` | client SDK crate version | `ovvc-sdk` |
 
 `SDK_VERSION` pins the Rust SDK crate. The wire contract it speaks is
 `IPC_PROTOCOL`; the crate version moves independently of the wire.
+
+Hybrid event signatures did **not** move `EVENT_VERSION` or
+`SIGNATURE_ENVELOPE_VERSION`. The signature is outside the signed body, so the
+body encoding and its version are unchanged; the new shape is carried inside
+the existing `Vec<u8>` signature field and adds the
+`ml-dsa-65-verifying-key` scheme id to the already-versioned envelope, which
+stays version `1`. A reader accepts both the 64-byte legacy shape and the
+hybrid envelope; requiring hybrid-only is a later switch and will be recorded
+in `CHANGELOG.md`.
 
 ## Machine-readable pins
 

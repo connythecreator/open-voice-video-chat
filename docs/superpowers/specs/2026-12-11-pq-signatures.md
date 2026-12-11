@@ -1,10 +1,12 @@
 # Hybrid post-quantum signature envelope
 
 Date: 2026-12-11
-Status: envelope and both backends (Ed25519 and ML-DSA-65) implemented on
-`pq-ml-dsa`. Event wiring is **pending**: events, identity and control frames
-are still Ed25519-only, so no event-level post-quantum signature protection is
-claimed.
+Status: envelope, both backends (Ed25519 and ML-DSA-65) and **event wiring**
+implemented on `pq-events`. New events sign with the hybrid envelope and old
+64-byte Ed25519 events still verify. Invites and control frames remain
+Ed25519-only. The capability `signatures: hybrid-v1` in the daemon report names
+the event format; full post-quantum *authenticity* still needs an identity
+version that commits the ML-DSA-65 key to the `AuthorId` (see "What remains").
 
 ## Intent
 
@@ -17,12 +19,10 @@ The media KEM was already upgraded to X-Wing (X25519 + ML-KEM-768, merged
 `03b3e25`). Signatures were the remaining classical-only part of the protocol.
 The RustCrypto `ml-dsa` crate is now available here and pinned at `0.1.3`; a
 probe generated `MlDsa65` keys, signed and verified, and reported the expected
-`pk=1952`, `sig=3309` sizes. This pass adds the real ML-DSA-65 backend behind
-the envelope fixed in the earlier pass, so no wire change was needed.
-
-The backend is not event wiring. `ovvc-core` still signs events, identity and
-control frames with Ed25519 only, so the harvest-now, forge-later risk for
-event signatures is **not** closed by this pass.
+`pk=1952`, `sig=3309` sizes. The backend landed first (`34a9599`) behind the
+envelope fixed in the earlier pass. This pass wires events to that backend:
+new events sign hybrid, old 64-byte events still verify, and the identity file
+is unchanged because the ML-DSA-65 key is derived from the same seed.
 
 ## Non-goals
 
@@ -30,9 +30,10 @@ event signatures is **not** closed by this pass.
 - Vendoring an unaudited ML-DSA crate into this repository.
 - Emitting a zero-length, all-zero or dummy part as a "post-quantum
   signature". Such a part is rejected as empty or as an invalid signature.
-- Changing `ovvc-core` identity, event signing, invites or control frames.
-  The event log still uses its fixed 64-byte Ed25519 signature and its current
-  `EVENT_VERSION`.
+- Changing the `AuthorId` derivation, the identity file format or
+  `EVENT_VERSION`. The identity file is still the 32-byte Ed25519 seed, and the
+  event body is unchanged; only the signature bytes changed.
+- Changing invites or control frames: they stay Ed25519-only in this pass.
 - Changing the media KEM, the media packet format or any transport.
 - A per-event ratchet, a group signature, or post-quantum transport
   authentication.
@@ -77,9 +78,14 @@ canonical encoder emits them in `available_schemes()` order.
 | --- | --- | --- | --- | --- |
 | `1` | Ed25519 | `ed25519` | available | 64 |
 | `2` | ML-DSA-65 (FIPS 204) | `ml-dsa-65` | available | 3309 |
+| `3` | ML-DSA-65 verifying key | `ml-dsa-65-verifying-key` | event key carrier | 1952 |
 
 The ids are stable and must never be reused. `SignatureScheme::from_id` maps
-only these two ids; any other id is an unknown scheme.
+all three ids; any other id is an unknown scheme. Id `3` is not a signature: it
+carries the author's encoded ML-DSA-65 verifying key inside an *event*
+signature, because an `AuthorId` is only an Ed25519 key. It is not in
+`available_schemes()`, and `verify_hybrid` refuses it as a signature part
+(`no verifying key for signature scheme: ml-dsa-65-verifying-key`).
 
 ### Limits
 
@@ -124,11 +130,14 @@ pub fn verify_hybrid<V: HybridVerifier + ?Sized>(
 ) -> SignatureResult<()>;
 ```
 
-- `SignatureScheme::as_str()` returns `ed25519` or `ml-dsa-65`. `from_id` is a
-  stable inverse for the two declared ids.
+- `SignatureScheme::as_str()` returns `ed25519`, `ml-dsa-65` or
+  `ml-dsa-65-verifying-key`. `from_id` is a stable inverse for the three
+  declared ids.
 - `available_schemes()` returns exactly `[Ed25519, MlDsa65]`, Ed25519 first so
   every earlier Ed25519 wire byte is unchanged.
-- `scheme_available` is `Ok` for both declared schemes.
+- `scheme_available` is `Ok` for all three declared schemes. A key-carrier part
+  is not a signature part; the verifier refuses it, but the envelope can carry
+  it and the event verifier reads it as the key.
 - `HybridKeypair::generate()` fills one 32-byte seed from the system RNG.
   `from_seed(&[u8; 32])` derives both halves deterministically: Ed25519 uses
   the seed directly and the ML-DSA-65 seed is BLAKE3 domain-separated from the
@@ -206,48 +215,125 @@ The dev and test profiles optimise `ml-dsa`, `module-lattice` and `shake` at
   verify**, with a 3381-byte two-part envelope. Measure the release binary
   before committing to an event-rate budget.
 
-These are behavioural tests, not FIPS 204 known-answer vectors. KAT vectors
-and an independent implementation cross-check remain requirements before the
-scheme is enabled on events.
+The vector test is a cross-check against the ML-DSA-65 example keypair shipped
+in the `ml-dsa` crate's own `tests/examples` directory (seed `0x00..=0x1f`),
+plus a pinned deterministic signature. It is **not** an independent FIPS 204
+ACVP known-answer test: the NIST ACVP `keyGen`/`sigGen` JSON is not packaged in
+the registry archive. Treat it as a dependency-change detector and a keygen
+cross-check; an ACVP run is still required before production enablement.
 
-## Backend implemented, event wiring pending
+## Event wiring
 
-**No event-level post-quantum signature exists in this build.** The backend is
-real, but `ovvc-core` is untouched, so:
+The signature backend moved from `ovvc-crypto` to `ovvc-core` (and is
+re-exported by `ovvc-crypto`), because `ovvc-crypto` depends on `ovvc-core`:
+the event log cannot call a backend that sits above it. The envelope is
+unchanged; only its module path and owning crate moved.
 
-- Event, invite, identity and control-frame signatures remain Ed25519 only.
-- The harvest-now, forge-later risk for signatures is **not** closed.
-- Media key agreement is hybrid post-quantum already; media confidentiality is
-  protected, but the signed control frames that authorise a media key are
-  still Ed25519.
-- `AuthorId`, the identity file, the event signature and every verifier stay as
-  they are in this lane.
+### Identity
 
-The event-wiring lane must:
+`Identity` still stores the Ed25519 signing key and still writes the raw
+32-byte seed. It also derives `HybridKeypair::from_seed(seed)`, so:
 
-1. **Carry both verifying keys.** Extend the identity file with the 1952-byte
-   ML-DSA-65 verifying key and bump the identity version. Keep `AuthorId` as
-   the Ed25519 key for compatibility, or introduce a new identity version that
-   binds both keys; do not silently change the `AuthorId` derivation.
-2. **Carry the signature.** Replace or extend the fixed 64-byte event signature
-   with the `HybridSignature` envelope (or equivalent two-part fields), bump
-   `EVENT_VERSION`, and carry both parts through postcard and every verifier.
-3. **State the policy.** Decide whether every new event requires both parts or
-   whether a dual-read window accepts Ed25519-only from older peers, and encode
-   that decision at the event/identity version boundary. The envelope supports
-   both; it does not choose.
-4. **Keep the envelope version at `1`.** Adding a part did not change the
-   layout because bodies are length-delimited and scheme-tagged. Bump it only
-   for an incompatible envelope change.
-5. **Add FIPS 204 known-answer vectors** and an independent implementation
-   cross-check before production enablement.
+- an identity file written before this change loads and keeps its `AuthorId`;
+- it now signs events with both keys, with no file format change;
+- the ML-DSA-65 key is deterministic from the same seed, so the same file
+  always produces the same post-quantum key.
+
+### Event signature
+
+`SignedEvent::sign_hybrid` writes an envelope with exactly three parts:
+
+```text
+01                                   envelope version
+03                                   three parts
+01 00 40 <64 bytes>                  Ed25519 over the hybrid message
+02 0c ed <3309 bytes>                ML-DSA-65 over the hybrid message
+03 07 a0 <1952 bytes>                the author's ML-DSA-65 verifying key
+```
+
+The hybrid message is
+`"ovvc/event/v1-hybrid\0" || canonical_body || "ovvc/event/v1-hybrid-key\0" || ml_dsa_pk`.
+Both signature parts cover it. The three-part envelope is 5336 bytes; the two
+signature parts alone are 3381, which is why the carried key is the one
+additive cost of making a received event verifiable without a key exchange.
+`EVENT_VERSION` stays 2 because the body did not change.
+
+The key is carried per event because an `AuthorId` is only an Ed25519 key and
+does not reveal an ML-DSA-65 key. Carrying it makes verification work from the
+event alone, for import, recovery and a peer that has never seen the author
+before. The trade-off is bandwidth and a per-event key decode; see the cost
+note below.
+
+### Acceptance rule
+
+`SignedEvent::verify` dispatches on the signature shape:
+
+| Signature | Rule |
+| --- | --- |
+| exactly 64 bytes | Ed25519 `verify_strict` over `ovvc/event/v1\0 || body` |
+| any other shape ≤ 8 KiB | decode the envelope, require exactly the three parts above, verify Ed25519 then ML-DSA-65 over the hybrid message; a missing, duplicated, unknown or invalid part is refused |
+| over 8 KiB | `event signature is too large: <n> bytes`, before any decode |
+
+The log scanner applies a structural version of the same rule
+(`signature_has_known_shape`) so recovery keeps a mixed log and repair can tell
+a valid hybrid record from a torn one.
+
+A release that stops accepting the 64-byte shape is a later switch. It must be
+announced in `CHANGELOG.md`; nothing in this build assumes it.
+
+### Cost
+
+A 5,000-event import through `Store::import_event`, measured in the dev/test
+profile with the optimised `ml-dsa` crate tree:
+
+| Shape | Total | Per event |
+| --- | --- | --- |
+| hybrid (Ed25519 + ML-DSA-65 + key) | 20.53 s | 4.11 ms |
+| legacy Ed25519 | 1.78 s | 0.36 ms |
+
+The delta is **about 3.75 ms per event**. The raw ML-DSA-65 verification is
+about 1 ms; the rest is decoding and expanding the carried 1952-byte key on
+every event. The batch path verifies inside the page batch before queueing the
+event, so the time is counted. A follow-up can pin the key per author and
+decode it once, which would bring the per-event cost back toward the raw
+verify figure; this lane did not, because that needs a per-author key table and
+a rotation rule.
+
+## What remains before the capability can claim PQ authenticity
+
+`signatures: hybrid-v1` means the event carries and verifies a real ML-DSA-65
+part. It does **not** yet mean the post-quantum key is committed to the
+`AuthorId`:
+
+- The carried key is authenticated by the Ed25519 part over the same message. A
+  future attacker who breaks Ed25519 can still forge a new event with their own
+  ML-DSA-65 key and a matching Ed25519 signature, so harvest-now, forge-later
+  is narrowed to "an existing event cannot be altered without breaking both
+  parts", not closed.
+- The fix is an identity version that commits both keys — for example
+  `AuthorId = H(ed25519_pk || ml_dsa_pk)` or a signed identity record pinned at
+  first sight — plus a key-retention and rotation rule. That changes the
+  `AuthorId` derivation, which this lane deliberately did not do.
+- The ML-DSA-65 crate is pinned but not independently audited; the vector above
+  is an external keygen cross-check and a deterministic regression pin, not an
+  ACVP known-answer test.
+- Invites and control frames are still Ed25519-only. They need the same dual-read
+  treatment at their own version boundary.
 
 ## Files
 
-- `crates/ovvc-crypto/src/signature.rs`: envelope, scheme enum, encoder,
-  decoder, Ed25519 and ML-DSA-65 backends, hybrid keypair, refusal errors.
-- `crates/ovvc-crypto/src/lib.rs`: module docs and exports.
-- `crates/ovvc-crypto/Cargo.toml`: adds the `ml-dsa` workspace dependency.
+- `crates/ovvc-core/src/signature.rs`: envelope, scheme enum (including the
+  `ml-dsa-65-verifying-key` carrier), encoder, decoder, Ed25519 and ML-DSA-65
+  backends, hybrid keypair, refusal errors, vectors.
+- `crates/ovvc-core/src/model.rs`: `SignedEvent::sign_hybrid`, shape dispatch,
+  the hybrid signing message, the size cap and `signature_has_known_shape`.
+- `crates/ovvc-core/src/identity.rs`: derives the hybrid keypair from the same
+  seed, `sign_body` writes hybrid, `sign_body_legacy` builds the old shape.
+- `crates/ovvc-crypto/src/lib.rs`: re-exports the signature API.
+- `crates/ovvc-store/src/log.rs`: structural scan accepts both shapes.
+- `crates/ovvc-store/tests/pq_events.rs`: mixed-shape reopen and the 5,000-event
+  import measurement.
+- `crates/ovvc-daemon/src/daemon.rs`: the `signatures: hybrid-v1` report line.
 - `Cargo.toml`: pins `ml-dsa = 0.1.3` and optimises its crate tree for dev/test.
 
 ## Alternatives considered
