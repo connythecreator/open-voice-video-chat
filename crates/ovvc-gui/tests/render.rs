@@ -546,6 +546,176 @@ fn every_settings_tab_renders() {
 }
 
 #[test]
+fn roles_tab_is_hidden_without_roles_or_a_manage_right() {
+    use egui_kittest::kittest::Queryable;
+
+    // A guild with no role events and a member who is not the founder and
+    // holds no MANAGE_ROLES keeps the tab out of the bar entirely.
+    let ctx = context();
+    let mut plain = populated_state();
+    plain.identity = Some(third().author_id());
+    plain.screen = ScreenView::Settings;
+    assert!(!SettingsTab::tabs(&plain).contains(&SettingsTab::Roles));
+    render(&ctx, &mut plain, [1180.0, 760.0]);
+    render(&ctx, &mut plain, [760.0, 480.0]);
+    let mut harness = harness_with(plain, [1180.0, 760.0]);
+    harness.run();
+    assert!(
+        harness.query_by_label("[R] roles").is_none(),
+        "the roles tab must be absent for a guild with no roles"
+    );
+
+    // The founder can always bootstrap the first role, so the tab exists even
+    // with no role events: it is the create form, not a dead page.
+    let mut founder = populated_state();
+    founder.screen = ScreenView::Settings;
+    assert!(SettingsTab::tabs(&founder).contains(&SettingsTab::Roles));
+    render(&ctx, &mut founder, [1180.0, 760.0]);
+    render(&ctx, &mut founder, [760.0, 480.0]);
+    let mut harness = harness_with(founder, [1180.0, 760.0]);
+    harness.run();
+    assert!(
+        harness.query_by_label("[R] roles").is_some(),
+        "the founder must be able to create the first role"
+    );
+}
+
+#[test]
+fn roles_tab_renders_three_roles_and_the_audit_list() {
+    use egui_kittest::kittest::Queryable;
+
+    let ctx = context();
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut state = roles_state();
+        render(&ctx, &mut state, size);
+    }
+
+    let mut harness = harness_with(roles_state(), [1180.0, 1600.0]);
+    harness.run();
+    for name in ["moderator", "member", "admin"] {
+        assert!(
+            harness.query_all_by_label(name).next().is_some(),
+            "the role list must show {name}"
+        );
+    }
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("created role")),
+        "the audit list must show role creation rows: {texts:?}"
+    );
+}
+
+#[test]
+fn a_reserved_permission_is_disabled_with_its_reason() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let ctx = context();
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut state = roles_state();
+        render(&ctx, &mut state, size);
+    }
+    let mut harness = harness_with(roles_state(), [1180.0, 1600.0]);
+    harness.run();
+    let node = harness
+        .query_by_label("toggle MENTION_EVERYONE")
+        .expect("the reserved bit should have a row");
+    assert_eq!(
+        node.accesskit_node().role(),
+        egui::accesskit::Role::CheckBox
+    );
+    assert!(
+        node.accesskit_node().is_disabled(),
+        "a reserved bit must not offer a switch that does nothing"
+    );
+    assert!(
+        node.accesskit_node()
+            .description()
+            .is_some_and(|text| text.contains("reserved")),
+        "the disabled row must say why in its description"
+    );
+
+    // A bit the manager does not hold cannot be granted either.
+    let admin = harness
+        .query_by_label("toggle ADMINISTRATOR")
+        .expect("administrator should have a row");
+    assert!(
+        admin.accesskit_node().is_disabled(),
+        "a manager cannot grant a bit they do not hold"
+    );
+}
+
+#[test]
+fn lower_rank_actor_sees_reorder_and_delete_disabled() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut state = roles_state();
+    // The admin role sits above Ada's highest role, so nothing about it may be
+    // presented as actionable.
+    state.roles.selected_role = Some(ovvc_core::RoleId([3; 16]));
+    let mut harness = harness_with(state, [1180.0, 1600.0]);
+    harness.run();
+    for label in ["[^] up", "[v] down", "[x] delete", "[ok] save name"] {
+        let node = harness
+            .query_by_label(label)
+            .unwrap_or_else(|| panic!("missing {label}"));
+        assert!(
+            node.accesskit_node().is_disabled(),
+            "{label} must be disabled for a role at or above the actor's rank"
+        );
+    }
+}
+
+#[test]
+fn the_override_editor_renders_the_three_states() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let ctx = context();
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut state = roles_state();
+        render(&ctx, &mut state, size);
+    }
+    let mut harness = harness_with(roles_state(), [1180.0, 1600.0]);
+    harness.run();
+    for label in [
+        "allow SEND_MESSAGES",
+        "deny SEND_MESSAGES",
+        "clear SEND_MESSAGES override",
+    ] {
+        let node = harness
+            .query_by_label(label)
+            .unwrap_or_else(|| panic!("missing {label}"));
+        assert_eq!(node.accesskit_node().role(), egui::accesskit::Role::Button);
+        assert!(!node.accesskit_node().is_disabled(), "{label}");
+    }
+}
+
+#[test]
+fn assigning_a_role_emits_the_action() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut state = roles_state();
+    state.screen = ScreenView::Chat;
+    state.open_profile(GUILD, other().author_id());
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("[+] member")
+        .expect("Ada can assign the member role")
+        .click();
+    harness.run();
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::AssignRole { role_id, target, .. }
+                if *role_id == ovvc_core::RoleId([2; 16]) && *target == other().author_id()
+        )),
+        "the assign control must emit an Action, not mutate the role list: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
 fn every_wizard_step_renders() {
     let ctx = context();
     for step in WizardStep::ALL {
@@ -1988,6 +2158,107 @@ fn settings_state(tab: SettingsTab, level: DetailLevel) -> AppState {
     state.screen = ScreenView::Settings;
     state.settings_tab = tab;
     state.detail_level = level;
+    state
+}
+
+/// A guild-level signed event: role and moderation kinds have no channel.
+fn guild_event(author: &Identity, seq: u64, kind: EventKind) -> SignedEvent {
+    author
+        .sign_body(EventBody {
+            version: 2,
+            guild_id: GUILD,
+            channel_id: None,
+            author: author.author_id(),
+            seq,
+            lamport: seq,
+            timestamp: 1_700_000_000 + seq * 60,
+            prev: None,
+            kind,
+        })
+        .expect("sign guild event")
+}
+
+fn role_created(
+    state: &mut AppState,
+    seq: u64,
+    id: u8,
+    name: &str,
+    colour: u32,
+    position: u32,
+    permissions: u64,
+) -> ovvc_core::RoleId {
+    let role_id = ovvc_core::RoleId([id; 16]);
+    state.apply_event(DaemonEvent::Event {
+        guild_id: GUILD,
+        event: guild_event(
+            &me(),
+            seq,
+            EventKind::RoleCreated {
+                role_id,
+                name: name.to_string(),
+                colour,
+                position,
+                permissions,
+                hoist: false,
+            },
+        ),
+        local: false,
+    });
+    role_id
+}
+
+/// The selected commune with three real roles and Ada holding the moderator
+/// role, so she (not the founder) is the manager in most role tests.
+fn roles_state() -> AppState {
+    let mut state = populated_state();
+    role_created(
+        &mut state,
+        100,
+        1,
+        "moderator",
+        0x00_ff_00,
+        10,
+        ovvc_core::Permission::VIEW_CHANNEL
+            | ovvc_core::Permission::SEND_MESSAGES
+            | ovvc_core::Permission::MANAGE_MESSAGES
+            | ovvc_core::Permission::MANAGE_ROLES,
+    );
+    let member_role = role_created(
+        &mut state,
+        101,
+        2,
+        "member",
+        0x00_00_ff,
+        5,
+        ovvc_core::Permission::VIEW_CHANNEL | ovvc_core::Permission::SEND_MESSAGES,
+    );
+    role_created(
+        &mut state,
+        102,
+        3,
+        "admin",
+        0x00_ff_ff,
+        50,
+        ovvc_core::Permission::VIEW_CHANNEL | ovvc_core::Permission::ADMINISTRATOR,
+    );
+    state.apply_event(DaemonEvent::Event {
+        guild_id: GUILD,
+        event: guild_event(
+            &me(),
+            103,
+            EventKind::RoleAssigned {
+                role_id: ovvc_core::RoleId([1; 16]),
+                target: other().author_id(),
+            },
+        ),
+        local: false,
+    });
+    state.identity = Some(other().author_id());
+    state.screen = ScreenView::Settings;
+    state.settings_tab = SettingsTab::Roles;
+    state.roles.override_channel = Some(GENERAL);
+    state.roles.selected_role = Some(member_role);
+    state.roles.rename_to = "member".to_string();
     state
 }
 

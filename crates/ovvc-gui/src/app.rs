@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use ovvc_control::SessionId;
 #[cfg(test)]
 use ovvc_core::Attachment;
-use ovvc_core::{AttachmentId, AuthorId};
+use ovvc_core::{AttachmentId, AuthorId, ErrorClass};
 use ovvc_core::{ChannelId, EventId, GuildId};
 use ovvc_ipc::{CAP_AUDIO_DEVICES, NetworkOptionsDto, Op, Reply};
 
@@ -31,6 +31,13 @@ const TYPING_REFRESH: Duration = Duration::from_secs(2);
 /// Messages requested per history page, both for the initial load and for
 /// "load older" at the top of the transcript.
 const HISTORY_PAGE: usize = 200;
+
+/// Events per guild-log page while the role and audit view catches up.
+const ROLE_LOG_PAGE: usize = 500;
+/// The most pages one selection walks. A long-lived commune with more events
+/// than this keeps what it read and says the oldest role events are missing,
+/// rather than holding the request pass open forever.
+const ROLE_LOG_PAGE_LIMIT: u32 = 200;
 
 /// How long an informational strip stays on screen. Errors are sticky and are
 /// dismissed by hand, notices announce something that already happened.
@@ -58,6 +65,11 @@ pub struct App {
     requested_control: Option<(GuildId, SessionId)>,
     /// The guild whose policy this connection last asked for.
     requested_policy: Option<GuildId>,
+    /// A guild-log page request is in flight, so the role fold does not ask
+    /// for the same cursor twice in one frame.
+    roles_in_flight: bool,
+    /// The guild the in-flight role page belongs to.
+    roles_guild: Option<GuildId>,
     marked_read: HashMap<ChannelId, EventId>,
     last_typing: Option<Instant>,
     typing_sent: bool,
@@ -279,6 +291,8 @@ impl App {
             requested_history: None,
             requested_control: None,
             requested_policy: None,
+            roles_in_flight: false,
+            roles_guild: None,
             marked_read: HashMap::new(),
             last_typing: None,
             typing_sent: false,
@@ -326,6 +340,8 @@ impl App {
             requested_history: None,
             requested_control: None,
             requested_policy: None,
+            roles_in_flight: false,
+            roles_guild: None,
             marked_read: HashMap::new(),
             last_typing: None,
             typing_sent: false,
@@ -479,6 +495,17 @@ impl App {
                         }
                         Err(error) => self.state.error = Some(error.message),
                     }
+                }
+                Message::Reply {
+                    tag: RequestTag::GuildEvents(guild_id),
+                    result,
+                } => {
+                    if self.roles_guild == Some(guild_id) {
+                        self.roles_in_flight = false;
+                        self.roles_guild = None;
+                    }
+                    self.state
+                        .apply_reply(RequestTag::GuildEvents(guild_id), result);
                 }
                 other => self.state.apply_message(other),
             }
@@ -640,6 +667,12 @@ impl App {
         self.requested_control = None;
         self.requested_policy = None;
         self.state.members_stale = true;
+        // A dropped event may have been a role or moderation event, so the
+        // fold is no longer trustworthy. Walk the guild log again.
+        self.state.roles = crate::state::RoleState::default();
+        self.state.roles.loading = true;
+        self.roles_in_flight = false;
+        self.roles_guild = None;
     }
 
     /// Send a push-to-talk hold transition when the key or the call state
@@ -771,6 +804,8 @@ impl App {
         self.requested_history = None;
         self.requested_control = None;
         self.requested_policy = None;
+        self.roles_in_flight = false;
+        self.roles_guild = None;
         self.connection_polled_at = None;
     }
 
@@ -842,6 +877,33 @@ impl App {
             self.state.direct_messages_stale = false;
             self.bridge
                 .send(Op::ListDirectMessages, RequestTag::DirectMessages);
+        }
+
+        // Roles and the audit view are folded from the guild log, not a
+        // separate read model: `EventsAfter` already exists and every role and
+        // moderation event travels through it. Pages are requested one at a
+        // time until the log ends.
+        if let Some(guild_id) = self.state.selected_guild
+            && self.state.roles.loading
+            && !self.roles_in_flight
+        {
+            if self.state.roles.pages >= ROLE_LOG_PAGE_LIMIT {
+                self.state.roles.loading = false;
+                self.state.roles.note = Some(format!(
+                    "the role log is longer than {ROLE_LOG_PAGE_LIMIT} pages, so the most recent role and audit events are not shown"
+                ));
+            } else {
+                self.roles_in_flight = true;
+                self.roles_guild = Some(guild_id);
+                self.bridge.send(
+                    Op::EventsAfter {
+                        guild_id,
+                        cursor: self.state.roles.next_cursor,
+                        limit: ROLE_LOG_PAGE,
+                    },
+                    RequestTag::GuildEvents(guild_id),
+                );
+            }
         }
         let dm_guilds: Vec<GuildId> = self
             .state
@@ -1208,6 +1270,8 @@ impl App {
         self.requested_control = None;
         self.requested_policy = None;
         self.state.members_stale = false;
+        self.roles_in_flight = false;
+        self.roles_guild = None;
 
         // Asking for the connection snapshot here counts as this frame's poll,
         // otherwise the poll block below asks for the same snapshot again in
@@ -1380,6 +1444,16 @@ impl App {
         self.state.voice.clear_call();
     }
 
+    /// Report a role write this daemon cannot accept. No local role state is
+    /// changed, so a refused action can never look like it succeeded; the next
+    /// refresh still shows the stored rows.
+    fn refuse_role_write(&mut self, what: &str, reason: &str) {
+        self.state.error = Some(format!(
+            "could not {what}: {reason}. nothing was changed, and the stored roles are unchanged."
+        ));
+        self.state.error_class = Some(ErrorClass::User);
+    }
+
     fn handle_action(&mut self, action: Action) {
         match action {
             Action::Refresh => {
@@ -1394,6 +1468,10 @@ impl App {
                 self.state.connect_requested = None;
                 self.state.error = None;
                 self.state.notice = None;
+                self.state.roles = crate::state::RoleState::default();
+                self.state.roles.loading = true;
+                self.roles_in_flight = false;
+                self.roles_guild = None;
                 self.connection_polled_at = None;
             }
             Action::SelectGuild(guild_id) => {
@@ -2349,6 +2427,42 @@ impl App {
                     RequestTag::Disconnect(guild_id),
                 );
             }
+            Action::RefreshRoles { guild_id } => {
+                if self.state.selected_guild == Some(guild_id) {
+                    self.state.roles = crate::state::RoleState::default();
+                    self.state.roles.loading = true;
+                    self.roles_in_flight = false;
+                    self.roles_guild = None;
+                }
+            }
+            Action::CreateRole { .. } => self.refuse_role_write(
+                "create a role",
+                "the daemon this window is connected to has no role-write operation",
+            ),
+            Action::UpdateRole { .. } => self.refuse_role_write(
+                "save the role",
+                "the daemon this window is connected to has no role-write operation",
+            ),
+            Action::DeleteRole { .. } => self.refuse_role_write(
+                "delete the role",
+                "the daemon this window is connected to has no role-write operation",
+            ),
+            Action::AssignRole { .. } => self.refuse_role_write(
+                "assign the role",
+                "the daemon this window is connected to has no role-write operation",
+            ),
+            Action::RevokeRole { .. } => self.refuse_role_write(
+                "revoke the role",
+                "the daemon this window is connected to has no role-write operation",
+            ),
+            Action::SetRoleOverride { .. } => self.refuse_role_write(
+                "save the channel override",
+                "the daemon this window is connected to has no role-write operation",
+            ),
+            Action::ClearRoleOverride { .. } => self.refuse_role_write(
+                "clear the channel override",
+                "the daemon this window is connected to has no role-write operation",
+            ),
             Action::ShutdownDaemon => {
                 self.bridge.send(Op::ShutdownDaemon, RequestTag::Shutdown);
             }
@@ -2416,4 +2530,37 @@ fn save_png(image: &egui::ColorImage, path: &std::path::Path) -> Result<(), Stri
     }
     image::save_buffer(path, &bytes, width, height, image::ColorType::Rgba8)
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod role_write_tests {
+    use super::*;
+    use ovvc_core::{ErrorClass, RoleId};
+
+    /// A role action the daemon cannot accept must leave the read model alone
+    /// and put a classed refusal on the existing alert strip. It must never
+    /// look like a silent toggle.
+    #[test]
+    fn a_refused_role_write_surfaces_the_error_and_changes_nothing() {
+        let mut app = App::with_backend(AppState::new(), Box::new(SilentBackend));
+        app.handle_action(Action::AssignRole {
+            guild_id: GuildId([1; 32]),
+            role_id: RoleId([2; 16]),
+            target: AuthorId([3; 32]),
+        });
+        let error = app.state.error.as_deref().unwrap_or_default();
+        assert!(
+            error.contains("no role-write operation"),
+            "the refusal must name the missing operation: {error}"
+        );
+        assert!(
+            error.contains("nothing was changed"),
+            "the refusal must not imply success: {error}"
+        );
+        assert_eq!(app.state.error_class, Some(ErrorClass::User));
+        assert!(
+            app.state.roles.assignments.is_empty(),
+            "a refused assign must not mutate the folded role state"
+        );
+    }
 }
