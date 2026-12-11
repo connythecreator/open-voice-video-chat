@@ -185,6 +185,59 @@ pub struct RoleOverride {
     pub deny: u64,
 }
 
+/// One durable role write requested of a daemon (§3 event set).
+///
+/// A frontend sends this over IPC; the daemon allocates an id for `Create`,
+/// maps every variant to the signed event the log carries, signs it as the
+/// local identity and appends it through the same local gate an imported event
+/// passes. The type lives here rather than in the IPC crate so the store can
+/// implement the write and the wire can carry it without two definitions.
+///
+/// `Create` deliberately carries no id: the daemon allocates one, so a
+/// frontend cannot choose an id that collides with `@everyone` or another
+/// guild's role. `hoist` is rendering-only and is not writable in v1; a
+/// `Update` preserves the stored value.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RoleWrite {
+    /// Create a role and return the signed `RoleCreated` event.
+    Create {
+        name: String,
+        colour: u32,
+        position: u32,
+        permissions: u64,
+    },
+    /// Replace a role definition and return the signed `RoleUpdated` event.
+    Update {
+        role_id: RoleId,
+        name: String,
+        colour: u32,
+        position: u32,
+        permissions: u64,
+    },
+    /// Tombstone a role and return the signed `RoleDeleted` event.
+    Delete { role_id: RoleId },
+    /// Grant a role to a roster author and return the signed `RoleAssigned`.
+    Assign { role_id: RoleId, target: AuthorId },
+    /// Revoke a role from a roster author and return `RoleRevoked`.
+    Revoke { role_id: RoleId, target: AuthorId },
+    /// Set one role's allow/deny bits on a channel or category and return the
+    /// signed `ChannelOverrideSet`. A bit in both masks is normalised to deny
+    /// (`allow &= !deny`) so the stored row is canonical (§2.4 rule 1).
+    OverrideSet {
+        role_id: RoleId,
+        target_channel: ChannelId,
+        allow: u64,
+        deny: u64,
+    },
+    /// Remove one role's override on a channel or category. The daemon writes
+    /// a `ChannelOverrideCleared` event and answers `Unit` rather than
+    /// returning it (§3.2's tombstone rules).
+    OverrideClear {
+        role_id: RoleId,
+        target_channel: ChannelId,
+    },
+}
+
 /// Hierarchy rank: `(position, role_id bytes)`, higher wins (§2.6).
 ///
 /// Field order is the comparison order. The role id breaks position ties so

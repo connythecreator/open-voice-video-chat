@@ -28,7 +28,7 @@ use ovvc_core::model::{
 use ovvc_core::roles::{
     AuthorizeFacts, DEFAULT_EVERYONE, MAX_REASON_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_POSITION,
     MAX_ROLES_PER_GUILD, MAX_TIMEOUT_SECS, ModerationTarget, Permission, Role, RoleOverride,
-    authorize, effective_permissions, everyone_role_id, highest_rank, roles_of,
+    RoleWrite, authorize, effective_permissions, everyone_role_id, highest_rank, roles_of,
 };
 use ovvc_core::timeline::{TimelineEntry, timeline};
 use ovvc_core::{
@@ -2972,6 +2972,172 @@ impl Store {
             .into());
         }
         self.authorize_body(body, RoleLookup::Head, guild.founder)
+    }
+
+    /// Map one [`RoleWrite`] to the signed event the log carries.
+    ///
+    /// The structural checks run here, before [`Self::append_new_event`],
+    /// because the local gate authorizes an event but does not re-run
+    /// `validate_import`'s structural rules. That keeps a local write to the
+    /// same bar an import meets for field limits, unknown bits, `@everyone`
+    /// and override-target existence. Everything authorization-shaped is left
+    /// to the ordinary local gate, so this path cannot diverge from import.
+    fn append_role_write_inner(
+        &mut self,
+        guild_id: GuildId,
+        write: RoleWrite,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        let kind = match write {
+            RoleWrite::Create {
+                name,
+                colour,
+                position,
+                permissions,
+            } => {
+                let name = validate_role_name(&name)?.to_string();
+                let role_id = random_role_id(guild_id);
+                self.validate_role_definition(
+                    guild_id,
+                    &role_id,
+                    &name,
+                    position,
+                    permissions,
+                    false,
+                )?;
+                if self.role_count_inner(guild_id)? >= MAX_ROLES_PER_GUILD {
+                    return Err(CoreError::InvalidInput(format!(
+                        "role limit reached: commune {guild_id} already has {MAX_ROLES_PER_GUILD} roles; delete one first"
+                    ))
+                    .into());
+                }
+                EventKind::RoleCreated {
+                    role_id,
+                    name,
+                    colour,
+                    position,
+                    permissions,
+                    hoist: false,
+                }
+            }
+            RoleWrite::Update {
+                role_id,
+                name,
+                colour,
+                position,
+                permissions,
+            } => {
+                let name = validate_role_name(&name)?.to_string();
+                self.validate_role_definition(
+                    guild_id,
+                    &role_id,
+                    &name,
+                    position,
+                    permissions,
+                    // `@everyone` has no creation event; editing it is how a
+                    // guild changes its base bits. The gate still refuses a
+                    // non-founder edit.
+                    true,
+                )?;
+                // `hoist` is rendering-only and not writable in v1, so an
+                // update keeps the stored value instead of un-hoisting a role
+                // that an imported event hoisted.
+                let hoist = self
+                    .role_inner(guild_id, role_id)?
+                    .map(|role| role.hoist)
+                    .unwrap_or(false);
+                EventKind::RoleUpdated {
+                    role_id,
+                    name,
+                    colour,
+                    position,
+                    permissions,
+                    hoist,
+                }
+            }
+            RoleWrite::Delete { role_id } => {
+                if role_id == everyone_role_id(guild_id) {
+                    return Err(CoreError::InvalidInput(
+                        "the @everyone role is implicit and cannot be deleted".to_string(),
+                    )
+                    .into());
+                }
+                EventKind::RoleDeleted { role_id }
+            }
+            RoleWrite::Assign { role_id, target } => {
+                if role_id == everyone_role_id(guild_id) {
+                    return Err(CoreError::InvalidInput(
+                        "the @everyone role is held implicitly and cannot be assigned or revoked"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                EventKind::RoleAssigned { role_id, target }
+            }
+            RoleWrite::Revoke { role_id, target } => {
+                if role_id == everyone_role_id(guild_id) {
+                    return Err(CoreError::InvalidInput(
+                        "the @everyone role is held implicitly and cannot be assigned or revoked"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                EventKind::RoleRevoked { role_id, target }
+            }
+            RoleWrite::OverrideSet {
+                role_id,
+                target_channel,
+                allow,
+                deny,
+            } => {
+                if Permission::has_unknown_bits(allow) || Permission::has_unknown_bits(deny) {
+                    return Err(CoreError::InvalidInput(
+                        "override names a permission bit this release does not define".to_string(),
+                    )
+                    .into());
+                }
+                if self.get_channel_inner(guild_id, target_channel)?.is_none()
+                    && self.get_category_inner(guild_id, target_channel)?.is_none()
+                {
+                    return Err(CoreError::NotFound(format!(
+                        "override target not found: {target_channel}"
+                    ))
+                    .into());
+                }
+                EventKind::ChannelOverrideSet {
+                    role_id,
+                    target: target_channel,
+                    // A bit in both masks is a deny: clear it from allow so
+                    // the signed event and the stored row are canonical.
+                    allow: allow & !deny,
+                    deny,
+                }
+            }
+            RoleWrite::OverrideClear {
+                role_id,
+                target_channel,
+            } => {
+                if self.get_channel_inner(guild_id, target_channel)?.is_none()
+                    && self.get_category_inner(guild_id, target_channel)?.is_none()
+                {
+                    return Err(CoreError::NotFound(format!(
+                        "override target not found: {target_channel}"
+                    ))
+                    .into());
+                }
+                EventKind::ChannelOverrideCleared {
+                    role_id,
+                    target: target_channel,
+                }
+            }
+        };
+        // The local write gate signs and authorizes this exactly as it would
+        // an imported event: membership, `MANAGE_ROLES`, rank, permission
+        // subset, `@everyone` and unknown-bit hygiene all run there.
+        self.append_new_event(guild_id, None, kind, identity)
     }
 
     /// The read side of the role gate, used by the transport for requests that
@@ -6045,6 +6211,20 @@ fn random_channel_id() -> ChannelId {
     ChannelId(bytes)
 }
 
+/// A fresh role id that can never collide with the guild's derived
+/// `@everyone` id (§2.3). The retry is a guard, not a distribution fix.
+fn random_role_id(guild_id: GuildId) -> RoleId {
+    let everyone = everyone_role_id(guild_id);
+    loop {
+        let mut bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut bytes);
+        let role_id = RoleId(bytes);
+        if role_id != everyone {
+            return role_id;
+        }
+    }
+}
+
 fn validate_name<'a>(name: &'a str, kind: &str) -> Result<&'a str> {
     // Check the raw value, not the trimmed one. Trimming a multi-megabyte
     // string down to 100 bytes and then storing the original would let a peer
@@ -6469,6 +6649,16 @@ impl Storage for Store {
     ) -> CoreResult<u64> {
         self.flush_import_batch()?;
         core_result(self.permissions_at_inner(guild_id, author, channel))
+    }
+
+    fn append_role_write(
+        &mut self,
+        guild_id: GuildId,
+        write: RoleWrite,
+        identity: &Identity,
+    ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
+        core_result(self.append_role_write_inner(guild_id, write, identity))
     }
 
     fn roster_adoption(&self, guild_id: GuildId) -> CoreResult<Option<RosterAdoption>> {
@@ -7130,6 +7320,237 @@ mod tests {
         drop(reopened);
         let reopened_again = Store::open(dir.path()).unwrap();
         assert_eq!(reopened_again.recovery_indexed.load(Ordering::SeqCst), 0);
+    }
+
+    /// Every local role write appends the expected signed event, and the head
+    /// state reflects it: a revoke removes the role from the member's
+    /// effective permissions and a delete tombstones the definition.
+    #[test]
+    fn local_role_writes_append_events_and_change_effective_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(94);
+        let member = identity(95);
+        let created = store.create_guild("role writes", &founder).unwrap();
+        let guild = created.guild.id;
+        let general = created.general.id;
+        store
+            .append_member_joined(guild, "bob", &member)
+            .unwrap()
+            .expect("a new member joins");
+
+        // Create: the daemon allocates the id, so the event names it.
+        let created_event = store
+            .append_role_write(
+                guild,
+                RoleWrite::Create {
+                    name: "  Moderate  ".to_string(),
+                    colour: 0x0011_2233,
+                    position: 3,
+                    permissions: Permission::MANAGE_MESSAGES,
+                },
+                &founder,
+            )
+            .unwrap();
+        assert_eq!(created_event.body.author, founder.author_id());
+        let role_id = match &created_event.body.kind {
+            EventKind::RoleCreated { role_id, name, .. } => {
+                assert_eq!(name, "Moderate", "the write path trims the name");
+                *role_id
+            }
+            other => panic!("expected RoleCreated, got {other:?}"),
+        };
+        assert_eq!(
+            store
+                .role_inner(guild, role_id)
+                .unwrap()
+                .unwrap()
+                .permissions,
+            Permission::MANAGE_MESSAGES
+        );
+
+        // Assign, then assert the member's effective bits include the role's.
+        let assigned = store
+            .append_role_write(
+                guild,
+                RoleWrite::Assign {
+                    role_id,
+                    target: member.author_id(),
+                },
+                &founder,
+            )
+            .unwrap();
+        assert!(matches!(assigned.body.kind, EventKind::RoleAssigned { .. }));
+        assert_ne!(
+            store
+                .permissions_at_inner(guild, member.author_id(), Some(general))
+                .unwrap()
+                & Permission::MANAGE_MESSAGES,
+            0
+        );
+
+        // Revoke removes it from the member's effective permissions.
+        let revoked = store
+            .append_role_write(
+                guild,
+                RoleWrite::Revoke {
+                    role_id,
+                    target: member.author_id(),
+                },
+                &founder,
+            )
+            .unwrap();
+        assert!(matches!(revoked.body.kind, EventKind::RoleRevoked { .. }));
+        assert_eq!(
+            store
+                .permissions_at_inner(guild, member.author_id(), Some(general))
+                .unwrap()
+                & Permission::MANAGE_MESSAGES,
+            0
+        );
+
+        // Assign again so an override has something to affect on the channel.
+        store
+            .append_role_write(
+                guild,
+                RoleWrite::Assign {
+                    role_id,
+                    target: member.author_id(),
+                },
+                &founder,
+            )
+            .unwrap();
+        let override_set = store
+            .append_role_write(
+                guild,
+                RoleWrite::OverrideSet {
+                    role_id,
+                    target_channel: general,
+                    allow: 0,
+                    deny: Permission::MANAGE_MESSAGES,
+                },
+                &founder,
+            )
+            .unwrap();
+        assert!(matches!(
+            override_set.body.kind,
+            EventKind::ChannelOverrideSet {
+                target,
+                deny: Permission::MANAGE_MESSAGES,
+                ..
+            } if target == general
+        ));
+        assert_eq!(
+            store
+                .permissions_at_inner(guild, member.author_id(), Some(general))
+                .unwrap()
+                & Permission::MANAGE_MESSAGES,
+            0,
+            "the channel deny removes the role's bit"
+        );
+
+        let cleared = store
+            .append_role_write(
+                guild,
+                RoleWrite::OverrideClear {
+                    role_id,
+                    target_channel: general,
+                },
+                &founder,
+            )
+            .unwrap();
+        assert!(matches!(
+            cleared.body.kind,
+            EventKind::ChannelOverrideCleared { .. }
+        ));
+        assert_ne!(
+            store
+                .permissions_at_inner(guild, member.author_id(), Some(general))
+                .unwrap()
+                & Permission::MANAGE_MESSAGES,
+            0,
+            "clearing the deny restores the role's bit"
+        );
+
+        // Update rewrites the definition.
+        let updated = store
+            .append_role_write(
+                guild,
+                RoleWrite::Update {
+                    role_id,
+                    name: "Mods".to_string(),
+                    colour: 0,
+                    position: 4,
+                    permissions: Permission::MANAGE_MESSAGES,
+                },
+                &founder,
+            )
+            .unwrap();
+        assert!(matches!(updated.body.kind, EventKind::RoleUpdated { .. }));
+        assert_eq!(
+            store.role_inner(guild, role_id).unwrap().unwrap().name,
+            "Mods"
+        );
+
+        // Delete tombstones the row; the still-assigned role is inert.
+        let deleted = store
+            .append_role_write(guild, RoleWrite::Delete { role_id }, &founder)
+            .unwrap();
+        assert!(matches!(deleted.body.kind, EventKind::RoleDeleted { .. }));
+        assert!(store.role_inner(guild, role_id).unwrap().is_none());
+        assert_eq!(store.role_count_inner(guild).unwrap(), 0);
+        assert_eq!(
+            store
+                .permissions_at_inner(guild, member.author_id(), None)
+                .unwrap()
+                & Permission::MANAGE_MESSAGES,
+            0,
+            "a deleted role contributes no bits even while the assignment row stays"
+        );
+    }
+
+    /// A role write the gate refuses writes nothing: the event count and the
+    /// guild lamport are unchanged.
+    #[test]
+    fn a_refused_local_role_write_appends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(96);
+        let created = store.create_guild("refused", &founder).unwrap();
+        let guild = created.guild.id;
+        let before = store
+            .events_after(guild, SyncCursor::start(), 1000, usize::MAX)
+            .unwrap()
+            .events
+            .len();
+        let lamport_before = store.guild_lamport(guild).unwrap();
+
+        let error = store
+            .append_role_write(
+                guild,
+                RoleWrite::Create {
+                    // An undefined bit is a structural refusal.
+                    name: "Bad".to_string(),
+                    colour: 0,
+                    position: 1,
+                    permissions: 1 << 18,
+                },
+                &founder,
+            )
+            .expect_err("an unknown permission bit is refused");
+        assert!(
+            error.to_string().contains("does not define"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            store
+                .events_after(guild, SyncCursor::start(), 1000, usize::MAX)
+                .unwrap()
+                .events
+                .len(),
+            before
+        );
+        assert_eq!(store.guild_lamport(guild).unwrap(), lamport_before);
     }
 
     /// The same role events delivered in three arrival orders leave the same

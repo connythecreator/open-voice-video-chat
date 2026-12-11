@@ -5170,6 +5170,18 @@ impl Daemon {
                     .list_threads(guild_id, parent_channel, parent_message)
                     .map_err(to_ipc)?,
             )),
+            Op::RoleWrite { guild_id, write } => {
+                // The client/store path signs as the local identity and runs
+                // the ordinary local gate, so a refusal is the gate's classed
+                // error and nothing is partially applied. A clear answers
+                // `Unit`; every other variant returns the event it wrote.
+                let clears = matches!(&write, ovvc_ipc::RoleWrite::OverrideClear { .. });
+                let event = self.client.role_write(guild_id, write).map_err(to_ipc)?;
+                match (clears, event) {
+                    (false, Some(event)) => Ok(Reply::Event(event)),
+                    _ => Ok(Reply::Unit),
+                }
+            }
             Op::History {
                 guild_id,
                 channel_id,
@@ -7156,6 +7168,27 @@ mod tests {
         )
     }
 
+    /// A daemon for another identity on an already-open shared store, so a
+    /// test can read with one member's permission bits after another writes.
+    fn test_daemon_for(
+        identity: ovvc_core::Identity,
+        storage: ovvc_client::SharedStorage,
+        dir: &std::path::Path,
+    ) -> Daemon {
+        let client = Arc::new(
+            Client::with_storage(identity, storage).expect("in-process client on shared store"),
+        );
+        let (shutdown, _) = watch::channel(false);
+        Daemon::new(
+            client,
+            Arc::new(ovvc_config::Config::default()),
+            dir.to_path_buf(),
+            Endpoint::Unix(dir.join("daemon.sock")),
+            shutdown,
+            None,
+        )
+    }
+
     #[test]
     fn a_bug_diagnostic_is_logged_and_names_the_log() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9062,6 +9095,465 @@ mod tests {
             "the stored watermark names the marked event"
         );
         assert!(cursor.lamport > 0);
+    }
+
+    #[tokio::test]
+    async fn role_writes_persist_and_are_visible_to_a_member() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let alice = ovvc_core::Identity::from_seed([81u8; 32]);
+        let bob = ovvc_core::Identity::from_seed([82u8; 32]);
+        let mut store = ovvc_client::Store::open(dir.path()).expect("store");
+        let created = store
+            .create_guild("role-writes", &alice)
+            .expect("create guild");
+        let guild = created.guild.id;
+        let general = created.general.id;
+        let everyone = ovvc_core::everyone_role_id(guild);
+        store
+            .append_member_joined(guild, "bob", &bob)
+            .expect("bob joins")
+            .expect("a new member");
+        let storage = ovvc_client::shared_storage(store);
+
+        let founder_daemon = test_daemon_for(alice, storage.clone(), dir.path());
+        let member_daemon = test_daemon_for(bob.clone(), storage, dir.path());
+
+        // Create.
+        let Reply::Event(created_event) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Create {
+                    name: "Moderate".to_string(),
+                    colour: 0x0011_2233,
+                    position: 3,
+                    permissions: ovvc_core::Permission::MANAGE_MESSAGES,
+                },
+            })
+            .await
+            .expect("create role")
+        else {
+            panic!("expected the created event");
+        };
+        let role_id = match &created_event.body.kind {
+            EventKind::RoleCreated { role_id, .. } => *role_id,
+            other => panic!("expected RoleCreated, got {other:?}"),
+        };
+        assert_eq!(created_event.body.author, founder_daemon.client.author_id());
+        assert_ne!(role_id, everyone, "the daemon never allocates @everyone");
+
+        // Update.
+        let Reply::Event(updated) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Update {
+                    role_id,
+                    name: "Moderators".to_string(),
+                    colour: 0,
+                    position: 4,
+                    permissions: ovvc_core::Permission::MANAGE_MESSAGES,
+                },
+            })
+            .await
+            .expect("update role")
+        else {
+            panic!("expected the updated event");
+        };
+        assert!(matches!(updated.body.kind, EventKind::RoleUpdated { .. }));
+
+        // Assign. The member's own daemon can read the effective bit.
+        let Reply::Event(assigned) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Assign {
+                    role_id,
+                    target: bob.author_id(),
+                },
+            })
+            .await
+            .expect("assign role")
+        else {
+            panic!("expected the assignment event");
+        };
+        assert!(matches!(assigned.body.kind, EventKind::RoleAssigned { .. }));
+        let Reply::Permissions { bits } = member_daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: general,
+            })
+            .await
+            .expect("member permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_ne!(
+            bits & ovvc_core::Permission::MANAGE_MESSAGES,
+            0,
+            "the assigned role grants its bit"
+        );
+
+        // Revoke removes it from the member's effective permissions.
+        let Reply::Event(revoked) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Revoke {
+                    role_id,
+                    target: bob.author_id(),
+                },
+            })
+            .await
+            .expect("revoke role")
+        else {
+            panic!("expected the revoke event");
+        };
+        assert!(matches!(revoked.body.kind, EventKind::RoleRevoked { .. }));
+        let Reply::Permissions { bits } = member_daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: general,
+            })
+            .await
+            .expect("member permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_eq!(bits & ovvc_core::Permission::MANAGE_MESSAGES, 0);
+
+        // Assign again, then set and clear an override.
+        founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Assign {
+                    role_id,
+                    target: bob.author_id(),
+                },
+            })
+            .await
+            .expect("assign again");
+        let Reply::Event(override_set) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::OverrideSet {
+                    role_id,
+                    target_channel: general,
+                    allow: 0,
+                    deny: ovvc_core::Permission::MANAGE_MESSAGES,
+                },
+            })
+            .await
+            .expect("set override")
+        else {
+            panic!("expected the override event");
+        };
+        assert!(matches!(
+            override_set.body.kind,
+            EventKind::ChannelOverrideSet { .. }
+        ));
+        let Reply::Permissions { bits } = member_daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: general,
+            })
+            .await
+            .expect("member permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_eq!(
+            bits & ovvc_core::Permission::MANAGE_MESSAGES,
+            0,
+            "the channel deny wins"
+        );
+
+        // A clear answers `Unit` but still writes the event, which the
+        // subscriber stream and the event page both see.
+        assert!(matches!(
+            founder_daemon
+                .dispatch(Op::RoleWrite {
+                    guild_id: guild,
+                    write: ovvc_core::RoleWrite::OverrideClear {
+                        role_id,
+                        target_channel: general,
+                    },
+                })
+                .await
+                .expect("clear override"),
+            Reply::Unit
+        ));
+        let Reply::Permissions { bits } = member_daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: general,
+            })
+            .await
+            .expect("member permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_ne!(
+            bits & ovvc_core::Permission::MANAGE_MESSAGES,
+            0,
+            "clearing the deny restores the role's bit"
+        );
+
+        // Delete tombstones the definition; the still-assigned role is inert.
+        let Reply::Event(deleted) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Delete { role_id },
+            })
+            .await
+            .expect("delete role")
+        else {
+            panic!("expected the delete event");
+        };
+        assert!(matches!(deleted.body.kind, EventKind::RoleDeleted { .. }));
+        let Reply::Permissions { bits } = member_daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: general,
+            })
+            .await
+            .expect("member permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_eq!(bits & ovvc_core::Permission::MANAGE_MESSAGES, 0);
+
+        // The whole write history is readable as ordinary events.
+        let Reply::HistoryPage(page) = member_daemon
+            .dispatch(Op::EventsAfter {
+                guild_id: guild,
+                cursor: None,
+                limit: 100,
+            })
+            .await
+            .expect("read the log")
+        else {
+            panic!("expected a history page");
+        };
+        let kinds = page
+            .events
+            .iter()
+            .map(|event| format!("{:?}", event.body.kind))
+            .collect::<Vec<_>>();
+        for expected in [
+            "RoleCreated",
+            "RoleUpdated",
+            "RoleAssigned",
+            "RoleRevoked",
+            "ChannelOverrideSet",
+            "ChannelOverrideCleared",
+            "RoleDeleted",
+        ] {
+            assert!(
+                kinds.iter().any(|kind| kind.starts_with(expected)),
+                "the log is missing {expected}: {kinds:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_with_manage_roles_cannot_escalate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let alice = ovvc_core::Identity::from_seed([83u8; 32]);
+        let bob = ovvc_core::Identity::from_seed([84u8; 32]);
+        let mut store = ovvc_client::Store::open(dir.path()).expect("store");
+        let created = store
+            .create_guild("escalation", &alice)
+            .expect("create guild");
+        let guild = created.guild.id;
+        store
+            .append_member_joined(guild, "bob", &bob)
+            .expect("bob joins")
+            .expect("a new member");
+        let everyone = ovvc_core::everyone_role_id(guild);
+
+        // The founder gives Bob a manager role at position 10. It holds
+        // MANAGE_ROLES but not BAN_MEMBERS, which is the bit Bob tries to mint.
+        let manager = store
+            .append_role_write(
+                guild,
+                ovvc_core::RoleWrite::Create {
+                    name: "Manager".to_string(),
+                    colour: 0,
+                    position: 10,
+                    permissions: ovvc_core::Permission::MANAGE_ROLES
+                        | ovvc_core::Permission::VIEW_CHANNEL
+                        | ovvc_core::Permission::SEND_MESSAGES,
+                },
+                &alice,
+            )
+            .expect("create manager role");
+        let manager_id = match &manager.body.kind {
+            EventKind::RoleCreated { role_id, .. } => *role_id,
+            other => panic!("expected RoleCreated, got {other:?}"),
+        };
+        store
+            .append_role_write(
+                guild,
+                ovvc_core::RoleWrite::Assign {
+                    role_id: manager_id,
+                    target: bob.author_id(),
+                },
+                &alice,
+            )
+            .expect("assign manager role");
+
+        let storage = ovvc_client::shared_storage(store);
+        let member_daemon = test_daemon_for(bob, storage.clone(), dir.path());
+
+        let refused = |error: ovvc_ipc::IpcError| {
+            assert_eq!(error.kind, ovvc_ipc::ErrorKind::InvalidInput);
+            assert!(
+                error.message.contains("permission denied: manage roles"),
+                "unexpected error: {}",
+                error.message
+            );
+        };
+
+        // Above Bob's rank.
+        refused(
+            member_daemon
+                .dispatch(Op::RoleWrite {
+                    guild_id: guild,
+                    write: ovvc_core::RoleWrite::Create {
+                        name: "Above".to_string(),
+                        colour: 0,
+                        position: 11,
+                        permissions: ovvc_core::Permission::VIEW_CHANNEL,
+                    },
+                })
+                .await
+                .expect_err("a role above the actor is refused"),
+        );
+
+        // A bit Bob does not hold.
+        refused(
+            member_daemon
+                .dispatch(Op::RoleWrite {
+                    guild_id: guild,
+                    write: ovvc_core::RoleWrite::Create {
+                        name: "Banner".to_string(),
+                        colour: 0,
+                        position: 9,
+                        permissions: ovvc_core::Permission::BAN_MEMBERS,
+                    },
+                })
+                .await
+                .expect_err("a bit the actor lacks is refused"),
+        );
+
+        // `@everyone` is founder-only.
+        refused(
+            member_daemon
+                .dispatch(Op::RoleWrite {
+                    guild_id: guild,
+                    write: ovvc_core::RoleWrite::Update {
+                        role_id: everyone,
+                        name: "@everyone".to_string(),
+                        colour: 0,
+                        position: 0,
+                        permissions: ovvc_core::DEFAULT_EVERYONE
+                            & !ovvc_core::Permission::SEND_MESSAGES,
+                    },
+                })
+                .await
+                .expect_err("a non-founder cannot edit @everyone"),
+        );
+
+        // A legitimate below-rank, subset write still succeeds.
+        assert!(matches!(
+            member_daemon
+                .dispatch(Op::RoleWrite {
+                    guild_id: guild,
+                    write: ovvc_core::RoleWrite::Create {
+                        name: "Helper".to_string(),
+                        colour: 0,
+                        position: 9,
+                        permissions: ovvc_core::Permission::VIEW_CHANNEL,
+                    },
+                })
+                .await
+                .expect("a below-rank subset role is allowed"),
+            Reply::Event(_)
+        ));
+
+        // The founder may edit `@everyone`.
+        assert!(matches!(
+            test_daemon_for(alice, storage, dir.path())
+                .dispatch(Op::RoleWrite {
+                    guild_id: guild,
+                    write: ovvc_core::RoleWrite::Update {
+                        role_id: everyone,
+                        name: "@everyone".to_string(),
+                        colour: 0,
+                        position: 0,
+                        permissions: ovvc_core::DEFAULT_EVERYONE
+                            & !ovvc_core::Permission::MANAGE_CHANNELS,
+                    },
+                })
+                .await
+                .expect("the founder edits @everyone"),
+            Reply::Event(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_non_member_role_write_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let alice = ovvc_core::Identity::from_seed([85u8; 32]);
+        let charlie = ovvc_core::Identity::from_seed([86u8; 32]);
+        let mut store = ovvc_client::Store::open(dir.path()).expect("store");
+        let created = store
+            .create_guild("membership", &alice)
+            .expect("create guild");
+        let guild = created.guild.id;
+        let storage = ovvc_client::shared_storage(store);
+
+        let founder_daemon = test_daemon_for(alice, storage.clone(), dir.path());
+        // Adoption makes the membership gate authoritative for this guild.
+        founder_daemon
+            .dispatch(Op::AdoptRoster { guild_id: guild })
+            .await
+            .expect("adopt roster");
+        let before = {
+            let guard = storage.lock().expect("store lock");
+            guard
+                .events_after(guild, ovvc_core::SyncCursor::start(), 1000, usize::MAX)
+                .expect("events")
+                .events
+                .len()
+        };
+
+        let stranger_daemon = test_daemon_for(charlie, storage.clone(), dir.path());
+        let error = stranger_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Create {
+                    name: "Takeover".to_string(),
+                    colour: 0,
+                    position: 1,
+                    permissions: 0,
+                },
+            })
+            .await
+            .expect_err("a non-member is refused");
+        assert_eq!(error.kind, ovvc_ipc::ErrorKind::InvalidInput);
+        assert!(
+            error.message.contains("author not on the roster"),
+            "unexpected error: {}",
+            error.message
+        );
+
+        let after = {
+            let guard = storage.lock().expect("store lock");
+            guard
+                .events_after(guild, ovvc_core::SyncCursor::start(), 1000, usize::MAX)
+                .expect("events")
+                .events
+                .len()
+        };
+        assert_eq!(before, after, "a refused write appends no event");
     }
 
     #[tokio::test]

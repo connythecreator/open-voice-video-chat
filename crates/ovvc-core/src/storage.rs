@@ -25,6 +25,7 @@ use crate::model::{
     AdmissionProof, AdmissionRecord, AuthorId, ChannelId, ChannelMeta, EventId, GuildId, GuildMeta,
     MemberInfo, PrevConflict, RosterAdoption, SearchHit, SignedEvent,
 };
+use crate::roles::RoleWrite;
 use crate::timeline::{TimelineEntry, timeline};
 
 /// A guild created together with its default `#general` channel.
@@ -661,6 +662,27 @@ pub trait Storage: Send {
         let _ = (guild_id, author, channel);
         Err(CoreError::Backend(
             "this storage backend cannot compute permissions".to_string(),
+        ))
+    }
+
+    /// Apply one role write as the local identity and return the signed event.
+    ///
+    /// The backend allocates the id for [`RoleWrite::Create`], validates the
+    /// definition structurally and appends the event through its ordinary
+    /// local write path, so the same authorization gate, rank rules,
+    /// `@everyone` restrictions and unknown-bit hygiene apply as for an
+    /// imported event. A refused write returns the gate's error and writes
+    /// nothing. Backends that cannot append role events refuse rather than
+    /// silently dropping the write.
+    fn append_role_write(
+        &mut self,
+        guild_id: GuildId,
+        write: RoleWrite,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        let _ = (guild_id, write, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support role writes".to_string(),
         ))
     }
 
