@@ -21,7 +21,7 @@ refused at the boundary instead of being misread.
 | Invite | 3, with versions 1 and 2 decodable | `INVITE_VERSION` |
 | Guild sync protocol | `/ovvc/3`, with `/ovvc/2` refused at the handshake | `PROTOCOL` |
 | Control plane | 11 | `CONTROL_VERSION` |
-| Local IPC | 11.1, flat counter 28 | `IPC_PROTOCOL`, `IPC_VERSION` |
+| Local IPC | 11.2, flat counter 29 | `IPC_PROTOCOL`, `IPC_VERSION` |
 | Guild policy | 2 | `POLICY_VERSION` |
 | Configuration file | 2 | `CONFIG_VERSION` |
 | Media packet | 1 | `MEDIA_VERSION` |
@@ -107,8 +107,9 @@ SignedEvent {
   exception, because the join is what admits the author; the founder is exempt
   because guild creation predates its own join. A guild with no marker is legacy:
   it imports and serves as before and logs one warning, and `Store::adopt_roster`
-  freezes the current roster. The warning names `ovvc guild adopt-roster <guild>`;
-  that CLI subcommand is not in this tree yet, so adoption is a library call.
+  freezes the current roster. The warning names `ovvc guild adopt-roster <guild>`,
+  which exists as IPC op `AdoptRoster` in protocol 11.2; after it runs,
+  admission is enforced for that guild.
 * **Log recovery.** Each record carries a trailing CRC32C. A torn tail is
   truncated to the last good record; an interior checksum failure is a hard
   `corrupt event log` error instead of a silent skip. A durable recovery cursor
@@ -341,7 +342,7 @@ another user on the same host cannot attach.
   After the handshake the limit is `MAX_ATTACHMENT_BYTES` plus 1 MiB, because
   `PutBlob` carries a whole attachment in one frame, so neither end needs a
   chunked upload protocol.
-* **Compatibility.** `IPC_PROTOCOL` is 11.1 and the flat `IPC_VERSION` counter
+* **Compatibility.** `IPC_PROTOCOL` is 11.2 and the flat `IPC_VERSION` counter
   is 28. Compatibility is decided on the major number alone, so an 11.x client
   and an 11.y daemon keep talking when only additive frames changed. A
   postcard-incompatible shape change bumps the major number. Version 10.0

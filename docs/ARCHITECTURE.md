@@ -131,9 +131,9 @@ envelope.
   carries an `AdmissionProof` from a version 3 invite: the proof must bind the
   guild, author and invite, name this guild's founder, and (for a single-use
   code) not already have admitted a different author. A guild with no marker
-  runs legacy mode: it keeps working, prints one warning, and `Store::adopt_roster`
-  freezes the current roster. The warning names `ovvc guild adopt-roster
-  <guild>`, but that CLI subcommand is not in this tree yet.
+  runs legacy mode: it keeps working, prints one warning, and
+  `ovvc guild adopt-roster <guild>` freezes the current roster as the founder
+  (IPC op `AdoptRoster`), after which admission is enforced.
 * **Storage layout.** The event segment logs are canonical: one append-only
   directory per commune under `guilds/<guild_hex>/events`, unchanged by
   sharding. The redb files are indexes and can be rebuilt from those logs;

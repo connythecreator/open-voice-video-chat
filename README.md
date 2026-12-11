@@ -99,9 +99,9 @@ controls. The policy view is read-only.
   events and policy-driven media keys are not in v0.1.
 * **Roster adoption.** A guild with no roster marker (`RosterAdopted` or an
   applied `MemberJoinedV2`) keeps working in legacy mode and logs a warning the
-  first time it imports or serves a request. `Store::adopt_roster` freezes the
-  current roster; the warning names `ovvc guild adopt-roster <guild>`, but that
-  CLI subcommand is not in this tree yet, so adoption is a library call for now.
+  first time it imports or serves a request. `ovvc guild adopt-roster <guild>`
+  freezes the current roster as the founder (IPC op `AdoptRoster`), after which
+  admission is enforced for that guild.
 * **Server-authoritative communes and history sharding.**
   The storage trait and the event model leave room for a server-authoritative
   mode, but it is not implemented. The local index is sharded by commune
