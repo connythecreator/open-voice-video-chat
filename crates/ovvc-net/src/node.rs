@@ -834,6 +834,7 @@ async fn run(
     };
     for (peer, addresses) in initial {
         state.wanted.insert(peer);
+        state.invite_peers.insert(peer);
         if let Some(error) = dial_peer_addrs(&mut swarm, &mut state, peer, addresses, false, true) {
             let _ = event_tx.send(NodeEvent::Error(error));
         }
@@ -1142,16 +1143,9 @@ async fn run(
                         if !proof_remains {
                             state.proven_connections.remove(&peer_id);
                         }
-                        // An admission proof is also per connection.
-                        match state.admitted_connections.get_mut(&peer_id) {
-                            Some(admitted) => {
-                                admitted.remove(&connection_id);
-                                if admitted.is_empty() {
-                                    state.admitted_connections.remove(&peer_id);
-                                }
-                            }
-                            None => {}
-                        }
+                        // Admission is peer-wide: the peer already proved this
+                        // identity for this guild on some connection. It is
+                        // cleared when the last connection closes.
                         if peer_id == local_peer {
                             continue;
                         }
@@ -1195,7 +1189,8 @@ async fn run(
                         // entry still present is stale.
                         state.connections.remove(&peer_id);
                         state.proven_connections.remove(&peer_id);
-                        state.admitted_connections.remove(&peer_id);
+                        state.admitted_peers.remove(&peer_id);
+                        state.admission_announced.remove(&peer_id);
                         state.peer_guilds.remove(&peer_id);
                         state.synced.remove(&peer_id);
                         state.sync_retry.remove(&peer_id);
@@ -1678,17 +1673,30 @@ struct NodeState {
     /// and an unproven one at the same time, and when the proven one closes
     /// the remaining connection must not inherit its guild.
     proven_connections: HashMap<PeerId, HashSet<ConnectionId>>,
-    /// Connections a valid Hello admission proof admitted to this guild.
+    /// Peers a valid Hello admission proof admitted to this guild.
     ///
-    /// Kept per connection like `proven_connections`: a joiner may deliver its
-    /// `MemberJoinedV2` before the roster knows it, and that one request must
-    /// be allowed without admitting every other connection of the same peer
-    /// that never presented the proof.
-    admitted_connections: HashMap<PeerId, HashSet<ConnectionId>>,
+    /// Admission belongs to the peer's identity, not to the connection that
+    /// carried the Hello. Request-response may send a later request over any
+    /// established connection to the peer, and two peers that dial each other
+    /// at the same time hold one connection in each direction. Keying this by
+    /// connection refused a joiner's first `Sync` when it arrived over the
+    /// other connection, so `guild join` waited out its whole timeout.
+    admitted_peers: HashSet<PeerId>,
     /// The proof this node presents in its outbound Hello, set only for the
     /// join that created its store. A member reconnecting sends none and is
     /// admitted from the roster.
     admission_proof: Option<AdmissionProof>,
+    /// Peers this node has sent its admission proof to, by a Hello whose
+    /// response came back. A mutual dial can leave the joiner only answering
+    /// the founder's Hello instead of sending its own; the response carries no
+    /// admission proof, so the joiner introduces itself once it has heard from
+    /// the founder. A lost request is not marked, so the retry can resend it.
+    admission_announced: HashSet<PeerId>,
+    /// Peers taken from the configured dial addresses, which are the invite's
+    /// own peer addresses. Only they may receive a follow-up Hello carrying
+    /// the admission proof, so a peer that merely names this guild in a Hello
+    /// cannot make this node hand it the invite.
+    invite_peers: HashSet<PeerId>,
     /// Whether this node has already printed the legacy-membership diagnostic.
     legacy_membership_logged: bool,
     /// Connections that must be closed after the refusal they carry has been
@@ -2458,13 +2466,19 @@ fn run_maintenance(
         .collect();
     for peer in due_hellos {
         state.hello_retry.remove(&peer);
-        if !swarm.is_connected(&peer)
-            || state.peer_guilds.contains_key(&peer)
-            || hello_in_flight(state, &peer)
-        {
+        if !swarm.is_connected(&peer) || hello_in_flight(state, &peer) {
             continue;
         }
-        if hello_connection_is_safe(state, &peer) {
+        // A peer that proved this guild over a Hello already knows the guild
+        // id and our listen addresses, so introducing ourselves over any
+        // remaining connection leaks nothing. This is what lets a joiner
+        // deliver its admission proof after a mutual dial closed the
+        // connection the proof was first sent on.
+        let proof_pending = proof_needs_announcing(state, &peer, guild_id);
+        if state.peer_guilds.contains_key(&peer) && !proof_pending {
+            continue;
+        }
+        if proof_pending || hello_connection_is_safe(state, &peer) {
             send_hello(swarm, state, guild_id, listen_addrs, &peer);
         } else {
             // Both directions are connected, or only an inbound connection
@@ -3025,19 +3039,18 @@ fn verify_hello_admission(
     Ok(author)
 }
 
-/// Refuse a request whose connection has not been admitted to this guild.
+/// Refuse a request from a peer that has not been admitted to this guild.
 ///
-/// Returns `None` when the connection's author is a current roster member or
-/// presented a valid Hello admission proof, and `Some(stable message)` when it
-/// did not. A guild with no roster marker is legacy: it is allowed through
-/// after printing the one-time diagnostic, because refusing would lock out an
-/// upgraded guild before the founder adopts a roster.
+/// Returns `None` when the peer's author is a current roster member or the
+/// peer presented a valid Hello admission proof, and `Some(stable message)`
+/// when it did not. A guild with no roster marker is legacy: it is allowed
+/// through after printing the one-time diagnostic, because refusing would lock
+/// out an upgraded guild before the founder adopts a roster.
 fn membership_gate(
     store: &SharedStorage,
     guild_id: GuildId,
     state: &mut NodeState,
     peer: &PeerId,
-    connection_id: ConnectionId,
 ) -> Option<String> {
     let Some(author) = author_for_peer(*peer) else {
         let message = format!(
@@ -3081,18 +3094,40 @@ fn membership_gate(
         }
         return None;
     }
-    if member
-        || state
-            .admitted_connections
-            .get(peer)
-            .is_some_and(|connections| connections.contains(&connection_id))
-    {
+    if peer_is_admitted(state, peer, member) {
         return None;
     }
     let message =
         format!("membership required: author {author} is not on the roster of commune {guild_id}");
     trace_net!("[{}] {peer} ({author}) refused: {message}", state.tag);
     Some(message)
+}
+
+/// Whether a request from `peer` may proceed in this guild.
+///
+/// A peer is admitted either because its author is on the roster, or because
+/// it presented a valid Hello admission proof. The proof is identity-bound, so
+/// it admits the peer on every connection, not only the one that carried the
+/// Hello: libp2p request-response may route the next request over any
+/// established connection, and two peers that dial each other at the same time
+/// hold one connection in each direction.
+fn peer_is_admitted(state: &NodeState, peer: &PeerId, roster_member: bool) -> bool {
+    roster_member || state.admitted_peers.contains(peer)
+}
+
+/// Whether this node must still send its admission proof to `peer`.
+///
+/// A join presents the proof in its own `Hello`. A mutual dial can leave the
+/// joiner only answering the founder's `Hello`, whose response has no proof
+/// field, and a `Hello` written to a connection the other side closed is never
+/// seen. So the proof stays pending until a `Hello` response from that peer
+/// comes back. Only the invite's own peers may receive it: a peer that merely
+/// names this guild in a `Hello` must not make this node hand it the invite.
+fn proof_needs_announcing(state: &NodeState, peer: &PeerId, guild_id: GuildId) -> bool {
+    state.admission_proof.is_some()
+        && state.invite_peers.contains(peer)
+        && !state.admission_announced.contains(peer)
+        && state.peer_guilds.get(peer) == Some(&guild_id)
 }
 
 /// Refuse a voice frame whose author lacks `required` on `channel`.
@@ -3184,11 +3219,7 @@ fn handle_request(
             if let Some(proof) = &admission {
                 match verify_hello_admission(store, guild_id, *peer, proof) {
                     Ok(_author) => {
-                        state
-                            .admitted_connections
-                            .entry(*peer)
-                            .or_default()
-                            .insert(connection_id);
+                        state.admitted_peers.insert(*peer);
                     }
                     Err(message) => {
                         // A bad proof is not a guild mismatch: the address may
@@ -3235,6 +3266,22 @@ fn handle_request(
                 let _ = swarm.behaviour_mut().kad.bootstrap();
             }
             state.announce_pending = true;
+            // A joiner that lost the mutual-dial tie-break only answers the
+            // founder's Hello. The response has no admission proof, so the
+            // founder would see this peer as an unadmitted stranger and refuse
+            // its `Sync` until the join timed out. Introduce ourselves over
+            // the connection the founder dialled; it already named this guild,
+            // so this leaks nothing new.
+            if proof_needs_announcing(state, peer, guild_id) {
+                if !hello_in_flight(state, peer) {
+                    send_hello(swarm, state, guild_id, listen_addrs, peer);
+                } else {
+                    // A Hello is already on the wire. Wait for its response;
+                    // if the connection that carried it closes instead, the
+                    // retry below resends over whatever remains.
+                    schedule_hello_retry(state, *peer, Instant::now());
+                }
+            }
             if !sync_in_flight(state, peer) {
                 start_sync(swarm, state, guild_id, peer, SyncCursor::start(), 0);
             }
@@ -3254,7 +3301,7 @@ fn handle_request(
             if requested_guild != guild_id {
                 return (WireResponse::GuildMismatch, false);
             }
-            if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
+            if let Some(message) = membership_gate(store, guild_id, state, peer) {
                 return (WireResponse::Error { message }, false);
             }
             // `VIEW_CHANNEL` is presentation-only in v1 (recorded decision Q1,
@@ -3287,7 +3334,7 @@ fn handle_request(
             if frame.guild_id != guild_id {
                 return (WireResponse::GuildMismatch, false);
             }
-            if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
+            if let Some(message) = membership_gate(store, guild_id, state, peer) {
                 return (WireResponse::Error { message }, false);
             }
             let now = now_ms();
@@ -3330,7 +3377,7 @@ fn handle_request(
                     false,
                 );
             }
-            if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
+            if let Some(message) = membership_gate(store, guild_id, state, peer) {
                 return (WireResponse::Error { message }, false);
             }
             // `Blob` stays at the membership half. Blobs are keyed only by
@@ -3435,7 +3482,7 @@ fn handle_request(
                     false,
                 );
             }
-            if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
+            if let Some(message) = membership_gate(store, guild_id, state, peer) {
                 return (WireResponse::Error { message }, false);
             }
             // The packet is not signed at this layer, but the call it claims
@@ -3474,7 +3521,7 @@ fn handle_request(
             if event.body.guild_id != guild_id {
                 return (WireResponse::GuildMismatch, false);
             }
-            if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
+            if let Some(message) = membership_gate(store, guild_id, state, peer) {
                 return (WireResponse::Error { message }, false);
             }
             // `Deliver` gains the role half inside `validate_import`, where
@@ -3562,6 +3609,14 @@ fn handle_response(
                 .entry(peer)
                 .or_default()
                 .insert(connection_id);
+            // The responder processed our Hello, and every Hello this node
+            // sends carries its admission proof when it has one. Mark the
+            // proof as delivered only now, not when the request is written: a
+            // request lost to a closed connection was never seen by the peer,
+            // and that peer would keep refusing our `Sync`.
+            if state.admission_proof.is_some() {
+                state.admission_announced.insert(peer);
+            }
             state.rejected.remove(&peer);
             state.mismatch_retry.remove(&peer);
             state.wanted.insert(peer);
@@ -4078,7 +4133,8 @@ fn parse_addrs(values: &[String]) -> Vec<Multiaddr> {
 fn reject_peer(state: &mut NodeState, peer: PeerId) {
     state.peer_guilds.remove(&peer);
     state.proven_connections.remove(&peer);
-    state.admitted_connections.remove(&peer);
+    state.admitted_peers.remove(&peer);
+    state.admission_announced.remove(&peer);
     state.mismatch_retry.remove(&peer);
     let until = Instant::now() + HELLO_FAILURE_COOLDOWN;
     state.rejected.insert(peer, until);
@@ -5565,6 +5621,73 @@ mod address_tests {
         assert!(!benign_dial_error(&DialError::LocalPeerId {
             address: "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
         }));
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use ovvc_core::Invite;
+
+    #[test]
+    fn a_hello_proof_admits_a_peer_on_every_connection() {
+        let peer = PeerId::random();
+        let mut state = NodeState::default();
+        assert!(!peer_is_admitted(&state, &peer, false));
+
+        // A Hello carrying a valid proof records the peer once. The connection
+        // that carried it is deliberately not part of the decision: a mutual
+        // dial leaves one connection in each direction, and request-response
+        // may send the following `Sync` over either one.
+        state.admitted_peers.insert(peer);
+        assert!(peer_is_admitted(&state, &peer, false));
+
+        // A roster member never needs the proof, and an unrelated peer gains
+        // nothing from another peer's admission.
+        let member = PeerId::random();
+        assert!(peer_is_admitted(&state, &member, true));
+        let stranger = PeerId::random();
+        assert!(!peer_is_admitted(&state, &stranger, false));
+
+        // The last connection closing clears the peer's admission.
+        state.admitted_peers.remove(&peer);
+        assert!(!peer_is_admitted(&state, &peer, false));
+    }
+
+    #[test]
+    fn a_join_keeps_its_proof_pending_until_a_hello_response() {
+        let guild_id = GuildId([7u8; 32]);
+        let founder = Identity::from_seed([9u8; 32]);
+        let invite = Invite::new(
+            guild_id,
+            "join flake".to_string(),
+            &founder,
+            Vec::new(),
+            None,
+        )
+        .expect("mint admission invite");
+        let invite_peer = PeerId::random();
+        let other_peer = PeerId::random();
+        let mut state = NodeState {
+            admission_proof: Some(AdmissionProof::new(invite)),
+            ..NodeState::default()
+        };
+        state.invite_peers.insert(invite_peer);
+        state.peer_guilds.insert(invite_peer, guild_id);
+        state.peer_guilds.insert(other_peer, guild_id);
+
+        // The proof is pending for the peer in the invite until a Hello
+        // response proves the peer saw it. It is never offered to another peer
+        // that merely proved it knows this guild.
+        assert!(proof_needs_announcing(&state, &invite_peer, guild_id));
+        assert!(!proof_needs_announcing(&state, &other_peer, guild_id));
+        state.admission_announced.insert(invite_peer);
+        assert!(!proof_needs_announcing(&state, &invite_peer, guild_id));
+
+        // A peer that has not proved this guild is not a Hello target yet.
+        let unproven = PeerId::random();
+        state.invite_peers.insert(unproven);
+        assert!(!proof_needs_announcing(&state, &unproven, guild_id));
     }
 }
 
