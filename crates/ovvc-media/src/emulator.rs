@@ -143,6 +143,17 @@ impl CourierLink {
         self.arrived.len()
     }
 
+    /// The earliest instant at which a queued send or a due arrival can
+    /// happen, so a caller can jump its clock instead of polling in a loop.
+    /// `None` means the link holds nothing.
+    pub fn next_instant_ms(&self) -> Option<u64> {
+        self.scheduled
+            .iter()
+            .map(|scheduled| scheduled.at_ms)
+            .chain(self.arrived.iter().map(|arrived| arrived.at_ms))
+            .min()
+    }
+
     /// Queue one fragment. Returns the instant it is scheduled to leave.
     pub fn submit(&mut self, fragment: CourierFragment, now_ms: u64) -> Result<u64, CourierError> {
         let at_ms = self.pacer.schedule(now_ms, fragment.len())?;

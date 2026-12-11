@@ -1,6 +1,12 @@
 pub use libp2p::{Multiaddr, PeerId};
 
+pub use courier::{
+    Courier, CourierBatch, CourierBridge, CourierConfig, CourierDelivery, CourierExpiry,
+    CourierPoll, CourierWireError, EmulatedCourier, Impairment, MAX_BATCH_EVENTS,
+};
+
 pub mod announce;
+pub mod courier;
 pub mod firewall;
 pub mod frame;
 pub mod wire_budget;
