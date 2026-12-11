@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::attachment::{Attachment, AttachmentId};
 use crate::error::{CoreError, Result};
+use crate::invite::Invite;
 
 pub const EVENT_VERSION: u8 = 2;
 /// Events written before the tagged-kind envelope existed. They remain
@@ -22,6 +23,15 @@ pub const LEGACY_EVENT_VERSION: u8 = 1;
 /// compatibility rule every newer kind follows. A later release claims this
 /// tag for a real variant; until then the tag number belongs to no other kind.
 pub const ROSTER_ADOPTED_KIND_TAG: u32 = 20;
+
+/// Reserved version-2 kind tag for `MemberJoinedV2`.
+///
+/// Tags 0-19 are the pre-admission set and 20 is the `RosterAdopted` marker.
+/// The roles/permissions spec claims 20-31 for its own block; admission takes
+/// 32 so the two lanes never have to renumber a shipped tag. A peer that
+/// predates this kind stores it as [`EventKind::Unknown`] and forwards it
+/// untouched, which is the compatibility rule every newer kind follows.
+pub const MEMBER_JOINED_V2_KIND_TAG: u32 = 32;
 
 /// Whether this binary can decode and verify events of `version`.
 ///
@@ -345,6 +355,96 @@ pub enum EventKind {
         peer: AuthorId,
         dm: GuildId,
     },
+    /// A join that carries the signed invite it redeemed.
+    ///
+    /// This is the proof-backed admission event. It reuses `MemberJoined`'s
+    /// roster semantics, but the admission is durable: a peer that was offline
+    /// at join time can verify the invite signature later. Peers that predate
+    /// the kind see [`EventKind::Unknown`] and keep the bytes; they simply do
+    /// not apply the roster row.
+    ///
+    /// The proof binds the code to this guild and, when the invite names one,
+    /// to this author. Whether the invite's host was a member of the guild at
+    /// this position is an import *policy* check and is deliberately not part
+    /// of this structural type.
+    MemberJoinedV2 {
+        display_name: String,
+        admission: AdmissionProof,
+    },
+}
+
+/// Evidence that a [`EventKind::MemberJoinedV2`] redeemed a signed invite.
+///
+/// The proof is the invite itself: the host signature over the body is the
+/// whole cryptographic statement, so verification is the existing invite
+/// check plus the binding checks, with no new key type or dependency. The
+/// invite id lives inside the body, so a single-use or replay cache keyed by
+/// `(guild_id, invite_id)` can be rebuilt from the log.
+///
+/// This type does not consult the guild roster. "The host was a member at the
+/// admission position" is the admission stage's rule, not a property of the
+/// signed code, and keeping it out of here lets a log be read and verified
+/// without the roster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionProof {
+    pub invite: Invite,
+}
+
+impl AdmissionProof {
+    pub fn new(invite: Invite) -> Self {
+        Self { invite }
+    }
+
+    /// The invite id the proof names, or `None` for a pre-version-3 body.
+    pub fn invite_id(&self) -> Option<[u8; crate::invite::INVITE_ID_BYTES]> {
+        (self.invite.body.version == crate::invite::INVITE_VERSION)
+            .then_some(self.invite.body.invite_id)
+    }
+
+    pub fn single_use(&self) -> bool {
+        self.invite.body.single_use
+    }
+
+    pub fn invitee(&self) -> Option<AuthorId> {
+        self.invite.body.invitee
+    }
+
+    /// Check that the code authorises `author` to join `guild_id`, as of the
+    /// event timestamp `at`.
+    ///
+    /// This is the structural proof check: version, host signature, founder
+    /// binding, guild equality, invitee equality and expiry against `at`. It
+    /// intentionally does not check the roster, the invite's consumption or
+    /// the seen set.
+    pub fn verify_for(&self, guild_id: GuildId, author: AuthorId, at: u64) -> Result<()> {
+        self.invite.verify_signed()?;
+        let body = &self.invite.body;
+        if body.version != crate::invite::INVITE_VERSION {
+            return Err(CoreError::InvalidInput(format!(
+                "admission proof requires an invite version {}, got {}",
+                crate::invite::INVITE_VERSION,
+                body.version
+            )));
+        }
+        if body.guild_id != guild_id {
+            return Err(CoreError::InvalidInput(
+                "admission proof names another commune".to_string(),
+            ));
+        }
+        if let Some(invitee) = body.invitee
+            && invitee != author
+        {
+            return Err(CoreError::InvalidInput(
+                "admission proof was minted for another author".to_string(),
+            ));
+        }
+        if let Some(expires_at) = body.expires_at
+            && at >= expires_at
+        {
+            return Err(CoreError::InvalidInput("invite has expired".to_string()));
+        }
+        Ok(())
+    }
 }
 
 /// What a channel is for.
@@ -812,6 +912,10 @@ event_kind_table! {
         links: Vec<String>,
         avatar: AttachmentId
     } = 19,
+    MemberJoinedV2 {
+        display_name: String,
+        admission: AdmissionProof
+    } = 32,
 }
 
 impl EventBody {
@@ -937,6 +1041,25 @@ pub struct RosterAdoption {
     pub members: Vec<AuthorId>,
     pub lamport: u64,
     pub event_id: EventId,
+}
+
+/// One admission recorded in a guild's log by a [`EventKind::MemberJoinedV2`].
+///
+/// This is the read-back view a single-use or replay cache is built from: it
+/// names the redeeming author and the invite id, so a store can answer "has
+/// this `(guild_id, invite_id)` already been used, and by whom" without a new
+/// table. It records what the event says, not whether the admission is
+/// authorised; that decision belongs to the import rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionRecord {
+    pub guild_id: GuildId,
+    pub author: AuthorId,
+    pub invite_id: [u8; crate::invite::INVITE_ID_BYTES],
+    pub single_use: bool,
+    pub invitee: Option<AuthorId>,
+    pub event_id: EventId,
+    pub lamport: u64,
+    pub timestamp: u64,
 }
 
 /// A member's profile resolved against their guild roster and event log.

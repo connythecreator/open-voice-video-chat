@@ -22,8 +22,8 @@ use crate::attachment::{Attachment, AttachmentId};
 use crate::error::{CoreError, Result};
 use crate::identity::Identity;
 use crate::model::{
-    AuthorId, ChannelId, ChannelMeta, EventId, GuildId, GuildMeta, MemberInfo, PrevConflict,
-    RosterAdoption, SearchHit, SignedEvent,
+    AdmissionProof, AdmissionRecord, AuthorId, ChannelId, ChannelMeta, EventId, GuildId, GuildMeta,
+    MemberInfo, PrevConflict, RosterAdoption, SearchHit, SignedEvent,
 };
 use crate::timeline::{TimelineEntry, timeline};
 
@@ -650,6 +650,40 @@ pub trait Storage: Send {
         Err(CoreError::InvalidInput(
             "this storage backend does not support event-backed membership".to_string(),
         ))
+    }
+
+    /// Append a signed `MemberJoinedV2` carrying an admission proof.
+    ///
+    /// This is the proof-backed join path. Returns the new event, or `None`
+    /// when the identity is already a member. The backend must check the proof
+    /// binds the guild and the author before signing; the roster admission
+    /// rule is a separate import policy.
+    fn append_member_joined_v2(
+        &mut self,
+        guild_id: GuildId,
+        display_name: &str,
+        admission: AdmissionProof,
+        identity: &Identity,
+    ) -> Result<Option<SignedEvent>> {
+        let _ = (guild_id, display_name, admission, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support admission proofs".to_string(),
+        ))
+    }
+
+    /// The admission a guild log recorded for `invite_id`, if any.
+    ///
+    /// A single-use or replay cache is `(guild_id, invite_id)` keyed, and it
+    /// can be rebuilt from the log, so this is a read over `MemberJoinedV2`
+    /// events rather than a new table. Backends that do not model admissions
+    /// return `None`.
+    fn admission_for_invite(
+        &self,
+        guild_id: GuildId,
+        invite_id: [u8; crate::invite::INVITE_ID_BYTES],
+    ) -> Result<Option<AdmissionRecord>> {
+        let _ = (guild_id, invite_id);
+        Ok(None)
     }
 
     /// Publish `identity`'s profile in a guild.

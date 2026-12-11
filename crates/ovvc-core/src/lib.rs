@@ -20,19 +20,19 @@ pub use attachment::{
 pub use diagnostic::{Diagnostic, ErrorClass};
 pub use error::{CoreError, Result};
 pub use identity::Identity;
-pub use invite::{Invite, InviteBody};
+pub use invite::{INVITE_ID_BYTES, INVITE_VERSION, Invite, InviteBody, InviteId};
 pub use media::{
     CallId, MAX_MEDIA_PACKET_BYTES, MAX_MEDIA_PLAINTEXT_BYTES, MAX_VIDEO_FRAME_BYTES,
     MEDIA_WIRE_OVERHEAD_BYTES,
 };
 pub use mentions::{has_mention_syntax, parse_mentions};
 pub use model::{
-    AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView, DirectConversation,
-    EVENT_VERSION, EventBody, EventId, EventKind, GuildId, GuildMeta, MAX_EMOJI_BYTES,
-    MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
-    MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, PrevConflict, ROSTER_ADOPTED_KIND_TAG,
-    RosterAdoption, SearchHit, SignedEvent, decode_canonical, direct_guild_id, now_unix,
-    supported_event_version,
+    AdmissionProof, AdmissionRecord, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
+    ChannelView, DirectConversation, EVENT_VERSION, EventBody, EventId, EventKind, GuildId,
+    GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
+    MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MEMBER_JOINED_V2_KIND_TAG, MemberInfo,
+    MemberProfile, PrevConflict, ROSTER_ADOPTED_KIND_TAG, RosterAdoption, SearchHit, SignedEvent,
+    decode_canonical, direct_guild_id, now_unix, supported_event_version,
 };
 pub use policy::{
     CallScope, ClientPolicyFloor, Discovery, GuildPolicy, GuildTopology, HardwareKeys, HubMode,

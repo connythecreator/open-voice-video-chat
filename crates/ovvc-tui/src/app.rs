@@ -3057,6 +3057,7 @@ impl App {
                         }
                     }
                     EventKind::MemberJoined { .. }
+                    | EventKind::MemberJoinedV2 { .. }
                     | EventKind::MemberRenamed { .. }
                     | EventKind::MemberLeft => {
                         self.members_dirty = true;
