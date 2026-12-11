@@ -21,7 +21,7 @@ refused at the boundary instead of being misread.
 | Invite | 3, with versions 1 and 2 decodable | `INVITE_VERSION` |
 | Guild sync protocol | `/ovvc/3`, with `/ovvc/2` refused at the handshake | `PROTOCOL` |
 | Control plane | 11 | `CONTROL_VERSION` |
-| Local IPC | 11.5, flat counter 32 | `IPC_PROTOCOL`, `IPC_VERSION` |
+| Local IPC | 11.6, flat counter 33 | `IPC_PROTOCOL`, `IPC_VERSION` |
 | Guild policy | 2 | `POLICY_VERSION` |
 | Configuration file | 2 | `CONFIG_VERSION` |
 | Media packet | 1 | `MEDIA_VERSION` |
@@ -70,8 +70,9 @@ SignedEvent {
   `MemberJoined`, `MemberJoinedV2` (the proof-backed admission join),
   `MemberRenamed`, `MemberLeft`, `Message` and its later versions,
   `MessageEdited`, `MessageDeleted`, `ReactionAdded`,
-  `ReactionRemoved`, `ReadUpTo`, `MemberProfileUpdated`, `DirectMessageOpened`
-  and an `Unknown` carrier for a newer tag.
+  `ReactionRemoved`, `ReadUpTo`, `MemberProfileUpdated`, `DirectMessageOpened`,
+  the moderation kinds `MemberKicked`, `MemberBanned`, `MemberTimedOut` and
+  `MessagePurged`, and an `Unknown` carrier for a newer tag.
 * **Causality.** `seq` is the author's sequence number and `prev` is the
   previous event id from that author. `lamport` is the guild-wide logical
   clock, advanced on import to at least the highest value seen plus one.
@@ -118,6 +119,14 @@ SignedEvent {
 * **Edits and deletes.** An edit or delete names its target event and must
   match the target author and channel. A delete is a tombstone, not a rewrite
   of history.
+* **Moderation effects.** A kick tombstones the target's roster row; a ban does
+  the same and records a `BANS` row that refuses later joins and content until
+  its absolute `until` (or forever when `until` is `None`); a timeout leaves the
+  roster alone and refuses only new content until its deadline, so reading
+  still works; a purge folds the named message to a visible tombstone and hides
+  it from search. These refusals are peer-local and wall-clock based (a ban or
+  timeout is advisory on a partitioned peer), and an expired row stops applying
+  without a second event.
 * **Message caps.** A message body is at most 16 KiB, a name is at most 100
   bytes, and a message may mention at most 50 members. A display name or body
   that contains control characters or bidi overrides is rejected.
@@ -342,8 +351,8 @@ another user on the same host cannot attach.
   After the handshake the limit is `MAX_ATTACHMENT_BYTES` plus 1 MiB, because
   `PutBlob` carries a whole attachment in one frame, so neither end needs a
   chunked upload protocol.
-* **Compatibility.** `IPC_PROTOCOL` is 11.5 and the flat `IPC_VERSION` counter
-  is 32. Compatibility is decided on the major number alone, so an 11.x client
+* **Compatibility.** `IPC_PROTOCOL` is 11.6 and the flat `IPC_VERSION` counter
+  is 33. Compatibility is decided on the major number alone, so an 11.x client
   and an 11.y daemon keep talking when only additive frames changed. A
   postcard-incompatible shape change bumps the major number. Version 10.0
   added the adaptive voice-profile fields to `VoiceAudioStats`; version 11.0
@@ -355,11 +364,16 @@ another user on the same host cannot attach.
   11.5 appends `Op::RoleWrite`, which carries one role create/update/delete,
   assignment/revoke or channel-override write behind the daemon-only
   `role-write` capability. It reuses `Reply::Event` and answers `Reply::Unit`
-  for an override clear, so no existing discriminant moves.
+  for an override clear, so no existing discriminant moves. Version 11.6
+  appends `Op::Moderation`, which carries one kick/ban/timeout/purge action and
+  answers `Reply::Event`, and `Op::ModerationState`, which answers the caller's
+  own `Reply::ModerationState`. Both sit behind the daemon-only `moderation`
+  capability.
 * **Capabilities.** The registry is closed and both ends only advertise known
   names. The daemon advertises `voice`, `voice-audio`, `control`, `presence`,
   `typing`, `dm`, `attachments`, `notifications`, `policy`, `capabilities`,
-  `pq-hybrid`, `threads` and `role-write`. A frontend also advertises `theme`. An unknown client capability
+  `pq-hybrid`, `threads`, `role-write` and `moderation`. A frontend also
+  advertises `theme`. An unknown client capability
   is rejected so a new client cannot assume an old daemon understands it.
 * **Runtime report.** `Op::Capabilities` returns what this build actually
   compiled and selected: audio backends, the selected backend, implemented

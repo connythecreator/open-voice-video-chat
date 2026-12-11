@@ -41,10 +41,11 @@ pub use policy::{
     PaddingPolicy, PluginPolicy, RetentionPolicy, StoragePolicy, TimestampPolicy, TransportPolicy,
 };
 pub use roles::{
-    AuthorizeFacts, DEFAULT_EVERYONE, MAX_REASON_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_POSITION,
-    MAX_ROLES_PER_GUILD, MAX_TIMEOUT_SECS, ModerationTarget, Permission, PermissionDenied, Rank,
-    Role, RoleOverride, RoleWrite, authorize, can_manage_definition, can_manage_role, can_moderate,
-    denied, effective_permissions, everyone_role_id, highest_rank, roles_of,
+    AuthorizeFacts, BanStatus, DEFAULT_EVERYONE, MAX_REASON_BYTES, MAX_ROLE_NAME_BYTES,
+    MAX_ROLE_POSITION, MAX_ROLES_PER_GUILD, MAX_TIMEOUT_SECS, ModerationAction, ModerationState,
+    ModerationTarget, Permission, PermissionDenied, Rank, Role, RoleOverride, RoleWrite,
+    TimeoutStatus, authorize, can_manage_definition, can_manage_role, can_moderate, denied,
+    effective_permissions, everyone_role_id, highest_rank, roles_of,
 };
 pub use settings::{NotificationSettings, QuietHours};
 pub use storage::{

@@ -25,13 +25,15 @@ use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
     ChannelView, CoreError, DirectConversation, EventId, EventPage, GuildId, GuildMeta, Invite,
-    MemberInfo, MemberProfile, QuietHours, RoleWrite, SignedEvent, SyncCursor, ThreadView,
+    MemberInfo, MemberProfile, ModerationAction, ModerationState, QuietHours, RoleWrite,
+    SignedEvent, SyncCursor, ThreadView,
 };
 use ovvc_ipc::{
     CAP_AUDIO_DEVICES, CAP_CAPABILITIES, CAP_CHANNEL_EVENTS_AFTER, CAP_EVENTS_AFTER,
-    CAP_PERMISSIONS, CAP_READ_CURSOR, CAP_ROLE_WRITE, DaemonCapabilities, DaemonClient,
-    DaemonEvent, DaemonStatusDto, Endpoint, ErrorKind, IPC_PROTOCOL, NotificationReason,
-    NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats, endpoint_ready, protocol_major,
+    CAP_MODERATION, CAP_PERMISSIONS, CAP_READ_CURSOR, CAP_ROLE_WRITE, DaemonCapabilities,
+    DaemonClient, DaemonEvent, DaemonStatusDto, Endpoint, ErrorKind, IPC_PROTOCOL,
+    NotificationReason, NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats,
+    endpoint_ready, protocol_major,
 };
 #[cfg(unix)]
 use ovvc_ipc::{default_socket_path, read_daemon_info};
@@ -1399,6 +1401,42 @@ impl RemoteClient {
         match self.call(Op::RoleWrite { guild_id, write })? {
             Reply::Event(event) => Ok(Some(event)),
             Reply::Unit => Ok(None),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Apply one durable moderation action on the daemon.
+    ///
+    /// The signed event the daemon wrote is returned. A daemon that predates
+    /// the moderation op is refused before any request is sent.
+    pub fn moderation(
+        &self,
+        guild_id: GuildId,
+        action: ModerationAction,
+    ) -> ClientResult<SignedEvent> {
+        if !self.supports(CAP_MODERATION) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the moderation capability"
+            )));
+        }
+        match self.call(Op::Moderation { guild_id, action })? {
+            Reply::Event(event) => Ok(event),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The local author's own active ban/timeout state on the daemon.
+    ///
+    /// An expired action is filtered out. A daemon that predates the
+    /// moderation read model refuses before any request is sent.
+    pub fn moderation_state(&self, guild_id: GuildId) -> ClientResult<ModerationState> {
+        if !self.supports(CAP_MODERATION) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the moderation capability"
+            )));
+        }
+        match self.call(Op::ModerationState { guild_id })? {
+            Reply::ModerationState(state) => Ok(state),
             other => Err(unexpected(other)),
         }
     }

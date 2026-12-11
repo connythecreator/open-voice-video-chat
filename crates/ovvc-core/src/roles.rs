@@ -50,7 +50,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::model::{AuthorId, ChannelId, EventKind, GuildId, RoleId};
+use crate::model::{AuthorId, ChannelId, EventId, EventKind, GuildId, RoleId};
 
 /// The frozen permission bit set (§4.1).
 ///
@@ -236,6 +236,78 @@ pub enum RoleWrite {
         role_id: RoleId,
         target_channel: ChannelId,
     },
+}
+
+/// One durable moderation write requested of a daemon (§3.4, stage 5).
+///
+/// A frontend sends this over IPC; the daemon maps every variant to the signed
+/// event the log carries, signs it as the local identity and appends it through
+/// the same local gate an imported event passes. A refused action returns the
+/// gate's error and writes nothing.
+///
+/// `until` is an absolute Unix timestamp. `Ban` may omit it for an indefinite
+/// ban; `Timeout` always carries one and is capped by [`MAX_TIMEOUT_SECS`].
+/// `Purge` names the message event, not its author.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ModerationAction {
+    /// Remove `target` from the roster and return the signed `MemberKicked`.
+    Kick { target: AuthorId, reason: String },
+    /// Remove `target` from the roster, record a ban and return
+    /// `MemberBanned`.
+    Ban {
+        target: AuthorId,
+        until: Option<u64>,
+        reason: String,
+    },
+    /// Record a timeout without touching the roster and return
+    /// `MemberTimedOut`.
+    Timeout {
+        target: AuthorId,
+        until: u64,
+        reason: String,
+    },
+    /// Hide the message named by `target` for everyone and return
+    /// `MessagePurged`.
+    Purge { target: EventId, reason: String },
+}
+
+/// One active ban as the read model reports it.
+///
+/// `until: None` is an indefinite ban. An expired row is not returned at all:
+/// the read model answers the question "is this in force now", not "was it
+/// ever recorded".
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BanStatus {
+    pub until: Option<u64>,
+    pub reason: String,
+}
+
+/// One active timeout as the read model reports it.
+///
+/// The timeout's deadline is always present and absolute; an expired row is
+/// filtered out by the backend.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimeoutStatus {
+    pub until: u64,
+    pub reason: String,
+}
+
+/// The caller's own moderation state (§2.9, stage 5 read model).
+///
+/// Both fields are `None` when the corresponding action is not in force, which
+/// includes an expired ban or timeout. The type deliberately carries no
+/// permission bits: being banned is a local refusal, not a role.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModerationState {
+    pub ban: Option<BanStatus>,
+    pub timeout: Option<TimeoutStatus>,
+}
+
+impl ModerationState {
+    /// Whether neither a ban nor a timeout is in force.
+    pub fn is_empty(&self) -> bool {
+        self.ban.is_none() && self.timeout.is_none()
+    }
 }
 
 /// Hierarchy rank: `(position, role_id bytes)`, higher wins (§2.6).

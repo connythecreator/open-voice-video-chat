@@ -25,7 +25,7 @@ use crate::model::{
     AdmissionProof, AdmissionRecord, AuthorId, ChannelId, ChannelMeta, EventId, GuildId, GuildMeta,
     MemberInfo, PrevConflict, RosterAdoption, SearchHit, SignedEvent,
 };
-use crate::roles::RoleWrite;
+use crate::roles::{ModerationAction, ModerationState, RoleWrite};
 use crate::timeline::{TimelineEntry, timeline};
 
 /// A guild created together with its default `#general` channel.
@@ -684,6 +684,38 @@ pub trait Storage: Send {
         Err(CoreError::InvalidInput(
             "this storage backend does not support role writes".to_string(),
         ))
+    }
+
+    /// Apply one moderation action as the local identity and return the signed
+    /// event.
+    ///
+    /// The backend appends the event through its ordinary local write path, so
+    /// the same authorization gate, rank rules and moderation state checks
+    /// apply as for an imported event. A refused action returns the gate's
+    /// error and writes nothing. Backends that cannot append moderation events
+    /// refuse rather than silently dropping the write.
+    fn append_moderation(
+        &mut self,
+        guild_id: GuildId,
+        action: ModerationAction,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        let _ = (guild_id, action, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support moderation writes".to_string(),
+        ))
+    }
+
+    /// The caller-visible moderation state of `author` in `guild`.
+    ///
+    /// Only actions in force are returned: an expired ban or timeout is
+    /// filtered out, so a frontend can render "banned until X" without also
+    /// re-implementing the expiry rule. Backends that do not model moderation
+    /// return [`ModerationState::default`] rather than pretending the author is
+    /// restricted.
+    fn moderation_state(&self, guild_id: GuildId, author: AuthorId) -> Result<ModerationState> {
+        let _ = (guild_id, author);
+        Ok(ModerationState::default())
     }
 
     /// Whether `author` was on the guild's roster at `position`.
