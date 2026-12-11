@@ -52,16 +52,17 @@ engineering, not new product surface:
   push-to-talk tier.
 * IPv6 ICE candidates, a cheaper per-peer stats path, and clearer recovery when
   a hub changes mid-call.
-* Hybrid Ed25519 plus ML-DSA signatures for identity, events and control
-  frames, and a per-message ratchet for media. The hybrid media KEM and its
-  explicit confirmation shipped with the v0.1 line.
+* Hybrid Ed25519 plus ML-DSA signatures for identity and control frames; event
+  signatures are already hybrid in v0.1. A per-message ratchet for media, whose
+  hybrid KEM and explicit confirmation shipped with the v0.1 line.
 
 ### Communes and policy
 
 * Signed policy events and actual enforcement of the guild policy, so the
   existing read model becomes a rule the daemon applies.
-* A clearer member and role model, with moderation actions that are themselves
-  signed events.
+* A clearer member and role model beyond the shipped roles surface, including
+  ban lifts and delegated administration. Signed kick/ban/timeout/purge events
+  and their enforcement already ship in v0.1.
 * Attachment retention and cleanup controls, and a cold-storage path behind the
   existing `Storage` trait.
 
@@ -98,6 +99,8 @@ engineering, not new product surface:
 * Telemetry.
 * A mobile or web frontend.
 * Full Windows and WSL parity.
-* Plugin loading in the daemon. The signed-manifest, sandbox and host runtime
-  library exists (`ovvc-plugin`), but it is not wired into the daemon.
+* Plugin control or a directory browser in the frontends. The signed-manifest,
+  sandbox and host runtime library exists (`ovvc-plugin`), and the daemon loads
+  configured `[plugins]` directories for its slash-command and notification
+  hooks.
 * Relay-only mode or hiding your IP.
