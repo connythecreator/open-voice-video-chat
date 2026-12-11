@@ -562,6 +562,29 @@ pub trait Storage: Send {
         Ok(false)
     }
 
+    /// The effective permission bits `author` holds in `channel`, or the
+    /// guild-level bits when `channel` is `None`.
+    ///
+    /// This is the read side of the shared role gate: the transport asks it
+    /// for `VOICE_CONNECT` and `VOICE_SPEAK` on `Control` and `Media`, which
+    /// have no event to authorize. The answer is evaluated at the head,
+    /// because those requests have no log position.
+    ///
+    /// The founder and an administrator answer `u64::MAX`, so a caller must
+    /// test `bits & BIT != 0` rather than compare against a mask. A backend
+    /// that cannot compute permissions refuses rather than guessing.
+    fn permissions_at(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        channel: Option<ChannelId>,
+    ) -> Result<u64> {
+        let _ = (guild_id, author, channel);
+        Err(CoreError::Backend(
+            "this storage backend cannot compute permissions".to_string(),
+        ))
+    }
+
     /// Whether `author` was on the guild's roster at `position`.
     ///
     /// `position` names an event in the guild's `(lamport, event_id)` order and

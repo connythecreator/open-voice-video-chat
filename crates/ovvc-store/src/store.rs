@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,8 +25,9 @@ use ovvc_core::model::{
     supported_event_version,
 };
 use ovvc_core::roles::{
-    MAX_REASON_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_POSITION, MAX_ROLES_PER_GUILD,
-    MAX_TIMEOUT_SECS, Permission, Role, RoleOverride, everyone_role_id,
+    AuthorizeFacts, DEFAULT_EVERYONE, MAX_REASON_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_POSITION,
+    MAX_ROLES_PER_GUILD, MAX_TIMEOUT_SECS, ModerationTarget, Permission, Role, RoleOverride,
+    authorize, effective_permissions, everyone_role_id, highest_rank, roles_of,
 };
 use ovvc_core::timeline::{TimelineEntry, timeline};
 use ovvc_core::{CreatedGuild, EventPage, Storage, SyncCursor};
@@ -362,6 +363,17 @@ impl Default for ChannelLayout {
             parent: None,
         }
     }
+}
+
+/// Where a role question is answered (§5.1).
+///
+/// The import gate evaluates rights at the event's position; the local write
+/// gate evaluates them at the head, because the event it is about to sign has
+/// no position yet.
+#[derive(Clone, Copy)]
+enum RoleLookup {
+    Head,
+    At(SyncCursor),
 }
 
 pub struct Store {
@@ -1118,6 +1130,19 @@ impl Store {
     /// bound, inject events into another guild, poison the guild clock, or
     /// reference a channel that does not exist.
     fn validate_import(&self, event: &SignedEvent) -> Result<()> {
+        self.validate_import_mode(event, true)
+    }
+
+    /// `validate_import` with the role gate optionally disabled.
+    ///
+    /// Recovery replays events that this store already accepted once, in log
+    /// append order. That order is not the `(lamport, event_id)` order the
+    /// role gate reasons about, and a shard loss rebuilds the role tables from
+    /// the same replay, so re-deriving rights here would drop valid history.
+    /// The structural and membership checks still run; only authorization is
+    /// skipped, matching the existing rule that a record already on disk must
+    /// not make the store impossible to open.
+    fn validate_import_mode(&self, event: &SignedEvent, enforce_roles: bool) -> Result<()> {
         let body = &event.body;
 
         if !supported_event_version(body.version) {
@@ -1220,6 +1245,18 @@ impl Store {
                 ))
                 .into());
             }
+        }
+
+        // Role rights come after membership (§5.3): a refusal must never tell
+        // a non-member that a role exists. Rights are evaluated at this
+        // event's position, not at the head, so a later revoke does not
+        // retroactively refuse an earlier event (F9).
+        if enforce_roles && let Some(guild) = guild.as_ref() {
+            let position = SyncCursor {
+                lamport: body.lamport,
+                event_id: Some(event_id),
+            };
+            self.authorize_body(body, RoleLookup::At(position), guild.founder)?;
         }
 
         match &body.kind {
@@ -1646,6 +1683,7 @@ impl Store {
                     name,
                     *position,
                     *permissions,
+                    false,
                 )?;
                 // The cap is checked at the head. Structural validation cannot
                 // answer "how many roles existed at this event's position"
@@ -1678,6 +1716,11 @@ impl Store {
                     name,
                     *position,
                     *permissions,
+                    // `@everyone` is derived and has no creation event, but a
+                    // `RoleUpdated` for it is how a guild removes a default
+                    // bit (§3.4's structural rule lists `RoleCreated`, not
+                    // `RoleUpdated`, among the @everyone refusals).
+                    true,
                 )?;
             }
             EventKind::RoleDeleted { role_id } => {
@@ -1877,6 +1920,10 @@ impl Store {
     }
 
     /// The structural rules a role definition must satisfy (§3.4).
+    ///
+    /// `allow_everyone` is set only for `RoleUpdated`: `@everyone` is derived
+    /// and cannot be created, deleted or assigned, but it is the row a guild
+    /// edits to change its base bits.
     fn validate_role_definition(
         &self,
         guild_id: GuildId,
@@ -1884,8 +1931,9 @@ impl Store {
         name: &str,
         position: u32,
         permissions: u64,
+        allow_everyone: bool,
     ) -> Result<()> {
-        if *role_id == everyone_role_id(guild_id) {
+        if *role_id == everyone_role_id(guild_id) && !allow_everyone {
             return Err(CoreError::InvalidInput(
                 "the @everyone role is implicit and cannot be defined".to_string(),
             )
@@ -1972,7 +2020,6 @@ impl Store {
 
     /// The roles the head state says `author` holds. `@everyone` is implicit
     /// and is not a row, so a caller building a permission view adds it.
-    #[cfg(test)]
     fn role_ids_of_inner(&self, guild_id: GuildId, author: AuthorId) -> Result<Vec<RoleId>> {
         let db = self.guild_db(guild_id)?;
         let txn = db.begin_read()?;
@@ -1994,7 +2041,6 @@ impl Store {
     }
 
     /// Every override set on one channel or category, in role-id order.
-    #[cfg(test)]
     fn role_overrides_inner(
         &self,
         guild_id: GuildId,
@@ -2049,6 +2095,318 @@ impl Store {
         };
         let (_, value) = item?;
         Ok(value.value().first() == Some(&1))
+    }
+
+    /// The roles `author` holds at `lookup`, including the implicit
+    /// `@everyone` role (§2.3).
+    ///
+    /// Role *assignments* are positional when `lookup` is `At` (they have a
+    /// `ROLE_HISTORY` timeline). Role *definitions* are read at the head:
+    /// stage 1 stores only the current `ROLES` row, so the definition as it
+    /// stood at an arbitrary position cannot be reconstructed. That is a
+    /// recorded limitation of this stage (see the report), not a silent
+    /// choice.
+    ///
+    /// `@everyone` is materialised as `DEFAULT_EVERYONE` unless a
+    /// `RoleUpdated` row for it exists, so a guild with no role events behaves
+    /// exactly as it did before roles (§4.4).
+    fn roles_held_inner(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        lookup: RoleLookup,
+    ) -> Result<Vec<Role>> {
+        let everyone_id = everyone_role_id(guild_id);
+        let everyone = match self.role_inner(guild_id, everyone_id)? {
+            Some(role) => role,
+            None => Role {
+                id: everyone_id,
+                name: "@everyone".to_string(),
+                colour: 0,
+                position: 0,
+                permissions: DEFAULT_EVERYONE,
+                hoist: false,
+            },
+        };
+        let mut assigned = Vec::new();
+        for role_id in self.role_ids_held_inner(guild_id, author, lookup)? {
+            if role_id == everyone_id {
+                continue;
+            }
+            // A deleted role's row is gone; its assignment stays and is inert
+            // (§2.4 rule 3), so it contributes nothing here.
+            if let Some(role) = self.role_inner(guild_id, role_id)? {
+                assigned.push(role);
+            }
+        }
+        Ok(roles_of(guild_id, everyone, assigned))
+    }
+
+    fn role_ids_held_inner(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        lookup: RoleLookup,
+    ) -> Result<Vec<RoleId>> {
+        match lookup {
+            RoleLookup::Head => self.role_ids_of_inner(guild_id, author),
+            RoleLookup::At(position) => self.role_ids_held_at_inner(guild_id, author, position),
+        }
+    }
+
+    /// Every role `author` held strictly before `position` (§5.2).
+    ///
+    /// This scans the guild's `ROLE_HISTORY` because the table is keyed
+    /// `(guild, role, author, lamport, event_id)` and an author is not a
+    /// prefix: answering "what did this author hold" without a second index
+    /// means walking the guild's role timeline once. It is deliberately only
+    /// on the import path; the local gate uses the cheap head `ROLE_ASSIGN`
+    /// prefix and the transport runs after its per-peer budget.
+    fn role_ids_held_at_inner(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        position: SyncCursor,
+    ) -> Result<Vec<RoleId>> {
+        if position.event_id.is_none() {
+            return Ok(Vec::new());
+        }
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(ROLE_HISTORY)?;
+        let prefix = guild_id.as_bytes();
+        let mut held: BTreeMap<RoleId, bool> = BTreeMap::new();
+        for item in table.range::<&[u8]>(prefix.as_slice()..)? {
+            let (key, value) = item?;
+            let key = key.value();
+            if !key.starts_with(prefix) {
+                break;
+            }
+            // guild(32) || role(16) || author(32) || lamport(8) || event_id(32)
+            if key.len() != 120 || &key[48..80] != author.as_bytes() {
+                continue;
+            }
+            let role_id = RoleId::from_slice(&key[32..48])?;
+            let lamport = u64::from_be_bytes(
+                key[80..88]
+                    .try_into()
+                    .expect("role history key length is checked above"),
+            );
+            let event_id = EventId::from_slice(&key[88..120])?;
+            if !position.is_strictly_before(lamport, event_id) {
+                continue;
+            }
+            // Keys for one (role, author) pair ascend, so the last one seen
+            // below the position is the answer.
+            held.insert(role_id, value.value().first() == Some(&1));
+        }
+        Ok(held
+            .into_iter()
+            .filter_map(|(role_id, granted)| granted.then_some(role_id))
+            .collect())
+    }
+
+    /// The parent category of a channel, for override precedence (§2.5 step 5).
+    fn channel_parent_inner(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Result<Option<ChannelId>> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(CHANNEL_LAYOUT)?;
+        let Some(value) = table.get(channel_key(guild_id, channel_id).as_slice())? else {
+            return Ok(None);
+        };
+        Ok(postcard::from_bytes::<ChannelLayout>(value.value())?.parent)
+    }
+
+    /// Every override that applies to `channel` and its category.
+    fn overrides_for_inner(
+        &self,
+        guild_id: GuildId,
+        channel: Option<ChannelId>,
+        category: Option<ChannelId>,
+    ) -> Result<Vec<RoleOverride>> {
+        let Some(channel) = channel else {
+            return Ok(Vec::new());
+        };
+        let mut overrides = self.role_overrides_inner(guild_id, channel)?;
+        if let Some(category) = category {
+            overrides.extend(self.role_overrides_inner(guild_id, category)?);
+        }
+        Ok(overrides)
+    }
+
+    /// The full role context and per-kind facts for one event body.
+    ///
+    /// Shared by the import gate and the local gate so the two cannot drift
+    /// apart (§5.1, F7).
+    fn authorize_body(
+        &self,
+        body: &EventBody,
+        lookup: RoleLookup,
+        founder: AuthorId,
+    ) -> Result<()> {
+        let guild_id = body.guild_id;
+        let author = body.author;
+        let roles = self.roles_held_inner(guild_id, author, lookup)?;
+        let (channel, category) = match body.channel_id {
+            Some(channel_id) => (
+                Some(channel_id),
+                self.channel_parent_inner(guild_id, channel_id)?,
+            ),
+            None => (None, None),
+        };
+        let overrides = self.overrides_for_inner(guild_id, channel, category)?;
+
+        let mut target_role: Option<Role> = None;
+        let mut prior_role: Option<Role> = None;
+        let mut owns_target: Option<bool> = None;
+        let mut moderation: Option<ModerationTarget> = None;
+        match &body.kind {
+            EventKind::RoleCreated {
+                role_id,
+                name,
+                colour,
+                position,
+                permissions,
+                hoist,
+            } => {
+                prior_role = self.role_inner(guild_id, *role_id)?;
+                target_role = Some(Role {
+                    id: *role_id,
+                    name: name.clone(),
+                    colour: *colour,
+                    position: *position,
+                    permissions: *permissions,
+                    hoist: *hoist,
+                });
+            }
+            EventKind::RoleUpdated {
+                role_id,
+                name,
+                colour,
+                position,
+                permissions,
+                hoist,
+            } => {
+                prior_role = self.role_inner(guild_id, *role_id)?;
+                target_role = Some(Role {
+                    id: *role_id,
+                    name: name.clone(),
+                    colour: *colour,
+                    position: *position,
+                    permissions: *permissions,
+                    hoist: *hoist,
+                });
+            }
+            EventKind::RoleDeleted { role_id } => {
+                prior_role = self.role_inner(guild_id, *role_id)?;
+            }
+            EventKind::RoleAssigned { role_id, .. } | EventKind::RoleRevoked { role_id, .. } => {
+                target_role = self.role_inner(guild_id, *role_id)?;
+            }
+            EventKind::MessageEdited { target, .. } => {
+                owns_target = self
+                    .get_event_inner(guild_id, *target)?
+                    .map(|event| event.body.author == author);
+            }
+            EventKind::MessageDeleted { target } => {
+                owns_target = self
+                    .get_event_inner(guild_id, *target)?
+                    .map(|event| event.body.author == author);
+            }
+            EventKind::MemberKicked { target, .. }
+            | EventKind::MemberBanned { target, .. }
+            | EventKind::MemberTimedOut { target, .. } => {
+                let target_roles = self.roles_held_inner(guild_id, *target, lookup)?;
+                moderation = Some(ModerationTarget {
+                    is_founder: *target == founder,
+                    highest: highest_rank(guild_id, &target_roles),
+                });
+            }
+            _ => {}
+        }
+
+        let facts = AuthorizeFacts {
+            target_role: target_role.as_ref(),
+            prior_role: prior_role.as_ref(),
+            owns_target,
+            target: moderation,
+        };
+        authorize(
+            &body.kind, guild_id, founder, author, &roles, &overrides, channel, category, &facts,
+        )
+        .map_err(|denied| CoreError::InvalidInput(denied.to_string()).into())
+    }
+
+    /// The local write gate (§5.1): the same authorization bar as an import,
+    /// evaluated at the head.
+    ///
+    /// Membership is checked first, mirroring `validate_import`, so a
+    /// non-member's write is refused with the membership error rather than
+    /// with a permission class. `append_new_event` used to skip this
+    /// entirely, which let a frontend or plugin sign an event the import gate
+    /// would refuse (F7).
+    fn authorize_local_inner(&self, body: &EventBody) -> Result<()> {
+        let Some(guild) = self.get_guild_inner(body.guild_id)? else {
+            // A guild's creation event is what records its founder, so there
+            // is nothing to authorize against yet. Any other kind for an
+            // unknown guild is malformed.
+            if matches!(body.kind, EventKind::GuildCreated { .. }) {
+                return Ok(());
+            }
+            return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+        };
+        if !kind_is_admission_event(&body.kind)
+            && body.author != guild.founder
+            && self.roster_established_inner(body.guild_id)?
+            && !self.author_was_member_at_inner(
+                body.guild_id,
+                body.author,
+                SyncCursor {
+                    lamport: u64::MAX,
+                    event_id: Some(EventId([0xff; 32])),
+                },
+            )?
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "{ROSTER_NOT_MEMBER_ERROR}: {} is not a member of commune {} at the head of its log",
+                body.author, body.guild_id
+            ))
+            .into());
+        }
+        self.authorize_body(body, RoleLookup::Head, guild.founder)
+    }
+
+    /// The read side of the role gate, used by the transport for requests that
+    /// have no event to authorize (§5.3: `Control`, `Media`).
+    fn permissions_at_inner(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        channel: Option<ChannelId>,
+    ) -> Result<u64> {
+        let Some(guild) = self.get_guild_inner(guild_id)? else {
+            return Ok(0);
+        };
+        let roles = self.roles_held_inner(guild_id, author, RoleLookup::Head)?;
+        let (channel, category) = match channel {
+            Some(channel_id) => (
+                Some(channel_id),
+                self.channel_parent_inner(guild_id, channel_id)?,
+            ),
+            None => (None, None),
+        };
+        let overrides = self.overrides_for_inner(guild_id, channel, category)?;
+        Ok(effective_permissions(
+            guild.founder == author,
+            &roles,
+            &overrides,
+            channel,
+            category,
+        ))
     }
 
     /// Rules shared by every message kind that can reply, mention or carry
@@ -2994,6 +3352,11 @@ impl Store {
             prev: state.prev,
             kind,
         };
+        // The local write gate (§5.1): the same authorization bar an imported
+        // event meets, evaluated at the head. Before this call existed,
+        // `append_new_event` signed whatever a local caller asked for and the
+        // import gate alone would have refused it (F7).
+        self.authorize_local_inner(&body)?;
         let event = identity.sign_body(body)?;
         self.append_signed_event(event.clone())?;
         Ok(event)
@@ -3280,7 +3643,7 @@ impl Store {
             // rather than indexed.
             let mut attempt = 0;
             let valid = loop {
-                match self.validate_import(&event) {
+                match self.validate_import_mode(&event, false) {
                     Ok(()) => break true,
                     Err(error) => {
                         if attempt == 0 && !pending.is_empty() {
@@ -4879,6 +5242,15 @@ impl Storage for Store {
         position: SyncCursor,
     ) -> CoreResult<bool> {
         core_result(self.author_was_member_at_inner(guild_id, author, position))
+    }
+
+    fn permissions_at(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        channel: Option<ChannelId>,
+    ) -> CoreResult<u64> {
+        core_result(self.permissions_at_inner(guild_id, author, channel))
     }
 
     fn roster_adoption(&self, guild_id: GuildId) -> CoreResult<Option<RosterAdoption>> {

@@ -18,7 +18,8 @@ use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, dcutr, identify, kad, mdns, noise,
     ping, relay, tcp, yamux,
 };
-use ovvc_control::{ControlFrame, ReplayGuard, now_ms};
+use ovvc_control::{ControlFrame, ControlKind, ReplayGuard, now_ms};
+use ovvc_core::roles::{Permission, PermissionDenied, denied};
 use ovvc_core::{
     AdmissionProof, AttachmentId, AuthorId, BLOB_CHUNK_BYTES, ChannelId, EventId, EventKind,
     GuildId, Identity, MAX_ATTACHMENT_BYTES, SharedStorage, SignedEvent, SyncCursor, hash_bytes,
@@ -3082,6 +3083,60 @@ fn membership_gate(
     Some(message)
 }
 
+/// Refuse a voice frame whose author lacks `required` on `channel`.
+///
+/// This is the role half of the `Control` and `Media` gates (§5.3). The
+/// membership half runs first, in `membership_gate`, so a non-member is always
+/// refused with the membership error and never learns whether a role exists.
+/// The check is made at the head: a control frame has no log position.
+fn role_gate(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    author: AuthorId,
+    channel_id: ChannelId,
+    required: u64,
+    class: &'static str,
+) -> Option<String> {
+    let bits = {
+        let store = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match store.permissions_at(guild_id, author, Some(channel_id)) {
+            Ok(bits) => bits,
+            Err(error) => {
+                return Some(format!(
+                    "{}: the role state could not be read: {error}",
+                    PermissionDenied::new(class, guild_id, Some(channel_id))
+                ));
+            }
+        }
+    };
+    if bits & required != 0 {
+        return None;
+    }
+    Some(PermissionDenied::new(class, guild_id, Some(channel_id)).to_string())
+}
+
+/// The permission a control frame needs, if this build gates it.
+///
+/// `VOICE_CONNECT` covers joining a call; `VOICE_SPEAK` covers the microphone
+/// state (mute, deafen, push-to-talk, speaking). RTC signalling and key
+/// exchange frames are not gated here: they only route inside a call whose
+/// membership already implies a successful join.
+fn control_permission(kind: &ControlKind) -> Option<(ChannelId, u64, &'static str)> {
+    match kind {
+        ControlKind::VoiceJoin { channel_id, .. } => Some((
+            *channel_id,
+            Permission::VOICE_CONNECT,
+            denied::VOICE_CONNECT,
+        )),
+        ControlKind::VoiceState { channel_id, .. } => {
+            Some((*channel_id, Permission::VOICE_SPEAK, denied::VOICE_SPEAK))
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_request(
     swarm: &mut Swarm<Behaviour>,
@@ -3190,6 +3245,11 @@ fn handle_request(
             if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
                 return (WireResponse::Error { message }, false);
             }
+            // `VIEW_CHANNEL` is presentation-only in v1 (recorded decision Q1,
+            // spec D1): a peer holds the whole guild log on disk, so a per-
+            // channel read bit cannot be a confidentiality boundary and gating
+            // `Sync` on it would be a lie. The frontend hides a channel it
+            // cannot see; delivery and history are not role-gated.
             let limit = (limit.max(1) as usize).min(SYNC_BATCH as usize);
             match store
                 .lock()
@@ -3235,6 +3295,14 @@ fn handle_request(
                     false,
                 );
             }
+            // The role half runs after membership (§5.3) and after the frame's
+            // signature, so the author named below is authenticated.
+            if let Some((channel_id, required, class)) = control_permission(&frame.kind)
+                && let Some(message) =
+                    role_gate(store, guild_id, frame.from, channel_id, required, class)
+            {
+                return (WireResponse::Error { message }, false);
+            }
             forward_control(swarm, state, guild_id, &frame, Some(*peer));
             let _ = event_tx.send(NodeEvent::Control(frame));
             (WireResponse::Ack, false)
@@ -3253,6 +3321,10 @@ fn handle_request(
             if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
                 return (WireResponse::Error { message }, false);
             }
+            // `Blob` stays at the membership half. Blobs are keyed only by
+            // content hash and carry no channel (spec D2), so there is no
+            // channel to check, and `VIEW_CHANNEL` is presentation-only in v1
+            // (Q1/D1): it must not be turned into a fetch gate here.
             // A peer that moved to a different attachment has finished its
             // previous transfer; release that cache entry if nobody else is
             // reading it.
@@ -3365,6 +3437,20 @@ fn handle_request(
                     false,
                 );
             }
+            // The role half runs after membership (§5.3): the packet's author
+            // must hold `VOICE_SPEAK` on the call's channel. The packet is not
+            // signed at this layer (D3), so this is as strong as the
+            // peer-to-author pin checked above.
+            if let Some(message) = role_gate(
+                store,
+                guild_id,
+                packet.author,
+                channel_id,
+                Permission::VOICE_SPEAK,
+                denied::VOICE_SPEAK,
+            ) {
+                return (WireResponse::Error { message }, false);
+            }
             let _ = event_tx.send(NodeEvent::Media {
                 channel_id,
                 packet,
@@ -3379,6 +3465,10 @@ fn handle_request(
             if let Some(message) = membership_gate(store, guild_id, state, peer, connection_id) {
                 return (WireResponse::Error { message }, false);
             }
+            // `Deliver` gains the role half inside `validate_import`, where
+            // the event's author and kind are authorized at its position.
+            // `VIEW_CHANNEL` is not consulted there (Q1/D1): it is a
+            // presentation filter, not a delivery boundary.
             match import_and_announce(
                 swarm,
                 state,
@@ -5435,6 +5525,179 @@ mod address_tests {
         assert!(!benign_dial_error(&DialError::LocalPeerId {
             address: "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
         }));
+    }
+}
+
+#[cfg(test)]
+mod role_gate_tests {
+    use super::*;
+    use ovvc_control::ControlKind;
+    use ovvc_core::{
+        DEFAULT_EVERYONE, EVENT_VERSION, EventBody, EventKind, Permission, Storage, SyncCursor,
+        now_unix, shared_storage,
+    };
+    use ovvc_store::Store;
+
+    fn control_join(channel_id: ChannelId) -> ControlKind {
+        ControlKind::VoiceJoin {
+            channel_id,
+            profiles: Default::default(),
+            muted: false,
+            deafened: false,
+            push_to_talk: false,
+            video: false,
+            screen_share: false,
+        }
+    }
+
+    fn control_state(channel_id: ChannelId) -> ControlKind {
+        ControlKind::VoiceState {
+            channel_id,
+            muted: true,
+            deafened: false,
+            push_to_talk: false,
+            speaking: false,
+            video: false,
+            screen_share: false,
+        }
+    }
+
+    /// Remove both voice bits from `@everyone`, so only a role (or the
+    /// founder) can pass the voice gates.
+    fn store_without_voice_bits() -> (
+        SharedStorage,
+        tempfile::TempDir,
+        GuildId,
+        ChannelId,
+        Identity,
+        Identity,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let alice = Identity::from_seed([71u8; 32]);
+        let bob = Identity::from_seed([72u8; 32]);
+        let created = store.create_guild("voice-roles", &alice).unwrap();
+        let guild = created.guild.id;
+        let channel = created.general.id;
+        store.append_member_joined(guild, "bob", &bob).unwrap();
+        store.adopt_roster(guild, &alice).unwrap();
+
+        let events = store
+            .events_after(guild, SyncCursor::start(), 1_000, usize::MAX)
+            .unwrap()
+            .events;
+        let last = events
+            .iter()
+            .rev()
+            .find(|event| event.body.author == alice.author_id())
+            .expect("the founder signed something");
+        let update = alice
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id: guild,
+                channel_id: None,
+                author: alice.author_id(),
+                seq: last.body.seq + 1,
+                lamport: store.guild_lamport(guild).unwrap() + 1,
+                timestamp: now_unix(),
+                prev: Some(last.id().unwrap()),
+                kind: EventKind::RoleUpdated {
+                    role_id: ovvc_core::everyone_role_id(guild),
+                    name: "@everyone".to_string(),
+                    colour: 0,
+                    position: 0,
+                    permissions: DEFAULT_EVERYONE
+                        & !(Permission::VOICE_CONNECT | Permission::VOICE_SPEAK),
+                    hoist: false,
+                },
+            })
+            .unwrap();
+        store.import_event(update).unwrap();
+        let shared = shared_storage(store);
+        (shared, dir, guild, channel, alice, bob)
+    }
+
+    /// The control mapping gates joining on `VOICE_CONNECT` and the microphone
+    /// state on `VOICE_SPEAK`; the founder bypasses both, a plain member passes
+    /// neither after `@everyone` loses the bits.
+    #[test]
+    fn control_join_and_state_use_the_voice_bits() {
+        let (store, _dir, guild, channel, alice, bob) = store_without_voice_bits();
+
+        let (join_channel, join_bit, join_class) =
+            control_permission(&control_join(channel)).expect("a join is gated");
+        assert_eq!(join_channel, channel);
+        assert_eq!(join_bit, Permission::VOICE_CONNECT);
+        assert_eq!(join_class, denied::VOICE_CONNECT);
+
+        let (state_channel, state_bit, state_class) =
+            control_permission(&control_state(channel)).expect("a state frame is gated");
+        assert_eq!(state_channel, channel);
+        assert_eq!(state_bit, Permission::VOICE_SPEAK);
+        assert_eq!(state_class, denied::VOICE_SPEAK);
+
+        assert!(control_permission(&ControlKind::Ping { nonce: 1 }).is_none());
+
+        let error = role_gate(
+            &store,
+            guild,
+            bob.author_id(),
+            channel,
+            Permission::VOICE_CONNECT,
+            denied::VOICE_CONNECT,
+        )
+        .expect("a member without the bit is refused");
+        assert!(
+            error.contains("permission denied: connect to voice"),
+            "{error}"
+        );
+        assert!(error.contains(&guild.to_string()), "{error}");
+        assert!(
+            role_gate(
+                &store,
+                guild,
+                alice.author_id(),
+                channel,
+                Permission::VOICE_CONNECT,
+                denied::VOICE_CONNECT,
+            )
+            .is_none(),
+            "the founder is never gated"
+        );
+    }
+
+    /// A media packet is refused for want of `VOICE_SPEAK` and accepted for
+    /// the founder, through the same helper `handle_request` calls.
+    #[test]
+    fn media_speaking_needs_voice_speak() {
+        let (store, _dir, guild, channel, alice, bob) = store_without_voice_bits();
+
+        let error = role_gate(
+            &store,
+            guild,
+            bob.author_id(),
+            channel,
+            Permission::VOICE_SPEAK,
+            denied::VOICE_SPEAK,
+        )
+        .expect("a member without the bit is refused");
+        assert!(
+            error.contains("permission denied: speak in voice"),
+            "{error}"
+        );
+
+        assert!(
+            role_gate(
+                &store,
+                guild,
+                alice.author_id(),
+                channel,
+                Permission::VOICE_SPEAK,
+                denied::VOICE_SPEAK,
+            )
+            .is_none(),
+            "the founder is never gated"
+        );
     }
 }
 
