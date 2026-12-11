@@ -65,7 +65,13 @@ use crate::transport::Endpoint;
 /// marker so admission becomes enforced for an existing guild. It is appended
 /// after every older variant and reuses `Reply::OptionalEvent`, so no existing
 /// discriminant moves and an old daemon that never receives the op is fine.
-pub const IPC_PROTOCOL: &str = "11.2";
+/// Version 11.3 adds forward history (`Op::EventsAfter` and
+/// `Op::ChannelEventsAfter`), the per-channel read watermark
+/// (`Op::ReadCursor`) and the effective permission read model
+/// (`Op::Permissions`). They are appended at the end of [`Op`] and [`Reply`],
+/// behind the new `events-after`, `channel-events-after`, `read-cursor` and
+/// `permissions` daemon names, so an older daemon is never sent one.
+pub const IPC_PROTOCOL: &str = "11.3";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -165,7 +171,12 @@ pub const IPC_PROTOCOL: &str = "11.2";
 /// 29: protocol 11.2. `Op::AdoptRoster` lets the founder freeze the current
 ///    roster and enforce admission for an existing guild. It is appended and
 ///    returns `Reply::OptionalEvent`, so no older variant index moves.
-pub const IPC_VERSION: u16 = 29;
+/// 30: protocol 11.3. Forward history (`EventsAfter`, `ChannelEventsAfter`),
+///    the per-channel read watermark (`ReadCursor`) and the effective
+///    permission read model (`Permissions`) were appended to [`Op`] and
+///    [`Reply`]. Each is behind its own daemon capability name, so an older
+///    daemon that never receives one is fine.
+pub const IPC_VERSION: u16 = 30;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -231,6 +242,24 @@ pub const CAP_AUDIO_DEVICES: &str = "audio-devices";
 /// The daemon derives media keys with the X-Wing hybrid KEM and confirms them
 /// before accepting media.
 pub const CAP_PQ_HYBRID: &str = "pq-hybrid";
+/// The daemon can page a guild's event log forwards from a cursor.
+///
+/// A frontend checks this before sending [`Op::EventsAfter`], so an older
+/// daemon is never asked for an op it cannot decode.
+pub const CAP_EVENTS_AFTER: &str = "events-after";
+/// The daemon can page one channel's log forwards from a cursor.
+///
+/// A frontend checks this before sending [`Op::ChannelEventsAfter`].
+pub const CAP_CHANNEL_EVENTS_AFTER: &str = "channel-events-after";
+/// The daemon can report the stored per-channel read watermark.
+///
+/// A frontend checks this before sending [`Op::ReadCursor`].
+pub const CAP_READ_CURSOR: &str = "read-cursor";
+/// The daemon can report the local author's effective permission bits.
+///
+/// A frontend checks this before sending [`Op::Permissions`]. The reply is the
+/// local author's own bits only, never another member's.
+pub const CAP_PERMISSIONS: &str = "permissions";
 
 /// Everything this build's daemon can serve.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -248,6 +277,10 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_CAPABILITIES,
     CAP_AUDIO_DEVICES,
     CAP_PQ_HYBRID,
+    CAP_EVENTS_AFTER,
+    CAP_CHANNEL_EVENTS_AFTER,
+    CAP_READ_CURSOR,
+    CAP_PERMISSIONS,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -879,6 +912,52 @@ pub enum Op {
     AdoptRoster {
         guild_id: GuildId,
     },
+    /// One page of a guild's whole event log, walking forwards from `cursor`.
+    ///
+    /// `cursor = None` starts at the beginning. This is not channel-scoped:
+    /// channel creation, membership and message events all appear in
+    /// `(lamport, event_id)` order, which is what a frontend needs to rebuild
+    /// its view after a restart. Appended after [`Op::AdoptRoster`] so no
+    /// earlier variant index moves; gated by [`CAP_EVENTS_AFTER`].
+    EventsAfter {
+        guild_id: GuildId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    },
+    /// One page of one channel's log, walking forwards from `cursor`.
+    ///
+    /// `cursor = None` starts at the channel's first event. The page is
+    /// ordered oldest first, so it can be appended directly to a transcript.
+    /// Appended after [`Op::EventsAfter`]; gated by
+    /// [`CAP_CHANNEL_EVENTS_AFTER`].
+    ChannelEventsAfter {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    },
+    /// The stored read watermark for the local author in one channel.
+    ///
+    /// The cursor is the same `(lamport, event_id)` position the backwards and
+    /// forwards pages use, and `SyncCursor::start()` when nothing was marked.
+    /// The daemon answers for its own author only, so a frontend cannot use
+    /// this to read another member's state. Appended after
+    /// [`Op::ChannelEventsAfter`]; gated by [`CAP_READ_CURSOR`].
+    ReadCursor {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// The effective permission bits the local author holds in one channel.
+    ///
+    /// Read-only and presentation-only: a channel the author cannot see still
+    /// answers with that author's bits (without `VIEW_CHANNEL`), so a UI can
+    /// disable a control instead of discovering the refusal on write. The
+    /// reply never names another member or carries their bits. Appended after
+    /// [`Op::ReadCursor`]; gated by [`CAP_PERMISSIONS`].
+    Permissions {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -939,6 +1018,21 @@ pub enum Reply {
     DmCall {
         channel_id: ChannelId,
         snapshot: ovvc_control::VoiceSnapshot,
+    },
+    /// The stored read watermark from [`Op::ReadCursor`].
+    ///
+    /// `cursor` is `SyncCursor::start()` when nothing was marked. Appended
+    /// after [`Reply::DmCall`].
+    ReadCursor {
+        cursor: SyncCursor,
+    },
+    /// The local author's effective permission bits from [`Op::Permissions`].
+    ///
+    /// The founder and an administrator answer `u64::MAX`, so a caller must
+    /// test `bits & BIT != 0` rather than compare against a mask. Appended
+    /// after [`Reply::ReadCursor`].
+    Permissions {
+        bits: u64,
     },
 }
 
@@ -1315,8 +1409,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "11.2");
-        assert_eq!(IPC_VERSION, 29);
+        assert_eq!(IPC_PROTOCOL, "11.3");
+        assert_eq!(IPC_VERSION, 30);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
         // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
         // both the audio event and the welcome are unsafe to decode from an
@@ -1723,8 +1817,8 @@ mod tests {
 
     #[test]
     fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.2");
-        assert_eq!(IPC_VERSION, 29);
+        assert_eq!(IPC_PROTOCOL, "11.3");
+        assert_eq!(IPC_VERSION, 30);
     }
 
     #[test]
@@ -1769,5 +1863,58 @@ mod tests {
         assert_eq!(roundtrip(&written), written);
         let already = Reply::OptionalEvent(None);
         assert_eq!(roundtrip(&already), already);
+    }
+
+    #[test]
+    fn the_forward_read_and_permission_ops_roundtrip() {
+        let guild_id = GuildId([7u8; 32]);
+        let channel_id = ChannelId([8u8; 16]);
+        let cursor = SyncCursor {
+            lamport: 42,
+            event_id: Some(EventId([9u8; 32])),
+        };
+
+        for op in [
+            Op::EventsAfter {
+                guild_id,
+                cursor: None,
+                limit: 50,
+            },
+            Op::EventsAfter {
+                guild_id,
+                cursor: Some(cursor),
+                limit: 50,
+            },
+            Op::ChannelEventsAfter {
+                guild_id,
+                channel_id,
+                cursor: Some(cursor),
+                limit: 50,
+            },
+            Op::ReadCursor {
+                guild_id,
+                channel_id,
+            },
+            Op::Permissions {
+                guild_id,
+                channel_id,
+            },
+        ] {
+            assert_eq!(roundtrip(&op), op);
+        }
+
+        let read = Reply::ReadCursor { cursor };
+        assert_eq!(roundtrip(&read), read);
+        let start = Reply::ReadCursor {
+            cursor: SyncCursor::start(),
+        };
+        assert_eq!(roundtrip(&start), start);
+
+        let permissions = Reply::Permissions { bits: u64::MAX };
+        assert_eq!(roundtrip(&permissions), permissions);
+        let limited = Reply::Permissions {
+            bits: ovvc_core::Permission::VIEW_CHANNEL,
+        };
+        assert_eq!(roundtrip(&limited), limited);
     }
 }

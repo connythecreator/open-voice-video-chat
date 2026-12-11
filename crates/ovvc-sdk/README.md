@@ -39,9 +39,16 @@ fn main() -> ovvc_sdk::Result<()> {
   `Sdk::connect(endpoint)` attaches to an explicit transport with no discovery.
 - Guilds, channels and members: `guilds`, `guild`, `create_guild`, `channels`,
   `create_channel`, `members`, `profile`, `set_profile`.
-- History: `history` (newest first) and `history_back` with an opaque `Cursor`;
-  `event` fetches one event by id.
+- History: `history` (newest first), `history_back` with an opaque `Cursor`,
+  `history_forward` (oldest first, same cursor type) and `events_forward` for
+  the guild-wide log; `event` fetches one event by id.
+- Read state: `mark_read`, `read_cursor` (the stored per-channel watermark) and
+  `unread` (per-channel counts).
 - Writes: `send`, `reply`, `edit`, `delete`, `react`, `unreact`.
+- Permissions: `permissions(guild, channel)` returns the local author's
+  effective bits as a `Permissions` value (`Permission` constants are
+  re-exported from `ovvc-core`). Presentation-only: a channel the author cannot
+  see still answers, without `VIEW_CHANNEL`.
 - `subscribe(guild, backlog) -> Subscription`: a merged recent backlog, then
   live `Delivery` values. A daemon gap is surfaced as `Delivery::Resync
   { skipped }`, never swallowed.
@@ -77,21 +84,17 @@ There are two contracts and only one is stable.
 
 ## Deliberately not implemented in this slice
 
-- **Forward history** (`history_forward`, `events_forward`) and per-channel
-  forward paging. These need new IPC ops (`EventsAfter`/`ChannelEventsAfter`);
-  the SDK does not invent wire ops.
 - **Chunked blob transfer.** The wire still moves one whole blob per frame.
   `BlobReader` yields bounded chunks, but the bytes arrived in one frame, so
   the daemon-side memory cost is unchanged. True streaming needs new ops.
-- **Per-channel read cursor.** `Op::ReadCursor` does not exist yet; only
-  `mark_read` and unread counts are exposed.
-- **Permissions and roles read model.** No `Op::Permissions` exists; the
-  `PERMISSIONS` bit is always clear.
+- **Unread count in the read-cursor reply.** `Op::ReadCursor` returns the
+  stored watermark; the count is a separate `unread()` call because folding
+  every channel is not cheap.
 - **Plugin manager.** No daemon plugin host or `plugins` capability exists.
 - **Capability enforcement status.** Admission and roles are not reported as
   enforced or unenforced.
-- **Typing throttle and presence keepalive.** The first slice sends one typing
-  frame per call and does not refresh a presence lease on a timer.
+- **Typing throttle and presence keepalive.** The SDK sends one typing frame
+  per call and does not refresh a presence lease on a timer.
 - **Audio device picker and video capture controls** on the SDK surface, even
   though the facade has them.
 - **DM listing/opening and invites** as SDK methods; `start_dm_call` is present

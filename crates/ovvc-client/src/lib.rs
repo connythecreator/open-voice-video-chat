@@ -978,6 +978,105 @@ impl Client {
         )?)
     }
 
+    /// Walk one channel's history forwards from `cursor`, oldest first.
+    ///
+    /// The store's channel range is still private, so this filters the guild's
+    /// forward pages. It returns the same events as walking backwards and
+    /// reversing, and `EventPage::more` is true only when another event in
+    /// this channel exists after the page.
+    pub fn channel_events_after(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    ) -> Result<EventPage> {
+        let limit = limit.clamp(1, MAX_PAGE);
+        let mut from = cursor.unwrap_or_else(SyncCursor::start);
+        let mut events = Vec::new();
+        loop {
+            let page = self
+                .store()
+                .events_after(guild_id, from, MAX_PAGE, 8 * 1024 * 1024)?;
+            if page.events.is_empty() {
+                return Ok(EventPage {
+                    events,
+                    more: false,
+                });
+            }
+            for event in page.events.iter() {
+                if event.body.channel_id == Some(channel_id) {
+                    if events.len() == limit {
+                        return Ok(EventPage { events, more: true });
+                    }
+                    events.push(event.clone());
+                }
+            }
+            let last = page.events.last().expect("page is not empty");
+            from = SyncCursor::after(last)?;
+            if !page.more {
+                return Ok(EventPage {
+                    events,
+                    more: false,
+                });
+            }
+        }
+    }
+
+    /// The stored read watermark for `author` in one channel.
+    ///
+    /// The position is the same `(lamport, event_id)` cursor the history pages
+    /// use, and [`SyncCursor::start`] when the author has marked nothing. The
+    /// watermark is reconstructed from the guild's signed `ReadUpTo` events,
+    /// because the per-channel row is private to the store.
+    pub fn read_cursor(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        author: AuthorId,
+    ) -> Result<SyncCursor> {
+        let mut cursor = SyncCursor::start();
+        let mut from = SyncCursor::start();
+        loop {
+            let page = self
+                .store()
+                .events_after(guild_id, from, MAX_PAGE, 8 * 1024 * 1024)?;
+            if page.events.is_empty() {
+                return Ok(cursor);
+            }
+            for event in page.events.iter() {
+                if event.body.author != author || event.body.channel_id != Some(channel_id) {
+                    continue;
+                }
+                if let EventKind::ReadUpTo { event_id } = event.body.kind
+                    && cursor.is_before(event.body.lamport, event_id)
+                {
+                    cursor = SyncCursor {
+                        lamport: event.body.lamport,
+                        event_id: Some(event_id),
+                    };
+                }
+            }
+            let last = page.events.last().expect("page is not empty");
+            from = SyncCursor::after(last)?;
+            if !page.more {
+                return Ok(cursor);
+            }
+        }
+    }
+
+    /// The effective permission bits the local author holds in one channel.
+    ///
+    /// The founder and an administrator answer `u64::MAX`, so a caller tests
+    /// `bits & BIT != 0` rather than comparing against a mask. This asks only
+    /// for the local identity's bits, never another member's.
+    pub fn permissions(&self, guild_id: GuildId, channel_id: ChannelId) -> Result<u64> {
+        let author = self.author_id();
+        Ok(self
+            .store()
+            .permissions_at(guild_id, author, Some(channel_id))?)
+    }
+
     pub fn get_event(&self, guild_id: GuildId, event_id: EventId) -> Result<Option<SignedEvent>> {
         Ok(self.store().get_event(guild_id, event_id)?)
     }

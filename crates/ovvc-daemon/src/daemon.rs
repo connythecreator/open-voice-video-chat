@@ -5112,6 +5112,46 @@ impl Daemon {
                 let event = self.client.adopt_roster(guild_id).map_err(to_ipc)?;
                 Ok(Reply::OptionalEvent(event))
             }
+            Op::EventsAfter {
+                guild_id,
+                cursor,
+                limit,
+            } => Ok(Reply::HistoryPage(
+                self.client
+                    .events_since(guild_id, cursor, limit.min(MAX_PAGE))
+                    .map_err(to_ipc)?,
+            )),
+            Op::ChannelEventsAfter {
+                guild_id,
+                channel_id,
+                cursor,
+                limit,
+            } => Ok(Reply::HistoryPage(
+                self.client
+                    .channel_events_after(guild_id, channel_id, cursor, limit.min(MAX_PAGE))
+                    .map_err(to_ipc)?,
+            )),
+            Op::ReadCursor {
+                guild_id,
+                channel_id,
+            } => {
+                let author = self.client.author_id();
+                Ok(Reply::ReadCursor {
+                    cursor: self
+                        .client
+                        .read_cursor(guild_id, channel_id, author)
+                        .map_err(to_ipc)?,
+                })
+            }
+            Op::Permissions {
+                guild_id,
+                channel_id,
+            } => Ok(Reply::Permissions {
+                bits: self
+                    .client
+                    .permissions(guild_id, channel_id)
+                    .map_err(to_ipc)?,
+            }),
             Op::History {
                 guild_id,
                 channel_id,
@@ -8810,6 +8850,342 @@ mod tests {
         assert!(
             error.contains("author not on the roster"),
             "unexpected error: {error}"
+        );
+    }
+
+    /// Sign an arbitrary event kind for a test store.
+    fn signed_kind(
+        identity: &ovvc_core::Identity,
+        guild_id: GuildId,
+        channel_id: Option<ChannelId>,
+        seq: u64,
+        lamport: u64,
+        prev: Option<ovvc_core::EventId>,
+        kind: EventKind,
+    ) -> ovvc_core::SignedEvent {
+        identity
+            .sign_body(ovvc_core::EventBody {
+                version: ovvc_core::EVENT_VERSION,
+                guild_id,
+                channel_id,
+                author: identity.author_id(),
+                seq,
+                lamport,
+                timestamp: ovvc_core::now_unix(),
+                prev,
+                kind,
+            })
+            .expect("sign event")
+    }
+
+    /// Append an event kind to `store` on `identity`'s author chain.
+    fn append_signed(
+        store: &mut dyn Storage,
+        identity: &ovvc_core::Identity,
+        guild_id: GuildId,
+        channel_id: Option<ChannelId>,
+        kind: EventKind,
+    ) -> ovvc_core::SignedEvent {
+        let last = last_author_event(store, guild_id, identity.author_id());
+        let lamport = store.guild_lamport(guild_id).expect("guild lamport") + 1;
+        let (seq, prev) = match last {
+            Some(event) => (
+                event.body.seq + 1,
+                Some(event.id().expect("previous event id")),
+            ),
+            None => (0, None),
+        };
+        let event = signed_kind(identity, guild_id, channel_id, seq, lamport, prev, kind);
+        assert!(
+            store.import_event(event.clone()).expect("import event"),
+            "the test event must be new"
+        );
+        event
+    }
+
+    /// The last event `author` wrote, needed to continue a signed chain.
+    fn last_author_event(
+        store: &dyn Storage,
+        guild_id: GuildId,
+        author: AuthorId,
+    ) -> Option<ovvc_core::SignedEvent> {
+        let mut from = ovvc_core::SyncCursor::start();
+        let mut last = None;
+        loop {
+            let page = store
+                .events_after(guild_id, from, 500, usize::MAX)
+                .expect("forward page");
+            if page.events.is_empty() {
+                break;
+            }
+            for event in &page.events {
+                if event.body.author == author {
+                    last = Some(event.clone());
+                }
+            }
+            from = ovvc_core::SyncCursor::after(page.events.last().expect("non-empty"))
+                .expect("cursor after the page");
+            if !page.more {
+                break;
+            }
+        }
+        last
+    }
+
+    #[tokio::test]
+    async fn forward_history_and_the_read_cursor_come_back_from_the_daemon() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let Reply::GuildCreated(guild) = daemon
+            .dispatch(Op::CreateGuild {
+                name: "forward".to_string(),
+            })
+            .await
+            .expect("create guild")
+        else {
+            panic!("expected a created guild");
+        };
+        let channel = daemon
+            .client
+            .default_channel(guild.id)
+            .expect("default channel");
+        for body in ["first", "second", "third"] {
+            daemon
+                .client
+                .post_message(guild.id, channel.id, body)
+                .expect("post message");
+        }
+
+        let Reply::Events(backwards) = daemon
+            .dispatch(Op::History {
+                guild_id: guild.id,
+                channel_id: channel.id,
+                limit: 50,
+            })
+            .await
+            .expect("newest-first history")
+        else {
+            panic!("expected events");
+        };
+        let Reply::HistoryPage(forward_channel) = daemon
+            .dispatch(Op::ChannelEventsAfter {
+                guild_id: guild.id,
+                channel_id: channel.id,
+                cursor: None,
+                limit: 50,
+            })
+            .await
+            .expect("channel forward page")
+        else {
+            panic!("expected a history page");
+        };
+        let forward_ids: Vec<_> = forward_channel
+            .events
+            .iter()
+            .map(|event| event.id().expect("event id"))
+            .collect();
+        let backward_ids: Vec<_> = backwards
+            .iter()
+            .map(|event| event.id().expect("event id"))
+            .collect();
+        assert_eq!(
+            forward_ids, backward_ids,
+            "the daemon's stored history and a forward page carry the same events in the same order"
+        );
+        assert!(!forward_channel.more);
+
+        let Reply::HistoryPage(forward_guild) = daemon
+            .dispatch(Op::EventsAfter {
+                guild_id: guild.id,
+                cursor: None,
+                limit: 100,
+            })
+            .await
+            .expect("guild forward page")
+        else {
+            panic!("expected a history page");
+        };
+        assert!(forward_guild.events.len() >= forward_channel.events.len());
+        assert!(!forward_guild.more);
+
+        // Nothing marked yet: the watermark is the start of the log.
+        let Reply::ReadCursor { cursor } = daemon
+            .dispatch(Op::ReadCursor {
+                guild_id: guild.id,
+                channel_id: channel.id,
+            })
+            .await
+            .expect("read cursor")
+        else {
+            panic!("expected a read cursor");
+        };
+        assert_eq!(cursor, ovvc_core::SyncCursor::start());
+
+        let third = forward_channel.events.last().expect("the newest event");
+        let third_id = third.id().expect("event id");
+        daemon
+            .client
+            .mark_read(guild.id, channel.id, third_id)
+            .expect("mark read");
+
+        let Reply::ReadCursor { cursor } = daemon
+            .dispatch(Op::ReadCursor {
+                guild_id: guild.id,
+                channel_id: channel.id,
+            })
+            .await
+            .expect("read cursor")
+        else {
+            panic!("expected a read cursor");
+        };
+        assert_eq!(
+            cursor.event_id,
+            Some(third_id),
+            "the stored watermark names the marked event"
+        );
+        assert!(cursor.lamport > 0);
+    }
+
+    #[tokio::test]
+    async fn permissions_for_the_founder_are_the_full_set() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let Reply::GuildCreated(guild) = daemon
+            .dispatch(Op::CreateGuild {
+                name: "founder-permissions".to_string(),
+            })
+            .await
+            .expect("create guild")
+        else {
+            panic!("expected a created guild");
+        };
+        let channel = daemon
+            .client
+            .default_channel(guild.id)
+            .expect("default channel");
+
+        let Reply::Permissions { bits } = daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild.id,
+                channel_id: channel.id,
+            })
+            .await
+            .expect("permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_eq!(bits, u64::MAX, "the founder floor is every bit");
+    }
+
+    #[tokio::test]
+    async fn permissions_for_a_limited_member_reflect_the_removed_bit_without_leaking() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let alice = ovvc_core::Identity::from_seed([71u8; 32]);
+        let mut store = ovvc_client::Store::open(dir.path()).expect("store");
+        let created = store
+            .create_guild("limited-permissions", &alice)
+            .expect("create guild");
+        let guild = created.guild.id;
+        let general = created.general.id;
+        let hidden = store
+            .create_channel(guild, "hidden", &alice)
+            .expect("create hidden channel");
+        let everyone = ovvc_core::everyone_role_id(guild);
+
+        // @everyone keeps VIEW_CHANNEL but loses SEND_MESSAGES in `general`,
+        // and loses VIEW_CHANNEL in `hidden`.
+        append_signed(
+            &mut store,
+            &alice,
+            guild,
+            None,
+            EventKind::ChannelOverrideSet {
+                role_id: everyone,
+                target: general,
+                allow: 0,
+                deny: ovvc_core::Permission::SEND_MESSAGES,
+            },
+        );
+        append_signed(
+            &mut store,
+            &alice,
+            guild,
+            None,
+            EventKind::ChannelOverrideSet {
+                role_id: everyone,
+                target: hidden.id,
+                allow: 0,
+                deny: ovvc_core::Permission::VIEW_CHANNEL,
+            },
+        );
+
+        // Bob shares the store but is not the founder, so the role gate has to
+        // evaluate the overrides instead of returning the founder floor.
+        let bob = ovvc_core::Identity::from_seed([72u8; 32]);
+        let client = Arc::new(
+            Client::with_storage(bob, ovvc_client::shared_storage(store))
+                .expect("in-process client"),
+        );
+        let (shutdown, _) = watch::channel(false);
+        let daemon = Daemon::new(
+            client,
+            Arc::new(ovvc_config::Config::default()),
+            dir.path().to_path_buf(),
+            Endpoint::Unix(dir.path().join("daemon.sock")),
+            shutdown,
+            None,
+        );
+
+        let Reply::Permissions { bits } = daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: general,
+            })
+            .await
+            .expect("general permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_eq!(
+            bits & ovvc_core::Permission::SEND_MESSAGES,
+            0,
+            "the channel override removes the send bit"
+        );
+        assert_ne!(
+            bits & ovvc_core::Permission::VIEW_CHANNEL,
+            0,
+            "the same channel stays visible"
+        );
+
+        let Reply::Permissions { bits: hidden_bits } = daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: hidden.id,
+            })
+            .await
+            .expect("hidden permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_eq!(
+            hidden_bits & ovvc_core::Permission::VIEW_CHANNEL,
+            0,
+            "a channel the author cannot see still answers, without the view bit"
+        );
+
+        // The reply is Bob's own bits. Alice, the founder, answers `u64::MAX`
+        // in the same channel, so a reply that matched her would be a leak.
+        let founder_bits = {
+            let storage = daemon.client.storage();
+            let store = storage.lock().expect("store lock");
+            store
+                .permissions_at(guild, alice.author_id(), Some(hidden.id))
+                .expect("founder permissions")
+        };
+        assert_eq!(founder_bits, u64::MAX);
+        assert_ne!(
+            hidden_bits, founder_bits,
+            "the handler must not answer with another member's bits"
         );
     }
 }
