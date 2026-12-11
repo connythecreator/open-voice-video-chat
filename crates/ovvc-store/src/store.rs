@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -349,6 +350,85 @@ const AUTHOR_BUDGET_ERROR: &str = "author log budget exhausted";
 /// everything the previous batch committed.
 const RECOVERY_BATCH_EVENTS: usize = 5_000;
 
+/// How many imported events one page batch may hold before it commits.
+///
+/// The sync protocol sends at most `SYNC_BATCH` (500) events per page, so a
+/// page of content events normally flushes exactly once. A smaller chunk than
+/// `RECOVERY_BATCH_EVENTS` keeps a single fsync burst short (well under the
+/// segment size) and bounds how long a batch can sit between two commits.
+const IMPORT_BATCH_EVENTS: usize = 500;
+
+/// Byte ceiling for one import batch, independent of the event count.
+///
+/// Records may be up to `MAX_RECORD_BYTES` (1 MiB), so an event-count-only cap
+/// could hold half a gigabyte. 4 MiB is a handful of maximum-size events or
+/// thousands of ordinary ones, and keeps the log write burst one fsync.
+const IMPORT_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// One page of imported events waiting for its single log sync and commit pair.
+///
+/// Only events that change no index row `validate_import` reasons about are
+/// queued here: messages, reactions, read markers, profile updates and DM
+/// announcements. A channel, member, roster, role or guild event flushes the
+/// batch and is committed alone, so the next event in the page still sees the
+/// row it wrote. Everything below is the small amount of state a content event
+/// *does* change, projected forward so the next validation sees its own page.
+struct PendingImport {
+    guild_id: GuildId,
+    bytes: usize,
+    last_lamport: u64,
+    events: Vec<(EventLocation, SignedEvent)>,
+    /// Event id -> index into `events`, so a duplicate or a reply target from
+    /// earlier in the same page resolves without touching the log.
+    by_id: HashMap<EventId, usize>,
+    /// Committed author head advanced by every event in the batch.
+    authors: HashMap<AuthorId, AuthorState>,
+}
+
+impl PendingImport {
+    fn new(guild_id: GuildId) -> Self {
+        Self {
+            guild_id,
+            bytes: 0,
+            last_lamport: 0,
+            events: Vec::new(),
+            by_id: HashMap::new(),
+            authors: HashMap::new(),
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.events.len() >= IMPORT_BATCH_EVENTS || self.bytes >= IMPORT_BATCH_BYTES
+    }
+}
+
+/// Whether an event can wait for the end of the page to be indexed.
+///
+/// A batch holds only events that write no metadata row another validation
+/// reads: no channel, category, member, roster, role, guild or moderation row.
+/// The conservative default is "commit alone", so a new kind never slips into
+/// a batch before somebody has checked what it writes.
+fn import_can_batch(kind: &EventKind) -> bool {
+    match kind {
+        EventKind::Message { .. }
+        | EventKind::MessageV2 { .. }
+        | EventKind::MessageV3 { .. }
+        | EventKind::MessageEdited { .. }
+        | EventKind::MessageDeleted { .. }
+        | EventKind::MessagePurged { .. }
+        | EventKind::ReactionAdded { .. }
+        | EventKind::ReactionRemoved { .. }
+        | EventKind::ReadUpTo { .. }
+        | EventKind::MemberProfileUpdated { .. }
+        | EventKind::MemberProfileUpdatedV2 { .. }
+        | EventKind::DirectMessageOpened { .. } => true,
+        // Unknown kinds write nothing except the generic event rows, apart
+        // from the adopted-roster marker, which is guild policy.
+        EventKind::Unknown { tag, .. } => *tag != ROSTER_ADOPTED_KIND_TAG,
+        _ => false,
+    }
+}
+
 /// One channel's sidebar placement.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct ChannelLayout {
@@ -379,15 +459,35 @@ enum RoleLookup {
 pub struct Store {
     shards: ShardRouter,
     root: PathBuf,
-    logs: HashMap<GuildId, AppendLog>,
+    /// Open append logs, one per guild. Behind a `RefCell` so the read path can
+    /// settle a pending import batch (which needs `&mut AppendLog`) without
+    /// making every read take `&mut self`.
+    logs: RefCell<HashMap<GuildId, AppendLog>>,
+    /// The import page currently waiting for its one sync and commit pair.
+    pending_import: RefCell<Option<PendingImport>>,
     /// A test-only fault injector for the index commit. It lets the durability
     /// tests leave the payload durable but the index behind, which is the state
     /// a real failed commit produces.
     #[cfg(test)]
     fail_index_commit: AtomicBool,
+    /// A test-only switch that abandons the batch exactly where a crash between
+    /// the log fsync and the index commit would: the payload is durable, the
+    /// index transaction never runs, and no in-process recovery follows.
+    #[cfg(test)]
+    crash_before_index_commit: AtomicBool,
     /// How many times recovery has run. Only the durability tests read it.
     #[cfg(test)]
     recoveries: AtomicUsize,
+    /// Index transaction pairs committed by the import path. Only the batching
+    /// tests read it.
+    #[cfg(test)]
+    import_commits: AtomicUsize,
+    /// Log fsyncs issued by the import path. Only the batching tests read it.
+    #[cfg(test)]
+    syncs: AtomicUsize,
+    /// Records recovery indexed in one pass. Only the crash test reads it.
+    #[cfg(test)]
+    recovery_indexed: AtomicUsize,
 }
 
 impl Store {
@@ -403,11 +503,20 @@ impl Store {
         let mut store = Self {
             shards,
             root: root.to_path_buf(),
-            logs: HashMap::new(),
+            logs: RefCell::new(HashMap::new()),
+            pending_import: RefCell::new(None),
             #[cfg(test)]
             fail_index_commit: AtomicBool::new(false),
             #[cfg(test)]
+            crash_before_index_commit: AtomicBool::new(false),
+            #[cfg(test)]
             recoveries: AtomicUsize::new(0),
+            #[cfg(test)]
+            import_commits: AtomicUsize::new(0),
+            #[cfg(test)]
+            syncs: AtomicUsize::new(0),
+            #[cfg(test)]
+            recovery_indexed: AtomicUsize::new(0),
         };
         store.recover()?;
         Ok(store)
@@ -1000,6 +1109,13 @@ impl Store {
     ///
     /// Returns `true` when the event was new and appended, `false` when it was
     /// already present.
+    ///
+    /// Every event is validated and signature-checked one at a time, exactly as
+    /// before. The I/O is what changes: content events wait in a bounded page
+    /// batch, and the batch is made durable with one log fsync followed by one
+    /// guild-shard transaction and one meta transaction (see
+    /// [`Store::flush_import_batch`]). An event that writes a row another
+    /// validation reads flushes the batch and is committed on its own.
     fn import_event_inner(&mut self, event: SignedEvent) -> Result<bool> {
         // Validate cheap, purely structural fields before paying for an
         // Ed25519 verification. An oversized body must be rejected without
@@ -1016,7 +1132,167 @@ impl Store {
         // and budget, so an unsigned stranger cannot grow either record.
         self.link_author_history(&event)?;
         self.check_author_budget(&event)?;
-        self.append_signed_event(event)
+        if import_can_batch(&event.body.kind) {
+            self.queue_import(event_id, event)
+        } else {
+            // A structural event writes a row the next validation reads. Make
+            // the content page durable first, then commit this event alone, so
+            // the next event in the page still sees the row it wrote.
+            self.flush_import_batch()?;
+            let imported = self.append_signed_event(event)?;
+            Ok(imported)
+        }
+    }
+
+    /// Append one validated content event to the open page batch.
+    ///
+    /// The record is written but not fsynced and not indexed yet. The batch is
+    /// bounded by both event count and bytes so a page cannot hold the store
+    /// allocation or a single fsync burst open without limit.
+    fn queue_import(&mut self, event_id: EventId, event: SignedEvent) -> Result<bool> {
+        let guild_id = event.body.guild_id;
+        // A store serves several guilds but a batch belongs to one log. A
+        // page from another guild starts a new batch.
+        if self
+            .pending_import
+            .borrow()
+            .as_ref()
+            .is_some_and(|batch| batch.guild_id != guild_id)
+        {
+            self.flush_import_batch()?;
+        }
+
+        let payload = event.to_bytes()?;
+        let location = match self.with_log(guild_id, |log| log.append_unsynced(&payload)) {
+            Ok(location) => location,
+            Err(error) => {
+                // Records before the failed one are written. Make them durable
+                // and indexed before reporting the failure, so the caller's
+                // view of what landed stays true.
+                self.flush_import_batch()?;
+                return Err(error);
+            }
+        };
+
+        let author = event.body.author;
+        let old_state = self.read_author_state(guild_id, author)?;
+        let new_state = advance_author_state(old_state, &event.body, event_id);
+        {
+            let mut pending = self.pending_import.borrow_mut();
+            let batch = pending.get_or_insert_with(|| PendingImport::new(guild_id));
+            let index = batch.events.len();
+            batch.bytes += payload.len();
+            batch.last_lamport = batch.last_lamport.max(event.body.lamport);
+            batch.by_id.insert(event_id, index);
+            batch.authors.insert(author, new_state);
+            batch.events.push((location, event));
+        }
+
+        if self
+            .pending_import
+            .borrow()
+            .as_ref()
+            .is_some_and(PendingImport::is_full)
+        {
+            self.flush_import_batch()?;
+        }
+        Ok(true)
+    }
+
+    /// Commit the open import batch: one log fsync, one guild transaction, one
+    /// meta transaction.
+    ///
+    /// Crash boundary: the payloads are made durable by the fsync first, then
+    /// the guild shard commits, then the meta shard commits the event
+    /// directory and the advance of the durable recovery cursor. A crash
+    /// between the fsync and the guild commit leaves complete records in the
+    /// log but no index row; the cursor still stops inside the previous batch,
+    /// so the next open replays this page (plus at most that one re-read
+    /// record). A crash between the two commits leaves guild rows but no meta
+    /// row; the same replay rewrites both idempotently. Nothing here claims
+    /// per-event atomicity: an event is durable at the batch boundary, not when
+    /// `import_event` returns.
+    ///
+    /// A failed commit runs the same recovery as the single-event path: reopen
+    /// and repair the guild log, then re-index from the durable cursor, and
+    /// report the original error only if a payload still has no row.
+    fn flush_import_batch(&self) -> Result<()> {
+        let Some(batch) = self.pending_import.borrow_mut().take() else {
+            return Ok(());
+        };
+        if batch.events.is_empty() {
+            return Ok(());
+        }
+
+        #[cfg(test)]
+        if self.crash_before_index_commit.load(Ordering::SeqCst) {
+            // The log is durable and the batch is dropped without an index
+            // commit, exactly the window a SIGKILL there leaves behind.
+            self.crash_before_index_commit
+                .store(false, Ordering::SeqCst);
+            self.with_log(batch.guild_id, |log| log.sync_data())?;
+            #[cfg(test)]
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        let guild_id = batch.guild_id;
+        match self.try_flush_import_batch(&batch) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let path = self.guild_dir(guild_id);
+                self.recover_guild(guild_id, &path, false)?;
+                for (_, event) in &batch.events {
+                    if !self.has_event_inner(event.id()?)? {
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn try_flush_import_batch(&self, batch: &PendingImport) -> Result<()> {
+        let guild_id = batch.guild_id;
+        // One fsync for the whole burst. A reader may already see the bytes,
+        // but they are only promised durable after this returns.
+        let position = self.with_log(guild_id, |log| {
+            log.sync_data()?;
+            Ok(log.position())
+        })?;
+        #[cfg(test)]
+        self.syncs.fetch_add(1, Ordering::SeqCst);
+
+        // The guild shard commits first: the payloads are durable in that
+        // guild's log, so recovery can rebuild the meta directory from it.
+        let guild_db = self.guild_db(guild_id)?;
+        let guild_txn = guild_db.begin_write()?;
+        for (location, event) in &batch.events {
+            insert_guild_event_indexes(&guild_txn, event.id()?, *location, event, true)?;
+        }
+
+        #[cfg(test)]
+        if self.fail_index_commit.swap(false, Ordering::SeqCst) {
+            // Leave both transactions uncommitted, exactly as a failed commit
+            // does, then report the failure.
+            return Err(CoreError::Backend("injected index commit failure".to_string()).into());
+        }
+
+        guild_txn.commit()?;
+
+        // The meta transaction carries the event directory *and* the durable
+        // cursor, so a committed batch can never be followed by a cursor that
+        // still points before it, and a failed one never advances the cursor.
+        let meta_txn = self.shards.meta().begin_write()?;
+        for (location, event) in &batch.events {
+            insert_meta_event_indexes(&meta_txn, event.id()?, guild_id, *location, event)?;
+        }
+        write_recovery_cursor_in(&meta_txn, guild_id, &position)?;
+        meta_txn.commit()?;
+
+        #[cfg(test)]
+        self.import_commits.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Refuse an import once its author has used up the commune's log budget.
@@ -2464,9 +2740,28 @@ impl Store {
     }
 
     fn has_event_inner(&self, event_id: EventId) -> Result<bool> {
+        // A page batch is already appended and validated; a duplicate in the
+        // same page must be reported as stored even though its index row waits
+        // for the batch commit.
+        if self
+            .pending_import
+            .borrow()
+            .as_ref()
+            .is_some_and(|batch| batch.by_id.contains_key(&event_id))
+        {
+            return Ok(true);
+        }
         let txn = self.shards.meta().begin_read()?;
         let table = txn.open_table(EVENTS_BY_ID)?;
         Ok(table.get(event_id.as_bytes().as_slice())?.is_some())
+    }
+
+    /// A validated event waiting in the open page batch.
+    fn pending_event(&self, event_id: EventId) -> Option<SignedEvent> {
+        let pending = self.pending_import.borrow();
+        let batch = pending.as_ref()?;
+        let index = *batch.by_id.get(&event_id)?;
+        Some(batch.events[index].1.clone())
     }
 
     fn events_after_inner(
@@ -3261,6 +3556,12 @@ impl Store {
     }
 
     fn get_event_inner(&self, guild_id: GuildId, event_id: EventId) -> Result<Option<SignedEvent>> {
+        // A target earlier in the same page is validated against the event this
+        // store has already accepted, not treated as an orphan because its
+        // index row is waiting for the batch commit.
+        if let Some(event) = self.pending_event(event_id) {
+            return Ok((event.body.guild_id == guild_id).then_some(event));
+        }
         let event_ref = {
             let txn = self.shards.meta().begin_read()?;
             let table = txn.open_table(EVENTS_BY_ID)?;
@@ -3369,18 +3670,24 @@ impl Store {
     /// index are addressed by event id, not by call order.
     fn append_signed_event(&mut self, event: SignedEvent) -> Result<bool> {
         let event_id = event.id()?;
+        // A local or structural append must not be ordered behind an open page
+        // batch: it reads the author head and the guild clock, which the batch
+        // has advanced but not committed.
+        self.flush_import_batch()?;
         if self.has_event_inner(event_id)? {
             return Ok(false);
         }
 
         let guild_id = event.body.guild_id;
         let payload = event.to_bytes()?;
-        let guild_dir = self.guild_dir(guild_id);
-        create_dir_private(&guild_dir)?;
-        let log = log_for(&self.root, &mut self.logs, guild_id)?;
-        let location = log.append(&payload)?;
+        let (location, position) = self.with_log(guild_id, |log| {
+            let location = log.append(&payload)?;
+            Ok((location, log.position()))
+        })?;
+        #[cfg(test)]
+        self.syncs.fetch_add(1, Ordering::SeqCst);
 
-        self.commit_event_indexes(event_id, location, &event)?;
+        self.commit_event_indexes(event_id, location, &position, &event)?;
         Ok(true)
     }
 
@@ -3398,9 +3705,10 @@ impl Store {
         &mut self,
         event_id: EventId,
         location: EventLocation,
+        position: &ScanPosition,
         event: &SignedEvent,
     ) -> Result<()> {
-        match self.try_commit_event_indexes(event_id, location, event) {
+        match self.try_commit_event_indexes(event_id, location, position, event) {
             Ok(()) => Ok(()),
             Err(error) => {
                 let guild_id = event.body.guild_id;
@@ -3419,6 +3727,7 @@ impl Store {
         &self,
         event_id: EventId,
         location: EventLocation,
+        position: &ScanPosition,
         event: &SignedEvent,
     ) -> Result<()> {
         let guild_id = event.body.guild_id;
@@ -3427,6 +3736,9 @@ impl Store {
         insert_guild_event_indexes(&guild_txn, event_id, location, event, true)?;
         let meta_txn = self.shards.meta().begin_write()?;
         insert_meta_event_indexes(&meta_txn, event_id, guild_id, location, event)?;
+        // The cursor travels in the same meta transaction as the directory
+        // row, so it can never name a record whose index row is not durable.
+        write_recovery_cursor_in(&meta_txn, guild_id, position)?;
 
         #[cfg(test)]
         if self.fail_index_commit.swap(false, Ordering::SeqCst) {
@@ -3439,10 +3751,25 @@ impl Store {
         // that guild's log, so recovery can rebuild the meta directory from it.
         guild_txn.commit()?;
         meta_txn.commit()?;
+        #[cfg(test)]
+        self.import_commits.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     fn read_author_state(&self, guild_id: GuildId, author: AuthorId) -> Result<AuthorState> {
+        // An open page batch advances its authors' heads before the commit.
+        // `link_author_history` and the budget check must see that projection,
+        // otherwise the second event from an author in one page would be
+        // refused as a fork.
+        if let Some(state) = self
+            .pending_import
+            .borrow()
+            .as_ref()
+            .filter(|batch| batch.guild_id == guild_id)
+            .and_then(|batch| batch.authors.get(&author))
+        {
+            return Ok(*state);
+        }
         let db = self.guild_db(guild_id)?;
         let txn = db.begin_read()?;
         let table = txn.open_table(AUTHOR_STATE)?;
@@ -3453,17 +3780,52 @@ impl Store {
     }
 
     fn read_guild_clock(&self, guild_id: GuildId) -> Result<GuildClock> {
-        let db = self.guild_db(guild_id)?;
-        let txn = db.begin_read()?;
-        let table = txn.open_table(GUILD_CLOCK)?;
-        let Some(value) = table.get(guild_id.as_bytes().as_slice())? else {
-            return Ok(GuildClock::default());
+        let committed = {
+            let db = self.guild_db(guild_id)?;
+            let txn = db.begin_read()?;
+            let table = txn.open_table(GUILD_CLOCK)?;
+            match table.get(guild_id.as_bytes().as_slice())? {
+                Some(value) => postcard::from_bytes(value.value())?,
+                None => GuildClock::default(),
+            }
         };
-        Ok(postcard::from_bytes(value.value())?)
+        // An open page batch has not written GUILD_CLOCK yet, but these are the
+        // newest events this store has seen: a local write or the next import
+        // must not order itself behind them.
+        let pending = self
+            .pending_import
+            .borrow()
+            .as_ref()
+            .filter(|batch| batch.guild_id == guild_id)
+            .map_or(0, |batch| batch.last_lamport);
+        Ok(GuildClock {
+            last_lamport: committed.last_lamport.max(pending),
+        })
     }
 
     fn guild_dir(&self, guild_id: GuildId) -> PathBuf {
         guild_dir(&self.root, guild_id)
+    }
+
+    /// Run `action` against the open append log for `guild_id`.
+    ///
+    /// Opening is lazy and the log is kept for the process lifetime. It lives
+    /// behind a `RefCell` so a read-only method can settle a pending import
+    /// batch (which needs `&mut AppendLog` for the fsync) without taking
+    /// `&mut self`.
+    fn with_log<R>(
+        &self,
+        guild_id: GuildId,
+        action: impl FnOnce(&mut AppendLog) -> Result<R>,
+    ) -> Result<R> {
+        let mut logs = self.logs.borrow_mut();
+        if !logs.contains_key(&guild_id) {
+            let dir = self.guild_dir(guild_id);
+            create_dir_private(&dir)?;
+            logs.insert(guild_id, AppendLog::open(&dir)?);
+        }
+        let log = logs.get_mut(&guild_id).expect("inserted above");
+        action(log)
     }
 
     fn recover(&mut self) -> Result<()> {
@@ -3582,7 +3944,7 @@ impl Store {
     /// failed index commit: it reopens (and repairs) that guild's log, then
     /// indexes only what the cursor is missing, instead of rebuilding every
     /// guild from a write path.
-    fn recover_guild(&mut self, guild_id: GuildId, path: &Path, fresh: bool) -> Result<bool> {
+    fn recover_guild(&self, guild_id: GuildId, path: &Path, fresh: bool) -> Result<bool> {
         #[cfg(test)]
         self.recoveries.fetch_add(1, Ordering::SeqCst);
         let db = self.guild_db(guild_id)?;
@@ -3608,7 +3970,8 @@ impl Store {
         // segment, and the opened log is kept for the first append so it does
         // not re-scan either.
         let log = AppendLog::open_from(path, resume)?;
-        self.logs.insert(guild_id, log);
+        let truncated = log.truncated();
+        self.logs.borrow_mut().insert(guild_id, log);
         let incremental = resume.is_some();
 
         let db = Arc::clone(&db);
@@ -3662,6 +4025,8 @@ impl Store {
                 return Ok(());
             }
             event.verify()?;
+            #[cfg(test)]
+            self.recovery_indexed.fetch_add(1, Ordering::SeqCst);
             pending.push((location, event));
             if pending.len() >= RECOVERY_BATCH_EVENTS {
                 flush_recovery_batch(&db, self.shards.meta(), guild_id, &mut pending)?;
@@ -3670,7 +4035,10 @@ impl Store {
         })?;
         flush_recovery_batch(&db, self.shards.meta(), guild_id, &mut pending)?;
         write_recovery_cursor(self.shards.meta(), guild_id, &position)?;
-        Ok(!incremental)
+        // A repaired tail means an index row may point at the record that was
+        // just cut. Report the guild as rescanned so the caller prunes it; a
+        // clean resume is the only case that does not need the pass.
+        Ok(!incremental || truncated)
     }
 
     /// Whether a guild's shard already has the event-index row for one event.
@@ -3809,12 +4177,24 @@ fn read_recovery_cursor(db: &Database, guild_id: GuildId) -> Result<Option<ScanP
 /// Persist a guild's recovery cursor once its log has been indexed.
 fn write_recovery_cursor(db: &Database, guild_id: GuildId, position: &ScanPosition) -> Result<()> {
     let txn = db.begin_write()?;
-    {
-        let mut table = txn.open_table(RECOVERY_STATE)?;
-        let value = postcard::to_allocvec(position)?;
-        table.insert(guild_id.as_bytes().as_slice(), value.as_slice())?;
-    }
+    write_recovery_cursor_in(&txn, guild_id, position)?;
     txn.commit()?;
+    Ok(())
+}
+
+/// Write the cursor into an existing meta transaction.
+///
+/// The import path puts this row in the same transaction as the event
+/// directory rows, so a committed batch and its cursor advance are one durable
+/// step and a failed batch cannot leave the cursor ahead of the index.
+fn write_recovery_cursor_in(
+    txn: &WriteTransaction,
+    guild_id: GuildId,
+    position: &ScanPosition,
+) -> Result<()> {
+    let mut table = txn.open_table(RECOVERY_STATE)?;
+    let value = postcard::to_allocvec(position)?;
+    table.insert(guild_id.as_bytes().as_slice(), value.as_slice())?;
     Ok(())
 }
 
@@ -4276,6 +4656,20 @@ fn insert_meta_event_indexes(
     Ok(())
 }
 
+/// Advance one author's head for an event that is about to be indexed.
+///
+/// Shared by the write path and the import batch's projection so the in-memory
+/// view a queued event validates against cannot drift from the row redb will
+/// hold after the commit.
+fn advance_author_state(old: AuthorState, body: &EventBody, event_id: EventId) -> AuthorState {
+    let is_latest = body.seq >= old.next_seq;
+    AuthorState {
+        next_seq: old.next_seq.max(body.seq.saturating_add(1)),
+        last_lamport: old.last_lamport.max(body.lamport),
+        prev: if is_latest { Some(event_id) } else { old.prev },
+    }
+}
+
 /// Write the per-guild index rows for one event into that guild's shard.
 ///
 /// The global `EVENTS_BY_ID` directory and the `GUILDS` row are written by
@@ -4343,16 +4737,7 @@ fn insert_guild_event_indexes(
         let value = postcard::to_allocvec(&conflict)?;
         table.insert(key.as_slice(), value.as_slice())?;
     }
-    let is_latest = body.seq >= old_state.next_seq;
-    let new_state = AuthorState {
-        next_seq: old_state.next_seq.max(body.seq.saturating_add(1)),
-        last_lamport: old_state.last_lamport.max(body.lamport),
-        prev: if is_latest {
-            Some(event_id)
-        } else {
-            old_state.prev
-        },
-    };
+    let new_state = advance_author_state(old_state, body, event_id);
     {
         let mut table = txn.open_table(AUTHOR_STATE)?;
         let key = author_key(body.guild_id, body.author);
@@ -4819,21 +5204,6 @@ fn insert_guild_event_indexes(
     Ok(())
 }
 
-fn log_for<'a>(
-    root: &Path,
-    logs: &'a mut HashMap<GuildId, AppendLog>,
-    guild_id: GuildId,
-) -> Result<&'a mut AppendLog> {
-    if let std::collections::hash_map::Entry::Vacant(entry) = logs.entry(guild_id) {
-        let dir = guild_dir(root, guild_id);
-        create_dir_private(&dir)?;
-        entry.insert(AppendLog::open(&dir)?);
-    }
-    Ok(logs
-        .get_mut(&guild_id)
-        .ok_or_else(|| CoreError::InvalidInput("failed to open event log".to_string()))?)
-}
-
 fn guild_dir(root: &Path, guild_id: GuildId) -> PathBuf {
     root.join("guilds").join(guild_id.to_hex())
 }
@@ -4998,8 +5368,27 @@ fn describe_event_id(id: Option<EventId>) -> String {
     }
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        // Closing the store is a page boundary: commit a batch that is still
+        // open instead of leaving acknowledged events only in the page cache.
+        // Errors are ignored here because a destructor cannot report them; the
+        // durable log and the recovery cursor still repair the record on the
+        // next open.
+        if !std::thread::panicking()
+            && self
+                .pending_import
+                .try_borrow()
+                .is_ok_and(|batch| batch.is_some())
+        {
+            let _ = self.flush_import_batch();
+        }
+    }
+}
+
 impl Storage for Store {
     fn create_guild(&mut self, name: &str, identity: &Identity) -> CoreResult<CreatedGuild> {
+        self.flush_import_batch()?;
         core_result(self.create_guild_inner(name, identity))
     }
 
@@ -5010,6 +5399,7 @@ impl Storage for Store {
         display_name: &str,
         identity: &Identity,
     ) -> CoreResult<CreatedGuild> {
+        self.flush_import_batch()?;
         core_result(self.create_guild_with_id_inner(guild_id, name, display_name, identity))
     }
 
@@ -5019,6 +5409,7 @@ impl Storage for Store {
         name: &str,
         identity: &Identity,
     ) -> CoreResult<ChannelMeta> {
+        self.flush_import_batch()?;
         core_result(
             self.create_channel_inner(guild_id, name, identity)
                 .map(|(channel, _)| channel),
@@ -5031,6 +5422,7 @@ impl Storage for Store {
         name: &str,
         identity: &Identity,
     ) -> CoreResult<(ChannelMeta, Option<SignedEvent>)> {
+        self.flush_import_batch()?;
         core_result(
             self.create_channel_inner(guild_id, name, identity)
                 .map(|(channel, event)| (channel, Some(event))),
@@ -5045,6 +5437,7 @@ impl Storage for Store {
         parent: Option<ChannelId>,
         identity: &Identity,
     ) -> CoreResult<(ChannelMeta, Option<SignedEvent>)> {
+        self.flush_import_batch()?;
         core_result(
             self.create_channel_in_inner(guild_id, name, kind, parent, identity)
                 .map(|(channel, event)| (channel, Some(event))),
@@ -5058,6 +5451,7 @@ impl Storage for Store {
         name: &str,
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
+        self.flush_import_batch()?;
         core_result(
             self.rename_channel_inner(guild_id, channel_id, name, identity)
                 .map(Some),
@@ -5071,6 +5465,7 @@ impl Storage for Store {
         parent: Option<ChannelId>,
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
+        self.flush_import_batch()?;
         core_result(
             self.move_channel_inner(guild_id, channel_id, parent, identity)
                 .map(Some),
@@ -5083,6 +5478,7 @@ impl Storage for Store {
         name: &str,
         identity: &Identity,
     ) -> CoreResult<(CategoryMeta, Option<SignedEvent>)> {
+        self.flush_import_batch()?;
         core_result(
             self.create_category_inner(guild_id, name, identity)
                 .map(|(category, event)| (category, Some(event))),
@@ -5090,10 +5486,12 @@ impl Storage for Store {
     }
 
     fn list_categories(&self, guild_id: GuildId) -> CoreResult<Vec<CategoryMeta>> {
+        self.flush_import_batch()?;
         core_result(self.list_categories_inner(guild_id))
     }
 
     fn list_channel_views(&self, guild_id: GuildId) -> CoreResult<Vec<ChannelView>> {
+        self.flush_import_batch()?;
         core_result(self.list_channel_views_inner(guild_id))
     }
 
@@ -5104,6 +5502,7 @@ impl Storage for Store {
         body: &str,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
         core_result(self.post_message_inner(guild_id, channel_id, body, identity))
     }
 
@@ -5117,6 +5516,7 @@ impl Storage for Store {
         attachments: &[Attachment],
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
         core_result(self.post_message_rich_inner(
             guild_id,
             channel_id,
@@ -5135,6 +5535,7 @@ impl Storage for Store {
         body: &str,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
         core_result(self.edit_message_inner(guild_id, target, body, identity))
     }
 
@@ -5144,6 +5545,7 @@ impl Storage for Store {
         target: EventId,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
         core_result(self.delete_message_inner(guild_id, target, identity))
     }
 
@@ -5154,6 +5556,7 @@ impl Storage for Store {
         emoji: &str,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
         core_result(self.add_reaction_inner(guild_id, target, emoji, identity))
     }
 
@@ -5164,6 +5567,7 @@ impl Storage for Store {
         emoji: &str,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
         core_result(self.remove_reaction_inner(guild_id, target, emoji, identity))
     }
 
@@ -5174,6 +5578,7 @@ impl Storage for Store {
         event_id: EventId,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
         core_result(self.mark_read_inner(guild_id, channel_id, event_id, identity))
     }
 
@@ -5182,6 +5587,7 @@ impl Storage for Store {
         guild_id: GuildId,
         author: AuthorId,
     ) -> CoreResult<HashMap<ChannelId, usize>> {
+        self.flush_import_batch()?;
         core_result(self.unread_counts_inner(guild_id, author))
     }
 
@@ -5190,6 +5596,7 @@ impl Storage for Store {
     }
 
     fn has_event(&self, event_id: EventId) -> CoreResult<bool> {
+        self.flush_import_batch()?;
         core_result(self.has_event_inner(event_id))
     }
 
@@ -5200,22 +5607,27 @@ impl Storage for Store {
         limit: usize,
         max_bytes: usize,
     ) -> CoreResult<EventPage> {
+        self.flush_import_batch()?;
         core_result(self.events_after_inner(guild_id, cursor, limit, max_bytes))
     }
 
     fn guild_lamport(&self, guild_id: GuildId) -> CoreResult<u64> {
+        self.flush_import_batch()?;
         core_result(self.guild_lamport_inner(guild_id))
     }
 
     fn list_guilds(&self) -> CoreResult<Vec<GuildMeta>> {
+        self.flush_import_batch()?;
         core_result(self.list_guilds_inner())
     }
 
     fn get_guild(&self, guild_id: GuildId) -> CoreResult<Option<GuildMeta>> {
+        self.flush_import_batch()?;
         core_result(self.get_guild_inner(guild_id))
     }
 
     fn list_channels(&self, guild_id: GuildId) -> CoreResult<Vec<ChannelMeta>> {
+        self.flush_import_batch()?;
         core_result(self.list_channels_inner(guild_id))
     }
 
@@ -5224,14 +5636,17 @@ impl Storage for Store {
         guild_id: GuildId,
         channel_id: ChannelId,
     ) -> CoreResult<Option<ChannelMeta>> {
+        self.flush_import_batch()?;
         core_result(self.get_channel_inner(guild_id, channel_id))
     }
 
     fn list_members(&self, guild_id: GuildId) -> CoreResult<Vec<MemberInfo>> {
+        self.flush_import_batch()?;
         core_result(self.list_members_inner(guild_id))
     }
 
     fn has_departed(&self, guild_id: GuildId, author: AuthorId) -> CoreResult<bool> {
+        self.flush_import_batch()?;
         core_result(self.has_departed_inner(guild_id, author))
     }
 
@@ -5241,6 +5656,7 @@ impl Storage for Store {
         author: AuthorId,
         position: SyncCursor,
     ) -> CoreResult<bool> {
+        self.flush_import_batch()?;
         core_result(self.author_was_member_at_inner(guild_id, author, position))
     }
 
@@ -5250,14 +5666,17 @@ impl Storage for Store {
         author: AuthorId,
         channel: Option<ChannelId>,
     ) -> CoreResult<u64> {
+        self.flush_import_batch()?;
         core_result(self.permissions_at_inner(guild_id, author, channel))
     }
 
     fn roster_adoption(&self, guild_id: GuildId) -> CoreResult<Option<RosterAdoption>> {
+        self.flush_import_batch()?;
         core_result(self.roster_adoption_inner(guild_id))
     }
 
     fn roster_established(&self, guild_id: GuildId) -> CoreResult<bool> {
+        self.flush_import_batch()?;
         core_result(self.roster_established_inner(guild_id))
     }
 
@@ -5266,6 +5685,7 @@ impl Storage for Store {
         guild_id: GuildId,
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
+        self.flush_import_batch()?;
         core_result(self.adopt_roster_inner(guild_id, identity))
     }
 
@@ -5274,6 +5694,7 @@ impl Storage for Store {
         guild_id: GuildId,
         author: AuthorId,
     ) -> CoreResult<Option<PrevConflict>> {
+        self.flush_import_batch()?;
         core_result(self.author_prev_conflict_inner(guild_id, author))
     }
 
@@ -5283,6 +5704,7 @@ impl Storage for Store {
         display_name: &str,
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
+        self.flush_import_batch()?;
         core_result(self.append_member_joined_inner(guild_id, display_name, identity))
     }
 
@@ -5293,6 +5715,7 @@ impl Storage for Store {
         admission: AdmissionProof,
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
+        self.flush_import_batch()?;
         core_result(self.append_member_joined_v2_inner(guild_id, display_name, admission, identity))
     }
 
@@ -5301,6 +5724,7 @@ impl Storage for Store {
         guild_id: GuildId,
         invite_id: [u8; ovvc_core::invite::INVITE_ID_BYTES],
     ) -> CoreResult<Option<AdmissionRecord>> {
+        self.flush_import_batch()?;
         core_result(self.admission_for_invite_inner(guild_id, invite_id))
     }
 
@@ -5313,10 +5737,12 @@ impl Storage for Store {
         links: &[String],
         avatar: Option<AttachmentId>,
     ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
         core_result(self.set_profile_inner(guild_id, about, pronouns, links, avatar, identity))
     }
 
     fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> CoreResult<MemberProfile> {
+        self.flush_import_batch()?;
         core_result(self.member_profile_inner(guild_id, author))
     }
 
@@ -5328,6 +5754,7 @@ impl Storage for Store {
         dm: GuildId,
         identity: &Identity,
     ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
         core_result(self.announce_direct_message_inner(guild_id, channel_id, peer, dm, identity))
     }
 
@@ -5337,6 +5764,7 @@ impl Storage for Store {
         display_name: &str,
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
+        self.flush_import_batch()?;
         core_result(self.set_display_name_inner(guild_id, display_name, identity))
     }
 
@@ -5345,6 +5773,7 @@ impl Storage for Store {
         guild_id: GuildId,
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
+        self.flush_import_batch()?;
         core_result(self.leave_guild_inner(guild_id, identity))
     }
 
@@ -5354,6 +5783,7 @@ impl Storage for Store {
         channel_id: ChannelId,
         limit: usize,
     ) -> CoreResult<Vec<SignedEvent>> {
+        self.flush_import_batch()?;
         core_result(self.history_inner(guild_id, channel_id, limit))
     }
 
@@ -5364,10 +5794,12 @@ impl Storage for Store {
         cursor: Option<SyncCursor>,
         limit: usize,
     ) -> CoreResult<EventPage> {
+        self.flush_import_batch()?;
         core_result(self.history_before_inner(guild_id, channel_id, cursor, limit))
     }
 
     fn get_event(&self, guild_id: GuildId, event_id: EventId) -> CoreResult<Option<SignedEvent>> {
+        self.flush_import_batch()?;
         core_result(self.get_event_inner(guild_id, event_id))
     }
 
@@ -5441,6 +5873,223 @@ mod tests {
         for event in events {
             store.import_event(event.clone()).unwrap();
         }
+    }
+
+    /// Sign one message on a manual author chain.
+    fn message_event(
+        identity: &Identity,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        seq: u64,
+        lamport: u64,
+        prev: Option<EventId>,
+        body: &str,
+    ) -> SignedEvent {
+        identity
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id,
+                channel_id: Some(channel_id),
+                author: identity.author_id(),
+                seq,
+                lamport,
+                timestamp: now_unix(),
+                prev,
+                kind: EventKind::Message {
+                    body: body.to_string(),
+                },
+            })
+            .unwrap()
+    }
+
+    /// A chain of `count` messages from one non-founder author.
+    fn message_chain(
+        identity: &Identity,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        start_lamport: u64,
+        count: u64,
+    ) -> Vec<SignedEvent> {
+        let mut events = Vec::with_capacity(count as usize);
+        let mut prev = None;
+        for seq in 0..count {
+            let event = message_event(
+                identity,
+                guild_id,
+                channel_id,
+                seq,
+                start_lamport + seq,
+                prev,
+                &format!("message {seq}"),
+            );
+            prev = Some(event.id().unwrap());
+            events.push(event);
+        }
+        events
+    }
+
+    /// A page commit is one fsync and one guild+meta transaction pair per
+    /// bounded chunk, not three fsyncs per event.
+    #[test]
+    fn a_page_of_content_imports_commits_once_per_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(201);
+        let author = identity(202);
+        let created = store.create_guild("batched", &founder).unwrap();
+        let guild = created.guild.id;
+        let channel = created.general.id;
+
+        let commits_before = store.import_commits.load(Ordering::SeqCst);
+        let syncs_before = store.syncs.load(Ordering::SeqCst);
+
+        // Exactly two full chunks: two log fsyncs and two transaction pairs.
+        let events = message_chain(&author, guild, channel, 100, 1000);
+        for event in &events {
+            assert!(store.import_event(event.clone()).unwrap());
+        }
+
+        assert_eq!(
+            store.import_commits.load(Ordering::SeqCst) - commits_before,
+            2,
+            "1000 events in 500-event chunks must commit two transaction pairs"
+        );
+        assert_eq!(
+            store.syncs.load(Ordering::SeqCst) - syncs_before,
+            2,
+            "one log fsync per chunk"
+        );
+
+        // Every event is readable through the normal range path after the last
+        // chunk committed.
+        // The page also holds the three guild-creation events.
+        let page = store
+            .events_after(guild, SyncCursor::start(), 2000, usize::MAX)
+            .unwrap();
+        assert_eq!(page.events.len(), 1003);
+    }
+
+    /// The tail of a page flushes when the next operation needs the index: a
+    /// read, a local write, or a structural event.
+    #[test]
+    fn a_partial_page_is_settled_by_the_next_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(203);
+        let author = identity(204);
+        let created = store.create_guild("partial", &founder).unwrap();
+        let guild = created.guild.id;
+        let channel = created.general.id;
+
+        let commits_before = store.import_commits.load(Ordering::SeqCst);
+        let events = message_chain(&author, guild, channel, 100, 123);
+        for event in &events {
+            assert!(store.import_event(event.clone()).unwrap());
+        }
+        assert_eq!(
+            store.import_commits.load(Ordering::SeqCst),
+            commits_before,
+            "a partial page waits for a boundary"
+        );
+
+        // A read is a boundary: it settles the batch before answering.
+        assert_eq!(
+            store
+                .events_after(guild, SyncCursor::start(), 1000, usize::MAX)
+                .unwrap()
+                .events
+                .len(),
+            3 + 123
+        );
+        assert_eq!(
+            store.import_commits.load(Ordering::SeqCst) - commits_before,
+            1
+        );
+    }
+
+    /// A refused event does not drop the valid events around it.
+    #[test]
+    fn a_refused_event_inside_a_page_leaves_the_rest_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(205);
+        let author = identity(206);
+        let created = store.create_guild("refusal", &founder).unwrap();
+        let guild = created.guild.id;
+        let channel = created.general.id;
+
+        let first = message_event(&author, guild, channel, 0, 10, None, "kept");
+        let first_id = first.id().unwrap();
+        // An empty body is refused by the message rule. It still names `first`
+        // as its predecessor, so the third event continues from `first`.
+        let refused = message_event(&author, guild, channel, 1, 11, Some(first_id), "");
+        let last = message_event(&author, guild, channel, 2, 12, Some(first_id), "also kept");
+
+        assert!(store.import_event(first.clone()).unwrap());
+        assert!(store.import_event(refused).is_err());
+        assert!(store.import_event(last.clone()).unwrap());
+
+        assert!(store.has_event(first_id).unwrap());
+        assert!(store.has_event(last.id().unwrap()).unwrap());
+        assert_eq!(
+            store
+                .events_after(guild, SyncCursor::start(), 100, usize::MAX)
+                .unwrap()
+                .events
+                .len(),
+            3 + 2
+        );
+    }
+
+    /// The exact window between the log fsync and the index commit: the batch
+    /// is abandoned as a SIGKILL would, then reopening replays only that suffix
+    /// and a second open replays nothing.
+    #[test]
+    fn a_crash_after_the_log_sync_replays_only_the_unindexed_page_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(207);
+        let author = identity(208);
+        let created = store.create_guild("crash", &founder).unwrap();
+        let guild = created.guild.id;
+        let channel = created.general.id;
+
+        // 500 events fill one chunk, which is the batch that "crashes".
+        let events = message_chain(&author, guild, channel, 100, IMPORT_BATCH_EVENTS as u64);
+        store
+            .crash_before_index_commit
+            .store(true, Ordering::SeqCst);
+        for event in &events {
+            store.import_event(event.clone()).unwrap();
+        }
+        // The batch was fsynced and dropped; the in-memory batch is gone, so
+        // closing the store (which settles only an open batch) behaves like a
+        // killed process that never got its destructor.
+        drop(store);
+
+        let reopened = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.recovery_indexed.load(Ordering::SeqCst),
+            events.len(),
+            "recovery must replay exactly the unindexed page"
+        );
+        for event in &events {
+            assert!(reopened.has_event(event.id().unwrap()).unwrap());
+        }
+        assert_eq!(
+            reopened
+                .events_after(guild, SyncCursor::start(), 1000, usize::MAX)
+                .unwrap()
+                .events
+                .len(),
+            3 + events.len()
+        );
+
+        // A second open has nothing left to replay: the committed page advanced
+        // the durable cursor.
+        drop(reopened);
+        let reopened_again = Store::open(dir.path()).unwrap();
+        assert_eq!(reopened_again.recovery_indexed.load(Ordering::SeqCst), 0);
     }
 
     /// The same role events delivered in three arrival orders leave the same
