@@ -51,13 +51,36 @@ EventBody {
 
 SignedEvent {
   body: EventBody,
-  signature: [u8; 64],
+  signature: Vec<u8>,  // 64-byte Ed25519, or a hybrid envelope
 }
 ```
 
-* **Identity.** The author id is an Ed25519 public key. The signature domain is
-  `ovvc/event/v1\0`, so a signature from another ovvc surface cannot be
-  replayed as an event.
+* **Identity.** The author id is an Ed25519 public key. The signature domain for
+  a legacy event is `ovvc/event/v1\0`, so a signature from another ovvc surface
+  cannot be replayed as an event. An identity file is still the raw 32-byte
+  Ed25519 seed; the ML-DSA-65 key is derived from the same seed with a BLAKE3
+  domain separator, so an existing file gains post-quantum signing without a
+  format change and the author id is unchanged.
+* **Event signatures are hybrid, with a dual read.** A new write signs with the
+  hybrid envelope (`ovvc/event/v1-hybrid\0`): three parts, in this order,
+  `ed25519`, `ml-dsa-65`, `ml-dsa-65-verifying-key`. The Ed25519 and ML-DSA-65
+  parts both cover the canonical body **and** the carried ML-DSA-65 verifying
+  key, so the key cannot be swapped without breaking Ed25519. The envelope is
+  5336 bytes for the three parts (the two signature parts alone are 3381).
+  A record whose `signature` is exactly 64 bytes is a legacy event and verifies
+  Ed25519-only against `ovvc/event/v1\0`. Any other accepted shape must be the
+  exact three-part envelope, decode canonically, carry every part and verify
+  every part; a missing, duplicated, unknown or invalid part is refused. A
+  blob over 8 KiB is refused as `event signature is too large` before it is
+  decoded. This is the dual-read window: new binaries read old and new records;
+  a release that requires hybrid-only is a later switch.
+* **No event version bump.** The signature is outside the signed body, and the
+  body encoding did not change, so `EVENT_VERSION` stays 2. The hybrid signing
+  domain is separate from the frozen legacy domain; an old record keeps its
+  bytes and its signature. A peer that predates hybrid signatures cannot decode
+  the new records, so the change is forward-incompatible for that binary, but
+  it is carried entirely in the existing `Vec<u8>` signature field: no new
+  envelope field, no new event kind, and no wire-protocol version to bump.
 * **Canonical encoding.** A value is postcard encoded and then re-encoded
   after decoding. If the two byte strings differ, the value is rejected. This
   closes the gap where trailing bytes or overlong varints let one logical value

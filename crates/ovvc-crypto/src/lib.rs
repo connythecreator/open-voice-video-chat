@@ -30,13 +30,14 @@
 //! that peer's [`AuthorId`](ovvc_core::AuthorId) before passing the key to
 //! [`MediaKeyring::install_peer_key`].
 //!
-//! The [`signature`] module is a separate, explicit signature layer. It
-//! produces and verifies Ed25519 and ML-DSA-65 (FIPS 204) parts in a versioned
-//! hybrid envelope. `ovvc-core` still signs events, identity and control frames
-//! with Ed25519 only: the envelope is ready for the post-quantum part, but
-//! carrying the ML-DSA-65 key and signature through the event and identity
-//! formats is the next lane. An event must not be described as
-//! post-quantum-signed until that wiring exists.
+//! The hybrid signature envelope and both backends live in
+//! [`ovvc_core::signature`] and are re-exported here. They moved down a layer so
+//! the event log in `ovvc-core` can sign and verify events without a dependency
+//! on this crate. `ovvc-core` now signs new events with the hybrid envelope;
+//! invites and control frames still use Ed25519 only. An event is only as
+//! post-quantum-authentic as the binding of its ML-DSA-65 key to its
+//! [`AuthorId`](ovvc_core::AuthorId), which is discussed in
+//! `docs/superpowers/specs/2026-12-11-pq-signatures.md`.
 //!
 //! # Limits
 //!
@@ -55,7 +56,6 @@ mod error;
 mod keyring;
 mod keys;
 mod replay;
-mod signature;
 mod stream;
 mod topology;
 
@@ -66,14 +66,14 @@ pub use keys::{
     CIPHERTEXT_BYTES, ENCAPSULATION_KEY_BYTES, MediaKeypair, PairwiseKeys, SHARED_SECRET_BYTES,
     confirmation_matches, confirmation_tag, derive_pairwise, encapsulate_to,
 };
-pub use replay::{REPLAY_WINDOW_BITS, ReplayWindow};
-pub use signature::{
+pub use ovvc_core::signature::{
     ED25519_SIGNATURE_BYTES, HybridKeypair, HybridPublicKey, HybridSignature, HybridSigner,
     HybridVerifier, MAX_HYBRID_SIGNATURE_BYTES, MAX_SIGNATURE_PARTS, ML_DSA65_PUBLIC_KEY_BYTES,
     ML_DSA65_SIGNATURE_BYTES, SIGNATURE_ENVELOPE_VERSION, SignatureError, SignaturePart,
     SignatureResult, SignatureScheme, available_schemes, scheme_available, sign_hybrid,
-    verify_hybrid,
+    verify_hybrid, verify_ml_dsa65_encoded,
 };
+pub use replay::{REPLAY_WINDOW_BITS, ReplayWindow};
 pub use stream::{
     PacketReplay, STREAM_KEY_BYTES, STREAM_NONCE_BYTES, STREAM_TAG_BYTES, StreamSealer,
 };

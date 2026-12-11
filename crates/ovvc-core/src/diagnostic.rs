@@ -71,7 +71,10 @@ impl ErrorClass {
                 ErrorClass::User
             }
             CoreError::EventTooLarge(_) => ErrorClass::User,
-            CoreError::InvalidSignature | CoreError::Signature(_) => ErrorClass::Security,
+            CoreError::InvalidSignature
+            | CoreError::Signature(_)
+            | CoreError::HybridSignature(_)
+            | CoreError::EventSignatureTooLarge(_) => ErrorClass::Security,
             // Bytes that do not decode were refused at the trust boundary;
             // they are not evidence of a defect in this binary.
             CoreError::Postcard(_) => ErrorClass::Security,

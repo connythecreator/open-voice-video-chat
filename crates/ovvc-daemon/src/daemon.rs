@@ -5815,6 +5815,11 @@ impl Daemon {
             features.push("camera".to_string());
         }
         features.push("e2ee".to_string());
+        // Event signatures are Ed25519 + ML-DSA-65 (hybrid-v1). This is a
+        // report line, not a `Welcome` negotiation capability: a peer that
+        // predates hybrid signatures cannot decode the new records anyway, and
+        // the signature bytes are the only wire change.
+        features.push("signatures: hybrid-v1".to_string());
         features.push(format!("membership-auth: {}", self.membership_auth_model()));
         DaemonCapabilities {
             audio_backends_compiled: ovvc_audio::compiled_backends()
@@ -8775,6 +8780,20 @@ mod tests {
                 },
             })
             .expect("sign content event")
+    }
+
+    #[test]
+    fn the_capability_report_names_hybrid_event_signatures() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        assert!(
+            daemon
+                .capabilities()
+                .features
+                .iter()
+                .any(|feature| feature == "signatures: hybrid-v1"),
+            "the report must name the event signature format"
+        );
     }
 
     fn membership_feature(daemon: &Daemon) -> String {

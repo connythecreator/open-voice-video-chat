@@ -19,6 +19,21 @@ pub enum CoreError {
     #[error("invalid signature")]
     InvalidSignature,
 
+    /// A hybrid signature envelope failed to decode or verify. The inner error
+    /// names the exact refusal (unknown scheme, missing part, wrong length,
+    /// failed verification).
+    #[error("hybrid signature error: {0}")]
+    HybridSignature(#[from] crate::signature::SignatureError),
+
+    /// A signature blob is larger than any accepted event signature.
+    ///
+    /// The size is bounded before decoding so a peer cannot make the process
+    /// allocate an unbounded envelope. The variant is deliberately distinct
+    /// from [`CoreError::InvalidSignature`] so the refusal is stable and
+    /// diagnosable.
+    #[error("event signature is too large: {0} bytes")]
+    EventSignatureTooLarge(usize),
+
     #[error("invalid event id")]
     InvalidEventId,
 

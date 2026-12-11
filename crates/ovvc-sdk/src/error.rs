@@ -199,9 +199,11 @@ fn from_core_error(error: ovvc_core::CoreError) -> Error {
         CoreError::InvalidInput(_) | CoreError::InvalidId(_) | CoreError::EventTooLarge(_) => {
             ErrorKind::InvalidInput
         }
-        CoreError::InvalidSignature | CoreError::Signature(_) | CoreError::Postcard(_) => {
-            ErrorKind::InvalidSignature
-        }
+        CoreError::InvalidSignature
+        | CoreError::Signature(_)
+        | CoreError::Postcard(_)
+        | CoreError::HybridSignature(_)
+        | CoreError::EventSignatureTooLarge(_) => ErrorKind::InvalidSignature,
         CoreError::Io(_) => ErrorKind::Network,
         CoreError::Backend(_) => ErrorKind::Internal,
         CoreError::CorruptLog { .. } => ErrorKind::Internal,

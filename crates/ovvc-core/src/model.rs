@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::attachment::{Attachment, AttachmentId};
 use crate::error::{CoreError, Result};
 use crate::invite::Invite;
+use crate::signature::{
+    HybridKeypair, HybridSignature, SignaturePart, SignatureScheme, sign_hybrid,
+    verify_ml_dsa65_encoded,
+};
 
 pub const EVENT_VERSION: u8 = 2;
 /// Events written before the tagged-kind envelope existed. They remain
@@ -51,6 +55,31 @@ pub const fn supported_event_version(version: u8) -> bool {
 /// would invalidate every signature already written to a log, so the domain
 /// stays where it is and only the body under it changes.
 const EVENT_SIGNING_DOMAIN: &[u8] = b"ovvc/event/v1\0";
+
+/// Domain for the hybrid event signature.
+///
+/// A hybrid signature covers the body **and** the author's ML-DSA-65 verifying
+/// key, so it uses its own domain rather than the frozen Ed25519 one. The
+/// legacy 64-byte shape keeps [`EVENT_SIGNING_DOMAIN`], which is what lets an
+/// old event keep verifying byte-for-byte.
+const EVENT_HYBRID_SIGNING_DOMAIN: &[u8] = b"ovvc/event/v1-hybrid\0";
+
+/// Separator before the carried ML-DSA-65 key in the hybrid signing message.
+///
+/// The key is fixed-length, but the separator keeps the body and the key from
+/// ever being read as one field if the encoding changes.
+const EVENT_PQ_KEY_DOMAIN: &[u8] = b"ovvc/event/v1-hybrid-key\0";
+
+/// Length of a legacy (Ed25519-only) event signature.
+pub const LEGACY_SIGNATURE_BYTES: usize = crate::signature::ED25519_SIGNATURE_BYTES;
+
+/// Largest accepted event signature.
+///
+/// The hybrid envelope is three parts: Ed25519 (64), ML-DSA-65 (3309) and the
+/// ML-DSA-65 verifying key (1952), for 5336 bytes with headers. The cap leaves
+/// room for an additive part while bounding what a peer can make the process
+/// decode and allocate.
+pub const MAX_EVENT_SIGNATURE_BYTES: usize = 8 * 1024;
 
 /// Decode a postcard value only if `bytes` is exactly the encoding this crate
 /// would emit. `postcard::from_bytes` accepts trailing bytes and overlong
@@ -1113,6 +1142,28 @@ impl EventBody {
         Ok(bytes)
     }
 
+    /// The message a hybrid event signature covers.
+    ///
+    /// It is the version-2 body plus the author's encoded ML-DSA-65 verifying
+    /// key under a separate domain. Binding the key into the signed message
+    /// stops a classical attacker from swapping the post-quantum part (and its
+    /// key) on an otherwise authentic event: the Ed25519 part must cover the
+    /// key too.
+    pub fn hybrid_signing_bytes(&self, pq_key: &[u8]) -> Result<Vec<u8>> {
+        let body = self.canonical_bytes()?;
+        let mut bytes = Vec::with_capacity(
+            EVENT_HYBRID_SIGNING_DOMAIN.len()
+                + body.len()
+                + EVENT_PQ_KEY_DOMAIN.len()
+                + pq_key.len(),
+        );
+        bytes.extend_from_slice(EVENT_HYBRID_SIGNING_DOMAIN);
+        bytes.extend_from_slice(&body);
+        bytes.extend_from_slice(EVENT_PQ_KEY_DOMAIN);
+        bytes.extend_from_slice(pq_key);
+        Ok(bytes)
+    }
+
     pub fn id(&self) -> Result<EventId> {
         let bytes = self.canonical_bytes()?;
         Ok(EventId(*blake3::hash(&bytes).as_bytes()))
@@ -1126,6 +1177,12 @@ pub struct SignedEvent {
 }
 
 impl SignedEvent {
+    /// Sign a legacy Ed25519-only event.
+    ///
+    /// Kept for the dual-read window and for fixtures: an event written before
+    /// the hybrid envelope is a 64-byte signature over the frozen
+    /// [`EVENT_SIGNING_DOMAIN`] message. New writes use
+    /// [`SignedEvent::sign_hybrid`].
     pub fn sign(body: EventBody, key: &SigningKey) -> Result<Self> {
         let signing_bytes = body.signing_bytes()?;
         let signature = key.sign(&signing_bytes);
@@ -1135,10 +1192,68 @@ impl SignedEvent {
         })
     }
 
+    /// Sign an event with the hybrid Ed25519 + ML-DSA-65 envelope.
+    ///
+    /// The envelope carries three parts: the Ed25519 signature, the ML-DSA-65
+    /// signature and the author's encoded ML-DSA-65 verifying key. Both
+    /// signature parts cover [`EventBody::hybrid_signing_bytes`], which includes
+    /// the key, so the key cannot be substituted without breaking Ed25519.
+    pub fn sign_hybrid(body: EventBody, keypair: &HybridKeypair) -> Result<Self> {
+        let pq_key = keypair.public().ml_dsa_bytes();
+        let signing_bytes = body.hybrid_signing_bytes(&pq_key)?;
+        let mut signature = sign_hybrid(keypair, &signing_bytes);
+        signature.parts.push(SignaturePart {
+            scheme: SignatureScheme::MlDsa65VerifyingKey,
+            bytes: pq_key,
+        });
+        Ok(Self {
+            body,
+            signature: signature.encode()?,
+        })
+    }
+
     pub fn id(&self) -> Result<EventId> {
         self.body.id()
     }
 
+    /// Whether the signature blob has a shape this build can dispatch on.
+    ///
+    /// This is the cheap structural gate the log scanner uses before deciding
+    /// that a record is valid data. It accepts the legacy 64-byte Ed25519 shape
+    /// and the exact three-part hybrid envelope, and performs no cryptographic
+    /// verification. An over-long blob is refused without decoding it.
+    pub fn signature_has_known_shape(&self) -> bool {
+        let len = self.signature.len();
+        if len == LEGACY_SIGNATURE_BYTES {
+            return true;
+        }
+        if len > MAX_EVENT_SIGNATURE_BYTES {
+            return false;
+        }
+        match HybridSignature::decode(&self.signature) {
+            Ok(signature) => {
+                signature.parts.len() == 3
+                    && signature.part(SignatureScheme::Ed25519).is_some()
+                    && signature.part(SignatureScheme::MlDsa65).is_some()
+                    && signature
+                        .part(SignatureScheme::MlDsa65VerifyingKey)
+                        .is_some()
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Verify the event and return its id.
+    ///
+    /// The signature shape selects the rule:
+    ///
+    /// * exactly 64 bytes: legacy Ed25519 over [`EventBody::signing_bytes`];
+    /// * any other accepted shape: the hybrid envelope. It must carry the
+    ///   Ed25519 part, the ML-DSA-65 part and the ML-DSA-65 verifying key, and
+    ///   every part must verify. A missing or invalid part is refused.
+    ///
+    /// Verification does not consult an identity file or a key registry, so a
+    /// peer, a recovery scan and a local writer all apply the same rule.
     pub fn verify(&self) -> Result<EventId> {
         if !supported_event_version(self.body.version) {
             return Err(CoreError::InvalidInput(format!(
@@ -1146,12 +1261,41 @@ impl SignedEvent {
                 self.body.version
             )));
         }
-        verify_signature(
-            &self.body.author.0,
-            &self.body.signing_bytes()?,
-            &self.signature,
-        )?;
+        if self.signature.len() == LEGACY_SIGNATURE_BYTES {
+            verify_signature(
+                &self.body.author.0,
+                &self.body.signing_bytes()?,
+                &self.signature,
+            )?;
+        } else {
+            self.verify_hybrid_signature()?;
+        }
         self.id()
+    }
+
+    /// Verify a hybrid envelope against the author id and the carried key.
+    fn verify_hybrid_signature(&self) -> Result<()> {
+        if self.signature.len() > MAX_EVENT_SIGNATURE_BYTES {
+            return Err(CoreError::EventSignatureTooLarge(self.signature.len()));
+        }
+        let signature = HybridSignature::decode(&self.signature)?;
+        if signature.parts.len() != 3 {
+            return Err(CoreError::InvalidSignature);
+        }
+        let ed25519 = signature
+            .part(SignatureScheme::Ed25519)
+            .ok_or(CoreError::InvalidSignature)?;
+        let ml_dsa = signature
+            .part(SignatureScheme::MlDsa65)
+            .ok_or(CoreError::InvalidSignature)?;
+        let pq_key = signature
+            .part(SignatureScheme::MlDsa65VerifyingKey)
+            .ok_or(CoreError::InvalidSignature)?;
+
+        let message = self.body.hybrid_signing_bytes(pq_key)?;
+        verify_signature(&self.body.author.0, &message, ed25519)?;
+        verify_ml_dsa65_encoded(pq_key, &message, ml_dsa)?;
+        Ok(())
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
@@ -1159,7 +1303,15 @@ impl SignedEvent {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        decode_canonical(bytes)
+        let event: Self = decode_canonical(bytes)?;
+        // Bound the signature at the decode boundary as well as in `verify`:
+        // an over-long blob is refused before any envelope work, whatever
+        // carried it. The input length itself is bounded by the caller (the
+        // log record cap or the network frame cap).
+        if event.signature.len() > MAX_EVENT_SIGNATURE_BYTES {
+            return Err(CoreError::EventSignatureTooLarge(event.signature.len()));
+        }
+        Ok(event)
     }
 }
 
@@ -1312,6 +1464,7 @@ pub fn now_unix() -> u64 {
 mod tests {
     use super::*;
     use crate::identity::Identity;
+    use crate::signature::{HybridSignature, SignaturePart, SignatureScheme};
 
     /// Every known kind with a sample value, in tag order. `Unknown` is kept
     /// separate because its tag belongs to a newer peer, not this table.
@@ -1808,6 +1961,152 @@ mod tests {
         );
     }
 
+    fn hybrid_event(seed: u8) -> SignedEvent {
+        let identity = Identity::from_seed([seed; 32]);
+        identity
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id: GuildId([1u8; 32]),
+                channel_id: Some(ChannelId([2u8; 16])),
+                author: identity.author_id(),
+                seq: 1,
+                lamport: 1,
+                timestamp: 0,
+                prev: None,
+                kind: EventKind::Message {
+                    body: "hybrid".to_string(),
+                },
+            })
+            .unwrap()
+    }
+
+    /// An event written by the pre-hybrid path is still a 64-byte Ed25519
+    /// signature and must verify after the change. That is the dual-read
+    /// window: a store that predates hybrid signatures can still be read.
+    #[test]
+    fn a_legacy_ed25519_event_still_verifies() {
+        let identity = Identity::from_seed([31u8; 32]);
+        let body = EventBody {
+            version: EVENT_VERSION,
+            guild_id: GuildId([1u8; 32]),
+            channel_id: Some(ChannelId([2u8; 16])),
+            author: identity.author_id(),
+            seq: 1,
+            lamport: 1,
+            timestamp: 0,
+            prev: None,
+            kind: EventKind::Message {
+                body: "legacy".to_string(),
+            },
+        };
+        let legacy = SignedEvent::sign(body.clone(), &SigningKey::from_bytes(&[31u8; 32])).unwrap();
+        assert_eq!(legacy.signature.len(), LEGACY_SIGNATURE_BYTES);
+        assert!(legacy.verify().is_ok());
+
+        // The same body signed the new way also verifies; the two shapes coexist.
+        let hybrid = identity.sign_body(body).unwrap();
+        assert_ne!(hybrid.signature.len(), LEGACY_SIGNATURE_BYTES);
+        assert!(hybrid.verify().is_ok());
+    }
+
+    /// Flipping any one of the Ed25519 part, the ML-DSA-65 part or the body is
+    /// refused. The carried key is covered by the Ed25519 part as well.
+    #[test]
+    fn tampering_any_signature_part_is_refused() {
+        let event = hybrid_event(32);
+        let signature = HybridSignature::decode(&event.signature).unwrap();
+
+        let replace = |parts: Vec<SignaturePart>| SignedEvent {
+            body: event.body.clone(),
+            signature: HybridSignature::new(parts).encode().unwrap(),
+        };
+
+        let mut ed = signature.clone();
+        ed.parts[0].bytes[0] ^= 0x01;
+        assert!(replace(ed.parts).verify().is_err(), "tampered Ed25519 part");
+
+        let mut ml = signature.clone();
+        ml.parts[1].bytes[0] ^= 0x01;
+        assert!(
+            replace(ml.parts).verify().is_err(),
+            "tampered ML-DSA-65 part"
+        );
+
+        let mut key = signature.clone();
+        key.parts[2].bytes[0] ^= 0x01;
+        assert!(replace(key.parts).verify().is_err(), "tampered carried key");
+
+        let mut body = event.clone();
+        body.body.kind = EventKind::Message {
+            body: "evil".to_string(),
+        };
+        assert!(body.verify().is_err(), "tampered body");
+
+        // The unmodified event still verifies, so the refusals above are not a
+        // blanket failure.
+        assert!(event.verify().is_ok());
+    }
+
+    /// A hybrid envelope must carry both signature parts and the key part. A
+    /// missing part is refused rather than treated as an Ed25519-only event.
+    #[test]
+    fn a_hybrid_signature_with_a_missing_part_is_refused() {
+        let event = hybrid_event(33);
+        let signature = HybridSignature::decode(&event.signature).unwrap();
+
+        let without_key = SignedEvent {
+            body: event.body.clone(),
+            signature: HybridSignature::new(signature.parts[..2].to_vec())
+                .encode()
+                .unwrap(),
+        };
+        assert!(without_key.verify().is_err());
+
+        let without_ml_dsa = SignedEvent {
+            body: event.body.clone(),
+            signature: HybridSignature::new(vec![
+                signature.parts[0].clone(),
+                signature.parts[2].clone(),
+            ])
+            .encode()
+            .unwrap(),
+        };
+        assert!(without_ml_dsa.verify().is_err());
+    }
+
+    /// An unknown scheme and an over-long blob are distinct, stable refusals.
+    #[test]
+    fn unknown_scheme_and_over_long_signatures_are_refused_distinctly() {
+        let event = hybrid_event(34);
+
+        // Rewrite the key part's scheme id to one this build does not define.
+        let mut bytes = event.signature.clone();
+        let offset = 1
+            + 1
+            + (1 + 2 + crate::signature::ED25519_SIGNATURE_BYTES)
+            + (1 + 2 + crate::signature::ML_DSA65_SIGNATURE_BYTES);
+        bytes[offset] = 99;
+        let unknown = SignedEvent {
+            body: event.body.clone(),
+            signature: bytes,
+        };
+        assert!(matches!(
+            unknown.verify(),
+            Err(CoreError::HybridSignature(
+                crate::signature::SignatureError::UnknownScheme(99)
+            ))
+        ));
+
+        let over_long = SignedEvent {
+            body: event.body.clone(),
+            signature: vec![0u8; MAX_EVENT_SIGNATURE_BYTES + 1],
+        };
+        assert!(matches!(
+            over_long.verify(),
+            Err(CoreError::EventSignatureTooLarge(n)) if n == MAX_EVENT_SIGNATURE_BYTES + 1
+        ));
+    }
+
     #[test]
     fn thread_is_a_textual_channel_kind() {
         let encoded = postcard::to_allocvec(&ChannelKind::Thread).unwrap();
@@ -1840,8 +2139,8 @@ mod tests {
         );
     }
 
-    /// The signing domain is frozen independently of the event version. If
-    /// either the domain or the version-2 body layout changes, this fixed
+    /// The legacy signing domain is frozen independently of the event version.
+    /// If either the domain or the version-2 body layout changes, this fixed
     /// signature changes too, and every existing log stops verifying.
     #[test]
     fn the_frozen_signing_domain_matches_a_pinned_signature() {
@@ -1859,10 +2158,52 @@ mod tests {
                 body: "hello".to_string(),
             },
         };
-        let event = identity.sign_body(body).unwrap();
+        // The legacy path is what every pre-hybrid record used, so it keeps its
+        // own frozen vector even though new writes are hybrid.
+        let event = SignedEvent::sign(body, &SigningKey::from_bytes(&[21u8; 32])).unwrap();
+        assert_eq!(event.signature.len(), LEGACY_SIGNATURE_BYTES);
         assert_eq!(
             hex::encode(&event.signature),
             "b21de480190b1be9ef9c17e8683ed5d4d2857cbe9ee47240a59c19c6b417f13a8f50a53cc67ce34172e54c5216dcb64f0b564761ea4414f50ed781a90e0fba04"
+        );
+        assert!(event.verify().is_ok());
+    }
+
+    /// A new write is a three-part hybrid envelope: Ed25519, ML-DSA-65 and the
+    /// carried ML-DSA-65 verifying key. The `AuthorId` is still the Ed25519 key.
+    #[test]
+    fn new_events_sign_with_the_hybrid_envelope() {
+        let identity = Identity::from_seed([21u8; 32]);
+        let body = EventBody {
+            version: EVENT_VERSION,
+            guild_id: GuildId([1u8; 32]),
+            channel_id: Some(ChannelId([2u8; 16])),
+            author: identity.author_id(),
+            seq: 4,
+            lamport: 5,
+            timestamp: 6,
+            prev: Some(EventId([7u8; 32])),
+            kind: EventKind::Message {
+                body: "hello".to_string(),
+            },
+        };
+        let event = identity.sign_body(body).unwrap();
+        let signature = HybridSignature::decode(&event.signature).unwrap();
+        assert_eq!(signature.parts.len(), 3);
+        assert_eq!(
+            signature.part(SignatureScheme::Ed25519).unwrap().len(),
+            crate::signature::ED25519_SIGNATURE_BYTES
+        );
+        assert_eq!(
+            signature.part(SignatureScheme::MlDsa65).unwrap().len(),
+            crate::signature::ML_DSA65_SIGNATURE_BYTES
+        );
+        assert_eq!(
+            signature
+                .part(SignatureScheme::MlDsa65VerifyingKey)
+                .unwrap()
+                .len(),
+            crate::signature::ML_DSA65_PUBLIC_KEY_BYTES
         );
         assert!(event.verify().is_ok());
     }

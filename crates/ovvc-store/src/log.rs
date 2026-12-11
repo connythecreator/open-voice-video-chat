@@ -648,7 +648,7 @@ where
             // Cheap structural checks always run. A crash can leave a
             // zero-filled payload that still decodes into an event-shaped
             // struct; it must not be treated as durable data.
-            if !supported_event_version(event.body.version) || event.signature.len() != 64 {
+            if !supported_event_version(event.body.version) || !event.signature_has_known_shape() {
                 return Err(CoreError::InvalidSignature);
             }
             if verify {
