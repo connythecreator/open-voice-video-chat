@@ -16,7 +16,8 @@ use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, 
 use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, ChannelView, ErrorClass, GuildId, GuildMeta,
-    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_ROLE_NAME_BYTES,
+    MAX_ROLE_POSITION, MAX_ROLES_PER_GUILD, Role, RoleId, everyone_role_id,
 };
 use ovvc_frontend::{Presence, VOICE_CAPACITY, format_date, reaction_label};
 use ovvc_ipc::{AudioDeviceDto, PolicyView, SearchHit, VoiceAudioStats};
@@ -26,8 +27,9 @@ use crate::metrics as m;
 use crate::motion;
 use crate::preferences;
 use crate::state::{
-    Action, AppState, DetailLevel, Dialog, MessageView, ScreenView, SettingsTab, WizardCommune,
-    WizardStep, short_id,
+    Action, AppState, DetailLevel, Dialog, MessageView, PERMISSION_ROWS, PermissionGroup,
+    ROLE_WRITE_MISSING, ScreenView, SettingsTab, WizardCommune, WizardStep, permission_summary,
+    short_id,
 };
 use crate::theme;
 
@@ -887,6 +889,13 @@ fn draw_member_panel(
                         } else {
                             t.text
                         };
+                        let role_tint = guild_id
+                            .and_then(|guild| state.member_role_colour(guild, member.author))
+                            .map(|colour| role_colour(colour, t))
+                            .unwrap_or(color);
+                        let held = guild_id
+                            .map(|guild| state.member_roles(guild, member.author))
+                            .unwrap_or_default();
                         let name = if state.is_self(member.author) {
                             format!("{} (you)", member.display_name)
                         } else {
@@ -901,13 +910,33 @@ fn draw_member_panel(
                                         .size(12.0)
                                         .color(t.presence_color(status)),
                                 );
-                                ui.add(
-                                    egui::Button::new(RichText::new(name).size(12.0).color(color))
-                                        .frame(false),
-                                )
-                                .on_hover_text("open profile")
+                                let name = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(name).size(12.0).color(role_tint),
+                                    )
+                                    .frame(false),
+                                );
+                                // Up to two role chips keep the row one line;
+                                // the profile shows every chip and the assign
+                                // controls.
+                                for role in held.iter().take(2) {
+                                    role_swatch(ui, role.colour, 6.0, t);
+                                }
+                                name
                             })
                             .inner;
+                        let roles_note = if held.is_empty() {
+                            "open profile".to_string()
+                        } else {
+                            format!(
+                                "open profile · roles: {}",
+                                held.iter()
+                                    .map(|role| role.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        };
+                        let response = tooltip(response, &roles_note, t);
                         focus_ring(ui, &response, t);
                         if response.clicked()
                             && let Some(guild_id) = guild_id
@@ -3309,6 +3338,11 @@ fn profile_panel(
         .map(|profile| profile.display_name.trim().to_string())
         .filter(|name| !name.is_empty())
         .unwrap_or(fallback_name);
+    let name_tint = state
+        .profile_guild
+        .and_then(|guild| state.member_role_colour(guild, author))
+        .map(|colour| role_colour(colour, t))
+        .unwrap_or(if is_self { t.accent } else { t.bright });
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(if is_self {
@@ -3318,7 +3352,7 @@ fn profile_panel(
             })
             .size(14.0)
             .strong()
-            .color(if is_self { t.accent } else { t.bright }),
+            .color(name_tint),
         );
         ui.label(
             RichText::new(format!("id {}", short_id(&author.to_string())))
@@ -3326,6 +3360,92 @@ fn profile_panel(
                 .color(t.faint),
         );
     });
+
+    // Role chips. The top role's colour is the name accent above; each chip is
+    // the role's own colour with a revoke control only when this actor may
+    // manage that role. Assigning is the matching list below.
+    if let Some(guild_id) = state.profile_guild {
+        // Assignment controls follow the same capability gate as the roles
+        // tab: an older daemon has no write op, so the chips are display-only.
+        let writable = state.can_write_roles();
+        let held = state.member_roles(guild_id, author);
+        let held_ids: Vec<RoleId> = held.iter().map(|role| role.id).collect();
+        let revocable: Vec<(Role, bool)> = held
+            .iter()
+            .map(|role| (role.clone(), state.can_manage_role_id(guild_id, role)))
+            .collect();
+        let assignable: Vec<Role> = state
+            .assignable_roles(guild_id)
+            .into_iter()
+            .filter(|role| !held_ids.contains(&role.id))
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                RichText::new("roles")
+                    .size(m::SETTINGS_METADATA)
+                    .color(t.muted),
+            );
+            if revocable.is_empty() {
+                ui.label(
+                    RichText::new("-- none beyond @everyone --")
+                        .size(m::SETTINGS_RAIL_LABEL)
+                        .color(t.faint),
+                );
+            }
+            for (role, manageable) in &revocable {
+                role_swatch(ui, role.colour, 8.0, t);
+                ui.label(
+                    RichText::new(&role.name)
+                        .size(m::SETTINGS_RAIL_LABEL)
+                        .color(role_colour(role.colour, t)),
+                );
+                if *manageable && writable {
+                    let revoke = role_action_named(
+                        ui,
+                        "[-]",
+                        &format!("revoke {}", role.name),
+                        true,
+                        &format!("Revoke {} from this member", role.name),
+                        t,
+                    );
+                    if revoke.clicked() {
+                        actions.push(Action::RevokeRole {
+                            guild_id,
+                            role_id: role.id,
+                            target: author,
+                        });
+                    }
+                }
+            }
+        });
+        if writable && !assignable.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new("assign")
+                        .size(m::SETTINGS_METADATA)
+                        .color(t.muted),
+                );
+                for role in &assignable {
+                    let assign = role_action(
+                        ui,
+                        &format!("[+] {}", role.name),
+                        true,
+                        &format!("Assign {} to this member", role.name),
+                        t,
+                    );
+                    if assign.clicked() {
+                        actions.push(Action::AssignRole {
+                            guild_id,
+                            role_id: role.id,
+                            target: author,
+                        });
+                    }
+                }
+            });
+        }
+    }
 
     if let Some(profile) = &profile {
         ui.horizontal_wrapped(|ui| {
@@ -3998,6 +4118,1088 @@ fn notifications_rows(
     );
 }
 
+// --- roles settings tab ----------------------------------------------------
+
+/// A role colour as the theme would draw it. `0` means "no colour", which is
+/// the default for `@everyone` and a fresh role.
+fn role_colour(colour: u32, t: &theme::Palette) -> Color32 {
+    if colour == 0 {
+        t.border
+    } else {
+        Color32::from_rgb(
+            ((colour >> 16) & 0xff) as u8,
+            ((colour >> 8) & 0xff) as u8,
+            (colour & 0xff) as u8,
+        )
+    }
+}
+
+/// The colours the role editor offers, all from theme tokens. A role colour is
+/// data, so a stored value is drawn as itself; the picker never invents a hue.
+fn role_colour_choices(t: &theme::Palette) -> [(&'static str, u32); 8] {
+    let rgb = |colour: Color32| {
+        let [r, g, b, _] = colour.to_array();
+        ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+    };
+    [
+        ("none", 0),
+        ("accent", rgb(t.accent)),
+        ("red", rgb(t.red)),
+        ("yellow", rgb(t.yellow)),
+        ("green", rgb(t.green)),
+        ("cyan", rgb(t.cyan)),
+        ("magenta", rgb(t.magenta)),
+        ("blue", rgb(t.blue)),
+    ]
+}
+
+/// A small square colour swatch, 8 by 8 at the list and 14 by 14 when pickable.
+fn role_swatch(ui: &mut egui::Ui, colour: u32, size: f32, t: &theme::Palette) -> egui::Rect {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::ZERO, role_colour(colour, t));
+    if colour == 0 {
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::ZERO,
+            Stroke::new(1.0, t.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    rect
+}
+
+/// A terminal action that can be refused before it is sent.
+///
+/// The disabled form keeps its label at `muted`, is not focusable, carries the
+/// reason in its AccessKit description and shows it in the tooltip. It never
+/// pretends the action is available.
+fn role_action(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    reason: &str,
+    t: &theme::Palette,
+) -> egui::Response {
+    role_action_named(ui, label, label, enabled, reason, t)
+}
+
+/// [`role_action`] with a different accessible name from the visible glyph.
+/// A chip's `[-]` is readable in context, but a screen reader needs the word.
+fn role_action_named(
+    ui: &mut egui::Ui,
+    label: &str,
+    name: &str,
+    enabled: bool,
+    reason: &str,
+    t: &theme::Palette,
+) -> egui::Response {
+    let font = FontId::monospace(10.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
+    let padding = egui::vec2(5.0, 2.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(galley.size() + 2.0 * padding, sense);
+    let response = response.on_hover_ui(|ui| {
+        egui::Frame::new()
+            .fill(t.panel)
+            .stroke(Stroke::new(1.0, t.border))
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.label(RichText::new(reason).size(10.0).color(t.text));
+            });
+    });
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        node.set_label(name.to_string());
+        node.set_description(reason.to_string());
+        if !enabled {
+            node.set_disabled();
+        }
+    });
+    if ui.is_rect_visible(rect) {
+        let hover = ui.ctx().animate_bool_with_time(
+            response.id.with("hover"),
+            enabled && response.hovered(),
+            motion::state_time(ui.ctx()),
+        );
+        let (fill, colour) = if !enabled {
+            (Color32::TRANSPARENT, t.muted)
+        } else if response.is_pointer_button_down_on() {
+            (t.select_bg, t.select_fg)
+        } else {
+            (
+                motion::blend(Color32::TRANSPARENT, t.hover, hover),
+                t.bright,
+            )
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        painter.galley(rect.min + padding, galley, colour);
+    }
+    if enabled {
+        focus_ring(ui, &response, t);
+    }
+    response
+}
+
+/// One permission check row. The label names the bit, the tooltip explains a
+/// disabled state, and the AccessKit node is a checkbox so assistive
+/// technology reads on/off rather than a painted square.
+fn permission_toggle(
+    ui: &mut egui::Ui,
+    row: &crate::state::PermissionRow,
+    on: bool,
+    enabled: bool,
+    reason: &str,
+    t: &theme::Palette,
+) -> egui::Response {
+    let height = preferences::row_height(ui.ctx()).max(m::INTERACT_H);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let response = tooltip(response, reason, t);
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::CheckBox);
+        node.set_label(format!("toggle {}", row.name));
+        node.set_description(reason.to_string());
+        if on {
+            node.set_toggled(egui::accesskit::Toggled::True);
+        } else {
+            node.set_toggled(egui::accesskit::Toggled::False);
+        }
+        if !enabled {
+            node.set_disabled();
+        }
+    });
+    if ui.is_rect_visible(rect) {
+        let hover = ui.ctx().animate_bool_with_time(
+            response.id.with("hover"),
+            enabled && response.hovered(),
+            motion::state_time(ui.ctx()),
+        );
+        let fill = motion::blend(Color32::TRANSPARENT, t.hover, hover);
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        let mark = if on { "[x]" } else { "[ ]" };
+        let colour = if !enabled {
+            t.muted
+        } else if on {
+            t.accent
+        } else {
+            t.text
+        };
+        ui.painter().text(
+            rect.left_center() + egui::vec2(0.0, 0.0),
+            Align2::LEFT_CENTER,
+            format!("{mark} {}", row.label),
+            FontId::monospace(11.0),
+            colour,
+        );
+        if !enabled {
+            ui.painter().text(
+                rect.right_center(),
+                Align2::RIGHT_CENTER,
+                "unavailable",
+                FontId::monospace(10.0),
+                t.muted,
+            );
+        }
+    }
+    if enabled {
+        focus_ring(ui, &response, t);
+    }
+    response
+}
+
+/// One of the three override states for a bit: allow, deny or neutral.
+fn override_tri(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    reason: &str,
+    t: &theme::Palette,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(m::INTERACT_W, m::INTERACT_H),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let response = tooltip(response, reason, t);
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        node.set_label(label.to_string());
+        node.set_description(reason.to_string());
+        if selected {
+            node.set_toggled(egui::accesskit::Toggled::True);
+        }
+        if !enabled {
+            node.set_disabled();
+        }
+    });
+    if ui.is_rect_visible(rect) {
+        let hover = ui.ctx().animate_bool_with_time(
+            response.id.with("hover"),
+            enabled && response.hovered(),
+            motion::state_time(ui.ctx()),
+        );
+        let fill = if selected {
+            t.select_bg
+        } else {
+            motion::blend(Color32::TRANSPARENT, t.hover, hover)
+        };
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::ZERO,
+            Stroke::new(1.0, if selected { t.accent } else { t.border }),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::monospace(10.0),
+            if !enabled {
+                t.muted
+            } else if selected {
+                t.select_fg
+            } else {
+                t.bright
+            },
+        );
+    }
+    if enabled {
+        focus_ring(ui, &response, t);
+    }
+    response
+}
+
+/// Why a permission cannot be edited, phrased for the tooltip. `None` means it
+/// can be edited.
+fn permission_unavailable(
+    role: &Role,
+    row: &crate::state::PermissionRow,
+    manageable: bool,
+    actor_bits: u64,
+    guild_id: GuildId,
+) -> Option<String> {
+    if row.reserved {
+        return Some(format!(
+            "{} is reserved: no write path reads it yet, so granting it changes nothing",
+            row.name
+        ));
+    }
+    if !manageable {
+        let everyone = everyone_role_id(guild_id);
+        if role.id == everyone {
+            return Some(
+                "only the founder can change @everyone; it is not a manageable row".to_string(),
+            );
+        }
+        return Some(
+            "requires MANAGE_ROLES and a role ranked strictly below yours whose bits you already hold"
+                .to_string(),
+        );
+    }
+    if actor_bits & row.bit == 0 && role.permissions & row.bit == 0 {
+        return Some(format!(
+            "you cannot grant {} because you do not hold it yourself",
+            row.name
+        ));
+    }
+    None
+}
+
+/// The role list, the selected-role editor, the channel override matrix and the
+/// read-only audit list. Every write is an [`Action`]; this function never
+/// mutates role rows.
+fn roles_tab(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let Some(guild_id) = state.selected_guild else {
+        ui.label(
+            RichText::new("select a commune before editing roles")
+                .size(11.0)
+                .color(t.muted),
+        );
+        return;
+    };
+    if let Some(note) = state.roles.note.clone() {
+        ui.label(RichText::new(note).size(11.0).color(t.yellow));
+        ui.add_space(4.0);
+    }
+    if state.roles.loading {
+        ui.horizontal(|ui| {
+            crate::loading::spinner(ui);
+            ui.label(
+                RichText::new("reading the commune log for roles and the audit trail")
+                    .size(11.0)
+                    .color(t.muted),
+            );
+        });
+        ui.add_space(8.0);
+    }
+
+    let actor = state.identity;
+    let founder = state.founder(guild_id);
+    let actor_bits = state.role_bits(guild_id);
+    let manage_roles = state.can_manage_roles(guild_id);
+    // `CAP_ROLE_WRITE` is the daemon's own statement that `Op::RoleWrite`
+    // exists. Without it the tab stays a read-only view: no control may offer
+    // a write an older daemon would refuse as an unknown op.
+    let writable = state.can_write_roles();
+    if !writable {
+        ui.label(
+            RichText::new(
+                "read-only: this daemon does not advertise role-write, so role changes cannot be saved from here",
+            )
+            .size(11.0)
+            .color(t.yellow),
+        );
+        ui.add_space(4.0);
+    }
+    let everyone_id = everyone_role_id(guild_id);
+
+    // 1. role list --------------------------------------------------------
+    section_header(ui, "roles", t);
+    let roles = state.roles.sorted();
+    // Open on a real row instead of an unexplained empty editor. The selection
+    // is presentation state; it sends nothing.
+    let valid_selection = state
+        .roles
+        .selected_role
+        .filter(|role_id| *role_id == everyone_id || state.roles.role(*role_id).is_some());
+    let default_role = roles
+        .iter()
+        .find(|role| state.can_manage_role_id(guild_id, role))
+        .map(|role| role.id)
+        .or_else(|| roles.first().map(|role| role.id))
+        .unwrap_or(everyone_id);
+    let selection = valid_selection.or(Some(default_role));
+    if state.roles.selected_role != selection {
+        state.roles.selected_role = selection;
+        state.roles.delete_confirm = None;
+        state.roles.rename_to = selection
+            .map(|role_id| state.roles.role_name(guild_id, role_id))
+            .unwrap_or_default();
+    }
+    if roles.is_empty() {
+        ui.label(
+            RichText::new("-- no roles beyond @everyone --")
+                .size(11.0)
+                .color(t.faint),
+        );
+    }
+    for role in &roles {
+        let selected = state.roles.selected_role == Some(role.id);
+        let manageable = state.can_manage_role_id(guild_id, role);
+        let summary = permission_summary(role.permissions);
+        let response = ui
+            .horizontal(|ui| {
+                ui.set_min_height(preferences::row_height(ui.ctx()));
+                ui.spacing_mut().item_spacing.x = 6.0;
+                role_swatch(ui, role.colour, 8.0, t);
+                let button = egui::Button::new(
+                    RichText::new(elide(&role.name, 22))
+                        .size(m::SETTINGS_NAME)
+                        .color(if selected { t.bright } else { t.text }),
+                )
+                .frame(false);
+                let response = ui.add(button);
+                // The visible label may be elided for a long name;
+                // assistive technology still gets the whole name.
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, role.name.clone())
+                });
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(elide(&summary, 26))
+                            .size(m::SETTINGS_DESC)
+                            .color(t.muted),
+                    );
+                    ui.label(
+                        RichText::new(format!("p{:03}", role.position))
+                            .size(m::SETTINGS_METADATA)
+                            .color(t.faint),
+                    );
+                });
+                response
+            })
+            .inner;
+        let response = tooltip(
+            response,
+            &format!(
+                "{} · {} · {}",
+                role.name,
+                summary,
+                if !writable {
+                    "read-only"
+                } else if manageable {
+                    "editable"
+                } else {
+                    "above your rank or not yours to edit"
+                }
+            ),
+            t,
+        );
+        focus_ring(ui, &response, t);
+        if response.clicked() {
+            state.roles.selected_role = Some(role.id);
+            state.roles.rename_to = role.name.clone();
+            state.roles.delete_confirm = None;
+        }
+        row_divider(ui, t);
+    }
+    // `@everyone` is shown, is never deletable, and is editable only by the
+    // founder. Its position is zero by definition.
+    let everyone = state.roles.everyone(guild_id);
+    let everyone_selected = state.roles.selected_role == Some(everyone_id);
+    let everyone_response = ui
+        .horizontal(|ui| {
+            ui.set_min_height(preferences::row_height(ui.ctx()));
+            ui.spacing_mut().item_spacing.x = 6.0;
+            role_swatch(ui, everyone.colour, 8.0, t);
+            let response = ui.add(
+                egui::Button::new(
+                    RichText::new("@everyone")
+                        .size(m::SETTINGS_NAME)
+                        .color(if everyone_selected { t.bright } else { t.text }),
+                )
+                .frame(false),
+            );
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(permission_summary(everyone.permissions))
+                        .size(m::SETTINGS_DESC)
+                        .color(t.muted),
+                );
+                ui.label(
+                    RichText::new("p000")
+                        .size(m::SETTINGS_METADATA)
+                        .color(t.faint),
+                );
+            });
+            response
+        })
+        .inner;
+    let everyone_response = tooltip(
+        everyone_response,
+        "@everyone: the implicit base role every member holds; it cannot be deleted or assigned",
+        t,
+    );
+    focus_ring(ui, &everyone_response, t);
+    if everyone_response.clicked() {
+        state.roles.selected_role = Some(everyone_id);
+        state.roles.rename_to = everyone.name.clone();
+        state.roles.delete_confirm = None;
+    }
+    row_divider(ui, t);
+
+    // 2. create ----------------------------------------------------------
+    ui.add_space(m::SETTINGS_HEADING_GAP);
+    settings_label(ui, "create role", Some("manage roles"), t);
+    let next_position = roles
+        .iter()
+        .map(|role| role.position)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .min(MAX_ROLE_POSITION);
+    let can_create = actor.is_some()
+        && state.roles.roles.len() < MAX_ROLES_PER_GUILD
+        && state.roles.can_create(
+            guild_id,
+            founder,
+            actor.unwrap_or(AuthorId([0; 32])),
+            actor_bits,
+            next_position,
+            0,
+        );
+    let name_empty = state.roles.draft_name.trim().is_empty();
+    let name_too_long = state.roles.draft_name.trim().len() > MAX_ROLE_NAME_BYTES;
+    let create_problem = if !writable {
+        Some(ROLE_WRITE_MISSING)
+    } else if state.roles.roles.len() >= MAX_ROLES_PER_GUILD {
+        Some("the commune already has the maximum of 250 roles")
+    } else if !can_create {
+        Some(if manage_roles {
+            "you cannot create a role at or above your own rank"
+        } else {
+            "creating roles requires MANAGE_ROLES"
+        })
+    } else if name_empty {
+        Some("enter a role name first")
+    } else if name_too_long {
+        Some("role names are at most 64 bytes")
+    } else {
+        None
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_enabled(
+            can_create,
+            egui::TextEdit::singleline(&mut state.roles.draft_name)
+                .frame(field_frame(t))
+                .desired_width(180.0)
+                .hint_text("role name"),
+        );
+        for (label, colour) in role_colour_choices(t) {
+            let selected = state.roles.draft_colour == colour;
+            let response = role_picker_swatch(ui, label, colour, selected, can_create, t);
+            if response.clicked() {
+                state.roles.draft_colour = colour;
+            }
+        }
+        let create = role_action(
+            ui,
+            "[+] create role",
+            create_problem.is_none(),
+            create_problem.unwrap_or("Create this role at the bottom of the hierarchy"),
+            t,
+        );
+        if create.clicked() {
+            actions.push(Action::CreateRole {
+                guild_id,
+                name: state.roles.draft_name.trim().to_string(),
+                colour: state.roles.draft_colour,
+                position: next_position,
+                permissions: 0,
+            });
+        }
+    });
+
+    // 3. selected role editor --------------------------------------------
+    ui.add_space(m::SETTINGS_HEADING_GAP);
+    let selected = state.roles.selected_role.and_then(|role_id| {
+        if role_id == everyone_id {
+            Some(everyone.clone())
+        } else {
+            state.roles.role(role_id).cloned()
+        }
+    });
+    let Some(role) = selected else {
+        ui.label(
+            RichText::new("select a role above to edit its name, colour and permissions")
+                .size(11.0)
+                .color(t.muted),
+        );
+        roles_audit(ui, state, guild_id, t);
+        return;
+    };
+    let manageable = state.can_manage_role_id(guild_id, &role);
+    let editable = writable && manageable;
+    section_header(ui, &format!("selected role · {}", role.name), t);
+    ui.label(
+        RichText::new(format!(
+            "position {:03} · {} · id {}{}",
+            role.position,
+            permission_summary(role.permissions),
+            short_id(&role.id.to_string()),
+            if role.hoist {
+                " · hoisted (read-only)"
+            } else {
+                ""
+            }
+        ))
+        .size(m::SETTINGS_METADATA)
+        .color(t.faint),
+    );
+    ui.add_space(m::SETTINGS_NAME_DESC_GAP);
+
+    // Rename.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let reason = if !writable {
+            ROLE_WRITE_MISSING
+        } else if manageable {
+            "Save a new name for this role"
+        } else {
+            "requires MANAGE_ROLES and a role ranked strictly below yours"
+        };
+        ui.add_enabled(
+            editable,
+            egui::TextEdit::singleline(&mut state.roles.rename_to)
+                .frame(field_frame(t))
+                .desired_width(180.0)
+                .hint_text("role name"),
+        );
+        let rename = role_action(ui, "[ok] save name", editable, reason, t);
+        if rename.clicked() {
+            let name = state.roles.rename_to.trim().to_string();
+            if !name.is_empty() && name.len() <= MAX_ROLE_NAME_BYTES {
+                actions.push(Action::UpdateRole {
+                    guild_id,
+                    role_id: role.id,
+                    name,
+                    colour: role.colour,
+                    position: role.position,
+                    permissions: role.permissions,
+                });
+            } else if name.is_empty() {
+                state.error = Some("a role name cannot be empty".to_string());
+            } else {
+                state.error = Some("role names are at most 64 bytes".to_string());
+            }
+        }
+    });
+
+    // Recolour.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(
+            RichText::new("colour")
+                .size(m::SETTINGS_DESC)
+                .color(t.muted),
+        );
+        for (label, colour) in role_colour_choices(t) {
+            let selected = role.colour == colour;
+            let reason = if !writable {
+                ROLE_WRITE_MISSING.to_string()
+            } else if manageable {
+                format!("Set the role colour to {label}")
+            } else {
+                "requires MANAGE_ROLES and a role ranked strictly below yours".to_string()
+            };
+            let response = role_picker_swatch(ui, label, colour, selected, editable, t);
+            let response = tooltip(response, &reason, t);
+            if response.clicked() {
+                actions.push(Action::UpdateRole {
+                    guild_id,
+                    role_id: role.id,
+                    name: role.name.clone(),
+                    colour,
+                    position: role.position,
+                    permissions: role.permissions,
+                });
+            }
+        }
+    });
+
+    // Reorder, delete. `@everyone` has no delete and no move: its position is
+    // the hierarchy floor.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let is_everyone = role.id == everyone_id;
+        let can_move = editable && !is_everyone;
+        let up = role_action(
+            ui,
+            "[^] up",
+            can_move && role.position < MAX_ROLE_POSITION,
+            if can_move {
+                "Move this role one position higher"
+            } else if !writable {
+                ROLE_WRITE_MISSING
+            } else if is_everyone {
+                "@everyone is the hierarchy floor and cannot move"
+            } else {
+                "requires MANAGE_ROLES and a role ranked strictly below yours"
+            },
+            t,
+        );
+        if up.clicked() {
+            actions.push(Action::UpdateRole {
+                guild_id,
+                role_id: role.id,
+                name: role.name.clone(),
+                colour: role.colour,
+                position: role.position.saturating_add(1).min(MAX_ROLE_POSITION),
+                permissions: role.permissions,
+            });
+        }
+        let down = role_action(
+            ui,
+            "[v] down",
+            can_move && role.position > 0,
+            if can_move {
+                "Move this role one position lower"
+            } else if !writable {
+                ROLE_WRITE_MISSING
+            } else if is_everyone {
+                "@everyone is the hierarchy floor and cannot move"
+            } else {
+                "requires MANAGE_ROLES and a role ranked strictly below yours"
+            },
+            t,
+        );
+        if down.clicked() {
+            actions.push(Action::UpdateRole {
+                guild_id,
+                role_id: role.id,
+                name: role.name.clone(),
+                colour: role.colour,
+                position: role.position.saturating_sub(1),
+                permissions: role.permissions,
+            });
+        }
+        if !is_everyone {
+            let confirming = state.roles.delete_confirm == Some(role.id);
+            let delete = role_action(
+                ui,
+                if confirming {
+                    "[!] confirm delete"
+                } else {
+                    "[x] delete"
+                },
+                editable,
+                if !writable {
+                    ROLE_WRITE_MISSING
+                } else if manageable {
+                    "Delete this role; its assignments and overrides stay and become inert"
+                } else {
+                    "requires MANAGE_ROLES and a role ranked strictly below yours"
+                },
+                t,
+            );
+            if delete.clicked() {
+                if confirming {
+                    actions.push(Action::DeleteRole {
+                        guild_id,
+                        role_id: role.id,
+                    });
+                    state.roles.delete_confirm = None;
+                } else {
+                    state.roles.delete_confirm = Some(role.id);
+                }
+            }
+        }
+    });
+
+    // Permission bits, grouped, with reserved and unmanageable rows disabled.
+    ui.add_space(m::SETTINGS_HEADING_GAP);
+    for group in PermissionGroup::ALL {
+        let rows: Vec<&crate::state::PermissionRow> = PERMISSION_ROWS
+            .iter()
+            .filter(|row| row.group == group)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        settings_label(ui, group.label(), Some("permissions"), t);
+        for row in rows {
+            let on = role.permissions & row.bit != 0;
+            let unavailable = if !writable {
+                Some(ROLE_WRITE_MISSING.to_string())
+            } else {
+                permission_unavailable(&role, row, manageable, actor_bits, guild_id)
+            };
+            let reason = unavailable
+                .clone()
+                .unwrap_or_else(|| format!("{} · {}", row.name, row.label));
+            let response = permission_toggle(ui, row, on, unavailable.is_none(), &reason, t);
+            if response.clicked() {
+                actions.push(Action::UpdateRole {
+                    guild_id,
+                    role_id: role.id,
+                    name: role.name.clone(),
+                    colour: role.colour,
+                    position: role.position,
+                    permissions: role.permissions ^ row.bit,
+                });
+            }
+        }
+        row_divider(ui, t);
+    }
+    ui.label(
+        RichText::new(
+            "reserved bits exist and are written correctly, but no write path checks them yet; the editor says so instead of offering a switch that does nothing.",
+        )
+        .size(m::SETTINGS_METADATA)
+        .color(t.faint),
+    );
+
+    // 4. channel overrides ------------------------------------------------
+    ui.add_space(m::SETTINGS_HEADING_GAP);
+    section_header(ui, "channel overrides", t);
+    if state.channels.is_empty() {
+        ui.label(
+            RichText::new("-- no channels to override --")
+                .size(11.0)
+                .color(t.faint),
+        );
+    } else {
+        let channel_id = state
+            .roles
+            .override_channel
+            .filter(|channel| state.channels.iter().any(|known| known.id == *channel))
+            .or(state.selected_channel)
+            .or_else(|| state.channels.first().map(|channel| channel.id));
+        if let Some(channel_id) = channel_id {
+            state.roles.override_channel = Some(channel_id);
+            let channel_name = state
+                .channels
+                .iter()
+                .find(|known| known.id == channel_id)
+                .map(|known| known.name.clone())
+                .unwrap_or_else(|| short_id(&channel_id.to_string()));
+            ui.label(
+                RichText::new(format!(
+                    "target · #{} · choose a channel, then the role selected above",
+                    channel_name
+                ))
+                .size(m::SETTINGS_DESC)
+                .color(t.muted),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for channel in state.channels.clone() {
+                    let selected = channel.id == channel_id;
+                    let response = role_action(
+                        ui,
+                        &format!("[{}] {}", if selected { "x" } else { " " }, channel.name),
+                        true,
+                        &format!("Show overrides for #{}", channel.name),
+                        t,
+                    );
+                    if response.clicked() {
+                        state.roles.override_channel = Some(channel.id);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            // The role named above is the one the matrix edits.
+            ui.label(
+                RichText::new(format!("role · {}", role.name))
+                    .size(m::SETTINGS_DESC)
+                    .color(role_colour(role.colour, t)),
+            );
+            let existing = state
+                .roles
+                .overrides
+                .get(&channel_id)
+                .and_then(|rows| rows.get(&role.id))
+                .map(|row| (row.allow, row.deny))
+                .unwrap_or((0, 0));
+            for row in PERMISSION_ROWS.iter() {
+                let allow = existing.0 & row.bit != 0;
+                let deny = existing.1 & row.bit != 0;
+                let enabled = writable && manage_roles && !row.reserved;
+                let reason = if !writable {
+                    ROLE_WRITE_MISSING.to_string()
+                } else if row.reserved {
+                    format!(
+                        "{} is reserved: an override on it changes nothing",
+                        row.name
+                    )
+                } else if !manage_roles {
+                    "overrides require MANAGE_ROLES".to_string()
+                } else {
+                    format!("{} · allow, deny or clear", row.name)
+                };
+                ui.horizontal(|ui| {
+                    ui.set_min_height(preferences::row_height(ui.ctx()));
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(
+                        RichText::new(elide(row.label, 24))
+                            .size(m::SETTINGS_DESC)
+                            .color(if enabled { t.text } else { t.muted }),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let neutral = override_tri(
+                            ui,
+                            "-",
+                            &format!("clear {} override", row.name),
+                            !allow && !deny,
+                            enabled,
+                            &reason,
+                            t,
+                        );
+                        let deny_button = override_tri(
+                            ui,
+                            "d",
+                            &format!("deny {}", row.name),
+                            deny,
+                            enabled,
+                            &reason,
+                            t,
+                        );
+                        let allow_button = override_tri(
+                            ui,
+                            "a",
+                            &format!("allow {}", row.name),
+                            allow,
+                            enabled,
+                            &reason,
+                            t,
+                        );
+                        let mut next_allow = existing.0;
+                        let mut next_deny = existing.1;
+                        let mut changed = false;
+                        if allow_button.clicked() {
+                            next_allow ^= row.bit;
+                            next_deny &= !row.bit;
+                            changed = true;
+                        } else if deny_button.clicked() {
+                            next_deny ^= row.bit;
+                            next_allow &= !row.bit;
+                            changed = true;
+                        } else if neutral.clicked() {
+                            next_allow &= !row.bit;
+                            next_deny &= !row.bit;
+                            changed = true;
+                        }
+                        if changed {
+                            if next_allow == 0 && next_deny == 0 {
+                                actions.push(Action::ClearRoleOverride {
+                                    guild_id,
+                                    role_id: role.id,
+                                    target: channel_id,
+                                });
+                            } else {
+                                actions.push(Action::SetRoleOverride {
+                                    guild_id,
+                                    role_id: role.id,
+                                    target: channel_id,
+                                    allow: next_allow,
+                                    deny: next_deny,
+                                });
+                            }
+                        }
+                    });
+                });
+            }
+            ui.label(
+                RichText::new(
+                    "deny wins within a level; the channel level runs after the category level, so a channel allow can re-allow a category deny.",
+                )
+                .size(m::SETTINGS_METADATA)
+                .color(t.faint),
+            );
+        }
+    }
+
+    // 5. audit ------------------------------------------------------------
+    roles_audit(ui, state, guild_id, t);
+}
+
+/// A colour choice in the role editor. It is a real button, so it has an
+/// accessible name and a focus ring even though it is a painted square.
+fn role_picker_swatch(
+    ui: &mut egui::Ui,
+    label: &str,
+    colour: u32,
+    selected: bool,
+    enabled: bool,
+    t: &theme::Palette,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(m::INTERACT_W, m::INTERACT_H),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        node.set_label(format!("role colour {label}"));
+        if selected {
+            node.set_toggled(egui::accesskit::Toggled::True);
+        }
+        if !enabled {
+            node.set_disabled();
+        }
+    });
+    if ui.is_rect_visible(rect) {
+        let inner = rect.shrink(2.0);
+        ui.painter()
+            .rect_filled(inner, egui::CornerRadius::ZERO, role_colour(colour, t));
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::ZERO,
+            Stroke::new(
+                1.0,
+                if selected {
+                    t.accent
+                } else if enabled {
+                    t.border
+                } else {
+                    t.muted
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if enabled {
+        focus_ring(ui, &response, t);
+    }
+    response
+}
+
+/// The read-only audit list. No row has an action, by design.
+fn roles_audit(ui: &mut egui::Ui, state: &AppState, guild_id: GuildId, t: &theme::Palette) {
+    ui.add_space(m::SETTINGS_HEADING_GAP);
+    section_header(ui, "audit", t);
+    ui.label(
+        RichText::new("role and moderation events from the commune log, newest first. read-only.")
+            .size(m::SETTINGS_DESC)
+            .color(t.muted),
+    );
+    if state.roles.audit.is_empty() {
+        ui.label(
+            RichText::new("-- no role or moderation events --")
+                .size(11.0)
+                .color(t.faint),
+        );
+        return;
+    }
+    for entry in state.roles.audit.iter().rev().take(40) {
+        let (target, summary) = state.audit_line(guild_id, entry);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                RichText::new(format!(
+                    "{} {}",
+                    format_date(entry.at),
+                    format_time(entry.at)
+                ))
+                .size(m::SETTINGS_METADATA)
+                .color(t.faint),
+            );
+            ui.label(
+                RichText::new(elide(&state.display_name(entry.actor), 18))
+                    .size(m::SETTINGS_RAIL_LABEL)
+                    .color(t.muted),
+            );
+            ui.label(
+                RichText::new("->")
+                    .size(m::SETTINGS_METADATA)
+                    .color(t.border),
+            );
+            ui.label(
+                RichText::new(elide(&target, 22))
+                    .size(m::SETTINGS_RAIL_LABEL)
+                    .color(t.text),
+            );
+        });
+        ui.label(
+            RichText::new(elide(&summary, 72))
+                .size(m::SETTINGS_DESC)
+                .color(t.muted),
+        );
+        row_divider(ui, t);
+    }
+}
+
 fn settings_list(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -4021,6 +5223,9 @@ fn settings_list(
                 "voice and video; every value starts as a deliberate choice or an explicit off"
             }
             SettingsTab::Network => "listen and dial addresses, peers, mDNS and the online state",
+            SettingsTab::Roles => {
+                "roles, permission bits, channel overrides and the role audit trail"
+            }
             SettingsTab::Preferences => "notifications and appearance; theme is written to theme.toml",
             #[cfg(feature = "unbacked-ui")]
             SettingsTab::Plugins => {
@@ -4600,6 +5805,9 @@ fn settings_list(
                     .color(t.faint),
                 );
             }
+            SettingsTab::Roles => {
+                roles_tab(ui, state, actions, t);
+            }
             SettingsTab::Preferences => {
                 settings_label(ui, "theme", Some("simple"), t);
                 theme_picker(ui, state, t);
@@ -4840,7 +6048,13 @@ fn draw_settings_page(
         state.screen = ScreenView::Chat;
         return;
     }
-    let tabs = SettingsTab::tabs();
+    let tabs = SettingsTab::tabs(state);
+    if !tabs.contains(&state.settings_tab) {
+        // The roles tab is conditional. A guild switch or a lost role must not
+        // leave the page pointing at a tab the bar no longer offers.
+        state.settings_tab = SettingsTab::User;
+    }
+    let tabs = SettingsTab::tabs(state);
     // Arrow keys change tabs only when no text field has focus, so editing a
     // name with the caret does not jump to another tab.
     let focus = ui.ctx().memory(|memory| memory.focused());

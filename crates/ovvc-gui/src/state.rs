@@ -11,15 +11,17 @@ use std::path::PathBuf;
 use ovvc_control::{ControlSnapshot, PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView,
-    Diagnostic, DirectConversation, ErrorClass, EventId, EventKind, GuildId, GuildMeta,
-    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
-    MemberInfo, MemberProfile, NotificationSettings, QuietHours, SignedEvent, SyncCursor,
-    TimelineEntry, parse_mentions, timeline,
+    DEFAULT_EVERYONE, Diagnostic, DirectConversation, ErrorClass, EventId, EventKind, GuildId,
+    GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    MAX_PROFILE_PRONOUNS_BYTES, MAX_ROLE_POSITION, MemberInfo, MemberProfile, NotificationSettings,
+    Permission, QuietHours, Rank, Role, RoleId, RoleOverride, SignedEvent, SyncCursor,
+    TimelineEntry, can_manage_definition, can_manage_role, effective_permissions, everyone_role_id,
+    highest_rank, parse_mentions, timeline,
 };
 use ovvc_ipc::{
-    AudioDeviceDto, ConnectionState, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError,
-    NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit, VideoSourceKind,
-    VoiceAudioStats,
+    AudioDeviceDto, CAP_ROLE_WRITE, ConnectionState, ConnectionStateDto, DaemonEvent,
+    DaemonStatusDto, IpcError, NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit,
+    VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_video::{DecoderPixelFormat, DecoderSettings, EncodedUnit, VideoDecoder};
 
@@ -33,6 +35,11 @@ pub enum RequestTag {
     ChannelTree(GuildId),
     CreateCategory(GuildId),
     Members(GuildId),
+    /// One page of the whole guild log, folded for roles and the audit view.
+    GuildEvents(GuildId),
+    /// One role or moderation write, answered with the signed event (or Unit
+    /// for an override clear). The fold itself is driven by the live stream.
+    RoleWrite(GuildId),
     HistoryBefore {
         guild_id: GuildId,
         channel_id: ChannelId,
@@ -486,6 +493,61 @@ pub enum Action {
     Disconnect {
         guild_id: GuildId,
     },
+    /// Create a role. The daemon allocates the role id and writes
+    /// `hoist: false`; `hoist` is not part of `RoleWrite::Create`.
+    CreateRole {
+        guild_id: GuildId,
+        name: String,
+        colour: u32,
+        position: u32,
+        permissions: u64,
+    },
+    /// Replace a role definition, including a rename, recolour or move.
+    ///
+    /// `hoist` is not part of `RoleWrite::Update`: it is rendering-only and
+    /// the daemon preserves the stored value on every update.
+    UpdateRole {
+        guild_id: GuildId,
+        role_id: RoleId,
+        name: String,
+        colour: u32,
+        position: u32,
+        permissions: u64,
+    },
+    /// Tombstone a role. Overrides naming it stay and are inert.
+    DeleteRole {
+        guild_id: GuildId,
+        role_id: RoleId,
+    },
+    AssignRole {
+        guild_id: GuildId,
+        role_id: RoleId,
+        target: AuthorId,
+    },
+    RevokeRole {
+        guild_id: GuildId,
+        role_id: RoleId,
+        target: AuthorId,
+    },
+    /// Set one role's allow/deny bits on one channel or category. A bit in
+    /// both is normalised to deny by the daemon.
+    SetRoleOverride {
+        guild_id: GuildId,
+        role_id: RoleId,
+        target: ChannelId,
+        allow: u64,
+        deny: u64,
+    },
+    ClearRoleOverride {
+        guild_id: GuildId,
+        role_id: RoleId,
+        target: ChannelId,
+    },
+    /// Re-read the selected commune's guild log, for a manual refresh after a
+    /// refused or stale role view.
+    RefreshRoles {
+        guild_id: GuildId,
+    },
     ShutdownDaemon,
 }
 
@@ -562,6 +624,9 @@ pub enum SettingsTab {
     User,
     VoiceVideo,
     Network,
+    /// Role definitions, assignments and the audit view. Only offered when
+    /// the commune has roles or this member can manage them.
+    Roles,
     Preferences,
     /// The design's plugin screens. There is no plugin host yet.
     #[cfg(feature = "unbacked-ui")]
@@ -569,7 +634,8 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    /// The backed tabs. The gated plugin tab is added by [`Self::tabs`].
+    /// The backed tabs every commune has. The gated plugin tab and the
+    /// conditional roles tab are added by [`Self::tabs`].
     pub const ALL: [SettingsTab; 4] = [
         SettingsTab::User,
         SettingsTab::VoiceVideo,
@@ -577,10 +643,13 @@ impl SettingsTab {
         SettingsTab::Preferences,
     ];
 
-    /// Every tab this build shows.
-    pub fn tabs() -> Vec<SettingsTab> {
+    /// Every tab this build and this commune show.
+    pub fn tabs(state: &AppState) -> Vec<SettingsTab> {
         #[allow(unused_mut)]
         let mut tabs = Self::ALL.to_vec();
+        if state.roles_visible() {
+            tabs.insert(3, SettingsTab::Roles);
+        }
         #[cfg(feature = "unbacked-ui")]
         tabs.push(SettingsTab::Plugins);
         tabs
@@ -591,6 +660,7 @@ impl SettingsTab {
             SettingsTab::User => "user",
             SettingsTab::VoiceVideo => "v2",
             SettingsTab::Network => "network",
+            SettingsTab::Roles => "roles",
             SettingsTab::Preferences => "preferences",
             #[cfg(feature = "unbacked-ui")]
             SettingsTab::Plugins => "plugins",
@@ -602,6 +672,7 @@ impl SettingsTab {
             SettingsTab::User => "[U]",
             SettingsTab::VoiceVideo => "[V]",
             SettingsTab::Network => "[N]",
+            SettingsTab::Roles => "[R]",
             SettingsTab::Preferences => "[P]",
             #[cfg(feature = "unbacked-ui")]
             SettingsTab::Plugins => "[X]",
@@ -1100,6 +1171,744 @@ impl DmWindowState {
     }
 }
 
+/// Why a role write cannot be offered when the daemon lacks
+/// `CAP_ROLE_WRITE`. Shared by the editor and the action dispatcher so the
+/// refusal and the disabled tooltip read the same.
+pub const ROLE_WRITE_MISSING: &str =
+    "this daemon does not advertise role-write; the view is read-only";
+
+/// One role or moderation event, kept for the read-only audit view.
+///
+/// The name the event carried is stored at fold time: a role may be renamed or
+/// deleted later, and the audit line must name what the actor did then, not
+/// what the row says now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub at: u64,
+    pub actor: AuthorId,
+    pub kind: AuditKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuditKind {
+    RoleCreated {
+        role_id: RoleId,
+        name: String,
+        permissions: u64,
+    },
+    RoleUpdated {
+        role_id: RoleId,
+        name: String,
+    },
+    RoleDeleted {
+        role_id: RoleId,
+        name: String,
+    },
+    RoleAssigned {
+        role_id: RoleId,
+        role_name: String,
+        target: AuthorId,
+    },
+    RoleRevoked {
+        role_id: RoleId,
+        role_name: String,
+        target: AuthorId,
+    },
+    OverrideSet {
+        role_id: RoleId,
+        role_name: String,
+        channel: ChannelId,
+        allow: u64,
+        deny: u64,
+    },
+    OverrideCleared {
+        role_id: RoleId,
+        role_name: String,
+        channel: ChannelId,
+    },
+    MemberKicked {
+        target: AuthorId,
+        reason: String,
+    },
+    MemberBanned {
+        target: AuthorId,
+        until: Option<u64>,
+        reason: String,
+    },
+    MemberTimedOut {
+        target: AuthorId,
+        until: u64,
+        reason: String,
+    },
+    MessagesPurged {
+        target: EventId,
+        reason: String,
+    },
+    OwnershipTransferred {
+        target: AuthorId,
+    },
+}
+
+/// How many audit rows the view keeps. The log is append-only on the daemon;
+/// the GUI only needs a readable recent window.
+pub const ROLE_AUDIT_ROWS: usize = 200;
+
+/// The selected guild's role definitions, assignments, channel overrides and
+/// audit window, folded from the guild event log.
+///
+/// The GUI never invents role policy: [`Self::bits_for`] calls the same pure
+/// `ovvc_core::roles` function the daemon enforces, and every write is an
+/// [`Action`] the application turns into a daemon request. The store keeps the
+/// authoritative rows; this is the read model behind the editor.
+#[derive(Clone, Debug, Default)]
+pub struct RoleState {
+    /// Real roles from the log, in list order. `@everyone` is `everyone`.
+    pub roles: Vec<Role>,
+    /// The implicit role, materialised from `DEFAULT_EVERYONE` until a
+    /// `RoleUpdated` names its derived id.
+    pub everyone: Option<Role>,
+    /// Held roles per author, including the derived `@everyone` id.
+    pub assignments: HashMap<AuthorId, HashSet<RoleId>>,
+    /// Overrides per channel or category, keyed by their role.
+    pub overrides: HashMap<ChannelId, HashMap<RoleId, RoleOverride>>,
+    /// Newest last, capped at [`ROLE_AUDIT_ROWS`].
+    pub audit: Vec<AuditEntry>,
+    /// Where the next `EventsAfter` page starts, and whether one is wanted.
+    pub next_cursor: Option<SyncCursor>,
+    pub loading: bool,
+    pub loaded: bool,
+    /// The daemon refused or does not support the guild log read, so the view
+    /// is incomplete. The tab says so instead of pretending it is empty.
+    pub failed: bool,
+    /// Pages already folded, so a broken peer cannot make one guild walk an
+    /// unbounded log every frame.
+    pub pages: u32,
+    /// Definition clocks, assignment clocks and override clocks. A peer may
+    /// deliver an older event after a newer one, so the fold keeps
+    /// `(lamport, event_id)` and ignores anything not strictly newer.
+    role_clock: HashMap<RoleId, (u64, EventId)>,
+    assign_clock: HashMap<(RoleId, AuthorId), (u64, EventId)>,
+    override_clock: HashMap<(ChannelId, RoleId), (u64, EventId)>,
+    /// Audit event ids already folded, so the initial page and the live
+    /// stream cannot show one action twice.
+    audit_seen: HashSet<EventId>,
+    /// Editor selection and drafts. These are presentation-only and never
+    /// leave the window until an action is emitted.
+    pub selected_role: Option<RoleId>,
+    pub override_channel: Option<ChannelId>,
+    pub draft_name: String,
+    pub draft_colour: u32,
+    pub rename_to: String,
+    /// A delete that is waiting for its second click.
+    pub delete_confirm: Option<RoleId>,
+    /// One line explaining why the tab is not editable, when a read failed.
+    pub note: Option<String>,
+}
+
+impl RoleState {
+    /// The `@everyone` definition for `guild_id`.
+    pub fn everyone(&self, guild_id: GuildId) -> Role {
+        self.everyone.clone().unwrap_or(Role {
+            id: everyone_role_id(guild_id),
+            name: "@everyone".to_string(),
+            colour: 0,
+            position: 0,
+            permissions: DEFAULT_EVERYONE,
+            hoist: false,
+        })
+    }
+
+    /// Real roles, highest position first, with role-id ties broken the same
+    /// way `Rank` breaks them so the list and the hierarchy agree.
+    pub fn sorted(&self) -> Vec<Role> {
+        let mut roles = self.roles.clone();
+        roles.sort_by(|a, b| {
+            b.position
+                .cmp(&a.position)
+                .then_with(|| b.id.to_string().cmp(&a.id.to_string()))
+        });
+        roles
+    }
+
+    pub fn role(&self, role_id: RoleId) -> Option<&Role> {
+        self.roles.iter().find(|role| role.id == role_id)
+    }
+
+    pub fn role_name(&self, guild_id: GuildId, role_id: RoleId) -> String {
+        if role_id == everyone_role_id(guild_id) {
+            let everyone = self.everyone(guild_id);
+            if everyone.name.trim().is_empty() {
+                return "@everyone".to_string();
+            }
+            return everyone.name;
+        }
+        self.role(role_id)
+            .map(|role| role.name.clone())
+            .unwrap_or_else(|| short_id(&role_id.to_string()))
+    }
+
+    /// The roles `author` holds, including `@everyone` (§2.3).
+    pub fn held(&self, guild_id: GuildId, author: AuthorId) -> Vec<Role> {
+        let everyone = self.everyone(guild_id);
+        let everyone_id = everyone.id;
+        let mut roles = vec![everyone];
+        if let Some(held) = self.assignments.get(&author) {
+            for role_id in held {
+                if *role_id == everyone_id {
+                    continue;
+                }
+                if let Some(role) = self.role(*role_id)
+                    && !roles.iter().any(|held| held.id == role.id)
+                {
+                    roles.push(role.clone());
+                }
+            }
+        }
+        roles
+    }
+
+    /// The overrides that apply to `channel` and its parent category.
+    fn overrides_for(
+        &self,
+        channel: Option<ChannelId>,
+        category: Option<ChannelId>,
+    ) -> Vec<RoleOverride> {
+        let mut overrides = Vec::new();
+        if let Some(channel) = channel
+            && let Some(rows) = self.overrides.get(&channel)
+        {
+            overrides.extend(rows.values().cloned());
+        }
+        if let Some(category) = category
+            && let Some(rows) = self.overrides.get(&category)
+        {
+            overrides.extend(rows.values().cloned());
+        }
+        overrides
+    }
+
+    /// The bits `author` holds at guild level, or in one channel.
+    pub fn bits_for(
+        &self,
+        guild_id: GuildId,
+        founder: Option<AuthorId>,
+        author: AuthorId,
+        channel: Option<ChannelId>,
+        category: Option<ChannelId>,
+    ) -> u64 {
+        let held = self.held(guild_id, author);
+        let overrides = self.overrides_for(channel, category);
+        effective_permissions(
+            founder == Some(author),
+            &held,
+            &overrides,
+            channel,
+            category,
+        )
+    }
+
+    /// The highest real role `author` holds, or `None` (§2.6).
+    pub fn highest(&self, guild_id: GuildId, author: AuthorId) -> Option<Rank> {
+        let held = self.held(guild_id, author);
+        highest_rank(guild_id, &held)
+    }
+
+    /// The roles this author may assign or revoke.
+    pub fn assignable(
+        &self,
+        guild_id: GuildId,
+        founder: Option<AuthorId>,
+        actor: AuthorId,
+        bits: u64,
+        highest: Option<Rank>,
+    ) -> Vec<Role> {
+        let is_founder = founder == Some(actor);
+        self.sorted()
+            .into_iter()
+            .filter(|role| can_manage_role(is_founder, bits, highest, guild_id, role))
+            .collect()
+    }
+
+    /// Whether this actor may create a role carrying `position` and `bits`.
+    pub fn can_create(
+        &self,
+        guild_id: GuildId,
+        founder: Option<AuthorId>,
+        actor: AuthorId,
+        bits: u64,
+        position: u32,
+        permissions: u64,
+    ) -> bool {
+        let is_founder = founder == Some(actor);
+        let highest = self.highest(guild_id, actor);
+        // A fresh id only has to be distinguishable from `@everyone`; the
+        // daemon allocates the real one when it signs the event.
+        let placeholder = RoleId([0; 16]);
+        can_manage_definition(
+            is_founder,
+            guild_id,
+            bits,
+            highest,
+            placeholder,
+            position.min(MAX_ROLE_POSITION),
+            permissions,
+        )
+    }
+
+    /// The top role colour for an author, used as the member-name accent.
+    pub fn top_role_colour(&self, guild_id: GuildId, author: AuthorId) -> Option<u32> {
+        self.held(guild_id, author)
+            .into_iter()
+            .filter(|role| role.id != everyone_role_id(guild_id))
+            .filter(|role| role.colour != 0)
+            .max_by(|a, b| {
+                a.position
+                    .cmp(&b.position)
+                    .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
+            })
+            .map(|role| role.colour)
+    }
+
+    fn clock_accepts(
+        clock: &HashMap<RoleId, (u64, EventId)>,
+        key: RoleId,
+        lamport: u64,
+        event_id: EventId,
+    ) -> bool {
+        clock
+            .get(&key)
+            .is_none_or(|(seen, id)| (*seen, *id) < (lamport, event_id))
+    }
+
+    /// Fold one signed guild event. Returns `true` when it was a role or
+    /// moderation event this view understands.
+    pub fn apply_event(&mut self, guild_id: GuildId, event: &SignedEvent) -> bool {
+        let Ok(event_id) = event.id() else {
+            return false;
+        };
+        let lamport = event.body.lamport;
+        let actor = event.body.author;
+        let at = event.body.timestamp;
+        let everyone_id = everyone_role_id(guild_id);
+        let mut audit = None;
+
+        match &event.body.kind {
+            EventKind::RoleCreated {
+                role_id,
+                name,
+                colour,
+                position,
+                permissions,
+                hoist,
+            }
+            | EventKind::RoleUpdated {
+                role_id,
+                name,
+                colour,
+                position,
+                permissions,
+                hoist,
+            } => {
+                let created = matches!(event.body.kind, EventKind::RoleCreated { .. });
+                let role = Role {
+                    id: *role_id,
+                    name: name.clone(),
+                    colour: *colour,
+                    position: (*position).min(MAX_ROLE_POSITION),
+                    permissions: *permissions,
+                    hoist: *hoist,
+                };
+                if Self::clock_accepts(&self.role_clock, *role_id, lamport, event_id) {
+                    self.role_clock.insert(*role_id, (lamport, event_id));
+                    if *role_id == everyone_id {
+                        self.everyone = Some(role);
+                    } else {
+                        match self.roles.iter_mut().find(|held| held.id == *role_id) {
+                            Some(held) => *held = role,
+                            None => self.roles.push(role),
+                        }
+                    }
+                    audit = Some(if created {
+                        AuditKind::RoleCreated {
+                            role_id: *role_id,
+                            name: name.clone(),
+                            permissions: *permissions,
+                        }
+                    } else {
+                        AuditKind::RoleUpdated {
+                            role_id: *role_id,
+                            name: name.clone(),
+                        }
+                    });
+                }
+            }
+            EventKind::RoleDeleted { role_id } => {
+                if *role_id != everyone_id
+                    && Self::clock_accepts(&self.role_clock, *role_id, lamport, event_id)
+                {
+                    self.role_clock.insert(*role_id, (lamport, event_id));
+                    let name = self
+                        .role(*role_id)
+                        .map(|role| role.name.clone())
+                        .unwrap_or_else(|| short_id(&role_id.to_string()));
+                    self.roles.retain(|role| role.id != *role_id);
+                    // Assignments and overrides stay: a deleted role is inert
+                    // (§2.4 rule 3) and a re-created id inherits them.
+                    audit = Some(AuditKind::RoleDeleted {
+                        role_id: *role_id,
+                        name,
+                    });
+                }
+            }
+            EventKind::RoleAssigned { role_id, target } => {
+                let key = (*role_id, *target);
+                let accepts = self
+                    .assign_clock
+                    .get(&key)
+                    .is_none_or(|(seen, id)| (*seen, *id) < (lamport, event_id));
+                if accepts && *role_id != everyone_id {
+                    self.assign_clock.insert(key, (lamport, event_id));
+                    self.assignments
+                        .entry(*target)
+                        .or_default()
+                        .insert(*role_id);
+                    audit = Some(AuditKind::RoleAssigned {
+                        role_id: *role_id,
+                        role_name: self.role_name(guild_id, *role_id),
+                        target: *target,
+                    });
+                }
+            }
+            EventKind::RoleRevoked { role_id, target } => {
+                let key = (*role_id, *target);
+                let accepts = self
+                    .assign_clock
+                    .get(&key)
+                    .is_none_or(|(seen, id)| (*seen, *id) < (lamport, event_id));
+                if accepts {
+                    self.assign_clock.insert(key, (lamport, event_id));
+                    if let Some(held) = self.assignments.get_mut(target) {
+                        held.remove(role_id);
+                    }
+                    audit = Some(AuditKind::RoleRevoked {
+                        role_id: *role_id,
+                        role_name: self.role_name(guild_id, *role_id),
+                        target: *target,
+                    });
+                }
+            }
+            EventKind::ChannelOverrideSet {
+                role_id,
+                target,
+                allow,
+                deny,
+            } => {
+                let key = (*target, *role_id);
+                let accepts = self
+                    .override_clock
+                    .get(&key)
+                    .is_none_or(|(seen, id)| (*seen, *id) < (lamport, event_id));
+                if accepts {
+                    self.override_clock.insert(key, (lamport, event_id));
+                    // Canonicalise the same way the write path does: a bit in
+                    // both allow and deny is a deny.
+                    let deny = *deny;
+                    let allow = *allow & !deny;
+                    self.overrides.entry(*target).or_default().insert(
+                        *role_id,
+                        RoleOverride {
+                            role_id: *role_id,
+                            target: *target,
+                            allow,
+                            deny,
+                        },
+                    );
+                    audit = Some(AuditKind::OverrideSet {
+                        role_id: *role_id,
+                        role_name: self.role_name(guild_id, *role_id),
+                        channel: *target,
+                        allow,
+                        deny,
+                    });
+                }
+            }
+            EventKind::ChannelOverrideCleared { role_id, target } => {
+                let key = (*target, *role_id);
+                let accepts = self
+                    .override_clock
+                    .get(&key)
+                    .is_none_or(|(seen, id)| (*seen, *id) < (lamport, event_id));
+                if accepts {
+                    self.override_clock.insert(key, (lamport, event_id));
+                    if let Some(rows) = self.overrides.get_mut(target) {
+                        rows.remove(role_id);
+                    }
+                    audit = Some(AuditKind::OverrideCleared {
+                        role_id: *role_id,
+                        role_name: self.role_name(guild_id, *role_id),
+                        channel: *target,
+                    });
+                }
+            }
+            EventKind::MemberKicked { target, reason } => {
+                audit = Some(AuditKind::MemberKicked {
+                    target: *target,
+                    reason: reason.clone(),
+                });
+            }
+            EventKind::MemberBanned {
+                target,
+                until,
+                reason,
+            } => {
+                audit = Some(AuditKind::MemberBanned {
+                    target: *target,
+                    until: *until,
+                    reason: reason.clone(),
+                });
+            }
+            EventKind::MemberTimedOut {
+                target,
+                until,
+                reason,
+            } => {
+                audit = Some(AuditKind::MemberTimedOut {
+                    target: *target,
+                    until: *until,
+                    reason: reason.clone(),
+                });
+            }
+            EventKind::MessagePurged { target, reason } => {
+                audit = Some(AuditKind::MessagesPurged {
+                    target: *target,
+                    reason: reason.clone(),
+                });
+            }
+            EventKind::OwnershipTransferred { target } => {
+                audit = Some(AuditKind::OwnershipTransferred { target: *target });
+            }
+            _ => return false,
+        }
+
+        if let Some(kind) = audit
+            && self.audit_seen.insert(event_id)
+        {
+            self.audit.push(AuditEntry { at, actor, kind });
+            if self.audit.len() > ROLE_AUDIT_ROWS {
+                let excess = self.audit.len() - ROLE_AUDIT_ROWS;
+                self.audit.drain(0..excess);
+            }
+        }
+        true
+    }
+}
+
+/// Why an audit line has no useful reason text.
+fn reason_line(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        "no reason given".to_string()
+    } else if trimmed.chars().count() > 72 {
+        let mut out: String = trimmed.chars().take(69).collect();
+        out.push_str("...");
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// The permission groups the role editor draws, in reading order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionGroup {
+    Access,
+    Messages,
+    Members,
+    Commune,
+    Voice,
+    Administration,
+}
+
+impl PermissionGroup {
+    pub const ALL: [PermissionGroup; 6] = [
+        PermissionGroup::Access,
+        PermissionGroup::Messages,
+        PermissionGroup::Members,
+        PermissionGroup::Commune,
+        PermissionGroup::Voice,
+        PermissionGroup::Administration,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            PermissionGroup::Access => "access",
+            PermissionGroup::Messages => "messages",
+            PermissionGroup::Members => "members",
+            PermissionGroup::Commune => "commune",
+            PermissionGroup::Voice => "voice",
+            PermissionGroup::Administration => "administration",
+        }
+    }
+}
+
+/// One row of the frozen bit table (§4.1).
+#[derive(Clone, Copy, Debug)]
+pub struct PermissionRow {
+    pub bit: u64,
+    pub name: &'static str,
+    pub label: &'static str,
+    pub group: PermissionGroup,
+    /// The bit exists and round-trips, but no enforcement point reads it yet.
+    /// The editor disables it and says so in the tooltip (§4.1).
+    pub reserved: bool,
+}
+
+/// Every defined bit, in bit order. Bit 18 is deliberately absent.
+pub const PERMISSION_ROWS: [PermissionRow; 18] = [
+    PermissionRow {
+        bit: Permission::VIEW_CHANNEL,
+        name: "VIEW_CHANNEL",
+        label: "view channels",
+        group: PermissionGroup::Access,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::SEND_MESSAGES,
+        name: "SEND_MESSAGES",
+        label: "send messages",
+        group: PermissionGroup::Messages,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_MESSAGES,
+        name: "MANAGE_MESSAGES",
+        label: "manage messages",
+        group: PermissionGroup::Messages,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_CHANNELS,
+        name: "MANAGE_CHANNELS",
+        label: "manage channels",
+        group: PermissionGroup::Commune,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::KICK_MEMBERS,
+        name: "KICK_MEMBERS",
+        label: "kick members",
+        group: PermissionGroup::Members,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::BAN_MEMBERS,
+        name: "BAN_MEMBERS",
+        label: "ban members",
+        group: PermissionGroup::Members,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_ROLES,
+        name: "MANAGE_ROLES",
+        label: "manage roles",
+        group: PermissionGroup::Members,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::VOICE_CONNECT,
+        name: "VOICE_CONNECT",
+        label: "connect to voice",
+        group: PermissionGroup::Voice,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::VOICE_SPEAK,
+        name: "VOICE_SPEAK",
+        label: "speak in voice",
+        group: PermissionGroup::Voice,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::MENTION_EVERYONE,
+        name: "MENTION_EVERYONE",
+        label: "mention everyone",
+        group: PermissionGroup::Messages,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::ADMINISTRATOR,
+        name: "ADMINISTRATOR",
+        label: "administrator",
+        group: PermissionGroup::Administration,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_GUILD,
+        name: "MANAGE_GUILD",
+        label: "manage commune",
+        group: PermissionGroup::Commune,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::CREATE_INVITE,
+        name: "CREATE_INVITE",
+        label: "create invites",
+        group: PermissionGroup::Commune,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::CREATE_THREADS,
+        name: "CREATE_THREADS",
+        label: "create threads",
+        group: PermissionGroup::Commune,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_EMOJI,
+        name: "MANAGE_EMOJI",
+        label: "manage emoji",
+        group: PermissionGroup::Commune,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_PLUGINS,
+        name: "MANAGE_PLUGINS",
+        label: "manage plugins",
+        group: PermissionGroup::Commune,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::ATTACH_FILES,
+        name: "ATTACH_FILES",
+        label: "attach files",
+        group: PermissionGroup::Messages,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::ADD_REACTIONS,
+        name: "ADD_REACTIONS",
+        label: "add reactions",
+        group: PermissionGroup::Messages,
+        reserved: true,
+    },
+];
+
+/// A short human summary of a bit set for a role row.
+pub fn permission_summary(bits: u64) -> String {
+    if bits & Permission::ADMINISTRATOR != 0 {
+        return "administrator".to_string();
+    }
+    let names: Vec<&str> = PERMISSION_ROWS
+        .iter()
+        .filter(|row| bits & row.bit != 0)
+        .map(|row| row.label)
+        .collect();
+    match names.len() {
+        0 => "no permissions".to_string(),
+        1..=3 => names.join(", "),
+        count => format!("{}, +{} more", names[..3].join(", "), count - 3),
+    }
+}
+
 /// The reduced-motion value a real launch starts with: the environment
 /// overrides the persisted file.
 pub fn reduced_motion_startup() -> bool {
@@ -1127,6 +1936,8 @@ pub struct AppState {
     pub selected_channel: Option<ChannelId>,
     pub members: Vec<MemberInfo>,
     pub members_stale: bool,
+    /// The selected commune's role read model and the editor's local drafts.
+    pub roles: RoleState,
 
     /// Raw events for the selected channel, newest last.
     events: Vec<SignedEvent>,
@@ -1595,6 +2406,271 @@ impl AppState {
         self.identity == Some(author)
     }
 
+    // --- roles -------------------------------------------------------------
+
+    /// The founder of `guild_id`, when the guild metadata has arrived.
+    pub fn founder(&self, guild_id: GuildId) -> Option<AuthorId> {
+        self.guilds
+            .iter()
+            .find(|guild| guild.id == guild_id)
+            .map(|guild| guild.founder)
+    }
+
+    /// The local author's effective bits at guild level.
+    pub fn role_bits(&self, guild_id: GuildId) -> u64 {
+        let Some(author) = self.identity else {
+            return 0;
+        };
+        self.roles
+            .bits_for(guild_id, self.founder(guild_id), author, None, None)
+    }
+
+    /// The local author's effective bits in one channel, including its parent
+    /// category's overrides.
+    pub fn channel_role_bits(&self, guild_id: GuildId, channel_id: ChannelId) -> u64 {
+        let Some(author) = self.identity else {
+            return 0;
+        };
+        let category = self
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .and_then(|channel| channel.parent);
+        self.roles.bits_for(
+            guild_id,
+            self.founder(guild_id),
+            author,
+            Some(channel_id),
+            category,
+        )
+    }
+
+    /// Whether the local author can create, update or delete a role.
+    pub fn can_manage_role_id(&self, guild_id: GuildId, role: &Role) -> bool {
+        let Some(author) = self.identity else {
+            return false;
+        };
+        let bits = self.role_bits(guild_id);
+        let highest = self.roles.highest(guild_id, author);
+        can_manage_role(
+            self.founder(guild_id) == Some(author),
+            bits,
+            highest,
+            guild_id,
+            role,
+        )
+    }
+
+    /// Whether the local author holds `MANAGE_ROLES` at guild level.
+    pub fn can_manage_roles(&self, guild_id: GuildId) -> bool {
+        let Some(author) = self.identity else {
+            return false;
+        };
+        self.founder(guild_id) == Some(author)
+            || self.role_bits(guild_id) & Permission::MANAGE_ROLES != 0
+    }
+
+    /// Whether the daemon advertises the role-write capability.
+    ///
+    /// An older daemon has neither the op nor the capability, and sending it
+    /// would be an unknown-discriminant refusal. The editor is read-only
+    /// unless this is true, so no control can imply a write it cannot make.
+    pub fn can_write_roles(&self) -> bool {
+        self.capabilities.iter().any(|name| name == CAP_ROLE_WRITE)
+    }
+
+    /// Whether the settings page should offer the roles tab.
+    ///
+    /// A guild with no role events and a member who cannot manage roles would
+    /// otherwise grow a tab with nothing in it. The founder always can manage,
+    /// so the bootstrap case keeps the tab.
+    pub fn roles_visible(&self) -> bool {
+        let Some(guild_id) = self.selected_guild else {
+            return false;
+        };
+        !self.roles.roles.is_empty() || self.can_manage_roles(guild_id)
+    }
+
+    /// Roles the local author may assign or revoke.
+    pub fn assignable_roles(&self, guild_id: GuildId) -> Vec<Role> {
+        let Some(author) = self.identity else {
+            return Vec::new();
+        };
+        self.roles.assignable(
+            guild_id,
+            self.founder(guild_id),
+            author,
+            self.role_bits(guild_id),
+            self.roles.highest(guild_id, author),
+        )
+    }
+
+    /// The roles one member holds, highest first, without `@everyone`.
+    pub fn member_roles(&self, guild_id: GuildId, author: AuthorId) -> Vec<Role> {
+        let everyone_id = everyone_role_id(guild_id);
+        let mut roles: Vec<Role> = self
+            .roles
+            .held(guild_id, author)
+            .into_iter()
+            .filter(|role| role.id != everyone_id)
+            .collect();
+        roles.sort_by(|a, b| {
+            b.position
+                .cmp(&a.position)
+                .then_with(|| b.id.to_string().cmp(&a.id.to_string()))
+        });
+        roles
+    }
+
+    /// The top role colour as the member-name accent, when one is set.
+    pub fn member_role_colour(&self, guild_id: GuildId, author: AuthorId) -> Option<u32> {
+        self.roles.top_role_colour(guild_id, author)
+    }
+
+    /// The audit view's target and one-line summary, resolved against current
+    /// member, channel and role names.
+    pub fn audit_line(&self, guild_id: GuildId, entry: &AuditEntry) -> (String, String) {
+        let channel_name = |channel: ChannelId| {
+            self.channels
+                .iter()
+                .find(|known| known.id == channel)
+                .map(|known| format!("#{}", known.name))
+                .or_else(|| {
+                    self.categories
+                        .iter()
+                        .find(|known| known.id == channel)
+                        .map(|known| known.name.clone())
+                })
+                .unwrap_or_else(|| short_id(&channel.to_string()))
+        };
+        let resolved_role = |role_id: RoleId, fallback: &str| {
+            if fallback.is_empty() {
+                self.roles.role_name(guild_id, role_id)
+            } else {
+                fallback.to_string()
+            }
+        };
+        match &entry.kind {
+            AuditKind::RoleCreated {
+                role_id,
+                name,
+                permissions,
+            } => (
+                name.clone(),
+                format!(
+                    "created role · {} · {}",
+                    short_id(&role_id.to_string()),
+                    permission_summary(*permissions)
+                ),
+            ),
+            AuditKind::RoleUpdated { role_id, name } => (
+                name.clone(),
+                format!("updated role · {}", short_id(&role_id.to_string())),
+            ),
+            AuditKind::RoleDeleted { role_id, name } => (
+                name.clone(),
+                format!("deleted role · {}", short_id(&role_id.to_string())),
+            ),
+            AuditKind::RoleAssigned {
+                role_id,
+                role_name,
+                target,
+            } => (
+                self.display_name(*target),
+                format!(
+                    "assigned {} to {}",
+                    resolved_role(*role_id, role_name),
+                    self.display_name(*target)
+                ),
+            ),
+            AuditKind::RoleRevoked {
+                role_id,
+                role_name,
+                target,
+            } => (
+                self.display_name(*target),
+                format!(
+                    "revoked {} from {}",
+                    resolved_role(*role_id, role_name),
+                    self.display_name(*target)
+                ),
+            ),
+            AuditKind::OverrideSet {
+                role_id,
+                role_name,
+                channel,
+                allow,
+                deny,
+            } => (
+                channel_name(*channel),
+                format!(
+                    "override set for {} · {} allow, {} deny",
+                    resolved_role(*role_id, role_name),
+                    allow.count_ones(),
+                    deny.count_ones()
+                ),
+            ),
+            AuditKind::OverrideCleared {
+                role_id,
+                role_name,
+                channel,
+            } => (
+                channel_name(*channel),
+                format!(
+                    "override cleared for {}",
+                    resolved_role(*role_id, role_name)
+                ),
+            ),
+            AuditKind::MemberKicked { target, reason } => (
+                self.display_name(*target),
+                format!(
+                    "kicked {} · {}",
+                    self.display_name(*target),
+                    reason_line(reason)
+                ),
+            ),
+            AuditKind::MemberBanned {
+                target,
+                until,
+                reason,
+            } => (
+                self.display_name(*target),
+                format!(
+                    "banned {} · {}",
+                    self.display_name(*target),
+                    match until {
+                        Some(until) => format!("until {until} · {}", reason_line(reason)),
+                        None => format!("indefinitely · {}", reason_line(reason)),
+                    }
+                ),
+            ),
+            AuditKind::MemberTimedOut {
+                target,
+                until,
+                reason,
+            } => (
+                self.display_name(*target),
+                format!(
+                    "timed out {} until {until} · {}",
+                    self.display_name(*target),
+                    reason_line(reason)
+                ),
+            ),
+            AuditKind::MessagesPurged { target, reason } => (
+                short_id(&target.to_string()),
+                format!(
+                    "purged message {} · {}",
+                    short_id(&target.to_string()),
+                    reason_line(reason)
+                ),
+            ),
+            AuditKind::OwnershipTransferred { target } => (
+                self.display_name(*target),
+                format!("transferred ownership to {}", self.display_name(*target)),
+            ),
+        }
+    }
+
     // --- profiles ----------------------------------------------------------
 
     /// Open the profile dialog for one member of `guild_id`.
@@ -1988,6 +3064,17 @@ impl AppState {
                     self.attachment_preview_fetching.remove(&hash);
                     self.attachment_preview_invalid.insert(hash);
                 }
+                // An older daemon has no forward-log op. Do not retry every
+                // frame; record that the role view is incomplete and let the
+                // tab say so.
+                if matches!(tag, RequestTag::GuildEvents(_)) {
+                    self.roles.loading = false;
+                    self.roles.failed = true;
+                    self.roles.note = Some(
+                        "this daemon did not return the commune log, so roles and the audit view are incomplete"
+                            .to_string(),
+                    );
+                }
                 self.error = Some(error.message);
                 return;
             }
@@ -2094,6 +3181,36 @@ impl AppState {
                     self.members = members;
                     self.members_stale = false;
                 }
+            }
+            (RequestTag::GuildEvents(guild_id), Reply::HistoryPage(page)) => {
+                // The guild may have changed while the page was in flight; the
+                // new selection owns its own role state and its own request.
+                if self.selected_guild == Some(guild_id) {
+                    for event in &page.events {
+                        self.roles.apply_event(guild_id, event);
+                    }
+                    self.roles.pages = self.roles.pages.saturating_add(1);
+                    if page.more {
+                        self.roles.next_cursor = page
+                            .events
+                            .last()
+                            .and_then(|event| SyncCursor::after(event).ok());
+                        // A cursor that cannot be built would loop on the same
+                        // page, so stop rather than asking forever.
+                        self.roles.loading = self.roles.next_cursor.is_some();
+                    } else {
+                        self.roles.loading = false;
+                        self.roles.loaded = true;
+                        self.roles.next_cursor = None;
+                    }
+                }
+            }
+            (RequestTag::GuildEvents(_), _) => {
+                // A daemon or fake that answers the forward-log op with
+                // something other than a page cannot supply the fold. Stop
+                // asking and say the view is incomplete.
+                self.roles.loading = false;
+                self.roles.failed = true;
             }
             (
                 RequestTag::HistoryBefore {
@@ -2615,6 +3732,11 @@ impl AppState {
             (RequestTag::Video { on: true, .. }, Reply::Unit) => {
                 self.voice.error = None;
             }
+            (RequestTag::RoleWrite(_), _) => {
+                // A role write is folded from the live event stream. The reply
+                // only acknowledges it (an override clear answers `Unit`), so
+                // nothing is mutated here and a clear needs no event payload.
+            }
             _ => {}
         }
     }
@@ -3092,6 +4214,14 @@ impl AppState {
             return;
         }
         let in_guild = self.selected_guild == Some(guild_id);
+        // Role and moderation events are guild-level, not channel messages, so
+        // they are folded before the message path and never enter a
+        // transcript. The audit view reads the same fold. Only the selected
+        // guild owns this state; a DM or another commune's event must not leak
+        // into it.
+        if in_guild {
+            self.roles.apply_event(guild_id, &event);
+        }
         // A profile event is an ordinary signed event, so the profile panel
         // refetches when one lands for the member it is showing.
         if matches!(&event.body.kind, EventKind::MemberProfileUpdated { .. })
@@ -3347,6 +4477,8 @@ impl AppState {
         self.channels.clear();
         self.members.clear();
         self.members_stale = false;
+        self.roles = RoleState::default();
+        self.roles.loading = true;
         self.control = None;
         self.session_id = None;
         self.connection = None;
