@@ -21,9 +21,9 @@ use libp2p::{
 use ovvc_control::{ControlFrame, ControlKind, ReplayGuard, now_ms};
 use ovvc_core::roles::{Permission, PermissionDenied, denied};
 use ovvc_core::{
-    AdmissionProof, AttachmentId, AuthorId, BLOB_CHUNK_BYTES, ChannelId, EventId, EventKind,
-    GuildId, Identity, MAX_ATTACHMENT_BYTES, ROSTER_ADOPTED_KIND_TAG, SharedStorage, SignedEvent,
-    SyncCursor, hash_bytes, now_unix,
+    AdmissionProof, AttachmentId, AuthorId, BLOB_CHUNK_BYTES, ChannelId, CoalesceAction, Coalescer,
+    EventId, EventKind, GuildId, Identity, LowBandwidthTransport, MAX_ATTACHMENT_BYTES,
+    ROSTER_ADOPTED_KIND_TAG, SharedStorage, SignedEvent, SyncCursor, hash_bytes, now_unix,
 };
 use ovvc_media::{CallId, MediaPacket};
 use ovvc_nat::{MappingProtocols, TransportProtocol, map_port};
@@ -59,12 +59,14 @@ macro_rules! trace_net {
 /// be a roster member or to have been admitted by that proof. Version 4 makes
 /// sync channel-aware: `ChannelSync` asks for one channel's range, `Events`
 /// carries the cursor the responder examined, and `VIEW_CHANNEL` gates the
-/// channel-scoped `Sync`/`Deliver`/`Blob` paths. The request and response
-/// shapes changed, so the protocol name changes and an older peer fails
-/// negotiation instead of reading a request it cannot answer.
-const PROTOCOL: &str = "/ovvc/4";
+/// channel-scoped `Sync`/`Deliver`/`Blob` paths. Version 5 adds
+/// `WireResponse::Compressed`, an optional DEFLATE wrapper a low-bandwidth peer
+/// may put around a response frame. The request and response shapes changed,
+/// so the protocol name changes and an older peer fails negotiation instead of
+/// reading a frame it cannot answer or decode.
+const PROTOCOL: &str = "/ovvc/5";
 /// The previous major, named in the refusal users see.
-const PROTOCOL_LEGACY: &str = "/ovvc/3";
+const PROTOCOL_LEGACY: &str = "/ovvc/4";
 const SYNC_BATCH: u32 = 500;
 /// Keep one sync response comfortably below the request-response codec's
 /// response limit (10 MiB) and small enough that a slow page does not stall
@@ -268,7 +270,7 @@ enum WireRequest {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum WireResponse {
     Hello {
         guild_id: GuildId,
@@ -300,6 +302,17 @@ enum WireResponse {
     /// A typed refusal keeps the caller's quarantine and retry path off the
     /// error text: rewording an `Error` message used to disable it silently.
     GuildMismatch,
+    /// A DEFLATE-compressed inner response.
+    ///
+    /// This is a transport wrapper, not a signed body: the payload is the
+    /// postcard encoding of another `WireResponse` (never another `Compressed`),
+    /// and the receiver decodes and decompresses it before handling it. Only a
+    /// `/ovvc/5` peer that enabled the low-bandwidth profile sends one.
+    Compressed {
+        algorithm: u8,
+        original_len: u32,
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(NetworkBehaviour)]
@@ -398,6 +411,9 @@ pub struct NodeConfig {
     /// STUN endpoints used to classify this machine's NAT when the node starts.
     /// Empty disables classification, so no traffic leaves the machine.
     pub stun_servers: Vec<String>,
+    /// The opt-in low-bandwidth transport profile. `None` (the default) keeps
+    /// every frame and ephemeral send exactly as before.
+    pub low_bandwidth: Option<ovvc_core::LowBandwidthTransport>,
 }
 
 impl NodeConfig {
@@ -417,6 +433,7 @@ impl NodeConfig {
             enable_upnp: false,
             enable_natpmp: false,
             stun_servers: Vec::new(),
+            low_bandwidth: None,
         }
     }
 }
@@ -825,6 +842,7 @@ pub async fn start_with_expected_founder_and_admission(
         status.clone(),
         expected_founder,
         admission,
+        config.low_bandwidth,
     ));
 
     Ok(NodeHandle {
@@ -852,6 +870,7 @@ async fn run(
     status: NodeStatus,
     expected_founder: Option<AuthorId>,
     admission: Option<AdmissionProof>,
+    low_bandwidth: Option<LowBandwidthTransport>,
 ) {
     let local_peer = *swarm.local_peer_id();
     let mut state = NodeState {
@@ -860,6 +879,8 @@ async fn run(
         expected_founder,
         admission_proof: admission,
         allow_local_addresses: allow_local_addresses_from_env(),
+        low_bandwidth,
+        ephemeral: EphemeralCoalescing::new(low_bandwidth.map_or(0, |profile| profile.coalesce_ms)),
         ..NodeState::default()
     };
     for (peer, addresses) in initial {
@@ -887,10 +908,48 @@ async fn run(
             command = command_rx.recv() => {
                 match command {
                     Some(NodeCommand::Broadcast(event)) => {
-                        forward_event(&mut swarm, &mut state, &store, guild_id, &event, None);
+                        let key = if state.low_bandwidth.is_some() {
+                            event_coalesce_key(&event)
+                        } else {
+                            None
+                        };
+                        match key {
+                            Some((author, channel)) => {
+                                let now = now_ms();
+                                if let CoalesceAction::Send(event) =
+                                    state.ephemeral.event(author, channel).offer(now, event)
+                                {
+                                    forward_event(
+                                        &mut swarm, &mut state, &store, guild_id, &event, None,
+                                    );
+                                }
+                            }
+                            None => {
+                                forward_event(
+                                    &mut swarm, &mut state, &store, guild_id, &event, None,
+                                );
+                            }
+                        }
                     }
                     Some(NodeCommand::Control(frame)) => {
-                        forward_control(&mut swarm, &state, guild_id, &frame, None);
+                        let key = if state.low_bandwidth.is_some() {
+                            control_coalesce_key(&frame)
+                        } else {
+                            None
+                        };
+                        match key {
+                            Some((author, tag, channel)) => {
+                                let now = now_ms();
+                                if let CoalesceAction::Send(frame) =
+                                    state.ephemeral.control(author, tag, channel).offer(now, frame)
+                                {
+                                    forward_control(&mut swarm, &state, guild_id, &frame, None);
+                                }
+                            }
+                            None => {
+                                forward_control(&mut swarm, &state, guild_id, &frame, None);
+                            }
+                        }
                     }
                     Some(NodeCommand::ControlTo { target, frame }) => {
                         send_control_to(&mut swarm, target, frame);
@@ -955,6 +1014,7 @@ async fn run(
                     &listen_addrs,
                     &mut state,
                 );
+                flush_coalesced(&mut swarm, &mut state, &store, guild_id);
                 // A Hello that proved a guild peer asks for one announcement,
                 // because the connection event that used to trigger it can no
                 // longer do so while the peer is unverified. The flag is only
@@ -1613,6 +1673,70 @@ impl RequestGovernor {
     }
 }
 
+/// Ephemeral sends held back by the low-bandwidth coalescer.
+///
+/// The key is what makes two sends redundant: one per author and channel for a
+/// read marker, one per author, kind and channel for typing/presence.
+#[derive(Debug, Default)]
+struct EphemeralCoalescing {
+    interval_ms: u64,
+    events: HashMap<(AuthorId, Option<ChannelId>), Coalescer<SignedEvent>>,
+    controls: HashMap<(AuthorId, u8, Option<ChannelId>), Coalescer<ControlFrame>>,
+}
+
+impl EphemeralCoalescing {
+    fn new(interval_ms: u64) -> Self {
+        Self {
+            interval_ms,
+            ..Self::default()
+        }
+    }
+
+    fn event(
+        &mut self,
+        author: AuthorId,
+        channel: Option<ChannelId>,
+    ) -> &mut Coalescer<SignedEvent> {
+        let interval = self.interval_ms;
+        self.events
+            .entry((author, channel))
+            .or_insert_with(|| Coalescer::new(interval))
+    }
+
+    fn control(
+        &mut self,
+        author: AuthorId,
+        tag: u8,
+        channel: Option<ChannelId>,
+    ) -> &mut Coalescer<ControlFrame> {
+        let interval = self.interval_ms;
+        self.controls
+            .entry((author, tag, channel))
+            .or_insert_with(|| Coalescer::new(interval))
+    }
+}
+
+/// The coalescing key for a durable event, if it is ephemeral enough to hold.
+fn event_coalesce_key(event: &SignedEvent) -> Option<(AuthorId, Option<ChannelId>)> {
+    match event.body.kind {
+        EventKind::ReadUpTo { .. } => Some((event.body.author, event.body.channel_id)),
+        _ => None,
+    }
+}
+
+/// The coalescing key for a control frame, if it is typing or presence.
+///
+/// Voice signalling, keys, roster snapshots and call state keep their own
+/// cadence and are never held: delaying them would change call correctness,
+/// not just the byte count.
+fn control_coalesce_key(frame: &ControlFrame) -> Option<(AuthorId, u8, Option<ChannelId>)> {
+    match &frame.kind {
+        ControlKind::Typing { channel_id, .. } => Some((frame.from, 1, Some(*channel_id))),
+        ControlKind::Presence { .. } => Some((frame.from, 2, None)),
+        _ => None,
+    }
+}
+
 /// Per-node transport state.
 ///
 /// Most of this is scoped to the current connection set: a disconnect drops
@@ -1632,6 +1756,12 @@ struct NodeState {
     /// content in a channel the local identity may not view, even when a peer
     /// sends it anyway. `None` only in a state built by a test helper.
     local_author: Option<AuthorId>,
+    /// The low-bandwidth transport profile. `None` keeps the old behaviour:
+    /// no compression and no coalescing.
+    low_bandwidth: Option<LowBandwidthTransport>,
+    /// Pending typing/presence/read-marker sends, only used when
+    /// `low_bandwidth` is set.
+    ephemeral: EphemeralCoalescing,
     hello_in_flight: HashMap<OutboundRequestId, PeerId>,
     pending_sync: HashMap<OutboundRequestId, PendingSync>,
     sync_retry: HashMap<PeerId, SyncRetry>,
@@ -2312,6 +2442,42 @@ fn forward_event(
         // Tracked so a rejected or lost delivery is retried instead of
         // silently losing the message until the periodic sweep.
         send_delivery(swarm, state, peer, event.clone(), 0);
+    }
+}
+
+/// Send every coalesced value whose interval has passed.
+///
+/// This is the trailing edge of the coalescer: a suppressed read marker or
+/// presence update is not lost when no further action follows. The send path
+/// still runs through the ordinary forward functions, so visibility and
+/// delivery-cap rules apply unchanged.
+fn flush_coalesced(
+    swarm: &mut Swarm<Behaviour>,
+    state: &mut NodeState,
+    store: &SharedStorage,
+    guild_id: GuildId,
+) {
+    if state.low_bandwidth.is_none() {
+        return;
+    }
+    let now = now_ms();
+    let events: Vec<SignedEvent> = state
+        .ephemeral
+        .events
+        .values_mut()
+        .filter_map(|coalescer| coalescer.tick(now))
+        .collect();
+    for event in events {
+        forward_event(swarm, state, store, guild_id, &event, None);
+    }
+    let controls: Vec<ControlFrame> = state
+        .ephemeral
+        .controls
+        .values_mut()
+        .filter_map(|coalescer| coalescer.tick(now))
+        .collect();
+    for frame in controls {
+        forward_control(swarm, state, guild_id, &frame, None);
     }
 }
 
@@ -3055,6 +3221,7 @@ fn serve_request(
             MAX_INFLIGHT_GLOBAL
         );
     }
+    let response = wrap_response(response, state.low_bandwidth);
     let sent = swarm
         .behaviour_mut()
         .rr
@@ -3911,6 +4078,56 @@ fn handle_request(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Wrap a response in a compressed transport frame when the profile is on and
+/// the payload is worth compressing.
+///
+/// The wrapper is additive and only used by `/ovvc/5` peers, so a default
+/// node returns the response untouched.
+fn wrap_response(response: WireResponse, profile: Option<LowBandwidthTransport>) -> WireResponse {
+    if !profile.is_some_and(|profile| profile.compress) {
+        return response;
+    }
+    if matches!(response, WireResponse::Compressed { .. }) {
+        return response;
+    }
+    let Ok(bytes) = postcard::to_allocvec(&response) else {
+        return response;
+    };
+    let Some(frame) = crate::frame::compress(&bytes) else {
+        return response;
+    };
+    WireResponse::Compressed {
+        algorithm: frame.algorithm,
+        original_len: frame.original_len,
+        payload: frame.payload,
+    }
+}
+
+/// Unwrap one compressed response, refusing a corrupt frame instead of
+/// panicking or handing a partial value to the caller.
+fn unwrap_response(response: WireResponse) -> std::result::Result<WireResponse, String> {
+    let WireResponse::Compressed {
+        algorithm,
+        original_len,
+        payload,
+    } = response
+    else {
+        return Ok(response);
+    };
+    let frame = crate::frame::CompressedFrame {
+        algorithm,
+        original_len,
+        payload,
+    };
+    let bytes = crate::frame::decompress(&frame).map_err(|error| error.to_string())?;
+    let inner: WireResponse =
+        postcard::from_bytes(&bytes).map_err(|_| "compressed frame payload did not decode")?;
+    if matches!(inner, WireResponse::Compressed { .. }) {
+        return Err("compressed frame must not nest another compressed frame".to_string());
+    }
+    Ok(inner)
+}
+
 fn handle_response(
     swarm: &mut Swarm<Behaviour>,
     store: &SharedStorage,
@@ -3926,6 +4143,26 @@ fn handle_response(
     let pending = state.pending_sync.remove(&request_id);
     let delivered = state.deliveries.remove(&request_id);
     let fetching = state.fetch_blobs.remove(&request_id);
+    let response = match unwrap_response(response) {
+        Ok(response) => response,
+        Err(message) => {
+            let _ = event_tx.send(NodeEvent::Error(format!(
+                "refused compressed response from {peer}: {message}"
+            )));
+            // The request is complete, so it will not time out and retry on
+            // its own. Release each in-flight entry and schedule the same
+            // retry path a transport failure uses, or one bad frame would
+            // block this peer's sync forever.
+            if let Some(pending) = pending {
+                schedule_sync_retry(state, peer, pending.cursor, pending.page);
+            } else if let Some((peer, event, attempts)) = delivered {
+                schedule_delivery_retry(state, peer, event, attempts);
+            } else if let Some(pending) = fetching {
+                retry_blob_or_fail(swarm, state, pending, message);
+            }
+            return;
+        }
+    };
 
     match response {
         WireResponse::Hello {
@@ -4226,6 +4463,9 @@ fn handle_response(
             show_guild_mismatch(state, event_tx, &peer, retried_blob);
             quarantine_guild_mismatch(swarm, state, connection_id, peer, pending, delivered);
         }
+        // `unwrap_response` refuses a nested wrapper and decodes the inner
+        // value before this match, so this arm is unreachable by construction.
+        WireResponse::Compressed { .. } => {}
         WireResponse::Error { message } => {
             let mut retried_blob = false;
             if let Some(mut pending) = fetching {
@@ -6734,5 +6974,118 @@ mod media_tests {
             assert!(seen.insert(*peer), "a duplicate target survived");
         }
         assert_eq!(unique, peers[..MAX_MEDIA_TARGETS].to_vec());
+    }
+}
+
+#[cfg(test)]
+mod low_bandwidth_tests {
+    use super::*;
+    use ovvc_core::EVENT_VERSION;
+
+    fn event(body_text: &str) -> SignedEvent {
+        let identity = Identity::from_seed([11u8; 32]);
+        identity
+            .sign_body(ovvc_core::EventBody {
+                version: EVENT_VERSION,
+                guild_id: GuildId([1u8; 32]),
+                channel_id: Some(ChannelId([2u8; 16])),
+                author: identity.author_id(),
+                seq: 0,
+                lamport: 0,
+                timestamp: 0,
+                prev: None,
+                kind: EventKind::Message {
+                    body: body_text.to_string(),
+                },
+            })
+            .expect("sign")
+    }
+
+    fn page() -> WireResponse {
+        WireResponse::Events {
+            events: vec![event(&"a compressible sync page ".repeat(200))],
+            more: false,
+            next: None,
+        }
+    }
+
+    #[test]
+    fn the_guild_protocol_is_five_and_names_four_as_legacy() {
+        assert_eq!(PROTOCOL, "/ovvc/5");
+        assert_eq!(PROTOCOL_LEGACY, "/ovvc/4");
+    }
+
+    #[test]
+    fn compression_round_trips_a_sync_page_identically() {
+        let original = page();
+        let wrapped = wrap_response(original.clone(), Some(LowBandwidthTransport::new()));
+        assert!(
+            matches!(wrapped, WireResponse::Compressed { .. }),
+            "a large page must compress"
+        );
+        let decoded = unwrap_response(wrapped).expect("decompress");
+        assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn default_settings_never_wrap_a_page() {
+        let original = page();
+        // `None` means the profile is off, which is the default node.
+        assert_eq!(wrap_response(original.clone(), None), original);
+    }
+
+    #[test]
+    fn a_small_response_is_not_wrapped() {
+        let response = WireResponse::Ack;
+        assert_eq!(
+            wrap_response(response.clone(), Some(LowBandwidthTransport::new())),
+            response
+        );
+    }
+
+    #[test]
+    fn a_corrupt_compressed_frame_is_refused_not_a_panic() {
+        let wrapped = wrap_response(page(), Some(LowBandwidthTransport::new()));
+        let WireResponse::Compressed {
+            algorithm,
+            original_len,
+            mut payload,
+        } = wrapped
+        else {
+            panic!("expected a compressed frame");
+        };
+        let middle = payload.len() / 2;
+        payload[middle] ^= 0xff;
+        let corrupt = WireResponse::Compressed {
+            algorithm,
+            original_len,
+            payload,
+        };
+        assert!(unwrap_response(corrupt).is_err());
+    }
+
+    #[test]
+    fn a_nested_compressed_frame_is_refused() {
+        let inner = page();
+        let bytes = postcard::to_allocvec(&inner).unwrap();
+        let frame = crate::frame::compress(&bytes).expect("compresses");
+        let inner_wrapped = WireResponse::Compressed {
+            algorithm: frame.algorithm,
+            original_len: frame.original_len,
+            payload: frame.payload,
+        };
+        let bytes = postcard::to_allocvec(&inner_wrapped).unwrap();
+        // Encode the outer frame directly: the inner payload is already
+        // compressed, so the size-aware helper would (correctly) decline to
+        // wrap it again. The receiver must still refuse it.
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut encoder, &bytes).unwrap();
+        let payload = encoder.finish().unwrap();
+        let outer = WireResponse::Compressed {
+            algorithm: crate::frame::ALGORITHM_DEFLATE,
+            original_len: bytes.len() as u32,
+            payload,
+        };
+        assert!(unwrap_response(outer).is_err());
     }
 }

@@ -1,6 +1,8 @@
 pub use libp2p::{Multiaddr, PeerId};
 
 pub mod announce;
+pub mod frame;
+pub mod wire_budget;
 // The generated `NetworkBehaviour` dispatch trips `unreachable_code` on recent
 // compilers. The warning points into the derive expansion, not at this crate's
 // code, so it is allowed for the module rather than every call site.

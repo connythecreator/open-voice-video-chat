@@ -209,7 +209,13 @@ async fn run() -> Result<()> {
         format!("binding daemon endpoint {endpoint} (is another ovvc-daemon running?)")
     })?;
 
-    let client = match Client::open_local(&data_dir) {
+    for warning in loaded.config.low_bandwidth_warnings() {
+        eprintln!("ovvc-daemon: warning: {warning}");
+    }
+    let client = match Client::open_local_with_event_signatures(
+        &data_dir,
+        loaded.config.low_bandwidth.signatures,
+    ) {
         Ok(client) => Arc::new(client),
         Err(error) => {
             remove_endpoint(&endpoint);

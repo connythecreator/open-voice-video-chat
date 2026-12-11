@@ -44,8 +44,8 @@ pub use call::{
     VoiceSnapshot, VoiceUpdate, topology_for, topology_for_with_limit,
 };
 pub use codec::{
-    NegotiatedCodec, ProfileSet, SUPPORTED_FRAME_MS, VoiceProfile, common_profiles, negotiate,
-    profile_from_toc,
+    MediaLimits, NegotiatedCodec, ProfileSet, SUPPORTED_FRAME_MS, VoiceProfile, common_profiles,
+    negotiate, negotiate_with_limits, profile_from_toc,
 };
 pub use courier::{
     AcceptOutcome, BundleId, COURIER_VERSION, CourierBundle, CourierError, CourierFragment,

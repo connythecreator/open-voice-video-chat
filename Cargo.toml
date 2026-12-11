@@ -111,6 +111,10 @@ chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+# Raw DEFLATE for the optional low-bandwidth sync-frame compression. It is
+# already in the dependency graph (image/deflate), pure Rust through
+# miniz_oxide, and small; no new native codec is introduced.
+flate2 = "1"
 hex = "0.4"
 # ML-DSA-65 (FIPS 204) signature backend for the hybrid envelope. The exact pin
 # is deliberate: the crate has not been independently audited yet. Default

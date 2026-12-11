@@ -43,17 +43,28 @@ pub enum GuildProfile {
     Standard,
     Private,
     Paranoid,
+    /// Text and voice tuned for a link measured in kilobits per second: audio
+    /// capped, video off, transport compression and ephemeral coalescing on.
+    /// Signatures remain hybrid unless the local profile opts out explicitly.
+    LowBandwidth,
     Custom,
 }
 
 impl GuildProfile {
-    pub const ALL: [Self; 4] = [Self::Standard, Self::Private, Self::Paranoid, Self::Custom];
+    pub const ALL: [Self; 5] = [
+        Self::Standard,
+        Self::Private,
+        Self::Paranoid,
+        Self::LowBandwidth,
+        Self::Custom,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Standard => "standard",
             Self::Private => "private",
             Self::Paranoid => "paranoid",
+            Self::LowBandwidth => "low-bandwidth",
             Self::Custom => "custom",
         }
     }
@@ -466,6 +477,31 @@ impl GuildPolicy {
         }
     }
 
+    /// The low-bandwidth preset: the standard durable plane with the media
+    /// plane capped and video off. Transport compression and ephemeral
+    /// coalescing are local profile options rather than guild policy, because
+    /// they change what a peer sends, not what the commune requires.
+    pub fn low_bandwidth() -> Self {
+        Self {
+            version: POLICY_VERSION,
+            profile: GuildProfile::LowBandwidth,
+            topology: GuildTopology::P2PSharded,
+            discovery: Discovery::InviteOnly,
+            transport: TransportPolicy::Direct,
+            padding: PaddingPolicy::Off,
+            author_identity: IdentityPolicy::Named,
+            timestamps: TimestampPolicy::Coarse,
+            key_custody: KeyCustody::SharedEpochKey,
+            storage: StoragePolicy::LocalReplicas,
+            retention: RetentionPolicy::Forever,
+            hardware_keys: HardwareKeys::Preferred,
+            plugins: PluginPolicy::BuiltInOnly,
+            media: MediaPolicy::low_bandwidth(),
+            plugin_allowlist_hash: None,
+            plugin_allowlist_sequence: 0,
+        }
+    }
+
     /// A copy of `standard` with the profile marker changed, ready for the
     /// caller to adjust individual axes.
     pub fn custom() -> Self {
@@ -479,6 +515,7 @@ impl GuildPolicy {
             GuildProfile::Standard => Self::standard(),
             GuildProfile::Private => Self::private(),
             GuildProfile::Paranoid => Self::paranoid(),
+            GuildProfile::LowBandwidth => Self::low_bandwidth(),
             GuildProfile::Custom => Self::custom(),
         }
     }
@@ -581,6 +618,35 @@ pub struct ClientPolicyFloor {
     pub timestamps: Option<TimestampPolicy>,
     pub hardware_keys: Option<HardwareKeys>,
     pub plugins: Option<PluginPolicy>,
+}
+
+/// The local transport knobs a low-bandwidth profile turns on.
+///
+/// These are deliberately not guild policy: they change what this peer does
+/// with its own bytes and are negotiated by the transport version, so one
+/// member may enable them without forcing another to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LowBandwidthTransport {
+    /// At most one typing/presence/read-marker send per interval.
+    pub coalesce_ms: u64,
+    /// Compress `Sync` response payloads above the transport threshold.
+    pub compress: bool,
+}
+
+impl LowBandwidthTransport {
+    /// The shipped low-bandwidth transport settings.
+    pub const fn new() -> Self {
+        Self {
+            coalesce_ms: crate::coalesce::DEFAULT_COALESCE_MS,
+            compress: true,
+        }
+    }
+}
+
+impl Default for LowBandwidthTransport {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// What topology a commune's channel calls use.
@@ -834,6 +900,26 @@ impl MediaPolicy {
         }
     }
 
+    /// The low-bandwidth media cap: narrowband audio only, no video, and a
+    /// star that keeps a leaf's uplink small once a call is wider than a pair.
+    ///
+    /// It reuses the same table as [`Self::paranoid`] rather than inventing a
+    /// second set of constants: 32 kbps audio and zero video.
+    pub fn low_bandwidth() -> Self {
+        Self {
+            version: POLICY_VERSION,
+            e2ee: true,
+            transport: TransportPolicy::Direct,
+            topology: MediaTopology::Star,
+            codecs: vec!["opus".to_string(), "codec2".to_string()],
+            max_audio_bitrate_kbps: 32,
+            max_video_bitrate_kbps: 0,
+            allow_video_over_tor: false,
+            call_scope: CallScope::Auto,
+            hub: HubPolicy::elected(),
+        }
+    }
+
     /// Whether this policy permits a video stream at all.
     ///
     /// A zero video cap turns video off even if a video codec is listed, and a
@@ -984,6 +1070,16 @@ mod tests {
         assert_eq!(paranoid.plugins, PluginPolicy::BuiltInOnly);
         assert_eq!(paranoid.author_identity, IdentityPolicy::Pseudonymous);
         assert_eq!(paranoid.timestamps, TimestampPolicy::Coarse);
+
+        let low = GuildPolicy::low_bandwidth();
+        assert_eq!(low.profile, GuildProfile::LowBandwidth);
+        assert_eq!(low.media.max_audio_bitrate_kbps, 32);
+        assert_eq!(low.media.max_video_bitrate_kbps, 0);
+        assert!(!low.media.video_enabled());
+        // The durable plane is unchanged: low bandwidth is a media and
+        // transport profile, not a weaker authenticity claim.
+        assert_eq!(low.key_custody, standard.key_custody);
+        assert_eq!(low.plugins, standard.plugins);
     }
 
     #[test]
@@ -1070,6 +1166,7 @@ mod tests {
         MediaPolicy::standard().validate().unwrap();
         MediaPolicy::private().validate().unwrap();
         MediaPolicy::paranoid().validate().unwrap();
+        MediaPolicy::low_bandwidth().validate().unwrap();
     }
 
     #[test]

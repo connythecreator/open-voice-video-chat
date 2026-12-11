@@ -82,8 +82,10 @@ use crate::transport::Endpoint;
 /// Version 11.6 appends `Op::Moderation` and `Op::ModerationState`, which
 /// carry a [`ModerationAction`] and answer [`Reply::Event`] and
 /// [`Reply::ModerationState`], behind the daemon-only `moderation` capability.
-/// No existing discriminant moves.
-pub const IPC_PROTOCOL: &str = "11.6";
+/// Version 11.7 appends `Op::SetLowBandwidth`, which toggles the local
+/// low-bandwidth transport/media profile, behind the daemon-only
+/// `low-bandwidth` capability. No existing discriminant moves.
+pub const IPC_PROTOCOL: &str = "11.7";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -199,7 +201,11 @@ pub const IPC_PROTOCOL: &str = "11.6";
 ///    answers `Reply::Event`; `Op::ModerationState` answers the caller's own
 ///    `Reply::ModerationState`. Both are appended after `RoleWrite` behind the
 ///    daemon-only `moderation` capability, so no existing discriminant moves.
-pub const IPC_VERSION: u16 = 33;
+/// 34: protocol 11.7. `Op::SetLowBandwidth` toggles the local transport and
+///    media profile and answers `Reply::Unit`. It is appended after
+///    `ModerationState` behind the daemon-only `low-bandwidth` capability, so
+///    no existing discriminant moves and an older daemon never sees it.
+pub const IPC_VERSION: u16 = 34;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -305,6 +311,12 @@ pub const CAP_ROLE_WRITE: &str = "role-write";
 /// moderation write or a state read, so an older daemon is never asked for an
 /// op it cannot decode and the UI can hide the action instead of failing.
 pub const CAP_MODERATION: &str = "moderation";
+/// The daemon accepts [`Op::SetLowBandwidth`].
+///
+/// Advertised by the daemon only, so an older daemon never sees the op. A new
+/// frontend checks it before sending the toggle; the CLI's `--low-bandwidth`
+/// flag uses it when a daemon is already running.
+pub const CAP_LOW_BANDWIDTH: &str = "low-bandwidth";
 
 /// Everything this build's daemon can serve.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -329,6 +341,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_THREADS,
     CAP_ROLE_WRITE,
     CAP_MODERATION,
+    CAP_LOW_BANDWIDTH,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -1065,6 +1078,18 @@ pub enum Op {
     ModerationState {
         guild_id: GuildId,
     },
+    /// Turn the local low-bandwidth transport profile on or off.
+    ///
+    /// This is a device setting, not a guild policy: it changes the frames this
+    /// daemon sends (coalescing and response compression) and caps media for
+    /// calls it starts. Appended after [`Op::ModerationState`] so no older
+    /// discriminant moves; gated by [`CAP_LOW_BANDWIDTH`]. The reply is
+    /// [`Reply::Unit`]. A profile that uses `signatures = "ed25519"` must still
+    /// be set in the configuration file and takes effect on the next daemon
+    /// start, so this op can never cause a silent signature downgrade.
+    SetLowBandwidth {
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1523,8 +1548,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "11.6");
-        assert_eq!(IPC_VERSION, 33);
+        assert_eq!(IPC_PROTOCOL, "11.7");
+        assert_eq!(IPC_VERSION, 34);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
         // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
         // both the audio event and the welcome are unsafe to decode from an
@@ -1931,8 +1956,8 @@ mod tests {
 
     #[test]
     fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.6");
-        assert_eq!(IPC_VERSION, 33);
+        assert_eq!(IPC_PROTOCOL, "11.7");
+        assert_eq!(IPC_VERSION, 34);
     }
 
     #[test]

@@ -155,6 +155,15 @@ struct Cli {
     #[arg(long, global = true, env = "OVVC_PROFILE", value_name = "NAME")]
     profile: Option<String>,
 
+    /// Turn on the low-bandwidth transport/media profile for network commands.
+    ///
+    /// This coalesces typing/presence/read markers, compresses sync response
+    /// frames and caps calls at voice-low with video and screen sharing off.
+    /// It does not change event signatures: `signatures = "ed25519"` is an
+    /// explicit configuration-file choice that applies when the daemon starts.
+    #[arg(long, global = true, env = "OVVC_LOW_BANDWIDTH")]
+    low_bandwidth: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -536,6 +545,7 @@ fn run() -> Result<()> {
         endpoint: cli.endpoint,
         config: cli.config,
         profile: cli.profile,
+        low_bandwidth: cli.low_bandwidth,
     };
 
     match cli.command {
@@ -552,6 +562,7 @@ fn run() -> Result<()> {
                 globals.config.clone(),
                 globals.profile.clone(),
                 endpoint_override(globals.endpoint.as_deref())?,
+                globals.low_bandwidth,
             );
             run_command(&session, command)
         }
@@ -736,6 +747,7 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
         }
         Command::Dm { guild, member } => {
             let client = session.open()?;
+            session.apply_low_bandwidth(&client)?;
             let guild = client.find_guild(&guild)?;
             let peer = resolve_member(&client, guild.id, &member)?;
             if peer == client.author_id() {
@@ -1022,6 +1034,7 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
             relay,
         } => {
             let client = session.open()?;
+            session.apply_low_bandwidth(&client)?;
             let guild = client.find_guild(&guild)?;
             let channel = match channel {
                 Some(channel) => client.find_channel(guild.id, &channel)?,
@@ -1116,6 +1129,7 @@ fn guild_command(session: &Session, command: GuildCommand) -> Result<()> {
         }
         GuildCommand::Join { invite } => {
             let invite = Invite::decode(&invite)?;
+            session.apply_low_bandwidth(&client)?;
             let guild = client.join_guild(&invite, NetworkOptions::default())?;
             outln!("joined commune {} ({})", safe(&guild.name), guild.id);
             for channel in client.list_channels(guild.id)? {
@@ -1227,6 +1241,7 @@ struct Globals {
     endpoint: Option<String>,
     config: Option<PathBuf>,
     profile: Option<String>,
+    low_bandwidth: bool,
 }
 
 impl Globals {
@@ -1249,6 +1264,7 @@ impl Globals {
 struct Session {
     data_dir: PathBuf,
     connect: ConnectOptions,
+    low_bandwidth: bool,
 }
 
 impl Session {
@@ -1258,6 +1274,7 @@ impl Session {
         config_path: Option<PathBuf>,
         profile: Option<String>,
         endpoint: Option<Endpoint>,
+        low_bandwidth: bool,
     ) -> Self {
         let connect = ConnectOptions {
             endpoint: resolve_endpoint(Some(config), Some(&data_dir), endpoint),
@@ -1269,7 +1286,21 @@ impl Session {
             profile,
             ..ConnectOptions::default()
         };
-        Self { data_dir, connect }
+        Self {
+            data_dir,
+            connect,
+            low_bandwidth,
+        }
+    }
+
+    /// Apply the `--low-bandwidth` flag to the daemon, if it was passed.
+    fn apply_low_bandwidth(&self, client: &RemoteClient) -> Result<()> {
+        if self.low_bandwidth {
+            client
+                .set_low_bandwidth(true)
+                .context("enabling the daemon's low-bandwidth profile")?;
+        }
+        Ok(())
     }
 
     fn open(&self) -> Result<RemoteClient> {
@@ -1520,6 +1551,9 @@ fn config_validate(globals: &Globals) -> Result<()> {
         );
     }
     outln!("profile chain: {}", profile_chain(&loaded.profile_chain));
+    for warning in loaded.config.low_bandwidth_warnings() {
+        outln!("warning: {warning}");
+    }
     outln!("configuration ok");
     Ok(())
 }

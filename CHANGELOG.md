@@ -11,6 +11,16 @@ The first coherent release line. No tag or published artifact exists yet.
 
 ### Added
 
+* **Low-bandwidth profile.** An opt-in `[low_bandwidth]` configuration profile
+  and `ovvc --low-bandwidth` flag coalesce typing/presence/read markers to one
+  send per second, DEFLATE-compress `Sync` response frames above 512 bytes and
+  cap calls at `voice-low` with video and screen sharing disabled. The
+  dominant saving is an explicit `signatures = "ed25519"` choice (64 bytes per
+  event instead of 5,336) that gives up post-quantum authenticity and is
+  refused unless the profile is enabled. Default configuration is unchanged.
+  The guild protocol moves to `/ovvc/5` (an `/ovvc/4` peer is refused) for the
+  compressed response variant, and IPC moves to 11.7/34 for
+  `Op::SetLowBandwidth`. See `docs/LOW-BANDWIDTH.md` for the measured table.
 * **Membership admission is enforced and the supporting surface is in the tree.**
   `343e123` moves the guild protocol to `/ovvc/3`: `validate_import` refuses a
   non-membership event from an author who was not on the roster at the event's

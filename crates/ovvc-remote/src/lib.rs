@@ -30,9 +30,9 @@ use ovvc_core::{
 };
 use ovvc_ipc::{
     CAP_AUDIO_DEVICES, CAP_CAPABILITIES, CAP_CHANNEL_EVENTS_AFTER, CAP_EVENTS_AFTER,
-    CAP_MODERATION, CAP_PERMISSIONS, CAP_READ_CURSOR, CAP_ROLE_WRITE, DaemonCapabilities,
-    DaemonClient, DaemonEvent, DaemonStatusDto, Endpoint, ErrorKind, IPC_PROTOCOL,
-    NotificationReason, NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats,
+    CAP_LOW_BANDWIDTH, CAP_MODERATION, CAP_PERMISSIONS, CAP_READ_CURSOR, CAP_ROLE_WRITE,
+    DaemonCapabilities, DaemonClient, DaemonEvent, DaemonStatusDto, Endpoint, ErrorKind,
+    IPC_PROTOCOL, NotificationReason, NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats,
     endpoint_ready, protocol_major,
 };
 #[cfg(unix)]
@@ -648,6 +648,25 @@ impl RemoteClient {
             .capabilities
             .iter()
             .any(|name| name == capability)
+    }
+
+    /// Turn the daemon's low-bandwidth transport profile on or off.
+    ///
+    /// The flag only changes frames the daemon sends and caps media for calls
+    /// it starts. It never changes event signatures: `signatures = "ed25519"`
+    /// is a configuration-file choice that applies at daemon start, so a
+    /// frontend cannot silently downgrade authenticity.
+    pub fn set_low_bandwidth(&self, enabled: bool) -> ClientResult<()> {
+        if !self.supports(CAP_LOW_BANDWIDTH) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the low-bandwidth capability; \
+                 set [low_bandwidth] enabled = true in the configuration and restart it"
+            )));
+        }
+        match self.call(Op::SetLowBandwidth { enabled })? {
+            Reply::Unit => Ok(()),
+            other => Err(unexpected(other)),
+        }
     }
 
     /// The audio devices and the current capture and playback choice.
