@@ -1090,6 +1090,53 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_random_session_is_dropped() {
+        let local = Identity::generate();
+        let guild = GuildId([12; 32]);
+        let session = SessionId([0x42; 16]);
+        let members = vec![local.author_id()];
+        let mut hub = ControlHub::new(local.clone());
+        let start = now_ms();
+        hub.join(guild, session, &members, "watcher", start)
+            .expect("join");
+        let later = start + ElectionConfig::default().presence_ttl_ms() + 1;
+        let _ = hub.expire(later);
+        let snapshot = hub.snapshot(guild, session, &members, later);
+        assert!(
+            snapshot
+                .roster
+                .iter()
+                .all(|member| member.author != local.author_id()),
+            "an idle non-canonical session must be evicted"
+        );
+    }
+
+    #[test]
+    fn an_idle_guild_session_keeps_its_offline_roster() {
+        let local = Identity::generate();
+        let guild = GuildId([11; 32]);
+        let session = SessionId::for_guild(guild);
+        let members = vec![local.author_id()];
+        let mut hub = ControlHub::new(local.clone());
+        let start = now_ms();
+        hub.join(guild, session, &members, "watcher", start)
+            .expect("join");
+        let later = start + ElectionConfig::default().presence_ttl_ms() + 1;
+        let _ = hub.expire(later);
+        let snapshot = hub.snapshot(guild, session, &members, later);
+        let member = snapshot
+            .roster
+            .iter()
+            .find(|member| member.author == local.author_id())
+            .expect("the canonical guild session must keep the member");
+        assert_eq!(
+            member.presence,
+            PresenceStatus::Offline,
+            "an expired presence lease must show the member offline, not remove it"
+        );
+    }
+
+    #[test]
     fn a_quality_frame_is_signed_for_the_call_session() {
         let local = Identity::generate();
         let guild = GuildId([8; 32]);
