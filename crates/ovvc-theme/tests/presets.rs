@@ -52,7 +52,19 @@ fn every_preset_has_a_stable_lowercase_name() {
 #[test]
 fn the_picker_order_starts_with_the_default() {
     assert_eq!(Preset::all().first(), Some(&Preset::Phosphor));
-    assert_eq!(Preset::all().len(), 4);
+    assert_eq!(
+        Preset::all(),
+        &[
+            Preset::Phosphor,
+            Preset::Amber,
+            Preset::Ice,
+            Preset::Paper,
+            Preset::Ember,
+            Preset::Ash,
+            Preset::Void,
+            Preset::Moss,
+        ]
+    );
     assert_eq!(Preset::default(), Preset::Phosphor);
 }
 

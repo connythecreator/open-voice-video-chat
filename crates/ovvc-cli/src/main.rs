@@ -14,8 +14,8 @@ use ovvc_core::{
     Attachment, AttachmentId, AuthorId, ChannelId, ChannelKind, ChannelMeta, Diagnostic,
     DirectConversation, ErrorClass, EventKind, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
-    MemberProfile, SignedEvent, TimelineEntry, direct_guild_id, hash_bytes, parse_mentions,
-    safe_file_name, timeline,
+    MemberProfile, SignedEvent, SyncCursor, TimelineEntry, direct_guild_id, hash_bytes,
+    parse_mentions, safe_file_name, timeline,
 };
 use ovvc_frontend::{
     Presence, append_marker, human_size, media_label, member_markers, policy_axis_rows,
@@ -2184,7 +2184,7 @@ fn print_history(
     channel_id: ChannelId,
     limit: usize,
 ) -> Result<()> {
-    let events = client.history(guild_id, channel_id, limit)?;
+    let events = recent_events(client, guild_id, channel_id, limit)?;
     let entries = timeline(&events)?;
     let mut printed = 0usize;
     for entry in &entries {
@@ -2200,6 +2200,67 @@ fn print_history(
         outln!("no messages");
     }
     Ok(())
+}
+
+/// Collect up to `want` newest events, paging backwards.
+///
+/// The facade clamps a single request to one page (`MAX_PAGE`) so a caller
+/// cannot ask for `usize::MAX`. A frontend that wants more than a page — the
+/// CLI history view and message resolution do — walks backwards with
+/// `history_before` until it has enough or the channel is exhausted.
+/// Page size for the backwards walk. The daemon clamps a single request to its
+/// own `MAX_PAGE`; 200 keeps each round trip small without extra constants here.
+const HISTORY_PAGE: usize = 200;
+
+fn recent_events(
+    client: &RemoteClient,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    want: usize,
+) -> Result<Vec<SignedEvent>> {
+    let want = want.max(1);
+    let page_size = HISTORY_PAGE;
+    let mut newest = client.history(guild_id, channel_id, want.min(page_size))?;
+    if newest.len() >= want {
+        let skip = newest.len() - want;
+        newest.drain(..skip);
+        return Ok(newest);
+    }
+
+    let mut older: Vec<Vec<SignedEvent>> = Vec::new();
+    let mut total = newest.len();
+    let mut cursor_event = newest.first().cloned();
+    while total < want {
+        let Some(oldest) = cursor_event.clone() else {
+            break;
+        };
+        let cursor = Some(SyncCursor {
+            lamport: oldest.body.lamport,
+            event_id: Some(oldest.id()?),
+        });
+        let page = client.history_before(guild_id, channel_id, cursor, page_size)?;
+        if page.events.is_empty() {
+            break;
+        }
+        total += page.events.len();
+        cursor_event = page.events.first().cloned();
+        let exhausted = !page.more;
+        older.push(page.events);
+        if exhausted {
+            break;
+        }
+    }
+
+    let mut events = Vec::with_capacity(total);
+    for page in older.iter().rev() {
+        events.extend(page.iter().cloned());
+    }
+    events.extend(newest);
+    if events.len() > want {
+        let skip = events.len() - want;
+        events.drain(..skip);
+    }
+    Ok(events)
 }
 
 fn print_timeline_entry(entry: &TimelineEntry<'_>) {
@@ -2856,7 +2917,7 @@ fn resolve_message(
     let needle = needle.trim();
     // The default page is small; edits and deletes are typically aimed at
     // something recent, so look back further than the history view shows.
-    let events = client.history(guild_id, channel_id, 1000)?;
+    let events = recent_events(client, guild_id, channel_id, 1000)?;
     let matches: Vec<_> = events
         .into_iter()
         .filter(|event| event.body.kind.is_message())

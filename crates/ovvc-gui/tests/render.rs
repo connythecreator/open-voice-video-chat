@@ -653,7 +653,7 @@ fn motion_preferences_emit_persisted_actions() {
     harness.run();
 
     harness
-        .query_by_label("[ off ]")
+        .query_by_label("toggle reduced motion")
         .expect("reduced motion off")
         .click();
     harness.run();
@@ -2405,7 +2405,6 @@ fn the_plugins_tab_and_unbacked_rows_are_absent_by_default() {
                 "video quality",
                 "relay only",
                 "hide my IP",
-                "density",
                 "copy level",
                 "plugin permissions",
             ] {

@@ -4607,15 +4607,21 @@ fn settings_list(
 
                 settings_label(ui, "reduced motion", Some("simple"), t);
                 let on = state.reduced_motion;
-                if ui
+                let reduced_toggle = ui
                     .add(egui::Button::new(
                         RichText::new(if on { "[ on ]" } else { "[ off ]" })
                             .size(11.0)
                             .color(if on { t.accent } else { t.muted }),
                     ))
-                    .on_hover_text("Stop the loader and remove non-essential transitions")
-                    .clicked()
-                {
+                    .on_hover_text("Stop the loader and remove non-essential transitions");
+                // The visible text is only `[ on ]`/`[ off ]`, identical to the
+                // contrast toggle. Name the control for what it changes so a
+                // screen reader and the tests can tell them apart.
+                reduced_toggle.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "toggle reduced motion")
+                });
+                focus_ring(ui, &reduced_toggle, t);
+                if reduced_toggle.clicked() {
                     actions.push(Action::SetReducedMotion(!on));
                     ui.ctx().request_repaint();
                 }
@@ -4689,6 +4695,9 @@ fn settings_list(
                             .color(if contrast { t.accent } else { t.muted }),
                     ))
                     .on_hover_text("Raise faint text and borders for lower-vision readers");
+                contrast_toggle.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "toggle increased contrast")
+                });
                 focus_ring(ui, &contrast_toggle, t);
                 if contrast_toggle.clicked() {
                     actions.push(Action::SetIncreasedContrast(!contrast));
