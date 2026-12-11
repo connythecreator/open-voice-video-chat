@@ -4,10 +4,19 @@ Low-bandwidth mode is an opt-in profile that cuts the bytes ovvc puts on the
 wire. It is off by default, and a default configuration keeps the same event
 signatures, media policy and payload bytes as before.
 
+**Correction: low-bandwidth keeps the same cryptography.** Every event stays
+hybrid Ed25519 + ML-DSA-65. The signature downgrade described below is
+**withdrawn in the next change**. This tree still contains the
+`signatures = "ed25519"` field, but it is no longer a supported low-bandwidth
+option and must not be selected; the Ed25519 column in the measured table is a
+recorded experiment, not a shipping choice.
+
 ```toml
 [low_bandwidth]
 enabled = true
-# "hybrid" (default, Ed25519 + ML-DSA-65) or "ed25519" (64 bytes, no PQ claim).
+# Hybrid (Ed25519 + ML-DSA-65) is the only supported signing policy. The
+# `signatures = "ed25519"` downgrade still exists in this tree but is
+# withdrawn in the next change; do not set it.
 signatures = "hybrid"
 # At most one typing/presence/read-marker send per this many milliseconds.
 coalesce_ms = 1000
@@ -16,9 +25,10 @@ compression = true
 ```
 
 Or, on a running daemon, `ovvc --low-bandwidth <command>` (`chat`, `guild
-join`, `dm`). The flag turns on the transport and media parts at runtime; the
-Ed25519 signature choice is a configuration-file option that applies when the
-daemon starts, so a frontend can never silently downgrade authenticity.
+join`, `dm`). The flag turns on the transport and media parts at runtime.
+Low-bandwidth keeps the default hybrid event signatures; the signing policy is
+a configuration-file option that applies when the daemon starts, so a frontend
+can never change it either.
 
 `ovvc config validate` prints a warning when the profile is on, and the daemon
 prints the same warning at start.
@@ -38,7 +48,7 @@ Run it with:
 cargo test -p ovvc-net --lib wire_budget -- --nocapture
 ```
 
-| Component | Default (hybrid) | Low bandwidth, hybrid | Low bandwidth, Ed25519 |
+| Component | Default (hybrid) | Low bandwidth, hybrid | Low bandwidth, Ed25519 (withdrawn) |
 | --- | ---: | ---: | ---: |
 | 200 messages | 1,094,434 | 730,070 | 15,012 |
 | 1 min call metadata | 10,122 | 10,122 | 10,122 |
@@ -54,18 +64,22 @@ Compression alone saves 364,364 bytes on the 200-message page in the hybrid
 run. The dominant remaining cost there is the 5,336-byte hybrid signature on
 every event: 200 messages × 5,336 B ≈ 1.07 MB, which DEFLATE cannot shrink
 because the signature bytes are already high-entropy. That is why the signature
-policy is the largest lever.
+shape looks like the largest lever; low-bandwidth deliberately does **not** pull
+it, because dropping ML-DSA-65 would cost post-quantum authenticity.
 
-## The signature decision
+## The signature policy (downgrade withdrawn)
 
-- **Default stays hybrid.** Every new event is
-  `ed25519 | ml-dsa-65 | ml-dsa-65-verifying-key` = 5,336 bytes.
-- **`signatures = "ed25519"`** writes the 64-byte legacy shape. It is accepted
-  by every reader under the existing dual-read rule, but it has **no
-  post-quantum authenticity claim**. It is refused unless
-  `low_bandwidth.enabled = true`, so it cannot be selected by accident.
+- **Hybrid is the only supported policy.** Every new event is
+  `ed25519 | ml-dsa-65 | ml-dsa-65-verifying-key` = 5,336 bytes, under both the
+  default profile and low-bandwidth mode.
+- **`signatures = "ed25519"` is withdrawn in the next change.** The field and
+  the 64-byte legacy write path still exist in this tree, and the measured table
+  above records what the experiment produced, but it is no longer advertised or
+  supported as a low-bandwidth option. Do not set it. It wrote the 64-byte
+  legacy shape with no post-quantum authenticity claim, and the next change
+  removes it.
 - **The capability report says which shape is live.** `Op::Capabilities`
-  reports `signatures: hybrid-v1` or `signatures: ed25519`, and the profile
+  reports `signatures: hybrid-v1` for a supported configuration, and the profile
   adds a `low-bandwidth` feature line.
 
 ### The carried post-quantum key was not dropped
@@ -87,8 +101,8 @@ no safe place to pin the key today:
 
 If that pinning lands, the theoretical saving is 1,955 bytes per event
 (≈391 KB over this 200-message workload) without giving up the classical
-signature. Until then, the safe options are hybrid (default) or the explicit
-Ed25519 downgrade.
+signature. Until then, hybrid is the only supported option; the explicit
+Ed25519 downgrade is withdrawn in the next change.
 
 ## Transport compression
 
@@ -149,17 +163,16 @@ The profile reuses the existing `ovvc_media::BandwidthProfile` table and
 
 ## Trade-offs you accept
 
-1. **No post-quantum event authenticity** if you set `signatures = "ed25519"`.
-   A future quantum adversary could forge an event that a hybrid signature
-   would have protected. Default hybrid does not have this trade-off.
+1. **No post-quantum authenticity trade-off.** Low-bandwidth keeps the hybrid
+   signature. The `signatures = "ed25519"` downgrade that would have traded
+   post-quantum authenticity for bytes is withdrawn in the next change and is
+   not a supported option.
 2. **Audio quality drops to narrowband** (6 kbps Opus) and video/screen sharing
    is unavailable for calls under this profile.
 3. **Ephemeral latency**: typing and presence can lag by up to `coalesce_ms`.
 4. **Compression CPU** on both ends for large sync pages. Small frames skip it.
 5. **New guild protocol (`/ovvc/5`)**: an old `/ovvc/4` peer is refused until
    both ends upgrade.
-6. **Ed25519 events are not forward-compatible with a future hybrid-only
-   switch.** The current dual-read window accepts them; a later release that
-   requires hybrid-only would need these events re-signed or a policy decision.
-7. **Signature downgrade is daemon-start only.** The runtime toggle cannot
-   change how events are signed; change the config and restart for that.
+6. **Signing policy is daemon-start only.** The runtime toggle cannot change how
+   events are signed; change the config and restart for that. In this tree the
+   only supported value is `hybrid`.

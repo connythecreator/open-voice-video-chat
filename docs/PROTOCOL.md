@@ -170,7 +170,8 @@ SignedEvent {
   migration copies `BLOBS` into the blob shards so attachments survive;
   `index.legacy.redb` is kept until an operator verifies the copy.
   `EVENTS_BY_ID` is still one global table, the bucket count is fixed at 16, and
-  there is no erasure coding.
+  the store has no erasure-coded storage (the standalone `ovvc-erasure` crate is
+  not wired in).
 * **Invites.** An invite is a signed `InviteBody` with a guild id, guild name,
   host author id, dial addresses, creation time, optional expiry and the
   **founder** author id it pins. The current shape (`INVITE_VERSION = "1.0.0"`)
@@ -228,6 +229,12 @@ untouched and verify exactly as before. A corrupt frame is refused with a
 diagnostic, and a nested wrapper is refused. Because the wrapper is a new
 variant, an older peer would misdecode it, so the major version moves and an
 `/ovvc/4` peer is refused at negotiation instead.
+
+The opt-in profile that uses this variant — its measured byte table, media caps
+and coalescing rules — is [LOW-BANDWIDTH.md](LOW-BANDWIDTH.md). Low-bandwidth
+keeps the default hybrid Ed25519 + ML-DSA-65 event signatures. The
+`signatures = "ed25519"` downgrade still present in this tree is withdrawn in
+the next change and is not a supported profile option.
 
 The libp2p peer id is derived from the same Ed25519 key as the author id, so a
 dial can be pinned to the expected author and a relay cannot substitute a
@@ -329,6 +336,12 @@ disconnected-and-not-dialling condition. The libp2p DNS transport is enabled
 reach it. Before that commit the swarm had a comment claiming DNS was enabled
 while it was not.
 
+A listening socket is not proof of reachability. A host firewall can drop the
+inbound TCP dial after the daemon binds, so `ovvc firewall check`, the
+`ovvc doctor` line and the daemon's one-time startup warning report the host
+verdict and the exact allow command. The program never opens a firewall itself;
+see [FIREWALLS.md](FIREWALLS.md).
+
 ## 3. Control plane
 
 The control plane is `ovvc-c`. Every frame is signed, versioned, bounded,
@@ -421,8 +434,8 @@ another user on the same host cannot attach.
   After the handshake the limit is `MAX_ATTACHMENT_BYTES` plus 1 MiB, because
   `PutBlob` carries a whole attachment in one frame, so neither end needs a
   chunked upload protocol.
-* **Compatibility.** `IPC_PROTOCOL` is 11.6 and the flat `IPC_VERSION` counter
-  is 33. Compatibility is decided on the major number alone, so an 11.x client
+* **Compatibility.** `IPC_PROTOCOL` is 11.7 and the flat `IPC_VERSION` counter
+  is 34. Compatibility is decided on the major number alone, so an 11.x client
   and an 11.y daemon keep talking when only additive frames changed. A
   postcard-incompatible shape change bumps the major number. Version 10.0
   added the adaptive voice-profile fields to `VoiceAudioStats`; version 11.0
@@ -438,7 +451,9 @@ another user on the same host cannot attach.
   appends `Op::Moderation`, which carries one kick/ban/timeout/purge action and
   answers `Reply::Event`, and `Op::ModerationState`, which answers the caller's
   own `Reply::ModerationState`. Both sit behind the daemon-only `moderation`
-  capability.
+  capability. Version 11.7 appends `Op::SetLowBandwidth`, which toggles the
+  local transport and media profile and answers `Reply::Unit`, behind the
+  daemon-only `low-bandwidth` capability, so no existing discriminant moves.
 * **Capabilities.** The registry is closed and both ends only advertise known
   names. The daemon advertises `voice`, `voice-audio`, `control`, `presence`,
   `typing`, `dm`, `attachments`, `notifications`, `policy`, `capabilities`,

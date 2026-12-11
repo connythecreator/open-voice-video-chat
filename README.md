@@ -16,19 +16,21 @@ This tree is the v0.1 development line. Nothing is tagged or published yet.
 ## What v0.1 implements
 
 The v0.1 surface is text communes and direct messages, presence, attachments,
-search, reactions, replies, edit and delete, themes, settings, the setup flow,
-the network map, star voice, video, avatars and an optional IRCv3 gateway.
+search, reactions, replies, threads, roles and moderation, edit and delete,
+themes, settings, the setup flow, the network map, star voice, video, avatars
+and an optional IRCv3 gateway.
 
 * **Signed, replicated history.** Guilds, channels, categories, messages,
-  replies, mentions, edits, deletes, reactions, reads, member profiles and
-  direct messages are Ed25519-signed events in an append-only log. A peer
+  replies, threads, mentions, edits, deletes, reactions, reads, member profiles
+  and direct messages are hybrid-signed events in an append-only log (Ed25519
+  plus ML-DSA-65, with legacy Ed25519-only records still readable). A peer
   verifies and validates an event before it enters the local store.
-* **Enforced membership admission.** The guild protocol is `/ovvc/4`. A guild
+* **Enforced membership admission.** The guild protocol is `/ovvc/5`. A guild
   that has adopted a roster refuses content from an author who was not on it at
   the event's `(lamport, event_id)` position, `Hello` may carry a signed
   admission proof from a version 3 invite, and `Sync`, `ChannelSync`, `Deliver`,
   `Control`, `Blob` and `Media` require a roster member or that proof. A
-  single-use invite is refused on a second author, and a `/ovvc/3` peer is
+  single-use invite is refused on a second author, and a `/ovvc/4` peer is
   refused with a message naming both versions. `VIEW_CHANNEL` is a real gate on
   the channel-scoped path: a channel sync, delivery into a channel, and a blob
   reachable only from a hidden channel are refused with a stable error.
@@ -43,6 +45,29 @@ the network map, star voice, video, avatars and an optional IRCv3 gateway.
   conversations.
 * **Presence and setup.** Display names, about text, pronouns and links,
   presence, typing indicators, the first-run setup flow and the network map.
+* **Roles, moderation and threads.** Roles carry permission bits and
+  per-channel overrides; the GUI has a roles tab, member role chips and an
+  override editor. Moderators can kick, ban, time out and purge, and the effects
+  are enforced by the store and the network gates. A ban has no lift action yet:
+  a timed ban stops applying when it expires, but an indefinite ban has no unban
+  path until a future unban event exists. Threads are thread-kind
+  channels opened from a message, with data, store, IPC and GUI support.
+* **Low-bandwidth profile.** An off-by-default `[low_bandwidth]` profile and
+  `ovvc --low-bandwidth` runtime flag coalesce typing, presence and read
+  markers, compress large sync frames, and cap calls at `voice-low` with video
+  and screen sharing off. It keeps the same hybrid cryptography as the default
+  profile; the earlier Ed25519 downgrade is withdrawn in the next change. See
+  [docs/LOW-BANDWIDTH.md](docs/LOW-BANDWIDTH.md).
+* **Firewall awareness.** `ovvc firewall check` inspects ufw, firewalld,
+  nftables and iptables read-only and prints the exact allow command, and
+  `ovvc doctor` and the daemon startup warning carry the same verdict. The
+  program never opens a firewall itself and never asks for root. See
+  [docs/FIREWALLS.md](docs/FIREWALLS.md).
+* **A plain UI.** The GUI does not show E2EE, key epoch, trust, peer ids,
+  sockets, transport acronyms or RTT/loss/relay counters at any detail level. It
+  shows plain connection state and plain audio warnings ("audio is flowing" or
+  "audio is not reaching you", with a dropped-media warning); the full detail
+  stays in the daemon log and `ovvc doctor`.
 * **Avatars.** A member picks an image for their profile, and the daemon stores
   it as a content-addressed attachment that other members fetch and cache. The
   setup wizard and the profile editor both offer the picker.
@@ -93,9 +118,11 @@ controls. The policy view is read-only.
   not. Video is single-layer VP9, and a hardware encoder that emits several
   spatial layers in one access unit is not supported.
 * **Plugins.** `ovvc-plugin` provides signed manifests, a policy floor, a
-  minimal-root bubblewrap sandbox and a host runtime as a library (`5ea05a6`,
-  `b4dca30`). It is not wired into the daemon, so there is no plugin loader,
-  plugin control or directory browser yet.
+  minimal-root bubblewrap sandbox and a host runtime (`5ea05a6`, `b4dca30`).
+  The daemon loads configured `[plugins]` directories for a slash-command hook
+  that can only request the invoking user's reaction, and a notification rule
+  that can only suppress the local decision. There is still no plugin control
+  or directory browser in the frontends.
 * **Policy enforcement.** Guild policy is a signed, versioned read model. The
   settings and policy views are read-only, and enforcement, signed policy
   events and policy-driven media keys are not in v0.1.
@@ -110,11 +137,15 @@ controls. The policy view is read-only.
   (`index.redb`, `shards/<guild_hex>.redb`, `blobs/<nn>.redb`): a deleted guild
   shard rebuilds from the log, and a legacy `index.redb` migration copies its
   blobs into the blob shards. Every member still replicates the full event log,
-  though: there is no erasure coding and no split of history across peers,
+  though: there is no erasure-coded storage, no split of history across peers,
   `EVENTS_BY_ID` stays one global table, and the blob bucket count is fixed at
-  16. The IRC gateway terminates TLS and refuses a non-loopback bind without a
-  certificate, a key and a token file; a real non-loopback bind is not yet
-  exercised. `+typing` is a NOTICE.
+  16. A standalone `ovvc-erasure` crate implements Reed-Solomon k-of-n shard
+  coding and a Merkle shard manifest as a library, but it is **not wired into
+  the store** and ships no erasure-coded storage. The IRC gateway terminates TLS
+  and refuses a non-loopback bind without a certificate, a key and a token file;
+  a real non-loopback bind is not yet exercised. `+typing` is a NOTICE.
+* **Custom emoji.** Guild emoji are not implemented; the tree has no custom
+  emoji model, upload path or picker yet.
 * **Relay-only mode, hiding your IP and channel deletion.**
 * **Windows and WSL parity.** The daemon and the CLI, TUI and GUI cross-check
   for `x86_64-pc-windows-msvc` and attach over a per-user named pipe, with a
@@ -176,6 +207,17 @@ entry and the signed-release skeleton, see
 four headless binaries (`fd1d2db`), but the GUI is a dynamic musl companion,
 there is no CI musl job, and no packaged or signed release has been built or
 published.
+
+The app icon, tray mark and packaging icon set are generated by
+`scripts/gen-brand-icons.sh` from the design SVGs; the generated pixels are
+committed under `packaging/icons`, so a normal build needs no extra tool.
+Regeneration needs `cairosvg` because ImageMagick silently drops stroke paths:
+
+```sh
+python3 -m venv /tmp/opencode/svgvenv
+/tmp/opencode/svgvenv/bin/pip install cairosvg
+OVVC_SVG_PYTHON=/tmp/opencode/svgvenv/bin/python scripts/gen-brand-icons.sh
+```
 
 The default build uses the silent null audio backend. Build the daemon with
 the live PipeWire backend when the headers are staged:
@@ -245,11 +287,15 @@ OVVC_NET_ALLOW_LOCAL=1 cargo test --workspace -- --test-threads=1
 
 `OVVC_NET_ALLOW_LOCAL=1` lets the loopback libp2p tests dial two daemons on one
 host; the network address policy refuses an own-host target without it. The
-recorded result on `92844eb` is **1460 passed, 0 failed, 0 ignored, exit 0**,
-with no leaked daemons, when run single-threaded. Run it that way: several
+last full run, at `5100419`, recorded **1650 passed, 0 failed, 0 ignored, exit
+0** with no leaked daemons when run single-threaded. Run it that way: several
 daemon tests start real processes and real libp2p links, and parallel or
 overlapping runs can flake on the star/voice media tests, which is why the gate
 runs the suite single-threaded.
+
+Tests were paused for the documentation batch on this branch, so the current
+tree is **not** claimed green. Re-run the full suite single-threaded before the
+gate; a green run at `5100419` does not cover later commits.
 
 Focused media verification:
 
@@ -271,12 +317,26 @@ rasteriser:
 scripts/test-all-infra.sh
 ```
 
-Fuzzing uses `cargo-fuzz` and the nightly toolchain:
+Fuzzing uses `cargo-fuzz` and the nightly toolchain. The release-gate set is
+five targets, each with a small checked-in seed corpus under `fuzz/corpus/`:
 
 ```sh
 cargo install cargo-fuzz
-cargo +nightly fuzz run fuzz_event
+
+cargo +nightly fuzz run event             # signed-event decode and tagged kinds
+cargo +nightly fuzz run invite            # release-aligned and legacy v1/v2/v3 codes
+cargo +nightly fuzz run irc_line          # IRCv3 one-line parse/encode round trip
+cargo +nightly fuzz run courier_fragment  # bundle decode, fragmenting and reassembly
+cargo +nightly fuzz run frame             # IPC postcard frame decode/re-encode
 ```
+
+Rebuild the seed corpus with:
+
+```sh
+cargo test --manifest-path fuzz/Cargo.toml --test seeds
+```
+
+The fuzz smoke has **not** been run in this window.
 
 ## Documentation
 
@@ -288,6 +348,8 @@ between them.
 * [Architecture](docs/ARCHITECTURE.md)
 * [Protocol](docs/PROTOCOL.md)
 * [Protocol and format versions](docs/VERSIONS.md)
+* [Low-bandwidth profile](docs/LOW-BANDWIDTH.md)
+* [Host firewalls](docs/FIREWALLS.md)
 * [Media](docs/MEDIA.md)
 * [Roadmap](docs/ROADMAP.md)
 * [Contributing](CONTRIBUTING.md)

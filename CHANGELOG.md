@@ -11,21 +11,49 @@ The first coherent release line. No tag or published artifact exists yet.
 
 ### Added
 
+* **Host firewall awareness** (`95154ee`, merged `159e1b0`). `ovvc firewall
+  check [--port N] [--json]` inspects ufw, firewalld, nftables and iptables
+  read-only, prints the exact allow command, and exits `1` only for `Blocked`.
+  `ovvc doctor` carries the same summary line, and the daemon logs one warning
+  at startup when a concrete listen port looks `Blocked` or `Unknown`. The
+  program never opens a firewall, never asks for root and never changes a rule.
+  See `docs/FIREWALLS.md`.
+* **Erasure-coding library** (`be3e2f9`, merged `5e56fc4`). The new
+  `ovvc-erasure` crate implements Reed-Solomon k-of-n shard coding, BLAKE3
+  per-shard hashes bound to the batch identity and index, and a Merkle shard
+  manifest with a 16 MiB batch cap and deterministic output. It is a standalone
+  library: it does **not** assign shards, sign the manifest, store shards or
+  touch the network, and it is **not wired into the store**. No erasure-coded
+  storage ships.
+* **Five fuzz targets** (`2e148b3`, merged `021a09a`). `event`, `invite`,
+  `irc_line`, `courier_fragment` and `frame` each have a checked-in seed corpus
+  under `fuzz/corpus/`, with `fuzz/.gitignore` un-ignoring that corpus. The
+  smoke was not run in this window.
+* **Roles UI, moderation writes and threads** (`00ffef9`, `9073dee`,
+  `7a37a4b`, `093171a` and earlier merges). The GUI has a roles tab, member
+  role chips, an override editor and a role/moderation audit view wired to
+  `Op::RoleWrite`. `Op::Moderation` enforces kick, ban, timeout and purge; a
+  ban has **no lift action** (a timed ban expires, an indefinite ban stays until
+  a future unban event exists). Threads are thread-kind channels created from a
+  message, with model, store, IPC (`Op::CreateThread`, `Op::ListThreads`) and a
+  GUI panel under the parent message.
 * **Brand icons.** The tray now carries the hex-terminal badge at 16/22/24/32 px
   as ARGB32 pixmaps instead of a hand-drawn loading grid, the GUI window uses
   the bracket-prompt mark as its icon, and the desktop entry names `ovvc`. All
   of it is generated from the design SVGs by `scripts/gen-brand-icons.sh`;
   `packaging/icons` holds the PNG set, SVG sources and a Windows ICO.
-* **Low-bandwidth profile.** An opt-in `[low_bandwidth]` configuration profile
-  and `ovvc --low-bandwidth` flag coalesce typing/presence/read markers to one
-  send per second, DEFLATE-compress `Sync` response frames above 512 bytes and
-  cap calls at `voice-low` with video and screen sharing disabled. The
-  dominant saving is an explicit `signatures = "ed25519"` choice (64 bytes per
-  event instead of 5,336) that gives up post-quantum authenticity and is
-  refused unless the profile is enabled. Default configuration is unchanged.
-  The guild protocol moves to `/ovvc/5` (an `/ovvc/4` peer is refused) for the
-  compressed response variant, and IPC moves to 11.7/34 for
-  `Op::SetLowBandwidth`. See `docs/LOW-BANDWIDTH.md` for the measured table.
+* **Low-bandwidth profile** (`3cc773f`, merged `962a15a`). An opt-in
+  `[low_bandwidth]` configuration profile and `ovvc --low-bandwidth` flag
+  coalesce typing/presence/read markers to one send per second,
+  DEFLATE-compress `Sync` response frames above 512 bytes and cap calls at
+  `voice-low` with video and screen sharing disabled. It **keeps the same hybrid
+  cryptography** as the default profile: every event stays Ed25519 + ML-DSA-65.
+  The `signatures = "ed25519"` downgrade written earlier in this line is
+  **withdrawn in the next change** and must not be used; the measured table in
+  `docs/LOW-BANDWIDTH.md` keeps the Ed25519 column only as a record of that
+  experiment. Default configuration is unchanged. The guild protocol moves to
+  `/ovvc/5` (an `/ovvc/4` peer is refused) for the compressed response variant,
+  and IPC moves to 11.7/34 for `Op::SetLowBandwidth`.
 * **Membership admission is enforced and the supporting surface is in the tree.**
   `343e123` moves the guild protocol to `/ovvc/3`: `validate_import` refuses a
   non-membership event from an author who was not on the roster at the event's
@@ -132,7 +160,10 @@ The first coherent release line. No tag or published artifact exists yet.
 * GUI motion with a reduced-motion path and persisted animation levels
   (`a9d31e1`, `5d76ffd`).
 * Fuzz targets for announcements, invites, events, media packets, audio
-  decode, the audio loopback and the GUI.
+  decode, the audio loopback and the GUI, plus the five release-gate targets
+  (`event`, `invite`, `irc_line`, `courier_fragment`, `frame`) with checked-in
+  seed corpora (`2e148b3`, merged `021a09a`). The fuzz smoke has not been run in
+  this window.
 * Documentation for the architecture, the protocol, the media plane and the
   public roadmap.
 
@@ -161,17 +192,25 @@ The first coherent release line. No tag or published artifact exists yet.
 
 ### Changed
 
+* **The GUI is decluttered** (`5004a92`, merged `ec25e39`). No detail level
+  shows E2EE, key epoch, trust, peer ids, listen sockets, transport acronyms or
+  RTT/loss/relay counters. A chat or DM shows connected/reconnecting/offline and
+  a plain peer count; a call says only "audio is flowing" or "audio is not
+  reaching you", with a plain dropped-media warning. The full detail stays in
+  the daemon log and `ovvc doctor`. A source-scan test keeps the removed
+  vocabulary out, with render coverage at Simple, Advanced and Expert.
 * Version 2 events use a tagged event kind, so an unknown kind is preserved and
   ignored instead of making the log undecodable. Version 1 events remain
   readable.
-* The control protocol is version 11 and the local IPC protocol is 11.3 with
-  flat counter 30. The guild protocol is `/ovvc/4`. The policy format is
-  version 2 and the configuration format is version 2.
-* Sync is channel-aware at guild protocol `/ovvc/4`. `ChannelSync` asks for one
+* The control protocol is version 11, the local IPC protocol is 11.7 with flat
+  counter 34, and the guild protocol is `/ovvc/5` (an `/ovvc/4` peer is refused
+  at the handshake). The policy format is version 2 and the configuration
+  format is version 2.
+* Sync is channel-aware at guild protocol `/ovvc/5`. `ChannelSync` asks for one
   channel's range with a per-channel cursor; `Sync` carries the guild skeleton
   plus visibility-filtered content; and `VIEW_CHANNEL` gates channel sync,
   content delivery and blob fetch instead of being presentation-only. A peer
-  that speaks only `/ovvc/3` is refused at the handshake. The role cap is 64 and
+  that speaks only `/ovvc/4` is refused at the handshake. The role cap is 64 and
   the per-target override cap is 32 (Q9b), and `OwnershipTransferred` has no
   writer in v1 (Q6b) though the tag still decodes on replay.
 * Channel rename now requires `MANAGE_CHANNELS`, as the event model promised
@@ -251,12 +290,16 @@ The first coherent release line. No tag or published artifact exists yet.
 
 ### Known limits
 
+* **Test status.** The last full single-threaded run, at `5100419`, recorded
+  1650 passed / 0 failed / 0 ignored with `OVVC_NET_ALLOW_LOCAL=1`. Tests were
+  paused for this documentation batch, so the current tree is not claimed
+  green; re-run the full suite single-threaded before the gate.
 * Video and screen sharing use VP9 over the encrypted media path. Real-hardware
   capture is unverified, and the source picker is unbacked-ui.
 * Plugins are a library (`ovvc-plugin`): signed manifests, a policy floor, a
-  minimal-root bubblewrap sandbox and a host runtime; the daemon can load a
+  minimal-root bubblewrap sandbox and a host runtime; the daemon loads a
   configured plugin for slash commands and notification rules, but there is no
-  loader, so the frontends hide the controls.
+  plugin control or directory browser, so the frontends hide the controls.
 * Relay-only mode and hiding your IP are not implemented, and the frontends
   hide the controls.
 * Channel deletion is not implemented, and the frontends hide the control.
@@ -264,9 +307,11 @@ The first coherent release line. No tag or published artifact exists yet.
 * Guild policy is a read model and is not enforced.
 * The local index is sharded by commune, and a deleted guild shard rebuilds
   from its log. Every member still replicates the full event log, though: there
-  is no erasure coding, no history split across peers, the blob bucket count is
-  fixed at 16, and `EVENTS_BY_ID` remains one global table. `index.legacy.redb`
-  is kept until an operator verifies the migrated blobs.
+  is no erasure-coded storage in the store, no history split across peers, the
+  blob bucket count is fixed at 16, and `EVENTS_BY_ID` remains one global table.
+  The standalone `ovvc-erasure` crate implements the coding layer but is not
+  wired in. `index.legacy.redb` is kept until an operator verifies the migrated
+  blobs.
 * `seq`/`prev` is enforced for imported events (shape plus author-head linkage,
   with a recorded `PrevConflict`), but local writes still go through
   `append_new_event`, which does not run `validate_import`; the local path still

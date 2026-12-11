@@ -58,6 +58,7 @@ can each be replaced without dragging the others along.
 | --- | --- |
 | `ovvc-core` | Identity, signed event model, ids, invites, attachments, policy types, timeline and the `Storage` trait |
 | `ovvc-store` | Default storage backend: redb index plus segmented append-only event files |
+| `ovvc-erasure` | Standalone Reed-Solomon k-of-n shard coding and Merkle shard manifests; not yet wired into the store |
 | `ovvc-crypto` | X-Wing hybrid key agreement (X25519 plus ML-KEM-768), explicit key confirmation, ChaCha20-Poly1305 media sealing, key epochs and key topology |
 | `ovvc-media` | Transport-free call state, topology, codec profiles, media packet, jitter buffer, level detection, loopback harness and audio pipelines |
 | `ovvc-audio` | Opus 48 kHz mono, device backends, the mesh audio engine, the star hub mixer and the call service |
@@ -160,9 +161,9 @@ therefore migrated by copying its `BLOBS` into the blob shards before it is
 renamed to `index.legacy.redb`; the proof run copied one attachment and read it
 back after the upgrade. `index.legacy.redb` is kept until an operator verifies
 the copy. Remaining limits: `EVENTS_BY_ID` is still one global table in
-`index.redb`, the blob bucket count is fixed at 16, and there is no erasure
-coding or history split across peers yet, so every member still replicates the
-full event log.
+`index.redb`, the blob bucket count is fixed at 16, and the store has no erasure
+coding (the standalone `ovvc-erasure` crate is not wired in) or history split
+across peers yet, so every member still replicates the full event log.
 
 The `Storage` trait is the boundary a different backend implements. The default
 redb backend is one implementation, and a frontend can supply a custom backend
@@ -315,31 +316,36 @@ is not implemented in this pass.
 
 The index is sharded by commune (`index.redb`, `shards/<guild_hex>.redb`,
 `blobs/<nn>.redb`), and a deleted guild shard is rebuilt from the log; but every
-member still replicates the full event log, there is no erasure coding and no
-split of history across peers, `EVENTS_BY_ID` stays one global table, and the
-blob bucket count is fixed at 16. Roster admission is enforced on imports and on
-every inbound network request (`343e123`), but a local write through
-`append_new_event` still does not run `validate_import`, so the local path relies
-on the caller having the identity rather than on the roster gate. A guild that
-has not adopted a roster stays in legacy mode. Sync imports still commit per
-event, so a large join remains slow. Guild policy is a read model, so the axes
-are signed and visible but not yet enforced. Video is single-layer VP9 over the
-same media transports as voice, the GUI exposes camera and screen-share
-controls, and the TUI does not yet. Camera capture needs the `v4l2` feature, and
-real-hardware capture is unverified. The plugin sandbox and host
-runtime exist (`crates/ovvc-plugin`, `5ea05a6`): signed manifests, a capability
-allowlist, a minimal-root bubblewrap profile with a tmpfs root, no network
-namespace and no access to the host home or data dir, plus a host that enforces
-a wall-clock budget and refuses an unenforced memory limit. The daemon loads
-configured plugins (`93b4c2b`) and exposes a slash-command hook that can only
-request the invoking user's reaction, never post a message, plus a
-notification rule that can only suppress the local decision. Scheduled jobs,
-moderation and a UI for plugins are not wired, so the frontends still hide
-plugin controls, and there
+member still replicates the full event log, there is no erasure-coded storage
+and no split of history across peers, `EVENTS_BY_ID` stays one global table, and
+the blob bucket count is fixed at 16. A standalone `ovvc-erasure` crate
+implements Reed-Solomon k-of-n shard coding and a Merkle shard manifest, but it
+is a library only and is not wired into the store. Roster admission is enforced
+on imports and on every inbound network request (`343e123`), but a local write
+through `append_new_event` still does not run `validate_import`, so the local
+path relies on the caller having the identity rather than on the roster gate. A
+guild that has not adopted a roster stays in legacy mode. Sync imports still
+commit per event, so a large join remains slow. Guild policy is a read model, so
+the axes are signed and visible but not yet enforced. Roles, moderation
+(kick/ban/timeout/purge, with no ban lift) and threads are implemented through
+the event model, store and IPC, and the GUI exposes the roles and threads
+surfaces. Video is single-layer VP9 over the same media transports as voice, the
+GUI exposes camera and screen-share controls, and the TUI does not yet. Camera
+capture needs the `v4l2` feature, and real-hardware capture is unverified. The
+plugin sandbox and host runtime exist (`crates/ovvc-plugin`, `5ea05a6`): signed
+manifests, a capability allowlist, a minimal-root bubblewrap profile with a
+tmpfs root, no network namespace and no access to the host home or data dir,
+plus a host that enforces a wall-clock budget and refuses an unenforced memory
+limit. The daemon loads configured plugins (`93b4c2b`) and exposes a
+slash-command hook that can only request the invoking user's reaction, never
+post a message, plus a notification rule that can only suppress the local
+decision. Scheduled jobs and a UI for plugins are not wired, so the frontends
+still hide plugin controls, and there
 is no server-authoritative mode or relay-only path. Media
 keys rotate per epoch, not per message, so there is forward secrecy for an old
-epoch but no full ratchet; key confirmation is explicit. Media keys are hybrid,
-but identity and event signatures are still Ed25519 only. The live audio backend
+epoch but no full ratchet; key confirmation is explicit. Media keys and event
+signatures are hybrid (Ed25519 + ML-DSA-65), with legacy Ed25519-only records
+still readable. The live audio backend
 is PipeWire on Linux and is compiled only with the `pipewire` feature, while the
 default build uses the null backend.
 
