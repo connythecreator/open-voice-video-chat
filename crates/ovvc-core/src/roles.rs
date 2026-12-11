@@ -89,8 +89,18 @@ impl Permission {
     pub const CREATE_INVITE: u64 = 1 << 12;
     /// Open a thread under a message in a text channel (Phase 2.5).
     pub const CREATE_THREADS: u64 = 1 << 13;
-    /// Reserved for Phase 2.6.
+    /// Create and delete guild emoji and stickers (Phase 2.6).
+    ///
+    /// This is the bit the roles spec reserved for 2.6; the emoji work names it
+    /// [`Permission::MANAGE_EXPRESSIONS`] as well, because both an emoji and a
+    /// sticker are "expressions". The two names are the same bit, so a guild
+    /// that already granted the reserved bit grants the new right.
     pub const MANAGE_EMOJI: u64 = 1 << 14;
+    /// Alias for [`Permission::MANAGE_EMOJI`].
+    ///
+    /// Both an emoji and a sticker are guild expressions, so the permission
+    /// reads more naturally under this name while the stored bit stays 14.
+    pub const MANAGE_EXPRESSIONS: u64 = Self::MANAGE_EMOJI;
     /// Reserved for the plugin lane.
     pub const MANAGE_PLUGINS: u64 = 1 << 15;
     /// Reserved: files are allowed today.
@@ -540,6 +550,7 @@ pub mod denied {
     pub const VOICE_CONNECT: &str = "connect to voice";
     pub const VOICE_SPEAK: &str = "speak in voice";
     pub const TRANSFER_OWNERSHIP: &str = "transfer ownership";
+    pub const MANAGE_EMOJI: &str = "manage emoji";
 }
 
 /// A refused authorization, carrying the refusal class and enough context to
@@ -808,6 +819,14 @@ pub fn authorize(
         // requires the same bit that will authorize the fold's predicate.
         EventKind::MessagePurged { .. } => {
             require(Permission::MANAGE_MESSAGES, denied::MANAGE_MESSAGES)
+        }
+
+        // Custom emoji and stickers are guild expressions: one bit covers
+        // creating and deleting them, matching the roles spec's reserved
+        // Phase 2.6 bit. The founder returned above, and an administrator
+        // holds every bit, so both are allowed without a special case.
+        EventKind::CustomEmojiCreated { .. } | EventKind::CustomEmojiDeleted { .. } => {
+            require(Permission::MANAGE_EMOJI, denied::MANAGE_EMOJI)
         }
 
         // Only the founder may transfer ownership; the founder returned above.
@@ -1298,5 +1317,107 @@ mod tests {
             !can_manage_definition(false, guild, bits, actor, everyone_role_id(guild), 1, 0,),
             "@everyone is never a manageable definition"
         );
+    }
+
+    fn emoji_created() -> EventKind {
+        EventKind::CustomEmojiCreated {
+            name: "party".to_string(),
+            image: crate::attachment::AttachmentId([1u8; 32]),
+            animated: false,
+            kind: crate::model::EmojiKind::Emoji,
+        }
+    }
+
+    /// Creating or deleting an emoji requires `MANAGE_EXPRESSIONS` (bit 14);
+    /// a plain member is refused with a stable class, the founder is allowed,
+    /// and an administrator bypasses the check.
+    #[test]
+    fn custom_emoji_needs_manage_expressions_without_leaking_the_denial() {
+        let guild = sample_guild();
+        let founder = AuthorId([1u8; 32]);
+        let author = AuthorId([2u8; 32]);
+        let without_bit = everyone_role(guild, DEFAULT_EVERYONE & !Permission::MANAGE_EMOJI);
+        let overrides: [RoleOverride; 0] = [];
+
+        let denied = authorize(
+            &emoji_created(),
+            guild,
+            founder,
+            author,
+            std::slice::from_ref(&without_bit),
+            &overrides,
+            None,
+            None,
+            &AuthorizeFacts::default(),
+        )
+        .expect_err("a member without the bit is refused");
+        assert_eq!(denied.class, denied::MANAGE_EMOJI);
+        assert_eq!(
+            denied.to_string(),
+            format!("permission denied: manage emoji (commune {guild})")
+        );
+
+        // Deleting is the same right.
+        let deleted = EventKind::CustomEmojiDeleted {
+            name: "party".to_string(),
+        };
+        assert_eq!(
+            authorize(
+                &deleted,
+                guild,
+                founder,
+                author,
+                std::slice::from_ref(&without_bit),
+                &overrides,
+                None,
+                None,
+                &AuthorizeFacts::default(),
+            )
+            .expect_err("delete follows the same bit")
+            .class,
+            denied::MANAGE_EMOJI
+        );
+
+        // The founder floor allows it.
+        assert!(
+            authorize(
+                &emoji_created(),
+                guild,
+                founder,
+                founder,
+                std::slice::from_ref(&without_bit),
+                &overrides,
+                None,
+                None,
+                &AuthorizeFacts::default(),
+            )
+            .is_ok()
+        );
+
+        // So does the reserved bit granted through @everyone.
+        let with_bit = everyone_role(guild, DEFAULT_EVERYONE | Permission::MANAGE_EXPRESSIONS);
+        assert!(
+            authorize(
+                &emoji_created(),
+                guild,
+                founder,
+                author,
+                std::slice::from_ref(&with_bit),
+                &overrides,
+                None,
+                None,
+                &AuthorizeFacts::default(),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn manage_expressions_is_the_documented_reserved_bit() {
+        assert_eq!(Permission::MANAGE_EXPRESSIONS, 1 << 14);
+        assert_eq!(Permission::MANAGE_EXPRESSIONS, Permission::MANAGE_EMOJI);
+        assert!(!Permission::has_unknown_bits(
+            Permission::MANAGE_EXPRESSIONS
+        ));
     }
 }

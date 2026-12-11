@@ -500,6 +500,29 @@ pub enum EventKind {
     OwnershipTransferred {
         target: AuthorId,
     },
+    // --- custom emoji and stickers (tags 46-47) --------------------------
+    //
+    // Appended after the role block (33-44) and the channel-created thread tag
+    // (45), so no shipped tag moves. A peer that predates these kinds stores
+    // them as `Unknown` and forwards them untouched, which is the same
+    // compatibility rule every newer kind follows.
+    /// Registers a guild expression whose image is a content-addressed blob.
+    ///
+    /// `name` is the guild-unique handle, `image` is the BLAKE3 hash that names
+    /// the bytes in the blob store, and `kind` distinguishes an emoji from a
+    /// sticker. Re-creating a tombstoned name is how a guild replaces one; a
+    /// live name is refused by the local write path, and imports converge on
+    /// the greatest `(lamport, event_id)` when two peers race.
+    CustomEmojiCreated {
+        name: String,
+        image: AttachmentId,
+        animated: bool,
+        kind: EmojiKind,
+    },
+    /// Tombstones the custom expression named `name`.
+    CustomEmojiDeleted {
+        name: String,
+    },
 }
 
 /// Evidence that a [`EventKind::MemberJoinedV2`] redeemed a signed invite.
@@ -643,6 +666,36 @@ impl ChannelKind {
             "voice" => Some(ChannelKind::Voice),
             "forum" => Some(ChannelKind::Forum),
             "thread" => Some(ChannelKind::Thread),
+            _ => None,
+        }
+    }
+}
+
+/// What a custom expression is for.
+///
+/// An emoji is the ordinary inline image; a sticker is the same content-addressed
+/// blob with a different rendering rule in a frontend. Both live in one guild
+/// table, so a name is unique across the two kinds and a later re-create can
+/// change the kind without a second event type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum EmojiKind {
+    #[default]
+    Emoji,
+    Sticker,
+}
+
+impl EmojiKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            EmojiKind::Emoji => "emoji",
+            EmojiKind::Sticker => "sticker",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_lowercase().as_str() {
+            "emoji" => Some(EmojiKind::Emoji),
+            "sticker" => Some(EmojiKind::Sticker),
             _ => None,
         }
     }
@@ -1127,6 +1180,13 @@ event_kind_table! {
     } = 42,
     MessagePurged { target: EventId, reason: String } = 43,
     OwnershipTransferred { target: AuthorId } = 44,
+    CustomEmojiCreated {
+        name: String,
+        image: AttachmentId,
+        animated: bool,
+        kind: EmojiKind
+    } = 46,
+    CustomEmojiDeleted { name: String } = 47,
 }
 
 impl EventBody {
@@ -1717,6 +1777,21 @@ mod tests {
                     parent_message: Some(target),
                 },
             ),
+            (
+                "CustomEmojiCreated",
+                EventKind::CustomEmojiCreated {
+                    name: "party".to_string(),
+                    image: AttachmentId([18u8; 32]),
+                    animated: true,
+                    kind: EmojiKind::Sticker,
+                },
+            ),
+            (
+                "CustomEmojiDeleted",
+                EventKind::CustomEmojiDeleted {
+                    name: "party".to_string(),
+                },
+            ),
         ]
     }
 
@@ -2137,6 +2212,43 @@ mod tests {
             actual,
             "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707072d2d09666f6c6c6f772d75700400010808080808080808080808080808080808080808080808080808080808080808"
         );
+    }
+
+    /// The two custom-emoji kinds use their own tags and round-trip through
+    /// the version-2 `(tag, payload)` envelope like every other kind.
+    #[test]
+    fn custom_emoji_kinds_round_trip_with_their_tags() {
+        let created = EventKind::CustomEmojiCreated {
+            name: "party".to_string(),
+            image: AttachmentId([19u8; 32]),
+            animated: true,
+            kind: EmojiKind::Sticker,
+        };
+        assert_eq!(created.tag(), 46);
+        let (tag, created_payload) = encode_kind(&created).unwrap();
+        assert_eq!(tag, 46);
+        assert_eq!(decode_kind(tag, &created_payload).unwrap(), created);
+
+        let deleted = EventKind::CustomEmojiDeleted {
+            name: "party".to_string(),
+        };
+        assert_eq!(deleted.tag(), 47);
+        let (tag, payload) = encode_kind(&deleted).unwrap();
+        assert_eq!(tag, 47);
+        assert_eq!(decode_kind(tag, &payload).unwrap(), deleted);
+
+        // A pre-emoji peer sees an unknown tag and keeps the bytes verbatim.
+        let unknown = decode_kind(99, &created_payload).unwrap();
+        assert!(matches!(unknown, EventKind::Unknown { tag: 99, .. }));
+    }
+
+    #[test]
+    fn emoji_kind_labels_and_names_are_stable() {
+        assert_eq!(EmojiKind::Emoji.label(), "emoji");
+        assert_eq!(EmojiKind::Sticker.label(), "sticker");
+        assert_eq!(EmojiKind::from_name("sticker"), Some(EmojiKind::Sticker));
+        assert_eq!(EmojiKind::from_name("EMOJI"), Some(EmojiKind::Emoji));
+        assert_eq!(EmojiKind::from_name("picture"), None);
     }
 
     /// The legacy signing domain is frozen independently of the event version.

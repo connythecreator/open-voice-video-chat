@@ -24,12 +24,12 @@ pub use ovvc_client_api::{
 use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
-    ChannelView, CoreError, DirectConversation, EventId, EventPage, GuildId, GuildMeta, Invite,
-    MemberInfo, MemberProfile, ModerationAction, ModerationState, QuietHours, RoleWrite,
-    SignedEvent, SyncCursor, ThreadView,
+    ChannelView, CoreError, CustomEmoji, DirectConversation, EmojiWrite, EventId, EventPage,
+    GuildId, GuildMeta, Invite, MemberInfo, MemberProfile, ModerationAction, ModerationState,
+    QuietHours, RoleWrite, SignedEvent, SyncCursor, ThreadView,
 };
 use ovvc_ipc::{
-    CAP_AUDIO_DEVICES, CAP_CAPABILITIES, CAP_CHANNEL_EVENTS_AFTER, CAP_EVENTS_AFTER,
+    CAP_AUDIO_DEVICES, CAP_CAPABILITIES, CAP_CHANNEL_EVENTS_AFTER, CAP_EMOJI, CAP_EVENTS_AFTER,
     CAP_LOW_BANDWIDTH, CAP_MODERATION, CAP_PERMISSIONS, CAP_READ_CURSOR, CAP_ROLE_WRITE,
     DaemonCapabilities, DaemonClient, DaemonEvent, DaemonStatusDto, Endpoint, ErrorKind,
     IPC_PROTOCOL, NotificationReason, NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats,
@@ -1420,6 +1420,40 @@ impl RemoteClient {
         match self.call(Op::RoleWrite { guild_id, write })? {
             Reply::Event(event) => Ok(Some(event)),
             Reply::Unit => Ok(None),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Apply one durable custom-emoji write on the daemon.
+    ///
+    /// The daemon signs as its local identity and appends through the ordinary
+    /// local gate, so the same `MANAGE_EXPRESSIONS` rule an imported event
+    /// meets applies here. A daemon that predates the emoji op is refused
+    /// before any request is sent.
+    pub fn emoji_write(&self, guild_id: GuildId, write: EmojiWrite) -> ClientResult<SignedEvent> {
+        if !self.supports(CAP_EMOJI) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the emoji capability"
+            )));
+        }
+        match self.call(Op::EmojiWrite { guild_id, write })? {
+            Reply::Event(event) => Ok(event),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Every live custom emoji and sticker in one guild.
+    ///
+    /// A daemon that predates the emoji read model refuses before any request
+    /// is sent.
+    pub fn list_emojis(&self, guild_id: GuildId) -> ClientResult<Vec<CustomEmoji>> {
+        if !self.supports(CAP_EMOJI) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the emoji capability"
+            )));
+        }
+        match self.call(Op::EmojiList { guild_id })? {
+            Reply::Emojis(emojis) => Ok(emojis),
             other => Err(unexpected(other)),
         }
     }

@@ -108,6 +108,10 @@ pub(crate) const AUTHOR_CONFLICT: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("author_conflict");
 /// Role definitions, keyed by guild and role id.
 pub(crate) const ROLES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("roles");
+/// Custom emoji and stickers, keyed by guild and the expression name. A row is
+/// only present while the name is live; a delete removes it and records a
+/// tombstone in `META_SOURCE`, exactly like a role row.
+pub(crate) const CUSTOM_EMOJI: TableDefinition<&[u8], &[u8]> = TableDefinition::new("custom_emoji");
 /// Role assignments, keyed by guild, author and role id. The presence of a row
 /// means "this author holds this role".
 pub(crate) const ROLE_ASSIGN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("role_assign");
@@ -279,6 +283,7 @@ impl ShardRouter {
             || !table_exists(&db, EVENTS_BY_GUILD)?
             || !table_exists(&db, ROSTER_MARKER)?
             || !table_exists(&db, ROLES)?
+            || !table_exists(&db, CUSTOM_EMOJI)?
             || !table_exists(&db, THREAD_PARENT)?
             || !table_exists(&db, PROFILES)?
             || !table_exists(&db, MESSAGE_EDITS)?
@@ -497,6 +502,7 @@ fn initialize_guild(db: &Database) -> Result<()> {
     txn.open_table(ROLE_ASSIGN)?;
     txn.open_table(ROLE_OVERRIDE)?;
     txn.open_table(ROLE_HISTORY)?;
+    txn.open_table(CUSTOM_EMOJI)?;
     txn.open_table(BANS)?;
     txn.open_table(TIMEOUTS)?;
     txn.open_table(PROFILES)?;

@@ -15,15 +15,18 @@ use serde::{Deserialize, Serialize};
 use ovvc_core::attachment::{
     Attachment, AttachmentId, MAX_ATTACHMENT_BYTES, hash_bytes, validate_attachments,
 };
+use ovvc_core::emoji::{
+    CustomEmoji, EMOJI_NAME_TAKEN, EMOJI_NOT_FOUND, EmojiWrite, validate_emoji_name,
+};
 use ovvc_core::error::{CoreError, Result as CoreResult};
 use ovvc_core::identity::Identity;
 use ovvc_core::model::{
     AdmissionProof, AdmissionRecord, AuthorId, AuthorState, CategoryMeta, ChannelId, ChannelKind,
-    ChannelMeta, ChannelView, EVENT_VERSION, EventBody, EventId, EventKind, GuildClock, GuildId,
-    GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
-    MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, PrevConflict,
-    ROSTER_ADOPTED_KIND_TAG, RoleId, RosterAdoption, SearchHit, SignedEvent, ThreadView,
-    direct_guild_id, now_unix, supported_event_version,
+    ChannelMeta, ChannelView, EVENT_VERSION, EmojiKind, EventBody, EventId, EventKind, GuildClock,
+    GuildId, GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES,
+    MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo,
+    MemberProfile, PrevConflict, ROSTER_ADOPTED_KIND_TAG, RoleId, RosterAdoption, SearchHit,
+    SignedEvent, ThreadView, direct_guild_id, now_unix, supported_event_version,
 };
 use ovvc_core::roles::{
     AuthorizeFacts, BanStatus, DEFAULT_EVERYONE, MAX_OVERRIDES_PER_TARGET, MAX_REASON_BYTES,
@@ -45,10 +48,11 @@ use crate::log::{
 };
 use crate::shard::{
     AUTHOR_ACTIVITY, AUTHOR_CONFLICT, AUTHOR_STATE, BANS, BLOBS, CATEGORIES, CHANNEL_LAYOUT,
-    CHANNELS, DERIVED_INDEX, DM_ANNOUNCEMENTS, EVENTS_BY_CHANNEL, EVENTS_BY_GUILD, EVENTS_BY_ID,
-    EventRef, GUILD_CLOCK, GUILDS, MEMBER_HISTORY, MEMBERS, MESSAGE_AUTHOR, MESSAGE_DELETED,
-    MESSAGE_EDITS, META_SOURCE, PROFILES, READ_STATE, RECOVERY_STATE, ROLE_ASSIGN, ROLE_HISTORY,
-    ROLE_OVERRIDE, ROLES, ROSTER_ADOPTION, ROSTER_MARKER, ShardRouter, THREAD_PARENT, TIMEOUTS,
+    CHANNELS, CUSTOM_EMOJI, DERIVED_INDEX, DM_ANNOUNCEMENTS, EVENTS_BY_CHANNEL, EVENTS_BY_GUILD,
+    EVENTS_BY_ID, EventRef, GUILD_CLOCK, GUILDS, MEMBER_HISTORY, MEMBERS, MESSAGE_AUTHOR,
+    MESSAGE_DELETED, MESSAGE_EDITS, META_SOURCE, PROFILES, READ_STATE, RECOVERY_STATE, ROLE_ASSIGN,
+    ROLE_HISTORY, ROLE_OVERRIDE, ROLES, ROSTER_ADOPTION, ROSTER_MARKER, ShardRouter, THREAD_PARENT,
+    TIMEOUTS,
 };
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -399,6 +403,35 @@ struct ProfileRecord {
     links: Vec<String>,
     avatar: Option<AttachmentId>,
     updated_at: u64,
+}
+
+/// One live custom emoji or sticker, as the guild shard stores it.
+///
+/// `lamport`/`event_id` repeat the winning source from `META_SOURCE` so a list
+/// can report the `(lamport, event_id)` position without a second lookup. The
+/// row exists only while the name is live; a delete removes it and leaves a
+/// tombstone in `META_SOURCE`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct EmojiRow {
+    image: AttachmentId,
+    animated: bool,
+    kind: EmojiKind,
+    lamport: u64,
+    event_id: EventId,
+}
+
+impl EmojiRow {
+    fn into_public(self, guild_id: GuildId, name: String) -> CustomEmoji {
+        CustomEmoji {
+            guild_id,
+            name,
+            image: self.image,
+            animated: self.animated,
+            kind: self.kind,
+            lamport: self.lamport,
+            event_id: self.event_id,
+        }
+    }
 }
 
 /// Derived per-author activity: the fold `member_profile` used to compute by
@@ -2319,6 +2352,27 @@ impl Store {
                     .into());
                 }
             }
+            EventKind::CustomEmojiCreated { name, .. } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                // The name rule is identical on both write paths. Uniqueness is
+                // *not* enforced here: two peers may race the same name, and
+                // the store must converge on the greatest `(lamport, event_id)`
+                // for either arrival order. The local write path refuses a
+                // live duplicate before signing.
+                validate_emoji_name(name)?;
+            }
+            EventKind::CustomEmojiDeleted { name } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                // A delete may arrive before its create (or after the name was
+                // already deleted); it is an inert tombstone then. The name is
+                // still held to the same syntax so a peer cannot store a
+                // garbage key.
+                validate_emoji_name(name)?;
+            }
             EventKind::ChannelOverrideSet {
                 role_id,
                 target,
@@ -3372,6 +3426,96 @@ impl Store {
         // an imported event: membership, `MANAGE_ROLES`, rank, permission
         // subset, `@everyone` and unknown-bit hygiene all run there.
         self.append_new_event(guild_id, None, kind, identity)
+    }
+
+    /// Map one [`EmojiWrite`] to the signed event the log carries.
+    ///
+    /// The name rule and the live-duplicate check run here, before
+    /// [`Self::append_new_event`], because the local gate authorizes an event
+    /// but does not re-run `validate_import`'s structural rules. Authorization
+    /// (the `MANAGE_EXPRESSIONS` bit and the founder floor) stays in the
+    /// ordinary local gate, so this path cannot diverge from import.
+    fn append_emoji_write_inner(
+        &mut self,
+        guild_id: GuildId,
+        write: EmojiWrite,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        let kind = match write {
+            EmojiWrite::Create {
+                name,
+                image,
+                animated,
+                kind,
+            } => {
+                validate_emoji_name(&name)?;
+                // A live name is a duplicate; a tombstoned name was removed
+                // from the table, so re-creating it is exactly how a guild
+                // replaces an emoji of the same name.
+                if self.emoji_row_inner(guild_id, &name)?.is_some() {
+                    return Err(
+                        CoreError::InvalidInput(format!("{EMOJI_NAME_TAKEN}: {name}")).into(),
+                    );
+                }
+                EventKind::CustomEmojiCreated {
+                    name,
+                    image,
+                    animated,
+                    kind,
+                }
+            }
+            EmojiWrite::Delete { name } => {
+                validate_emoji_name(&name)?;
+                if self.emoji_row_inner(guild_id, &name)?.is_none() {
+                    return Err(CoreError::NotFound(format!("{EMOJI_NOT_FOUND}: {name}")).into());
+                }
+                EventKind::CustomEmojiDeleted { name }
+            }
+        };
+        // The local gate signs and authorizes this exactly as it would an
+        // imported event: membership and `MANAGE_EXPRESSIONS` run there.
+        self.append_new_event(guild_id, None, kind, identity)
+    }
+
+    /// One live emoji row, or `None` when the name is absent or tombstoned.
+    fn emoji_row_inner(&self, guild_id: GuildId, name: &str) -> Result<Option<EmojiRow>> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(CUSTOM_EMOJI)?;
+        match table.get(emoji_key(guild_id, name).as_slice())? {
+            Some(value) => Ok(Some(postcard::from_bytes(value.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Every live emoji in one guild, in name order.
+    fn list_emojis_inner(&self, guild_id: GuildId) -> Result<Vec<CustomEmoji>> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(CUSTOM_EMOJI)?;
+        let prefix = guild_id.as_bytes();
+        let mut emojis = Vec::new();
+        for item in table.range::<&[u8]>(prefix.as_slice()..)? {
+            let (key, value) = item?;
+            let key = key.value();
+            if !key.starts_with(prefix) {
+                break;
+            }
+            // A key shorter than the guild prefix plus at least the two-byte
+            // minimum name cannot be a row this store wrote; skip it rather
+            // than fail the whole list.
+            if key.len() <= prefix.len() + 1 {
+                continue;
+            }
+            let name = std::str::from_utf8(&key[prefix.len()..])
+                .map_err(|_| CoreError::InvalidInput("emoji name is not UTF-8".to_string()))?;
+            let row: EmojiRow = postcard::from_bytes(value.value())?;
+            emojis.push(row.into_public(guild_id, name.to_string()));
+        }
+        Ok(emojis)
     }
 
     /// Map one [`ModerationAction`] to the signed event the log carries.
@@ -5621,6 +5765,26 @@ fn write_role_history(
     Ok(())
 }
 
+/// The key of one custom-emoji row: guild id followed by the name bytes.
+///
+/// Names are variable length, but the guild id is a fixed 32-byte prefix, so a
+/// prefix range over the guild lists exactly its own emoji and no other guild's.
+fn emoji_key(guild_id: GuildId, name: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(32 + name.len());
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+/// The metadata-claim key of one custom-emoji name (`e` prefix).
+fn emoji_meta_key(guild_id: GuildId, name: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(33 + name.len());
+    key.push(b'e');
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
 /// The ban row a `MemberBanned` records. `until: None` is indefinite.
 ///
 /// `lamport`/`event_id` name the ban event's position so a sync of content
@@ -6341,6 +6505,39 @@ fn insert_guild_event_indexes(
             if claim_metadata(txn, &key, removed)? {
                 let mut table = txn.open_table(ROLE_OVERRIDE)?;
                 table.remove(role_override_key(body.guild_id, *target, *role_id).as_slice())?;
+            }
+        }
+        EventKind::CustomEmojiCreated {
+            name,
+            image,
+            animated,
+            kind,
+        } => {
+            let key = emoji_meta_key(body.guild_id, name);
+            if claim_metadata(txn, &key, source)? {
+                let row = EmojiRow {
+                    image: *image,
+                    animated: *animated,
+                    kind: *kind,
+                    lamport: body.lamport,
+                    event_id,
+                };
+                let mut table = txn.open_table(CUSTOM_EMOJI)?;
+                let value = postcard::to_allocvec(&row)?;
+                table.insert(emoji_key(body.guild_id, name).as_slice(), value.as_slice())?;
+            }
+        }
+        EventKind::CustomEmojiDeleted { name } => {
+            let key = emoji_meta_key(body.guild_id, name);
+            let removed = EventSource {
+                removed: true,
+                ..source
+            };
+            // The tombstone wins over every earlier create, so an older create
+            // that arrives later cannot resurrect the name.
+            if claim_metadata(txn, &key, removed)? {
+                let mut table = txn.open_table(CUSTOM_EMOJI)?;
+                table.remove(emoji_key(body.guild_id, name).as_slice())?;
             }
         }
         // Messages and their modifications carry no metadata of their own: the
@@ -7157,6 +7354,29 @@ impl Storage for Store {
     ) -> CoreResult<SignedEvent> {
         self.flush_import_batch()?;
         core_result(self.append_role_write_inner(guild_id, write, identity))
+    }
+
+    fn append_emoji_write(
+        &mut self,
+        guild_id: GuildId,
+        write: EmojiWrite,
+        identity: &Identity,
+    ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
+        core_result(self.append_emoji_write_inner(guild_id, write, identity))
+    }
+
+    fn list_emojis(&self, guild_id: GuildId) -> CoreResult<Vec<CustomEmoji>> {
+        self.flush_import_batch()?;
+        core_result(self.list_emojis_inner(guild_id))
+    }
+
+    fn get_emoji(&self, guild_id: GuildId, name: &str) -> CoreResult<Option<CustomEmoji>> {
+        self.flush_import_batch()?;
+        core_result(
+            self.emoji_row_inner(guild_id, name)
+                .map(|row| row.map(|row| row.into_public(guild_id, name.to_string()))),
+        )
     }
 
     fn append_moderation(
@@ -8839,5 +9059,290 @@ mod tests {
             reopened.history(guild, channel, 10).unwrap().len() >= 5,
             "the reopen lost history"
         );
+    }
+
+    fn emoji_image(seed: u8) -> (AttachmentId, Vec<u8>) {
+        let bytes = vec![b'P', b'N', b'G', seed];
+        (hash_bytes(&bytes), bytes)
+    }
+
+    #[test]
+    fn emoji_create_list_delete_and_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(220);
+        let created = store.create_guild("emoji", &founder).unwrap();
+        let guild = created.guild.id;
+
+        let (image, bytes) = emoji_image(1);
+        store.put_blob(image, &bytes).unwrap();
+        let event = store
+            .append_emoji_write(
+                guild,
+                EmojiWrite::Create {
+                    name: "party".to_string(),
+                    image,
+                    animated: true,
+                    kind: EmojiKind::Sticker,
+                },
+                &founder,
+            )
+            .unwrap();
+        assert!(matches!(
+            event.body.kind,
+            EventKind::CustomEmojiCreated { .. }
+        ));
+
+        let list = store.list_emojis(guild).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "party");
+        assert_eq!(list[0].image, image);
+        assert!(list[0].animated);
+        assert_eq!(list[0].kind, EmojiKind::Sticker);
+        assert_eq!(
+            store.get_emoji(guild, "party").unwrap().unwrap().image,
+            image
+        );
+
+        // A live name is a duplicate.
+        let duplicate = store
+            .append_emoji_write(
+                guild,
+                EmojiWrite::Create {
+                    name: "party".to_string(),
+                    image,
+                    animated: false,
+                    kind: EmojiKind::Emoji,
+                },
+                &founder,
+            )
+            .unwrap_err();
+        assert!(
+            duplicate.to_string().contains(EMOJI_NAME_TAKEN),
+            "{duplicate}"
+        );
+
+        // Deleting removes the live row.
+        store
+            .append_emoji_write(
+                guild,
+                EmojiWrite::Delete {
+                    name: "party".to_string(),
+                },
+                &founder,
+            )
+            .unwrap();
+        assert!(store.list_emojis(guild).unwrap().is_empty());
+        assert!(store.get_emoji(guild, "party").unwrap().is_none());
+
+        // Deleting a name that is not live is a stable not-found.
+        let missing = store
+            .append_emoji_write(
+                guild,
+                EmojiWrite::Delete {
+                    name: "party".to_string(),
+                },
+                &founder,
+            )
+            .unwrap_err();
+        assert!(missing.to_string().contains(EMOJI_NOT_FOUND), "{missing}");
+
+        // A tombstoned name can be reused with a new image.
+        let (image2, bytes2) = emoji_image(2);
+        store.put_blob(image2, &bytes2).unwrap();
+        store
+            .append_emoji_write(
+                guild,
+                EmojiWrite::Create {
+                    name: "party".to_string(),
+                    image: image2,
+                    animated: false,
+                    kind: EmojiKind::Emoji,
+                },
+                &founder,
+            )
+            .unwrap();
+        let list = store.list_emojis(guild).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].image, image2);
+    }
+
+    #[test]
+    fn emoji_name_validation_is_shared_with_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(221);
+        let created = store.create_guild("bad-emoji", &founder).unwrap();
+        let guild = created.guild.id;
+        let (image, bytes) = emoji_image(3);
+        store.put_blob(image, &bytes).unwrap();
+
+        for bad in ["a", "Party", "par-ty", "everyone"] {
+            let error = store
+                .append_emoji_write(
+                    guild,
+                    EmojiWrite::Create {
+                        name: bad.to_string(),
+                        image,
+                        animated: false,
+                        kind: EmojiKind::Emoji,
+                    },
+                    &founder,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("emoji name"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn emoji_create_and_delete_converge_regardless_of_arrival_order() {
+        // Build the base log and a founder-authored create on a source store.
+        let source_dir = tempfile::tempdir().unwrap();
+        let mut source = Store::open(source_dir.path()).unwrap();
+        let founder = identity(222);
+        let created = source.create_guild("converge", &founder).unwrap();
+        let guild = created.guild.id;
+        let member = identity(223);
+
+        // An administrator role for the second author, so both authors are
+        // allowed to write an expression and the two emoji events can arrive
+        // in either order.
+        let role_created = source
+            .append_role_write(
+                guild,
+                RoleWrite::Create {
+                    name: "admins".to_string(),
+                    colour: 0,
+                    position: 10,
+                    permissions: Permission::ADMINISTRATOR,
+                },
+                &founder,
+            )
+            .unwrap();
+        let role_id = match role_created.body.kind {
+            EventKind::RoleCreated { role_id, .. } => role_id,
+            other => panic!("expected RoleCreated, got {other:?}"),
+        };
+        source
+            .append_role_write(
+                guild,
+                RoleWrite::Assign {
+                    role_id,
+                    target: member.author_id(),
+                },
+                &founder,
+            )
+            .unwrap();
+
+        let base = source
+            .events_after(guild, SyncCursor::start(), 100, usize::MAX)
+            .unwrap()
+            .events;
+
+        let (founder_image, founder_bytes) = emoji_image(4);
+        source.put_blob(founder_image, &founder_bytes).unwrap();
+        let founder_event = source
+            .append_emoji_write(
+                guild,
+                EmojiWrite::Create {
+                    name: "shared".to_string(),
+                    image: founder_image,
+                    animated: false,
+                    kind: EmojiKind::Emoji,
+                },
+                &founder,
+            )
+            .unwrap();
+
+        // The second author races the same name at a higher Lamport. It is a
+        // first event for that author, so it has no predecessor.
+        let (member_image, _member_bytes) = emoji_image(5);
+        let member_event = member
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id: guild,
+                channel_id: None,
+                author: member.author_id(),
+                seq: 0,
+                lamport: founder_event.body.lamport + 1,
+                timestamp: now_unix(),
+                prev: None,
+                kind: EventKind::CustomEmojiCreated {
+                    name: "shared".to_string(),
+                    image: member_image,
+                    animated: false,
+                    kind: EmojiKind::Emoji,
+                },
+            })
+            .unwrap();
+
+        let assert_order = |order: [&SignedEvent; 2]| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            import_all(&mut store, &base);
+            for event in order {
+                store.import_event(event.clone()).unwrap();
+            }
+            let winner = store.get_emoji(guild, "shared").unwrap().unwrap();
+            assert_eq!(winner.image, member_image);
+            assert_eq!(winner.event_id, member_event.id().unwrap());
+        };
+
+        // Whichever arrives first, the greater `(lamport, event_id)` wins.
+        assert_order([&founder_event, &member_event]);
+        assert_order([&member_event, &founder_event]);
+    }
+
+    #[test]
+    fn emoji_image_blob_is_content_addressed_and_size_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\nemoji".to_vec();
+        let id = hash_bytes(&bytes);
+        store.put_blob(id, &bytes).unwrap();
+        assert_eq!(
+            store.get_blob(id).unwrap().as_deref(),
+            Some(bytes.as_slice())
+        );
+
+        let mismatch = store.put_blob(AttachmentId([9u8; 32]), &bytes).unwrap_err();
+        assert!(mismatch.to_string().contains("hash to"), "{mismatch}");
+
+        let oversized = vec![0u8; MAX_ATTACHMENT_BYTES as usize + 1];
+        let oversized_id = hash_bytes(&oversized);
+        let error = store.put_blob(oversized_id, &oversized).unwrap_err();
+        assert!(error.to_string().contains("over the"), "{error}");
+    }
+
+    #[test]
+    fn a_member_without_manage_expressions_cannot_create_an_emoji() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(224);
+        let member = identity(225);
+        let created = store.create_guild("denied-emoji", &founder).unwrap();
+        let guild = created.guild.id;
+        let (image, bytes) = emoji_image(6);
+        store.put_blob(image, &bytes).unwrap();
+
+        let denied = store
+            .append_emoji_write(
+                guild,
+                EmojiWrite::Create {
+                    name: "private".to_string(),
+                    image,
+                    animated: false,
+                    kind: EmojiKind::Emoji,
+                },
+                &member,
+            )
+            .unwrap_err();
+        let text = denied.to_string();
+        assert!(
+            text.starts_with("permission denied: manage emoji"),
+            "{text}"
+        );
+        assert!(text.contains(&guild.to_string()), "{text}");
+        assert!(store.list_emojis(guild).unwrap().is_empty());
     }
 }

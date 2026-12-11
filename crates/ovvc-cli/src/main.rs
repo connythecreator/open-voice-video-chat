@@ -12,10 +12,10 @@ use ovvc_config::{
 use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, ChannelId, ChannelKind, ChannelMeta, Diagnostic,
-    DirectConversation, ErrorClass, EventId, EventKind, GuildId, GuildMeta, Invite,
-    MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
-    MAX_PROFILE_PRONOUNS_BYTES, MemberProfile, SignedEvent, SyncCursor, TimelineEntry,
-    direct_guild_id, hash_bytes, parse_mentions, safe_file_name, timeline,
+    DirectConversation, EmojiKind, EmojiWrite, ErrorClass, EventId, EventKind, GuildId, GuildMeta,
+    Invite, MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
+    MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberProfile, SignedEvent, SyncCursor,
+    TimelineEntry, direct_guild_id, hash_bytes, parse_mentions, safe_file_name, timeline,
 };
 use ovvc_frontend::{
     Presence, append_marker, human_size, media_label, member_markers, policy_axis_rows,
@@ -205,6 +205,11 @@ enum Command {
     Thread {
         #[command(subcommand)]
         command: ThreadCommand,
+    },
+    /// Manage custom emoji and stickers for a commune.
+    Emoji {
+        #[command(subcommand)]
+        command: EmojiCommand,
     },
     /// Send a message to a channel.
     Send {
@@ -548,6 +553,31 @@ enum FirewallCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum EmojiCommand {
+    /// Add a custom emoji from an image file.
+    ///
+    /// The file is uploaded as a content-addressed blob first, so its hash and
+    /// size are checked before the signed event is written.
+    Add {
+        guild: String,
+        name: String,
+        /// A PNG, JPEG, WebP or GIF file to use as the image.
+        #[arg(long, value_name = "FILE")]
+        image: PathBuf,
+        /// Mark the image as animated.
+        #[arg(long)]
+        animated: bool,
+        /// Register a sticker instead of an inline emoji.
+        #[arg(long)]
+        sticker: bool,
+    },
+    /// List a commune's custom emoji and stickers.
+    List { guild: String },
+    /// Remove a custom emoji by name.
+    Remove { guild: String, name: String },
+}
+
 fn main() {
     if let Err(error) = run() {
         errln!("{}: {error:#}", error_class(&error));
@@ -611,6 +641,7 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
         Command::Guild { command } => guild_command(session, command),
         Command::Channel { command } => channel_command(session, command),
         Command::Thread { command } => thread_command(session, command),
+        Command::Emoji { command } => emoji_command(session, command),
         Command::Send {
             guild,
             channel,
@@ -1250,6 +1281,76 @@ fn thread_command(session: &Session, command: ThreadCommand) -> Result<()> {
                     thread.parent_message
                 );
             }
+            Ok(())
+        }
+    }
+}
+
+fn emoji_command(session: &Session, command: EmojiCommand) -> Result<()> {
+    let client = session.open()?;
+    match command {
+        EmojiCommand::Add {
+            guild,
+            name,
+            image,
+            animated,
+            sticker,
+        } => {
+            let guild = client.find_guild(&guild)?;
+            let bytes = match std::fs::read(&image) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    bail!("image file not found: {}", image.display())
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("reading image {}", image.display()));
+                }
+            };
+            // The blob is content-addressed: this checks the bytes against
+            // their hash and the attachment size cap before anything is
+            // signed.
+            let image_id = client.put_blob(&bytes)?;
+            let kind = if sticker {
+                EmojiKind::Sticker
+            } else {
+                EmojiKind::Emoji
+            };
+            let event = client.emoji_write(
+                guild.id,
+                EmojiWrite::Create {
+                    name: name.clone(),
+                    image: image_id,
+                    animated,
+                    kind,
+                },
+            )?;
+            outln!("added {} {} ({})", kind.label(), safe(&name), event.id()?);
+            Ok(())
+        }
+        EmojiCommand::List { guild } => {
+            let guild = client.find_guild(&guild)?;
+            let emojis = client.list_emojis(guild.id)?;
+            if emojis.is_empty() {
+                outln!("no custom emoji in {}", safe(&guild.name));
+                return Ok(());
+            }
+            for emoji in emojis {
+                let animated = if emoji.animated { " animated" } else { "" };
+                outln!(
+                    ":{0}:  {1}{2}  {3}",
+                    safe(&emoji.name),
+                    emoji.kind.label(),
+                    animated,
+                    emoji.image
+                );
+            }
+            Ok(())
+        }
+        EmojiCommand::Remove { guild, name } => {
+            let guild = client.find_guild(&guild)?;
+            client.emoji_write(guild.id, EmojiWrite::Delete { name: name.clone() })?;
+            outln!("removed emoji {}", safe(&name));
             Ok(())
         }
     }
