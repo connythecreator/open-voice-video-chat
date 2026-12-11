@@ -58,8 +58,8 @@ pub struct InviteBody {
     pub invite_id: InviteId,
     /// Version 3: whether the code may admit only one author.
     ///
-    /// Carried now and enforced by the admission stage; this version only
-    /// records and reports the flag, it does not refuse a second use.
+    /// The store enforces it: a second author redeeming the same invite id is
+    /// refused with `invite already used`. A multi-use code stays redeemable.
     pub single_use: bool,
     /// Version 3: the author this code was minted for, when the host knows it.
     ///

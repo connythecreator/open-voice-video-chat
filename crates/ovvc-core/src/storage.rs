@@ -611,8 +611,9 @@ pub trait Storage: Send {
     ///
     /// Only the guild's founder may record the marker. It is a signed event, so
     /// peers converge on the same admitted set; appending it twice is
-    /// idempotent and yields `None` the second time. The store records it but
-    /// does not enforce admission yet.
+    /// idempotent and yields `None` the second time. Once the marker exists the
+    /// store enforces roster admission at each event's `(lamport, event_id)`
+    /// position; a guild without it runs the documented legacy mode.
     fn adopt_roster(
         &mut self,
         guild_id: GuildId,

@@ -31,9 +31,12 @@ The first coherent release line. No tag or published artifact exists yet.
   (`83baf79`, `194cea8`): 1460 passed, 0 failed, 0 ignored, exit 0,
   single-threaded with `OVVC_NET_ALLOW_LOCAL=1`; parallel or overlapping runs
   can flake on the star/voice media tests, so the suite is gated
-  single-threaded. `ovvc-sdk` is not in this tree yet: no SDK crate or spec has
-  landed here, and `docs/VERSIONS.md` reserves `SDK_VERSION` for the commit that
-  adds it.
+  single-threaded. The first `ovvc-sdk` slice landed (`ba7962f`, merged
+  `0f0b734`): attach/connect, history both directions, writes, a resync-aware
+  subscription, streaming blobs and a capability handshake, plus the
+  `set_typing`, `get_event`, `control_leave` and `start_dm_call` facade gaps.
+  It is a skeleton: forward paging, true chunked blobs, read cursors,
+  permissions, plugins and the HTTP/SSE bridge are not implemented.
 
 * A signed, append-only event log with Ed25519 identity, canonical postcard
   encoding, Lamport clocks, author sequence and previous-event links (imports
