@@ -122,9 +122,6 @@ pub struct App {
     /// Whether the viewport has already been resized from the load surface to
     /// the main window.
     startup_transitioned: bool,
-    /// Whether this process really opened the small load window. Test and
-    /// screenshot builds start already open and must not wait for a resize.
-    startup_window: bool,
     /// The load surface size last requested from the compositor, so a phase or
     /// details change resizes once rather than every frame.
     startup_size: [f32; 2],
@@ -287,7 +284,6 @@ impl App {
             Box::new(SilentBackend) as Box<dyn Backend>
         };
         let startup_transitioned = startup.can_open(Instant::now());
-        let startup_window = !startup.is_open();
         Self {
             state,
             bridge,
@@ -325,7 +321,6 @@ impl App {
             ptt_held: false,
             startup,
             startup_transitioned,
-            startup_window,
             startup_size: [380.0, 244.0],
             startup_resize_pending: false,
             startup_resize_started: None,
@@ -377,7 +372,6 @@ impl App {
             ptt_held: false,
             startup: Startup::disabled(),
             startup_transitioned: true,
-            startup_window: false,
             startup_size: [380.0, 244.0],
             startup_resize_pending: false,
             startup_resize_started: None,
@@ -565,27 +559,24 @@ impl App {
 
         if !self.startup_transitioned {
             self.startup_transitioned = true;
+            // The loader is a one-way door: once the main UI has been shown,
+            // a later resize must never bring it back.
             let ctx = root.ctx();
-            // Grow first, then raise the minimum. The compositor applies the
-            // commands after this frame, so keep the loader up until the new
-            // size actually arrives rather than drawing the main UI cramped.
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1180.0, 760.0)));
+            // Grow the small borderless load surface to a usable default, but
+            // only while it is still at the load size. Never override a size a
+            // user or the compositor chose: forcing 1180x760 here is what made
+            // tiling snap back.
+            let size = ctx
+                .input(|input| input.raw.screen_rect)
+                .map(|rect| rect.size());
+            let still_loader = size.is_none_or(|size| size.x < 480.0 || size.y < 320.0);
+            if still_loader {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1024.0, 640.0)));
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-                760.0, 480.0,
+                360.0, 240.0,
             )));
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
-        }
-        let resized = root.ctx().input(|input| {
-            input
-                .raw
-                .screen_rect
-                .is_some_and(|rect| rect.width() >= 760.0)
-        });
-        if self.startup_window && !resized {
-            self.draw_startup(root, now);
-            self.sync_requests();
-            root.ctx().request_repaint_after(Duration::from_millis(16));
-            return;
         }
 
         self.expire_notice();

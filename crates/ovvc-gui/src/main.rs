@@ -140,7 +140,9 @@ mod main {
             egui::ViewportBuilder::default()
                 .with_title("ovvc")
                 .with_inner_size([1180.0, 760.0])
-                .with_min_inner_size([760.0, 480.0])
+                // The design's 760x480 is a comfortable target, not a floor
+                // for tiling: a tiled half or quarter must still draw.
+                .with_min_inner_size([360.0, 240.0])
                 .with_icon(window_icon())
         };
         let options = eframe::NativeOptions {
