@@ -556,7 +556,7 @@ async fn old_protocol_peer_is_refused_with_the_version_message() {
         .unwrap()
         .with_behaviour(|_| OldPeerBehaviour {
             rr: cbor::Behaviour::new(
-                [(StreamProtocol::new("/ovvc/2"), ProtocolSupport::Full)],
+                [(StreamProtocol::new("/ovvc/3"), ProtocolSupport::Full)],
                 request_response::Config::default(),
             ),
         })
@@ -585,8 +585,8 @@ async fn old_protocol_peer_is_refused_with_the_version_message() {
     let mut node_config = config(&alice, created.guild.id, shared_storage(store));
     node_config.dial = vec![old_addr];
     let node = start(node_config, tx).await.unwrap();
-    let message = wait_error(&mut rx, "/ovvc/3").await;
-    assert!(message.contains("/ovvc/2"), "{message}");
+    let message = wait_error(&mut rx, "/ovvc/4").await;
+    assert!(message.contains("/ovvc/3"), "{message}");
     drop(node);
     std::mem::forget(dir);
 }

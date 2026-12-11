@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use ovvc_core::{EventKind, Identity, shared_storage};
+use ovvc_core::{Attachment, EventKind, Identity, shared_storage};
 use ovvc_net::node::{NodeConfig, NodeEvent, start};
 use ovvc_store::Store;
 use tempfile::tempdir;
@@ -203,6 +203,26 @@ async fn two_nodes_transfer_a_blob_in_chunks() {
     let bytes: Vec<u8> = (0..700 * 1024).map(|index| (index % 251) as u8).collect();
     let id = ovvc_core::hash_bytes(&bytes);
     alice_store.lock().unwrap().put_blob(id, &bytes).unwrap();
+    // Blob scope is derived from the messages that announce the hash, so the
+    // transfer test must announce it in a channel the fetcher may view.
+    alice_store
+        .lock()
+        .unwrap()
+        .post_message_rich(
+            guild_id,
+            created.general.id,
+            "file attached",
+            None,
+            &[],
+            &[Attachment {
+                hash: id,
+                size: bytes.len() as u64,
+                mime: "application/octet-stream".to_string(),
+                name: "data.bin".to_string(),
+            }],
+            &alice,
+        )
+        .unwrap();
 
     let (alice_tx, mut alice_rx) = mpsc::unbounded_channel();
     let alice_node = start(
@@ -322,6 +342,29 @@ async fn a_blob_fetch_falls_back_to_a_peer_that_has_it() {
         .unwrap();
     let guild_id = created.guild.id;
 
+    // The responder derives blob scope from the messages announcing the hash,
+    // so the attachment must be announced in a channel both peers can view.
+    let bytes: Vec<u8> = (0..4096).map(|index| (index % 239) as u8).collect();
+    let id = ovvc_core::hash_bytes(&bytes);
+    alice_store
+        .lock()
+        .unwrap()
+        .post_message_rich(
+            guild_id,
+            created.general.id,
+            "shared attachment",
+            None,
+            &[],
+            &[Attachment {
+                hash: id,
+                size: bytes.len() as u64,
+                mime: "application/octet-stream".to_string(),
+                name: "shared.bin".to_string(),
+            }],
+            &alice,
+        )
+        .unwrap();
+
     let (alice_tx, mut alice_rx) = mpsc::unbounded_channel();
     let alice_node = start(
         NodeConfig {
@@ -403,6 +446,34 @@ async fn a_blob_fetch_falls_back_to_a_peer_that_has_it() {
         .await
         .expect("peer did not sync guild");
     }
+    // The attachment's visibility is derived from its announcing message, so
+    // wait for that message to reach each peer before asking for the bytes.
+    for store in [&bob_store, &dave_store] {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let has_message = store
+                    .lock()
+                    .unwrap()
+                    .history(guild_id, created.general.id, 50)
+                    .map(|events| {
+                        events.iter().any(|event| {
+                            matches!(
+                                &event.body.kind,
+                                EventKind::MessageV3 { attachments, .. }
+                                    if attachments.iter().any(|attachment| attachment.hash == id)
+                            )
+                        })
+                    })
+                    .unwrap_or(false);
+                if has_message {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("peer did not sync the attachment announcement");
+    }
 
     let (first, second) = if bob_node.peer_id < dave_node.peer_id {
         (&bob_store, &dave_store)
@@ -418,8 +489,6 @@ async fn a_blob_fetch_falls_back_to_a_peer_that_has_it() {
             .is_some(),
         "the peer that should hold the blob is in the guild"
     );
-    let bytes: Vec<u8> = (0..4096).map(|index| (index % 239) as u8).collect();
-    let id = ovvc_core::hash_bytes(&bytes);
     second.lock().unwrap().put_blob(id, &bytes).unwrap();
     assert!(
         first.lock().unwrap().get_blob(id).unwrap().is_none(),

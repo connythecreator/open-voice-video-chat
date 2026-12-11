@@ -567,6 +567,29 @@ pub trait Storage: Send {
         max_bytes: usize,
     ) -> Result<EventPage>;
 
+    /// Return one channel's events strictly after `cursor`, in
+    /// `(lamport, event_id)` order.
+    ///
+    /// This is the channel-scoped sync range: only events whose envelope names
+    /// `channel_id` are returned, and the cursor is interpreted inside that
+    /// channel. `EventPage::more` is true only when another event of the same
+    /// channel exists after the page. Backends that cannot answer a channel
+    /// range refuse instead of silently filtering the guild stream, so a
+    /// channel sync can never widen into a guild-wide read.
+    fn channel_events_after(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: SyncCursor,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<EventPage> {
+        let _ = (guild_id, channel_id, cursor, limit, max_bytes);
+        Err(CoreError::Backend(
+            "this storage backend cannot read a channel range".to_string(),
+        ))
+    }
+
     fn history(
         &self,
         guild_id: GuildId,
@@ -622,6 +645,28 @@ pub trait Storage: Send {
     /// Whether a blob is already local.
     fn has_blob(&self, id: AttachmentId) -> Result<bool> {
         Ok(self.get_blob(id)?.is_some())
+    }
+
+    /// Whether `viewer` may fetch `attachment` because it is referenced from a
+    /// place that viewer can see.
+    ///
+    /// Attachments carry no channel on the wire (the bytes are keyed only by
+    /// their content hash), so a backend has to derive the answer from the
+    /// messages that announce the hash. The rule is: true when at least one
+    /// message referencing this hash lives in a channel `viewer` can view, or
+    /// when a guild-level profile references it. False otherwise. Backends
+    /// that cannot scan references refuse rather than guessing, so a peer
+    /// cannot fetch a hidden channel's attachment by naming its hash.
+    fn attachment_visible_to(
+        &self,
+        guild_id: GuildId,
+        viewer: AuthorId,
+        attachment: AttachmentId,
+    ) -> Result<bool> {
+        let _ = (guild_id, viewer, attachment);
+        Err(CoreError::Backend(
+            "this storage backend cannot scope attachments by channel".to_string(),
+        ))
     }
 
     fn guild_lamport(&self, guild_id: GuildId) -> Result<u64>;

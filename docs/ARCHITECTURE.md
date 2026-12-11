@@ -172,7 +172,7 @@ through `ovvc-client`.
 
 `ovvc-net` builds one libp2p node per connected commune. The node uses TCP with
 Noise encryption and Yamux multiplexing, a request-response behaviour for the
-sync protocol (`/ovvc/3`; a `/ovvc/2` peer is refused with a message naming both
+sync protocol (`/ovvc/4`; a `/ovvc/3` peer is refused with a message naming both
 versions), mDNS for local discovery, Kademlia for wider discovery, relay
 and DCUtR for NAT traversal, and `ovvc-nat` for explicit port mapping over
 UPnP, PCP and NAT-PMP.

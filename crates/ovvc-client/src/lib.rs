@@ -1040,10 +1040,10 @@ impl Client {
 
     /// Walk one channel's history forwards from `cursor`, oldest first.
     ///
-    /// The store's channel range is still private, so this filters the guild's
-    /// forward pages. It returns the same events as walking backwards and
-    /// reversing, and `EventPage::more` is true only when another event in
-    /// this channel exists after the page.
+    /// This is the store's channel range, so only events whose envelope names
+    /// `channel_id` are returned and `EventPage::more` refers to more events in
+    /// this channel. The cursor is per channel; a cursor from another channel
+    /// must not be used here.
     pub fn channel_events_after(
         &self,
         guild_id: GuildId,
@@ -1051,36 +1051,13 @@ impl Client {
         cursor: Option<SyncCursor>,
         limit: usize,
     ) -> Result<EventPage> {
-        let limit = limit.clamp(1, MAX_PAGE);
-        let mut from = cursor.unwrap_or_else(SyncCursor::start);
-        let mut events = Vec::new();
-        loop {
-            let page = self
-                .store()
-                .events_after(guild_id, from, MAX_PAGE, 8 * 1024 * 1024)?;
-            if page.events.is_empty() {
-                return Ok(EventPage {
-                    events,
-                    more: false,
-                });
-            }
-            for event in page.events.iter() {
-                if event.body.channel_id == Some(channel_id) {
-                    if events.len() == limit {
-                        return Ok(EventPage { events, more: true });
-                    }
-                    events.push(event.clone());
-                }
-            }
-            let last = page.events.last().expect("page is not empty");
-            from = SyncCursor::after(last)?;
-            if !page.more {
-                return Ok(EventPage {
-                    events,
-                    more: false,
-                });
-            }
-        }
+        Ok(self.store().channel_events_after(
+            guild_id,
+            channel_id,
+            cursor.unwrap_or_else(SyncCursor::start),
+            limit.clamp(1, MAX_PAGE),
+            8 * 1024 * 1024,
+        )?)
     }
 
     /// The stored read watermark for `author` in one channel.
