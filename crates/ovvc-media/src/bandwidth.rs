@@ -155,3 +155,46 @@ fn bits_to_bytes(bits_per_second: u32, duration_ms: u64) -> u64 {
     // enough for a budget; rounding down never overstates the link.
     (u64::from(bits_per_second) * duration_ms) / 1000 / 8
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_courier_fits_a_250_bps_link_only_at_its_floor() {
+        let profile = BandwidthProfile::TextCourier;
+        assert_eq!(profile.min_wire_bps(), 250);
+        assert_eq!(profile.max_wire_bps(), 500);
+        assert!(profile.fits_at_minimum(250));
+        assert!(!profile.fits(250));
+        assert!(profile.fits(500));
+    }
+
+    #[test]
+    fn voice_standard_does_not_fit_a_250_bps_link() {
+        let profile = BandwidthProfile::VoiceStandard;
+        assert!(!profile.fits(250));
+        assert!(!profile.fits_at_minimum(250));
+        assert!(profile.requires_continuous_link());
+    }
+
+    #[test]
+    fn sixty_second_budgets_match_the_documented_ranges() {
+        let minute = Duration::from_secs(60);
+        let cases = [
+            (BandwidthProfile::VoiceStandard, 67_500, 105_000),
+            (BandwidthProfile::VoiceLow, 52_500, 60_000),
+            (BandwidthProfile::VoiceMinimal, 9_750, 27_000),
+            (BandwidthProfile::TextInteractive, 7_500, 15_000),
+            (BandwidthProfile::TextCourier, 1_875, 3_750),
+        ];
+        for (profile, min, max) in cases {
+            assert_eq!(
+                profile.wire_bytes(minute),
+                ByteBudget { min, max },
+                "{} budget",
+                profile.name()
+            );
+        }
+    }
+}

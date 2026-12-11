@@ -840,3 +840,238 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     }
     !crc
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_bundle(id: u8, deadline_ms: u64) -> CourierBundle {
+        CourierBundle::new(
+            BundleId::splat(id),
+            deadline_ms,
+            vec![
+                CourierPayload::new(PayloadId(1), b"first payload".to_vec()).expect("payload"),
+                CourierPayload::new(PayloadId(2), vec![0xA5; 700]).expect("payload"),
+            ],
+        )
+        .expect("bundle")
+    }
+
+    #[test]
+    fn multi_payload_bundle_reassembles_byte_identically() {
+        let bundle = sample_bundle(0x11, 60_000);
+        let fragments = bundle.fragment(64).expect("fragment");
+        assert!(fragments.len() > 2, "the sample spans several fragments");
+
+        let mut reassembler = CourierReassembler::new(bundle.id);
+        for fragment in fragments.iter().rev() {
+            reassembler.accept(fragment.clone()).expect("accept");
+        }
+        assert!(reassembler.is_complete());
+        let assembled = reassembler.assemble().expect("assemble");
+        assert_eq!(assembled, bundle);
+        assert_eq!(
+            assembled.encode().expect("encode"),
+            bundle.encode().expect("encode")
+        );
+    }
+
+    #[test]
+    fn duplicates_and_out_of_order_fragments_are_accepted() {
+        let bundle = sample_bundle(0x22, 60_000);
+        let fragments = bundle.fragment(96).expect("fragment");
+        let mut reassembler = CourierReassembler::new(bundle.id);
+
+        // Last fragment first, duplicated, then the middle and the rest.
+        assert_eq!(
+            reassembler
+                .accept(fragments.last().expect("fragment").clone())
+                .expect("accept"),
+            AcceptOutcome::Buffered
+        );
+        assert_eq!(
+            reassembler
+                .accept(fragments.last().expect("fragment").clone())
+                .expect("accept"),
+            AcceptOutcome::Duplicate
+        );
+        for fragment in fragments.iter().take(fragments.len() - 1) {
+            reassembler.accept(fragment.clone()).expect("accept");
+        }
+        assert!(reassembler.is_complete());
+        assert_eq!(reassembler.assemble().expect("assemble"), bundle);
+    }
+
+    #[test]
+    fn incomplete_sets_are_refused_by_name() {
+        let bundle = sample_bundle(0x33, 60_000);
+        let fragments = bundle.fragment(64).expect("fragment");
+        let mut reassembler = CourierReassembler::new(bundle.id);
+        reassembler
+            .accept(fragments[0].clone())
+            .expect("first fragment");
+        assert_eq!(
+            reassembler.assemble(),
+            Err(CourierError::Incomplete {
+                received: 1,
+                expected: fragments.len() as u32,
+            })
+        );
+    }
+
+    #[test]
+    fn a_corrupt_fragment_is_a_checksum_mismatch() {
+        let bundle = sample_bundle(0x44, 60_000);
+        let mut fragment = bundle.fragment(64).expect("fragment").remove(0);
+        let expected = fragment.checksum;
+        fragment.bytes[0] ^= 0xFF;
+        let actual = crc32(&fragment.bytes);
+
+        let mut reassembler = CourierReassembler::new(bundle.id);
+        assert_eq!(
+            reassembler.accept(fragment),
+            Err(CourierError::ChecksumMismatch {
+                index: 0,
+                expected,
+                actual,
+            })
+        );
+    }
+
+    #[test]
+    fn a_different_fragment_count_is_a_count_mismatch() {
+        let id = BundleId::splat(0x55);
+        let mut reassembler = CourierReassembler::new(id);
+        reassembler
+            .accept(CourierFragment::new(id, 0, 2, vec![1, 2, 3]))
+            .expect("first fragment");
+        assert_eq!(
+            reassembler.accept(CourierFragment::new(id, 1, 3, vec![4, 5, 6])),
+            Err(CourierError::CountMismatch {
+                expected: 2,
+                actual: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn conflicting_fragment_bytes_are_refused() {
+        let id = BundleId::splat(0x66);
+        let mut reassembler = CourierReassembler::new(id);
+        reassembler
+            .accept(CourierFragment::new(id, 0, 2, vec![1, 2, 3]))
+            .expect("first fragment");
+        assert_eq!(
+            reassembler.accept(CourierFragment::new(id, 0, 2, vec![9, 9, 9])),
+            Err(CourierError::FragmentConflict { index: 0 })
+        );
+    }
+
+    #[test]
+    fn an_index_past_the_declared_count_is_out_of_range() {
+        let id = BundleId::splat(0x77);
+        let mut reassembler = CourierReassembler::new(id);
+        assert_eq!(
+            reassembler.accept(CourierFragment::new(id, 2, 2, vec![1, 2, 3])),
+            Err(CourierError::IndexOutOfRange { index: 2, count: 2 })
+        );
+    }
+
+    #[test]
+    fn a_fragment_pushing_the_set_over_the_bundle_cap_is_refused() {
+        let id = BundleId::splat(0x88);
+        let mut reassembler = CourierReassembler::new(id);
+        let oversized = vec![0u8; MAX_BUNDLE_BYTES + 1];
+        assert_eq!(
+            reassembler.accept(CourierFragment::new(id, 0, 1, oversized)),
+            Err(CourierError::BundleTooLarge(MAX_BUNDLE_BYTES + 1))
+        );
+    }
+
+    #[test]
+    fn acknowledging_a_bundle_takes_it_out_of_the_outbox() {
+        let bundle = sample_bundle(0x99, 60_000);
+        let id = bundle.id;
+        let mut outbox = CourierOutbox::new();
+        let count = outbox.stage(bundle, 64).expect("stage");
+        assert!(count > 1);
+        assert_eq!(outbox.pending(), 1);
+
+        assert!(outbox.acknowledge(id));
+        assert_eq!(outbox.pending(), 0);
+        assert!(outbox.is_acknowledged(id));
+        assert!(!outbox.acknowledge(id), "a second acknowledge is a no-op");
+        assert!(
+            outbox.retry(id, 0).is_none(),
+            "an acknowledged bundle never retries"
+        );
+    }
+
+    #[test]
+    fn a_retry_after_the_deadline_is_refused() {
+        let bundle = sample_bundle(0xAA, 1_000);
+        let id = bundle.id;
+        let mut outbox = CourierOutbox::new();
+        outbox.stage(bundle, 64).expect("stage");
+
+        assert!(outbox.retry(id, 999).is_some(), "before the deadline");
+        assert!(
+            outbox.retry(id, 1_000).is_none(),
+            "the deadline closes the bundle"
+        );
+        assert_eq!(
+            outbox.pending(),
+            1,
+            "the deadline does not silently drop it"
+        );
+    }
+
+    #[test]
+    fn expiry_reports_the_bundle_id_deadline_and_retry_count() {
+        let bundle = sample_bundle(0xBB, 5_000);
+        let id = bundle.id;
+        let mut outbox = CourierOutbox::new();
+        outbox.stage(bundle, 64).expect("stage");
+        assert!(outbox.retry(id, 100).is_some());
+        assert!(outbox.retry(id, 200).is_some());
+
+        assert_eq!(
+            outbox.expire(5_000),
+            vec![ExpiredBundle {
+                bundle_id: id,
+                deadline_ms: 5_000,
+                retries: 2,
+            }]
+        );
+        assert_eq!(outbox.pending(), 0);
+        assert!(outbox.expire(5_000).is_empty());
+    }
+
+    #[test]
+    fn a_duty_cycle_schedules_into_an_on_window() {
+        let duty = DutyCycle::new(1_000, 9_000).expect("duty");
+        let mut pacer = CourierPacer::new(1_000, duty).expect("pacer");
+        assert_eq!(pacer.window_bytes(), 10_000);
+
+        // 1500 ms is in the off window of period 0; the next send is at the
+        // start of the next on window.
+        let next = pacer.schedule(1_500, 100).expect("schedule");
+        assert_eq!(next, 10_000);
+        assert!(next % duty.period_ms() < duty.on_ms);
+        assert_eq!(next % duty.period_ms(), 0);
+    }
+
+    #[test]
+    fn a_fragment_larger_than_the_window_budget_is_refused() {
+        let mut pacer = CourierPacer::new(100, DutyCycle::CONTINUOUS).expect("pacer");
+        assert_eq!(pacer.window_bytes(), 100);
+        assert_eq!(pacer.schedule(0, 100).expect("fits"), 0);
+        assert_eq!(
+            pacer.schedule(0, 101),
+            Err(CourierError::FragmentTooLargeForWindow {
+                bytes: 101,
+                window: 100,
+            })
+        );
+    }
+}

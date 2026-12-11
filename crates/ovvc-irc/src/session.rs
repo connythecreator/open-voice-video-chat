@@ -308,62 +308,23 @@ impl Session {
     }
 
     async fn handle_cap(&mut self, message: &Message, write: &mut SessionWrite) -> Result<()> {
-        let subcommand = message
-            .params
-            .first()
-            .map(|value| value.to_ascii_uppercase())
-            .unwrap_or_default();
-        match subcommand.as_str() {
-            "LS" => {
-                self.cap_negotiating = true;
-                self.cap_version = message
-                    .params
-                    .get(1)
-                    .and_then(|value| value.parse::<u16>().ok())
-                    .unwrap_or(0);
-                let caps = self.supported_caps().join(" ");
-                self.send_line(write, &format!(":{SERVER} CAP * LS :{caps}"))
-                    .await?;
-            }
-            "LIST" => {
-                let mut caps: Vec<String> = self.caps.iter().cloned().collect();
-                caps.sort();
-                self.send_line(write, &format!(":{SERVER} CAP * LIST :{}", caps.join(" ")))
-                    .await?;
-            }
-            "REQ" => {
-                let requested = message.params.get(1).cloned().unwrap_or_default();
-                let wanted: Vec<&str> = requested.split_whitespace().collect();
-                let supported: HashSet<String> = self
-                    .supported_caps()
-                    .into_iter()
-                    .map(|cap| cap.split('=').next().unwrap_or(&cap).to_string())
-                    .collect();
-                if wanted.is_empty() {
-                    self.send_numeric(write, "410", &["REQ"], "Invalid CAP command")
-                        .await?;
-                    return Ok(());
-                }
-                if wanted.iter().all(|cap| supported.contains(*cap)) {
-                    for cap in &wanted {
-                        self.caps.insert((*cap).to_string());
-                    }
-                    self.send_line(write, &format!(":{SERVER} CAP * ACK :{requested}"))
-                        .await?;
-                } else {
-                    self.send_line(write, &format!(":{SERVER} CAP * NAK :{requested}"))
-                        .await?;
-                }
-            }
-            "END" => {
-                self.cap_negotiating = false;
-                self.try_register(write).await?;
-            }
-            "ACK" | "NAK" => {}
-            _ => {
+        let supported = self.supported_caps();
+        match negotiate_cap(
+            &mut self.cap_negotiating,
+            &mut self.cap_version,
+            &mut self.caps,
+            &supported,
+            message,
+        ) {
+            CapOutcome::Line(line) => self.send_line(write, &line).await?,
+            CapOutcome::Invalid(subcommand) => {
                 self.send_numeric(write, "410", &[&subcommand], "Invalid CAP command")
                     .await?;
             }
+            CapOutcome::End => {
+                self.try_register(write).await?;
+            }
+            CapOutcome::Ignore => {}
         }
         Ok(())
     }
@@ -1900,4 +1861,250 @@ fn now_timestamp() -> u64 {
         .unix_timestamp()
         .try_into()
         .unwrap_or(0)
+}
+
+/// What a CAP command should make the session do.
+#[derive(Debug, PartialEq, Eq)]
+enum CapOutcome {
+    /// Write this line verbatim.
+    Line(String),
+    /// Reply `410` for this subcommand.
+    Invalid(String),
+    /// Negotiation is over; try to complete registration.
+    End,
+    /// Nothing to write.
+    Ignore,
+}
+
+/// Apply one CAP command to the negotiation state.
+///
+/// This is deliberately free of I/O so the state machine can be exercised
+/// without a daemon connection; [`Session::handle_cap`] owns the writing.
+fn negotiate_cap(
+    negotiating: &mut bool,
+    version: &mut u16,
+    caps: &mut HashSet<String>,
+    supported: &[String],
+    message: &Message,
+) -> CapOutcome {
+    let subcommand = message
+        .params
+        .first()
+        .map(|value| value.to_ascii_uppercase())
+        .unwrap_or_default();
+    match subcommand.as_str() {
+        "LS" => {
+            *negotiating = true;
+            *version = message
+                .params
+                .get(1)
+                .and_then(|value| value.parse::<u16>().ok())
+                .unwrap_or(0);
+            CapOutcome::Line(format!(":{SERVER} CAP * LS :{}", supported.join(" ")))
+        }
+        "LIST" => {
+            let mut enabled: Vec<String> = caps.iter().cloned().collect();
+            enabled.sort();
+            CapOutcome::Line(format!(":{SERVER} CAP * LIST :{}", enabled.join(" ")))
+        }
+        "REQ" => {
+            let requested = message.params.get(1).cloned().unwrap_or_default();
+            let wanted: Vec<&str> = requested.split_whitespace().collect();
+            let available: HashSet<String> = supported
+                .iter()
+                .map(|cap| cap.split('=').next().unwrap_or(cap.as_str()).to_string())
+                .collect();
+            if wanted.is_empty() {
+                return CapOutcome::Invalid("REQ".to_string());
+            }
+            if wanted.iter().all(|cap| available.contains(*cap)) {
+                for cap in &wanted {
+                    caps.insert((*cap).to_string());
+                }
+                CapOutcome::Line(format!(":{SERVER} CAP * ACK :{requested}"))
+            } else {
+                CapOutcome::Line(format!(":{SERVER} CAP * NAK :{requested}"))
+            }
+        }
+        "END" => {
+            *negotiating = false;
+            CapOutcome::End
+        }
+        "ACK" | "NAK" => CapOutcome::Ignore,
+        other => CapOutcome::Invalid(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cap_message(params: &[&str]) -> Message {
+        let mut message = Message::new("CAP");
+        message.params = params.iter().map(|param| (*param).to_string()).collect();
+        message
+    }
+
+    fn supported() -> Vec<String> {
+        vec![
+            "message-tags".to_string(),
+            "server-time".to_string(),
+            "batch".to_string(),
+            "sasl=PLAIN".to_string(),
+        ]
+    }
+
+    fn state() -> (bool, u16, HashSet<String>) {
+        (false, 0, HashSet::new())
+    }
+
+    #[test]
+    fn cap_ls_302_advertises_the_supported_set() {
+        let (mut negotiating, mut version, mut caps) = state();
+        let outcome = negotiate_cap(
+            &mut negotiating,
+            &mut version,
+            &mut caps,
+            &supported(),
+            &cap_message(&["LS", "302"]),
+        );
+
+        assert_eq!(
+            outcome,
+            CapOutcome::Line(
+                ":ovvc.local CAP * LS :message-tags server-time batch sasl=PLAIN".to_string()
+            )
+        );
+        assert!(negotiating);
+        assert_eq!(version, 302);
+    }
+
+    #[test]
+    fn cap_req_for_advertised_caps_is_acked_and_enabled() {
+        let (mut negotiating, mut version, mut caps) = state();
+        let outcome = negotiate_cap(
+            &mut negotiating,
+            &mut version,
+            &mut caps,
+            &supported(),
+            &cap_message(&["REQ", "message-tags batch"]),
+        );
+
+        assert_eq!(
+            outcome,
+            CapOutcome::Line(":ovvc.local CAP * ACK :message-tags batch".to_string())
+        );
+        assert!(caps.contains("message-tags"));
+        assert!(caps.contains("batch"));
+        assert_eq!(caps.len(), 2);
+    }
+
+    #[test]
+    fn cap_req_matches_a_capability_name_before_its_value() {
+        let (mut negotiating, mut version, mut caps) = state();
+        let outcome = negotiate_cap(
+            &mut negotiating,
+            &mut version,
+            &mut caps,
+            &supported(),
+            &cap_message(&["REQ", "sasl"]),
+        );
+
+        assert_eq!(
+            outcome,
+            CapOutcome::Line(":ovvc.local CAP * ACK :sasl".to_string())
+        );
+        assert!(caps.contains("sasl"));
+    }
+
+    #[test]
+    fn cap_req_for_an_unadvertised_cap_is_naked() {
+        let (mut negotiating, mut version, mut caps) = state();
+        let outcome = negotiate_cap(
+            &mut negotiating,
+            &mut version,
+            &mut caps,
+            &supported(),
+            &cap_message(&["REQ", "message-tags mystery"]),
+        );
+
+        assert_eq!(
+            outcome,
+            CapOutcome::Line(":ovvc.local CAP * NAK :message-tags mystery".to_string())
+        );
+        assert!(caps.is_empty(), "a NAK enables nothing");
+    }
+
+    #[test]
+    fn cap_end_finishes_negotiation() {
+        let mut caps = HashSet::new();
+        let mut negotiating = true;
+        let mut version = 302;
+        let outcome = negotiate_cap(
+            &mut negotiating,
+            &mut version,
+            &mut caps,
+            &supported(),
+            &cap_message(&["END"]),
+        );
+
+        assert_eq!(outcome, CapOutcome::End);
+        assert!(!negotiating);
+    }
+
+    #[test]
+    fn cap_lists_only_what_was_enabled() {
+        let mut caps = HashSet::new();
+        caps.insert("server-time".to_string());
+        caps.insert("batch".to_string());
+        let mut negotiating = false;
+        let mut version = 0;
+        let outcome = negotiate_cap(
+            &mut negotiating,
+            &mut version,
+            &mut caps,
+            &supported(),
+            &cap_message(&["LIST"]),
+        );
+
+        assert_eq!(
+            outcome,
+            CapOutcome::Line(":ovvc.local CAP * LIST :batch server-time".to_string())
+        );
+    }
+
+    #[test]
+    fn cap_refuses_an_empty_req_and_an_unknown_subcommand() {
+        let (mut negotiating, mut version, mut caps) = state();
+        assert_eq!(
+            negotiate_cap(
+                &mut negotiating,
+                &mut version,
+                &mut caps,
+                &supported(),
+                &cap_message(&["REQ"]),
+            ),
+            CapOutcome::Invalid("REQ".to_string())
+        );
+        assert_eq!(
+            negotiate_cap(
+                &mut negotiating,
+                &mut version,
+                &mut caps,
+                &supported(),
+                &cap_message(&["WAT"]),
+            ),
+            CapOutcome::Invalid("WAT".to_string())
+        );
+        assert_eq!(
+            negotiate_cap(
+                &mut negotiating,
+                &mut version,
+                &mut caps,
+                &supported(),
+                &cap_message(&["ACK", "batch"]),
+            ),
+            CapOutcome::Ignore
+        );
+    }
 }
