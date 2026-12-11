@@ -1087,10 +1087,17 @@ impl FuzzHarness {
     fn new(seed: u64) -> Self {
         let mut state = AppState::new();
         state.wizard_done = true;
-        Self::with_state(seed, state)
+        Self::with_state_sized(seed, state, SCREEN)
     }
 
     fn with_state(seed: u64, state: AppState) -> Self {
+        Self::with_state_sized(seed, state, SCREEN)
+    }
+
+    /// A harness at a chosen viewport. The settings list is longer than the
+    /// 760-point default once density and text scale exist, so a test that
+    /// needs a lower row uses a taller screen instead of pretending it fits.
+    fn with_state_sized(seed: u64, state: AppState, screen_size: [f32; 2]) -> Self {
         let fake = Rc::new(RefCell::new(Fake::new(seed)));
         let app = App::with_backend(
             state,
@@ -1098,7 +1105,7 @@ impl FuzzHarness {
                 inner: fake.clone(),
             }),
         );
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(SCREEN[0], SCREEN[1]));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(screen_size[0], screen_size[1]));
         let harness: Harness<'static, App> = Harness::builder()
             .with_size(screen.size())
             .with_context_setup(crate::theme::install)
@@ -2079,7 +2086,13 @@ fn the_window_close_button_drops_a_late_profile_reply() {
 
 #[test]
 fn reconnect_after_an_offline_settings_write_asks_for_settings_once() {
-    let mut run = FuzzHarness::new(47);
+    // Tall enough to reach the notifications rows; the settings list is longer
+    // than the default 760-point viewport once density and text scale exist.
+    let mut run = FuzzHarness::with_state_sized(47, {
+        let mut state = AppState::new();
+        state.wizard_done = true;
+        state
+    }, [1180.0, 1400.0]);
     run.fake.borrow_mut().error_chance = 0;
     run.click_label_or_fail("[T]");
     assert_eq!(run.state().screen, ScreenView::Settings);
