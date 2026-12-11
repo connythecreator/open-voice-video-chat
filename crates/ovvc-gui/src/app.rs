@@ -89,6 +89,11 @@ pub struct App {
     avatar_uploading: bool,
     /// Direct conversations whose unread counts have been asked for once.
     dm_unread_polled: HashSet<GuildId>,
+    /// Commune guilds whose unread counts have been asked for once, so the
+    /// unselected guild tabs can carry their badge.
+    guild_unread_polled: HashSet<GuildId>,
+    /// A setup profile draft waiting until a guild and its self profile exist.
+    pending_profile: Option<(String, String)>,
     /// Last time a `ConnectionState` request was sent while the snapshot and
     /// the daemon disagreed, so the poll cannot run every frame.
     connection_polled_at: Option<Instant>,
@@ -307,6 +312,8 @@ impl App {
             avatar_requested: HashSet::new(),
             avatar_uploading: false,
             dm_unread_polled: HashSet::new(),
+            guild_unread_polled: HashSet::new(),
+            pending_profile: None,
             connection_polled_at: None,
             connect_started_at: None,
             notice_seen: None,
@@ -357,6 +364,8 @@ impl App {
             avatar_requested: HashSet::new(),
             avatar_uploading: false,
             dm_unread_polled: HashSet::new(),
+            guild_unread_polled: HashSet::new(),
+            pending_profile: None,
             connection_polled_at: None,
             connect_started_at: None,
             notice_seen: None,
@@ -804,6 +813,7 @@ impl App {
         self.avatar_requested.clear();
         self.avatar_uploading = false;
         self.dm_unread_polled.clear();
+        self.guild_unread_polled.clear();
         self.loaded_guild = None;
         self.requested_history = None;
         self.requested_control = None;
@@ -909,6 +919,24 @@ impl App {
                 );
             }
         }
+        // Badge the commune tabs that are not selected. Like the DM poll below,
+        // each guild is asked once per connection; the selected guild already
+        // gets its counts from `enter_guild`.
+        let commune_guilds: Vec<GuildId> = self
+            .state
+            .guilds
+            .iter()
+            .map(|guild| guild.id)
+            .filter(|guild_id| !self.state.is_direct_guild(*guild_id))
+            .filter(|guild_id| Some(*guild_id) != self.state.selected_guild)
+            .collect();
+        for guild_id in commune_guilds {
+            if self.guild_unread_polled.insert(guild_id) {
+                self.bridge
+                    .send(Op::UnreadCounts { guild_id }, RequestTag::Unread(guild_id));
+            }
+        }
+
         let dm_guilds: Vec<GuildId> = self
             .state
             .direct_messages
@@ -1058,6 +1086,26 @@ impl App {
                     display_name: name,
                 },
                 RequestTag::SetDisplayName,
+            );
+        }
+        // A setup bio or pronouns draft waits for the guild and the self
+        // profile, so the write preserves the links and avatar already stored.
+        if self.state.self_profile.is_some()
+            && let Some((about, pronouns)) = self.pending_profile.take()
+        {
+            let profile = self.state.self_profile.clone();
+            self.bridge.send(
+                Op::SetProfile {
+                    guild_id,
+                    about,
+                    pronouns,
+                    links: profile
+                        .as_ref()
+                        .map(|profile| profile.links.clone())
+                        .unwrap_or_default(),
+                    avatar: profile.and_then(|profile| profile.avatar),
+                },
+                RequestTag::SetProfile,
             );
         }
         if self.loaded_guild != Some(guild_id) {
@@ -1302,6 +1350,9 @@ impl App {
         // A selection can change twice before this runs (a guild joined and
         // then switched back), so this also drops stale per-guild state.
         self.state.select_guild(guild_id);
+        // Re-poll this commune once it is unselected again, so its badge is
+        // fresh rather than the total from before it was opened.
+        self.guild_unread_polled.remove(&guild_id);
         self.loaded_guild = Some(guild_id);
         self.requested_history = None;
         self.requested_threads = None;
@@ -1512,6 +1563,7 @@ impl App {
                 self.requested_status = false;
                 self.requested_direct_messages = false;
                 self.dm_unread_polled.clear();
+                self.guild_unread_polled.clear();
                 self.state.control = None;
                 self.state.voice.clear_all();
                 self.state.connection = None;
@@ -1747,6 +1799,13 @@ impl App {
                 if !name.is_empty() {
                     self.state.display_name = name.clone();
                     self.pending_display_name = Some(name);
+                }
+                // Step 02 collects a bio and pronouns; publish them once the
+                // first commune and the self profile exist.
+                let about = self.state.wizard_bio.trim().to_string();
+                let pronouns = self.state.wizard_pronouns.trim().to_string();
+                if !about.is_empty() || !pronouns.is_empty() {
+                    self.pending_profile = Some((about, pronouns));
                 }
                 match self.state.wizard_commune {
                     WizardCommune::Create => {

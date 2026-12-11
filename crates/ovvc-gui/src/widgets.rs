@@ -7,6 +7,7 @@ use egui::{
     Align2, Color32, FontFamily, FontId, Response, RichText, Sense, Stroke, StrokeKind, Ui, vec2,
 };
 
+use crate::metrics as m;
 use crate::theme::Palette;
 
 /// Draw a 1px square keyboard focus ring around `response`.
@@ -31,17 +32,20 @@ pub fn field_frame(t: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(t.input)
         .stroke(Stroke::new(1.0, t.border))
-        .inner_margin(egui::Margin::symmetric(6, 3))
+        .inner_margin(egui::Margin::symmetric(m::FIELD_PAD_X, m::FIELD_PAD_Y))
 }
 
 /// The reverse-video action used for the main button on a form.
 pub fn primary_button(ui: &mut Ui, label: &str, t: &Palette) -> Response {
-    ui.add(egui::Button::new(RichText::new(label).size(12.0).color(t.select_fg)).fill(t.select_bg))
+    ui.add(
+        egui::Button::new(RichText::new(label).size(m::TYPE_LABEL).color(t.select_fg))
+            .fill(t.select_bg),
+    )
 }
 
 /// A one-character divider used between status-bar fields.
 pub fn separator(ui: &mut Ui, t: &Palette) {
-    ui.label(RichText::new("|").size(11.0).color(t.border));
+    ui.label(RichText::new("|").size(m::TYPE_SMALL).color(t.border));
 }
 
 /// A hairline rule below a list row.
@@ -65,7 +69,7 @@ pub fn rule(ui: &mut Ui, t: &Palette) {
 /// pressing reverses to the selection colours like the rest of the terminal.
 pub fn bracket_button(ui: &mut Ui, label: &str, t: &Palette) -> Response {
     let text = format!("[ {label} ]");
-    let font = FontId::monospace(10.0);
+    let font = FontId::monospace(m::TYPE_SMALL);
     let galley = ui
         .painter()
         .layout_no_wrap(text.clone(), font, Color32::PLACEHOLDER);
@@ -136,7 +140,7 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tooltip_text: &str, t: &Palette) -> 
             rect.center(),
             Align2::CENTER_CENTER,
             format!("[{icon}]"),
-            FontId::monospace(10.0),
+            FontId::monospace(m::TYPE_SMALL),
             foreground,
         );
     }
@@ -156,7 +160,7 @@ pub fn icon_text_button(
     t: &Palette,
 ) -> Response {
     let text = format!("[{icon}] {label}");
-    let font = FontId::monospace(10.0);
+    let font = FontId::monospace(m::TYPE_SMALL);
     let galley = ui
         .painter()
         .layout_no_wrap(text.clone(), font, Color32::PLACEHOLDER);
@@ -189,7 +193,7 @@ pub fn icon_text_button(
     tooltip(response, tooltip_text, t)
 }
 
-/// Attach a 10px terminal tooltip to a response after the theme's delay.
+/// Attach an 11px terminal tooltip to a response after the theme's delay.
 pub fn tooltip(response: Response, text: &str, t: &Palette) -> Response {
     let text = text.to_string();
     response.on_hover_ui(move |ui| {
@@ -198,7 +202,7 @@ pub fn tooltip(response: Response, text: &str, t: &Palette) -> Response {
             .stroke(Stroke::new(1.0, t.border))
             .inner_margin(egui::Margin::symmetric(6, 3))
             .show(ui, |ui| {
-                ui.label(RichText::new(&text).size(10.0).color(t.text));
+                ui.label(RichText::new(&text).size(m::TYPE_SMALL).color(t.text));
             });
     })
 }
@@ -228,7 +232,7 @@ impl Tone {
 
 /// A 28px high bordered action, tinted by `tone`.
 pub fn bordered_button(ui: &mut Ui, label: &str, t: &Palette, tone: Tone) -> Response {
-    let font = FontId::monospace(11.0);
+    let font = FontId::monospace(m::TYPE_SMALL);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
@@ -323,7 +327,7 @@ pub fn log_row(
     const TIME_WIDTH: f32 = 48.0;
     const TAG_WIDTH: f32 = 56.0;
 
-    let font = FontId::monospace(9.0);
+    let font = FontId::monospace(m::TYPE_MICRO);
     let row_height = ui
         .painter()
         .layout_no_wrap("X".to_string(), font.clone(), Color32::PLACEHOLDER)
@@ -393,11 +397,14 @@ pub fn stage_row(
         let painter = ui.painter();
         let label_galley = painter.layout_no_wrap(
             format!("{marker} {label}"),
-            FontId::monospace(11.0),
+            FontId::monospace(m::TYPE_SMALL),
             label_color,
         );
-        let status_galley =
-            painter.layout_no_wrap(status.to_string(), FontId::monospace(10.0), status_color);
+        let status_galley = painter.layout_no_wrap(
+            status.to_string(),
+            FontId::monospace(m::TYPE_MICRO),
+            status_color,
+        );
         let label_pos = egui::pos2(rect.min.x, rect.center().y - label_galley.size().y / 2.0);
         let status_pos = egui::pos2(
             rect.max.x - status_galley.size().x,
@@ -421,7 +428,7 @@ pub fn window_strip(ui: &mut Ui, brand: &str, right: &str, t: &Palette) -> Respo
         let painter = ui.painter();
         painter.rect_filled(rect, egui::CornerRadius::ZERO, t.panel);
 
-        let brand_font = FontId::new(12.0, FontFamily::Monospace);
+        let brand_font = FontId::new(m::TYPE_LABEL, FontFamily::Monospace);
         let brand_galley = painter.layout_no_wrap(brand.to_string(), brand_font, t.bright);
         let brand_y = rect.center().y - brand_galley.size().y / 2.0;
         // egui 0.37 has no font weight (epaint's `FontId` notes weight as a
@@ -439,7 +446,7 @@ pub fn window_strip(ui: &mut Ui, brand: &str, right: &str, t: &Palette) -> Respo
         );
 
         let right_galley =
-            painter.layout_no_wrap(right.to_string(), FontId::monospace(10.0), t.muted);
+            painter.layout_no_wrap(right.to_string(), FontId::monospace(m::TYPE_MICRO), t.muted);
         painter.galley(
             egui::pos2(
                 rect.max.x - right_galley.size().x - 8.0,
