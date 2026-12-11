@@ -533,6 +533,10 @@ pub struct Store {
     /// tests read it.
     #[cfg(test)]
     import_commits: AtomicUsize,
+    /// Whole-log derived-index backfills. Only the store tests read it; a
+    /// healthy open after creation/import reports zero.
+    #[cfg(test)]
+    derived_backfills: AtomicUsize,
     /// Log fsyncs issued by the import path. Only the batching tests read it.
     #[cfg(test)]
     syncs: AtomicUsize,
@@ -564,6 +568,8 @@ impl Store {
             recoveries: AtomicUsize::new(0),
             #[cfg(test)]
             import_commits: AtomicUsize::new(0),
+            #[cfg(test)]
+            derived_backfills: AtomicUsize::new(0),
             #[cfg(test)]
             syncs: AtomicUsize::new(0),
             #[cfg(test)]
@@ -650,6 +656,10 @@ impl Store {
         let general = self
             .get_channel_inner(guild_id, channel_id)?
             .ok_or_else(|| CoreError::NotFound(format!("channel {channel_id}")))?;
+
+        // The derived rows for these events were written as they were
+        // appended, so this guild never needs the one-time backfill scan.
+        write_derived_marker(self.guild_db(guild_id)?.as_ref(), guild_id)?;
 
         debug_assert_eq!(guild.created_at, guild_event.body.timestamp);
         debug_assert_eq!(general.created_at, channel_event.body.timestamp);
@@ -1320,6 +1330,12 @@ impl Store {
         let guild_txn = guild_db.begin_write()?;
         for (location, event) in &batch.events {
             insert_guild_event_indexes(&guild_txn, event.id()?, *location, event, true)?;
+        }
+        // The batch wrote every derived row it needed, so a later open must not
+        // rescan the whole log to rebuild them.
+        {
+            let mut marker = guild_txn.open_table(DERIVED_INDEX)?;
+            marker.insert(guild_id.as_bytes().as_slice(), DERIVED_INDEX_VERSION)?;
         }
 
         #[cfg(test)]
@@ -4193,6 +4209,8 @@ impl Store {
             }
         }
 
+        #[cfg(test)]
+        self.derived_backfills.fetch_add(1, Ordering::SeqCst);
         let db = self.guild_db(guild_id)?;
         {
             let txn = db.begin_write()?;
@@ -6463,6 +6481,19 @@ mod tests {
         // The batch was fsynced and dropped; the in-memory batch is gone, so
         // closing the store (which settles only an open batch) behaves like a
         // killed process that never got its destructor.
+        // The marker must exist before the reopen, or the test would be
+        // measuring the wrong thing.
+        {
+            let db = store.guild_db(guild).unwrap();
+            let txn = db.begin_read().unwrap();
+            let marker = txn
+                .open_table(DERIVED_INDEX)
+                .unwrap()
+                .get(guild.as_bytes().as_slice())
+                .unwrap()
+                .is_some();
+            assert!(marker, "creation did not write the derived-index marker");
+        }
         drop(store);
 
         let reopened = Store::open(dir.path()).unwrap();
@@ -6841,5 +6872,60 @@ mod tests {
             .unwrap();
         assert_eq!(next.body.seq, first.body.seq + 1);
         assert_eq!(next.body.prev, Some(first.id().unwrap()));
+    }
+
+    /// A guild created or imported by this build carries its derived-index
+    /// marker, so opening it again must not rescan the whole log. This was a
+    /// real regression: the marker was only written by a replay, so every
+    /// daemon start rebuilt profiles, activity and DM rows from the log.
+    #[test]
+    fn reopening_a_created_guild_does_not_backfill_the_derived_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(210);
+        let created = store.create_guild("no backfill", &founder).unwrap();
+        let guild = created.guild.id;
+        let channel = created.general.id;
+        for index in 0..5 {
+            store
+                .post_message(guild, channel, &format!("message {index}"), &founder)
+                .unwrap();
+        }
+        // The marker must exist before the reopen, or the test would be
+        // measuring the wrong thing.
+        {
+            let db = store.guild_db(guild).unwrap();
+            let txn = db.begin_read().unwrap();
+            let marker = txn
+                .open_table(DERIVED_INDEX)
+                .unwrap()
+                .get(guild.as_bytes().as_slice())
+                .unwrap()
+                .is_some();
+            assert!(marker, "creation did not write the derived-index marker");
+        }
+        drop(store);
+
+        let reopened = Store::open(dir.path()).unwrap();
+        {
+            let db = reopened.guild_db(guild).unwrap();
+            let txn = db.begin_read().unwrap();
+            let marker = txn
+                .open_table(DERIVED_INDEX)
+                .unwrap()
+                .get(guild.as_bytes().as_slice())
+                .unwrap()
+                .is_some();
+            assert!(marker, "the reopen lost the derived-index marker");
+        }
+        assert_eq!(
+            reopened.derived_backfills.load(Ordering::SeqCst),
+            0,
+            "reopening a created guild rescanned the log for derived indexes"
+        );
+        assert!(
+            reopened.history(guild, channel, 10).unwrap().len() >= 5,
+            "the reopen lost history"
+        );
     }
 }
