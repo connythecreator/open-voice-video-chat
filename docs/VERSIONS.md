@@ -11,9 +11,13 @@ mismatch fails the check. The gate runs it before tagging.
 
 ## Rules
 
-- **Pinned at v1.0.0.** The values in the block are the v1.0.0 values. A release
-  never renumbers a protocol to match its own version; it records the current
-  numbers and moves them only when the contract changes.
+- **Pinned at v1.0.0, release-aligned (decided 2026-12-11).** The **public**
+  protocol strings are set by the release: at v1.0.0 the guild protocol becomes
+  `/ovvc/1.0.0` and the invite generation is "v1" at product v1.0.0. Numeric
+  counters (IPC counter, shard format, event version) keep their own sequence
+  and are documented beside the release-aligned strings. This replaces the
+  earlier "never renumber to match the release" rule, which was an invention of
+  the first draft.
 - **Increment by change, not by release.** A release that changes no wire,
   format or compatibility contract leaves every number alone, however large the
   version bump.
