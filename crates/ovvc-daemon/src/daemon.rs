@@ -5220,6 +5220,12 @@ impl Daemon {
             Op::ModerationState { guild_id } => Ok(Reply::ModerationState(
                 self.client.moderation_state(guild_id).map_err(to_ipc)?,
             )),
+            Op::EmojiWrite { guild_id, write } => Ok(Reply::Event(
+                self.client.emoji_write(guild_id, write).map_err(to_ipc)?,
+            )),
+            Op::EmojiList { guild_id } => Ok(Reply::Emojis(
+                self.client.list_emojis(guild_id).map_err(to_ipc)?,
+            )),
             Op::History {
                 guild_id,
                 channel_id,

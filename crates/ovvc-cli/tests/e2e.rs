@@ -1584,6 +1584,125 @@ fn attachments_round_trip_through_the_cli() {
 }
 
 #[test]
+fn emoji_lifecycle_through_the_cli() {
+    let _guard = serial();
+    let machine = Machine::new("e2e-emoji", IP_A);
+    machine.create_guild("Expressions");
+
+    // A tiny real PNG-shaped file is enough: the blob layer hashes the bytes
+    // and never parses the image.
+    let png = b"\x89PNG\r\n\x1a\nemoji-e2e".to_vec();
+    let image = machine.path().join("party.png");
+    std::fs::write(&image, &png).expect("write the emoji image");
+    let image_arg = image.display().to_string();
+    let expected = ovvc_client::hash_bytes(&png);
+
+    let add = machine.ok(&[
+        "emoji",
+        "add",
+        "Expressions",
+        "party",
+        "--image",
+        image_arg.as_str(),
+        "--animated",
+    ]);
+    assert!(
+        add.stdout.contains("added emoji party"),
+        "add did not report the emoji:\n{}",
+        add.describe()
+    );
+
+    // `emoji list` resolves the name, kind, animation flag and the blob hash
+    // the signed event references.
+    let list = machine.ok(&["emoji", "list", "Expressions"]);
+    assert!(list.stdout.contains("party"), "{}", list.describe());
+    assert!(list.stdout.contains("emoji"), "{}", list.describe());
+    assert!(list.stdout.contains("animated"), "{}", list.describe());
+    assert!(
+        list.stdout.contains(&expected.to_hex()),
+        "list did not reference the uploaded blob:\n{}",
+        list.describe()
+    );
+
+    // A duplicate name is refused with a stable error.
+    let duplicate = machine.run(&[
+        "emoji",
+        "add",
+        "Expressions",
+        "party",
+        "--image",
+        image_arg.as_str(),
+    ]);
+    assert!(
+        !duplicate.status.success(),
+        "a duplicate emoji name must fail:\n{}",
+        duplicate.describe()
+    );
+    assert!(
+        duplicate.stderr.contains("emoji name already in use"),
+        "{}",
+        duplicate.describe()
+    );
+
+    // A name outside the lowercase rule is refused.
+    let bad = machine.run(&[
+        "emoji",
+        "add",
+        "Expressions",
+        "Party",
+        "--image",
+        image_arg.as_str(),
+    ]);
+    assert!(!bad.status.success(), "{}", bad.describe());
+    assert!(bad.stderr.contains("emoji name"), "{}", bad.describe());
+
+    // A missing image is refused before anything is signed.
+    let missing = machine.run(&[
+        "emoji",
+        "add",
+        "Expressions",
+        "ghost",
+        "--image",
+        "/nonexistent/ovvc-emoji.png",
+    ]);
+    assert!(!missing.status.success(), "{}", missing.describe());
+    assert!(
+        missing.stderr.contains("image file not found"),
+        "{}",
+        missing.describe()
+    );
+
+    // A sticker shares the same table but reports its kind.
+    machine.ok(&[
+        "emoji",
+        "add",
+        "Expressions",
+        "wave",
+        "--image",
+        image_arg.as_str(),
+        "--sticker",
+    ]);
+    let list = machine.ok(&["emoji", "list", "Expressions"]);
+    assert!(list.stdout.contains("wave"), "{}", list.describe());
+    assert!(list.stdout.contains("sticker"), "{}", list.describe());
+
+    // Remove the emoji; the tombstone removes it from the list.
+    machine.ok(&["emoji", "remove", "Expressions", "party"]);
+    let list = machine.ok(&["emoji", "list", "Expressions"]);
+    assert!(!list.stdout.contains("party"), "{}", list.describe());
+    assert!(list.stdout.contains("wave"), "{}", list.describe());
+
+    // Removing it again is a stable not-found.
+    let again = machine.run(&["emoji", "remove", "Expressions", "party"]);
+    assert!(!again.status.success(), "{}", again.describe());
+    assert!(
+        again.stderr.contains("emoji not found"),
+        "{}",
+        again.describe()
+    );
+}
+
+#[test]
 fn presence_sets_holds_and_clears_the_status() {
     let _guard = serial();
     let machine = Machine::new("e2e-presence", IP_A);

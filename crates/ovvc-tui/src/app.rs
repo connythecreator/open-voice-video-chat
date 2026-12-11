@@ -3124,7 +3124,9 @@ impl App {
                     | EventKind::ChannelOverrideCleared { .. }
                     | EventKind::MemberTimedOut { .. }
                     | EventKind::MessagePurged { .. }
-                    | EventKind::OwnershipTransferred { .. } => {}
+                    | EventKind::OwnershipTransferred { .. }
+                    | EventKind::CustomEmojiCreated { .. }
+                    | EventKind::CustomEmojiDeleted { .. } => {}
                     // An event kind from a newer peer. It is stored in the log,
                     // but this binary has nothing to render or apply for it.
                     EventKind::Unknown { .. } => {}

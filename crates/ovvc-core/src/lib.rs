@@ -1,6 +1,7 @@
 pub mod attachment;
 pub mod coalesce;
 pub mod diagnostic;
+pub mod emoji;
 pub mod error;
 pub mod identity;
 pub mod invite;
@@ -22,6 +23,11 @@ pub use attachment::{
 };
 pub use coalesce::{CoalesceAction, Coalescer, DEFAULT_COALESCE_MS};
 pub use diagnostic::{Diagnostic, ErrorClass};
+pub use emoji::{
+    CustomEmoji, EMOJI_NAME_TAKEN, EMOJI_NOT_FOUND, EmojiWrite, MAX_EMOJI_NAME_LEN,
+    MIN_EMOJI_NAME_LEN, RESERVED_EMOJI_NAMES, is_reserved_emoji_name, is_valid_emoji_name,
+    validate_emoji_name,
+};
 pub use error::{CoreError, Result};
 pub use identity::Identity;
 pub use invite::{INVITE_ID_BYTES, INVITE_VERSION, Invite, InviteBody, InviteId};
@@ -32,12 +38,12 @@ pub use media::{
 pub use mentions::{has_mention_syntax, parse_mentions};
 pub use model::{
     AdmissionProof, AdmissionRecord, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
-    ChannelView, DirectConversation, EVENT_VERSION, EventBody, EventId, EventKind, GuildId,
-    GuildMeta, LEGACY_SIGNATURE_BYTES, MAX_EMOJI_BYTES, MAX_EVENT_SIGNATURE_BYTES, MAX_MENTIONS,
-    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
-    MEMBER_JOINED_V2_KIND_TAG, MemberInfo, MemberProfile, PrevConflict, ROSTER_ADOPTED_KIND_TAG,
-    RoleId, RosterAdoption, SearchHit, SignedEvent, ThreadView, decode_canonical, direct_guild_id,
-    now_unix, supported_event_version,
+    ChannelView, DirectConversation, EVENT_VERSION, EmojiKind, EventBody, EventId, EventKind,
+    GuildId, GuildMeta, LEGACY_SIGNATURE_BYTES, MAX_EMOJI_BYTES, MAX_EVENT_SIGNATURE_BYTES,
+    MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    MAX_PROFILE_PRONOUNS_BYTES, MEMBER_JOINED_V2_KIND_TAG, MemberInfo, MemberProfile, PrevConflict,
+    ROSTER_ADOPTED_KIND_TAG, RoleId, RosterAdoption, SearchHit, SignedEvent, ThreadView,
+    decode_canonical, direct_guild_id, now_unix, supported_event_version,
 };
 pub use policy::{
     CallScope, ClientPolicyFloor, Discovery, GuildPolicy, GuildTopology, HardwareKeys, HubMode,

@@ -85,7 +85,10 @@ use crate::transport::Endpoint;
 /// Version 11.7 appends `Op::SetLowBandwidth`, which toggles the local
 /// low-bandwidth transport/media profile, behind the daemon-only
 /// `low-bandwidth` capability. No existing discriminant moves.
-pub const IPC_PROTOCOL: &str = "11.7";
+/// Version 11.8 appends `Op::EmojiWrite` and `Op::EmojiList` and the
+/// `Reply::Emojis` payload for custom guild emoji and stickers, behind the
+/// daemon-only `emoji` capability. No existing discriminant moves.
+pub const IPC_PROTOCOL: &str = "11.8";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -205,7 +208,12 @@ pub const IPC_PROTOCOL: &str = "11.7";
 ///    media profile and answers `Reply::Unit`. It is appended after
 ///    `ModerationState` behind the daemon-only `low-bandwidth` capability, so
 ///    no existing discriminant moves and an older daemon never sees it.
-pub const IPC_VERSION: u16 = 34;
+/// 35: protocol 11.8. `Op::EmojiWrite` creates or deletes a custom emoji or
+///    sticker and answers `Reply::Event`; `Op::EmojiList` answers
+///    `Reply::Emojis`. Both are appended after `SetLowBandwidth` behind the
+///    daemon-only `emoji` capability, so no existing discriminant moves and an
+///    older daemon never sees them.
+pub const IPC_VERSION: u16 = 35;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -317,6 +325,12 @@ pub const CAP_MODERATION: &str = "moderation";
 /// frontend checks it before sending the toggle; the CLI's `--low-bandwidth`
 /// flag uses it when a daemon is already running.
 pub const CAP_LOW_BANDWIDTH: &str = "low-bandwidth";
+/// The daemon accepts custom-emoji writes and can list a guild's expressions.
+///
+/// Advertised by the daemon only. A frontend checks it before sending
+/// [`Op::EmojiWrite`] or [`Op::EmojiList`], so an older daemon is never asked
+/// for an op it cannot decode.
+pub const CAP_EMOJI: &str = "emoji";
 
 /// Everything this build's daemon can serve.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -342,6 +356,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_ROLE_WRITE,
     CAP_MODERATION,
     CAP_LOW_BANDWIDTH,
+    CAP_EMOJI,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -626,6 +641,7 @@ pub struct ChannelTreeDto {
 }
 
 pub use ovvc_core::RoleWrite;
+pub use ovvc_core::{CustomEmoji, EmojiWrite};
 pub use ovvc_core::{Diagnostic, ErrorClass, NotificationSettings, QuietHours};
 pub use ovvc_core::{ModerationAction, ModerationState};
 
@@ -1090,6 +1106,26 @@ pub enum Op {
     SetLowBandwidth {
         enabled: bool,
     },
+    /// One durable custom-emoji write: create an emoji or sticker, or delete
+    /// one by name.
+    ///
+    /// The daemon signs as its local identity and appends the event through
+    /// the ordinary local gate, so the same `MANAGE_EXPRESSIONS` rule applies
+    /// as for an imported event. A refused write returns the classed error and
+    /// writes nothing; a successful write answers [`Reply::Event`]. Appended
+    /// after [`Op::SetLowBandwidth`] so no earlier discriminant moves; gated by
+    /// [`CAP_EMOJI`].
+    EmojiWrite {
+        guild_id: GuildId,
+        write: EmojiWrite,
+    },
+    /// Every live custom emoji and sticker in one guild, in name order.
+    ///
+    /// Answers [`Reply::Emojis`]. Appended after [`Op::EmojiWrite`] and gated
+    /// by [`CAP_EMOJI`].
+    EmojiList {
+        guild_id: GuildId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1173,6 +1209,9 @@ pub enum Reply {
     /// [`Op::ModerationState`]. Appended after [`Reply::Threads`]; an older
     /// daemon never sends it.
     ModerationState(ModerationState),
+    /// Every live custom emoji and sticker, from [`Op::EmojiList`]. Appended
+    /// after [`Reply::ModerationState`]; an older daemon never sends it.
+    Emojis(Vec<CustomEmoji>),
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -1956,8 +1995,8 @@ mod tests {
 
     #[test]
     fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.7");
-        assert_eq!(IPC_VERSION, 34);
+        assert_eq!(IPC_PROTOCOL, "11.8");
+        assert_eq!(IPC_VERSION, 35);
     }
 
     #[test]
@@ -2151,6 +2190,52 @@ mod tests {
             }),
         });
         assert_eq!(roundtrip(&active), active);
+    }
+
+    #[test]
+    fn every_emoji_write_variant_and_reply_roundtrips() {
+        let guild_id = GuildId([31u8; 32]);
+        let image = AttachmentId([32u8; 32]);
+
+        let writes = [
+            EmojiWrite::Create {
+                name: "party".to_string(),
+                image,
+                animated: true,
+                kind: ovvc_core::EmojiKind::Sticker,
+            },
+            EmojiWrite::Delete {
+                name: "party".to_string(),
+            },
+        ];
+        for write in writes {
+            let request = Op::EmojiWrite {
+                guild_id,
+                write: write.clone(),
+            };
+            assert_eq!(roundtrip(&request), request);
+        }
+
+        let list = Op::EmojiList { guild_id };
+        assert_eq!(roundtrip(&list), list);
+
+        let emoji = CustomEmoji {
+            guild_id,
+            name: "party".to_string(),
+            image,
+            animated: false,
+            kind: ovvc_core::EmojiKind::Emoji,
+            lamport: 7,
+            event_id: EventId([33u8; 32]),
+        };
+        let reply = Reply::Emojis(vec![emoji]);
+        assert_eq!(roundtrip(&reply), reply);
+    }
+
+    #[test]
+    fn the_emoji_capability_is_advertised_by_the_daemon_only() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_EMOJI));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_EMOJI));
     }
 
     #[test]

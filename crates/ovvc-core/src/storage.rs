@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::attachment::{Attachment, AttachmentId};
+use crate::emoji::{CustomEmoji, EmojiWrite};
 use crate::error::{CoreError, Result};
 use crate::identity::Identity;
 use crate::model::{
@@ -729,6 +730,41 @@ pub trait Storage: Send {
         Err(CoreError::InvalidInput(
             "this storage backend does not support role writes".to_string(),
         ))
+    }
+
+    /// Apply one custom-emoji write as the local identity and return the
+    /// signed event.
+    ///
+    /// The backend validates the name, refuses a live duplicate, and appends
+    /// the event through its ordinary local write path, so the same
+    /// `MANAGE_EXPRESSIONS` authorization gate applies as for an imported
+    /// event. The image must already be in the blob store (the caller uploads
+    /// it first); the blob itself is content-addressed and checked there.
+    fn append_emoji_write(
+        &mut self,
+        guild_id: GuildId,
+        write: EmojiWrite,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        let _ = (guild_id, write, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support emoji writes".to_string(),
+        ))
+    }
+
+    /// Every live custom emoji and sticker in one guild, in name order.
+    ///
+    /// A backend that does not model emoji returns an empty list rather than
+    /// failing, because an empty picker is a valid answer.
+    fn list_emojis(&self, guild_id: GuildId) -> Result<Vec<CustomEmoji>> {
+        let _ = guild_id;
+        Ok(Vec::new())
+    }
+
+    /// One live custom emoji by name, as message rendering will look it up.
+    fn get_emoji(&self, guild_id: GuildId, name: &str) -> Result<Option<CustomEmoji>> {
+        let _ = (guild_id, name);
+        Ok(None)
     }
 
     /// Apply one moderation action as the local identity and return the signed

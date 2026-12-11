@@ -63,9 +63,9 @@ use ovvc_net::node::{MAX_MEDIA_TARGETS, NodeConfig, NodeEvent, NodeHandle};
 pub use ovvc_core::error::CoreError;
 pub use ovvc_core::{
     AdmissionProof, Attachment, AttachmentId, AuthorId, BLOB_CHUNK_BYTES, CategoryMeta, ChannelId,
-    ChannelKind, ChannelMeta, ChannelView, DirectConversation, EventBody, EventId, EventKind,
-    EventPage, EventSignaturePolicy, GuildId, GuildMeta, Identity, Invite, InviteBody,
-    LowBandwidthTransport, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MIME_BYTES,
+    ChannelKind, ChannelMeta, ChannelView, CustomEmoji, DirectConversation, EmojiWrite, EventBody,
+    EventId, EventKind, EventPage, EventSignaturePolicy, GuildId, GuildMeta, Identity, Invite,
+    InviteBody, LowBandwidthTransport, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MIME_BYTES,
     MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOJI_BYTES, MAX_MENTIONS,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
     MemberInfo, MemberProfile, ModerationAction, ModerationState, NotificationSettings, QuietHours,
@@ -1152,6 +1152,31 @@ impl Client {
             .append_role_write(guild_id, write, &self.runtime.identity)?;
         self.publish(guild_id, event.clone());
         Ok(if clears { None } else { Some(event) })
+    }
+
+    /// Apply one custom-emoji write and broadcast the signed event.
+    ///
+    /// The store validates the name, refuses a live duplicate, and appends the
+    /// event through the ordinary local gate, so the same
+    /// `MANAGE_EXPRESSIONS` authorization rule an imported event meets applies
+    /// here. The image must already be in the blob store: the CLI and every
+    /// frontend call [`Self::put_blob`] first, which checks the hash and size.
+    pub fn emoji_write(&self, guild_id: GuildId, write: EmojiWrite) -> Result<SignedEvent> {
+        let event = self
+            .store()
+            .append_emoji_write(guild_id, write, &self.runtime.identity)?;
+        self.publish(guild_id, event.clone());
+        Ok(event)
+    }
+
+    /// Every live custom emoji and sticker in one guild, in name order.
+    pub fn list_emojis(&self, guild_id: GuildId) -> Result<Vec<CustomEmoji>> {
+        Ok(self.store().list_emojis(guild_id)?)
+    }
+
+    /// One live custom emoji by name, the lookup message rendering uses.
+    pub fn get_emoji(&self, guild_id: GuildId, name: &str) -> Result<Option<CustomEmoji>> {
+        Ok(self.store().get_emoji(guild_id, name)?)
     }
 
     /// Apply one durable moderation action and broadcast the signed event.
