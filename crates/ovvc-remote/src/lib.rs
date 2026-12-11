@@ -28,7 +28,8 @@ use ovvc_core::{
     MemberInfo, MemberProfile, QuietHours, SignedEvent, SyncCursor,
 };
 use ovvc_ipc::{
-    CAP_AUDIO_DEVICES, CAP_CAPABILITIES, DaemonCapabilities, DaemonClient, DaemonEvent,
+    CAP_AUDIO_DEVICES, CAP_CAPABILITIES, CAP_CHANNEL_EVENTS_AFTER, CAP_EVENTS_AFTER,
+    CAP_PERMISSIONS, CAP_READ_CURSOR, DaemonCapabilities, DaemonClient, DaemonEvent,
     DaemonStatusDto, Endpoint, ErrorKind, IPC_PROTOCOL, NotificationReason, NotificationSettings,
     Op, PolicyView, Reply, VoiceAudioStats, endpoint_ready, protocol_major,
 };
@@ -1270,6 +1271,97 @@ impl RemoteClient {
     ) -> ClientResult<Option<SignedEvent>> {
         match self.call(Op::GetEvent { guild_id, event_id })? {
             Reply::OptionalEvent(event) => Ok(event),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Walk a guild's whole log forwards from `cursor`, oldest first.
+    ///
+    /// `None` starts at the beginning. The handshake decides this, so a daemon
+    /// that predates the forward pages is never sent an op it cannot decode.
+    pub fn events_after(
+        &self,
+        guild_id: GuildId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    ) -> ClientResult<EventPage> {
+        if !self.supports(CAP_EVENTS_AFTER) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the events-after capability"
+            )));
+        }
+        match self.call(Op::EventsAfter {
+            guild_id,
+            cursor,
+            limit,
+        })? {
+            Reply::HistoryPage(page) => Ok(page),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Walk one channel's log forwards from `cursor`, oldest first.
+    pub fn channel_events_after(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    ) -> ClientResult<EventPage> {
+        if !self.supports(CAP_CHANNEL_EVENTS_AFTER) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the channel-events-after capability"
+            )));
+        }
+        match self.call(Op::ChannelEventsAfter {
+            guild_id,
+            channel_id,
+            cursor,
+            limit,
+        })? {
+            Reply::HistoryPage(page) => Ok(page),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The stored read watermark for this client's author in one channel.
+    ///
+    /// It is [`SyncCursor::start`] when nothing was marked. Only the local
+    /// author is read; the op carries no author id.
+    pub fn read_cursor(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> ClientResult<SyncCursor> {
+        if !self.supports(CAP_READ_CURSOR) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the read-cursor capability"
+            )));
+        }
+        match self.call(Op::ReadCursor {
+            guild_id,
+            channel_id,
+        })? {
+            Reply::ReadCursor { cursor } => Ok(cursor),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The effective permission bits the local author holds in one channel.
+    ///
+    /// The founder and an administrator answer `u64::MAX`. A daemon that
+    /// predates the roles read model refuses before any request is sent.
+    pub fn permissions(&self, guild_id: GuildId, channel_id: ChannelId) -> ClientResult<u64> {
+        if !self.supports(CAP_PERMISSIONS) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the permissions capability"
+            )));
+        }
+        match self.call(Op::Permissions {
+            guild_id,
+            channel_id,
+        })? {
+            Reply::Permissions { bits } => Ok(bits),
             other => Err(unexpected(other)),
         }
     }

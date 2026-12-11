@@ -26,6 +26,20 @@ impl Cursor {
     pub(crate) fn to_sync(&self) -> SyncCursor {
         self.0
     }
+
+    /// The Lamport component of the position.
+    ///
+    /// The cursor is still meant to be round-tripped rather than constructed;
+    /// this and [`Self::event_id`] are for diagnostics and for matching a
+    /// watermark against an event a caller already holds.
+    pub fn lamport(&self) -> u64 {
+        self.0.lamport
+    }
+
+    /// The event id that breaks a Lamport tie, when the cursor names one.
+    pub fn event_id(&self) -> Option<EventId> {
+        self.0.event_id
+    }
 }
 
 /// One durable event together with the position it occupies.
@@ -113,6 +127,27 @@ impl Page<Event> {
             cursor: None,
         }
     }
+
+    /// Build a forward page from events in any order.
+    ///
+    /// The items are ordered oldest first, the direction a transcript appends
+    /// in, and `cursor` names the newest event so passing it back continues
+    /// strictly forward.
+    pub(crate) fn from_forward_events(events: Vec<Event>, more: bool) -> Self {
+        let mut events = events;
+        sort_oldest_first(&mut events, |event| event.cursor.to_sync());
+        let cursor = events.last().map(|event| event.cursor.clone());
+        Self {
+            items: events,
+            more,
+            cursor,
+        }
+    }
+}
+
+/// Sort `items` in ascending `(lamport, event_id)` order.
+pub(crate) fn sort_oldest_first<T>(items: &mut [T], cursor: impl Fn(&T) -> SyncCursor) {
+    items.sort_by_key(|item| cursor_key(cursor(item)));
 }
 
 /// Sort `items` in descending `(lamport, event_id)` order.

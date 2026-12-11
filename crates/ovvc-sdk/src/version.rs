@@ -45,7 +45,7 @@ impl Capabilities {
     pub const MEMBERS: u64 = 1 << 2;
     /// Backwards history pages.
     pub const HISTORY_BACK: u64 = 1 << 3;
-    /// Forward history pages. Needs a wire op that does not exist yet.
+    /// Forward history pages, guild-wide and per channel.
     pub const HISTORY_FORWARD: u64 = 1 << 4;
     /// Backlog, live and resync in one subscription.
     pub const STREAM: u64 = 1 << 5;
@@ -73,12 +73,14 @@ impl Capabilities {
     pub const DM: u64 = 1 << 16;
     /// The guild policy read model.
     pub const POLICY_READ: u64 = 1 << 17;
-    /// The permission read model. Post-roles.
+    /// The permission read model.
     pub const PERMISSIONS: u64 = 1 << 18;
     /// Plugin management. Post-plugin-host.
     pub const PLUGINS: u64 = 1 << 19;
     /// Whether admission and roles are reported as enforced. Not available.
     pub const ENFORCEMENT_STATUS: u64 = 1 << 20;
+    /// The per-channel read watermark.
+    pub const READ_CURSOR: u64 = 1 << 21;
 
     /// The raw bitset, for logging or a diagnostic display.
     pub fn bits(self) -> u64 {
@@ -130,7 +132,12 @@ impl Capabilities {
         set(Self::GUILDS, true);
         set(Self::MEMBERS, true);
         set(Self::HISTORY_BACK, true);
-        // `events-after` and the resync signal: resync arrived as IPC 11.1.
+        // Forward pages and the resync signal: both arrived in the 11.x line.
+        // The per-channel and guild-wide forward ops shipped together in 11.3.
+        set(
+            Self::HISTORY_FORWARD,
+            has(ovvc_ipc::CAP_EVENTS_AFTER) && has(ovvc_ipc::CAP_CHANNEL_EVENTS_AFTER),
+        );
         set(Self::STREAM, (major, minor) >= (11, 1));
         set(Self::BLOBS, has(ovvc_ipc::CAP_ATTACHMENTS));
         set(Self::CONTROL, has(ovvc_ipc::CAP_CONTROL));
@@ -151,7 +158,8 @@ impl Capabilities {
             has(ovvc_ipc::CAP_DM) && has(ovvc_ipc::CAP_DM_CALL),
         );
         set(Self::POLICY_READ, has(ovvc_ipc::CAP_POLICY));
-        set(Self::PERMISSIONS, has("roles"));
+        set(Self::PERMISSIONS, has(ovvc_ipc::CAP_PERMISSIONS));
+        set(Self::READ_CURSOR, has(ovvc_ipc::CAP_READ_CURSOR));
         set(Self::PLUGINS, has("plugins"));
         Self(bits)
     }
@@ -262,5 +270,26 @@ mod tests {
         assert!(!capabilities.contains(Capabilities::VIDEO));
         assert!(!capabilities.contains(Capabilities::HISTORY_FORWARD));
         assert!(!capabilities.contains(Capabilities::BLOBS_STREAM));
+        assert!(!capabilities.contains(Capabilities::READ_CURSOR));
+        assert!(!capabilities.contains(Capabilities::PERMISSIONS));
+    }
+
+    #[test]
+    fn the_forward_read_and_permission_bits_follow_their_names() {
+        let names = vec![
+            "events-after".to_string(),
+            "channel-events-after".to_string(),
+            "read-cursor".to_string(),
+            "permissions".to_string(),
+        ];
+        let capabilities = Capabilities::derive(&names, None, "11.3");
+        assert!(capabilities.contains(Capabilities::HISTORY_FORWARD));
+        assert!(capabilities.contains(Capabilities::READ_CURSOR));
+        assert!(capabilities.contains(Capabilities::PERMISSIONS));
+        assert!(capabilities.contains(Capabilities::STREAM));
+
+        // One of the two forward names is not enough to promise the pair.
+        let only_guild = Capabilities::derive(&["events-after".to_string()], None, "11.2");
+        assert!(!only_guild.contains(Capabilities::HISTORY_FORWARD));
     }
 }

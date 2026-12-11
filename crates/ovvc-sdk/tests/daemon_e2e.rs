@@ -164,6 +164,9 @@ fn an_sdk_client_attaches_sends_pages_subscribes_and_streams_a_blob() {
 
     assert!(sdk.capabilities().contains(Capabilities::ATTACH));
     assert!(sdk.capabilities().contains(Capabilities::STREAM));
+    assert!(sdk.capabilities().contains(Capabilities::HISTORY_FORWARD));
+    assert!(sdk.capabilities().contains(Capabilities::READ_CURSOR));
+    assert!(sdk.capabilities().contains(Capabilities::PERMISSIONS));
     assert_eq!(sdk.daemon_info().protocol, ovvc_ipc::IPC_PROTOCOL);
     assert_eq!(sdk.daemon_info().author_id, sdk.author_id());
 
@@ -222,6 +225,57 @@ fn an_sdk_client_attaches_sends_pages_subscribes_and_streams_a_blob() {
         .expect("history back");
     assert_eq!(older.items[0].id().unwrap(), sent.id().unwrap());
     assert!(!older.more);
+
+    // Forward paging returns the same events as backwards paging, reversed.
+    let backwards = sdk.history(guild.id, channel, 10).expect("history");
+    let forwards = sdk
+        .history_forward(guild.id, channel, None, 10)
+        .expect("history_forward");
+    let mut backward_ids: Vec<_> = backwards
+        .items
+        .iter()
+        .map(|event| event.id().unwrap())
+        .collect();
+    backward_ids.reverse();
+    let forward_ids: Vec<_> = forwards
+        .items
+        .iter()
+        .map(|event| event.id().unwrap())
+        .collect();
+    assert_eq!(forward_ids, backward_ids);
+    assert!(!forwards.more);
+    assert_eq!(
+        forwards.cursor.as_ref().map(|cursor| cursor.event_id()),
+        Some(Some(third.id().unwrap())),
+        "a forward page's cursor names its newest event"
+    );
+
+    // The guild-wide forward page is a superset of the channel page.
+    let guild_forward = sdk
+        .events_forward(guild.id, None, 50)
+        .expect("events_forward");
+    assert!(guild_forward.items.len() >= forwards.items.len());
+    assert!(!guild_forward.more);
+
+    // Read state: mark the newest event, then read the stored watermark back.
+    let unmarked = sdk.read_cursor(guild.id, channel).expect("read cursor");
+    assert_eq!(unmarked.lamport(), 0);
+    assert_eq!(unmarked.event_id(), None);
+    sdk.mark_read(guild.id, channel, third.id().unwrap())
+        .expect("mark read");
+    let watermark = sdk.read_cursor(guild.id, channel).expect("read cursor");
+    assert_eq!(
+        watermark.event_id(),
+        Some(third.id().unwrap()),
+        "the SDK returns the stored watermark"
+    );
+    assert!(watermark.lamport() > 0);
+
+    // The founder holds every permission bit in every channel.
+    let permissions = sdk.permissions(guild.id, channel).expect("permissions");
+    assert_eq!(permissions.bits(), u64::MAX);
+    assert!(permissions.contains(ovvc_sdk::Permission::SEND_MESSAGES));
+    assert!(permissions.is_administrator());
 
     // A subscription with a backlog delivers the recent window oldest first,
     // then continues live. The channel's `ChannelCreated` event is the oldest
