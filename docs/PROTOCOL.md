@@ -18,7 +18,7 @@ refused at the boundary instead of being misread.
 | Surface | Current version | Constant |
 | --- | --- | --- |
 | Event log | 2, with version 1 readable forever | `EVENT_VERSION` |
-| Invite | 3, with versions 1 and 2 decodable | `INVITE_VERSION` |
+| Invite | `1.0.0` (release-aligned string), with u8 versions 1–3 decodable | `INVITE_VERSION` |
 | Guild sync protocol | `/ovvc/3`, with `/ovvc/2` refused at the handshake | `PROTOCOL` |
 | Control plane | 11 | `CONTROL_VERSION` |
 | Local IPC | 11.6, flat counter 33 | `IPC_PROTOCOL`, `IPC_VERSION` |
@@ -150,18 +150,20 @@ SignedEvent {
   there is no erasure coding.
 * **Invites.** An invite is a signed `InviteBody` with a guild id, guild name,
   host author id, dial addresses, creation time, optional expiry and the
-  **founder** author id it pins. Version 3 is the current shape (`INVITE_VERSION
-  = 3`): every version 2 field plus `invite_id` (16 random bytes),
-  `single_use` and an optional `invitee`. The signing domain is
-  `ovvc/invite/v3\0`, and the signed body covers the founder, the id and the
-  admission options, so none of them can be edited after minting. Minting
-  (`Invite::new_with_founder`, `new_with_admission`) and verification both
-  require `host == founder`, so a member cannot mint a code that looks
-  authoritative for a commune they do not own; the pin also stops a stranger
-  who knows the guild id from claiming a fresh `GuildCreated` before the real
-  history arrives. An unpinned connect for an existing guild reads the pin from
-  the stored guild, so resume and repair keep the same founder. The encoded
-  form is limited to 8192 characters.
+  **founder** author id it pins. The current shape (`INVITE_VERSION = "1.0.0"`)
+  carries the release-aligned version as a **string**: every version 3 field
+  plus `invite_id` (16 random bytes), `single_use` and an optional `invitee`.
+  The signing domain is `ovvc/invite/release\0`, which no legacy body uses, so
+  a signature over a u8-version body cannot authorise an otherwise identical
+  string-version body. The signed body covers the version string, the founder,
+  the id and the admission options, so none of them can be edited after
+  minting. Minting (`Invite::new_with_founder`, `new_with_admission`) and
+  verification both require `host == founder`, so a member cannot mint a code
+  that looks authoritative for a commune they do not own; the pin also stops a
+  stranger who knows the guild id from claiming a fresh `GuildCreated` before
+  the real history arrives. An unpinned connect for an existing guild reads the
+  pin from the stored guild, so resume and repair keep the same founder. The
+  encoded form is limited to 8192 characters.
 * **Admission proof.** A version 3 join carries an `AdmissionProof` in its
   `MemberJoinedV2` event and optionally in `Hello`. The proof binds the guild,
   the author, the invite and the local clock; the store refuses a proof that
@@ -170,13 +172,18 @@ SignedEvent {
   event is idempotent; a multi-use code stays redeemable by any bearer, and an
   `invitee` is checked when the code names one. A version 2 proof is rejected on
   sight because it carries no `invite_id`.
-* **Version 1 and 2 invites.** Both still decode and verify. A v1 body has no
-  `founder` field, so `Invite::decode` reads it under `ovvc/invite/v1\0` and
-  normalises `founder = host`: the host is the only authority the code names, so
-  it is the safest available pin. A v1 body cannot carry a delegated admin, and
-  `verify` rejects a body whose `founder` differs from `host` for every version.
-  A v2 body keeps its `ovvc/invite/v2\0` domain and decodes with an all-zero
-  `invite_id`, `single_use = false` and no `invitee`.
+* **Legacy u8 invites.** The u8 versions 1, 2 and 3 still decode and verify
+  under their original domains. A v1 body has no `founder` field, so
+  `Invite::decode` reads it under `ovvc/invite/v1\0` and normalises
+  `founder = host`: the host is the only authority the code names, so it is the
+  safest available pin. A v1 body cannot carry a delegated admin, and `verify`
+  rejects a body whose `founder` differs from `host` for every version. A v2
+  body keeps its `ovvc/invite/v2\0` domain and decodes with an all-zero
+  `invite_id`, `single_use = false` and no `invitee`. A v3 body keeps
+  `ovvc/invite/v3\0` and all admission fields; it is still admitted exactly
+  like a release-aligned code. A decoded legacy code reports
+  `is_release_aligned() == false` and re-encodes byte-for-byte in its old u8
+  shape, never as a string-version body.
 * **Delegated admin invites** are not modelled yet and need roster roles plus
   the v3-signed founder pin.
 
@@ -412,10 +419,12 @@ another user on the same host cannot attach.
   outcomes must be treated as a refusal.
 * An IPC handshake compares the major protocol number. A major mismatch is
   refused before any request is parsed.
-* An invite is version 3. Versions 1 and 2 stay decodable: v1 normalises
-  `founder` to the signed host, and v2 keeps its own signing domain and
-  decodes with an all-zero `invite_id`. A proof for a pre-v3 body is refused.
-  A body with `host != founder` is refused at verify for every version.
+* An invite is the release-aligned string `1.0.0`. Legacy u8 versions 1, 2 and
+  3 stay decodable and verifiable under their own signing domains: v1
+  normalises `founder` to the signed host, v2 keeps its own domain and decodes
+  with an all-zero `invite_id`, and v3 keeps its admission fields. A proof for
+  a pre-v3 body is refused. A body with `host != founder` is refused at verify
+  for every version.
 * A configuration file is migrated from version 1 to version 2 before
   deserialisation. A missing additive table takes its default and does not
   force a rewrite.

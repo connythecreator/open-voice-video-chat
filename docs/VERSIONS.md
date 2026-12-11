@@ -13,11 +13,11 @@ mismatch fails the check. The gate runs it before tagging.
 
 - **Pinned at v1.0.0, release-aligned (decided 2026-12-11).** The **public**
   protocol strings are set by the release: at v1.0.0 the guild protocol becomes
-  `/ovvc/1.0.0` and the invite generation is "v1" at product v1.0.0. Numeric
-  counters (IPC counter, shard format, event version) keep their own sequence
-  and are documented beside the release-aligned strings. This replaces the
-  earlier "never renumber to match the release" rule, which was an invention of
-  the first draft.
+  `/ovvc/1.0.0` and the invite version is the release-aligned string `1.0.0`.
+  Numeric counters (IPC counter, shard format, event version) keep their own
+  sequence and are documented beside the release-aligned strings. This replaces
+  the earlier "never renumber to match the release" rule, which was an invention
+  of the first draft.
 - **Increment by change, not by release.** A release that changes no wire,
   format or compatibility contract leaves every number alone, however large the
   version bump.
@@ -45,7 +45,7 @@ mismatch fails the check. The gate runs it before tagging.
 | `IPC_VERSION` | monotonic IPC op counter | `ovvc-ipc` |
 | `CONTROL_VERSION` | control frame version | `ovvc-control` |
 | `EVENT_VERSION` | signed event body version | `ovvc-core` |
-| `INVITE_VERSION` | invite code version | `ovvc-core` |
+| `INVITE_VERSION` | invite code version (release-aligned string; legacy u8 1–3 still decode) | `ovvc-core` |
 | `POLICY_VERSION` | guild policy schema | `ovvc-core` |
 | `CONFIG_VERSION` | layered config schema | `ovvc-config` |
 | `SHARD_FORMAT_VERSION` | redb shard layout | `ovvc-store` |
@@ -71,7 +71,7 @@ IPC_PROTOCOL=11.6
 IPC_VERSION=33
 CONTROL_VERSION=11
 EVENT_VERSION=2
-INVITE_VERSION=3
+INVITE_VERSION=1.0.0
 POLICY_VERSION=2
 CONFIG_VERSION=2
 SHARD_FORMAT_VERSION=1

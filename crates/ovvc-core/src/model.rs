@@ -497,7 +497,8 @@ impl AdmissionProof {
 
     /// The invite id the proof names, or `None` for a pre-version-3 body.
     pub fn invite_id(&self) -> Option<[u8; crate::invite::INVITE_ID_BYTES]> {
-        (self.invite.body.version == crate::invite::INVITE_VERSION)
+        self.invite
+            .is_admission_capable()
             .then_some(self.invite.body.invite_id)
     }
 
@@ -519,11 +520,15 @@ impl AdmissionProof {
     pub fn verify_for(&self, guild_id: GuildId, author: AuthorId, at: u64) -> Result<()> {
         self.invite.verify_signed()?;
         let body = &self.invite.body;
-        if body.version != crate::invite::INVITE_VERSION {
+        if !self.invite.is_admission_capable() {
+            let got = match self.invite.legacy_version() {
+                Some(version) => format!("legacy version {version}"),
+                None => format!("\"{}\"", body.version),
+            };
             return Err(CoreError::InvalidInput(format!(
                 "admission proof requires an invite version {}, got {}",
                 crate::invite::INVITE_VERSION,
-                body.version
+                got
             )));
         }
         if body.guild_id != guild_id {
