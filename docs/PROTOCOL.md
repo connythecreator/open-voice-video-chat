@@ -72,18 +72,34 @@ SignedEvent {
   `checked_add` is used at the top of the range, so a guild fails cleanly
   instead of wrapping.
 * **Validation.** The store checks the supported version, the guild and channel
-  relationship, the per-kind structural rules, the Lamport range, the shape of
-  the `seq`/`prev` pair, the timestamp inside a 24-hour future-skew window, and
+  relationship, the per-kind structural rules, the Lamport range, the `seq`/`prev`
+  shape and head linkage, the timestamp inside a 24-hour future-skew window, and
   the size caps before indexing. The first imported event in a guild must be
   its creation event with a bounded clock, so a peer cannot park the clock at
-  `u64::MAX` on an empty store.
-* **`seq`/`prev` is shape-checked only.** The import rule is that `seq == 0`
-  carries no `prev` and every later event carries one
-  (`crates/ovvc-store/src/store.rs`, `validate_import`). The store does not
-  prove that `prev` names the author's actual previous event, nor that `seq`
-  increments by exactly one, so a peer can sign a self-consistent but
-  discontinuous chain and it will be indexed. Closing that needs a per-author
-  head check, not just the shape check.
+  `u64::MAX` on an empty store. An `EventKind::Unknown` payload is capped at
+  the 16 KiB message-body limit, and one author may contribute at most 200,000
+  events to a commune, after which imports fail with the stable
+  `author log budget exhausted` error.
+* **`seq`/`prev` and the author head.** On import an event must have the right
+  pair shape (`seq == 0` carries no `prev`; every later event carries one) and
+  its `prev` must be the author's current head in `AUTHOR_STATE`. A mismatch is
+  refused as a fork and recorded as a one-row `PrevConflict`
+  (`expected`, `previous`, `count`), so two histories are visible instead of
+  the first arrival silently winning. A replayed event that is already stored
+  is reported as a duplicate before the head check, so recovery and retry stay
+  idempotent. Local writes build `seq`/`prev` from the same state and apply the
+  per-kind field rules at the call sites, but `append_new_event` does not run
+  `validate_import`; the write path still relies on the membership/roles gate.
+* **Roster is a record, not a gate.** The store keeps `MEMBER_HISTORY` and
+  answers `author_was_member_at(guild, author, (lamport, event_id))`, and a
+  founder can write a `RosterAdopted` marker (reserved tag 20 `Unknown`). The
+  marker records the admitted set; it does not enforce admission. A guild id
+  alone still reads and writes the log until membership-auth Stage 2 lands.
+* **Log recovery.** Each record carries a trailing CRC32C. A torn tail is
+  truncated to the last good record; an interior checksum failure is a hard
+  `corrupt event log` error instead of a silent skip. A durable recovery cursor
+  lets a reopen index only the missing suffix (2.0 ms versus 454-596 ms for a
+  full 4006-event replay in the proof run).
 * **Edits and deletes.** An edit or delete names its target event and must
   match the target author and channel. A delete is a tombstone, not a rewrite
   of history.
@@ -97,6 +113,17 @@ SignedEvent {
   separately.
 * **Profiles.** About text is at most 2000 bytes, pronouns at most 64 bytes,
   and a profile has at most 5 links of at most 512 bytes each.
+* **Local index sharding.** The store is a set of redb indexes over the
+  canonical per-guild event logs. `index.redb` is the meta shard (`GUILDS`,
+  `EVENTS_BY_ID`, guild metadata claims); `shards/<guild_hex>.redb` holds each
+  commune's channels, members, event indexes, clocks and read state; and
+  `blobs/<nn>.redb` holds attachment bytes in 16 buckets. `EVENTS_BY_ID` stores
+  a 48-byte `EventRef` (32-byte guild id plus 16-byte `EventLocation`). A
+  deleted guild shard is rebuilt from its log, and a legacy `index.redb`
+  migration copies `BLOBS` into the blob shards so attachments survive;
+  `index.legacy.redb` is kept until an operator verifies the copy.
+  `EVENTS_BY_ID` is still one global table, the bucket count is fixed at 16, and
+  there is no erasure coding.
 * **Invites.** An invite is a signed `InviteBody` with a guild id, guild name,
   host author id, dial addresses, creation time, optional expiry and the
   **founder** author id it pins. Version 2 is the current shape: the signer is
@@ -105,7 +132,9 @@ SignedEvent {
   `host == founder`, so a member cannot mint a code that looks authoritative
   for a commune they do not own; the pin also stops a stranger who knows the
   guild id from claiming a fresh `GuildCreated` before the real history
-  arrives. The encoded form is limited to 8192 characters, and the signature
+  arrives. An unpinned connect for an existing guild reads the pin from the
+  stored guild, so resume and repair keep the same founder. The encoded form is
+  limited to 8192 characters, and the signature
   binds the guild id, name, founder and addresses together, so a peer cannot
   rewrite the destination or the pin of an invite.
 * **Version 1 invites.** A v1 code still decodes. Its body has no `founder`
@@ -116,6 +145,10 @@ SignedEvent {
   body whose `founder` differs from `host` would carry an unsigned pin;
   `verify` rejects every such body for all versions. Delegated admin invites
   are not modelled yet and need the roster roles plus a v2-signed founder pin.
+* **Version 3 is in flight, not shipped.** The membership-auth lane is adding a
+  v3 body with `founder`, `invite_id`, `single_use` and `invitee`, while v1 and
+  v2 still decode. It is not in this tree; v2 remains the current shipped
+  shape.
 
 ## 2. Peer sync and forwarding
 
@@ -141,16 +174,24 @@ converges without a direct link between every pair. A failed or timed-out sync
 clears its marker and retries with exponential backoff, and a periodic
 low-priority resync fills any gap left by a missed forward.
 
-**Inbound request budget.** Both `Sync` and `Deliver` pass through one
-per-peer token bucket (burst 32, refill 16/s) and a capped number of in-flight
-requests: at most 4 per peer and 16 globally. A request that cannot get a slot
-waits in one bounded global queue (64 entries, at most 8 per peer) and is
-dropped once it is 30 s old, because the request-response channel has closed
-by then. Known limits in this pass: an in-flight slot is released only after
-the response has been written, and the queue drains strict FIFO, so a few
-non-reading peers can delay everyone else; `Blob` is not charged to this
-governor at all. Both are open and assigned to the `net-hardening` lane
-(WIP checkpoint `d426b3d`, unmerged).
+**Inbound request budget.** `Sync`, `Deliver`, `Blob` and `Media` pass through
+one per-peer token bucket (burst 32, refill 16/s), a process-wide bucket (burst
+512, refill 800/s) and a per-remote-IP bucket (burst 128, refill 64/s), because
+peer ids are free. At most 4 requests are in flight per peer and 16 globally. A
+request that cannot get a slot waits in one bounded global queue (64 entries,
+at most 8 per peer) and is dropped once it is 30 s old. An in-flight slot is
+released as soon as the store work finishes, before the response is queued; the
+drain skips a peer that cannot be admitted and tries the next entry, so one
+saturated peer does not block the queue. A 25 MiB blob is charged to the
+governor and read from the store once per transfer (a 2-entry cache serves the
+chunks); a true store range API is the recorded follow-up. A forwarded
+`Deliver` is capped at 8 in flight per peer, and a sync page is not forwarded
+event by event: the receiver's periodic resync covers the other peers.
+
+`Media` additionally requires the sender to have proved this guild and the
+packet's claimed author to be the key the peer id pins. A mismatch is dropped
+and logged at most once per peer per 60 s; it never becomes a frontend
+diagnostic storm.
 
 Address hygiene is source-aware, not a cosmetic detail. A configured `dial` or
 relay target is user/founder-authorised and may be any class, including

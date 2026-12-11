@@ -100,11 +100,30 @@ envelope.
   varint cannot claim an identity it does not have.
 * **Validation before indexing.** The store verifies the signature, the
   supported version, the guild and channel relationship, per-kind structural
-  rules, size caps, the Lamport range, the shape of the `seq`/`prev` pair, and
-  the timestamp skew window before an event enters the index. The `seq`/`prev`
-  check is a shape check only: the first event of an author has no predecessor
-  and every later one must carry one, but the importer does not prove that
-  `prev` is the author's actual previous event or that `seq` increments by one.
+  rules, size caps, the Lamport range, the `seq`/`prev` shape and head linkage,
+  and the timestamp skew window before an event enters the index. Every author
+  has one head per commune in `AUTHOR_STATE`; an imported event whose `prev` is
+  not that head is refused as a fork, recorded as a one-row `PrevConflict`, and
+  a replay of an already-stored event is a duplicate before the head check.
+  Local writes build `seq`/`prev` from the same state and apply the per-kind
+  field rules at the call sites, but `append_new_event` does not run
+  `validate_import`, so the write path still depends on the membership/roles
+  gate.
+* **Bounded history.** An `EventKind::Unknown` payload is capped at the 16 KiB
+  message-body limit, and one author may add at most 200,000 events to a
+  commune, after which imports fail with the stable `author log budget
+  exhausted` error. The cap is checked on import only, so a local author is not
+  locked out mid-session.
+* **Log recovery.** Each record carries a trailing CRC32C. A torn tail is
+  truncated to the last good record; an interior checksum failure is a hard
+  `corrupt event log` error instead of a silent skip. A durable recovery cursor
+  lets a reopen index only the missing suffix (2.0 ms versus 454-596 ms for a
+  full 4006-event replay in the proof run).
+* **Roster foundation, not enforcement.** The store keeps `MEMBER_HISTORY` and
+  answers `author_was_member_at(guild, author, (lamport, event_id))`, and a
+  founder can write a `RosterAdopted` marker (reserved tag 20 `Unknown`). The
+  marker records the admitted set; it does not gate reads or writes. A guild id
+  alone still reads and writes the log until membership-auth Stage 2.
 * **Storage layout.** The event segment logs are canonical: one append-only
   directory per commune under `guilds/<guild_hex>/events`, unchanged by
   sharding. The redb files are indexes and can be rebuilt from those logs;
@@ -122,20 +141,18 @@ envelope.
   boundary cannot lose events.
 
 The shard invariant is that the guild and meta shards are indexes over the
-canonical logs, so a lost guild or meta shard is meant to be rebuilt by
-rescanning that guild's events. Two limits matter today. First,
-`EVENTS_BY_ID` is still one global table in `index.redb`, so a lookup by event
-id is not sharded even though the guild tables are. Second, the blob shards
-are the exception to the invariant and are **primary storage**: `BLOBS` holds
-the attachment bytes and cannot be rebuilt from the event logs. The pre-sharding `index.redb` is therefore renamed to
-`index.legacy.redb` and must be kept until a migration copies its blobs; the
-current open only renames it, so every attachment stored before the upgrade is
-unreachable through the new layout (open bug, assigned to `store-security`,
-WIP checkpoint `92b0332`). A second open bug is that a deleted guild shard is
-not rebuilt on open: pass one calls `guild_db` (which creates the file) before
-pass two reads `fresh_shard`, so the rebuild branch never runs. There is no
-erasure coding and no history split across peers yet; every member still
-replicates the full event log.
+canonical logs, so a lost guild or meta shard is rebuilt by rescanning that
+guild's events. The proof run deleted `shards/<guild_hex>.redb` and reopened in
+408 ms with 4006 events, 2 members and 2 channels restored. The blob shards are
+the exception and are **primary storage**: `BLOBS` holds the attachment bytes
+and cannot be rebuilt from the event logs. The pre-sharding `index.redb` is
+therefore migrated by copying its `BLOBS` into the blob shards before it is
+renamed to `index.legacy.redb`; the proof run copied one attachment and read it
+back after the upgrade. `index.legacy.redb` is kept until an operator verifies
+the copy. Remaining limits: `EVENTS_BY_ID` is still one global table in
+`index.redb`, the blob bucket count is fixed at 16, and there is no erasure
+coding or history split across peers yet, so every member still replicates the
+full event log.
 
 The `Storage` trait is the boundary a different backend implements. The default
 redb backend is one implementation, and a frontend can supply a custom backend
@@ -162,14 +179,20 @@ because they are ordinary LAN guild peers. Link-local (`169.254/16`,
 multiaddr cannot carry the interface scope a link-local dial needs. Connection
 limits bound established and pending connections per peer and across the node.
 
-The daemon also bounds inbound work. Both `Sync` and `Deliver` pass one
-per-peer token bucket (burst 32, refill 16/s) and at most 4 in flight per peer
-and 16 globally; overflow waits in a bounded queue (64 total, 8 per peer) and
-is dropped at 30 s. In this pass an in-flight slot is released only after the
-response is written and the queue drains strict FIFO, so non-reading peers can
-delay others (`net-hardening`, WIP `d426b3d`, unmerged). A frontend IPC call
-defaults to a 30 s deadline (120 s for blobs), and each connection runs at most
-8 requests at once.
+The daemon also bounds inbound work. `Sync`, `Deliver`, `Blob` and `Media` pass
+a per-peer token bucket (burst 32, refill 16/s), a process-wide bucket (burst
+512, refill 800/s) and a per-remote-IP bucket (burst 128, refill 64/s), with at
+most 4 in flight per peer and 16 globally; overflow waits in a bounded queue (64
+total, 8 per peer) and is dropped at 30 s. An in-flight slot is released as soon
+as the store work finishes, and the drain skips a peer that cannot be admitted,
+so a saturated peer does not block the queue. A blob is charged to the governor
+and read once per transfer through a 2-entry cache; a store range API is the
+recorded follow-up. A forwarded `Deliver` is capped at 8 in flight per peer, and
+a sync page is not forwarded event by event because the receiver's periodic
+resync covers the other peers. `Media` is accepted only from a peer that proved
+the guild and whose peer id pins the packet's author; a mismatch is dropped and
+rate-limited. A frontend IPC call defaults to a 30 s deadline (120 s for blobs),
+and each connection runs at most 8 requests at once.
 
 After an import, a newly learned event is forwarded to the other connected
 members of that commune, with retry and backoff. A line topology A to B to C
@@ -248,8 +271,9 @@ and typing indicator are not implemented in this pass.
   path, chmod `0600` and renamed into place.
 * **Daemon limits.** Control frames must name a derived or known session, and
   an unknown id is rejected before the hub can create state. The hub keeps at
-  most 4096 sessions and evicts the oldest idle one. Inbound `Sync`/`Deliver`
-  is token-bucketed and capped per peer and globally, with a bounded deferred
+  most 4096 sessions and evicts the oldest idle one. Inbound `Sync`, `Deliver`,
+  `Blob` and `Media` are token-bucketed per peer, per remote IP and
+  process-wide, capped in flight, and queued through one bounded deferred
   queue. A frontend call times out after 30 s (120 s for blobs), and each
   connection runs at most 8 requests at once.
 * **Wire input.** Every event, control frame and IPC frame is bounded and
@@ -270,11 +294,15 @@ and typing indicator are not implemented in this pass.
 ## Current limits
 
 The index is sharded by commune (`index.redb`, `shards/<guild_hex>.redb`,
-`blobs/<nn>.redb`), but every member still replicates the full event log; there
-is no erasure coding and no split of history across peers. `EVENTS_BY_ID` stays
-one global table, and the two sharding data-loss bugs above are still open in
-this pass. Guild policy is a read model, so the axes are signed and visible but
-not yet enforced. Video is single-layer VP9 over the same media transports as
+`blobs/<nn>.redb`), and a deleted guild shard is rebuilt from the log; but every
+member still replicates the full event log, there is no erasure coding and no
+split of history across peers, `EVENTS_BY_ID` stays one global table, and the
+blob bucket count is fixed at 16. The roster is recorded (`MEMBER_HISTORY`,
+`RosterAdopted`) but not enforced: a guild id alone still reads and writes the
+log until membership-auth Stage 2. Sync imports still commit per event, so a
+large join remains slow. Guild policy is a read model, so the axes are signed
+and visible but not yet enforced. Video is single-layer VP9 over the same media
+transports as
 voice, the GUI exposes camera and screen-share controls, and the TUI does not
 yet. Camera capture needs the `v4l2` feature, and real-hardware capture is
 unverified. There is no plugin loader or sandbox, no server-authoritative mode
