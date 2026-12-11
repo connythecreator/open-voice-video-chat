@@ -11,6 +11,7 @@ members = [
     "crates/ovvc-control",
     "crates/ovvc-frontend",
     "crates/ovvc-media",
+    "crates/ovvc-plugin",
     "crates/ovvc-audio",
     "crates/ovvc-rtc",
     "crates/ovvc-ipc",
