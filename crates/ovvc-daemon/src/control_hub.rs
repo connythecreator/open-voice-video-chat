@@ -616,6 +616,12 @@ impl ControlHub {
     /// rebuilds it from the next `Join` or `VoiceJoin`. Without this, a peer
     /// that knows the guild id could pin one empty session per random session
     /// id for the lifetime of the daemon.
+    ///
+    /// The canonical guild session is exempt. There is exactly one per guild,
+    /// so it cannot be used to pin unbounded state, and a frontend that is
+    /// only watching the roster needs it to keep showing members as offline
+    /// after their presence lease expires. Dropping it turned an expired
+    /// presence into a vanished member.
     pub fn expire(&mut self, now: u64) -> Vec<DaemonEvent> {
         let identity = self.identity.clone();
         let mut events = Vec::new();
@@ -629,7 +635,7 @@ impl ControlHub {
             let effects = state.session.expire(now);
             let (mut produced, _) = effects_for(&identity, state, key.0, key.1, effects, now);
             events.append(&mut produced);
-            if state.session.is_idle(now) {
+            if state.session.is_idle(now) && key.1 != SessionId::for_guild(key.0) {
                 drop_keys.push(key);
             }
         }
