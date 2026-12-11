@@ -26,11 +26,12 @@ pub const ROSTER_ADOPTED_KIND_TAG: u32 = 20;
 
 /// Reserved version-2 kind tag for `MemberJoinedV2`.
 ///
-/// Tags 0-19 are the pre-admission set and 20 is the `RosterAdopted` marker.
-/// The roles/permissions spec claims 20-31 for its own block; admission takes
-/// 32 so the two lanes never have to renumber a shipped tag. A peer that
-/// predates this kind stores it as [`EventKind::Unknown`] and forwards it
-/// untouched, which is the compatibility rule every newer kind follows.
+/// Tags 0-19 are the pre-admission set, 20 is the `RosterAdopted` marker, and
+/// the roles/permissions kinds claim 33-44 (Appendix A proposed 20-31, which
+/// would have collided with the marker and this tag). Admission takes 32 so
+/// the lanes never have to renumber a shipped tag. A peer that predates this
+/// kind stores it as [`EventKind::Unknown`] and forwards it untouched, which
+/// is the compatibility rule every newer kind follows.
 pub const MEMBER_JOINED_V2_KIND_TAG: u32 = 32;
 
 /// Whether this binary can decode and verify events of `version`.
@@ -132,6 +133,7 @@ pub(crate) use id_type;
 
 id_type!(GuildId, 32);
 id_type!(ChannelId, 16);
+id_type!(RoleId, 16);
 id_type!(EventId, 32);
 id_type!(AuthorId, 32);
 
@@ -370,6 +372,91 @@ pub enum EventKind {
     MemberJoinedV2 {
         display_name: String,
         admission: AdmissionProof,
+    },
+    // --- roles and permissions (tags 33-44) -----------------------------
+    //
+    // The roles/permissions spec (Appendix A) proposed 20-31, but tag 20 is
+    // already the reserved `RosterAdopted` marker and tag 32 is
+    // `MemberJoinedV2`. Moving the block to 33-44 keeps all 12 role kinds
+    // contiguous without renumbering a shipped tag, and leaves the spec's gap
+    // (20-31) as the reservation it already is. A peer that predates these
+    // kinds stores them as `Unknown` and forwards them untouched.
+    /// Defines a role. The role id travels in the payload, never in
+    /// `channel_id` (§2.1).
+    RoleCreated {
+        role_id: RoleId,
+        name: String,
+        colour: u32,
+        position: u32,
+        permissions: u64,
+        hoist: bool,
+    },
+    /// Replaces a role definition. A peer that predates this kind treats the
+    /// whole event as `Unknown` rather than misapplying the fields.
+    RoleUpdated {
+        role_id: RoleId,
+        name: String,
+        colour: u32,
+        position: u32,
+        permissions: u64,
+        hoist: bool,
+    },
+    /// Tombstones a role definition. Overrides naming it stay and are inert.
+    RoleDeleted {
+        role_id: RoleId,
+    },
+    /// Grants `role_id` to the roster author `target`.
+    RoleAssigned {
+        role_id: RoleId,
+        target: AuthorId,
+    },
+    /// Revokes the assignment of `role_id` from the roster author `target`.
+    RoleRevoked {
+        role_id: RoleId,
+        target: AuthorId,
+    },
+    /// Sets the allow/deny bits of one role on one channel or category.
+    ChannelOverrideSet {
+        role_id: RoleId,
+        target: ChannelId,
+        allow: u64,
+        deny: u64,
+    },
+    /// Removes the override for one role on one channel or category.
+    ChannelOverrideCleared {
+        role_id: RoleId,
+        target: ChannelId,
+    },
+    /// Removes `target` from the roster. Advisory until admission enforcement
+    /// lands; the roster row is tombstoned exactly like `MemberLeft`.
+    MemberKicked {
+        target: AuthorId,
+        reason: String,
+    },
+    /// Removes `target` from the roster and records a local ban. `until` is an
+    /// absolute Unix timestamp, or `None` for an indefinite ban.
+    MemberBanned {
+        target: AuthorId,
+        until: Option<u64>,
+        reason: String,
+    },
+    /// Records a timeout without touching the roster. `until` is an absolute
+    /// Unix timestamp and is capped at 28 days from the event.
+    MemberTimedOut {
+        target: AuthorId,
+        until: u64,
+        reason: String,
+    },
+    /// Purges the message named by `target`. This is a new kind, not a widened
+    /// `MessageDeleted`: an old peer that does not know it must not apply an
+    /// author-delete to somebody else's message.
+    MessagePurged {
+        target: EventId,
+        reason: String,
+    },
+    /// Moves founder authority to the roster author `target`.
+    OwnershipTransferred {
+        target: AuthorId,
     },
 }
 
@@ -916,6 +1003,45 @@ event_kind_table! {
         display_name: String,
         admission: AdmissionProof
     } = 32,
+    RoleCreated {
+        role_id: RoleId,
+        name: String,
+        colour: u32,
+        position: u32,
+        permissions: u64,
+        hoist: bool
+    } = 33,
+    RoleUpdated {
+        role_id: RoleId,
+        name: String,
+        colour: u32,
+        position: u32,
+        permissions: u64,
+        hoist: bool
+    } = 34,
+    RoleDeleted { role_id: RoleId } = 35,
+    RoleAssigned { role_id: RoleId, target: AuthorId } = 36,
+    RoleRevoked { role_id: RoleId, target: AuthorId } = 37,
+    ChannelOverrideSet {
+        role_id: RoleId,
+        target: ChannelId,
+        allow: u64,
+        deny: u64
+    } = 38,
+    ChannelOverrideCleared { role_id: RoleId, target: ChannelId } = 39,
+    MemberKicked { target: AuthorId, reason: String } = 40,
+    MemberBanned {
+        target: AuthorId,
+        until: Option<u64>,
+        reason: String
+    } = 41,
+    MemberTimedOut {
+        target: AuthorId,
+        until: u64,
+        reason: String
+    } = 42,
+    MessagePurged { target: EventId, reason: String } = 43,
+    OwnershipTransferred { target: AuthorId } = 44,
 }
 
 impl EventBody {
@@ -1281,6 +1407,98 @@ mod tests {
                     ),
                 },
             ),
+            (
+                "RoleCreated",
+                EventKind::RoleCreated {
+                    role_id: RoleId([15u8; 16]),
+                    name: "mods".to_string(),
+                    colour: 0x0011_2233,
+                    position: 7,
+                    permissions: 0b1_0000_0110,
+                    hoist: true,
+                },
+            ),
+            (
+                "RoleUpdated",
+                EventKind::RoleUpdated {
+                    role_id: RoleId([15u8; 16]),
+                    name: "moderators".to_string(),
+                    colour: 0,
+                    position: 8,
+                    permissions: 0b10_0000_0110,
+                    hoist: false,
+                },
+            ),
+            (
+                "RoleDeleted",
+                EventKind::RoleDeleted {
+                    role_id: RoleId([15u8; 16]),
+                },
+            ),
+            (
+                "RoleAssigned",
+                EventKind::RoleAssigned {
+                    role_id: RoleId([15u8; 16]),
+                    target: peer,
+                },
+            ),
+            (
+                "RoleRevoked",
+                EventKind::RoleRevoked {
+                    role_id: RoleId([15u8; 16]),
+                    target: peer,
+                },
+            ),
+            (
+                "ChannelOverrideSet",
+                EventKind::ChannelOverrideSet {
+                    role_id: RoleId([15u8; 16]),
+                    target: ChannelId([16u8; 16]),
+                    allow: 0b1,
+                    deny: 0b10,
+                },
+            ),
+            (
+                "ChannelOverrideCleared",
+                EventKind::ChannelOverrideCleared {
+                    role_id: RoleId([15u8; 16]),
+                    target: ChannelId([16u8; 16]),
+                },
+            ),
+            (
+                "MemberKicked",
+                EventKind::MemberKicked {
+                    target: peer,
+                    reason: "spam".to_string(),
+                },
+            ),
+            (
+                "MemberBanned",
+                EventKind::MemberBanned {
+                    target: peer,
+                    until: Some(1_000),
+                    reason: "abuse".to_string(),
+                },
+            ),
+            (
+                "MemberTimedOut",
+                EventKind::MemberTimedOut {
+                    target: peer,
+                    until: 2_000,
+                    reason: "cool down".to_string(),
+                },
+            ),
+            (
+                "MessagePurged",
+                EventKind::MessagePurged {
+                    target,
+                    reason: "off topic".to_string(),
+                },
+            ),
+            (
+                "OwnershipTransferred",
+                EventKind::OwnershipTransferred { target: peer },
+            ),
         ]
     }
 
@@ -1295,6 +1513,75 @@ mod tests {
             timestamp: 6,
             prev: Some(EventId([7u8; 32])),
             kind,
+        }
+    }
+
+    /// The twelve roles/moderation kinds, pinned per tag. A field reorder, a
+    /// tag change or a tuple-shape change shows up as a byte diff here rather
+    /// than as an unexplained incompatibility with a stored log.
+    #[test]
+    fn role_kind_wire_vectors_are_pinned() {
+        let expected: &[(&str, &str)] = &[
+            (
+                "RoleCreated",
+                "02010101010101010101010101010101010101010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030303030303030303030303030303030303040506010707070707070707070707070707070707070707070707070707070707070707211c0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f046d6f6473b3c44407860201",
+            ),
+            (
+                "RoleUpdated",
+                "0201010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304050601070707070707070707070707070707070707070707070707070707070707070722200f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0a6d6f64657261746f72730008860400",
+            ),
+            (
+                "RoleDeleted",
+                "0201010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304050601070707070707070707070707070707070707070707070707070707070707070723100f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+            ),
+            (
+                "RoleAssigned",
+                "0201010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304050601070707070707070707070707070707070707070707070707070707070707070724300f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0909090909090909090909090909090909090909090909090909090909090909",
+            ),
+            (
+                "RoleRevoked",
+                "0201010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304050601070707070707070707070707070707070707070707070707070707070707070725300f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0909090909090909090909090909090909090909090909090909090909090909",
+            ),
+            (
+                "ChannelOverrideSet",
+                "0201010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304050601070707070707070707070707070707070707070707070707070707070707070726220f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f101010101010101010101010101010100102",
+            ),
+            (
+                "ChannelOverrideCleared",
+                "0201010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304050601070707070707070707070707070707070707070707070707070707070707070727200f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f10101010101010101010101010101010",
+            ),
+            (
+                "MemberKicked",
+                "0201010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304050601070707070707070707070707070707070707070707070707070707070707070728250909090909090909090909090909090909090909090909090909090909090909047370616d",
+            ),
+            (
+                "MemberBanned",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707072929090909090909090909090909090909090909090909090909090909090909090901e807056162757365",
+            ),
+            (
+                "MemberTimedOut",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707072a2c0909090909090909090909090909090909090909090909090909090909090909d00f09636f6f6c20646f776e",
+            ),
+            (
+                "MessagePurged",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707072b2a0808080808080808080808080808080808080808080808080808080808080808096f666620746f706963",
+            ),
+            (
+                "OwnershipTransferred",
+                "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707072c200909090909090909090909090909090909090909090909090909090909090909",
+            ),
+        ];
+
+        let kinds = sample_kinds();
+        let start = kinds.len() - expected.len();
+        for (offset, (name, expected_hex)) in expected.iter().enumerate() {
+            assert_eq!(kinds[start + offset].0, *name, "golden vector order");
+            let actual = hex::encode(
+                golden_body(kinds[start + offset].1.clone())
+                    .canonical_bytes()
+                    .unwrap(),
+            );
+            assert_eq!(&actual, expected_hex, "{name}");
         }
     }
 

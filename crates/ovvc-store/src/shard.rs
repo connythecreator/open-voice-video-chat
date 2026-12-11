@@ -99,6 +99,22 @@ pub(crate) const ROSTER_MARKER: TableDefinition<&[u8], &[u8]> =
 /// The last refused `prev` link per author, keyed by guild and author.
 pub(crate) const AUTHOR_CONFLICT: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("author_conflict");
+/// Role definitions, keyed by guild and role id.
+pub(crate) const ROLES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("roles");
+/// Role assignments, keyed by guild, author and role id. The presence of a row
+/// means "this author holds this role".
+pub(crate) const ROLE_ASSIGN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("role_assign");
+/// Channel/category overrides, keyed by guild, target channel and role id.
+pub(crate) const ROLE_OVERRIDE: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("role_override");
+/// Per-target role grant/revoke timeline, keyed by guild, role, target author
+/// and position. It is the sibling of `MEMBER_HISTORY`: it answers "did this
+/// author hold this role at an event's position" without folding the log.
+pub(crate) const ROLE_HISTORY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("role_history");
+/// Local ban rows, keyed by guild and author.
+pub(crate) const BANS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("bans");
+/// Timeout rows, keyed by guild and author.
+pub(crate) const TIMEOUTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("timeouts");
 
 /// A location in one guild's segment log, paired with the guild that owns it.
 ///
@@ -216,8 +232,13 @@ impl ShardRouter {
         // A shard written by an older release has every pre-existing table but
         // not the ones this release added. Re-running the idempotent open
         // sequence creates them instead of failing the first read that needs
-        // one.
-        if created || !table_exists(&db, EVENTS_BY_GUILD)? || !table_exists(&db, ROSTER_MARKER)? {
+        // one. `ROLES` is checked as the marker for the whole role block, so a
+        // store written before roles existed is upgraded in place.
+        if created
+            || !table_exists(&db, EVENTS_BY_GUILD)?
+            || !table_exists(&db, ROSTER_MARKER)?
+            || !table_exists(&db, ROLES)?
+        {
             initialize_guild(&db)?;
         }
         self.guilds.borrow_mut().insert(guild_id, Arc::clone(&db));
@@ -426,6 +447,12 @@ fn initialize_guild(db: &Database) -> Result<()> {
     txn.open_table(ROSTER_ADOPTION)?;
     txn.open_table(ROSTER_MARKER)?;
     txn.open_table(AUTHOR_CONFLICT)?;
+    txn.open_table(ROLES)?;
+    txn.open_table(ROLE_ASSIGN)?;
+    txn.open_table(ROLE_OVERRIDE)?;
+    txn.open_table(ROLE_HISTORY)?;
+    txn.open_table(BANS)?;
+    txn.open_table(TIMEOUTS)?;
     txn.commit()?;
     Ok(())
 }
