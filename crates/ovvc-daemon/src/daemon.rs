@@ -5182,6 +5182,12 @@ impl Daemon {
                     _ => Ok(Reply::Unit),
                 }
             }
+            Op::Moderation { guild_id, action } => Ok(Reply::Event(
+                self.client.moderation(guild_id, action).map_err(to_ipc)?,
+            )),
+            Op::ModerationState { guild_id } => Ok(Reply::ModerationState(
+                self.client.moderation_state(guild_id).map_err(to_ipc)?,
+            )),
             Op::History {
                 guild_id,
                 channel_id,
@@ -9496,6 +9502,176 @@ mod tests {
                 .expect("the founder edits @everyone"),
             Reply::Event(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn moderation_ops_dispatch_every_action_and_report_state() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let alice = ovvc_core::Identity::from_seed([87u8; 32]);
+        let bob = ovvc_core::Identity::from_seed([88u8; 32]);
+        let carol = ovvc_core::Identity::from_seed([89u8; 32]);
+        let dave = ovvc_core::Identity::from_seed([90u8; 32]);
+        let mut store = ovvc_client::Store::open(dir.path()).expect("store");
+        let created = store
+            .create_guild("moderation-ops", &alice)
+            .expect("create guild");
+        let guild = created.guild.id;
+        let general = created.general.id;
+        store
+            .append_member_joined(guild, "bob", &bob)
+            .expect("bob joins");
+        store
+            .append_member_joined(guild, "carol", &carol)
+            .expect("carol joins");
+        store
+            .append_member_joined(guild, "dave", &dave)
+            .expect("dave joins");
+        let storage = ovvc_client::shared_storage(store);
+
+        let founder_daemon = test_daemon_for(alice.clone(), storage.clone(), dir.path());
+        let moderator_daemon = test_daemon_for(bob.clone(), storage.clone(), dir.path());
+        let carol_daemon = test_daemon_for(carol.clone(), storage.clone(), dir.path());
+        let dave_daemon = test_daemon_for(dave.clone(), storage, dir.path());
+
+        let Reply::Event(role_event) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Create {
+                    name: "Moderator".to_string(),
+                    colour: 0,
+                    position: 5,
+                    permissions: ovvc_core::Permission::KICK_MEMBERS
+                        | ovvc_core::Permission::BAN_MEMBERS
+                        | ovvc_core::Permission::MANAGE_MESSAGES,
+                },
+            })
+            .await
+            .expect("create moderator role")
+        else {
+            panic!("expected the created role event");
+        };
+        let EventKind::RoleCreated { role_id, .. } = role_event.body.kind else {
+            panic!("expected RoleCreated");
+        };
+        founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Assign {
+                    role_id,
+                    target: bob.author_id(),
+                },
+            })
+            .await
+            .expect("assign moderator role");
+
+        // The founder is protected from every moderation action.
+        let error = moderator_daemon
+            .dispatch(Op::Moderation {
+                guild_id: guild,
+                action: ovvc_core::ModerationAction::Kick {
+                    target: alice.author_id(),
+                    reason: "not allowed".to_string(),
+                },
+            })
+            .await
+            .expect_err("the founder cannot be kicked");
+        assert!(
+            error.message.contains("permission denied: kick members"),
+            "unexpected error: {}",
+            error.message
+        );
+
+        // Kick, ban, timeout and purge each return the event they wrote.
+        let Reply::Event(timeout) = moderator_daemon
+            .dispatch(Op::Moderation {
+                guild_id: guild,
+                action: ovvc_core::ModerationAction::Timeout {
+                    target: carol.author_id(),
+                    until: ovvc_core::now_unix() + 60,
+                    reason: "slow down".to_string(),
+                },
+            })
+            .await
+            .expect("timeout carol")
+        else {
+            panic!("expected the timed-out event");
+        };
+        assert!(matches!(
+            timeout.body.kind,
+            EventKind::MemberTimedOut { .. }
+        ));
+
+        let Reply::ModerationState(state) = carol_daemon
+            .dispatch(Op::ModerationState { guild_id: guild })
+            .await
+            .expect("carol's moderation state")
+        else {
+            panic!("expected moderation state");
+        };
+        assert!(state.timeout.is_some());
+        assert!(state.ban.is_none());
+
+        let Reply::Event(kick) = moderator_daemon
+            .dispatch(Op::Moderation {
+                guild_id: guild,
+                action: ovvc_core::ModerationAction::Kick {
+                    target: carol.author_id(),
+                    reason: "spam".to_string(),
+                },
+            })
+            .await
+            .expect("kick carol")
+        else {
+            panic!("expected the kicked event");
+        };
+        assert!(matches!(kick.body.kind, EventKind::MemberKicked { .. }));
+
+        let Reply::Event(ban) = moderator_daemon
+            .dispatch(Op::Moderation {
+                guild_id: guild,
+                action: ovvc_core::ModerationAction::Ban {
+                    target: dave.author_id(),
+                    until: None,
+                    reason: "raid".to_string(),
+                },
+            })
+            .await
+            .expect("ban dave")
+        else {
+            panic!("expected the banned event");
+        };
+        assert!(matches!(ban.body.kind, EventKind::MemberBanned { .. }));
+
+        let Reply::ModerationState(state) = dave_daemon
+            .dispatch(Op::ModerationState { guild_id: guild })
+            .await
+            .expect("dave's moderation state")
+        else {
+            panic!("expected moderation state");
+        };
+        assert!(
+            state.ban.is_some(),
+            "an indefinite ban is reported to its target"
+        );
+
+        let message = founder_daemon
+            .client
+            .post_message(guild, general, "off topic")
+            .expect("founder posts a target message");
+        let Reply::Event(purge) = moderator_daemon
+            .dispatch(Op::Moderation {
+                guild_id: guild,
+                action: ovvc_core::ModerationAction::Purge {
+                    target: message.id().expect("message id"),
+                    reason: "off topic".to_string(),
+                },
+            })
+            .await
+            .expect("purge the message")
+        else {
+            panic!("expected the purged event");
+        };
+        assert!(matches!(purge.body.kind, EventKind::MessagePurged { .. }));
     }
 
     #[tokio::test]

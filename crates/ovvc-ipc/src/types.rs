@@ -79,7 +79,11 @@ use crate::transport::Endpoint;
 /// Version 11.5 appends `Op::RoleWrite`, which carries one [`RoleWrite`] and
 /// reuses `Reply::Event` (or `Reply::Unit` for a clear), behind the
 /// daemon-only `role-write` capability. No existing discriminant moves.
-pub const IPC_PROTOCOL: &str = "11.5";
+/// Version 11.6 appends `Op::Moderation` and `Op::ModerationState`, which
+/// carry a [`ModerationAction`] and answer [`Reply::Event`] and
+/// [`Reply::ModerationState`], behind the daemon-only `moderation` capability.
+/// No existing discriminant moves.
+pub const IPC_PROTOCOL: &str = "11.6";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -191,7 +195,11 @@ pub const IPC_PROTOCOL: &str = "11.5";
 ///    `Reply::Event` (or `Reply::Unit` for an override clear), behind the
 ///    daemon-only `role-write` capability. It is appended after `ListThreads`
 ///    so no existing discriminant moves.
-pub const IPC_VERSION: u16 = 32;
+/// 33: protocol 11.6. `Op::Moderation` carries one `ModerationAction` and
+///    answers `Reply::Event`; `Op::ModerationState` answers the caller's own
+///    `Reply::ModerationState`. Both are appended after `RoleWrite` behind the
+///    daemon-only `moderation` capability, so no existing discriminant moves.
+pub const IPC_VERSION: u16 = 33;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -290,6 +298,13 @@ pub const CAP_THREADS: &str = "threads";
 /// and the UI can say the tab is read-only instead of sending a write it knows
 /// will fail.
 pub const CAP_ROLE_WRITE: &str = "role-write";
+/// The daemon accepts [`Op::Moderation`] for kick, ban, timeout and purge, and
+/// can answer [`Op::ModerationState`] with the caller's own state.
+///
+/// It is advertised by the daemon only. A frontend checks it before sending a
+/// moderation write or a state read, so an older daemon is never asked for an
+/// op it cannot decode and the UI can hide the action instead of failing.
+pub const CAP_MODERATION: &str = "moderation";
 
 /// Everything this build's daemon can serve.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -313,6 +328,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_PERMISSIONS,
     CAP_THREADS,
     CAP_ROLE_WRITE,
+    CAP_MODERATION,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -598,6 +614,7 @@ pub struct ChannelTreeDto {
 
 pub use ovvc_core::RoleWrite;
 pub use ovvc_core::{Diagnostic, ErrorClass, NotificationSettings, QuietHours};
+pub use ovvc_core::{ModerationAction, ModerationState};
 
 /// Counters for the local member's audio engine in one call.
 ///
@@ -1027,6 +1044,27 @@ pub enum Op {
         guild_id: GuildId,
         write: RoleWrite,
     },
+    /// One durable moderation action: kick, ban, timeout or purge.
+    ///
+    /// The daemon signs as its local identity and appends the event through
+    /// the ordinary local gate, so the same `authorize()` rules, moderation
+    /// rank and ban/timeout checks apply as for an imported event. A refused
+    /// action returns the classed error and writes nothing. The reply is
+    /// [`Reply::Event`] carrying the signed event. Appended after
+    /// [`Op::RoleWrite`] so no earlier discriminant moves; gated by
+    /// [`CAP_MODERATION`].
+    Moderation {
+        guild_id: GuildId,
+        action: ModerationAction,
+    },
+    /// The local author's own ban/timeout state in one guild.
+    ///
+    /// Only actions in force are reported: an expired ban or timeout is
+    /// filtered out. The reply is [`Reply::ModerationState`]. Appended after
+    /// [`Op::Moderation`] and gated by [`CAP_MODERATION`].
+    ModerationState {
+        guild_id: GuildId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1106,6 +1144,10 @@ pub enum Reply {
     /// Threads in one parent channel, from [`Op::ListThreads`]. Appended after
     /// [`Reply::Permissions`]; an older daemon never sends it.
     Threads(Vec<ThreadView>),
+    /// The local author's own active ban/timeout state, from
+    /// [`Op::ModerationState`]. Appended after [`Reply::Threads`]; an older
+    /// daemon never sends it.
+    ModerationState(ModerationState),
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -1481,8 +1523,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "11.5");
-        assert_eq!(IPC_VERSION, 32);
+        assert_eq!(IPC_PROTOCOL, "11.6");
+        assert_eq!(IPC_VERSION, 33);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
         // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
         // both the audio event and the welcome are unsafe to decode from an
@@ -1889,8 +1931,8 @@ mod tests {
 
     #[test]
     fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.5");
-        assert_eq!(IPC_VERSION, 32);
+        assert_eq!(IPC_PROTOCOL, "11.6");
+        assert_eq!(IPC_VERSION, 33);
     }
 
     #[test]
@@ -2007,6 +2049,103 @@ mod tests {
         // A clear answers with a bare unit, not a new reply variant.
         let cleared = Reply::Unit;
         assert_eq!(roundtrip(&cleared), cleared);
+    }
+
+    #[test]
+    fn every_moderation_action_and_reply_roundtrips() {
+        let guild_id = GuildId([21u8; 32]);
+        let target = AuthorId([22u8; 32]);
+        let message_id = EventId([23u8; 32]);
+
+        let actions = [
+            ModerationAction::Kick {
+                target,
+                reason: "spam".to_string(),
+            },
+            ModerationAction::Ban {
+                target,
+                until: None,
+                reason: "raid".to_string(),
+            },
+            ModerationAction::Ban {
+                target,
+                until: Some(1_700_000_000),
+                reason: "cool off".to_string(),
+            },
+            ModerationAction::Timeout {
+                target,
+                until: 1_700_000_000,
+                reason: "slow down".to_string(),
+            },
+            ModerationAction::Purge {
+                target: message_id,
+                reason: "off topic".to_string(),
+            },
+        ];
+        for action in actions {
+            let request = Op::Moderation {
+                guild_id,
+                action: action.clone(),
+            };
+            assert_eq!(roundtrip(&request), request);
+        }
+
+        let state_request = Op::ModerationState { guild_id };
+        assert_eq!(roundtrip(&state_request), state_request);
+
+        let identity = ovvc_core::Identity::from_seed([24u8; 32]);
+        let event = identity
+            .sign_body(ovvc_core::EventBody {
+                version: ovvc_core::EVENT_VERSION,
+                guild_id,
+                channel_id: None,
+                author: identity.author_id(),
+                seq: 0,
+                lamport: 1,
+                timestamp: ovvc_core::now_unix(),
+                prev: None,
+                kind: ovvc_core::EventKind::MemberKicked {
+                    target,
+                    reason: "spam".to_string(),
+                },
+            })
+            .expect("sign moderation event");
+        let written = Reply::Event(event);
+        assert_eq!(roundtrip(&written), written);
+
+        let empty = Reply::ModerationState(ModerationState::default());
+        assert_eq!(roundtrip(&empty), empty);
+        let active = Reply::ModerationState(ModerationState {
+            ban: Some(ovvc_core::BanStatus {
+                until: None,
+                reason: "raid".to_string(),
+            }),
+            timeout: Some(ovvc_core::TimeoutStatus {
+                until: 1_700_000_000,
+                reason: "slow down".to_string(),
+            }),
+        });
+        assert_eq!(roundtrip(&active), active);
+    }
+
+    #[test]
+    fn the_moderation_capability_is_advertised_by_the_daemon() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_MODERATION));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_MODERATION));
+        let welcome = Welcome::for_daemon(
+            "0.1.0",
+            AuthorId([1u8; 32]),
+            "00",
+            None,
+            "/d",
+            Endpoint::Unix("/s".into()),
+        );
+        assert!(
+            welcome
+                .capabilities
+                .iter()
+                .any(|name| name == CAP_MODERATION)
+        );
     }
 
     #[test]

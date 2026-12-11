@@ -26,9 +26,10 @@ use ovvc_core::model::{
     direct_guild_id, now_unix, supported_event_version,
 };
 use ovvc_core::roles::{
-    AuthorizeFacts, DEFAULT_EVERYONE, MAX_REASON_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_POSITION,
-    MAX_ROLES_PER_GUILD, MAX_TIMEOUT_SECS, ModerationTarget, Permission, Role, RoleOverride,
-    RoleWrite, authorize, effective_permissions, everyone_role_id, highest_rank, roles_of,
+    AuthorizeFacts, BanStatus, DEFAULT_EVERYONE, MAX_REASON_BYTES, MAX_ROLE_NAME_BYTES,
+    MAX_ROLE_POSITION, MAX_ROLES_PER_GUILD, MAX_TIMEOUT_SECS, ModerationAction, ModerationState,
+    ModerationTarget, Permission, Role, RoleOverride, RoleWrite, TimeoutStatus, authorize,
+    effective_permissions, everyone_role_id, highest_rank, roles_of,
 };
 use ovvc_core::timeline::{TimelineEntry, timeline};
 use ovvc_core::{
@@ -1687,6 +1688,17 @@ impl Store {
         if !roster_established {
             log_legacy_membership(body.guild_id);
         }
+        // A ban or a live timeout is checked before roster membership so a
+        // restricted author is refused for the moderation reason, not a role
+        // class. The event's own position decides whether the restriction was
+        // already in force, so syncing content authored before the ban works.
+        if guild.is_some() {
+            let position = SyncCursor {
+                lamport: body.lamport,
+                event_id: Some(event_id),
+            };
+            self.check_moderation_inner(body, Some(position))?;
+        }
         let founder_is_author = guild
             .as_ref()
             .is_some_and(|guild| guild.founder == body.author);
@@ -2513,7 +2525,155 @@ impl Store {
         Ok(())
     }
 
-    /// One role definition at the head, if it has not been deleted.
+    /// The ban row recorded for `author`, if any.
+    fn ban_row_inner(&self, guild_id: GuildId, author: AuthorId) -> Result<Option<BanRow>> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(BANS)?;
+        let Some(value) = table.get(ban_key(guild_id, author).as_slice())? else {
+            return Ok(None);
+        };
+        Ok(Some(postcard::from_bytes(value.value())?))
+    }
+
+    /// The timeout row recorded for `author`, if any.
+    fn timeout_row_inner(&self, guild_id: GuildId, author: AuthorId) -> Result<Option<TimeoutRow>> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(TIMEOUTS)?;
+        let Some(value) = table.get(timeout_key(guild_id, author).as_slice())? else {
+            return Ok(None);
+        };
+        Ok(Some(postcard::from_bytes(value.value())?))
+    }
+
+    /// Whether a live ban applies to an event at `position`.
+    ///
+    /// `position = None` is a local write at the head, which is always after
+    /// every recorded event. An import passes the event's own
+    /// `(lamport, event_id)`, so content authored before the ban still imports
+    /// and only later content is refused. `until: None` is indefinite; an
+    /// expired `until` stops applying.
+    fn ban_applies_inner(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        position: Option<SyncCursor>,
+        now: u64,
+    ) -> Result<bool> {
+        let Some(row) = self.ban_row_inner(guild_id, author)? else {
+            return Ok(false);
+        };
+        if row.until.is_some_and(|until| now >= until) {
+            return Ok(false);
+        }
+        let Some(position) = position else {
+            return Ok(true);
+        };
+        let Some(event_id) = position.event_id else {
+            return Ok(true);
+        };
+        Ok((row.lamport, row.event_id) < (position.lamport, event_id))
+    }
+
+    /// Whether a live timeout applies to content authored at `timestamp`.
+    ///
+    /// The event's signed timestamp is what decides "was this written during
+    /// the timeout", so two peers agree without sharing a wall clock. An
+    /// expired deadline stops applying, and an event authored before the
+    /// timeout event is not refused.
+    fn timeout_applies_inner(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        timestamp: u64,
+        position: Option<SyncCursor>,
+    ) -> Result<bool> {
+        let Some(row) = self.timeout_row_inner(guild_id, author)? else {
+            return Ok(false);
+        };
+        if timestamp >= row.until {
+            return Ok(false);
+        }
+        let Some(position) = position else {
+            return Ok(true);
+        };
+        let Some(event_id) = position.event_id else {
+            return Ok(true);
+        };
+        Ok((row.lamport, row.event_id) < (position.lamport, event_id))
+    }
+
+    /// Whether `kind` is content a timeout suppresses.
+    ///
+    /// Reads (`ReadUpTo`), membership and moderation actions stay available;
+    /// a timed-out member can still open the guild, read history and leave.
+    fn kind_is_timed_out_content(kind: &EventKind) -> bool {
+        matches!(
+            kind,
+            EventKind::Message { .. }
+                | EventKind::MessageV2 { .. }
+                | EventKind::MessageV3 { .. }
+                | EventKind::MessageEdited { .. }
+                | EventKind::MessageDeleted { .. }
+                | EventKind::ReactionAdded { .. }
+                | EventKind::ReactionRemoved { .. }
+        )
+    }
+
+    /// The moderation-state gate shared by the import and local write paths.
+    ///
+    /// A ban refuses every later event from its target, including a rejoin,
+    /// until it expires. A timeout refuses only new content, so reading still
+    /// works. The check runs before the role gate so a banned or timed-out
+    /// author is refused for the right reason rather than with a role class.
+    fn check_moderation_inner(&self, body: &EventBody, position: Option<SyncCursor>) -> Result<()> {
+        if matches!(body.kind, EventKind::GuildCreated { .. }) {
+            return Ok(());
+        }
+        let now = now_unix();
+        if self.ban_applies_inner(body.guild_id, body.author, position, now)? {
+            return Err(CoreError::InvalidInput(format!(
+                "banned from commune {}: {} may not write until the ban is lifted or expires",
+                body.guild_id, body.author
+            ))
+            .into());
+        }
+        if Self::kind_is_timed_out_content(&body.kind)
+            && self.timeout_applies_inner(body.guild_id, body.author, body.timestamp, position)?
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "timed out in commune {}: {} may not post until the timeout expires",
+                body.guild_id, body.author
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The caller-visible moderation state, filtered to actions in force.
+    fn moderation_state_inner(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+    ) -> Result<ModerationState> {
+        let now = now_unix();
+        let ban = self
+            .ban_row_inner(guild_id, author)?
+            .filter(|row| row.until.is_none_or(|until| now < until))
+            .map(|row| BanStatus {
+                until: row.until,
+                reason: row.reason,
+            });
+        let timeout = self
+            .timeout_row_inner(guild_id, author)?
+            .filter(|row| now < row.until)
+            .map(|row| TimeoutStatus {
+                until: row.until,
+                reason: row.reason,
+            });
+        Ok(ModerationState { ban, timeout })
+    }
     fn role_inner(&self, guild_id: GuildId, role_id: RoleId) -> Result<Option<Role>> {
         let db = self.guild_db(guild_id)?;
         let txn = db.begin_read()?;
@@ -2953,6 +3113,10 @@ impl Store {
             }
             return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
         };
+        // The same moderation-state gate the import path runs. A local caller
+        // cannot append what a peer would refuse just because it holds the
+        // identity.
+        self.check_moderation_inner(body, None)?;
         if !kind_is_admission_event(&body.kind)
             && body.author != guild.founder
             && self.roster_established_inner(body.guild_id)?
@@ -3138,6 +3302,115 @@ impl Store {
         // an imported event: membership, `MANAGE_ROLES`, rank, permission
         // subset, `@everyone` and unknown-bit hygiene all run there.
         self.append_new_event(guild_id, None, kind, identity)
+    }
+
+    /// Map one [`ModerationAction`] to the signed event the log carries.
+    ///
+    /// The structural checks that `validate_import` applies to a peer event
+    /// run here too, because the local gate authorizes but does not re-run
+    /// them. Authorization (the action's bit, rank and the founder protection)
+    /// stays in the ordinary local gate, so this path cannot diverge from the
+    /// import path.
+    fn append_moderation_inner(
+        &mut self,
+        guild_id: GuildId,
+        action: ModerationAction,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        let author = identity.author_id();
+        let timestamp = now_unix();
+        let kind = match action {
+            ModerationAction::Kick { target, reason } => {
+                self.validate_local_moderation_target(guild_id, author, target, &reason)?;
+                EventKind::MemberKicked { target, reason }
+            }
+            ModerationAction::Ban {
+                target,
+                until,
+                reason,
+            } => {
+                self.validate_local_moderation_target(guild_id, author, target, &reason)?;
+                if let Some(until) = until {
+                    validate_until(until, timestamp)?;
+                }
+                EventKind::MemberBanned {
+                    target,
+                    until,
+                    reason,
+                }
+            }
+            ModerationAction::Timeout {
+                target,
+                until,
+                reason,
+            } => {
+                self.validate_local_moderation_target(guild_id, author, target, &reason)?;
+                validate_until(until, timestamp)?;
+                EventKind::MemberTimedOut {
+                    target,
+                    until,
+                    reason,
+                }
+            }
+            ModerationAction::Purge { target, reason } => {
+                validate_reason(&reason)?;
+                let Some(target_event) = self.get_event_inner(guild_id, target)? else {
+                    return Err(CoreError::NotFound(format!(
+                        "purge target {target} in commune {guild_id}"
+                    ))
+                    .into());
+                };
+                if !target_event.body.kind.is_message() {
+                    return Err(CoreError::InvalidInput(format!(
+                        "purge target {target} is not a message"
+                    ))
+                    .into());
+                }
+                EventKind::MessagePurged { target, reason }
+            }
+        };
+        let channel_id = match &kind {
+            EventKind::MessagePurged { target, .. } => self
+                .get_event_inner(guild_id, *target)?
+                .and_then(|event| event.body.channel_id),
+            _ => None,
+        };
+        self.append_new_event_at(guild_id, channel_id, kind, timestamp, identity)
+    }
+
+    /// The local form of [`Self::validate_moderation_target`].
+    ///
+    /// The event id is not known before signing, so the position is the head
+    /// of the log: a target already kicked or banned is not on the roster and
+    /// is refused, exactly as a later import would refuse the same action.
+    fn validate_local_moderation_target(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        target: AuthorId,
+        reason: &str,
+    ) -> Result<()> {
+        if target == author {
+            return Err(CoreError::InvalidInput(
+                "a moderation event cannot name its own author".to_string(),
+            )
+            .into());
+        }
+        validate_reason(reason)?;
+        let at_head = SyncCursor {
+            lamport: u64::MAX,
+            event_id: Some(EventId([0xff; 32])),
+        };
+        if !self.author_was_member_at_inner(guild_id, target, at_head)? {
+            return Err(CoreError::InvalidInput(format!(
+                "{ROSTER_NOT_MEMBER_ERROR}: moderation target {target} is not a member of commune {guild_id} at the head of its log"
+            ))
+            .into());
+        }
+        Ok(())
     }
 
     /// The read side of the role gate, used by the transport for requests that
@@ -4242,6 +4515,24 @@ impl Store {
         kind: EventKind,
         identity: &Identity,
     ) -> Result<SignedEvent> {
+        let timestamp = now_unix();
+        self.append_new_event_at(guild_id, channel_id, kind, timestamp, identity)
+    }
+
+    /// `append_new_event` with an explicit timestamp.
+    ///
+    /// A moderation write validates `until` against the event's own timestamp,
+    /// so the two must be the same value; generating a second `now_unix()` in
+    /// between could make a local event fail the structural rule its peer
+    /// applies on import.
+    fn append_new_event_at(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: Option<ChannelId>,
+        kind: EventKind,
+        timestamp: u64,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
         let author = identity.author_id();
         let state = self.read_author_state(guild_id, author)?;
         let clock = self.read_guild_clock(guild_id)?;
@@ -4261,7 +4552,7 @@ impl Store {
             author,
             seq,
             lamport,
-            timestamp: now_unix(),
+            timestamp,
             prev: state.prev,
             kind,
         };
@@ -5200,10 +5491,15 @@ fn write_role_history(
 }
 
 /// The ban row a `MemberBanned` records. `until: None` is indefinite.
+///
+/// `lamport`/`event_id` name the ban event's position so a sync of content
+/// authored before the ban is still accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct BanRow {
     until: Option<u64>,
     reason: String,
+    lamport: u64,
+    event_id: EventId,
 }
 
 /// The row a `MemberTimedOut` records. `until` is an absolute timestamp.
@@ -5211,6 +5507,8 @@ struct BanRow {
 struct TimeoutRow {
     until: u64,
     reason: String,
+    lamport: u64,
+    event_id: EventId,
 }
 
 fn ban_key(guild_id: GuildId, author: AuthorId) -> Vec<u8> {
@@ -5785,6 +6083,8 @@ fn insert_guild_event_indexes(
                 let row = BanRow {
                     until: *until,
                     reason: reason.trim().to_string(),
+                    lamport: body.lamport,
+                    event_id,
                 };
                 let mut table = txn.open_table(BANS)?;
                 let value = postcard::to_allocvec(&row)?;
@@ -5800,6 +6100,8 @@ fn insert_guild_event_indexes(
                 let row = TimeoutRow {
                     until: *until,
                     reason: reason.trim().to_string(),
+                    lamport: body.lamport,
+                    event_id,
                 };
                 let mut table = txn.open_table(TIMEOUTS)?;
                 let value = postcard::to_allocvec(&row)?;
@@ -6047,6 +6349,49 @@ fn update_derived_indexes(
                 message_id_author_key(guild_id, *target, body.author).as_slice(),
                 [1u8].as_slice(),
             )?;
+        }
+        // A purge hides the message for everyone, so the tombstone is keyed by
+        // the *message's* author, not the moderator's. `search` looks it up
+        // with that key, and the timeline treats the message as deleted.
+        EventKind::MessagePurged { target, .. } => {
+            let target_author = {
+                let table = txn.open_table(MESSAGE_AUTHOR)?;
+                table
+                    .get(message_id_key(guild_id, *target).as_slice())?
+                    .map(|value| value.value().to_vec())
+            };
+            if let Some(target_author) = target_author {
+                let target_author = AuthorId::from_slice(&target_author)?;
+                let mut table = txn.open_table(MESSAGE_DELETED)?;
+                table.insert(
+                    message_id_author_key(guild_id, *target, target_author).as_slice(),
+                    [1u8].as_slice(),
+                )?;
+                if target_author == body.author {
+                    activity.message_count = activity.message_count.saturating_sub(1);
+                } else {
+                    // The purger's activity row is the one this function
+                    // writes at the end; decrement the message author's row
+                    // separately.
+                    let key = member_key(guild_id, target_author);
+                    let current = {
+                        let table = txn.open_table(AUTHOR_ACTIVITY)?;
+                        match table.get(key.as_slice())? {
+                            Some(value) => {
+                                Some(postcard::from_bytes::<AuthorActivity>(value.value())?)
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some(mut target_activity) = current {
+                        target_activity.message_count =
+                            target_activity.message_count.saturating_sub(1);
+                        let value = postcard::to_allocvec(&target_activity)?;
+                        let mut table = txn.open_table(AUTHOR_ACTIVITY)?;
+                        table.insert(key.as_slice(), value.as_slice())?;
+                    }
+                }
+            }
         }
         EventKind::MemberProfileUpdated {
             about,
@@ -6659,6 +7004,21 @@ impl Storage for Store {
     ) -> CoreResult<SignedEvent> {
         self.flush_import_batch()?;
         core_result(self.append_role_write_inner(guild_id, write, identity))
+    }
+
+    fn append_moderation(
+        &mut self,
+        guild_id: GuildId,
+        action: ModerationAction,
+        identity: &Identity,
+    ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
+        core_result(self.append_moderation_inner(guild_id, action, identity))
+    }
+
+    fn moderation_state(&self, guild_id: GuildId, author: AuthorId) -> CoreResult<ModerationState> {
+        self.flush_import_batch()?;
+        core_result(self.moderation_state_inner(guild_id, author))
     }
 
     fn roster_adoption(&self, guild_id: GuildId) -> CoreResult<Option<RosterAdoption>> {

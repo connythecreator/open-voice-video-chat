@@ -67,10 +67,11 @@ pub use ovvc_core::{
     EventPage, GuildId, GuildMeta, Identity, Invite, InviteBody, MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENT_MIME_BYTES, MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_MESSAGE,
     MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
-    MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, NotificationSettings,
-    QuietHours, Reaction, ReplyRef, RoleWrite, SearchHit, SearchPage, SharedStorage, SignedEvent,
-    Storage, SyncCursor, ThreadView, TimelineEntry, direct_guild_id, has_mention_syntax,
-    hash_bytes, human_size, parse_mentions, shared_storage, timeline, toggle_id,
+    MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, ModerationAction,
+    ModerationState, NotificationSettings, QuietHours, Reaction, ReplyRef, RoleWrite, SearchHit,
+    SearchPage, SharedStorage, SignedEvent, Storage, SyncCursor, ThreadView, TimelineEntry,
+    direct_guild_id, has_mention_syntax, hash_bytes, human_size, parse_mentions, shared_storage,
+    timeline, toggle_id,
 };
 pub use ovvc_core::{Diagnostic, ErrorClass};
 pub use ovvc_media::VoiceAudioStats;
@@ -1143,6 +1144,28 @@ impl Client {
             .append_role_write(guild_id, write, &self.runtime.identity)?;
         self.publish(guild_id, event.clone());
         Ok(if clears { None } else { Some(event) })
+    }
+
+    /// Apply one durable moderation action and broadcast the signed event.
+    ///
+    /// The store appends the event through the ordinary local gate, so the
+    /// same authorization rules, rank checks and ban/timeout state checks an
+    /// imported event meets apply here. A refused action returns the gate's
+    /// error and writes nothing.
+    pub fn moderation(&self, guild_id: GuildId, action: ModerationAction) -> Result<SignedEvent> {
+        let event = self
+            .store()
+            .append_moderation(guild_id, action, &self.runtime.identity)?;
+        self.publish(guild_id, event.clone());
+        Ok(event)
+    }
+
+    /// The local author's own active ban/timeout state in one guild.
+    ///
+    /// An expired ban or timeout is filtered out by the store, so a caller can
+    /// render "banned until X" without re-implementing the expiry rule.
+    pub fn moderation_state(&self, guild_id: GuildId) -> Result<ModerationState> {
+        Ok(self.store().moderation_state(guild_id, self.author_id())?)
     }
 
     /// The effective permission bits the local author holds in one channel.
