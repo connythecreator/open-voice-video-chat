@@ -2385,11 +2385,23 @@ fn import_and_announce(
         let _ = event_tx.send(NodeEvent::Error(format!("rejected event: {message}")));
         return Err(message);
     }
-    match store
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .import_event(event.clone())
-    {
+    // A live delivery is not a page: it must be durable before it is
+    // acknowledged, so settle the store's open import batch in the same lock
+    // that imported the event. A sync page imports in bulk and settles once at
+    // the page boundary instead (see the `Events` response handler).
+    let outcome = {
+        let mut store = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let outcome = store.import_event(event.clone());
+        if outcome.is_ok() {
+            // Reading the clock is an ordinary store call, and the store
+            // commits an open import page before answering one.
+            let _ = store.guild_lamport(guild_id);
+        }
+        outcome
+    };
+    match outcome {
         Ok(imported) => {
             if imported {
                 // Every event kind reaches the frontend: messages render,
@@ -3589,6 +3601,13 @@ fn handle_response(
             let mut cursor = pending.cursor;
             let mut usable = 0u32;
             let mut blocked = false;
+            // One lock for the whole page. The store batches a page's log
+            // fsync and its guild+meta transactions internally, so importing
+            // the page does not interleave a commit per event with the event
+            // loop. The lock is released after the page-boundary settle below.
+            let mut store = store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for event in events {
                 if event.body.guild_id != guild_id {
                     let _ = event_tx.send(NodeEvent::Error(format!(
@@ -3610,26 +3629,41 @@ fn handle_response(
                     // so this is unreachable in practice.
                     continue;
                 };
-                match import_and_announce(
-                    swarm,
-                    state,
-                    store,
-                    event_tx,
-                    guild_id,
-                    event,
-                    Some(peer),
-                    // A sync page is not forwarded per event; every other peer
-                    // recovers it on its own periodic resync. This is what
-                    // keeps a large page from becoming one request per event
-                    // per peer.
-                    false,
-                ) {
+                // A store that joined through an invite is pinned to that
+                // invite's founder. The first `GuildCreated` is what claims a
+                // guild id, so a different author here is a takeover attempt.
+                let invited_founder_mismatch = state.expected_founder.is_some_and(|founder| {
+                    matches!(&event.body.kind, EventKind::GuildCreated { .. })
+                        && event.body.author != founder
+                });
+                let outcome = if invited_founder_mismatch {
+                    let _ = event_tx.send(NodeEvent::Error(
+                        "rejected event: guild founder does not match the invite".to_string(),
+                    ));
+                    Err(())
+                } else {
+                    match store.import_event(event.clone()) {
+                        Ok(imported) => {
+                            if imported {
+                                let _ = event_tx.send(NodeEvent::Event(event.clone()));
+                            }
+                            Ok(imported)
+                        }
+                        Err(error) => {
+                            let _ = event_tx.send(NodeEvent::Error(format!(
+                                "rejected event from {peer}: {error}"
+                            )));
+                            Err(())
+                        }
+                    }
+                };
+                match outcome {
                     Ok(_) => {
                         state.sync_rejects.remove(&event_id);
                         cursor = next;
                         usable += 1;
                     }
-                    Err(_) => {
+                    Err(()) => {
                         let attempts = state.sync_rejects.entry(event_id).or_insert(0);
                         *attempts = attempts.saturating_add(1);
                         if *attempts >= SYNC_REJECT_MAX_ATTEMPTS {
@@ -3650,6 +3684,12 @@ fn handle_response(
                     }
                 }
             }
+            // The page is a durability boundary. Settle any batch the store is
+            // still holding before the cursor moves past it; reading the clock
+            // is an ordinary store call and the store commits an open import
+            // page before answering one.
+            let _ = store.guild_lamport(guild_id);
+            drop(store);
 
             if usable > 0 {
                 trace_net!(

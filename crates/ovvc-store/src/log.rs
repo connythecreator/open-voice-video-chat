@@ -131,6 +131,21 @@ pub struct AppendLog {
     file: File,
     segment: u32,
     offset: u64,
+    /// Start of the most recently written record in the current segment.
+    ///
+    /// The durable cursor names this boundary rather than the end of the file,
+    /// so the next open re-reads exactly one record: the one that a crash or a
+    /// bit flip could have torn. Everything before it is already indexed.
+    last_record_start: u64,
+    /// `(segment, byte length)` of every sealed segment before `segment`.
+    ///
+    /// Cached so [`AppendLog::position`] is O(1): the durable cursor is now
+    /// written on the import path, and stat-ing every segment per event would
+    /// put an O(segments) syscall burst in front of every append.
+    sealed: Vec<(u32, u64)>,
+    /// Whether opening cut a torn or corrupt tail. Recovery uses this to prune
+    /// the index row of the record that is no longer on disk.
+    truncated: bool,
 }
 
 impl AppendLog {
@@ -157,19 +172,69 @@ impl AppendLog {
             })
             .map(|(_, offset)| offset);
 
+        let pre_len = fs::metadata(segment_path(&events_dir, segment))
+            .ok()
+            .map(|metadata| metadata.len());
         let mut file = open_segment(&events_dir, segment, resume)?;
         let offset = file.metadata()?.len();
         file.seek(SeekFrom::End(0))?;
+        let truncated = pre_len.is_some_and(|len| len > offset);
+
+        // Everything before the segment being appended to is sealed, and its
+        // length cannot change again. The newest segment is repaired above, so
+        // its post-repair length is the one in `offset`.
+        let mut sealed = Vec::new();
+        for (id, path) in &segments {
+            if *id >= segment {
+                break;
+            }
+            sealed.push((*id, fs::metadata(path)?.len()));
+        }
 
         Ok(Self {
             events_dir,
             file,
             segment,
             offset,
+            last_record_start: offset,
+            sealed,
+            truncated,
         })
     }
 
+    /// Whether opening cut a torn or corrupt tail from the newest segment.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Append one record and make it durable before returning.
+    ///
+    /// Single-event callers (local writes, the structural half of an import)
+    /// keep the per-record contract. The page importer uses
+    /// [`AppendLog::append_unsynced`] and one [`AppendLog::sync_data`] instead.
     pub fn append(&mut self, payload: &[u8]) -> Result<EventLocation> {
+        let location = self.append_unsynced(payload)?;
+        if let Err(error) = self.sync_data() {
+            // The record is not durable, so cut it rather than leave a record
+            // for a later append to sit behind. `location.offset` is relative
+            // to the current segment, which a rotation may have just changed.
+            let start = location.offset.saturating_sub(4);
+            let _ = self.file.set_len(start);
+            let _ = self.file.seek(SeekFrom::Start(start));
+            self.offset = start;
+            self.last_record_start = start;
+            return Err(error);
+        }
+        Ok(location)
+    }
+
+    /// Append one record without an fsync.
+    ///
+    /// The bytes are visible to readers (including the recovery scan of the
+    /// same process) but a crash may lose or tear them until [`sync_data`]
+    /// runs. A caller that returns success to a peer must call `sync_data`
+    /// before acknowledging, which is what the import page batch does.
+    pub fn append_unsynced(&mut self, payload: &[u8]) -> Result<EventLocation> {
         let payload_len =
             u32::try_from(payload.len()).map_err(|_| CoreError::EventTooLarge(payload.len()))?;
         // The scanner refuses to allocate past this bound; never write a record
@@ -193,7 +258,6 @@ impl AppendLog {
             self.file.write_all(&RecordHeader::encode(payload_len))?;
             self.file.write_all(payload)?;
             self.file.write_all(&checksum.to_le_bytes())?;
-            self.file.sync_data()?;
             Ok(())
         })();
 
@@ -206,12 +270,34 @@ impl AppendLog {
         }
 
         self.offset = offset + record_len;
+        self.last_record_start = offset;
 
         Ok(EventLocation {
             segment: self.segment,
             offset: payload_offset,
             len: payload_len,
         })
+    }
+
+    /// Make every record written so far durable.
+    pub fn sync_data(&mut self) -> Result<()> {
+        self.file.sync_data()?;
+        Ok(())
+    }
+
+    /// Where appends have reached, in the shape recovery persists.
+    ///
+    /// `next_offset` is the start of the newest record, not the end of the
+    /// file: the next open re-reads that one record (so a torn tail is still
+    /// repaired) and replays only what follows it. The batch commits this in
+    /// the same meta transaction as its index rows, so a crash leaves the
+    /// cursor before the unindexed page.
+    pub fn position(&self) -> ScanPosition {
+        ScanPosition {
+            segment: self.segment,
+            next_offset: self.last_record_start,
+            sealed: self.sealed.clone(),
+        }
     }
 
     /// Move to the next segment.
@@ -232,9 +318,12 @@ impl AppendLog {
         let mut file = open_segment(&self.events_dir, segment, None)?;
         let offset = file.metadata()?.len();
         file.seek(SeekFrom::End(0))?;
+        // The segment we are leaving is now sealed at its final length.
+        self.sealed.push((self.segment, self.offset));
         self.segment = segment;
         self.file = file;
         self.offset = offset;
+        self.last_record_start = offset;
         Ok(())
     }
 }
