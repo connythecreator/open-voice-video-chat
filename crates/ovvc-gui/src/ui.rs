@@ -48,10 +48,7 @@ enum DetailItem {
     QuietHours,
     MemberPanelDefault,
     NetworkAddresses,
-    Trust,
-    Transport,
     Roles,
-    MediaKeys,
     Diagnostics,
     Policy,
 }
@@ -122,24 +119,9 @@ const DETAIL_ROWS: &[DetailRow] = &[
         label: "connection",
     },
     DetailRow {
-        item: DetailItem::Trust,
-        min: DetailLevel::Expert,
-        label: "trust",
-    },
-    DetailRow {
-        item: DetailItem::Transport,
-        min: DetailLevel::Expert,
-        label: "transport",
-    },
-    DetailRow {
         item: DetailItem::Roles,
         min: DetailLevel::Expert,
         label: "roles",
-    },
-    DetailRow {
-        item: DetailItem::MediaKeys,
-        min: DetailLevel::Expert,
-        label: "media keys",
     },
     DetailRow {
         item: DetailItem::Diagnostics,
@@ -1004,10 +986,11 @@ fn draw_member_panel(
                     }
                 });
 
-            // Expert adds exactly one connection block, at the bottom of the
-            // rail. It is the single home for trust, key epoch and transport.
-            if visible(DetailItem::Trust, state.detail_level) {
-                expert_connection_block(ui, state, t);
+            // Advanced adds one connection block at the bottom of the rail. It
+            // names only the plain connection state; cryptographic and
+            // transport detail stays in the log and `ovvc doctor`.
+            if visible(DetailItem::Connection, state.detail_level) {
+                connection_block(ui, state, t);
             }
         });
 }
@@ -1119,32 +1102,28 @@ fn current_user_card(
     }
 }
 
-/// The one expert block on a chat or DM screen. Voice owns its own block in
-/// the call panel instead.
-fn expert_connection_block(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
+/// The one connection block on a chat or DM screen. It says whether the
+/// window is connected and how many peers are present; trust, key and
+/// transport detail stay in the log and `ovvc doctor`.
+fn connection_block(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
     ui.add_space(6.0);
     section_header(ui, "connection", t);
     let facts = connection_facts(state);
+    let status = if state.connect_requested.is_some() {
+        "reconnecting…"
+    } else {
+        facts.status_word()
+    };
     ui.label(
-        RichText::new(format!("trust signed · {}", facts.epoch_label()))
+        RichText::new(status)
             .size(m::TYPE_MICRO)
-            .color(t.muted),
+            .color(if facts.online { t.green } else { t.muted }),
     );
-    ui.label(
-        RichText::new(format!("transport {}", facts.transport))
-            .size(m::TYPE_MICRO)
-            .color(t.muted),
-    );
-    if let Some(connection) = &state.connection
-        && let Some(nat) = &connection.nat
-    {
+    if facts.online {
         ui.label(
-            RichText::new(format!(
-                "nat {} · {} ({} samples)",
-                nat.mapping, nat.allocation, nat.observations
-            ))
-            .size(m::TYPE_MICRO)
-            .color(t.muted),
+            RichText::new(facts.peer_label())
+                .size(m::TYPE_MICRO)
+                .color(t.muted),
         );
     }
 }
@@ -1752,9 +1731,8 @@ fn draw_voice_panel(
     if joined_here {
         if let Some(audio) = &audio {
             if visible(DetailItem::Roles, state.detail_level) {
-                // One expert connection block owns the roles, audio backend,
-                // link counters, E2EE epoch and trust. Nothing repeats it in
-                // the roster or the status line.
+                // Expert still names the call shape, but not the media or
+                // cryptographic path behind it.
                 ui.add_space(3.0);
                 section_header(ui, "connection", t);
                 ui.label(
@@ -1765,83 +1743,15 @@ fn draw_voice_panel(
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
                 );
-                ui.label(
-                    RichText::new(ovvc_frontend::media_label(
-                        &snapshot.topology,
-                        snapshot.hub_policy,
-                    ))
-                    .size(m::TYPE_MICRO)
-                    .color(t.muted),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "audio: backend={} peers={} latency={}ms xruns={} profile={} downlink={}",
-                        audio.backend,
-                        audio.peers,
-                        audio.latency_ms,
-                        audio.xruns,
-                        audio.profile.name(),
-                        audio
-                            .downlink_profile
-                            .map(|profile| profile.name())
-                            .unwrap_or("none")
-                    ))
-                    .size(m::TYPE_MICRO)
-                    .color(t.muted),
-                );
-                let link = voice_link_line(audio);
-                let color = transport_colour(audio, t);
-                ui.label(RichText::new(link).size(m::TYPE_MICRO).color(color));
-                let e2ee = voice_e2ee_line(audio);
-                let e2ee_color = if audio.e2ee && audio.epoch > 0 {
-                    t.green
-                } else {
-                    t.red
-                };
-                ui.label(
-                    RichText::new(if audio.e2ee && audio.epoch > 0 {
-                        format!("{e2ee} · trust signed")
-                    } else {
-                        e2ee
-                    })
-                    .size(m::TYPE_MICRO)
-                    .color(e2ee_color),
-                );
-                let (keys, keys_colour) = if audio.key_confirmed {
-                    (
-                        format!("keys: {} confirmed", audio.media_key_schedule.name()),
-                        t.green,
-                    )
-                } else {
-                    (
-                        format!("keys: {} pending", audio.media_key_schedule.name()),
-                        t.yellow,
-                    )
-                };
-                ui.label(RichText::new(keys).size(m::TYPE_MICRO).color(keys_colour));
+            }
+            // The plain call state is shown at every level. The technical
+            // cause of a failure stays in the daemon log and `ovvc doctor`.
+            let (status, healthy) = audio_status(audio);
+            ui.label(RichText::new(status).size(m::TYPE_MICRO).color(if healthy {
+                t.green
             } else {
-                // Simple and advanced keep the call readable without raw
-                // transport internals: the link line is the one transport
-                // datum they show, and the compact E2EE state stays visible.
-                let link = voice_link_line(audio);
-                let color = transport_colour(audio, t);
-                ui.label(RichText::new(link).size(m::TYPE_MICRO).color(color));
-                let active = audio.e2ee && audio.epoch > 0;
-                ui.label(
-                    RichText::new(if active {
-                        "e2ee: active".to_string()
-                    } else {
-                        voice_e2ee_line(audio)
-                    })
-                    .size(m::TYPE_MICRO)
-                    .color(if active { t.green } else { t.red }),
-                );
-            }
-            // A missing media key or dropped frames is essential state at every
-            // level, not an expert detail.
-            if let Some(error) = voice_e2ee_error(audio) {
-                ui.label(RichText::new(error).size(m::TYPE_MICRO).color(t.red));
-            }
+                t.red
+            }));
         } else if visible(DetailItem::Roles, state.detail_level) {
             ui.add_space(3.0);
             section_header(ui, "connection", t);
@@ -1851,12 +1761,12 @@ fn draw_voice_panel(
                     .color(t.faint),
             );
         }
-        // A failed WebRTC transport still lets the control session run, so the
-        // panel has to say why there is no media rather than only that the
-        // audio service is waiting.
-        if let Some(error) = &state.voice.error {
+        // A failed media transport still lets the control session run. The
+        // window only says audio is not arriving; it never repeats the
+        // transport error's own vocabulary.
+        if audio.is_none() && state.voice.error.is_some() {
             ui.label(
-                RichText::new(format!("! media: {error}"))
+                RichText::new("audio is not reaching you")
                     .size(m::TYPE_MICRO)
                     .color(t.red),
             );
@@ -2073,69 +1983,20 @@ fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
     }
 }
 
-/// The media path and connection quality for the VOICE panel. RTT and loss
-/// belong to the WebRTC transport, so the libp2p fallback marks them as
-/// unavailable rather than showing zeroes that were never measured.
-fn voice_link_line(audio: &VoiceAudioStats) -> String {
-    match audio.transport.as_str() {
-        "webrtc" => {
-            let link = if audio.relayed { "relayed" } else { "direct" };
-            format!(
-                "link: webrtc  rtt={}ms  lost={}  {link}",
-                audio.rtt_ms, audio.packets_lost
-            )
-        }
-        // The custom UDP path seals each packet but does not measure RTT,
-        // loss or relay state, so it must not invent them.
-        "udp" => "link: udp  sealed per packet  rtt=-  lost=-  relay=-".to_string(),
-        _ => {
-            // The libp2p fallback never measures relay state, so it must not
-            // claim the link is direct.
-            format!("link: {}  rtt=-  lost=-  relay=unknown", audio.transport)
-        }
-    }
-}
-
-/// The colour for the link line: a measured WebRTC relay is a warning, the
-/// two first-class transports are healthy, anything else is a muted fallback.
-fn transport_colour(audio: &VoiceAudioStats, t: &theme::Palette) -> Color32 {
-    if audio.transport == "webrtc" && audio.relayed {
-        t.yellow
-    } else if audio.transport == "webrtc" || audio.transport == "udp" {
-        t.green
-    } else {
-        t.muted
-    }
-}
-
-/// The end-to-end encryption state for the VOICE panel.
-///
-/// A live call always has a keyring, so `e2ee = false` or `epoch = 0` means a
-/// peer has no usable key and the daemon is dropping its media, which the
-/// panel must not present as a working call.
-fn voice_e2ee_line(audio: &VoiceAudioStats) -> String {
-    if audio.e2ee && audio.epoch > 0 {
-        format!("e2ee: active  epoch={}", audio.epoch)
-    } else if audio.epoch == 0 {
-        "! e2ee: no media key for this call; media is not flowing  epoch=0".to_string()
-    } else {
-        format!(
-            "! e2ee: a peer has no usable media key; some media is dropped  epoch={}",
-            audio.epoch
+/// The one sentence a call gets about its audio. It names only whether audio
+/// arrives. Key state, epoch, transport and dropped-frame counts stay in the
+/// daemon log and `ovvc doctor`.
+pub(crate) fn audio_status(audio: &VoiceAudioStats) -> (String, bool) {
+    if audio.e2ee_errors > 0 {
+        (
+            "audio is not reaching you; some audio was dropped".to_string(),
+            false,
         )
+    } else if audio.e2ee && audio.epoch > 0 {
+        ("audio is flowing".to_string(), true)
+    } else {
+        ("audio is not reaching you".to_string(), false)
     }
-}
-
-/// A clear error when frames were dropped for a missing key, the wrong epoch,
-/// a replay or a failed authentication tag. `None` when the call is decrypting
-/// cleanly.
-fn voice_e2ee_error(audio: &VoiceAudioStats) -> Option<String> {
-    (audio.e2ee_errors > 0).then(|| {
-        format!(
-            "! e2ee: {} media frame(s) dropped for a missing key, wrong epoch, replay or failed tag",
-            audio.e2ee_errors
-        )
-    })
 }
 
 fn voice_markers(state: VoiceMemberState) -> String {
@@ -4594,24 +4455,11 @@ fn presence_buttons(
     });
 }
 
-fn e2ee_epoch(state: &AppState) -> Option<u32> {
-    state
-        .voice
-        .snapshots
-        .values()
-        .map(|snapshot| snapshot.key_epoch)
-        .chain(state.voice.audio.as_ref().map(|audio| audio.epoch))
-        .max()
-        .filter(|epoch| *epoch > 0)
-}
-
 /// The connection facts every screen draws. One source keeps the status bar,
-/// the settings summary, the map and diagnostics using the same words.
+/// the settings summary and the map using the same words.
 struct ConnectionFacts {
     online: bool,
     peers: usize,
-    transport: &'static str,
-    epoch: Option<u32>,
 }
 
 impl ConnectionFacts {
@@ -4623,6 +4471,10 @@ impl ConnectionFacts {
         }
     }
 
+    fn status_word(&self) -> &'static str {
+        if self.online { "connected" } else { "offline" }
+    }
+
     fn peer_label(&self) -> String {
         match self.peers {
             0 => "waiting for peers".to_string(),
@@ -4631,21 +4483,8 @@ impl ConnectionFacts {
         }
     }
 
-    fn epoch_label(&self) -> String {
-        match self.epoch {
-            Some(epoch) => format!("e2ee epoch {epoch}"),
-            None => "e2ee epoch -".to_string(),
-        }
-    }
-
     fn summary(&self) -> String {
-        format!(
-            "{} · {} · {} · {}",
-            self.net_label(),
-            self.peer_label(),
-            self.transport,
-            self.epoch_label()
-        )
+        format!("{} · {}", self.net_label(), self.peer_label())
     }
 }
 
@@ -4654,16 +4493,9 @@ fn connection_facts(state: &AppState) -> ConnectionFacts {
         && state
             .selected_guild
             .is_some_and(|guild| state.is_online(guild));
-    let transport = match &state.connection {
-        Some(connection) if connection.connected && !connection.peers.is_empty() => "direct",
-        Some(connection) if connection.connected => "connected",
-        _ => "-",
-    };
     ConnectionFacts {
         online,
         peers: state.online_peers(),
-        transport,
-        epoch: e2ee_epoch(state),
     }
 }
 
@@ -5988,28 +5820,11 @@ fn settings_list(
                     row_divider(ui, t);
                 }
 
-                if visible(DetailItem::MediaKeys, state.detail_level) {
-                    settings_label(ui, "media key epoch", Some(detail_tag(DetailItem::MediaKeys)), t);
-                    let epoch = connection_facts(state).epoch;
-                    settings_value(
-                        ui,
-                        &epoch
-                            .map(|epoch| format!("epoch {epoch}"))
-                            .unwrap_or_else(|| "no active call key".to_string()),
-                        t,
-                    );
+                #[cfg(feature = "unbacked-ui")]
+                {
+                    settings_label(ui, "plugin permissions", Some("expert"), t);
+                    settings_value(ui, "none installed", t);
                     row_divider(ui, t);
-
-                    settings_label(ui, "relay policy", Some("expert"), t);
-                    settings_value(ui, "direct only", t);
-                    row_divider(ui, t);
-
-                    #[cfg(feature = "unbacked-ui")]
-                    {
-                        settings_label(ui, "plugin permissions", Some("expert"), t);
-                        settings_value(ui, "none installed", t);
-                        row_divider(ui, t);
-                    }
                 }
 
                 if visible(DetailItem::Diagnostics, state.detail_level) {
@@ -6099,32 +5914,6 @@ fn settings_list(
                     settings_label(ui, "video quality", Some("advanced"), t);
                     settings_value(ui, "balanced", t);
                     row_divider(ui, t);
-                }
-
-                if visible(DetailItem::MediaKeys, state.detail_level) {
-                    settings_label(ui, "e2ee epoch", Some(detail_tag(DetailItem::MediaKeys)), t);
-                    let epoch = connection_facts(state).epoch;
-                    settings_value(
-                        ui,
-                        &epoch
-                            .map(|epoch| format!("epoch {epoch} active"))
-                            .unwrap_or_else(|| "no active call".to_string()),
-                        t,
-                    );
-                    row_divider(ui, t);
-
-                    if let Some(audio) = &state.voice.audio {
-                        settings_label(ui, "media backend", Some(detail_tag(DetailItem::MediaKeys)), t);
-                        settings_value(
-                            ui,
-                            &format!(
-                                "backend={} peers={} latency={}ms xruns={}",
-                                audio.backend, audio.peers, audio.latency_ms, audio.xruns
-                            ),
-                            t,
-                        );
-                        row_divider(ui, t);
-                    }
                 }
 
                 ui.add_space(4.0);
@@ -6313,52 +6102,6 @@ fn settings_list(
                     } else {
                         settings_value(ui, "(not reported yet)", t);
                     }
-                    row_divider(ui, t);
-                }
-
-                if visible(DetailItem::Transport, state.detail_level) {
-                    settings_label(ui, "listen addresses", Some(detail_tag(DetailItem::Transport)), t);
-                    if let Some(connection) = &state.connection {
-                        if connection.listen_addresses.is_empty() {
-                            ui.label(RichText::new("(none yet)").size(m::TYPE_MICRO).color(t.faint));
-                        }
-                        for address in &connection.listen_addresses {
-                            ui.label(RichText::new(address).size(m::TYPE_MICRO).color(t.muted));
-                        }
-                    } else {
-                        ui.label(RichText::new("(not reported yet)").size(m::TYPE_MICRO).color(t.faint));
-                    }
-                    row_divider(ui, t);
-
-                    settings_label(ui, "peer identities", Some(detail_tag(DetailItem::Transport)), t);
-                    if let Some(connection) = &state.connection {
-                        for peer in &connection.peers {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {}",
-                                    if peer.connected { "*" } else { "-" },
-                                    peer.peer
-                                ))
-                                .size(m::TYPE_MICRO)
-                                .color(if peer.connected { t.text } else { t.faint }),
-                            );
-                        }
-                    } else {
-                        ui.label(RichText::new("(none yet)").size(m::TYPE_MICRO).color(t.faint));
-                    }
-                    row_divider(ui, t);
-                }
-
-                if visible(DetailItem::MediaKeys, state.detail_level) {
-                    settings_label(ui, "e2ee epoch", Some(detail_tag(DetailItem::MediaKeys)), t);
-                    let epoch = connection_facts(state).epoch;
-                    settings_value(
-                        ui,
-                        &epoch
-                            .map(|epoch| format!("epoch {epoch}"))
-                            .unwrap_or_else(|| "-".to_string()),
-                        t,
-                    );
                     row_divider(ui, t);
                 }
 
@@ -7508,11 +7251,7 @@ fn draw_network_map_page(
                 &painter,
                 center_rect,
                 &format!("you / {name}"),
-                &format!(
-                    "this device · {} · {}",
-                    facts.transport,
-                    facts.epoch_label()
-                ),
+                "this device",
                 t.accent,
                 t.panel,
                 t.accent,
@@ -7573,7 +7312,7 @@ fn draw_network_map_page(
                     &painter,
                     rect,
                     &label,
-                    "direct · e2ee",
+                    "direct",
                     t.cyan,
                     t.panel,
                     t.border,
@@ -7582,7 +7321,7 @@ fn draw_network_map_page(
                     [center_rect.center(), rect.center()],
                     Stroke::new(1.0, t.accent_dim),
                 );
-                swarm_nodes.push((label, "direct · e2ee".to_string(), rect));
+                swarm_nodes.push((label, "direct".to_string(), rect));
             }
 
             if let Some((_, _, swarm_rect)) = swarm_nodes.first() {
@@ -7654,17 +7393,12 @@ fn draw_network_map_page(
                     .color(if facts.online { t.green } else { t.red }),
             );
             panel_ui.label(
+                RichText::new(facts.status_word())
+                    .size(m::TYPE_SMALL)
+                    .color(if facts.online { t.green } else { t.muted }),
+            );
+            panel_ui.label(
                 RichText::new(facts.peer_label())
-                    .size(m::TYPE_SMALL)
-                    .color(t.muted),
-            );
-            panel_ui.label(
-                RichText::new(facts.transport)
-                    .size(m::TYPE_SMALL)
-                    .color(t.muted),
-            );
-            panel_ui.label(
-                RichText::new(facts.epoch_label())
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
@@ -7677,28 +7411,6 @@ fn draw_network_map_page(
             for (title, subtitle, _) in &swarm_nodes {
                 panel_ui.label(RichText::new(title).size(m::TYPE_SMALL).color(t.text));
                 panel_ui.label(RichText::new(subtitle).size(m::TYPE_MICRO).color(t.faint));
-            }
-            if visible(DetailItem::Transport, state.detail_level) {
-                panel_ui.add_space(6.0);
-                section_header(&mut panel_ui, "this device", t);
-                if let Some(connection) = &state.connection {
-                    if let Some(peer) = &connection.peer_id {
-                        panel_ui.label(
-                            RichText::new(format!("id {peer}"))
-                                .size(m::TYPE_MICRO)
-                                .color(t.muted),
-                        );
-                    }
-                    for address in &connection.listen_addresses {
-                        panel_ui.label(RichText::new(address).size(m::TYPE_MICRO).color(t.muted));
-                    }
-                } else {
-                    panel_ui.label(
-                        RichText::new("no connection snapshot")
-                            .size(m::TYPE_MICRO)
-                            .color(t.faint),
-                    );
-                }
             }
             panel_ui.add_space(6.0);
             for text in [
@@ -7827,11 +7539,6 @@ fn draw_diagnostics_page(
                                     .size(m::TYPE_MICRO)
                                     .color(t.muted),
                             );
-                            ui.label(
-                                RichText::new(format!("socket    {}", status.socket))
-                                    .size(m::TYPE_MICRO)
-                                    .color(t.muted),
-                            );
                         }
                         if let Some(log) = &state.error_log {
                             ui.label(
@@ -7858,31 +7565,6 @@ fn draw_diagnostics_page(
                     if visible(DetailItem::Connection, state.detail_level) {
                         ui.label(
                             RichText::new(facts.peer_label())
-                                .size(m::TYPE_MICRO)
-                                .color(t.muted),
-                        );
-                    }
-                    if visible(DetailItem::Transport, state.detail_level)
-                        && let Some(connection) = &state.connection
-                    {
-                        for address in &connection.listen_addresses {
-                            ui.label(RichText::new(address).size(m::TYPE_MICRO).color(t.muted));
-                        }
-                        for peer in &connection.peers {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {}",
-                                    if peer.connected { "*" } else { "-" },
-                                    peer.peer
-                                ))
-                                .size(m::TYPE_MICRO)
-                                .color(t.muted),
-                            );
-                        }
-                    }
-                    if visible(DetailItem::MediaKeys, state.detail_level) {
-                        ui.label(
-                            RichText::new(facts.epoch_label())
                                 .size(m::TYPE_MICRO)
                                 .color(t.muted),
                         );
@@ -8082,7 +7764,11 @@ mod tests {
         );
         assert!(detail_prose(DetailLevel::Advanced).contains("pronouns"));
         assert!(detail_prose(DetailLevel::Advanced).contains("quiet hours"));
-        assert!(detail_prose(DetailLevel::Expert).contains("media keys"));
+        assert!(!detail_prose(DetailLevel::Expert).contains("media keys"));
+        assert!(!detail_prose(DetailLevel::Expert).contains("trust"));
+        assert!(!detail_prose(DetailLevel::Expert).contains("transport"));
+        assert!(detail_prose(DetailLevel::Expert).contains("roles"));
+        assert!(detail_prose(DetailLevel::Expert).contains("diagnostics"));
         assert!(detail_prose(DetailLevel::Expert).contains("policy"));
     }
 
@@ -8124,69 +7810,42 @@ mod tests {
     }
 
     #[test]
-    fn the_voice_link_line_shows_transport_quality_and_relay_state() {
-        let direct = voice_link_line(&stats("webrtc", 35, 12, false));
-        assert!(direct.contains("webrtc"), "{direct}");
-        assert!(direct.contains("rtt=35"), "{direct}");
-        assert!(direct.contains("lost=12"), "{direct}");
-        assert!(direct.contains("direct"), "{direct}");
+    fn the_audio_status_speaks_plainly_at_every_detail_level() {
+        let flowing = stats("webrtc", 35, 0, false);
+        assert_eq!(
+            audio_status(&flowing),
+            ("audio is flowing".to_string(), true)
+        );
 
-        let relayed = voice_link_line(&stats("webrtc", 80, 3, true));
-        assert!(relayed.contains("rtt=80"), "{relayed}");
-        assert!(relayed.contains("lost=3"), "{relayed}");
-        assert!(relayed.contains("relayed"), "{relayed}");
-    }
-
-    #[test]
-    fn the_libp2p_fallback_marks_rtp_counters_and_relay_state_unavailable() {
-        let line = voice_link_line(&stats("libp2p", 0, 0, false));
-        assert!(line.contains("libp2p"), "{line}");
-        assert!(line.contains("rtt=-"), "{line}");
-        assert!(line.contains("lost=-"), "{line}");
-        assert!(line.contains("relay=unknown"), "{line}");
-    }
-
-    #[test]
-    fn the_voice_e2ee_line_shows_the_epoch_and_names_a_missing_key() {
-        let audio = stats("webrtc", 35, 0, false);
-        let active = voice_e2ee_line(&audio);
-        assert!(active.contains("epoch=1"), "{active}");
-        assert!(!active.contains("media key"), "{active}");
-        assert_eq!(voice_e2ee_error(&audio), None);
-
-        // No keyring, or a peer key that is missing, means no media at all.
+        // No keyring, or a peer key that is missing, still reads as plain
+        // "not reaching you" rather than naming the key state.
         let missing = VoiceAudioStats {
             e2ee: false,
             epoch: 0,
             ..stats("webrtc", 35, 0, false)
         };
-        let line = voice_e2ee_line(&missing);
-        assert!(line.contains("no media key"), "{line}");
-        assert!(line.contains("epoch=0"), "{line}");
+        assert_eq!(
+            audio_status(&missing),
+            ("audio is not reaching you".to_string(), false)
+        );
 
-        // A keyring exists but one peer has not published a key for this
-        // epoch, so the panel names the peer instead of the whole call.
-        let peer_missing = VoiceAudioStats {
-            e2ee: false,
-            epoch: 2,
-            ..stats("webrtc", 35, 0, false)
-        };
-        let line = voice_e2ee_line(&peer_missing);
-        assert!(line.contains("a peer has no usable media key"), "{line}");
-        assert!(line.contains("epoch=2"), "{line}");
-
-        let failing = VoiceAudioStats {
+        // Dropped frames remain visible, but as a plain warning with no counts,
+        // key name or transport vocabulary.
+        let dropped = VoiceAudioStats {
             e2ee_errors: 3,
-            ..audio
+            ..flowing
         };
-        let error = voice_e2ee_error(&failing).expect("dropped frames must be reported");
-        assert!(error.contains("3"), "{error}");
-        assert!(error.contains("key"), "{error}");
-        assert!(error.contains("epoch"), "{error}");
+        let (status, healthy) = audio_status(&dropped);
+        assert!(!healthy);
+        assert_eq!(status, "audio is not reaching you; some audio was dropped");
+        assert!(
+            !status.chars().any(|c| c.is_ascii_digit()),
+            "the warning must not show a frame count: {status}"
+        );
     }
 
     #[test]
-    fn a_star_topology_names_the_media_path_and_key_rule() {
+    fn a_star_topology_is_named_in_the_panel() {
         let root = AuthorId([1; 32]);
         let peer = AuthorId([2; 32]);
         let star = ovvc_control::CallTopology::Star {
@@ -8195,18 +7854,5 @@ mod tests {
         };
         assert_eq!(voice_topology(&ovvc_control::CallTopology::Mesh), "mesh");
         assert_eq!(voice_topology(&star), "star");
-        // The media path and key rule come from the shared frontend label.
-        let star_line = ovvc_frontend::media_label(&star, ovvc_core::HubPolicy::elected());
-        assert!(star_line.contains("star"), "{star_line}");
-        assert!(star_line.contains("1 leaf"), "{star_line}");
-        assert!(star_line.contains("leaf->hub"), "{star_line}");
-        assert!(!star_line.contains("forwarding pending"), "{star_line}");
-        assert!(!star_line.contains("all-pairs"), "{star_line}");
-        let mesh_line = ovvc_frontend::media_label(
-            &ovvc_control::CallTopology::Mesh,
-            ovvc_core::HubPolicy::elected(),
-        );
-        assert!(mesh_line.contains("mesh"), "{mesh_line}");
-        assert!(mesh_line.contains("all-pairs"), "{mesh_line}");
     }
 }

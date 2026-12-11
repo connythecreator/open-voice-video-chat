@@ -450,8 +450,8 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
         render(&ctx, &mut state, size);
     }
 
-    // A call with no usable key and dropped frames takes the error branches of
-    // the E2EE line, which must still lay out at every window size.
+    // A call whose audio is not arriving must still lay out at every window
+    // size.
     if let Some(audio) = state.voice.audio.as_mut() {
         audio.e2ee = false;
         audio.epoch = 0;
@@ -461,40 +461,104 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
         render(&ctx, &mut state, size);
     }
 
-    // The expert connection block reports the star media path the daemon now
-    // runs, not the old forwarding-pending caveat.
+    // The old expert connection block is gone. The call panel still names the
+    // call shape and the plain audio state, never the crypto or transport path.
     state.detail_level = DetailLevel::Expert;
     let mut harness = harness_with(state, [1180.0, 760.0]);
     harness.run();
     let texts = visible_texts(&harness);
     assert!(
-        texts.iter().any(|text| text.contains("media star")),
-        "the panel should name the star media path: {texts:?}"
-    );
-    assert!(
-        texts.iter().any(|text| text.contains("keys leaf->hub")),
-        "the panel should name the star key rule: {texts:?}"
-    );
-    assert!(
         texts
             .iter()
-            .any(|text| text.contains("profile=voice-standard")),
-        "the expert audio line should name the source profile: {texts:?}"
+            .any(|text| text.contains("audio is not reaching you; some audio was dropped")),
+        "a dropped-media call should show the plain warning: {texts:?}"
     );
-    assert!(
-        texts
-            .iter()
-            .any(|text| text.contains("downlink=voice-standard")),
-        "the expert audio line should name the downlink profile: {texts:?}"
-    );
-    assert!(
-        texts.iter().any(|text| text.contains("x-wing confirmed")),
-        "the expert audio line should name the confirmed hybrid key: {texts:?}"
-    );
+    assert_no_clutter(&texts);
+    for gone in ["media star", "leaf->hub", "x-wing", "profile=", "downlink="] {
+        assert!(
+            !texts.iter().any(|text| text.contains(gone)),
+            "the panel must not show {gone:?}: {texts:?}"
+        );
+    }
     assert!(
         !texts.iter().any(|text| text.contains("forwarding pending")),
         "the panel must not repeat the stale forwarding caveat: {texts:?}"
     );
+}
+
+#[test]
+fn the_connection_block_never_shows_crypto_or_transport_internals() {
+    for level in DetailLevel::ALL {
+        for size in [[1180.0, 760.0], [760.0, 480.0]] {
+            let mut state = voice_state(true, level);
+            state.connection = Some(ConnectionStateDto {
+                guild_id: GUILD,
+                connected: true,
+                peer_id: Some("12D3KooWexample".to_string()),
+                listen_addresses: vec!["/ip4/0.0.0.0/tcp/41000".to_string()],
+                external_addresses: Vec::new(),
+                peers: vec![PeerSnapshot {
+                    peer: "12D3KooWpeer".to_string(),
+                    author: Some(other().author_id()),
+                    connected: true,
+                    addresses: vec!["/ip4/198.51.100.2/tcp/41000".to_string()],
+                }],
+                nat: Some(ovvc_ipc::NatProfileDto {
+                    mapping: "endpoint-independent".to_string(),
+                    allocation: "incremental".to_string(),
+                    observations: 3,
+                }),
+            });
+            let mut harness = harness_with(state, size);
+            harness.run();
+            let texts = visible_texts(&harness);
+            assert_no_clutter(&texts);
+            assert!(
+                texts.iter().any(|text| text.contains("net:online")),
+                "the plain status line must still render at {level:?} {size:?}: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|text| text.contains("audio is flowing")),
+                "the plain call status must still render at {level:?} {size:?}: {texts:?}"
+            );
+            for gone in ["12D3KooW", "/ip4/", "endpoint-independent", "nat "] {
+                assert!(
+                    !texts.iter().any(|text| text.contains(gone)),
+                    "the changed window still shows {gone:?} at {level:?} {size:?}: {texts:?}"
+                );
+            }
+            if level >= DetailLevel::Advanced {
+                assert!(
+                    texts.iter().any(|text| text == "connected"),
+                    "the connection block should say connected at {level:?}: {texts:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dropped_media_condition_is_a_plain_warning_at_both_sizes() {
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut state = voice_state(true, DetailLevel::Simple);
+        if let Some(audio) = state.voice.audio.as_mut() {
+            audio.e2ee = false;
+            audio.epoch = 0;
+            audio.e2ee_errors = 2;
+        }
+        let mut harness = harness_with(state, size);
+        harness.run();
+        let texts = visible_texts(&harness);
+        assert_no_clutter(&texts);
+        let warning = texts
+            .iter()
+            .find(|text| text.contains("some audio was dropped"))
+            .unwrap_or_else(|| panic!("the plain dropped-media warning is missing: {texts:?}"));
+        assert!(
+            !warning.chars().any(|c| c.is_ascii_digit()),
+            "the warning must not show a frame count: {warning}"
+        );
+    }
 }
 
 #[test]
@@ -849,6 +913,33 @@ fn visible_texts(harness: &egui_kittest::Harness<'_, AppState>) -> Vec<String> {
         }
     }
     texts
+}
+
+/// The vocabulary the window must never show, even at Expert. The detailed
+/// facts belong to the daemon log and `ovvc doctor`.
+const CLUTTER_STRINGS: [&str; 12] = [
+    "e2ee",
+    "epoch",
+    "trust signed",
+    "rtt=",
+    "lost=",
+    "relay=",
+    "sealed per packet",
+    "fingerprint",
+    "key schedule",
+    "x25519",
+    "ml-kem",
+    "hybrid",
+];
+
+fn assert_no_clutter(texts: &[String]) {
+    let joined = texts.join("\n").to_lowercase();
+    for term in CLUTTER_STRINGS {
+        assert!(
+            !joined.contains(term),
+            "the window shows {term:?}: {texts:?}"
+        );
+    }
 }
 
 /// A populated window whose selected channel load was refused for visibility.
@@ -3027,10 +3118,15 @@ fn the_main_chat_matches_the_design() {
     );
 
     let expert = parity_visible_texts(expert_state());
-    for expected in ["connection", "trust signed", "transport"] {
+    assert!(
+        expert.iter().any(|text| text.contains("connection")),
+        "the expert main chat is missing the connection block: {expert:?}"
+    );
+    assert_no_clutter(&expert);
+    for gone in ["trust signed", "transport", "nat "] {
         assert!(
-            expert.iter().any(|text| text.contains(expected)),
-            "the expert main chat is missing {expected:?}: {expert:?}"
+            !expert.iter().any(|text| text.contains(gone)),
+            "the expert main chat still shows {gone:?}: {expert:?}"
         );
     }
 }
@@ -3246,7 +3342,7 @@ fn the_network_map_matches_the_design() {
         "network map: swarms and peers",
         "connection",
         "net:online",
-        "e2ee epoch",
+        "connected",
         "swarms",
         "this device",
         "solid: direct link",
@@ -3259,6 +3355,7 @@ fn the_network_map_matches_the_design() {
             "the network map is missing {expected:?}: {texts:?}"
         );
     }
+    assert_no_clutter(&texts);
 }
 
 #[test]
@@ -3459,7 +3556,7 @@ fn dm_harness(state: AppState, size: [f32; 2]) -> egui_kittest::Harness<'static,
 }
 
 #[test]
-fn the_expert_connection_block_names_the_measured_nat() {
+fn the_connection_block_says_only_connected_or_offline() {
     let mut state = populated_state();
     state.detail_level = DetailLevel::Expert;
     state.connection = Some(ConnectionStateDto {
@@ -3480,10 +3577,15 @@ fn the_expert_connection_block_names_the_measured_nat() {
     harness.run();
     let texts = visible_texts(&harness);
     assert!(
-        texts
+        texts.iter().any(|text| text == "connected"),
+        "the connection block did not show the plain state: {texts:?}"
+    );
+    assert_no_clutter(&texts);
+    assert!(
+        !texts
             .iter()
-            .any(|text| text.contains("nat endpoint-independent")),
-        "the expert connection block did not name the NAT: {texts:?}"
+            .any(|text| text.contains("nat ") || text.contains("endpoint-independent")),
+        "the connection block still names the measured NAT: {texts:?}"
     );
 }
 

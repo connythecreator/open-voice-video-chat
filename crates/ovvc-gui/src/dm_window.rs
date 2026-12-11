@@ -328,9 +328,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     }
                     if let Some(audio) = &state.dm.call_audio {
                         ui.label(
-                            egui::RichText::new(format!("{} packets", audio.packets))
+                            egui::RichText::new(crate::ui::audio_status(audio).0)
                                 .size(m::TYPE_MICRO)
-                                .color(t.faint),
+                                .color(t.muted),
                         );
                     }
                     if let Some(error) = &state.dm.call_error {
