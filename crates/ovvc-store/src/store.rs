@@ -34,7 +34,7 @@ use crate::log::{
 };
 use crate::shard::{
     AUTHOR_CONFLICT, AUTHOR_STATE, BLOBS, CATEGORIES, CHANNEL_LAYOUT, CHANNELS, EVENTS_BY_CHANNEL,
-    EVENTS_BY_GUILD, EVENTS_BY_ID, EventRef, GUILD_CLOCK, GUILDS, MEMBERS, MEMBER_HISTORY,
+    EVENTS_BY_GUILD, EVENTS_BY_ID, EventRef, GUILD_CLOCK, GUILDS, MEMBER_HISTORY, MEMBERS,
     META_SOURCE, READ_STATE, RECOVERY_STATE, ROSTER_ADOPTION, ShardRouter,
 };
 
@@ -1668,7 +1668,9 @@ impl Store {
         let mut end = prefix.clone();
         end.extend_from_slice(&position.lamport.to_be_bytes());
         end.extend_from_slice(event_id.as_bytes());
-        let mut entries = table.range::<&[u8]>(prefix.as_slice()..end.as_slice())?.rev();
+        let mut entries = table
+            .range::<&[u8]>(prefix.as_slice()..end.as_slice())?
+            .rev();
         let Some(item) = entries.next() else {
             return Ok(false);
         };
@@ -2590,12 +2592,7 @@ impl Store {
                     Ok(()) => break true,
                     Err(error) => {
                         if attempt == 0 && !pending.is_empty() {
-                            flush_recovery_batch(
-                                &db,
-                                self.shards.meta(),
-                                guild_id,
-                                &mut pending,
-                            )?;
+                            flush_recovery_batch(&db, self.shards.meta(), guild_id, &mut pending)?;
                             attempt += 1;
                             continue;
                         }
@@ -2755,11 +2752,7 @@ fn read_recovery_cursor(db: &Database, guild_id: GuildId) -> Result<Option<ScanP
 }
 
 /// Persist a guild's recovery cursor once its log has been indexed.
-fn write_recovery_cursor(
-    db: &Database,
-    guild_id: GuildId,
-    position: &ScanPosition,
-) -> Result<()> {
+fn write_recovery_cursor(db: &Database, guild_id: GuildId, position: &ScanPosition) -> Result<()> {
     let txn = db.begin_write()?;
     {
         let mut table = txn.open_table(RECOVERY_STATE)?;

@@ -595,7 +595,11 @@ pub trait Storage: Send {
     /// peers converge on the same admitted set; appending it twice is
     /// idempotent and yields `None` the second time. The store records it but
     /// does not enforce admission yet.
-    fn adopt_roster(&mut self, guild_id: GuildId, identity: &Identity) -> Result<Option<SignedEvent>> {
+    fn adopt_roster(
+        &mut self,
+        guild_id: GuildId,
+        identity: &Identity,
+    ) -> Result<Option<SignedEvent>> {
         let _ = (guild_id, identity);
         Ok(None)
     }

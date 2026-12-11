@@ -152,7 +152,9 @@ impl AppendLog {
         let segments = list_segments(&events_dir)?;
         let segment = segments.last().map(|(id, _)| *id).unwrap_or(1);
         let resume = known_good
-            .filter(|(known_segment, offset)| *known_segment == segment && *offset >= SEGMENT_HEADER_LEN)
+            .filter(|(known_segment, offset)| {
+                *known_segment == segment && *offset >= SEGMENT_HEADER_LEN
+            })
             .map(|(_, offset)| offset);
 
         let mut file = open_segment(&events_dir, segment, resume)?;
