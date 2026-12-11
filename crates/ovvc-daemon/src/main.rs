@@ -16,6 +16,7 @@ mod notifications;
 mod plugins;
 mod settings;
 mod tray;
+mod tray_icons;
 mod udp_call;
 mod video;
 

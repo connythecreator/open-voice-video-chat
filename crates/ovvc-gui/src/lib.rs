@@ -8,6 +8,7 @@
 //! * the `ui` feature adds the egui rendering, the theme and the async bridge.
 //! * the `desktop` feature (on by default) adds the eframe shell.
 
+pub mod brand_icons;
 pub mod markdown;
 pub mod startup;
 pub mod state;

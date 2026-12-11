@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="ovvc bracket prompt">
+  <title>ovvc bracket prompt</title>
+  <rect width="64" height="64" fill="#080c09"/>
+  <rect x="4" y="4" width="56" height="56" fill="none" stroke="#223a28" stroke-width="1.5"/>
+  <path d="M22 14 L12 14 L12 50 L22 50" fill="none" stroke="#5cff8a" stroke-width="4" stroke-linecap="square"/>
+  <path d="M42 14 L52 14 L52 50 L42 50" fill="none" stroke="#5cff8a" stroke-width="4" stroke-linecap="square"/>
+  <path d="M28 22 L38 32 L28 42" fill="none" stroke="#e0ffe6" stroke-width="4" stroke-linecap="square" stroke-linejoin="miter"/>
+  <rect x="42" y="39" width="7" height="5" fill="#5cff8a"/>
+</svg>

@@ -10,6 +10,21 @@ mod main {
     use eframe::egui;
     use ovvc_gui::app::App;
     use ovvc_gui::startup::{Plugins, Startup};
+
+    /// The window icon is the same brand asset family as the tray mark, so the
+    /// title bar and the tray cannot drift apart.
+    fn window_icon() -> std::sync::Arc<egui::IconData> {
+        let icons = ovvc_gui::brand_icons::WINDOW_ICONS;
+        let icon = icons
+            .iter()
+            .find(|icon| icon.size == 128)
+            .unwrap_or(&icons[0]);
+        std::sync::Arc::new(egui::IconData {
+            rgba: icon.rgba.to_vec(),
+            width: icon.size,
+            height: icon.size,
+        })
+    }
     use ovvc_ipc::{Endpoint, endpoint_ready};
 
     #[derive(Debug, Parser)]
@@ -120,11 +135,13 @@ mod main {
                 .with_min_inner_size([380.0, 244.0])
                 .with_resizable(true)
                 .with_decorations(false)
+                .with_icon(window_icon())
         } else {
             egui::ViewportBuilder::default()
                 .with_title("ovvc")
                 .with_inner_size([1180.0, 760.0])
                 .with_min_inner_size([760.0, 480.0])
+                .with_icon(window_icon())
         };
         let options = eframe::NativeOptions {
             viewport,

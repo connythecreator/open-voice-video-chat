@@ -74,6 +74,13 @@ target user.
 ```sh
 install -Dm755 ovvc ovvc-daemon ovvc-tui ovvc-gui ovvc-server ~/.local/bin/
 install -Dm644 packaging/ovvc.desktop ~/.local/share/applications/ovvc.desktop
+install -Dm644 packaging/icons/ovvc.svg \
+    ~/.local/share/icons/hicolor/scalable/apps/ovvc.svg
+for n in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "packaging/icons/ovvc-$n.png" \
+        "$HOME/.local/share/icons/hicolor/${n}x${n}/apps/ovvc.png"
+done
+gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
 install -Dm644 packaging/ovvc-daemon.service \
   ~/.config/systemd/user/ovvc-daemon.service
 ```
