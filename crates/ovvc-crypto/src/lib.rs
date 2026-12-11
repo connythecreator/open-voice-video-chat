@@ -25,10 +25,15 @@
 //!
 //! # Trust boundary
 //!
-//! This crate performs no signature verification. The caller must verify that
-//! the control frame carrying a peer's public key was signed by that peer's
-//! [`AuthorId`](ovvc_core::AuthorId) before passing the key to
+//! This crate performs no *media-frame* signature verification. The caller must
+//! verify that the control frame carrying a peer's public key was signed by
+//! that peer's [`AuthorId`](ovvc_core::AuthorId) before passing the key to
 //! [`MediaKeyring::install_peer_key`].
+//!
+//! The [`signature`] module is a separate, explicit signature layer. It
+//! produces and verifies Ed25519 only: no post-quantum signature is produced or
+//! verified yet, and an ML-DSA-65 part is refused as unavailable. It exists so
+//! that the post-quantum part can be added without another wire change.
 //!
 //! # Limits
 //!
@@ -47,6 +52,7 @@ mod error;
 mod keyring;
 mod keys;
 mod replay;
+mod signature;
 mod stream;
 mod topology;
 
@@ -58,6 +64,11 @@ pub use keys::{
     confirmation_matches, confirmation_tag, derive_pairwise, encapsulate_to,
 };
 pub use replay::{REPLAY_WINDOW_BITS, ReplayWindow};
+pub use signature::{
+    ED25519_SIGNATURE_BYTES, HybridSignature, MAX_HYBRID_SIGNATURE_BYTES, MAX_SIGNATURE_PARTS,
+    SIGNATURE_ENVELOPE_VERSION, SignatureError, SignaturePart, SignatureResult, SignatureScheme,
+    available_schemes, scheme_available, sign_hybrid, verify_hybrid,
+};
 pub use stream::{
     PacketReplay, STREAM_KEY_BYTES, STREAM_NONCE_BYTES, STREAM_TAG_BYTES, StreamSealer,
 };
