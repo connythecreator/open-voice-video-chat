@@ -119,14 +119,33 @@ The first coherent release line. No tag or published artifact exists yet.
 * Documentation for the architecture, the protocol, the media plane and the
   public roadmap.
 
+* **Roles and permissions are enforced.** Stage 1-2 (`e330f8d`, merged
+  `3a8954c`) added `RoleId`, the permission bits, `Role`/`RoleOverride`, the
+  derived `@everyone` id, six guild-shard tables and a positional
+  `ROLE_HISTORY`, at tags 33-44 (tags 20 and 32 are already taken by
+  `RosterAdopted` and `MemberJoinedV2`). Stage 3 (`c8b085b`, merged `3f863fb`)
+  adds one shared `authorize()` gate used by `validate_import` **and**
+  `append_new_event`, closing the local write path's bypass, plus `Control`
+  voice and `Media` gates. `@everyone` keeps the previous behaviour for a guild
+  with no role events, the founder floor and administrator bypass are honoured,
+  and a role cannot grant a bit its actor lacks. `VIEW_CHANNEL` stays
+  presentation-only in v1 by decision, so it does not gate `Sync`/`Deliver`.
+* **`ovvc guild adopt-roster`** (`839359c`, merged `21b1b93`) freezes a legacy
+  guild's roster as its founder, flipping the capability line from
+  `membership-auth: legacy` to `roster-v3` and enforcing admission from then on.
+  IPC is 11.2 with flat counter 29.
+
 ### Changed
 
 * Version 2 events use a tagged event kind, so an unknown kind is preserved and
   ignored instead of making the log undecodable. Version 1 events remain
   readable.
-* The control protocol is version 11 and the local IPC protocol is 11.1 with
-  flat counter 28. The policy format is version 2 and the configuration
-  format is version 2.
+* The control protocol is version 11 and the local IPC protocol is 11.2 with
+  flat counter 29. The guild protocol is `/ovvc/3`. The policy format is
+  version 2 and the configuration format is version 2.
+* Channel rename now requires `MANAGE_CHANNELS`, as the event model promised
+  once roles existed. A guild with no role events keeps allowing it through the
+  default `@everyone` bits; an administrator or the founder always can.
 * The WebRTC audio bitrate floor is 6 kbps, so SDP advertises the low tier
   while the adaptive profile stays under the ceiling.
 * The flat star replaced the earlier tree-shaped forwarding topology, so the
