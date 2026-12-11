@@ -9,8 +9,8 @@ use ovvc_control::SessionId;
 #[cfg(test)]
 use ovvc_core::Attachment;
 use ovvc_core::{AttachmentId, AuthorId, ErrorClass};
-use ovvc_core::{ChannelId, EventId, GuildId};
-use ovvc_ipc::{CAP_AUDIO_DEVICES, NetworkOptionsDto, Op, Reply, RoleWrite};
+use ovvc_core::{ChannelId, ChannelKind, EventId, GuildId};
+use ovvc_ipc::{CAP_AUDIO_DEVICES, CAP_THREADS, NetworkOptionsDto, Op, Reply, RoleWrite};
 
 use crate::bridge::Bridge;
 use crate::startup::{Progress, Startup, StartupAction};
@@ -62,6 +62,8 @@ pub struct App {
     requested_status: bool,
     loaded_guild: Option<GuildId>,
     requested_history: Option<(GuildId, ChannelId)>,
+    /// The parent channel whose threads this connection last listed.
+    requested_threads: Option<(GuildId, ChannelId)>,
     requested_control: Option<(GuildId, SessionId)>,
     /// The guild whose policy this connection last asked for.
     requested_policy: Option<GuildId>,
@@ -289,6 +291,7 @@ impl App {
             requested_status: false,
             loaded_guild: None,
             requested_history: None,
+            requested_threads: None,
             requested_control: None,
             requested_policy: None,
             roles_in_flight: false,
@@ -338,6 +341,7 @@ impl App {
             requested_status: false,
             loaded_guild: None,
             requested_history: None,
+            requested_threads: None,
             requested_control: None,
             requested_policy: None,
             roles_in_flight: false,
@@ -1226,6 +1230,30 @@ impl App {
         let Some(channel_id) = self.state.selected_channel else {
             return;
         };
+        if self.state.threads_stale
+            && self.state.supports_capability(CAP_THREADS)
+            && self.state.channel_kind(channel_id) != ChannelKind::Thread
+        {
+            self.requested_threads = None;
+            self.state.threads_stale = false;
+        }
+        if self.state.channel_kind(channel_id) != ChannelKind::Thread
+            && self.state.supports_capability(CAP_THREADS)
+            && self.requested_threads != Some((guild_id, channel_id))
+        {
+            self.requested_threads = Some((guild_id, channel_id));
+            self.bridge.send(
+                Op::ListThreads {
+                    guild_id,
+                    parent_channel: channel_id,
+                    parent_message: None,
+                },
+                RequestTag::ListThreads {
+                    guild_id,
+                    parent_channel: channel_id,
+                },
+            );
+        }
         if self.requested_history != Some((guild_id, channel_id)) {
             self.request_history(guild_id, channel_id);
         }
@@ -1267,6 +1295,7 @@ impl App {
         self.state.select_guild(guild_id);
         self.loaded_guild = Some(guild_id);
         self.requested_history = None;
+        self.requested_threads = None;
         self.requested_control = None;
         self.requested_policy = None;
         self.state.members_stale = false;
@@ -1477,8 +1506,13 @@ impl App {
                 self.state.notice = None;
                 self.state.roles = crate::state::RoleState::default();
                 self.state.roles.loading = true;
+                self.state.threads.clear();
+                self.state.thread_message_counts.clear();
+                self.state.open_thread = None;
+                self.state.open_thread_context = None;
                 self.roles_in_flight = false;
                 self.roles_guild = None;
+                self.requested_threads = None;
                 self.connection_polled_at = None;
             }
             Action::SelectGuild(guild_id) => {
@@ -1505,6 +1539,49 @@ impl App {
                     return;
                 }
                 self.state.select_channel(Some(channel_id));
+            }
+            Action::OpenThread {
+                guild_id,
+                thread_id,
+            } => {
+                if self.state.selected_guild != Some(guild_id) {
+                    self.enter_guild(guild_id);
+                }
+                self.state.open_thread(thread_id);
+            }
+            Action::BeginCreateThread {
+                guild_id,
+                parent_channel,
+                parent_message,
+            } => {
+                if self.state.selected_guild == Some(guild_id) {
+                    self.state.thread_parent = Some((parent_channel, parent_message));
+                    self.state.dialog_input.clear();
+                    self.state.dialog = crate::state::Dialog::CreateThread;
+                }
+            }
+            Action::CreateThread {
+                guild_id,
+                parent_channel,
+                parent_message,
+                name,
+            } => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                self.bridge.send(
+                    Op::CreateThread {
+                        guild_id,
+                        name,
+                        parent_message,
+                    },
+                    RequestTag::CreateThread {
+                        guild_id,
+                        parent_channel,
+                        parent_message,
+                    },
+                );
             }
             Action::OpenSearchHit {
                 guild_id,

@@ -14,12 +14,12 @@ use ovvc_core::{
     DEFAULT_EVERYONE, Diagnostic, DirectConversation, ErrorClass, EventId, EventKind, GuildId,
     GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
     MAX_PROFILE_PRONOUNS_BYTES, MAX_ROLE_POSITION, MemberInfo, MemberProfile, NotificationSettings,
-    Permission, QuietHours, Rank, Role, RoleId, RoleOverride, SignedEvent, SyncCursor,
+    Permission, QuietHours, Rank, Role, RoleId, RoleOverride, SignedEvent, SyncCursor, ThreadView,
     TimelineEntry, can_manage_definition, can_manage_role, effective_permissions, everyone_role_id,
     highest_rank, parse_mentions, timeline,
 };
 use ovvc_ipc::{
-    AudioDeviceDto, CAP_ROLE_WRITE, ConnectionState, ConnectionStateDto, DaemonEvent,
+    AudioDeviceDto, CAP_ROLE_WRITE, CAP_THREADS, ConnectionState, ConnectionStateDto, DaemonEvent,
     DaemonStatusDto, IpcError, NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit,
     VideoSourceKind, VoiceAudioStats,
 };
@@ -53,6 +53,19 @@ pub enum RequestTag {
     },
     CreateGuild,
     CreateChannel(GuildId),
+    /// The daemon's answer to [`Op::CreateThread`]. The parent channel and
+    /// message travel with the tag because `Reply::Channel` is a bare
+    /// `ChannelMeta` and cannot name the message a thread was opened from.
+    CreateThread {
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: EventId,
+    },
+    /// Threads under one parent channel, from [`Op::ListThreads`].
+    ListThreads {
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+    },
     RenameChannel(GuildId),
     MoveChannel(GuildId),
     JoinGuild,
@@ -295,6 +308,25 @@ pub enum Action {
     },
     Reply {
         event_id: EventId,
+    },
+    /// Open one thread's channel. The thread itself is resolved from the
+    /// daemon's thread list or its creation event, never guessed by the UI.
+    OpenThread {
+        guild_id: GuildId,
+        thread_id: ChannelId,
+    },
+    /// Ask for a name before opening a thread under one message.
+    BeginCreateThread {
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: EventId,
+    },
+    /// Create a thread once the reader has named it.
+    CreateThread {
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: EventId,
+        name: String,
     },
     DeleteMessage {
         guild_id: GuildId,
@@ -595,6 +627,8 @@ pub enum Dialog {
     CreateGuild,
     CreateChannel,
     CreateCategory,
+    /// Name a thread opened from one message.
+    CreateThread,
     Join,
     Invite,
     ChannelSettings,
@@ -1919,6 +1953,21 @@ pub fn reduced_motion_startup() -> bool {
         .unwrap_or_else(|| ovvc_frontend::ReducedMotion::load().enabled())
 }
 
+/// Where an open thread came from, so its header can name the parent channel
+/// and the message it was opened from even after the parent transcript has
+/// been replaced by the thread's own history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadContext {
+    /// The thread channel this context belongs to.
+    pub thread: ChannelId,
+    pub parent_channel: ChannelId,
+    pub parent_message: EventId,
+    /// The parent message's author and body, when the parent was on screen
+    /// when the thread was opened.
+    pub author: Option<AuthorId>,
+    pub excerpt: Option<String>,
+}
+
 #[derive(Default)]
 pub struct AppState {
     pub connected: bool,
@@ -1933,6 +1982,21 @@ pub struct AppState {
     pub selected_guild: Option<GuildId>,
     pub categories: Vec<CategoryMeta>,
     pub channels: Vec<ChannelView>,
+    /// Threads resolved to their parent channel and message. Thread channels
+    /// stay in `channels` for lookup, but only this list says where a thread
+    /// belongs and which message it hangs from.
+    pub threads: Vec<ThreadView>,
+    /// The thread currently open, if any. Always one of `threads`.
+    pub open_thread: Option<ChannelId>,
+    /// The parent context of the open thread, captured when it was opened.
+    pub open_thread_context: Option<ThreadContext>,
+    /// Known message counts per thread, so a parent row can show `>>N`
+    /// without loading every thread's history. A thread with no known count
+    /// still contributes one to the marker because it exists.
+    pub thread_message_counts: HashMap<ChannelId, usize>,
+    /// A thread was created or announced, so the app should re-list the
+    /// selected parent channel's threads on its next request pass.
+    pub threads_stale: bool,
     pub selected_channel: Option<ChannelId>,
     pub members: Vec<MemberInfo>,
     pub members_stale: bool,
@@ -2115,6 +2179,8 @@ pub struct AppState {
     pub channel_target: Option<ChannelId>,
     /// Text fields for the channel settings dialog.
     pub rename_input: String,
+    /// The message a create-thread dialog will open a thread under.
+    pub thread_parent: Option<(ChannelId, EventId)>,
 
     pub notification_settings: NotificationSettings,
     /// A settings save was refused, so the daemon holds a different picture
@@ -2350,6 +2416,123 @@ impl AppState {
         self.channel_view(channel_id)
             .map(|channel| channel.kind)
             .unwrap_or_default()
+    }
+
+    // --- threads ----------------------------------------------------------
+
+    /// The thread a channel id names, when it is one this window knows about.
+    pub fn thread_for(&self, channel_id: ChannelId) -> Option<&ThreadView> {
+        self.threads
+            .iter()
+            .find(|thread| thread.channel.id == channel_id)
+    }
+
+    /// Threads opened from one parent message.
+    pub fn threads_for_message(
+        &self,
+        parent_message: EventId,
+    ) -> impl Iterator<Item = &ThreadView> {
+        self.threads
+            .iter()
+            .filter(move |thread| thread.parent_message == parent_message)
+    }
+
+    /// The number a parent row's `>>N` marker shows.
+    ///
+    /// A thread with no known message count still counts as one, because the
+    /// reader can open it; a loaded count adds the replies already seen.
+    pub fn thread_indicator_count(&self, parent_message: EventId) -> usize {
+        self.threads_for_message(parent_message)
+            .map(|thread| {
+                self.thread_message_counts
+                    .get(&thread.channel.id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(1)
+            })
+            .sum()
+    }
+
+    /// Why the local author cannot open a thread on `channel_id`, if they
+    /// cannot. `None` means the create control is enabled.
+    pub fn create_thread_unavailable(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Option<String> {
+        if self.channel_kind(channel_id) == ChannelKind::Thread {
+            return Some("threads do not nest: this message is already in a thread".to_string());
+        }
+        if self.identity.is_none() {
+            return Some("you are not signed in to this commune".to_string());
+        }
+        if self.channel_role_bits(guild_id, channel_id) & Permission::CREATE_THREADS == 0 {
+            return Some("creating threads needs CREATE_THREADS".to_string());
+        }
+        if !self.supports_capability(CAP_THREADS) {
+            return Some("this daemon does not advertise threads".to_string());
+        }
+        None
+    }
+
+    /// Open a known thread and remember the parent message for its header.
+    ///
+    /// The parent preview is captured before `select_channel` clears the
+    /// parent transcript; a thread opened from search has no preview and the
+    /// header falls back to the message id.
+    pub fn open_thread(&mut self, thread_id: ChannelId) {
+        let Some(thread) = self.thread_for(thread_id).cloned() else {
+            return;
+        };
+        let preview = self
+            .messages
+            .iter()
+            .find(|message| message.event_id == thread.parent_message)
+            .map(|message| (message.author, message.body.clone()));
+        self.select_channel(Some(thread_id));
+        self.open_thread = Some(thread_id);
+        self.open_thread_context = Some(ThreadContext {
+            thread: thread_id,
+            parent_channel: thread.parent_channel,
+            parent_message: thread.parent_message,
+            author: preview.as_ref().map(|(author, _)| *author),
+            excerpt: preview.map(|(_, body)| body),
+        });
+    }
+
+    /// Insert or update one thread and its channel row.
+    fn insert_thread(&mut self, thread: ThreadView) {
+        let channel = thread.channel.clone();
+        match self
+            .threads
+            .iter_mut()
+            .find(|existing| existing.channel.id == channel.id)
+        {
+            Some(existing) => *existing = thread,
+            None => self.threads.push(thread),
+        }
+        self.upsert_channel(channel);
+    }
+
+    /// Insert or update one channel row without changing its kind.
+    fn upsert_channel(&mut self, channel: ChannelView) {
+        match self
+            .channels
+            .iter_mut()
+            .find(|existing| existing.id == channel.id)
+        {
+            Some(existing) => *existing = channel,
+            None => self.channels.push(channel),
+        }
+        self.sort_sidebar();
+    }
+
+    /// The channel a loaded message belongs to, when it is in memory.
+    fn parent_channel_for_message(&self, message: EventId) -> Option<ChannelId> {
+        self.events
+            .iter()
+            .find(|event| event.id().ok() == Some(message))
+            .and_then(|event| event.body.channel_id)
     }
 
     /// Open the settings dialog for one channel, pre-filling its fields.
@@ -3109,6 +3292,10 @@ impl AppState {
                     self.policy = None;
                     self.voice.clear_all();
                     self.channels.clear();
+                    self.threads.clear();
+                    self.thread_message_counts.clear();
+                    self.open_thread = None;
+                    self.open_thread_context = None;
                     self.members.clear();
                     self.selected_channel = None;
                     self.events.clear();
@@ -3234,6 +3421,10 @@ impl AppState {
                     self.history_loading = false;
                     if anchor.is_some() {
                         self.anchor_to = anchor;
+                    }
+                    if self.thread_for(channel_id).is_some() {
+                        let count = self.messages.len();
+                        self.thread_message_counts.insert(channel_id, count);
                     }
                 }
             }
@@ -3377,6 +3568,61 @@ impl AppState {
                 }
                 self.dialog = Dialog::None;
                 self.dialog_input.clear();
+            }
+            (
+                RequestTag::CreateThread {
+                    guild_id,
+                    parent_channel,
+                    parent_message,
+                },
+                Reply::Channel(channel),
+            ) => {
+                if self.selected_guild == Some(guild_id) {
+                    let thread = ThreadView {
+                        channel: ChannelView {
+                            id: channel.id,
+                            guild_id: channel.guild_id,
+                            name: channel.name,
+                            created_by: channel.created_by,
+                            created_at: channel.created_at,
+                            kind: ChannelKind::Thread,
+                            parent: None,
+                        },
+                        parent_channel,
+                        parent_message,
+                    };
+                    self.insert_thread(thread);
+                    self.thread_message_counts.entry(channel.id).or_insert(0);
+                    self.dialog = Dialog::None;
+                    self.dialog_input.clear();
+                    self.thread_parent = None;
+                    // Open the thread from the reply, not before the write:
+                    // a refused create leaves the reader where they were.
+                    self.open_thread(channel.id);
+                }
+            }
+            (
+                RequestTag::ListThreads {
+                    guild_id,
+                    parent_channel,
+                },
+                Reply::Threads(threads),
+            ) => {
+                if self.selected_guild == Some(guild_id) {
+                    self.threads
+                        .retain(|thread| thread.parent_channel != parent_channel);
+                    let known: HashSet<ChannelId> = threads
+                        .iter()
+                        .map(|thread| thread.channel.id)
+                        .chain(self.threads.iter().map(|thread| thread.channel.id))
+                        .collect();
+                    self.thread_message_counts
+                        .retain(|channel, _| known.contains(channel));
+                    for thread in threads {
+                        self.insert_thread(thread);
+                    }
+                    self.threads_stale = false;
+                }
             }
             (RequestTag::RenameChannel(_), _) | (RequestTag::MoveChannel(_), _) => {
                 self.dialog = Dialog::None;
@@ -3759,7 +4005,9 @@ impl AppState {
             .or_else(|| {
                 channels
                     .iter()
-                    .find(|channel| channel.name == "general")
+                    .find(|channel| {
+                        channel.name == "general" && channel.kind != ChannelKind::Thread
+                    })
                     .map(|channel| channel.id)
             })
             .or_else(|| {
@@ -3768,7 +4016,22 @@ impl AppState {
                     .find(|channel| channel.kind == ChannelKind::Text)
                     .map(|channel| channel.id)
             })
-            .or_else(|| channels.first().map(|channel| channel.id));
+            .or_else(|| {
+                channels
+                    .iter()
+                    .find(|channel| channel.kind != ChannelKind::Thread)
+                    .map(|channel| channel.id)
+            });
+        // A thread's channel row is authoritative in the tree; keep the
+        // resolved thread pointed at the same name and kind.
+        for thread in &mut self.threads {
+            if let Some(channel) = channels
+                .iter()
+                .find(|channel| channel.id == thread.channel.id)
+            {
+                thread.channel = channel.clone();
+            }
+        }
         self.categories = categories;
         self.channels = channels;
         self.sort_sidebar();
@@ -4273,23 +4536,49 @@ impl AppState {
             }
             EventKind::ChannelCreatedV2 { name, kind, parent } => {
                 if in_guild && let Some(channel_id) = event.body.channel_id {
-                    match self.channels.iter_mut().find(|c| c.id == channel_id) {
-                        Some(channel) => {
-                            channel.name = name.clone();
-                            channel.kind = *kind;
-                            channel.parent = *parent;
-                        }
-                        None => self.channels.push(ChannelView {
-                            id: channel_id,
-                            guild_id,
-                            name: name.clone(),
-                            created_by: event.body.author,
-                            created_at: event.body.timestamp,
-                            kind: *kind,
-                            parent: *parent,
-                        }),
+                    self.upsert_channel(ChannelView {
+                        id: channel_id,
+                        guild_id,
+                        name: name.clone(),
+                        created_by: event.body.author,
+                        created_at: event.body.timestamp,
+                        kind: *kind,
+                        parent: *parent,
+                    });
+                }
+            }
+            EventKind::ChannelCreatedV3 {
+                name,
+                kind,
+                parent,
+                parent_message,
+            } => {
+                if in_guild && let Some(channel_id) = event.body.channel_id {
+                    let view = ChannelView {
+                        id: channel_id,
+                        guild_id,
+                        name: name.clone(),
+                        created_by: event.body.author,
+                        created_at: event.body.timestamp,
+                        kind: *kind,
+                        parent: *parent,
+                    };
+                    self.upsert_channel(view.clone());
+                    // The parent channel is resolved from the loaded parent
+                    // transcript. When it is not in memory yet, the app asks
+                    // `ListThreads` for the selected channel on its next pass.
+                    if *kind == ChannelKind::Thread
+                        && let Some(parent_message) = *parent_message
+                        && let Some(parent_channel) =
+                            self.parent_channel_for_message(parent_message)
+                    {
+                        self.insert_thread(ThreadView {
+                            channel: view,
+                            parent_channel,
+                            parent_message,
+                        });
                     }
-                    self.sort_sidebar();
+                    self.threads_stale = true;
                 }
             }
             EventKind::CategoryCreated { name } => {
@@ -4310,8 +4599,15 @@ impl AppState {
             EventKind::ChannelRenamed { target, name } if in_guild => {
                 if let Some(channel) = self.channels.iter_mut().find(|c| c.id == *target) {
                     channel.name = name.clone();
-                    self.sort_sidebar();
                 }
+                if let Some(thread) = self
+                    .threads
+                    .iter_mut()
+                    .find(|thread| thread.channel.id == *target)
+                {
+                    thread.channel.name = name.clone();
+                }
+                self.sort_sidebar();
             }
             EventKind::ChannelMoved { target, parent } if in_guild => {
                 if let Some(channel) = self.channels.iter_mut().find(|c| c.id == *target) {
@@ -4359,6 +4655,12 @@ impl AppState {
         let Some(channel_id) = event.body.channel_id else {
             return;
         };
+        let thread_channel = self
+            .threads
+            .iter()
+            .find(|thread| thread.channel.id == channel_id)
+            .map(|thread| thread.channel.id);
+        let is_thread_message = thread_channel.is_some() && kind.is_message();
         let same_channel = in_guild && self.selected_channel == Some(channel_id);
         if same_channel {
             self.push_event(event);
@@ -4368,6 +4670,16 @@ impl AppState {
             // another guild keeps its own badge count here.
             if self.is_direct_guild(guild_id) {
                 *self.dm_unread.entry(guild_id).or_insert(0) += 1;
+            }
+        }
+        if let Some(thread) = thread_channel
+            && is_thread_message
+        {
+            if same_channel {
+                let count = self.messages.len();
+                self.thread_message_counts.insert(thread, count);
+            } else {
+                *self.thread_message_counts.entry(thread).or_insert(0) += 1;
             }
         }
     }
@@ -4425,7 +4737,12 @@ impl AppState {
         let marker = channel
             .map(|id| self.unread.get(&id).copied().unwrap_or(0))
             .filter(|count| *count > 0);
+        let is_thread = channel.is_some_and(|id| self.thread_for(id).is_some());
         self.selected_channel = channel;
+        self.open_thread = if is_thread { channel } else { None };
+        if !is_thread {
+            self.open_thread_context = None;
+        }
         self.events.clear();
         self.messages.clear();
         self.loaded_channel = None;
@@ -4475,6 +4792,11 @@ impl AppState {
         self.close_profile();
         self.selected_guild = Some(guild_id);
         self.channels.clear();
+        self.threads.clear();
+        self.thread_message_counts.clear();
+        self.open_thread = None;
+        self.open_thread_context = None;
+        self.threads_stale = false;
         self.members.clear();
         self.members_stale = false;
         self.roles = RoleState::default();

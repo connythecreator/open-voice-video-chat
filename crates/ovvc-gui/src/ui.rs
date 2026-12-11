@@ -17,7 +17,7 @@ use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, ChannelView, ErrorClass, GuildId, GuildMeta,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_ROLE_NAME_BYTES,
-    MAX_ROLE_POSITION, MAX_ROLES_PER_GUILD, Role, RoleId, everyone_role_id,
+    MAX_ROLE_POSITION, MAX_ROLES_PER_GUILD, Role, RoleId, ThreadView, everyone_role_id,
 };
 use ovvc_frontend::{Presence, VOICE_CAPACITY, format_date, reaction_label};
 use ovvc_ipc::{AudioDeviceDto, PolicyView, SearchHit, VoiceAudioStats};
@@ -610,7 +610,13 @@ fn draw_channel_sidebar(
                     if channels.is_empty() {
                         ui.label(RichText::new("-- no channels --").size(12.0).color(t.faint));
                     }
-                    for channel in channels.iter().filter(|channel| channel.parent.is_none()) {
+                    // A thread is reached through its parent message or the
+                    // thread list, never as a top-level sidebar channel.
+                    for channel in channels
+                        .iter()
+                        .filter(|channel| channel.parent.is_none())
+                        .filter(|channel| channel.kind != ChannelKind::Thread)
+                    {
                         if channel_row(ui, state, channel, t).clicked() {
                             actions.push(Action::SelectChannel {
                                 guild_id: channel.guild_id,
@@ -1129,7 +1135,7 @@ fn draw_central(
                 onboarding(ui, state, actions, t);
                 return;
             }
-            draw_channel_header(ui, state, t);
+            draw_channel_header(ui, state, actions, t);
             section_header(ui, "", t);
             let selected = state
                 .selected_channel_meta()
@@ -1244,7 +1250,15 @@ fn draw_central(
                         if divider_before == Some(index) {
                             new_messages_rule(ui, t);
                         }
-                        let response = message_row(ui, state, guild_id, message, actions, t);
+                        let response = message_row(
+                            ui,
+                            state,
+                            guild_id,
+                            state.selected_channel,
+                            message,
+                            actions,
+                            t,
+                        );
                         if anchor == Some(message.event_id) {
                             anchor_rect = Some(response.rect);
                         }
@@ -1961,7 +1975,18 @@ fn push_voice_marker(markers: &mut String, marker: &str) {
     markers.push_str(marker);
 }
 
-fn draw_channel_header(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
+fn draw_channel_header(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    if let Some(thread_id) = state.open_thread
+        && let Some(thread) = state.thread_for(thread_id).cloned()
+    {
+        draw_thread_header(ui, state, &thread, actions, t);
+        return;
+    }
     let channel = state.selected_channel_meta().cloned();
     let direct = state
         .selected_dm()
@@ -2010,6 +2035,78 @@ fn draw_channel_header(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palet
     });
 }
 
+/// The thread panel header: the thread's own name, the parent channel and the
+/// message it was opened from, and the control that returns to the parent.
+///
+/// The transcript and composer below are the ordinary channel ones, so a
+/// thread adds a header and a marker rather than a second chat surface.
+fn draw_thread_header(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    thread: &ThreadView,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let parent = state
+        .channel_view(thread.parent_channel)
+        .map(|channel| channel.name.clone())
+        .unwrap_or_else(|| short_id(&thread.parent_channel.to_string()));
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("> {}", thread.channel.name))
+                    .size(14.0)
+                    .strong()
+                    .color(t.bright),
+            );
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let close = icon_text_button(
+                    ui,
+                    "x",
+                    "close",
+                    "Close the thread and return to the parent channel",
+                    t,
+                );
+                if close.clicked() {
+                    actions.push(Action::SelectChannel {
+                        guild_id: thread.channel.guild_id,
+                        channel_id: thread.parent_channel,
+                    });
+                }
+            });
+        });
+        let context = state
+            .open_thread_context
+            .as_ref()
+            .filter(|context| context.thread == thread.channel.id);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                RichText::new(format!("in #{parent}"))
+                    .size(11.0)
+                    .color(t.muted),
+            );
+            let origin = match context {
+                Some(context) => match (context.author, context.excerpt.as_deref()) {
+                    (Some(author), Some(body)) => format!(
+                        "· re <{}>: {}",
+                        state.display_name(author),
+                        elide(&markdown::plain(body), 80)
+                    ),
+                    (Some(author), None) => {
+                        format!("· re <{}>", state.display_name(author))
+                    }
+                    (None, _) => {
+                        format!("· message {}", short_id(&thread.parent_message.to_string()))
+                    }
+                },
+                None => format!("· message {}", short_id(&thread.parent_message.to_string())),
+            };
+            ui.label(RichText::new(origin).size(11.0).color(t.muted));
+        });
+    });
+}
+
 fn draw_search_results(
     ui: &mut egui::Ui,
     state: &AppState,
@@ -2041,22 +2138,37 @@ fn search_hit_row(
         .channels
         .iter()
         .find(|channel| channel.id == hit.channel_id)
-        .map(|channel| format!("{}{}", channel.kind.glyph(), channel.name))
+        .map(|channel| {
+            if channel.kind == ChannelKind::Thread {
+                // A hit inside a thread names the thread and, when known,
+                // the parent channel it lives under. Opening it lands in the
+                // thread rather than the parent channel.
+                match state.thread_for(channel.id) {
+                    Some(thread) => {
+                        let parent = state
+                            .channel_view(thread.parent_channel)
+                            .map(|parent| parent.name.clone())
+                            .unwrap_or_else(|| short_id(&thread.parent_channel.to_string()));
+                        format!("thread {} in #{parent}", channel.name)
+                    }
+                    None => format!("thread {}", channel.name),
+                }
+            } else {
+                format!("{}{}", channel.kind.glyph(), channel.name)
+            }
+        })
         .unwrap_or_else(|| "#channel".to_string());
     let preview = markdown::plain(&hit.body);
     let preview = preview.replace('\n', " ");
     let row_height = preferences::row_height(ui.ctx());
+    let text = format!("{channel} <{name}>\n  {preview}");
     let response = ui
         .horizontal(|ui| {
             ui.set_min_height(row_height);
             ui.add(
-                egui::Button::new(
-                    RichText::new(format!("{channel} <{name}>\n  {preview}"))
-                        .size(12.0)
-                        .color(t.text),
-                )
-                .frame(false)
-                .wrap(),
+                egui::Button::new(RichText::new(&text).size(12.0).color(t.text))
+                    .frame(false)
+                    .wrap(),
             )
         })
         .inner;
@@ -2077,6 +2189,7 @@ pub(crate) fn message_row(
     ui: &mut egui::Ui,
     state: &AppState,
     guild_id: GuildId,
+    channel_id: Option<ChannelId>,
     message: &MessageView,
     actions: &mut Vec<Action>,
     t: &theme::Palette,
@@ -2155,10 +2268,13 @@ pub(crate) fn message_row(
                         } else {
                             render_body(ui, &message.body, t);
                         }
+                        if !state.dm.open || channel_id != state.dm.channel {
+                            thread_marker(ui, state, guild_id, message, actions, t);
+                        }
                         // The reply band is always in the layout, visible or
                         // not, so the hover state can never change the row
                         // height or move the message body.
-                        message_control_band(ui, state, guild_id, message, actions, t);
+                        message_control_band(ui, state, guild_id, channel_id, message, actions, t);
                         if !message.attachments.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
@@ -2310,6 +2426,70 @@ pub(crate) fn message_row(
     response
 }
 
+/// A small square `>>N` marker on a message that already has a thread.
+///
+/// The marker is content, so it stays visible without hover. Its count is the
+/// replies this window knows about, with every known thread counting at least
+/// once, and it opens the oldest thread on the message.
+fn thread_marker(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    guild_id: GuildId,
+    message: &MessageView,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let Some(thread) = state
+        .threads_for_message(message.event_id)
+        .min_by_key(|thread| thread.channel.created_at)
+        .cloned()
+    else {
+        return;
+    };
+    let count = state.thread_indicator_count(message.event_id);
+    if count == 0 {
+        return;
+    }
+    let text = format!(">>{count}");
+    let font = FontId::monospace(10.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.clone(), font, Color32::PLACEHOLDER);
+    let padding = egui::vec2(5.0, 2.0);
+    let (rect, response) = ui.allocate_exact_size(galley.size() + 2.0 * padding, Sense::click());
+    let description = format!("Open thread {} on this message", thread.channel.name);
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        node.set_label(text.clone());
+        node.set_description(description.clone());
+    });
+    if ui.is_rect_visible(rect) {
+        let hover = ui.ctx().animate_bool_with_time(
+            response.id.with("hover"),
+            response.hovered(),
+            motion::state_time(ui.ctx()),
+        );
+        let fill = motion::blend(t.input, t.hover, hover);
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::ZERO,
+            Stroke::new(1.0, t.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(rect.min + padding, galley, t.cyan);
+    }
+    focus_ring(ui, &response, t);
+    let response = tooltip(response, &description, t);
+    if response.clicked() {
+        actions.push(Action::OpenThread {
+            guild_id,
+            thread_id: thread.channel.id,
+        });
+    }
+}
+
 /// The fixed 18 px message control band.
 ///
 /// The band is allocated on every frame, so a pointer entering or leaving it
@@ -2320,6 +2500,7 @@ fn message_control_band(
     ui: &mut egui::Ui,
     state: &AppState,
     guild_id: GuildId,
+    channel_id: Option<ChannelId>,
     message: &MessageView,
     actions: &mut Vec<Action>,
     t: &theme::Palette,
@@ -2352,6 +2533,32 @@ fn message_control_band(
         actions.push(Action::Reply {
             event_id: message.event_id,
         });
+    }
+
+    if !message.deleted
+        && channel_id.is_some()
+        && (!state.dm.open || channel_id != state.dm.channel)
+    {
+        let channel = channel_id.expect("checked above");
+        let unavailable = state.create_thread_unavailable(guild_id, channel);
+        let reason = unavailable
+            .clone()
+            .unwrap_or_else(|| "Start a thread on this message".to_string());
+        let response = role_action_named(
+            &mut band,
+            "[>] thread",
+            "Create a thread on this message",
+            unavailable.is_none(),
+            &reason,
+            t,
+        );
+        if response.clicked() {
+            actions.push(Action::BeginCreateThread {
+                guild_id,
+                parent_channel: channel,
+                parent_message: message.event_id,
+            });
+        }
     }
 
     if !message.deleted {
@@ -2846,6 +3053,7 @@ fn draw_dialogs(
         Dialog::CreateGuild => "create commune",
         Dialog::CreateChannel => "create channel",
         Dialog::CreateCategory => "create category",
+        Dialog::CreateThread => "create thread",
         Dialog::ChannelSettings => "channel settings",
         Dialog::Join => "join commune",
         Dialog::Invite => "invite",
@@ -2920,6 +3128,51 @@ fn draw_dialogs(
                             && let Some(guild_id) = state.selected_guild
                         {
                             actions.push(Action::CreateCategory { guild_id, name });
+                        }
+                    }
+                }
+                Dialog::CreateThread => {
+                    let Some((parent_channel, parent_message)) = state.thread_parent else {
+                        ui.label(
+                            RichText::new("no message is selected for a thread")
+                                .size(11.0)
+                                .color(t.muted),
+                        );
+                        return;
+                    };
+                    let parent = state
+                        .channel_view(parent_channel)
+                        .map(|channel| channel.name.clone())
+                        .unwrap_or_else(|| short_id(&parent_channel.to_string()));
+                    ui.label(
+                        RichText::new(format!("thread under #{parent}"))
+                            .size(12.0)
+                            .color(t.muted),
+                    );
+                    let name_label =
+                        ui.label(RichText::new("thread name").size(12.0).color(t.muted));
+                    let response = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut state.dialog_input)
+                                .frame(field_frame(t))
+                                .hint_text("thread name"),
+                        )
+                        .labelled_by(name_label.id);
+                    ui.add_space(4.0);
+                    if primary_button(ui, "[ create ]", t).clicked()
+                        || (response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                    {
+                        let name = state.dialog_input.trim().to_string();
+                        if !name.is_empty()
+                            && let Some(guild_id) = state.selected_guild
+                        {
+                            actions.push(Action::CreateThread {
+                                guild_id,
+                                parent_channel,
+                                parent_message,
+                                name,
+                            });
                         }
                     }
                 }
@@ -4941,8 +5194,18 @@ fn roles_tab(
             .roles
             .override_channel
             .filter(|channel| state.channels.iter().any(|known| known.id == *channel))
-            .or(state.selected_channel)
-            .or_else(|| state.channels.first().map(|channel| channel.id));
+            .or_else(|| {
+                state
+                    .selected_channel
+                    .filter(|channel| state.channel_kind(*channel) != ChannelKind::Thread)
+            })
+            .or_else(|| {
+                state
+                    .channels
+                    .iter()
+                    .find(|channel| channel.kind != ChannelKind::Thread)
+                    .map(|channel| channel.id)
+            });
         if let Some(channel_id) = channel_id {
             state.roles.override_channel = Some(channel_id);
             let channel_name = state
@@ -4961,7 +5224,12 @@ fn roles_tab(
             );
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for channel in state.channels.clone() {
+                for channel in state
+                    .channels
+                    .iter()
+                    .filter(|channel| channel.kind != ChannelKind::Thread)
+                    .cloned()
+                {
                     let selected = channel.id == channel_id;
                     let response = role_action(
                         ui,
