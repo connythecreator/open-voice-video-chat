@@ -137,7 +137,13 @@ pub const MAX_PAGE: usize = 500;
 const BLOB_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long [`Client::join_guild`] waits for the first sign of life (a synced
 /// peer or the first imported event) before it declares the invite unreachable.
-const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a join waits for the inviter to answer at all.
+///
+/// This covers a cold daemon start plus the first dial. Raising it from 15 s:
+/// a loaded machine can spend longer than that opening the store and bringing
+/// the node up, and a false "unreachable" is worse than a slower failure. The
+/// long tail of a real history sync is covered by `JOIN_SYNC_TIMEOUT`.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Once the inviter is clearly there, a large history may take much longer to
 /// finish. The join is still working, so it gets its own budget instead of
 /// failing at the connection timeout.
