@@ -62,9 +62,9 @@ use ovvc_net::node::{MAX_MEDIA_TARGETS, NodeConfig, NodeEvent, NodeHandle};
 
 pub use ovvc_core::error::CoreError;
 pub use ovvc_core::{
-    Attachment, AttachmentId, AuthorId, BLOB_CHUNK_BYTES, CategoryMeta, ChannelId, ChannelKind,
-    ChannelMeta, ChannelView, DirectConversation, EventBody, EventId, EventKind, EventPage,
-    GuildId, GuildMeta, Identity, Invite, InviteBody, MAX_ATTACHMENT_BYTES,
+    AdmissionProof, Attachment, AttachmentId, AuthorId, BLOB_CHUNK_BYTES, CategoryMeta, ChannelId,
+    ChannelKind, ChannelMeta, ChannelView, DirectConversation, EventBody, EventId, EventKind,
+    EventPage, GuildId, GuildMeta, Identity, Invite, InviteBody, MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENT_MIME_BYTES, MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_MESSAGE,
     MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
     MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, NotificationSettings,
@@ -1229,6 +1229,11 @@ impl Client {
         }
 
         let guild_id = invite.body.guild_id;
+        // A version 3 invite carries the admission authority, so the join
+        // event records the code it redeemed. Older codes keep the self-signed
+        // `MemberJoined` path untouched.
+        let admission = (invite.body.version == ovvc_core::INVITE_VERSION)
+            .then(|| AdmissionProof::new(invite.clone()));
         // The invite's founder is checked against the stored guild before any
         // network work, whether or not this client is already online. A live
         // node with no local guild record cannot enforce the pin, so it is
@@ -1250,7 +1255,7 @@ impl Client {
         let mut already_connected = self.is_connected(guild_id);
         if already_connected {
             if let Some(guild) = existing {
-                self.ensure_joined_membership(guild_id)?;
+                self.ensure_joined_membership(guild_id, admission.as_ref())?;
                 return Ok(guild);
             }
             self.disconnect(guild_id);
@@ -1326,23 +1331,38 @@ impl Client {
         // new member until that member happens to post. The short author id
         // is the same placeholder the store gives any unknown author, and a
         // later rename replaces it.
-        self.ensure_joined_membership(guild_id)?;
+        self.ensure_joined_membership(guild_id, admission.as_ref())?;
 
         self.store()
             .get_guild(guild_id)?
             .ok_or_else(|| CoreError::NotFound(format!("commune {guild_id} was not synced")).into())
     }
 
-    /// Append this identity's `MemberJoined` when the roster does not have it.
+    /// Append this identity's membership event when the roster does not have
+    /// it.
     ///
-    /// Idempotent: the store returns `None` when the author is already known.
-    /// The event is echoed locally and broadcast so peers learn about the
-    /// member at join time rather than at their first message.
-    fn ensure_joined_membership(&self, guild_id: GuildId) -> Result<()> {
+    /// With an admission proof this writes `MemberJoinedV2`; without one, the
+    /// pre-admission `MemberJoined`, so version 1 and 2 codes keep working
+    /// exactly as today. Idempotent: the store returns `None` when the author
+    /// is already known. The event is echoed locally and broadcast so peers
+    /// learn about the member at join time rather than at their first message.
+    fn ensure_joined_membership(
+        &self,
+        guild_id: GuildId,
+        admission: Option<&AdmissionProof>,
+    ) -> Result<()> {
         let name = self.author_id().short();
-        let event = self
-            .store()
-            .append_member_joined(guild_id, &name, &self.runtime.identity)?;
+        let event = match admission {
+            Some(admission) => self.store().append_member_joined_v2(
+                guild_id,
+                &name,
+                admission.clone(),
+                &self.runtime.identity,
+            )?,
+            None => self
+                .store()
+                .append_member_joined(guild_id, &name, &self.runtime.identity)?,
+        };
         if let Some(event) = event {
             self.publish(guild_id, event);
         }

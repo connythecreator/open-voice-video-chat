@@ -17,11 +17,12 @@ use ovvc_core::attachment::{
 use ovvc_core::error::{CoreError, Result as CoreResult};
 use ovvc_core::identity::Identity;
 use ovvc_core::model::{
-    AuthorId, AuthorState, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView,
-    EVENT_VERSION, EventBody, EventId, EventKind, GuildClock, GuildId, GuildMeta, MAX_EMOJI_BYTES,
-    MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
-    MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, PrevConflict, ROSTER_ADOPTED_KIND_TAG,
-    RosterAdoption, SignedEvent, direct_guild_id, now_unix, supported_event_version,
+    AdmissionProof, AdmissionRecord, AuthorId, AuthorState, CategoryMeta, ChannelId, ChannelKind,
+    ChannelMeta, ChannelView, EVENT_VERSION, EventBody, EventId, EventKind, GuildClock, GuildId,
+    GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
+    MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, PrevConflict,
+    ROSTER_ADOPTED_KIND_TAG, RosterAdoption, SignedEvent, direct_guild_id, now_unix,
+    supported_event_version,
 };
 use ovvc_core::timeline::{TimelineEntry, timeline};
 use ovvc_core::{CreatedGuild, EventPage, Storage, SyncCursor};
@@ -445,6 +446,42 @@ impl Store {
             guild_id,
             None,
             EventKind::MemberJoined { display_name },
+            identity,
+        )?;
+        Ok(Some(event))
+    }
+
+    /// Append this identity's proof-backed join, if it is not on the roster.
+    ///
+    /// The proof is checked against the guild and the local author before
+    /// signing, so a local write cannot carry a code minted for a different
+    /// guild or (when it names one) a different invitee. It is a signed event
+    /// like any other, so peers that import it re-check the same proof.
+    fn append_member_joined_v2_inner(
+        &mut self,
+        guild_id: GuildId,
+        display_name: &str,
+        admission: AdmissionProof,
+        identity: &Identity,
+    ) -> Result<Option<SignedEvent>> {
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        admission.verify_for(guild_id, identity.author_id(), now_unix())?;
+        let display_name = validate_name(display_name, "display name")?.to_string();
+        if self
+            .get_member_inner(guild_id, identity.author_id())?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let event = self.append_new_event(
+            guild_id,
+            None,
+            EventKind::MemberJoinedV2 {
+                display_name,
+                admission,
+            },
             identity,
         )?;
         Ok(Some(event))
@@ -1255,6 +1292,21 @@ impl Store {
                     return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
                 }
             }
+            EventKind::MemberJoinedV2 {
+                display_name,
+                admission,
+            } => {
+                validate_name(display_name, "display name")?;
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                // Stage 1 checks the proof's structure only: the code is
+                // signed, pinned to this guild and, when it names one, to this
+                // author, and it had not expired when the event was written.
+                // Whether the host was on the roster at this position is the
+                // admission import rule and is deliberately not checked here.
+                admission.verify_for(body.guild_id, body.author, body.timestamp)?;
+            }
             EventKind::MemberLeft => {
                 if guild.is_none() {
                     return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
@@ -1686,6 +1738,49 @@ impl Store {
             return Ok(None);
         };
         Ok(Some(postcard::from_bytes(value.value())?))
+    }
+
+    /// Read back the admission a `MemberJoinedV2` recorded for `invite_id`.
+    ///
+    /// The seen set is a cache over the log, not a table: scanning the guild's
+    /// verified events reconstructs it, so a fresh open or a shard rebuild
+    /// cannot disagree with the log. This is the shape the single-use rule
+    /// needs; it only records what the event says and makes no admission
+    /// decision.
+    fn admission_for_invite_inner(
+        &self,
+        guild_id: GuildId,
+        invite_id: [u8; ovvc_core::invite::INVITE_ID_BYTES],
+    ) -> Result<Option<AdmissionRecord>> {
+        let mut cursor = SyncCursor::start();
+        loop {
+            let page = self.events_after_inner(guild_id, cursor, 500, 8 * 1024 * 1024)?;
+            for event in &page.events {
+                let EventKind::MemberJoinedV2 { admission, .. } = &event.body.kind else {
+                    continue;
+                };
+                if admission.invite_id() != Some(invite_id) {
+                    continue;
+                }
+                return Ok(Some(AdmissionRecord {
+                    guild_id: event.body.guild_id,
+                    author: event.body.author,
+                    invite_id,
+                    single_use: admission.single_use(),
+                    invitee: admission.invitee(),
+                    event_id: event.id()?,
+                    lamport: event.body.lamport,
+                    timestamp: event.body.timestamp,
+                }));
+            }
+            let Some(last) = page.events.last() else {
+                return Ok(None);
+            };
+            if !page.more {
+                return Ok(None);
+            }
+            cursor = SyncCursor::after(last)?;
+        }
     }
 
     /// Freeze the current roster as the admitted set with a founder-signed
@@ -3152,7 +3247,7 @@ fn insert_guild_event_indexes(
     // Membership as a timeline, independent of renames: it answers "was this
     // author on the roster at this position" without folding the whole log.
     match &body.kind {
-        EventKind::MemberJoined { .. } => {
+        EventKind::MemberJoined { .. } | EventKind::MemberJoinedV2 { .. } => {
             write_member_history(txn, body, event_id, true)?;
         }
         EventKind::MemberLeft => {
@@ -3282,7 +3377,9 @@ fn insert_guild_event_indexes(
                 )?;
             }
         }
-        EventKind::MemberJoined { display_name } | EventKind::MemberRenamed { display_name } => {
+        EventKind::MemberJoined { display_name }
+        | EventKind::MemberJoinedV2 { display_name, .. }
+        | EventKind::MemberRenamed { display_name } => {
             // Membership is event-backed: a roster row only comes from a
             // joining or renaming event. Ordinary traffic (messages,
             // reactions, profile updates) never creates one. A rename is
@@ -3769,6 +3866,24 @@ impl Storage for Store {
         identity: &Identity,
     ) -> CoreResult<Option<SignedEvent>> {
         core_result(self.append_member_joined_inner(guild_id, display_name, identity))
+    }
+
+    fn append_member_joined_v2(
+        &mut self,
+        guild_id: GuildId,
+        display_name: &str,
+        admission: AdmissionProof,
+        identity: &Identity,
+    ) -> CoreResult<Option<SignedEvent>> {
+        core_result(self.append_member_joined_v2_inner(guild_id, display_name, admission, identity))
+    }
+
+    fn admission_for_invite(
+        &self,
+        guild_id: GuildId,
+        invite_id: [u8; ovvc_core::invite::INVITE_ID_BYTES],
+    ) -> CoreResult<Option<AdmissionRecord>> {
+        core_result(self.admission_for_invite_inner(guild_id, invite_id))
     }
 
     fn set_profile(
