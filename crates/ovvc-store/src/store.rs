@@ -26,10 +26,11 @@ use ovvc_core::model::{
     direct_guild_id, now_unix, supported_event_version,
 };
 use ovvc_core::roles::{
-    AuthorizeFacts, BanStatus, DEFAULT_EVERYONE, MAX_REASON_BYTES, MAX_ROLE_NAME_BYTES,
-    MAX_ROLE_POSITION, MAX_ROLES_PER_GUILD, MAX_TIMEOUT_SECS, ModerationAction, ModerationState,
-    ModerationTarget, Permission, Role, RoleOverride, RoleWrite, TimeoutStatus, authorize,
-    effective_permissions, everyone_role_id, highest_rank, roles_of,
+    AuthorizeFacts, BanStatus, DEFAULT_EVERYONE, MAX_OVERRIDES_PER_TARGET, MAX_REASON_BYTES,
+    MAX_ROLE_NAME_BYTES, MAX_ROLE_POSITION, MAX_ROLES_PER_GUILD, MAX_TIMEOUT_SECS,
+    ModerationAction, ModerationState, ModerationTarget, OWNERSHIP_NOT_IN_RELEASE, Permission,
+    Role, RoleOverride, RoleWrite, TimeoutStatus, authorize, effective_permissions,
+    everyone_role_id, highest_rank, roles_of,
 };
 use ovvc_core::timeline::{TimelineEntry, timeline};
 use ovvc_core::{
@@ -1217,21 +1218,48 @@ impl Store {
     }
 
     /// Every event in a channel strictly after `cursor`, in log order.
+    ///
+    /// The scan is bounded by both `limit` and `max_bytes`, exactly like
+    /// [`Self::events_after_inner`]. A single event over the byte budget is
+    /// still returned alone so a page always makes progress.
     fn channel_events_after_inner(
         &self,
         guild_id: GuildId,
         channel_id: ChannelId,
         cursor: SyncCursor,
-    ) -> Result<Vec<SignedEvent>> {
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<EventPage> {
+        if limit == 0 {
+            return Ok(EventPage {
+                events: Vec::new(),
+                more: true,
+            });
+        }
         let db = self.guild_db(guild_id)?;
         let txn = db.begin_read()?;
         let table = txn.open_table(EVENTS_BY_CHANNEL)?;
         let prefix = channel_prefix(guild_id, channel_id);
+        // The cursor is inside this channel's key space, so a cursor from
+        // another channel cannot name a key here. That is the second half of
+        // the per-channel cursor rule: the caller also validates the event id
+        // before asking, but a wrong id must never silently mean "start over".
+        let start = channel_event_key(
+            guild_id,
+            channel_id,
+            cursor.lamport,
+            cursor.event_id.unwrap_or(EventId([0u8; 32])),
+        );
         let mut locations = Vec::new();
-        for item in table.iter()? {
+        let mut bytes = 0usize;
+        let mut more = false;
+        for item in table.range::<&[u8]>(start.as_slice()..)? {
             let (key, value) = item?;
             let key = key.value();
             if !key.starts_with(&prefix) || key.len() != prefix.len() + 8 + 32 {
+                if !key.starts_with(&prefix) {
+                    break;
+                }
                 continue;
             }
             let mut lamport_bytes = [0u8; 8];
@@ -1241,7 +1269,15 @@ impl Store {
             if !cursor.is_before(lamport, event_id) {
                 continue;
             }
-            locations.push(EventLocation::from_bytes(value.value())?);
+            let location = EventLocation::from_bytes(value.value())?;
+            if locations.len() >= limit
+                || (!locations.is_empty() && bytes + location.len as usize > max_bytes)
+            {
+                more = true;
+                break;
+            }
+            bytes += location.len as usize;
+            locations.push(location);
         }
         drop(table);
         drop(txn);
@@ -1252,7 +1288,7 @@ impl Store {
             event.verify()?;
             events.push(event);
         }
-        Ok(events)
+        Ok(EventPage { events, more })
     }
 
     fn unread_counts_inner(
@@ -1263,7 +1299,9 @@ impl Store {
         let mut counts = HashMap::new();
         for channel in self.list_channels_inner(guild_id)? {
             let cursor = self.read_cursor_inner(guild_id, channel.id, author)?;
-            let events = self.channel_events_after_inner(guild_id, channel.id, cursor)?;
+            let events = self
+                .channel_events_after_inner(guild_id, channel.id, cursor, usize::MAX, usize::MAX)?
+                .events;
             if events.is_empty() {
                 continue;
             }
@@ -2282,7 +2320,7 @@ impl Store {
                 }
             }
             EventKind::ChannelOverrideSet {
-                role_id: _,
+                role_id,
                 target,
                 allow,
                 deny,
@@ -2301,6 +2339,18 @@ impl Store {
                 {
                     return Err(CoreError::NotFound(format!(
                         "override target not found: {target}"
+                    ))
+                    .into());
+                }
+                // The cap is per target and checked at the head, like the role
+                // cap above: a new row is refused once the target is full, but
+                // an update to an existing role's row is not.
+                let existing = self.role_overrides_inner(body.guild_id, *target)?;
+                if !existing.iter().any(|row| row.role_id == *role_id)
+                    && existing.len() >= MAX_OVERRIDES_PER_TARGET
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "override limit reached: channel {target} already has {MAX_OVERRIDES_PER_TARGET} overrides; delete one first"
                     ))
                     .into());
                 }
@@ -2987,6 +3037,14 @@ impl Store {
     ) -> Result<()> {
         let guild_id = body.guild_id;
         let author = body.author;
+        // No `OwnershipTransferred` writer exists in v1 (decision Q6b). The
+        // tag stays decodable and recovery replays an old event through
+        // `validate_import_mode(.., false)`, but a *new* event is refused here
+        // on both the local and import paths. Placing this before the founder
+        // floor is deliberate: even the founder has no writer in this release.
+        if matches!(body.kind, EventKind::OwnershipTransferred { .. }) {
+            return Err(CoreError::InvalidInput(OWNERSHIP_NOT_IN_RELEASE.to_string()).into());
+        }
         let roles = self.roles_held_inner(guild_id, author, lookup)?;
         let (mut channel, mut category) = match body.channel_id {
             Some(channel_id) => (
@@ -3271,6 +3329,18 @@ impl Store {
                     ))
                     .into());
                 }
+                // A new override row is capped per target; updating an existing
+                // role's override is always allowed, otherwise a guild at the
+                // cap could never edit one.
+                let existing = self.role_overrides_inner(guild_id, target_channel)?;
+                if !existing.iter().any(|row| row.role_id == role_id)
+                    && existing.len() >= MAX_OVERRIDES_PER_TARGET
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "override limit reached: channel {target_channel} already has {MAX_OVERRIDES_PER_TARGET} overrides; delete one first"
+                    ))
+                    .into());
+                }
                 EventKind::ChannelOverrideSet {
                     role_id,
                     target: target_channel,
@@ -3411,6 +3481,67 @@ impl Store {
             .into());
         }
         Ok(())
+    }
+
+    /// Whether `viewer` can see any message (or profile) that names
+    /// `attachment`.
+    ///
+    /// There is no attachment→channel index in v1, so this is a conservative
+    /// scan of the guild log. It stops at the first reference the viewer can
+    /// see. A profile avatar is guild-level and therefore visible to every
+    /// member. A message reference counts only when the viewer holds
+    /// `VIEW_CHANNEL` on the message's channel. If no visible reference exists,
+    /// the attachment is refused even when the bytes are local.
+    fn attachment_visible_to_inner(
+        &self,
+        guild_id: GuildId,
+        viewer: AuthorId,
+        attachment: AttachmentId,
+    ) -> Result<bool> {
+        let mut visible_channels: HashMap<ChannelId, bool> = HashMap::new();
+        let mut from = SyncCursor::start();
+        loop {
+            let page = self.events_after_inner(guild_id, from, 500, 8 * 1024 * 1024)?;
+            for event in &page.events {
+                // A profile avatar is not attached to a channel; every member
+                // may see the profile, so a reference there is visible.
+                if let EventKind::MemberProfileUpdatedV2 { avatar, .. } = &event.body.kind
+                    && *avatar == attachment
+                {
+                    return Ok(true);
+                }
+                if !event
+                    .body
+                    .kind
+                    .attachments()
+                    .iter()
+                    .any(|announced| announced.hash == attachment)
+                {
+                    continue;
+                }
+                let Some(channel_id) = event.body.channel_id else {
+                    return Ok(true);
+                };
+                let visible = match visible_channels.get(&channel_id) {
+                    Some(visible) => *visible,
+                    None => {
+                        let visible =
+                            self.permissions_at_inner(guild_id, viewer, Some(channel_id))?
+                                & Permission::VIEW_CHANNEL
+                                != 0;
+                        visible_channels.insert(channel_id, visible);
+                        visible
+                    }
+                };
+                if visible {
+                    return Ok(true);
+                }
+            }
+            if !page.more {
+                return Ok(false);
+            }
+            from = SyncCursor::after(page.events.last().expect("non-empty page"))?;
+        }
     }
 
     /// The read side of the role gate, used by the transport for requests that
@@ -6937,6 +7068,28 @@ impl Storage for Store {
         core_result(self.events_after_inner(guild_id, cursor, limit, max_bytes))
     }
 
+    fn channel_events_after(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: SyncCursor,
+        limit: usize,
+        max_bytes: usize,
+    ) -> CoreResult<EventPage> {
+        self.flush_import_batch()?;
+        core_result(self.channel_events_after_inner(guild_id, channel_id, cursor, limit, max_bytes))
+    }
+
+    fn attachment_visible_to(
+        &self,
+        guild_id: GuildId,
+        viewer: AuthorId,
+        attachment: AttachmentId,
+    ) -> CoreResult<bool> {
+        self.flush_import_batch()?;
+        core_result(self.attachment_visible_to_inner(guild_id, viewer, attachment))
+    }
+
     fn guild_lamport(&self, guild_id: GuildId) -> CoreResult<u64> {
         self.flush_import_batch()?;
         core_result(self.guild_lamport_inner(guild_id))
@@ -7911,6 +8064,373 @@ mod tests {
             before
         );
         assert_eq!(store.guild_lamport(guild).unwrap(), lamport_before);
+    }
+
+    /// The role cap is sized to this project (Q9b): the 65th role is refused
+    /// with the existing stable string.
+    #[test]
+    fn the_sixty_fifth_role_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(97);
+        let created = store.create_guild("capped roles", &founder).unwrap();
+        let guild = created.guild.id;
+
+        for index in 0..MAX_ROLES_PER_GUILD {
+            store
+                .append_role_write(
+                    guild,
+                    RoleWrite::Create {
+                        name: format!("role-{index}"),
+                        colour: 0,
+                        position: (index + 1) as u32,
+                        permissions: 0,
+                    },
+                    &founder,
+                )
+                .unwrap_or_else(|error| panic!("role {index} was refused: {error}"));
+        }
+        assert_eq!(store.role_count_inner(guild).unwrap(), MAX_ROLES_PER_GUILD);
+
+        let error = store
+            .append_role_write(
+                guild,
+                RoleWrite::Create {
+                    name: "one too many".to_string(),
+                    colour: 0,
+                    position: 999,
+                    permissions: 0,
+                },
+                &founder,
+            )
+            .expect_err("the 65th role must be refused");
+        assert!(
+            error.to_string().contains("role limit reached"),
+            "unexpected error: {error}"
+        );
+        assert!(error.to_string().contains("64"), "the cap is 64: {error}");
+        assert_eq!(store.role_count_inner(guild).unwrap(), MAX_ROLES_PER_GUILD);
+    }
+
+    /// The override cap is per target (Q9b): the 33rd override on one channel
+    /// is refused, but updating one of the existing 32 is still allowed.
+    #[test]
+    fn the_thirty_third_override_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(98);
+        let created = store.create_guild("capped overrides", &founder).unwrap();
+        let guild = created.guild.id;
+        let general = created.general.id;
+
+        let mut role_ids = Vec::new();
+        for index in 0..MAX_OVERRIDES_PER_TARGET + 1 {
+            let event = store
+                .append_role_write(
+                    guild,
+                    RoleWrite::Create {
+                        name: format!("override-role-{index}"),
+                        colour: 0,
+                        position: (index + 1) as u32,
+                        permissions: 0,
+                    },
+                    &founder,
+                )
+                .unwrap();
+            match event.body.kind {
+                EventKind::RoleCreated { role_id, .. } => role_ids.push(role_id),
+                other => panic!("expected RoleCreated, got {other:?}"),
+            }
+        }
+
+        for (index, role_id) in role_ids.iter().take(MAX_OVERRIDES_PER_TARGET).enumerate() {
+            store
+                .append_role_write(
+                    guild,
+                    RoleWrite::OverrideSet {
+                        role_id: *role_id,
+                        target_channel: general,
+                        allow: Permission::VIEW_CHANNEL,
+                        deny: 0,
+                    },
+                    &founder,
+                )
+                .unwrap_or_else(|error| panic!("override {index} was refused: {error}"));
+        }
+        assert_eq!(
+            store.role_overrides_inner(guild, general).unwrap().len(),
+            MAX_OVERRIDES_PER_TARGET
+        );
+
+        let error = store
+            .append_role_write(
+                guild,
+                RoleWrite::OverrideSet {
+                    role_id: role_ids[MAX_OVERRIDES_PER_TARGET],
+                    target_channel: general,
+                    allow: Permission::VIEW_CHANNEL,
+                    deny: 0,
+                },
+                &founder,
+            )
+            .expect_err("the 33rd override must be refused");
+        assert!(
+            error.to_string().contains("override limit reached"),
+            "unexpected error: {error}"
+        );
+        assert!(error.to_string().contains("32"), "the cap is 32: {error}");
+
+        // Updating an existing row is not a new row and stays allowed.
+        store
+            .append_role_write(
+                guild,
+                RoleWrite::OverrideSet {
+                    role_id: role_ids[0],
+                    target_channel: general,
+                    allow: Permission::VIEW_CHANNEL,
+                    deny: Permission::SEND_MESSAGES,
+                },
+                &founder,
+            )
+            .expect("an update to an existing override is allowed at the cap");
+    }
+
+    /// Q6b: there is no `OwnershipTransferred` writer in v1. A new event is
+    /// refused on both gates, but one already in a log replays and decodes.
+    #[test]
+    fn ownership_transfer_is_refused_when_new_but_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let alice = identity(99);
+        let bob = identity(100);
+        let created = store.create_guild("ownership", &alice).unwrap();
+        let guild = created.guild.id;
+        store.append_member_joined(guild, "bob", &bob).unwrap();
+
+        let alice_head = store
+            .events_after(guild, SyncCursor::start(), 1000, usize::MAX)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|event| event.body.author == alice.author_id())
+            .next_back()
+            .expect("alice has a creation event");
+        let transfer = alice
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id: guild,
+                channel_id: None,
+                author: alice.author_id(),
+                seq: alice_head.body.seq + 1,
+                lamport: store.guild_lamport(guild).unwrap() + 1,
+                timestamp: now_unix(),
+                prev: Some(alice_head.id().unwrap()),
+                kind: EventKind::OwnershipTransferred {
+                    target: bob.author_id(),
+                },
+            })
+            .unwrap();
+
+        let error = store
+            .import_event(transfer.clone())
+            .expect_err("a new ownership transfer is not in this release");
+        assert!(
+            error.to_string().contains("not in this release"),
+            "unexpected error: {error}"
+        );
+
+        // The local gate refuses it too, even when the founder signs it.
+        let local_error = store
+            .append_new_event(
+                guild,
+                None,
+                EventKind::OwnershipTransferred {
+                    target: bob.author_id(),
+                },
+                &alice,
+            )
+            .expect_err("the local writer must not mint one");
+        assert!(
+            local_error.to_string().contains("not in this release"),
+            "unexpected error: {local_error}"
+        );
+
+        // Simulate a log written before the rule existed, then replay it. The
+        // tag still decodes and the guild row still folds.
+        store.append_signed_event(transfer.clone()).unwrap();
+        assert_eq!(
+            store
+                .import_event(transfer.clone())
+                .expect("a stored event replays idempotently"),
+            false
+        );
+        let decoded = store
+            .get_event(guild, transfer.id().unwrap())
+            .unwrap()
+            .expect("the replayed event is still stored");
+        assert!(matches!(
+            decoded.body.kind,
+            EventKind::OwnershipTransferred { target } if target == bob.author_id()
+        ));
+        assert_eq!(
+            store.get_guild(guild).unwrap().unwrap().founder,
+            bob.author_id()
+        );
+    }
+
+    /// The channel range returns only the named channel's events and a cursor
+    /// continues inside that channel's key space.
+    #[test]
+    fn channel_range_returns_only_that_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let alice = identity(101);
+        let created = store.create_guild("channel range", &alice).unwrap();
+        let guild = created.guild.id;
+        let general = created.general.id;
+        let (secret, _) = store
+            .create_channel_in(guild, "secret", ChannelKind::Text, None, &alice)
+            .unwrap();
+        let secret = secret.id;
+
+        store
+            .post_message(guild, general, "visible general", &alice)
+            .unwrap();
+        store
+            .post_message(guild, secret, "hidden secret", &alice)
+            .unwrap();
+        store
+            .post_message(guild, general, "visible again", &alice)
+            .unwrap();
+
+        let page = store
+            .channel_events_after(guild, general, SyncCursor::start(), 500, 8 * 1024 * 1024)
+            .unwrap();
+        assert!(!page.events.is_empty());
+        assert!(
+            page.events
+                .iter()
+                .all(|event| event.body.channel_id == Some(general)),
+            "a channel page leaked another channel: {:?}",
+            page.events
+                .iter()
+                .map(|event| (event.body.channel_id, event.body.kind.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            page.events
+                .iter()
+                .any(|event| { event.body.kind.message_body() == Some("visible general") })
+        );
+
+        let last = page.events.last().unwrap();
+        let cursor = SyncCursor::after(last).unwrap();
+        let after = store
+            .channel_events_after(guild, general, cursor, 500, 8 * 1024 * 1024)
+            .unwrap();
+        assert!(
+            after
+                .events
+                .iter()
+                .all(|event| event.body.channel_id == Some(general))
+        );
+        assert!(
+            after.events.is_empty(),
+            "the cursor was the last general event, so nothing follows it"
+        );
+    }
+
+    /// Blob scope: an attachment only announced in a hidden channel is not
+    /// visible; the same hash announced in a visible channel becomes visible.
+    #[test]
+    fn attachment_visibility_follows_visible_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let alice = identity(102);
+        let bob = identity(103);
+        let created = store.create_guild("blob scope", &alice).unwrap();
+        let guild = created.guild.id;
+        let general = created.general.id;
+        let (secret, _) = store
+            .create_channel_in(guild, "secret", ChannelKind::Text, None, &alice)
+            .unwrap();
+        let secret = secret.id;
+        store.append_member_joined(guild, "bob", &bob).unwrap();
+        store.adopt_roster(guild, &alice).unwrap();
+
+        // Hide #secret from @everyone; the founder stays at u64::MAX.
+        store
+            .append_role_write(
+                guild,
+                RoleWrite::OverrideSet {
+                    role_id: everyone_role_id(guild),
+                    target_channel: secret,
+                    allow: 0,
+                    deny: Permission::VIEW_CHANNEL,
+                },
+                &alice,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .permissions_at(guild, bob.author_id(), Some(secret))
+                .unwrap()
+                & Permission::VIEW_CHANNEL,
+            0
+        );
+
+        let bytes = b"attachment bytes".to_vec();
+        let hash = hash_bytes(&bytes);
+        store.put_blob(hash, &bytes).unwrap();
+        let attachment = Attachment {
+            hash,
+            size: bytes.len() as u64,
+            mime: "text/plain".to_string(),
+            name: "note.txt".to_string(),
+        };
+        store
+            .post_message_rich(
+                guild,
+                secret,
+                "hidden file",
+                None,
+                &[],
+                &[attachment.clone()],
+                &alice,
+            )
+            .unwrap();
+
+        assert!(
+            !store
+                .attachment_visible_to(guild, bob.author_id(), hash)
+                .unwrap(),
+            "bob cannot view #secret, so the file must be refused"
+        );
+        assert!(
+            store
+                .attachment_visible_to(guild, alice.author_id(), hash)
+                .unwrap(),
+            "the founder can view #secret"
+        );
+
+        // Announcing the same hash in the visible channel makes it fetchable.
+        store
+            .post_message_rich(
+                guild,
+                general,
+                "shared file",
+                None,
+                &[],
+                &[attachment],
+                &alice,
+            )
+            .unwrap();
+        assert!(
+            store
+                .attachment_visible_to(guild, bob.author_id(), hash)
+                .unwrap(),
+            "a visible reference keeps the blob fetchable"
+        );
     }
 
     /// The same role events delivered in three arrival orders leave the same

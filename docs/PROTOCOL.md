@@ -19,7 +19,7 @@ refused at the boundary instead of being misread.
 | --- | --- | --- |
 | Event log | 2, with version 1 readable forever | `EVENT_VERSION` |
 | Invite | `1.0.0` (release-aligned string), with u8 versions 1–3 decodable | `INVITE_VERSION` |
-| Guild sync protocol | `/ovvc/3`, with `/ovvc/2` refused at the handshake | `PROTOCOL` |
+| Guild sync protocol | `/ovvc/4`, with `/ovvc/3` refused at the handshake | `PROTOCOL` |
 | Control plane | 11 | `CONTROL_VERSION` |
 | Local IPC | 11.6, flat counter 33 | `IPC_PROTOCOL`, `IPC_VERSION` |
 | Guild policy | 2 | `POLICY_VERSION` |
@@ -27,7 +27,7 @@ refused at the boundary instead of being misread.
 | Media packet | 1 | `MEDIA_VERSION` |
 | Media key schedule | 2 | `MEDIA_KEY_VERSION` |
 
-The full pinned set of 18 values, including the plugin manifest ABI, is in
+The full pinned set of 19 values, including the plugin manifest ABI, is in
 [VERSIONS.md](VERSIONS.md) and is checked mechanically by
 `scripts/check-version-pins.sh`.
 
@@ -190,37 +190,66 @@ SignedEvent {
 ## 2. Peer sync and forwarding
 
 `ovvc-net` uses libp2p. The transport is TCP with Noise and Yamux, and the
-request-response behaviour carries the sync exchange on protocol `/ovvc/3`
+request-response behaviour carries the sync exchange on protocol `/ovvc/4`
 (`PROTOCOL`). Kademlia uses `/ovvc/kad/1` and identify uses `/ovvc/identify/1`.
-A peer that speaks only `/ovvc/2` (`PROTOCOL_LEGACY`) is refused, and the
+A peer that speaks only `/ovvc/3` (`PROTOCOL_LEGACY`) is refused, and the
 diagnostic names both versions so an operator knows to upgrade both ends.
 
 The libp2p peer id is derived from the same Ed25519 key as the author id, so a
 dial can be pinned to the expected author and a relay cannot substitute a
 different key at the transport layer.
 
-Sync is a request for events after a cursor, with a bounded page size. The
-cursor is `(lamport, event_id)` and it is an exclusive lower bound. A page
-whose boundary falls inside a Lamport tie group therefore resumes at the next
-event id instead of skipping the rest of the tie. A sync page reports whether
-more events remain, and the requester must make strict progress, so an empty
-`more: true` page terminates instead of looping.
+**Wire shape.** `Sync { guild_id, cursor, limit }` remains the guild walk.
+`ChannelSync { guild_id, channel_id, cursor, limit }` asks for one channel's
+range. Both answer with `Events { events, more, next }`, where `next` is the
+cursor after the last event the responder examined (including events it
+filtered out) so a page that carried no visible event still advances the
+caller. The cursor is `(lamport, event_id)`, an exclusive lower bound, and it
+is scoped to the request: a channel cursor names an event in that channel, and
+replaying it against another channel is refused. A page whose boundary falls
+inside a Lamport tie group resumes at the next event id instead of skipping the
+rest of the tie.
+
+`Sync` always returns the guild skeleton (channels, categories, members, roles
+and their overrides). A content event is included only when the requesting
+author holds `VIEW_CHANNEL` on its channel, so guild-wide sync cannot be used
+to read a hidden channel. `ChannelSync` is the explicit channel-scoped form and
+requires the same bit; a member without it gets a stable
+`permission denied: view channel` refusal, not an empty page. A founder answers
+`u64::MAX` and sees every channel. Threads are separate channel ids in v1: a
+parent-channel sync does not implicitly include its threads, because a thread
+inherits overrides and can have its own visibility; the caller asks for the
+thread's id under the same gate when it may see it.
 
 Imported events are verified and validated before they are stored. After a
 successful import, the daemon forwards the event to the other connected
 members of the same commune, with retry and backoff, so a line topology
-converges without a direct link between every pair. A failed or timed-out sync
-clears its marker and retries with exponential backoff, and a periodic
+converges without a direct link between every pair. Forwarding is
+channel-scoped too: a peer whose author lacks `VIEW_CHANNEL` on the event's
+channel is skipped, and the receiving node refuses a delivered content event
+whose author or local identity cannot view its channel. A failed or timed-out
+sync clears its marker and retries with exponential backoff, and a periodic
 low-priority resync fills any gap left by a missed forward.
 
-**Membership gate.** `Sync`, `Deliver`, `Control`, `Blob` and `Media` require the
-connection's author to be on the guild roster, or the connection to have
-presented a valid `Hello` admission proof (`343e123`). The peer id pins the
-author key, so the gate cannot be satisfied by naming someone else. A guild with
-no roster marker is legacy: it is allowed through after a one-time warning, so
-an upgrade does not lock the commune out before its founder adopts a roster. A
-request that fails the gate is answered with a stable `membership required`
-error.
+**Membership gate.** `Sync`, `ChannelSync`, `Deliver`, `Control`, `Blob` and
+`Media` require the connection's author to be on the guild roster, or the
+connection to have presented a valid `Hello` admission proof (`343e123`). The
+peer id pins the author key, so the gate cannot be satisfied by naming someone
+else. A guild with no roster marker is legacy: it is allowed through after a
+one-time warning, so an upgrade does not lock the commune out before its
+founder adopts a roster. A request that fails the gate is answered with a
+stable `membership required` error.
+
+**Channel gate.** On the channel-scoped path `VIEW_CHANNEL` is a real gate:
+`ChannelSync`, `Deliver` of a content event, and `Blob` for an attachment that
+is only reachable from a hidden channel are refused. Attachments are
+content-addressed and carry no channel on the wire, so the responder derives
+the scope from the messages or profile that name the hash. It serves the blob
+when at least one referencing channel is visible to the requester (or the
+reference is a guild-level profile avatar), and refuses with the stable
+`attachment is not visible in any channel this author can view` otherwise.
+This is a conservative scan in v1; an attachment index is the recorded
+follow-up.
 
 **Inbound request budget.** `Sync`, `Deliver`, `Blob` and `Media` pass through
 one per-peer token bucket (burst 32, refill 16/s), a process-wide bucket (burst

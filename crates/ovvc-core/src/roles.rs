@@ -132,10 +132,21 @@ pub const MAX_ROLE_NAME_BYTES: usize = 64;
 pub const MAX_REASON_BYTES: usize = 256;
 /// Discord's timeout cap, in seconds (§3.4).
 pub const MAX_TIMEOUT_SECS: u64 = 28 * 24 * 60 * 60;
-/// Roles one guild may define (§3.5).
-pub const MAX_ROLES_PER_GUILD: usize = 250;
+/// Roles one guild may define (§3.5). Sized to this project rather than
+/// Discord's 250 (decision Q9b, 2026-12-11).
+pub const MAX_ROLES_PER_GUILD: usize = 64;
+/// Overrides one channel or category may carry (§3.5). Sized to this project
+/// rather than Discord's 100 (decision Q9b, 2026-12-11).
+pub const MAX_OVERRIDES_PER_TARGET: usize = 32;
 /// Highest role position a role may carry (§2.2).
 pub const MAX_ROLE_POSITION: u32 = 999;
+
+/// The stable refusal for a new `OwnershipTransferred` in v1.
+///
+/// The tag stays decodable so a log that already contains one replays, but no
+/// writer exists and the local/import gate refuses a new event (decision Q6b,
+/// 2026-12-11).
+pub const OWNERSHIP_NOT_IN_RELEASE: &str = "ownership transfer is not in this release";
 
 /// Domain separator for the deterministic `@everyone` role id (§2.3).
 const EVERYONE_ROLE_DOMAIN: &[u8] = b"ovvc/role/everyone/v1\0";

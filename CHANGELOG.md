@@ -150,8 +150,15 @@ The first coherent release line. No tag or published artifact exists yet.
   ignored instead of making the log undecodable. Version 1 events remain
   readable.
 * The control protocol is version 11 and the local IPC protocol is 11.3 with
-  flat counter 30. The guild protocol is `/ovvc/3`. The policy format is
+  flat counter 30. The guild protocol is `/ovvc/4`. The policy format is
   version 2 and the configuration format is version 2.
+* Sync is channel-aware at guild protocol `/ovvc/4`. `ChannelSync` asks for one
+  channel's range with a per-channel cursor; `Sync` carries the guild skeleton
+  plus visibility-filtered content; and `VIEW_CHANNEL` gates channel sync,
+  content delivery and blob fetch instead of being presentation-only. A peer
+  that speaks only `/ovvc/3` is refused at the handshake. The role cap is 64 and
+  the per-target override cap is 32 (Q9b), and `OwnershipTransferred` has no
+  writer in v1 (Q6b) though the tag still decodes on replay.
 * Channel rename now requires `MANAGE_CHANNELS`, as the event model promised
   once roles existed. A guild with no role events keeps allowing it through the
   default `@everyone` bits; an administrator or the founder always can.

@@ -22,8 +22,8 @@ use ovvc_control::{ControlFrame, ControlKind, ReplayGuard, now_ms};
 use ovvc_core::roles::{Permission, PermissionDenied, denied};
 use ovvc_core::{
     AdmissionProof, AttachmentId, AuthorId, BLOB_CHUNK_BYTES, ChannelId, EventId, EventKind,
-    GuildId, Identity, MAX_ATTACHMENT_BYTES, SharedStorage, SignedEvent, SyncCursor, hash_bytes,
-    now_unix,
+    GuildId, Identity, MAX_ATTACHMENT_BYTES, ROSTER_ADOPTED_KIND_TAG, SharedStorage, SignedEvent,
+    SyncCursor, hash_bytes, now_unix,
 };
 use ovvc_media::{CallId, MediaPacket};
 use ovvc_nat::{MappingProtocols, TransportProtocol, map_port};
@@ -53,15 +53,18 @@ macro_rules! trace_net {
 
 /// The request/response protocol this build speaks.
 ///
-/// Version 2 added `WireResponse::GuildMismatch`. Version 3 adds the admission
+/// Version 2 added `WireResponse::GuildMismatch`. Version 3 added the admission
 /// feature: `Hello` carries an optional `AdmissionProof`, and `Sync`,
 /// `Deliver`, `Control`, `Blob` and `Media` require the connection's author to
-/// be a roster member or to have been admitted by that proof. The request
+/// be a roster member or to have been admitted by that proof. Version 4 makes
+/// sync channel-aware: `ChannelSync` asks for one channel's range, `Events`
+/// carries the cursor the responder examined, and `VIEW_CHANNEL` gates the
+/// channel-scoped `Sync`/`Deliver`/`Blob` paths. The request and response
 /// shapes changed, so the protocol name changes and an older peer fails
 /// negotiation instead of reading a request it cannot answer.
-const PROTOCOL: &str = "/ovvc/3";
+const PROTOCOL: &str = "/ovvc/4";
 /// The previous major, named in the refusal users see.
-const PROTOCOL_LEGACY: &str = "/ovvc/2";
+const PROTOCOL_LEGACY: &str = "/ovvc/3";
 const SYNC_BATCH: u32 = 500;
 /// Keep one sync response comfortably below the request-response codec's
 /// response limit (10 MiB) and small enough that a slow page does not stall
@@ -71,6 +74,13 @@ const SYNC_MAX_BYTES: usize = 768 * 1024;
 /// the cursor reached so far; duplicate events are cheap because imports
 /// dedupe.
 const SYNC_MAX_PAGES: u32 = 200;
+/// How many guild pages one `Sync` request may scan while skipping content the
+/// requester may not view. The bounded scan keeps one request from reading the
+/// whole guild log; `Events::next` lets the requester resume after the last
+/// event examined even when the page carried no visible event.
+const SYNC_SCAN_PAGES: u32 = 20;
+/// Stable refusal for a blob that no visible channel or profile references.
+const BLOB_NOT_VISIBLE: &str = "attachment is not visible in any channel this author can view";
 const SYNC_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Delay before retrying a Hello that could not be sent safely, or that timed
 /// out. Kept separate from `SYNC_RETRY_DELAY` so the two concerns can diverge
@@ -213,6 +223,18 @@ enum WireRequest {
         cursor: SyncCursor,
         limit: u32,
     },
+    /// The channel-scoped range: one channel's events after a cursor.
+    ///
+    /// Unlike `Sync` this is gated on the requester's `VIEW_CHANNEL` bit for
+    /// `channel_id`, and the cursor is interpreted inside that channel. A
+    /// cursor minted for another channel is refused rather than silently
+    /// treated as a guild position.
+    ChannelSync {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: SyncCursor,
+        limit: u32,
+    },
     Deliver {
         event: SignedEvent,
     },
@@ -255,6 +277,13 @@ enum WireResponse {
     Events {
         events: Vec<SignedEvent>,
         more: bool,
+        /// The cursor after the last event the responder examined, including
+        /// events it filtered out because the requester may not view them.
+        ///
+        /// `None` means the responder examined nothing, so the caller must use
+        /// its own cursor. A requester that only advances on returned events
+        /// would otherwise stall on a page that carried no visible content.
+        next: Option<SyncCursor>,
     },
     Blob {
         hash: AttachmentId,
@@ -827,6 +856,7 @@ async fn run(
     let local_peer = *swarm.local_peer_id();
     let mut state = NodeState {
         tag: guild_id.short(),
+        local_author: Some(author.author_id()),
         expected_founder,
         admission_proof: admission,
         allow_local_addresses: allow_local_addresses_from_env(),
@@ -857,7 +887,7 @@ async fn run(
             command = command_rx.recv() => {
                 match command {
                     Some(NodeCommand::Broadcast(event)) => {
-                        forward_event(&mut swarm, &mut state, guild_id, &event, None);
+                        forward_event(&mut swarm, &mut state, &store, guild_id, &event, None);
                     }
                     Some(NodeCommand::Control(frame)) => {
                         forward_control(&mut swarm, &state, guild_id, &frame, None);
@@ -1598,6 +1628,10 @@ struct NodeState {
     /// guilds from one process, and without the tag the two nodes' traces are
     /// impossible to tell apart.
     tag: String,
+    /// This node's own author id. Used by the inbound `Deliver` gate to refuse
+    /// content in a channel the local identity may not view, even when a peer
+    /// sends it anyway. `None` only in a state built by a test helper.
+    local_author: Option<AuthorId>,
     hello_in_flight: HashMap<OutboundRequestId, PeerId>,
     pending_sync: HashMap<OutboundRequestId, PendingSync>,
     sync_retry: HashMap<PeerId, SyncRetry>,
@@ -1722,6 +1756,8 @@ struct NodeState {
     blob_cache: VecDeque<(AttachmentId, Arc<Vec<u8>>)>,
     /// The attachment each peer is currently downloading from this node, so
     /// its cache entry can be released when the last chunk has been served.
+    /// A new hash also re-runs the one-per-transfer attachment visibility
+    /// check.
     blob_transfers: HashMap<PeerId, AttachmentId>,
     /// How many whole-blob reads the store was asked for. Stays at one per
     /// transfer while the cache holds; the trace prints both counters.
@@ -2149,6 +2185,18 @@ fn sync_in_flight(state: &NodeState, peer: &PeerId) -> bool {
         .any(|pending| pending.peer == *peer)
 }
 
+/// Whether `cursor` sorts strictly before `other`.
+///
+/// Used to accept the responder's `Events::next` only when it moves forward.
+/// A `None` event id means "before every event at this Lamport", so a Lamport
+/// comparison is enough.
+fn cursor_is_before(cursor: &SyncCursor, other: &SyncCursor) -> bool {
+    match other.event_id {
+        Some(event_id) => cursor.is_before(other.lamport, event_id),
+        None => cursor.lamport < other.lamport,
+    }
+}
+
 fn send_hello(
     swarm: &mut Swarm<Behaviour>,
     state: &mut NodeState,
@@ -2215,6 +2263,7 @@ fn schedule_sync_retry(state: &mut NodeState, peer: PeerId, cursor: SyncCursor, 
 fn forward_event(
     swarm: &mut Swarm<Behaviour>,
     state: &mut NodeState,
+    store: &SharedStorage,
     guild_id: GuildId,
     event: &SignedEvent,
     source: Option<PeerId>,
@@ -2225,7 +2274,29 @@ fn forward_event(
         .filter(|(peer, guild)| **guild == guild_id && Some(**peer) != source)
         .map(|(peer, _)| *peer)
         .collect();
+    // Content forwarding is channel-scoped: a peer whose author lacks
+    // `VIEW_CHANNEL` on the event's channel must not receive it, even though
+    // the peer is a guild member. Structural events (no channel) go to every
+    // peer. Visibility is resolved once per distinct author for this event.
+    let event_channel = event.body.channel_id;
+    let mut visible_authors: HashMap<AuthorId, bool> = HashMap::new();
     for peer in targets {
+        if let Some(channel_id) = event_channel {
+            let Some(author) = author_for_peer(peer) else {
+                continue;
+            };
+            let visible = *visible_authors.entry(author).or_insert_with(|| {
+                store
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .permissions_at(guild_id, author, Some(channel_id))
+                    .map(|bits| bits & Permission::VIEW_CHANNEL != 0)
+                    .unwrap_or(false)
+            });
+            if !visible {
+                continue;
+            }
+        }
         // A peer already at its delivery cap must not be given more work. The
         // event is not lost: the receiver's periodic resync starts from its
         // last completed head and picks it up.
@@ -2421,7 +2492,7 @@ fn import_and_announce(
                 // one request per event per peer made a 500-event page to ten
                 // peers 4500 queued requests.
                 if forward {
-                    forward_event(swarm, state, guild_id, &event, source);
+                    forward_event(swarm, state, store, guild_id, &event, source);
                 }
             }
             Ok(imported)
@@ -2669,6 +2740,7 @@ fn handle_request_response(
                 let limited = matches!(
                     &request,
                     WireRequest::Sync { .. }
+                        | WireRequest::ChannelSync { .. }
                         | WireRequest::Deliver { .. }
                         | WireRequest::Blob { .. }
                         | WireRequest::Media { .. }
@@ -3164,6 +3236,189 @@ fn role_gate(
     Some(PermissionDenied::new(class, guild_id, Some(channel_id)).to_string())
 }
 
+/// The `VIEW_CHANNEL` half of the channel-scoped gates (§5.3, Q1b).
+///
+/// Membership runs first in the caller, so a non-member is refused with the
+/// membership error before this reveals whether a channel exists. The class is
+/// always [`denied::VIEW_CHANNEL`], so the stable refusal text is
+/// `permission denied: view channel (commune …, channel …)`.
+fn channel_view_gate(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    author: AuthorId,
+    channel_id: ChannelId,
+) -> Option<String> {
+    role_gate(
+        store,
+        guild_id,
+        author,
+        channel_id,
+        Permission::VIEW_CHANNEL,
+        denied::VIEW_CHANNEL,
+    )
+}
+
+/// Refuse a delivered content event whose author may not view its channel.
+///
+/// Structural events carry no channel and are not gated here. The event author,
+/// not the forwarding peer, is the subject: a peer may relay another member's
+/// event, and the author is the one who must hold `VIEW_CHANNEL`.
+fn deliver_channel_gate(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    event: &SignedEvent,
+) -> Option<String> {
+    let channel_id = event.body.channel_id?;
+    channel_view_gate(store, guild_id, event.body.author, channel_id)
+}
+
+/// Refuse to import content into a channel the *local* identity may not view.
+///
+/// An honest forwarding peer already filters recipients, but a malicious or
+/// buggy peer could still send a hidden channel's event. This keeps the local
+/// store from accepting it. Structural events are unaffected.
+fn receiver_channel_gate(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    local_author: AuthorId,
+    event: &SignedEvent,
+) -> Option<String> {
+    let channel_id = event.body.channel_id?;
+    channel_view_gate(store, guild_id, local_author, channel_id)
+}
+
+/// Refuse a channel cursor minted for another channel.
+///
+/// The wire cursor is `(lamport, event_id)` with no channel. If the id is a
+/// known event, its envelope names the channel, so a cursor from `#general`
+/// cannot be replayed against `#secret`. An unknown id is allowed: the event
+/// may simply not have reached this node yet, and refusing would break a peer
+/// that is legitimately ahead. The channel range itself still returns only the
+/// requested channel's events.
+fn channel_cursor_gate(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    cursor: SyncCursor,
+) -> Option<String> {
+    let event_id = cursor.event_id?;
+    let event = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_event(guild_id, event_id);
+    match event {
+        Ok(Some(event)) if event.body.channel_id != Some(channel_id) => Some(format!(
+            "sync cursor does not belong to channel {channel_id}"
+        )),
+        Ok(_) => None,
+        Err(error) => Some(format!("sync cursor could not be checked: {error}")),
+    }
+}
+
+/// The guild structure a `Sync` must always carry, whatever the requester may
+/// view: channels, members, roles and the guild's own metadata.
+///
+/// Content kinds (messages, edits, deletes, reactions, read markers, purges)
+/// are deliberately absent. They travel through the channel-scoped path, or
+/// through the visibility-filtered part of the guild page.
+fn is_guild_skeleton(kind: &EventKind) -> bool {
+    if let EventKind::Unknown { tag, .. } = kind
+        && *tag == ROSTER_ADOPTED_KIND_TAG
+    {
+        return true;
+    }
+    matches!(
+        kind,
+        EventKind::GuildCreated { .. }
+            | EventKind::ChannelCreated { .. }
+            | EventKind::ChannelCreatedV2 { .. }
+            | EventKind::ChannelCreatedV3 { .. }
+            | EventKind::ChannelRenamed { .. }
+            | EventKind::ChannelMoved { .. }
+            | EventKind::CategoryCreated { .. }
+            | EventKind::MemberJoined { .. }
+            | EventKind::MemberJoinedV2 { .. }
+            | EventKind::MemberLeft
+            | EventKind::MemberRenamed { .. }
+            | EventKind::MemberProfileUpdated { .. }
+            | EventKind::MemberProfileUpdatedV2 { .. }
+            | EventKind::MemberKicked { .. }
+            | EventKind::MemberBanned { .. }
+            | EventKind::MemberTimedOut { .. }
+            | EventKind::RoleCreated { .. }
+            | EventKind::RoleUpdated { .. }
+            | EventKind::RoleDeleted { .. }
+            | EventKind::RoleAssigned { .. }
+            | EventKind::RoleRevoked { .. }
+            | EventKind::ChannelOverrideSet { .. }
+            | EventKind::ChannelOverrideCleared { .. }
+            | EventKind::DirectMessageOpened { .. }
+            | EventKind::OwnershipTransferred { .. }
+    )
+}
+
+/// Build a bounded guild sync page for `requester`.
+///
+/// The page always carries the guild skeleton. A content event is included
+/// only when the requester holds `VIEW_CHANNEL` on its channel. The scan is
+/// bounded by [`SYNC_SCAN_PAGES`], and `next` names the cursor after the last
+/// event examined (returned or skipped), so a page full of hidden content still
+/// advances the caller instead of looping on an empty result.
+fn guild_sync_page(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    requester: AuthorId,
+    cursor: SyncCursor,
+    limit: usize,
+) -> Result<(Vec<SignedEvent>, bool, Option<SyncCursor>)> {
+    let storage = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut from = cursor;
+    let mut next: Option<SyncCursor> = None;
+    let mut events = Vec::new();
+    let mut bytes = 0usize;
+    let mut more = false;
+    let mut visible_channels: HashMap<ChannelId, bool> = HashMap::new();
+
+    for _ in 0..SYNC_SCAN_PAGES {
+        let page = storage.events_after(guild_id, from, SYNC_BATCH as usize, SYNC_MAX_BYTES)?;
+        if page.events.is_empty() {
+            more = false;
+            break;
+        }
+        for event in &page.events {
+            let visible = is_guild_skeleton(&event.body.kind)
+                || match event.body.channel_id {
+                    None => true,
+                    Some(channel_id) => *visible_channels.entry(channel_id).or_insert_with(|| {
+                        storage
+                            .permissions_at(guild_id, requester, Some(channel_id))
+                            .map(|bits| bits & Permission::VIEW_CHANNEL != 0)
+                            .unwrap_or(false)
+                    }),
+                };
+            if visible {
+                let size = event.to_bytes().map(|encoded| encoded.len()).unwrap_or(0);
+                if events.len() >= limit || (!events.is_empty() && bytes + size > SYNC_MAX_BYTES) {
+                    more = true;
+                    return Ok((events, more, next));
+                }
+                events.push(event.clone());
+                bytes += size;
+            }
+            next = Some(SyncCursor::after(event)?);
+        }
+        if !page.more {
+            more = false;
+            break;
+        }
+        from = next.expect("a non-empty page advances the scan");
+        more = true;
+    }
+    Ok((events, more, next))
+}
+
 /// The permission a control frame needs, if this build gates it.
 ///
 /// `VOICE_CONNECT` covers joining a call; `VOICE_SPEAK` covers the microphone
@@ -3304,24 +3559,83 @@ fn handle_request(
             if let Some(message) = membership_gate(store, guild_id, state, peer) {
                 return (WireResponse::Error { message }, false);
             }
-            // `VIEW_CHANNEL` is presentation-only in v1 (recorded decision Q1,
-            // spec D1): a peer holds the whole guild log on disk, so a per-
-            // channel read bit cannot be a confidentiality boundary and gating
-            // `Sync` on it would be a lie. The frontend hides a channel it
-            // cannot see; delivery and history are not role-gated.
+            let Some(author) = author_for_peer(*peer) else {
+                return (
+                    WireResponse::Error {
+                        message: format!(
+                            "membership required: cannot derive an author from peer {peer} for commune {guild_id}"
+                        ),
+                    },
+                    false,
+                );
+            };
+            // The guild page always carries channels, members and roles. A
+            // content event is included only when the requester holds
+            // `VIEW_CHANNEL` on its channel, so guild-wide sync cannot be used
+            // to read a hidden channel's history. `ChannelSync` is the explicit
+            // channel-scoped form of the same gate.
             let limit = (limit.max(1) as usize).min(SYNC_BATCH as usize);
-            match store
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .events_after(guild_id, cursor, limit, SYNC_MAX_BYTES)
-            {
-                Ok(page) => (
-                    WireResponse::Events {
-                        events: page.events,
-                        more: page.more,
+            match guild_sync_page(store, guild_id, author, cursor, limit) {
+                Ok((events, more, next)) => (WireResponse::Events { events, more, next }, false),
+                Err(error) => (
+                    WireResponse::Error {
+                        message: error.to_string(),
                     },
                     false,
                 ),
+            }
+        }
+        WireRequest::ChannelSync {
+            guild_id: requested_guild,
+            channel_id,
+            cursor,
+            limit,
+        } => {
+            if requested_guild != guild_id {
+                return (WireResponse::GuildMismatch, false);
+            }
+            if let Some(message) = membership_gate(store, guild_id, state, peer) {
+                return (WireResponse::Error { message }, false);
+            }
+            let Some(author) = author_for_peer(*peer) else {
+                return (
+                    WireResponse::Error {
+                        message: format!(
+                            "membership required: cannot derive an author from peer {peer} for commune {guild_id}"
+                        ),
+                    },
+                    false,
+                );
+            };
+            if let Some(message) = channel_view_gate(store, guild_id, author, channel_id) {
+                return (WireResponse::Error { message }, false);
+            }
+            if let Some(message) = channel_cursor_gate(store, guild_id, channel_id, cursor) {
+                return (WireResponse::Error { message }, false);
+            }
+            let limit = (limit.max(1) as usize).min(SYNC_BATCH as usize);
+            let page = store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .channel_events_after(guild_id, channel_id, cursor, limit, SYNC_MAX_BYTES);
+            match page {
+                Ok(page) => {
+                    let next = page
+                        .events
+                        .last()
+                        .map(SyncCursor::after)
+                        .transpose()
+                        .ok()
+                        .flatten();
+                    (
+                        WireResponse::Events {
+                            events: page.events,
+                            more: page.more,
+                            next,
+                        },
+                        false,
+                    )
+                }
                 Err(error) => (
                     WireResponse::Error {
                         message: error.to_string(),
@@ -3380,17 +3694,55 @@ fn handle_request(
             if let Some(message) = membership_gate(store, guild_id, state, peer) {
                 return (WireResponse::Error { message }, false);
             }
-            // `Blob` stays at the membership half. Blobs are keyed only by
-            // content hash and carry no channel (spec D2), so there is no
-            // channel to check, and `VIEW_CHANNEL` is presentation-only in v1
-            // (Q1/D1): it must not be turned into a fetch gate here.
+            // Attachments are content-addressed and carry no channel on the
+            // wire, so the scope is derived: serve a blob only when a message
+            // the peer may view (or a guild-level profile) references it. The
+            // lookup is conservative and scans the guild log, so it runs once
+            // per transfer rather than once per chunk. A blob reachable only
+            // from a hidden channel is refused; one also referenced from a
+            // visible channel stays fetchable.
+            if state.blob_transfers.get(peer) != Some(&hash) {
+                end_blob_transfer(state, *peer);
+                let Some(author) = author_for_peer(*peer) else {
+                    return (
+                        WireResponse::Error {
+                            message: format!(
+                                "membership required: cannot derive an author from peer {peer} for commune {guild_id}"
+                            ),
+                        },
+                        false,
+                    );
+                };
+                let visible = store
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .attachment_visible_to(guild_id, author, hash);
+                match visible {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return (
+                            WireResponse::Error {
+                                message: BLOB_NOT_VISIBLE.to_string(),
+                            },
+                            false,
+                        );
+                    }
+                    Err(error) => {
+                        return (
+                            WireResponse::Error {
+                                message: format!(
+                                    "attachment visibility could not be checked: {error}"
+                                ),
+                            },
+                            false,
+                        );
+                    }
+                }
+                state.blob_transfers.insert(*peer, hash);
+            }
             // A peer that moved to a different attachment has finished its
             // previous transfer; release that cache entry if nobody else is
             // reading it.
-            if state.blob_transfers.get(peer) != Some(&hash) {
-                end_blob_transfer(state, *peer);
-                state.blob_transfers.insert(*peer, hash);
-            }
             let (bytes, hit) = match take_cached_blob(state, hash) {
                 Some(bytes) => {
                     state.blob_cache_hits = state.blob_cache_hits.saturating_add(1);
@@ -3524,10 +3876,19 @@ fn handle_request(
             if let Some(message) = membership_gate(store, guild_id, state, peer) {
                 return (WireResponse::Error { message }, false);
             }
-            // `Deliver` gains the role half inside `validate_import`, where
-            // the event's author and kind are authorized at its position.
-            // `VIEW_CHANNEL` is not consulted there (Q1/D1): it is a
-            // presentation filter, not a delivery boundary.
+            // Content delivery is channel-scoped (Q1b): the event's author must
+            // hold `VIEW_CHANNEL` on the channel they wrote into, and the local
+            // identity must be able to view it too. Structural events carry no
+            // channel and pass. The role half still runs again inside
+            // `validate_import`, where it is evaluated at the event's position.
+            if let Some(message) = deliver_channel_gate(store, guild_id, &event) {
+                return (WireResponse::Error { message }, false);
+            }
+            if let Some(local_author) = state.local_author
+                && let Some(message) = receiver_channel_gate(store, guild_id, local_author, &event)
+            {
+                return (WireResponse::Error { message }, false);
+            }
             match import_and_announce(
                 swarm,
                 state,
@@ -3648,7 +4009,11 @@ fn handle_response(
                 start_sync(swarm, state, guild_id, &peer, SyncCursor::start(), 0);
             }
         }
-        WireResponse::Events { events, more } => {
+        WireResponse::Events {
+            events,
+            more,
+            next: server_next,
+        } => {
             let Some(pending) = pending else {
                 // A late page from a walk we already gave up on.
                 return;
@@ -3670,7 +4035,7 @@ fn handle_response(
                     )));
                     continue;
                 }
-                let next = match SyncCursor::after(&event) {
+                let event_next = match SyncCursor::after(&event) {
                     Ok(next) => next,
                     Err(error) => {
                         let _ = event_tx.send(NodeEvent::Error(format!(
@@ -3715,7 +4080,7 @@ fn handle_response(
                 match outcome {
                     Ok(_) => {
                         state.sync_rejects.remove(&event_id);
-                        cursor = next;
+                        cursor = event_next;
                         usable += 1;
                     }
                     Err(()) => {
@@ -3727,7 +4092,7 @@ fn handle_response(
                             // this peer, so skip it having reported each
                             // attempt. A later resync can still re-fetch it.
                             state.sync_rejects.remove(&event_id);
-                            cursor = next;
+                            cursor = event_next;
                             usable += 1;
                         } else {
                             // Do not advance past an event the store refused:
@@ -3746,6 +4111,20 @@ fn handle_response(
             let _ = store.guild_lamport(guild_id);
             drop(store);
 
+            // The responder may have examined events it did not return because
+            // the requester may not view their channel. `next` carries that
+            // progress so a page with no visible event cannot stall the walk.
+            // A blocked import keeps the local cursor: the refused event must
+            // be offered again, and jumping over it would lose it.
+            if !blocked {
+                if let Some(server_next) = server_next
+                    && cursor_is_before(&cursor, &server_next)
+                {
+                    cursor = server_next;
+                }
+            }
+            let advanced = cursor != pending.cursor;
+
             if usable > 0 {
                 trace_net!(
                     "[{}] imported {usable} events from {peer} (page {}), forwarded none: resync covers other peers",
@@ -3763,7 +4142,7 @@ fn handle_response(
                 // retried instead of being left behind the cursor.
                 schedule_sync_retry(state, peer, cursor, pending.page);
             } else if more {
-                if usable == 0 {
+                if usable == 0 && !advanced {
                     // The peer claims more but sent nothing we can advance
                     // past. Retry the same cursor later instead of spinning.
                     schedule_sync_retry(state, peer, pending.cursor, pending.page);
@@ -5968,6 +6347,301 @@ mod control_routing_tests {
         assert_eq!(
             control_route(&state, guild_id, &typing, Some(local)),
             ControlRoute::Broadcast(expected)
+        );
+    }
+}
+
+#[cfg(test)]
+mod channel_gate_tests {
+    use ovvc_core::roles::everyone_role_id;
+    use ovvc_core::{EVENT_VERSION, EventBody, RoleWrite, Storage, now_unix, shared_storage};
+    use ovvc_store::Store;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    struct Fixture {
+        store: SharedStorage,
+        guild_id: GuildId,
+        general: ChannelId,
+        secret: ChannelId,
+        alice: Identity,
+        bob: Identity,
+    }
+
+    /// Alice's guild with a visible #general and a hidden #secret, a member
+    /// Bob and a role. The #secret deny is on @everyone, so it applies to Bob
+    /// without needing a second role-level override.
+    fn fixture() -> Fixture {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let alice = Identity::from_seed([21u8; 32]);
+        let bob = Identity::from_seed([22u8; 32]);
+        let created = store.create_guild("channel gates", &alice).unwrap();
+        let guild_id = created.guild.id;
+        let general = created.general.id;
+        let (secret, _) = store
+            .create_channel_in(
+                guild_id,
+                "secret",
+                ovvc_core::ChannelKind::Text,
+                None,
+                &alice,
+            )
+            .unwrap();
+        let secret = secret.id;
+        store.append_member_joined(guild_id, "bob", &bob).unwrap();
+        store.adopt_roster(guild_id, &alice).unwrap();
+
+        let role_event = store
+            .append_role_write(
+                guild_id,
+                RoleWrite::Create {
+                    name: "member".to_string(),
+                    colour: 0,
+                    position: 1,
+                    permissions: Permission::VIEW_CHANNEL,
+                },
+                &alice,
+            )
+            .unwrap();
+        let role_id = match role_event.body.kind {
+            EventKind::RoleCreated { role_id, .. } => role_id,
+            other => panic!("expected RoleCreated, got {other:?}"),
+        };
+        store
+            .append_role_write(
+                guild_id,
+                RoleWrite::Assign {
+                    role_id,
+                    target: bob.author_id(),
+                },
+                &alice,
+            )
+            .unwrap();
+        store
+            .append_role_write(
+                guild_id,
+                RoleWrite::OverrideSet {
+                    role_id: everyone_role_id(guild_id),
+                    target_channel: secret,
+                    allow: 0,
+                    deny: Permission::VIEW_CHANNEL,
+                },
+                &alice,
+            )
+            .unwrap();
+
+        store
+            .post_message(guild_id, general, "hello general", &alice)
+            .unwrap();
+        store
+            .post_message(guild_id, secret, "hello secret", &alice)
+            .unwrap();
+        std::mem::forget(dir);
+        Fixture {
+            store: shared_storage(store),
+            guild_id,
+            general,
+            secret,
+            alice,
+            bob,
+        }
+    }
+
+    fn message_by(
+        identity: &Identity,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        body: &str,
+        seq: u64,
+        lamport: u64,
+    ) -> SignedEvent {
+        identity
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id,
+                channel_id: Some(channel_id),
+                author: identity.author_id(),
+                seq,
+                lamport,
+                timestamp: now_unix(),
+                prev: None,
+                kind: EventKind::Message {
+                    body: body.to_string(),
+                },
+            })
+            .unwrap()
+    }
+
+    /// A member with `VIEW_CHANNEL` on #general but not #secret syncs #general
+    /// and is refused #secret with the stable refusal; the founder gets both.
+    #[test]
+    fn view_channel_gates_a_channel_sync() {
+        let fixture = fixture();
+        let Fixture {
+            store,
+            guild_id,
+            general,
+            secret,
+            alice,
+            bob,
+        } = &fixture;
+
+        assert!(
+            channel_view_gate(store, *guild_id, bob.author_id(), *general).is_none(),
+            "bob can view #general"
+        );
+        let refusal = channel_view_gate(store, *guild_id, bob.author_id(), *secret)
+            .expect("bob cannot view #secret");
+        assert!(
+            refusal.contains("permission denied: view channel"),
+            "{refusal}"
+        );
+        assert!(refusal.contains(&secret.to_string()), "{refusal}");
+
+        // The founder is at u64::MAX on every channel.
+        assert!(channel_view_gate(store, *guild_id, alice.author_id(), *general).is_none());
+        assert!(channel_view_gate(store, *guild_id, alice.author_id(), *secret).is_none());
+
+        // The gate is what refuses: the store range itself is correct for a
+        // caller that may see the channel.
+        let page = store
+            .lock()
+            .unwrap()
+            .channel_events_after(*guild_id, *general, SyncCursor::start(), 500, 8 << 20)
+            .unwrap();
+        assert!(
+            page.events
+                .iter()
+                .any(|event| event.body.kind.message_body() == Some("hello general"))
+        );
+    }
+
+    /// A cursor minted in #general cannot be replayed against #secret.
+    #[test]
+    fn a_channel_cursor_is_bound_to_its_channel() {
+        let fixture = fixture();
+        let Fixture {
+            store,
+            guild_id,
+            general,
+            secret,
+            ..
+        } = &fixture;
+        let event = store
+            .lock()
+            .unwrap()
+            .channel_events_after(*guild_id, *general, SyncCursor::start(), 500, 8 << 20)
+            .unwrap()
+            .events
+            .into_iter()
+            .find(|event| event.body.kind.message_body() == Some("hello general"))
+            .expect("general message");
+        let cursor = SyncCursor::after(&event).unwrap();
+
+        assert!(channel_cursor_gate(store, *guild_id, *general, cursor).is_none());
+        let refusal = channel_cursor_gate(store, *guild_id, *secret, cursor)
+            .expect("a #general cursor must not be accepted for #secret");
+        assert!(refusal.contains("does not belong to channel"), "{refusal}");
+
+        // A start cursor has no event id and is valid for any channel.
+        assert!(channel_cursor_gate(store, *guild_id, *secret, SyncCursor::start()).is_none());
+    }
+
+    /// `Deliver` refuses an event whose author cannot view the channel, and the
+    /// receiving node refuses a content event its own identity cannot view.
+    #[test]
+    fn deliver_is_channel_gated_on_both_ends() {
+        let fixture = fixture();
+        let Fixture {
+            store,
+            guild_id,
+            general,
+            secret,
+            alice,
+            bob,
+        } = &fixture;
+        let from_bob = message_by(bob, *guild_id, *secret, "bob in secret", 0, 10);
+        assert!(
+            deliver_channel_gate(store, *guild_id, &from_bob).is_some(),
+            "bob may not write into #secret"
+        );
+        let in_general = message_by(bob, *guild_id, *general, "bob in general", 0, 11);
+        assert!(deliver_channel_gate(store, *guild_id, &in_general).is_none());
+
+        // The founder's event in #secret is valid for its author, but the
+        // receiving member still cannot view the channel.
+        let from_alice = message_by(alice, *guild_id, *secret, "alice in secret", 0, 12);
+        assert!(deliver_channel_gate(store, *guild_id, &from_alice).is_none());
+        assert!(
+            receiver_channel_gate(store, *guild_id, bob.author_id(), &from_alice).is_some(),
+            "bob's local store must not accept #secret content"
+        );
+        assert!(receiver_channel_gate(store, *guild_id, alice.author_id(), &from_alice).is_none());
+    }
+
+    /// Guild-wide sync still carries channels, members and roles, keeps a
+    /// hidden channel's content out, and includes visible content.
+    #[test]
+    fn guild_sync_is_skeleton_plus_visible_content() {
+        let fixture = fixture();
+        let Fixture {
+            store,
+            guild_id,
+            general,
+            secret: _,
+            alice,
+            bob,
+        } = &fixture;
+
+        let (events, _more, _next) =
+            guild_sync_page(store, *guild_id, bob.author_id(), SyncCursor::start(), 500).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.body.kind, EventKind::ChannelCreated { .. })),
+            "a member still gets the channel structure"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.body.kind, EventKind::MemberJoined { .. })),
+            "a member still gets the roster"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.body.kind, EventKind::RoleCreated { .. })),
+            "a member still gets the roles"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.body.channel_id == Some(*general)
+                    && event.body.kind.message_body() == Some("hello general")),
+            "a visible channel's content is still delivered"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.body.kind.message_body() == Some("hello secret")),
+            "a hidden channel's content must not ride guild-wide sync"
+        );
+
+        // The founder sees both channels' content.
+        let (founder_events, _more, _next) = guild_sync_page(
+            store,
+            *guild_id,
+            alice.author_id(),
+            SyncCursor::start(),
+            500,
+        )
+        .unwrap();
+        assert!(
+            founder_events
+                .iter()
+                .any(|event| event.body.kind.message_body() == Some("hello secret"))
         );
     }
 }

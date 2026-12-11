@@ -23,13 +23,15 @@ the network map, star voice, video, avatars and an optional IRCv3 gateway.
   replies, mentions, edits, deletes, reactions, reads, member profiles and
   direct messages are Ed25519-signed events in an append-only log. A peer
   verifies and validates an event before it enters the local store.
-* **Enforced membership admission.** The guild protocol is `/ovvc/3`. A guild
+* **Enforced membership admission.** The guild protocol is `/ovvc/4`. A guild
   that has adopted a roster refuses content from an author who was not on it at
   the event's `(lamport, event_id)` position, `Hello` may carry a signed
-  admission proof from a version 3 invite, and `Sync`, `Deliver`, `Control`,
-  `Blob` and `Media` require a roster member or that proof. A single-use invite
-  is refused on a second author, and a `/ovvc/2` peer is refused with a message
-  naming both versions.
+  admission proof from a version 3 invite, and `Sync`, `ChannelSync`, `Deliver`,
+  `Control`, `Blob` and `Media` require a roster member or that proof. A
+  single-use invite is refused on a second author, and a `/ovvc/3` peer is
+  refused with a message naming both versions. `VIEW_CHANNEL` is a real gate on
+  the channel-scoped path: a channel sync, delivery into a channel, and a blob
+  reachable only from a hidden channel are refused with a stable error.
 * **Local-first operation.** A commune with no reachable peer still works from
   the local store, and the next sync fills the gaps.
 * **Peer-to-peer networking.** libp2p over TCP with Noise and Yamux, a
