@@ -4618,7 +4618,7 @@ fn settings_list(
                 // contrast toggle. Name the control for what it changes so a
                 // screen reader and the tests can tell them apart.
                 reduced_toggle.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "toggle reduced motion")
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, "toggle reduced motion")
                 });
                 focus_ring(ui, &reduced_toggle, t);
                 if reduced_toggle.clicked() {
@@ -4696,7 +4696,7 @@ fn settings_list(
                     ))
                     .on_hover_text("Raise faint text and borders for lower-vision readers");
                 contrast_toggle.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "toggle increased contrast")
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, "toggle increased contrast")
                 });
                 focus_ring(ui, &contrast_toggle, t);
                 if contrast_toggle.clicked() {
