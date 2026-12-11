@@ -690,23 +690,34 @@ async fn serve_connection(stream: Stream, daemon: Arc<Daemon>) -> anyhow::Result
     let mut events = daemon.subscribe();
     let mut video_frames = daemon.subscribe_video();
     let event_tx = outbound_tx.clone();
+    let forward_daemon = Arc::clone(&daemon);
     let forward_task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                result = events.recv() => match result {
-                    Ok(event) => {
-                        // A peer that did not advertise a capability cannot use
-                        // those events, and old frontends should not receive a
-                        // frame shape they never negotiated. Everything else is
-                        // still best-effort fanout.
-                        if event_allowed(&event, &client_capabilities)
-                            && event_tx.send(Frame::Event(event)).await.is_err()
-                        {
-                            return;
-                        }
+                result = events.recv() => match forward_event_result(
+                    &event_tx,
+                    &client_capabilities,
+                    result,
+                )
+                .await
+                {
+                    ForwardStep::Continue => {}
+                    ForwardStep::Resync(skipped) => {
+                        // The event ring overwrote `skipped` events before this
+                        // connection's writer could take them, and the frontend
+                        // only sees its own receiver, so it cannot detect the
+                        // gap. The helper has already written the resync; log
+                        // it so an operator can see which connection was slow.
+                        forward_daemon.log_only(
+                            ovvc_core::ErrorClass::Operational,
+                            None,
+                            "event stream",
+                            format!(
+                                "frontend fell behind by {skipped} events; requested a resync"
+                            ),
+                        );
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return,
+                    ForwardStep::Stop => return,
                 },
                 result = video_frames.recv() => match result {
                     Ok(event) => {
@@ -716,6 +727,9 @@ async fn serve_connection(stream: Stream, daemon: Arc<Daemon>) -> anyhow::Result
                             return;
                         }
                     }
+                    // Video frames are best-effort media, not history: a lost
+                    // frame is repaired by the next keyframe, so a history
+                    // resync here would reload storage for no benefit.
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
@@ -792,6 +806,53 @@ where
     Ok(())
 }
 
+/// What a connection's event forwarder should do after one broadcast result.
+enum ForwardStep {
+    /// The event was forwarded (or filtered out for lacking a capability).
+    Continue,
+    /// A [`DaemonEvent::Resync`] was written; the caller logs the count.
+    Resync(u64),
+    /// The broadcast closed or the writer is gone, so the task must stop.
+    Stop,
+}
+
+/// Apply one event-broadcast result to a connection's forwarder.
+///
+/// `Ok` forwards an allowed event. `Lagged` writes a [`DaemonEvent::Resync`]
+/// carrying the skipped count instead of silently continuing from a gap: the
+/// loss happens inside the daemon and the frontend cannot see it on its own
+/// receiver. `Closed`, or a dead outbound writer, stops the task.
+async fn forward_event_result(
+    event_tx: &mpsc::Sender<Frame>,
+    capabilities: &[String],
+    result: Result<DaemonEvent, broadcast::error::RecvError>,
+) -> ForwardStep {
+    match result {
+        Ok(event) => {
+            // A peer that did not advertise a capability cannot use those
+            // events, and old frontends should not receive a frame shape they
+            // never negotiated. Everything else is still best-effort fanout.
+            if event_allowed(&event, capabilities)
+                && event_tx.send(Frame::Event(event)).await.is_err()
+            {
+                return ForwardStep::Stop;
+            }
+            ForwardStep::Continue
+        }
+        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+            if event_tx
+                .send(Frame::Event(DaemonEvent::Resync { skipped }))
+                .await
+                .is_err()
+            {
+                return ForwardStep::Stop;
+            }
+            ForwardStep::Resync(skipped)
+        }
+        Err(broadcast::error::RecvError::Closed) => ForwardStep::Stop,
+    }
+}
+
 /// Whether a peer that advertised `capabilities` should see `event`.
 ///
 /// The voice and video event classes are gated; the older event kinds predate
@@ -858,5 +919,21 @@ mod tests {
             !tray_requested(false, false),
             "daemon.tray = false must be honoured when no flag is passed"
         );
+    }
+
+    #[tokio::test]
+    async fn a_lagged_event_stream_sends_a_resync_with_the_skipped_count() {
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        let step =
+            forward_event_result(&event_tx, &[], Err(broadcast::error::RecvError::Lagged(7))).await;
+
+        assert!(
+            matches!(step, ForwardStep::Resync(7)),
+            "a lagged receiver must not continue silently"
+        );
+        match event_rx.recv().await {
+            Some(Frame::Event(DaemonEvent::Resync { skipped })) => assert_eq!(skipped, 7),
+            other => panic!("expected a resync event, got {other:?}"),
+        }
     }
 }

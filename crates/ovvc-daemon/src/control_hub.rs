@@ -616,6 +616,12 @@ impl ControlHub {
     /// rebuilds it from the next `Join` or `VoiceJoin`. Without this, a peer
     /// that knows the guild id could pin one empty session per random session
     /// id for the lifetime of the daemon.
+    ///
+    /// The canonical guild session is exempt. There is exactly one per guild,
+    /// so it cannot be used to pin unbounded state, and a frontend that is
+    /// only watching the roster needs it to keep showing members as offline
+    /// after their presence lease expires. Dropping it turned an expired
+    /// presence into a vanished member.
     pub fn expire(&mut self, now: u64) -> Vec<DaemonEvent> {
         let identity = self.identity.clone();
         let mut events = Vec::new();
@@ -629,7 +635,7 @@ impl ControlHub {
             let effects = state.session.expire(now);
             let (mut produced, _) = effects_for(&identity, state, key.0, key.1, effects, now);
             events.append(&mut produced);
-            if state.session.is_idle(now) {
+            if state.session.is_idle(now) && key.1 != SessionId::for_guild(key.0) {
                 drop_keys.push(key);
             }
         }
@@ -1081,6 +1087,53 @@ mod tests {
                 "the election term churned at step {step}"
             );
         }
+    }
+
+    #[test]
+    fn an_idle_random_session_is_dropped() {
+        let local = Identity::generate();
+        let guild = GuildId([12; 32]);
+        let session = SessionId([0x42; 16]);
+        let members = vec![local.author_id()];
+        let mut hub = ControlHub::new(local.clone());
+        let start = now_ms();
+        hub.join(guild, session, &members, "watcher", start)
+            .expect("join");
+        let later = start + ElectionConfig::default().presence_ttl_ms() + 1;
+        let _ = hub.expire(later);
+        let snapshot = hub.snapshot(guild, session, &members, later);
+        assert!(
+            snapshot
+                .roster
+                .iter()
+                .all(|member| member.author != local.author_id()),
+            "an idle non-canonical session must be evicted"
+        );
+    }
+
+    #[test]
+    fn an_idle_guild_session_keeps_its_offline_roster() {
+        let local = Identity::generate();
+        let guild = GuildId([11; 32]);
+        let session = SessionId::for_guild(guild);
+        let members = vec![local.author_id()];
+        let mut hub = ControlHub::new(local.clone());
+        let start = now_ms();
+        hub.join(guild, session, &members, "watcher", start)
+            .expect("join");
+        let later = start + ElectionConfig::default().presence_ttl_ms() + 1;
+        let _ = hub.expire(later);
+        let snapshot = hub.snapshot(guild, session, &members, later);
+        let member = snapshot
+            .roster
+            .iter()
+            .find(|member| member.author == local.author_id())
+            .expect("the canonical guild session must keep the member");
+        assert_eq!(
+            member.presence,
+            PresenceStatus::Offline,
+            "an expired presence lease must show the member offline, not remove it"
+        );
     }
 
     #[test]

@@ -267,6 +267,13 @@ pub enum ClientEvent {
         body: String,
         kind: NotificationKind,
     },
+    /// Events were dropped between the daemon and this client, so any cached
+    /// history or control state may be stale. `skipped` names how many events
+    /// were lost before the signal. A frontend reloads from storage instead of
+    /// treating the gap as an ordinary quiet period.
+    Resync {
+        skipped: u64,
+    },
 }
 
 /// Why a [`ClientEvent::Notification`] was raised.

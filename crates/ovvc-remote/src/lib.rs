@@ -570,24 +570,8 @@ impl RemoteClient {
         let forward = events.clone();
         let forwarder = runtime.spawn(async move {
             loop {
-                match daemon_events.recv().await {
-                    Ok(event) => {
-                        if let Some(event) = map_event(event) {
-                            // A disconnected daemon leaves every frontend
-                            // offline. Emit the raw state change and a
-                            // classified error, so a UI that does not render
-                            // `Disconnected` still has something to show.
-                            if let ClientEvent::Disconnected { reason } = &event {
-                                let _ = forward.send(ClientEvent::Error {
-                                    guild_id: None,
-                                    message: format!("daemon disconnected: {reason}"),
-                                });
-                            }
-                            let _ = forward.send(event);
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => break,
+                if !forward_client_event(&forward, daemon_events.recv().await) {
+                    break;
                 }
             }
         });
@@ -1633,6 +1617,40 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// Relay one daemon event-broadcast result to this client's subscribers.
+///
+/// Returns `false` when the daemon channel closed. A `Lagged` result becomes a
+/// [`ClientEvent::Resync`] with the skipped count: the loss happens inside the
+/// daemon client's ring, and the frontend only sees this crate's broadcast, so
+/// it cannot detect the gap itself.
+fn forward_client_event(
+    forward: &broadcast::Sender<ClientEvent>,
+    result: Result<DaemonEvent, broadcast::error::RecvError>,
+) -> bool {
+    match result {
+        Ok(event) => {
+            if let Some(event) = map_event(event) {
+                // A disconnected daemon leaves every frontend offline. Emit
+                // the raw state change and a classified error, so a UI that
+                // does not render `Disconnected` still has something to show.
+                if let ClientEvent::Disconnected { reason } = &event {
+                    let _ = forward.send(ClientEvent::Error {
+                        guild_id: None,
+                        message: format!("daemon disconnected: {reason}"),
+                    });
+                }
+                let _ = forward.send(event);
+            }
+            true
+        }
+        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+            let _ = forward.send(ClientEvent::Resync { skipped });
+            true
+        }
+        Err(broadcast::error::RecvError::Closed) => false,
+    }
+}
+
 fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
     Some(match event {
         DaemonEvent::Listening { guild_id, address } => ClientEvent::Listening {
@@ -1782,6 +1800,7 @@ fn map_event(event: DaemonEvent) -> Option<ClientEvent> {
                 NotificationReason::Reply => NotificationKind::Reply,
             },
         },
+        DaemonEvent::Resync { skipped } => ClientEvent::Resync { skipped },
         // `DaemonEvent` is non-exhaustive: a frontend ignores variants its
         // event surface cannot represent, including ones added by a newer
         // daemon.
@@ -1805,6 +1824,19 @@ mod tests {
             started_at: 0,
         };
         write_daemon_info(dir, &info).unwrap();
+    }
+
+    #[test]
+    fn a_lagged_daemon_stream_raises_a_resync_for_the_frontend() {
+        let (forward, mut receiver) = broadcast::channel(4);
+        assert!(forward_client_event(
+            &forward,
+            Err(broadcast::error::RecvError::Lagged(11)),
+        ));
+        match receiver.try_recv() {
+            Ok(ClientEvent::Resync { skipped }) => assert_eq!(skipped, 11),
+            other => panic!("expected a resync event, got {other:?}"),
+        }
     }
 
     #[test]
