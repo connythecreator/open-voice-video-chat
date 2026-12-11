@@ -31,9 +31,12 @@
 //! [`MediaKeyring::install_peer_key`].
 //!
 //! The [`signature`] module is a separate, explicit signature layer. It
-//! produces and verifies Ed25519 only: no post-quantum signature is produced or
-//! verified yet, and an ML-DSA-65 part is refused as unavailable. It exists so
-//! that the post-quantum part can be added without another wire change.
+//! produces and verifies Ed25519 and ML-DSA-65 (FIPS 204) parts in a versioned
+//! hybrid envelope. `ovvc-core` still signs events, identity and control frames
+//! with Ed25519 only: the envelope is ready for the post-quantum part, but
+//! carrying the ML-DSA-65 key and signature through the event and identity
+//! formats is the next lane. An event must not be described as
+//! post-quantum-signed until that wiring exists.
 //!
 //! # Limits
 //!
@@ -65,9 +68,11 @@ pub use keys::{
 };
 pub use replay::{REPLAY_WINDOW_BITS, ReplayWindow};
 pub use signature::{
-    ED25519_SIGNATURE_BYTES, HybridSignature, MAX_HYBRID_SIGNATURE_BYTES, MAX_SIGNATURE_PARTS,
-    SIGNATURE_ENVELOPE_VERSION, SignatureError, SignaturePart, SignatureResult, SignatureScheme,
-    available_schemes, scheme_available, sign_hybrid, verify_hybrid,
+    ED25519_SIGNATURE_BYTES, HybridKeypair, HybridPublicKey, HybridSignature, HybridSigner,
+    HybridVerifier, MAX_HYBRID_SIGNATURE_BYTES, MAX_SIGNATURE_PARTS, ML_DSA65_PUBLIC_KEY_BYTES,
+    ML_DSA65_SIGNATURE_BYTES, SIGNATURE_ENVELOPE_VERSION, SignatureError, SignaturePart,
+    SignatureResult, SignatureScheme, available_schemes, scheme_available, sign_hybrid,
+    verify_hybrid,
 };
 pub use stream::{
     PacketReplay, STREAM_KEY_BYTES, STREAM_NONCE_BYTES, STREAM_TAG_BYTES, StreamSealer,

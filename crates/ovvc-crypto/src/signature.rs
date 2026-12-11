@@ -1,19 +1,18 @@
 //! Hybrid signature envelope for ovvc events and control frames.
 //!
-//! # No post-quantum signature is produced or verified yet
+//! # Both backends are real; event wiring is still pending
 //!
-//! This module declares ML-DSA-65 ([`SignatureScheme::MlDsa65`]) but does not
-//! implement it. [`available_schemes`] returns only
-//! [`SignatureScheme::Ed25519`], [`sign_hybrid`] emits only Ed25519, and
-//! [`verify_hybrid`] refuses an ML-DSA-65 part with
-//! `signature scheme unavailable: ml-dsa-65`. There is no fallback that
-//! pretends a post-quantum signature exists: an empty, all-zero or dummy part
-//! is rejected as an empty part or as an invalid signature.
+//! This module produces and verifies Ed25519 and ML-DSA-65 (FIPS 204)
+//! signatures. [`available_schemes`] returns `[Ed25519, MlDsa65]` and
+//! [`HybridKeypair`] carries both signing keys. The envelope is unchanged from
+//! the Ed25519-only pass: adding ML-DSA-65 did not move any earlier byte on the
+//! wire.
 //!
-//! The layer exists so that the ML-DSA-65 part can be added later without a
-//! second wire change. The envelope is already versioned and length-delimited,
-//! so a future build can carry two parts while today's build refuses the
-//! post-quantum part instead of silently trusting it.
+//! This module does **not** make event signatures post-quantum. `ovvc-core`
+//! still signs events, identity and control frames with Ed25519 only. Carrying
+//! the ML-DSA-65 verifying key and the second signature part through the
+//! identity file, the event log and every verifier is the next lane. Do not
+//! describe an event as post-quantum-signed until that wiring exists.
 //!
 //! # Envelope
 //!
@@ -33,17 +32,26 @@
 //!
 //! [`verify_hybrid`] verifies **every** declared part. A signature with no
 //! parts, a duplicate part, an unavailable scheme or an unknown scheme is
-//! refused. Ed25519 uses `ed25519-dalek`'s `verify_strict`; this module does
-//! not implement or reimplement the primitive and does not branch on secret
-//! key bytes.
+//! refused. A verifier that carries the post-quantum key also requires the
+//! ML-DSA-65 part to be present; a verifier that does not carry it refuses an
+//! ML-DSA-65 part with [`SignatureError::MissingVerifyingKey`]. Ed25519 uses
+//! `ed25519-dalek`'s `verify_strict`; ML-DSA-65 uses the RustCrypto `ml-dsa`
+//! crate. This module does not implement or reimplement either primitive and
+//! does not branch on secret key bytes.
 
-use ed25519_dalek::{Signature as DalekSignature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature as DalekSignature, Signer as _, SigningKey, VerifyingKey};
+use ml_dsa::{
+    EncodedSignature, Keypair as _, MlDsa65, Seed as MlDsaSeed, Signature as MlDsaSignature,
+    SignatureEncoding as _, Signer as _, SigningKey as MlDsaSigningKey, Verifier as _,
+    VerifyingKey as MlDsaVerifyingKey,
+};
 use thiserror::Error;
 
 /// Version byte of the hybrid signature envelope.
 ///
 /// This is the envelope version, independent of the event or control version
-/// that carries it. A future incompatible envelope must use a new byte.
+/// that carries it. A future incompatible envelope must use a new byte. Adding
+/// the ML-DSA-65 part did not change this byte.
 pub const SIGNATURE_ENVELOPE_VERSION: u8 = 1;
 
 /// Largest number of parts a hybrid signature may declare.
@@ -51,24 +59,34 @@ pub const MAX_SIGNATURE_PARTS: usize = 8;
 
 /// Largest complete envelope accepted by [`HybridSignature::decode`].
 ///
-/// Ed25519 is 64 bytes and ML-DSA-65 is 3309 bytes, so a future two-part
-/// envelope is a little over 3 KiB. The limit leaves room for more schemes
-/// without letting a hostile frame allocate without bound.
+/// Ed25519 is 64 bytes and ML-DSA-65 is 3309 bytes, so a two-part envelope is a
+/// little over 3 KiB. The limit leaves room for more schemes without letting a
+/// hostile frame allocate without bound.
 pub const MAX_HYBRID_SIGNATURE_BYTES: usize = 16 * 1024;
 
 /// Length of an Ed25519 signature body.
 pub const ED25519_SIGNATURE_BYTES: usize = 64;
 
+/// Length of an ML-DSA-65 public (verifying) key in its encoded form.
+pub const ML_DSA65_PUBLIC_KEY_BYTES: usize = 1952;
+
+/// Length of an ML-DSA-65 signature body.
+pub const ML_DSA65_SIGNATURE_BYTES: usize = 3309;
+
+/// Domain-separation context for deriving the ML-DSA-65 seed from the hybrid
+/// seed.
+const ML_DSA65_SEED_CONTEXT: &str = "ovvc hybrid signature ml-dsa-65 seed v1";
+
 /// A signature scheme named by a hybrid signature part.
 ///
 /// The numeric ids are part of the wire format and never change. A scheme can
-/// be *declared* without being *available*; see [`scheme_available`].
+/// be *declared* without being *available*; see [`scheme_available`]. This
+/// build implements both declared schemes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureScheme {
     /// Ed25519, the classical signature used by event and identity today.
     Ed25519 = 1,
-    /// ML-DSA-65 (FIPS 204). Declared here but **not implemented**; no part
-    /// with this id is produced or verified by this build.
+    /// ML-DSA-65 (FIPS 204), the post-quantum signature in the hybrid part.
     MlDsa65 = 2,
 }
 
@@ -114,22 +132,23 @@ pub struct SignaturePart {
 
 /// A signature made of one or more scheme-specific parts.
 ///
-/// Today [`sign_hybrid`] builds exactly one Ed25519 part. The type and its
-/// envelope are already shaped for `[Ed25519, MlDsa65]`, but this build
-/// refuses the ML-DSA-65 part during verification.
+/// [`sign_hybrid`] with a [`HybridKeypair`] builds one part per scheme in
+/// [`available_schemes`] order, so `[Ed25519, MlDsa65]`. With a bare Ed25519
+/// `SigningKey` it emits only the classical part, preserving the earlier
+/// Ed25519-only caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HybridSignature {
-    /// Parts in encoding order. May be built by hand to represent a future
-    /// hybrid; verification then decides whether the parts are usable.
+    /// Parts in encoding order. May be built by hand to represent a hybrid;
+    /// verification then decides whether the parts are usable.
     pub parts: Vec<SignaturePart>,
 }
 
 impl HybridSignature {
     /// Wrap an existing list of parts.
     ///
-    /// Construction is infallible so a future hybrid can be decoded or built
-    /// before a backend exists. [`verify_hybrid`] performs the availability,
-    /// duplicate and emptiness checks.
+    /// Construction is infallible so a decoded or hand-built signature can be
+    /// represented before it is verified. [`verify_hybrid`] performs the
+    /// availability, duplicate, emptiness and completeness checks.
     pub fn new(parts: Vec<SignaturePart>) -> Self {
         Self { parts }
     }
@@ -246,60 +265,252 @@ impl HybridSignature {
     }
 }
 
+/// A hybrid signing keypair: one Ed25519 key and one ML-DSA-65 key.
+///
+/// The two halves are generated together and published together by
+/// [`public`](Self::public). Use [`sign_hybrid`] with this type to produce a
+/// two-part signature.
+#[derive(Clone)]
+pub struct HybridKeypair {
+    /// Classical signing key, and the key `AuthorId` is currently derived from.
+    pub ed25519: SigningKey,
+    /// Post-quantum signing key (ML-DSA-65, FIPS 204).
+    pub ml_dsa: MlDsaSigningKey<MlDsa65>,
+}
+
+impl HybridKeypair {
+    /// Generate a fresh keypair from the system RNG.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the system RNG fails. This is the same failure mode as the
+    /// rest of the RustCrypto key generators.
+    pub fn generate() -> Self {
+        let mut seed = [0u8; 32];
+        ml_dsa::common::getrandom::fill(&mut seed).expect("system RNG unavailable");
+        Self::from_seed(&seed)
+    }
+
+    /// Derive both halves deterministically from a single 32-byte seed.
+    ///
+    /// Ed25519 uses the seed directly, as `ed25519-dalek` expects. The
+    /// ML-DSA-65 seed is derived from the same input with BLAKE3 and a fixed
+    /// domain-separation string, so the two schemes never share raw key
+    /// material. The same seed therefore always yields the same keypair.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let ml_dsa_seed: MlDsaSeed = blake3::derive_key(ML_DSA65_SEED_CONTEXT, seed).into();
+        Self {
+            ed25519: SigningKey::from_bytes(seed),
+            ml_dsa: MlDsaSigningKey::from_seed(&ml_dsa_seed),
+        }
+    }
+
+    /// The two verifying keys belonging to this keypair.
+    pub fn public(&self) -> HybridPublicKey {
+        HybridPublicKey {
+            ed25519: self.ed25519.verifying_key(),
+            ml_dsa: self.ml_dsa.verifying_key(),
+        }
+    }
+}
+
+/// The verifying halves of a [`HybridKeypair`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct HybridPublicKey {
+    /// Ed25519 verifying key.
+    pub ed25519: VerifyingKey,
+    /// ML-DSA-65 verifying key (encoded size [`ML_DSA65_PUBLIC_KEY_BYTES`]).
+    pub ml_dsa: MlDsaVerifyingKey<MlDsa65>,
+}
+
+/// A key that can produce the parts of a hybrid signature.
+///
+/// Implemented for a bare Ed25519 [`SigningKey`] (classical-only, one part) and
+/// for [`HybridKeypair`] (one part per scheme in [`available_schemes`] order).
+pub trait HybridSigner {
+    /// Produce signature parts in [`available_schemes`] order.
+    fn sign_parts(&self, message: &[u8]) -> Vec<SignaturePart>;
+}
+
+impl HybridSigner for SigningKey {
+    fn sign_parts(&self, message: &[u8]) -> Vec<SignaturePart> {
+        vec![SignaturePart {
+            scheme: SignatureScheme::Ed25519,
+            bytes: self.sign(message).to_bytes().to_vec(),
+        }]
+    }
+}
+
+impl HybridSigner for HybridKeypair {
+    fn sign_parts(&self, message: &[u8]) -> Vec<SignaturePart> {
+        available_schemes()
+            .iter()
+            .map(|&scheme| match scheme {
+                SignatureScheme::Ed25519 => SignaturePart {
+                    scheme,
+                    bytes: self.ed25519.sign(message).to_bytes().to_vec(),
+                },
+                SignatureScheme::MlDsa65 => SignaturePart {
+                    scheme,
+                    bytes: self.ml_dsa.sign(message).to_bytes().to_vec(),
+                },
+            })
+            .collect()
+    }
+}
+
 /// Schemes this build can actually sign and verify.
 ///
-/// Exactly `[Ed25519]` today. The returned slice is stable for the life of the
-/// process and follows scheme-id order.
+/// Exactly `[Ed25519, MlDsa65]`. Ed25519 stays first so every Ed25519 byte of
+/// the earlier envelope is unchanged. The returned slice is stable for the life
+/// of the process and follows scheme-id order.
 pub fn available_schemes() -> &'static [SignatureScheme] {
-    const AVAILABLE: &[SignatureScheme] = &[SignatureScheme::Ed25519];
+    const AVAILABLE: &[SignatureScheme] = &[SignatureScheme::Ed25519, SignatureScheme::MlDsa65];
     AVAILABLE
 }
 
 /// Refuse a scheme that is declared but not implemented in this build.
 ///
-/// Ed25519 succeeds. ML-DSA-65 fails with the stable message
-/// `signature scheme unavailable: ml-dsa-65`. An unknown scheme cannot be
-/// named by [`SignatureScheme`] at all and is rejected by the envelope decoder
-/// as `unknown signature scheme id: <id>`.
+/// Both declared schemes are implemented, so this is `Ok` for both. It remains
+/// the single place a future declared-but-unimplemented scheme is refused; an
+/// unknown id cannot be named by [`SignatureScheme`] and is rejected by the
+/// envelope decoder as `unknown signature scheme id: <id>`.
 pub fn scheme_available(scheme: SignatureScheme) -> SignatureResult<()> {
     match scheme {
-        SignatureScheme::Ed25519 => Ok(()),
-        SignatureScheme::MlDsa65 => Err(SignatureError::SchemeUnavailable(scheme)),
+        SignatureScheme::Ed25519 | SignatureScheme::MlDsa65 => Ok(()),
     }
 }
 
-/// Sign `message` with exactly the schemes in [`available_schemes`].
+/// Sign `message` with every scheme the key can provide.
 ///
-/// This build produces one Ed25519 part and nothing else. It does not fabricate
-/// an ML-DSA-65 part.
-pub fn sign_hybrid(signing_key: &SigningKey, message: &[u8]) -> HybridSignature {
-    let mut parts = Vec::with_capacity(available_schemes().len());
-    for scheme in available_schemes() {
+/// A [`HybridKeypair`] produces one part per scheme in [`available_schemes`]
+/// order: Ed25519 first, ML-DSA-65 second. A bare Ed25519 [`SigningKey`]
+/// produces only the Ed25519 part, keeping the earlier Ed25519-only callers
+/// working. Use [`HybridKeypair`] when the post-quantum part is required.
+pub fn sign_hybrid<K: HybridSigner + ?Sized>(signing_key: &K, message: &[u8]) -> HybridSignature {
+    HybridSignature::new(signing_key.sign_parts(message))
+}
+
+/// A set of verifying keys that can check one part of a hybrid signature.
+///
+/// Implemented for a bare Ed25519 [`VerifyingKey`] (classical-only: an
+/// ML-DSA-65 part is refused as having no verifying key), for an ML-DSA-65
+/// [`MlDsaVerifyingKey<MlDsa65>`] (post-quantum-only), and for
+/// [`HybridPublicKey`] (requires both parts).
+pub trait HybridVerifier {
+    /// Whether a complete signature for this verifier must carry `scheme`.
+    fn requires(&self, scheme: SignatureScheme) -> bool;
+
+    /// Verify one declared part.
+    fn verify_part(
+        &self,
+        scheme: SignatureScheme,
+        message: &[u8],
+        body: &[u8],
+    ) -> SignatureResult<()>;
+}
+
+impl HybridVerifier for VerifyingKey {
+    fn requires(&self, scheme: SignatureScheme) -> bool {
+        scheme == SignatureScheme::Ed25519
+    }
+
+    fn verify_part(
+        &self,
+        scheme: SignatureScheme,
+        message: &[u8],
+        body: &[u8],
+    ) -> SignatureResult<()> {
         match scheme {
-            SignatureScheme::Ed25519 => parts.push(SignaturePart {
-                scheme: *scheme,
-                bytes: signing_key.sign(message).to_bytes().to_vec(),
-            }),
-            SignatureScheme::MlDsa65 => {
-                // available_schemes() lists only implemented schemes.
-                unreachable!("ML-DSA-65 is declared but unavailable")
-            }
+            SignatureScheme::Ed25519 => verify_ed25519_part(self, message, body),
+            SignatureScheme::MlDsa65 => Err(SignatureError::MissingVerifyingKey(scheme)),
         }
     }
-    HybridSignature { parts }
 }
 
-/// Verify every part of a hybrid signature.
+impl HybridVerifier for MlDsaVerifyingKey<MlDsa65> {
+    fn requires(&self, scheme: SignatureScheme) -> bool {
+        scheme == SignatureScheme::MlDsa65
+    }
+
+    fn verify_part(
+        &self,
+        scheme: SignatureScheme,
+        message: &[u8],
+        body: &[u8],
+    ) -> SignatureResult<()> {
+        match scheme {
+            SignatureScheme::Ed25519 => Err(SignatureError::MissingVerifyingKey(scheme)),
+            SignatureScheme::MlDsa65 => verify_ml_dsa_part(self, message, body),
+        }
+    }
+}
+
+impl HybridVerifier for HybridPublicKey {
+    fn requires(&self, scheme: SignatureScheme) -> bool {
+        matches!(scheme, SignatureScheme::Ed25519 | SignatureScheme::MlDsa65)
+    }
+
+    fn verify_part(
+        &self,
+        scheme: SignatureScheme,
+        message: &[u8],
+        body: &[u8],
+    ) -> SignatureResult<()> {
+        match scheme {
+            SignatureScheme::Ed25519 => verify_ed25519_part(&self.ed25519, message, body),
+            SignatureScheme::MlDsa65 => verify_ml_dsa_part(&self.ml_dsa, message, body),
+        }
+    }
+}
+
+fn verify_ed25519_part(
+    public_key: &VerifyingKey,
+    message: &[u8],
+    body: &[u8],
+) -> SignatureResult<()> {
+    let bytes: [u8; ED25519_SIGNATURE_BYTES] = body
+        .try_into()
+        .map_err(|_| SignatureError::MalformedPart(SignatureScheme::Ed25519))?;
+    let signature = DalekSignature::from_bytes(&bytes);
+    public_key
+        .verify_strict(message, &signature)
+        .map_err(|_| SignatureError::Invalid)
+}
+
+fn verify_ml_dsa_part(
+    public_key: &MlDsaVerifyingKey<MlDsa65>,
+    message: &[u8],
+    body: &[u8],
+) -> SignatureResult<()> {
+    if body.len() != ML_DSA65_SIGNATURE_BYTES {
+        return Err(SignatureError::MalformedPart(SignatureScheme::MlDsa65));
+    }
+    let encoded = EncodedSignature::<MlDsa65>::try_from(body)
+        .map_err(|_| SignatureError::MalformedPart(SignatureScheme::MlDsa65))?;
+    let signature = MlDsaSignature::<MlDsa65>::decode(&encoded)
+        .ok_or(SignatureError::MalformedPart(SignatureScheme::MlDsa65))?;
+    public_key
+        .verify(message, &signature)
+        .map_err(|_| SignatureError::Invalid)
+}
+
+/// Verify every part of a hybrid signature and require the parts the verifier
+/// expects.
 ///
 /// Rejects an empty part list, more parts than [`MAX_SIGNATURE_PARTS`], a
 /// duplicate scheme, an empty part, an unknown scheme (through the scheme
-/// availability check) and an unavailable scheme. Every available part must
-/// verify; a single bad part fails the whole signature.
+/// availability check) and an unavailable scheme. Every declared part must
+/// verify; a single bad part fails the whole signature. A declared part whose
+/// scheme has no verifying key is [`SignatureError::MissingVerifyingKey`]; a
+/// scheme the verifier requires but the signature omits is
+/// [`SignatureError::MissingPart`].
 ///
 /// Ed25519 is verified with `ed25519-dalek`'s `verify_strict` on the full
-/// 64-byte body. The verification does not branch on secret key bytes.
-pub fn verify_hybrid(
-    public_key: &VerifyingKey,
+/// 64-byte body. ML-DSA-65 is verified with the RustCrypto `ml-dsa` crate on
+/// the full 3309-byte body. Verification does not branch on secret key bytes.
+pub fn verify_hybrid<V: HybridVerifier + ?Sized>(
+    verifier: &V,
     message: &[u8],
     signature: &HybridSignature,
 ) -> SignatureResult<()> {
@@ -325,21 +536,12 @@ pub fn verify_hybrid(
         // Refuse a declared-but-unavailable scheme before touching its body.
         scheme_available(part.scheme)?;
 
-        match part.scheme {
-            SignatureScheme::Ed25519 => {
-                let body: [u8; ED25519_SIGNATURE_BYTES] = part
-                    .bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| SignatureError::MalformedPart(part.scheme))?;
-                let signature = DalekSignature::from_bytes(&body);
-                public_key
-                    .verify_strict(message, &signature)
-                    .map_err(|_| SignatureError::Invalid)?;
-            }
-            SignatureScheme::MlDsa65 => {
-                return Err(SignatureError::SchemeUnavailable(part.scheme));
-            }
+        verifier.verify_part(part.scheme, message, &part.bytes)?;
+    }
+
+    for &scheme in available_schemes() {
+        if verifier.requires(scheme) && signature.part(scheme).is_none() {
+            return Err(SignatureError::MissingPart(scheme));
         }
     }
 
@@ -396,6 +598,14 @@ pub enum SignatureError {
     /// A declared scheme has no implementation in this build.
     #[error("signature scheme unavailable: {0}")]
     SchemeUnavailable(SignatureScheme),
+
+    /// A declared part's scheme has no verifying key in the supplied key set.
+    #[error("no verifying key for signature scheme: {0}")]
+    MissingVerifyingKey(SignatureScheme),
+
+    /// The verifier requires a scheme the signature does not carry.
+    #[error("hybrid signature is missing required scheme: {0}")]
+    MissingPart(SignatureScheme),
 }
 
 /// Convenience alias for signature results.
@@ -433,6 +643,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     const SEED: [u8; 32] = [7u8; 32];
 
@@ -440,57 +651,163 @@ mod tests {
         SigningKey::from_bytes(&SEED)
     }
 
-    fn signed(message: &[u8]) -> HybridSignature {
-        sign_hybrid(&signing_key(), message)
+    fn hybrid_keypair() -> HybridKeypair {
+        HybridKeypair::from_seed(&SEED)
+    }
+
+    fn hybrid_signed(message: &[u8]) -> HybridSignature {
+        sign_hybrid(&hybrid_keypair(), message)
     }
 
     #[test]
-    fn sign_then_verify_succeeds_and_a_changed_byte_fails() {
-        let key = signing_key();
-        let verifying = key.verifying_key();
+    fn hybrid_sign_then_verify_both_parts_and_individually() {
+        let keypair = hybrid_keypair();
+        let public = keypair.public();
         let message = b"ovvc hybrid signature test";
-        let signature = sign_hybrid(&key, message);
+        let signature = sign_hybrid(&keypair, message);
 
-        verify_hybrid(&verifying, message, &signature).expect("valid signature");
-        assert_eq!(signature.parts.len(), 1);
+        assert_eq!(signature.parts.len(), 2);
         assert_eq!(signature.parts[0].scheme, SignatureScheme::Ed25519);
+        assert_eq!(signature.parts[1].scheme, SignatureScheme::MlDsa65);
         assert_eq!(signature.parts[0].bytes.len(), ED25519_SIGNATURE_BYTES);
+        assert_eq!(signature.parts[1].bytes.len(), ML_DSA65_SIGNATURE_BYTES);
 
-        let mut flipped_signature = signature.clone();
-        flipped_signature.parts[0].bytes[0] ^= 0x01;
+        verify_hybrid(&public, message, &signature).expect("both parts verify");
+
+        let only_ed25519 = HybridSignature::new(vec![signature.parts[0].clone()]);
+        verify_hybrid(&public.ed25519, message, &only_ed25519).expect("Ed25519 part verifies");
+
+        let only_ml_dsa = HybridSignature::new(vec![signature.parts[1].clone()]);
+        verify_hybrid(&public.ml_dsa, message, &only_ml_dsa).expect("ML-DSA-65 part verifies");
+
+        // A verifier with both keys refuses a signature that carries one part.
         assert_eq!(
-            verify_hybrid(&verifying, message, &flipped_signature),
-            Err(SignatureError::Invalid)
+            verify_hybrid(&public, message, &only_ed25519),
+            Err(SignatureError::MissingPart(SignatureScheme::MlDsa65))
         );
-
-        let mut flipped_message = message.to_vec();
-        flipped_message[0] ^= 0x01;
         assert_eq!(
-            verify_hybrid(&verifying, &flipped_message, &signature),
+            verify_hybrid(&public, message, &only_ml_dsa),
+            Err(SignatureError::MissingPart(SignatureScheme::Ed25519))
+        );
+    }
+
+    #[test]
+    fn flipping_the_ed25519_part_fails() {
+        let keypair = hybrid_keypair();
+        let public = keypair.public();
+        let message = b"flip the classical part";
+        let mut signature = sign_hybrid(&keypair, message);
+
+        signature.parts[0].bytes[0] ^= 0x01;
+        assert_eq!(
+            verify_hybrid(&public, message, &signature),
             Err(SignatureError::Invalid)
         );
     }
 
     #[test]
-    fn only_ed25519_is_available_and_ml_dsa_is_refused_by_name() {
-        assert_eq!(available_schemes(), &[SignatureScheme::Ed25519]);
-        assert_eq!(scheme_available(SignatureScheme::Ed25519), Ok(()));
+    fn flipping_the_ml_dsa_part_fails() {
+        let keypair = hybrid_keypair();
+        let public = keypair.public();
+        let message = b"flip the post-quantum part";
+        let mut signature = sign_hybrid(&keypair, message);
 
-        let error = scheme_available(SignatureScheme::MlDsa65).expect_err("unavailable");
+        signature.parts[1].bytes[0] ^= 0x01;
         assert_eq!(
-            error,
-            SignatureError::SchemeUnavailable(SignatureScheme::MlDsa65)
+            verify_hybrid(&public, message, &signature),
+            Err(SignatureError::Invalid)
         );
-        assert_eq!(error.to_string(), "signature scheme unavailable: ml-dsa-65");
+    }
+
+    #[test]
+    fn flipping_the_message_fails() {
+        let keypair = hybrid_keypair();
+        let public = keypair.public();
+        let message = b"flip one message byte";
+        let signature = sign_hybrid(&keypair, message);
+
+        let mut flipped = message.to_vec();
+        flipped[0] ^= 0x01;
+        assert_eq!(
+            verify_hybrid(&public, &flipped, &signature),
+            Err(SignatureError::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_signature_with_the_wrong_ml_dsa_key_is_refused() {
+        let keypair = hybrid_keypair();
+        let message = b"correct Ed25519, wrong ML-DSA-65";
+        let signature = sign_hybrid(&keypair, message);
+
+        let other = HybridKeypair::from_seed(&[9u8; 32]).public();
+        let mixed = HybridPublicKey {
+            ed25519: keypair.public().ed25519,
+            ml_dsa: other.ml_dsa,
+        };
+
+        assert_eq!(
+            verify_hybrid(&mixed, message, &signature),
+            Err(SignatureError::Invalid)
+        );
+    }
+
+    #[test]
+    fn ed25519_only_signature_is_refused_when_both_keys_are_required() {
+        let keypair = hybrid_keypair();
+        let public = keypair.public();
+        let message = b"classical-only signature";
+        let only_ed25519 = sign_hybrid(&keypair.ed25519, message);
+
+        assert_eq!(only_ed25519.parts.len(), 1);
+        assert_eq!(only_ed25519.parts[0].scheme, SignatureScheme::Ed25519);
+        assert_eq!(
+            verify_hybrid(&public, message, &only_ed25519),
+            Err(SignatureError::MissingPart(SignatureScheme::MlDsa65))
+        );
+
+        // The same signature is still usable by a classical-only caller.
+        verify_hybrid(&public.ed25519, message, &only_ed25519)
+            .expect("Ed25519-only callers keep working");
+    }
+
+    #[test]
+    fn a_classical_verifier_refuses_a_post_quantum_part_it_has_no_key_for() {
+        let keypair = hybrid_keypair();
+        let public = keypair.public();
+        let message = b"classical verifier, hybrid signature";
+        let signature = sign_hybrid(&keypair, message);
+
+        assert_eq!(
+            verify_hybrid(&public.ed25519, message, &signature),
+            Err(SignatureError::MissingVerifyingKey(
+                SignatureScheme::MlDsa65
+            ))
+        );
+    }
+
+    #[test]
+    fn both_schemes_are_available_in_ed25519_first_order() {
+        assert_eq!(
+            available_schemes(),
+            &[SignatureScheme::Ed25519, SignatureScheme::MlDsa65]
+        );
+        assert_eq!(scheme_available(SignatureScheme::Ed25519), Ok(()));
+        assert_eq!(scheme_available(SignatureScheme::MlDsa65), Ok(()));
     }
 
     #[test]
     fn canonical_envelope_round_trip_is_byte_identical() {
-        let signature = signed(b"canonical envelope");
+        let signature = hybrid_signed(b"canonical two-part envelope");
         let encoded = signature.encode().expect("encode");
         let decoded = HybridSignature::decode(&encoded).expect("decode");
+
         assert_eq!(decoded, signature);
         assert_eq!(decoded.encode().expect("re-encode"), encoded);
+        assert_eq!(
+            encoded.len(),
+            2 + (1 + 2 + ED25519_SIGNATURE_BYTES) + (1 + 2 + ML_DSA65_SIGNATURE_BYTES)
+        );
     }
 
     #[test]
@@ -564,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_built_hybrid_decodes_but_verify_refuses_the_pq_part() {
+    fn a_hand_built_hybrid_decodes_and_a_missing_key_is_a_distinct_refusal() {
         let key = signing_key();
         let verifying = key.verifying_key();
         let message = b"hand-built hybrid";
@@ -573,7 +890,7 @@ mod tests {
             ed25519.parts[0].clone(),
             SignaturePart {
                 scheme: SignatureScheme::MlDsa65,
-                bytes: vec![0u8; 3309],
+                bytes: vec![0u8; ML_DSA65_SIGNATURE_BYTES],
             },
         ]);
 
@@ -582,13 +899,19 @@ mod tests {
         assert_eq!(decoded, hybrid);
         assert_eq!(
             verify_hybrid(&verifying, message, &decoded),
-            Err(SignatureError::SchemeUnavailable(SignatureScheme::MlDsa65))
+            Err(SignatureError::MissingVerifyingKey(
+                SignatureScheme::MlDsa65
+            ))
         );
 
-        // Signing this build can only produce the Ed25519 part.
-        let produced = signed(message);
-        assert_eq!(produced.parts.len(), 1);
-        assert!(produced.part(SignatureScheme::MlDsa65).is_none());
+        // A signature that requires both keys is refused differently when the
+        // post-quantum part is only a zero-filled placeholder: it is not a
+        // decodable ML-DSA-65 signature.
+        let public = hybrid_keypair().public();
+        assert_eq!(
+            verify_hybrid(&public, message, &decoded),
+            Err(SignatureError::MalformedPart(SignatureScheme::MlDsa65))
+        );
     }
 
     #[test]
@@ -612,5 +935,56 @@ mod tests {
             duplicate.encode(),
             Err(SignatureError::DuplicateScheme(SignatureScheme::Ed25519))
         );
+    }
+
+    #[test]
+    fn ml_dsa_65_sizes_are_pinned() {
+        assert_eq!(ML_DSA65_PUBLIC_KEY_BYTES, 1952);
+        assert_eq!(ML_DSA65_SIGNATURE_BYTES, 3309);
+
+        let keypair = hybrid_keypair();
+        let public = keypair.public();
+        assert_eq!(public.ml_dsa.encode().len(), 1952);
+
+        let signature = sign_hybrid(&keypair, b"sizes");
+        assert_eq!(
+            signature.part(SignatureScheme::MlDsa65).unwrap().len(),
+            3309
+        );
+    }
+
+    #[test]
+    fn one_kib_message_sign_and_verify_cost() {
+        let keypair = hybrid_keypair();
+        let public = keypair.public();
+        let message = vec![0x5a; 1024];
+        const ITERATIONS: u32 = 10;
+
+        let sign_start = Instant::now();
+        let mut signature = None;
+        for _ in 0..ITERATIONS {
+            signature = Some(sign_hybrid(&keypair, &message));
+        }
+        let sign_elapsed = sign_start.elapsed();
+        let signature = signature.expect("at least one signature");
+
+        let verify_start = Instant::now();
+        for _ in 0..ITERATIONS {
+            verify_hybrid(&public, &message, &signature).expect("valid signature");
+        }
+        let verify_elapsed = verify_start.elapsed();
+
+        let per_sign = sign_elapsed / ITERATIONS;
+        let per_verify = verify_elapsed / ITERATIONS;
+        println!(
+            "1 KiB hybrid sign: {:?} per operation, verify: {:?} per operation \
+             ({} iterations each, envelope {} bytes)",
+            per_sign,
+            per_verify,
+            ITERATIONS,
+            signature.encode().expect("encode").len()
+        );
+
+        assert_eq!(signature.parts.len(), 2);
     }
 }
