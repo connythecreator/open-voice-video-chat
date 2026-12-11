@@ -12,9 +12,9 @@ The first coherent release line. No tag or published artifact exists yet.
 ### Added
 
 * A signed, append-only event log with Ed25519 identity, canonical postcard
-  encoding, Lamport clocks, author sequence and previous-event links (the
-  links are shape-checked on import, not proven against the author's head; see
-  Known limits), and verify-before-index storage.
+  encoding, Lamport clocks, author sequence and previous-event links (imports
+  are shape-checked and linked to the author's head; local writes still bypass
+  `validate_import`, see Known limits), and verify-before-index storage.
 * The redb storage backend with per-guild append-only segment files, torn-tail
   recovery and a `(lamport, event_id)` sync cursor.
 * Communes, categories, text and voice channels, messages, replies, mentions,
@@ -72,6 +72,10 @@ The first coherent release line. No tag or published artifact exists yet.
 * An opt-in IRCv3 gateway, `ovvc-irc` (`1c01c32`, merged `e62dcab`), a frontend
   over `ovvc-remote` that never writes a new event kind. This pass binds
   loopback only; the TLS listener and typing indicator are not implemented.
+* The membership roster foundation (`39524e2`, merged `dfaa3af`):
+  `MEMBER_HISTORY`, `author_was_member_at(guild, author, (lamport, event_id))`
+  and a founder-signed `RosterAdopted` marker (reserved tag 20 `Unknown`). It
+  records the admitted set but does not enforce admission.
 * Ember, Ash, Void and Moss terminal themes (`7496b6a`, merged `30353f2`) and
   persisted text scale, increased contrast and density preferences (`ac3daa3`,
   merged `5224839`).
@@ -118,15 +122,37 @@ The first coherent release line. No tag or published artifact exists yet.
   covered no founder, so a re-encoded body could pin an attacker. Every
   version now requires `host == founder`, and `decode` normalises a canonical
   v1 body to `founder = host`.
+* The two sharding data-loss bugs are closed (`39524e2`, merged `dfaa3af`). A
+  deleted `shards/<guild_hex>.redb` is rebuilt from its log: the proof run
+  restored 4006 events, 2 members and 2 channels in 408 ms. A legacy
+  `index.redb` migration copies `BLOBS` into the blob shards, so an attachment
+  stored before the upgrade is readable afterwards; `index.legacy.redb` is kept
+  until an operator verifies the copy. The stale `META_SOURCE` claim on prune is
+  fixed too.
+* Store recovery and admission hardened (`39524e2`): imported events must
+  extend the author's head or are refused with a recorded `PrevConflict`; a
+  replayed event is a duplicate; `EventKind::Unknown` is capped at the 16 KiB
+  message body; an author is capped at 200,000 events with the stable `author
+  log budget exhausted` error; records carry CRC32C with torn-tail truncation
+  and interior-corruption errors; and a durable recovery cursor resumes a
+  reopen (2.0 ms versus 454-596 ms for a full 4006-event replay).
+* Net hardening (`cb917ff`, merged `7f3eca0`): `Blob` is charged to the request
+  governor and read once per transfer through a 2-entry cache; an in-flight slot
+  is released right after the store work and the drain skips a capped peer
+  instead of blocking FIFO; `Media` requires a proven guild author and is
+  governed; a sync page is not forwarded per event (periodic resync covers the
+  other peers) and a forwarded `Deliver` is capped at 8 in flight per peer; a
+  process-wide and per-remote-IP bucket sit in front of the per-peer bucket;
+  and the founder pin survives resume/repair and is read from the stored guild.
 
 ### Security
 
 * Canonical postcard decoding at every trust boundary rejects trailing bytes
   and overlong varints.
 * Event validation covers the version, guild and channel relationship,
-  per-kind structure, size caps, Lamport range, the shape of the
-  sequence/predecessor pair and the timestamp skew before indexing. It does not
-  prove the chain against the author's head (see Known limits).
+  per-kind structure, size caps, Lamport range, the sequence/predecessor shape
+  and the author-head link, and timestamp skew before indexing. Local writes
+  still bypass `validate_import` (see Known limits).
 * Invite version 2 signs a `founder` pin and both mint and verify require
   `host == founder` (`91c9938`, merged `cb6047a`), so a member cannot mint an
   authoritative-looking code for a commune they do not own. Version 1 codes
@@ -154,15 +180,21 @@ The first coherent release line. No tag or published artifact exists yet.
 * Channel deletion is not implemented, and the frontends hide the control.
   Avatar picking ships in the GUI and setup wizard.
 * Guild policy is a read model and is not enforced.
-* The local index is sharded by commune, but every member still replicates the
-  full event log: there is no erasure coding, no history split across peers,
-  and `EVENTS_BY_ID` remains one global table. Two sharding data-loss bugs are
-  still open on `main` (`store-security` WIP `92b0332`): a deleted guild shard
-  is not rebuilt on open, and the legacy migration does not copy `BLOBS`, so
-  pre-upgrade attachments are unreachable until `index.legacy.redb` is
-  migrated.
-* `seq` and `prev` are shape-checked only; the importer does not prove that
-  `prev` is the author's actual previous event or that `seq` increments by one.
+* The local index is sharded by commune, and a deleted guild shard rebuilds
+  from its log. Every member still replicates the full event log, though: there
+  is no erasure coding, no history split across peers, the blob bucket count is
+  fixed at 16, and `EVENTS_BY_ID` remains one global table. `index.legacy.redb`
+  is kept until an operator verifies the migrated blobs.
+* `seq`/`prev` is enforced for imported events (shape plus author-head linkage,
+  with a recorded `PrevConflict`), but local writes still go through
+  `append_new_event`, which does not run `validate_import`; the write path
+  depends on membership/roles work to reach the shared gate.
+* The roster is recorded (`MEMBER_HISTORY`, `RosterAdopted`) but not enforced:
+  a guild id alone still reads and writes the log until membership-auth Stage 2.
+  Sync imports also still commit per event, so a large join is slow.
+* Invite version 3 (`founder`, `invite_id`, `single_use`, `invitee`) is in
+  flight on the membership-auth lane and is not shipped in this tree; v2 stays
+  the current shape and v1/v2 still decode.
 * A slow frontend loses events silently: the daemon and `ovvc-remote` both
   continue on `Lagged`, so there is no reload-from-storage notification yet
   (`lag-resync` unmerged).

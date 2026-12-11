@@ -86,14 +86,19 @@ controls. The policy view is read-only.
 * **Policy enforcement.** Guild policy is a signed, versioned read model. The
   settings and policy views are read-only, and enforcement, signed policy
   events and policy-driven media keys are not in v0.1.
+* **Membership admission.** The store records a roster (`MEMBER_HISTORY`, the
+  `RosterAdopted` marker) but does not enforce it. Knowing a guild id is still
+  enough to read and write its log until membership-auth Stage 2 lands.
 * **Server-authoritative communes, history sharding and IRC over TLS.**
   The storage trait and the event model leave room for a server-authoritative
   mode, but it is not implemented. The local index is sharded by commune
-  (`index.redb`, `shards/<guild_hex>.redb`, `blobs/<nn>.redb`), yet every member
-  still replicates the full event log: there is no erasure coding and no split
-  of history across peers, and `EVENTS_BY_ID` stays one global table. The IRC
-  gateway has no TLS listener and refuses a non-loopback bind; `+typing` is a
-  NOTICE.
+  (`index.redb`, `shards/<guild_hex>.redb`, `blobs/<nn>.redb`): a deleted guild
+  shard rebuilds from the log, and a legacy `index.redb` migration copies its
+  blobs into the blob shards. Every member still replicates the full event log,
+  though: there is no erasure coding and no split of history across peers,
+  `EVENTS_BY_ID` stays one global table, and the blob bucket count is fixed at
+  16. The IRC gateway has no TLS listener and refuses a non-loopback bind;
+  `+typing` is a NOTICE.
 * **Relay-only mode, hiding your IP and channel deletion.**
 * **Windows and WSL parity.** The daemon and the CLI, TUI and GUI cross-check
   for `x86_64-pc-windows-msvc` and attach over a per-user named pipe in this
