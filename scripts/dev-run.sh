@@ -10,11 +10,12 @@
 #   scripts/dev-run.sh reset             # stop and delete .dev-run
 #
 # pair mode leaves two FIFOs so you can type into either side:
-#   echo 'hello from A' > .dev-run/pair/a.stdin
-#   echo 'hello from B' > .dev-run/pair/b.stdin
-# and read their output with: tail -f .dev-run/pair/a.log
+#   echo 'hello from A' > /tmp/ovvc-dev/pair/a.stdin
+#   echo 'hello from B' > /tmp/ovvc-dev/pair/b.stdin
+# and read their output with: tail -f /tmp/ovvc-dev/pair/a.log
 #
-# Everything lives under .dev-run/ (gitignored). OVVC_NET_ALLOW_LOCAL=1 is set
+# State lives under /tmp/ovvc-dev (override with OVVC_DEV_RUN); the path must
+# stay short because a Unix socket path cannot exceed SUN_LEN. OVVC_NET_ALLOW_LOCAL=1 is set
 # because loopback dialing is refused by default.
 
 set -euo pipefail
@@ -27,7 +28,7 @@ CLI="$BASE/ovvc"
 DAEMON="$BASE/ovvc-daemon"
 GUI="$BASE/ovvc-gui"
 TUI="$BASE/ovvc-tui"
-RUN="$ROOT/.dev-run"
+RUN="${OVVC_DEV_RUN:-/tmp/ovvc-dev}"
 export OVVC_NET_ALLOW_LOCAL=1
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -139,7 +140,7 @@ cmd_pair() {
     "$CLI" --data-dir "$b_data" --socket "$b_sock" chat demo \
         --dial "/ip4/127.0.0.2/tcp/$port/p2p/$peer" <"$dir/b.stdin" >"$dir/b/chat.log" 2>&1 &
     echo $! >"$dir/b/chat.pid"
-    wait_for "$dir/b/chat.log" "synced with" || echo "warning: B has not logged a sync yet (check .dev-run/pair/b/chat.log)"
+    wait_for "$dir/b/chat.log" "synced with" || echo "warning: B has not logged a sync yet (check /tmp/ovvc-dev/pair/b/chat.log)"
 
     "$CLI" --data-dir "$a_data" --socket "$a_sock" send demo general "from A" >/dev/null
     sleep 1

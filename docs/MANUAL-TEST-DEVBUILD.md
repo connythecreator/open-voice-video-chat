@@ -15,13 +15,13 @@ scripts/dev-run.sh stop
 ```
 
 `OVVC_DEV_BUILD` overrides the binary directory. `OVVC_DEV_PORT` changes the
-pair port (default 43210). Everything lives in `.dev-run/` (gitignored).
+pair port (default 43210). Everything lives in `/tmp/ovvc-dev/` (gitignored).
 
 `pair` leaves two FIFOs, so you can type as either peer and watch the other:
 
 ```sh
-echo 'hello from A' > .dev-run/pair/a.stdin
-tail -f .dev-run/pair/b/chat.log
+echo 'hello from A' > /tmp/ovvc-dev/pair/a.stdin
+tail -f /tmp/ovvc-dev/pair/b/chat.log
 ```
 
 `OVVC_NET_ALLOW_LOCAL=1` is set by the script because loopback dialing is
@@ -43,7 +43,7 @@ message syncs.
 Create a guild in A, mint an invite, join from B. Then, as A:
 
 ```sh
-ovvc --data-dir .dev-run/pair/a/data guild adopt-roster demo
+ovvc --data-dir /tmp/ovvc-dev/pair/a/data guild adopt-roster demo
 ```
 
 A stranger who knows the guild id must now be refused. The capability line in
