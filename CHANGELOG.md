@@ -24,7 +24,9 @@ The first coherent release line. No tag or published artifact exists yet.
   11.1/28 for `DaemonEvent::Resync { skipped }` (`91a5575`), so a frontend that
   lags reloads history instead of losing events silently. `ovvc-plugin` adds
   signed manifests, a policy floor, a minimal-root bubblewrap sandbox and a host
-  runtime as a library with no daemon wiring (`b4dca30`, `5ea05a6`), and
+  runtime (`b4dca30`, `5ea05a6`), wired into the daemon (`93b4c2b`) for a
+  slash-command hook and a notification rule under local `[plugins]` config,
+  and
   `ovvc-irc` terminates TLS for a non-loopback listener (`b9baa0f`). The
   store/sharding data-loss fixes (`39524e2`, merged `dfaa3af`) keep a rebuilt
   guild shard and migrated blobs readable. The workspace suite is green again
@@ -223,7 +225,8 @@ The first coherent release line. No tag or published artifact exists yet.
 * Video and screen sharing use VP9 over the encrypted media path. Real-hardware
   capture is unverified, and the source picker is unbacked-ui.
 * Plugins are a library (`ovvc-plugin`): signed manifests, a policy floor, a
-  minimal-root bubblewrap sandbox and a host runtime, but no daemon wiring and no
+  minimal-root bubblewrap sandbox and a host runtime; the daemon can load a
+  configured plugin for slash commands and notification rules, but there is no
   loader, so the frontends hide the controls.
 * Relay-only mode and hiding your IP are not implemented, and the frontends
   hide the controls.

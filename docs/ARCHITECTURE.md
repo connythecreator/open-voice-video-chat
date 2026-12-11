@@ -69,7 +69,7 @@ can each be replaced without dragging the others along.
 | `ovvc-remote` | Daemon-attached facade shared by the three frontends |
 | `ovvc-config` | Layered TOML configuration, profiles and validation |
 | `ovvc-theme` | Shared `theme.toml` palette for the frontends |
-| `ovvc-plugin` | Signed plugin manifests, the policy floor, the bubblewrap sandbox and the host runtime (library only, no daemon wiring) |
+| `ovvc-plugin` | Signed plugin manifests, the policy floor, the bubblewrap sandbox and the host runtime; the daemon loads configured plugins and exposes a slash-command and notification hook |
 | `ovvc-daemon` | The per-user process that owns state, networking, audio and the control session |
 | `ovvc-cli` | Headless CLI binary |
 | `ovvc-tui` | Terminal frontend |
@@ -327,12 +327,15 @@ are signed and visible but not yet enforced. Video is single-layer VP9 over the
 same media transports as voice, the GUI exposes camera and screen-share
 controls, and the TUI does not yet. Camera capture needs the `v4l2` feature, and
 real-hardware capture is unverified. The plugin sandbox and host
-runtime exist as a library (`crates/ovvc-plugin`, `5ea05a6`): signed manifests,
-a capability allowlist, a minimal-root bubblewrap profile with a tmpfs root, no
-network namespace and no access to the host home or data dir, plus a host that
-enforces a wall-clock budget and refuses an unenforced memory limit. It is not
-wired into the daemon yet, so the frontends still hide plugin controls, and
-there is no server-authoritative mode or relay-only path. Media
+runtime exist (`crates/ovvc-plugin`, `5ea05a6`): signed manifests, a capability
+allowlist, a minimal-root bubblewrap profile with a tmpfs root, no network
+namespace and no access to the host home or data dir, plus a host that enforces
+a wall-clock budget and refuses an unenforced memory limit. The daemon loads
+configured plugins (`93b4c2b`) and exposes a slash-command hook, where the
+daemon signs the reply as the invoking author, and a notification rule that can
+only suppress the local decision. Scheduled jobs, moderation and a UI for
+plugins are not wired, so the frontends still hide plugin controls, and there
+is no server-authoritative mode or relay-only path. Media
 keys rotate per epoch, not per message, so there is forward secrecy for an old
 epoch but no full ratchet; key confirmation is explicit. Media keys are hybrid,
 but identity and event signatures are still Ed25519 only. The live audio backend
