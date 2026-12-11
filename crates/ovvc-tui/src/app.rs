@@ -3106,6 +3106,24 @@ impl App {
                         // announcement in this guild also belongs in the list.
                         self.direct_dirty = true;
                     }
+                    // A kick or a ban changes the roster row the member list
+                    // reads, so refresh it. Role state has no TUI view yet;
+                    // the remaining moderation kinds do not change this
+                    // window's rendered state.
+                    EventKind::MemberKicked { .. } | EventKind::MemberBanned { .. } => {
+                        self.members_dirty = true;
+                        self.direct_dirty = true;
+                    }
+                    EventKind::RoleCreated { .. }
+                    | EventKind::RoleUpdated { .. }
+                    | EventKind::RoleDeleted { .. }
+                    | EventKind::RoleAssigned { .. }
+                    | EventKind::RoleRevoked { .. }
+                    | EventKind::ChannelOverrideSet { .. }
+                    | EventKind::ChannelOverrideCleared { .. }
+                    | EventKind::MemberTimedOut { .. }
+                    | EventKind::MessagePurged { .. }
+                    | EventKind::OwnershipTransferred { .. } => {}
                     // An event kind from a newer peer. It is stored in the log,
                     // but this binary has nothing to render or apply for it.
                     EventKind::Unknown { .. } => {}

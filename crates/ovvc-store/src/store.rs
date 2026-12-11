@@ -21,8 +21,12 @@ use ovvc_core::model::{
     ChannelMeta, ChannelView, EVENT_VERSION, EventBody, EventId, EventKind, GuildClock, GuildId,
     GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
     MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, PrevConflict,
-    ROSTER_ADOPTED_KIND_TAG, RosterAdoption, SignedEvent, direct_guild_id, now_unix,
+    ROSTER_ADOPTED_KIND_TAG, RoleId, RosterAdoption, SignedEvent, direct_guild_id, now_unix,
     supported_event_version,
+};
+use ovvc_core::roles::{
+    MAX_REASON_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_POSITION, MAX_ROLES_PER_GUILD,
+    MAX_TIMEOUT_SECS, Permission, Role, RoleOverride, everyone_role_id,
 };
 use ovvc_core::timeline::{TimelineEntry, timeline};
 use ovvc_core::{CreatedGuild, EventPage, Storage, SyncCursor};
@@ -34,9 +38,10 @@ use crate::log::{
     scan_guild_from, scan_resume_matches,
 };
 use crate::shard::{
-    AUTHOR_CONFLICT, AUTHOR_STATE, BLOBS, CATEGORIES, CHANNEL_LAYOUT, CHANNELS, EVENTS_BY_CHANNEL,
-    EVENTS_BY_GUILD, EVENTS_BY_ID, EventRef, GUILD_CLOCK, GUILDS, MEMBER_HISTORY, MEMBERS,
-    META_SOURCE, READ_STATE, RECOVERY_STATE, ROSTER_ADOPTION, ROSTER_MARKER, ShardRouter,
+    AUTHOR_CONFLICT, AUTHOR_STATE, BANS, BLOBS, CATEGORIES, CHANNEL_LAYOUT, CHANNELS,
+    EVENTS_BY_CHANNEL, EVENTS_BY_GUILD, EVENTS_BY_ID, EventRef, GUILD_CLOCK, GUILDS,
+    MEMBER_HISTORY, MEMBERS, META_SOURCE, READ_STATE, RECOVERY_STATE, ROLE_ASSIGN, ROLE_HISTORY,
+    ROLE_OVERRIDE, ROLES, ROSTER_ADOPTION, ROSTER_MARKER, ShardRouter, TIMEOUTS,
 };
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -1624,6 +1629,186 @@ impl Store {
                 // join. This is also what lets the recipient recreate it.
                 direct_message_target(body.author, *peer, *dm)?;
             }
+            EventKind::RoleCreated {
+                role_id,
+                name,
+                colour: _,
+                position,
+                permissions,
+                hoist: _,
+            } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                self.validate_role_definition(
+                    body.guild_id,
+                    role_id,
+                    name,
+                    *position,
+                    *permissions,
+                )?;
+                // The cap is checked at the head. Structural validation cannot
+                // answer "how many roles existed at this event's position"
+                // until the positional read API lands; at the head the answer
+                // is stable for every arrival order that reaches the cap.
+                if self.role_inner(body.guild_id, *role_id)?.is_none()
+                    && self.role_count_inner(body.guild_id)? >= MAX_ROLES_PER_GUILD
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "role limit reached: commune {} already has {MAX_ROLES_PER_GUILD} roles; delete one first",
+                        body.guild_id
+                    ))
+                    .into());
+                }
+            }
+            EventKind::RoleUpdated {
+                role_id,
+                name,
+                colour: _,
+                position,
+                permissions,
+                hoist: _,
+            } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                self.validate_role_definition(
+                    body.guild_id,
+                    role_id,
+                    name,
+                    *position,
+                    *permissions,
+                )?;
+            }
+            EventKind::RoleDeleted { role_id } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                if *role_id == everyone_role_id(body.guild_id) {
+                    return Err(CoreError::InvalidInput(
+                        "the @everyone role is implicit and cannot be deleted".to_string(),
+                    )
+                    .into());
+                }
+            }
+            EventKind::RoleAssigned { role_id, .. } | EventKind::RoleRevoked { role_id, .. } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                if *role_id == everyone_role_id(body.guild_id) {
+                    return Err(CoreError::InvalidInput(
+                        "the @everyone role is held implicitly and cannot be assigned or revoked"
+                            .to_string(),
+                    )
+                    .into());
+                }
+            }
+            EventKind::ChannelOverrideSet {
+                role_id: _,
+                target,
+                allow,
+                deny,
+            } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                if Permission::has_unknown_bits(*allow) || Permission::has_unknown_bits(*deny) {
+                    return Err(CoreError::InvalidInput(
+                        "override names a permission bit this release does not define".to_string(),
+                    )
+                    .into());
+                }
+                if self.get_channel_inner(body.guild_id, *target)?.is_none()
+                    && self.get_category_inner(body.guild_id, *target)?.is_none()
+                {
+                    return Err(CoreError::NotFound(format!(
+                        "override target not found: {target}"
+                    ))
+                    .into());
+                }
+            }
+            EventKind::ChannelOverrideCleared { role_id: _, target } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                if self.get_channel_inner(body.guild_id, *target)?.is_none()
+                    && self.get_category_inner(body.guild_id, *target)?.is_none()
+                {
+                    return Err(CoreError::NotFound(format!(
+                        "override target not found: {target}"
+                    ))
+                    .into());
+                }
+            }
+            EventKind::MemberKicked { target, reason } => {
+                self.validate_moderation_target(body, event_id, &guild, *target, reason)?;
+            }
+            EventKind::MemberBanned {
+                target,
+                until,
+                reason,
+            } => {
+                self.validate_moderation_target(body, event_id, &guild, *target, reason)?;
+                if let Some(until) = until {
+                    validate_until(*until, body.timestamp)?;
+                }
+            }
+            EventKind::MemberTimedOut {
+                target,
+                until,
+                reason,
+            } => {
+                self.validate_moderation_target(body, event_id, &guild, *target, reason)?;
+                validate_until(*until, body.timestamp)?;
+            }
+            EventKind::MessagePurged { target, reason } => {
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                validate_reason(reason)?;
+                let Some(target_event) = self.get_event_inner(body.guild_id, *target)? else {
+                    return Err(CoreError::NotFound(format!(
+                        "purge target {target} in commune {}",
+                        body.guild_id
+                    ))
+                    .into());
+                };
+                if !target_event.body.kind.is_message() {
+                    return Err(CoreError::InvalidInput(format!(
+                        "purge target {target} is not a message"
+                    ))
+                    .into());
+                }
+            }
+            EventKind::OwnershipTransferred { target } => {
+                let Some(guild) = guild.as_ref() else {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                };
+                if guild.founder != body.author {
+                    return Err(CoreError::InvalidInput(format!(
+                        "only the founder of commune {} may transfer ownership",
+                        body.guild_id
+                    ))
+                    .into());
+                }
+                if target == &body.author {
+                    return Err(CoreError::InvalidInput(
+                        "ownership cannot be transferred to its current holder".to_string(),
+                    )
+                    .into());
+                }
+                let position = SyncCursor {
+                    lamport: body.lamport,
+                    event_id: Some(event_id),
+                };
+                if !self.author_was_member_at_inner(body.guild_id, *target, position)? {
+                    return Err(CoreError::InvalidInput(format!(
+                        "{ROSTER_NOT_MEMBER_ERROR}: ownership target {target} was not a member of commune {} at this position",
+                        body.guild_id
+                    ))
+                    .into());
+                }
+            }
             EventKind::Unknown { .. } => {
                 // An event kind from a newer binary. It is signed and belongs
                 // to this guild; the only structural rule that still applies
@@ -1689,6 +1874,181 @@ impl Store {
             );
         }
         Ok(())
+    }
+
+    /// The structural rules a role definition must satisfy (§3.4).
+    fn validate_role_definition(
+        &self,
+        guild_id: GuildId,
+        role_id: &RoleId,
+        name: &str,
+        position: u32,
+        permissions: u64,
+    ) -> Result<()> {
+        if *role_id == everyone_role_id(guild_id) {
+            return Err(CoreError::InvalidInput(
+                "the @everyone role is implicit and cannot be defined".to_string(),
+            )
+            .into());
+        }
+        validate_role_name(name)?;
+        if position > MAX_ROLE_POSITION {
+            return Err(CoreError::InvalidInput(format!(
+                "role position {position} exceeds {MAX_ROLE_POSITION}"
+            ))
+            .into());
+        }
+        if Permission::has_unknown_bits(permissions) {
+            return Err(CoreError::InvalidInput(
+                "role names a permission bit this release does not define".to_string(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The structural rules shared by every moderation kind that names an
+    /// author (§3.4): not the author themselves, on the roster at this
+    /// position, and a bounded display-safe reason.
+    fn validate_moderation_target(
+        &self,
+        body: &EventBody,
+        event_id: EventId,
+        guild: &Option<GuildMeta>,
+        target: AuthorId,
+        reason: &str,
+    ) -> Result<()> {
+        if guild.is_none() {
+            return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+        }
+        if target == body.author {
+            return Err(CoreError::InvalidInput(
+                "a moderation event cannot name its own author".to_string(),
+            )
+            .into());
+        }
+        validate_reason(reason)?;
+        let position = SyncCursor {
+            lamport: body.lamport,
+            event_id: Some(event_id),
+        };
+        if !self.author_was_member_at_inner(body.guild_id, target, position)? {
+            return Err(CoreError::InvalidInput(format!(
+                "{ROSTER_NOT_MEMBER_ERROR}: moderation target {target} was not a member of commune {} at this position",
+                body.guild_id
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    /// One role definition at the head, if it has not been deleted.
+    fn role_inner(&self, guild_id: GuildId, role_id: RoleId) -> Result<Option<Role>> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(ROLES)?;
+        let Some(value) = table.get(role_key(guild_id, role_id).as_slice())? else {
+            return Ok(None);
+        };
+        Ok(Some(postcard::from_bytes(value.value())?))
+    }
+
+    /// How many live role definitions this guild's shard holds.
+    fn role_count_inner(&self, guild_id: GuildId) -> Result<usize> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(ROLES)?;
+        let prefix = guild_id.as_bytes();
+        let mut count = 0usize;
+        for item in table.range::<&[u8]>(prefix.as_slice()..)? {
+            let (key, _) = item?;
+            if !key.value().starts_with(prefix) {
+                break;
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// The roles the head state says `author` holds. `@everyone` is implicit
+    /// and is not a row, so a caller building a permission view adds it.
+    #[cfg(test)]
+    fn role_ids_of_inner(&self, guild_id: GuildId, author: AuthorId) -> Result<Vec<RoleId>> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(ROLE_ASSIGN)?;
+        let prefix = author_key(guild_id, author);
+        let mut roles = Vec::new();
+        for item in table.range::<&[u8]>(prefix.as_slice()..)? {
+            let (key, _) = item?;
+            let key = key.value();
+            if !key.starts_with(prefix.as_slice()) {
+                break;
+            }
+            if key.len() != 80 {
+                continue;
+            }
+            roles.push(RoleId::from_slice(&key[64..80])?);
+        }
+        Ok(roles)
+    }
+
+    /// Every override set on one channel or category, in role-id order.
+    #[cfg(test)]
+    fn role_overrides_inner(
+        &self,
+        guild_id: GuildId,
+        target: ChannelId,
+    ) -> Result<Vec<RoleOverride>> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(ROLE_OVERRIDE)?;
+        let prefix = channel_key(guild_id, target);
+        let mut overrides = Vec::new();
+        for item in table.range::<&[u8]>(prefix.as_slice()..)? {
+            let (key, value) = item?;
+            if !key.value().starts_with(prefix.as_slice()) {
+                break;
+            }
+            overrides.push(postcard::from_bytes(value.value())?);
+        }
+        Ok(overrides)
+    }
+
+    /// Whether `author` held `role_id` strictly before `position` (§5.2).
+    ///
+    /// Mirrors `author_was_member_at_inner`: the answer is the last grant or
+    /// revoke below the position, so a revoke does not retroactively change
+    /// what an earlier event was allowed to do.
+    #[cfg(test)]
+    fn role_granted_at_inner(
+        &self,
+        guild_id: GuildId,
+        role_id: RoleId,
+        author: AuthorId,
+        position: SyncCursor,
+    ) -> Result<bool> {
+        let Some(event_id) = position.event_id else {
+            return Ok(false);
+        };
+        if position.lamport == 0 {
+            return Ok(false);
+        }
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(ROLE_HISTORY)?;
+        let prefix = role_history_prefix(guild_id, role_id, author);
+        let mut end = prefix.clone();
+        end.extend_from_slice(&position.lamport.to_be_bytes());
+        end.extend_from_slice(event_id.as_bytes());
+        let mut entries = table
+            .range::<&[u8]>(prefix.as_slice()..end.as_slice())?
+            .rev();
+        let Some(item) = entries.next() else {
+            return Ok(false);
+        };
+        let (_, value) = item?;
+        Ok(value.value().first() == Some(&1))
     }
 
     /// Rules shared by every message kind that can reply, mention or carry
@@ -3271,11 +3631,13 @@ fn member_history_key(
 
 fn write_member_history(
     txn: &WriteTransaction,
-    body: &EventBody,
+    guild_id: GuildId,
+    author: AuthorId,
+    lamport: u64,
     event_id: EventId,
     joined: bool,
 ) -> Result<()> {
-    let key = member_history_key(body.guild_id, body.author, body.lamport, event_id);
+    let key = member_history_key(guild_id, author, lamport, event_id);
     let mut table = txn.open_table(MEMBER_HISTORY)?;
     table.insert(key.as_slice(), [u8::from(!joined)].as_slice())?;
     Ok(())
@@ -3293,6 +3655,138 @@ fn write_roster_marker(txn: &WriteTransaction, guild_id: GuildId, event_id: Even
         event_id.as_bytes().as_slice(),
     )?;
     Ok(())
+}
+
+/// The key of one role definition row.
+fn role_key(guild_id: GuildId, role_id: RoleId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(48);
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(role_id.as_bytes());
+    key
+}
+
+/// The metadata-claim key of one role definition (`r` prefix, §3.3).
+fn role_meta_key(guild_id: GuildId, role_id: RoleId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(49);
+    key.push(b'r');
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(role_id.as_bytes());
+    key
+}
+
+/// The key of one role assignment row.
+fn role_assign_key(guild_id: GuildId, author: AuthorId, role_id: RoleId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(80);
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(author.as_bytes());
+    key.extend_from_slice(role_id.as_bytes());
+    key
+}
+
+/// The metadata-claim key of one role assignment (`a` prefix, §3.3).
+fn role_assign_meta_key(guild_id: GuildId, author: AuthorId, role_id: RoleId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(81);
+    key.push(b'a');
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(author.as_bytes());
+    key.extend_from_slice(role_id.as_bytes());
+    key
+}
+
+/// The key of one channel/category override row.
+fn role_override_key(guild_id: GuildId, target: ChannelId, role_id: RoleId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(64);
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(target.as_bytes());
+    key.extend_from_slice(role_id.as_bytes());
+    key
+}
+
+/// The metadata-claim key of one override (`o` prefix, §3.3).
+fn role_override_meta_key(guild_id: GuildId, target: ChannelId, role_id: RoleId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(65);
+    key.push(b'o');
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(target.as_bytes());
+    key.extend_from_slice(role_id.as_bytes());
+    key
+}
+
+/// The prefix shared by every history entry for one `(role, target)` pair.
+fn role_history_prefix(guild_id: GuildId, role_id: RoleId, author: AuthorId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(80);
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(role_id.as_bytes());
+    key.extend_from_slice(author.as_bytes());
+    key
+}
+
+/// The position of one role grant/revoke in a guild's `(lamport, event_id)`
+/// order. Mirrors `member_history_key`; the subject is the assignment target.
+fn role_history_key(
+    guild_id: GuildId,
+    role_id: RoleId,
+    author: AuthorId,
+    lamport: u64,
+    event_id: EventId,
+) -> Vec<u8> {
+    let mut key = role_history_prefix(guild_id, role_id, author);
+    key.extend_from_slice(&lamport.to_be_bytes());
+    key.extend_from_slice(event_id.as_bytes());
+    key
+}
+
+fn write_role_history(
+    txn: &WriteTransaction,
+    guild_id: GuildId,
+    role_id: RoleId,
+    author: AuthorId,
+    lamport: u64,
+    event_id: EventId,
+    granted: bool,
+) -> Result<()> {
+    let key = role_history_key(guild_id, role_id, author, lamport, event_id);
+    let mut table = txn.open_table(ROLE_HISTORY)?;
+    table.insert(key.as_slice(), [u8::from(granted)].as_slice())?;
+    Ok(())
+}
+
+/// The ban row a `MemberBanned` records. `until: None` is indefinite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BanRow {
+    until: Option<u64>,
+    reason: String,
+}
+
+/// The row a `MemberTimedOut` records. `until` is an absolute timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TimeoutRow {
+    until: u64,
+    reason: String,
+}
+
+fn ban_key(guild_id: GuildId, author: AuthorId) -> Vec<u8> {
+    author_key(guild_id, author)
+}
+
+fn ban_meta_key(guild_id: GuildId, author: AuthorId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(65);
+    key.push(b'b');
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(author.as_bytes());
+    key
+}
+
+fn timeout_key(guild_id: GuildId, author: AuthorId) -> Vec<u8> {
+    author_key(guild_id, author)
+}
+
+fn timeout_meta_key(guild_id: GuildId, author: AuthorId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(65);
+    key.push(b't');
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(author.as_bytes());
+    key
 }
 
 fn layout_meta_key(guild_id: GuildId, channel_id: ChannelId) -> Vec<u8> {
@@ -3388,6 +3882,32 @@ fn insert_meta_event_indexes(
             let mut table = txn.open_table(GUILDS)?;
             let value = postcard::to_allocvec(&guild)?;
             table.insert(guild_id.as_bytes().as_slice(), value.as_slice())?;
+        }
+    }
+
+    // Ownership is guild metadata, so the transfer converges through the same
+    // claim as every other guild row. `validate_import` has already refused a
+    // transfer signed by anybody but the current founder.
+    if let EventKind::OwnershipTransferred { target } = &body.kind {
+        let source = EventSource {
+            lamport: body.lamport,
+            event_id,
+            removed: false,
+        };
+        if claim_metadata(txn, &guild_meta_key(guild_id), source)? {
+            let existing = {
+                let table = txn.open_table(GUILDS)?;
+                match table.get(guild_id.as_bytes().as_slice())? {
+                    Some(value) => Some(postcard::from_bytes::<GuildMeta>(value.value())?),
+                    None => None,
+                }
+            };
+            if let Some(mut guild) = existing {
+                guild.founder = *target;
+                let mut table = txn.open_table(GUILDS)?;
+                let value = postcard::to_allocvec(&guild)?;
+                table.insert(guild_id.as_bytes().as_slice(), value.as_slice())?;
+            }
         }
     }
     Ok(())
@@ -3493,22 +4013,70 @@ fn insert_guild_event_indexes(
         table.insert(body.guild_id.as_bytes().as_slice(), value.as_slice())?;
     }
 
-    let member_meta_key = member_meta_key(body.guild_id, body.author);
+    let member_claim_key = member_meta_key(body.guild_id, body.author);
 
     // Membership as a timeline, independent of renames: it answers "was this
     // author on the roster at this position" without folding the whole log.
     match &body.kind {
         EventKind::MemberJoined { .. } => {
-            write_member_history(txn, body, event_id, true)?;
+            write_member_history(
+                txn,
+                body.guild_id,
+                body.author,
+                body.lamport,
+                event_id,
+                true,
+            )?;
         }
         EventKind::MemberJoinedV2 { .. } => {
-            write_member_history(txn, body, event_id, true)?;
+            write_member_history(
+                txn,
+                body.guild_id,
+                body.author,
+                body.lamport,
+                event_id,
+                true,
+            )?;
             // The first proof-backed join is the point this guild starts
             // enforcing admission, even when no `RosterAdopted` marker exists.
             write_roster_marker(txn, body.guild_id, event_id)?;
         }
         EventKind::MemberLeft => {
-            write_member_history(txn, body, event_id, false)?;
+            write_member_history(
+                txn,
+                body.guild_id,
+                body.author,
+                body.lamport,
+                event_id,
+                false,
+            )?;
+        }
+        // A kick and a ban end the *target*'s roster row exactly like a leave,
+        // so an older `MemberJoined` cannot resurrect the member.
+        EventKind::MemberKicked { target, .. } | EventKind::MemberBanned { target, .. } => {
+            write_member_history(txn, body.guild_id, *target, body.lamport, event_id, false)?;
+        }
+        EventKind::RoleAssigned { role_id, target } => {
+            write_role_history(
+                txn,
+                body.guild_id,
+                *role_id,
+                *target,
+                body.lamport,
+                event_id,
+                true,
+            )?;
+        }
+        EventKind::RoleRevoked { role_id, target } => {
+            write_role_history(
+                txn,
+                body.guild_id,
+                *role_id,
+                *target,
+                body.lamport,
+                event_id,
+                false,
+            )?;
         }
         _ => {}
     }
@@ -3643,7 +4211,7 @@ fn insert_guild_event_indexes(
             // allowed to create the row so that a rename which arrives before
             // its join still converges on the same name; once the join is
             // seen, `list_members` agrees either way.
-            if claim_metadata(txn, &member_meta_key, source)? {
+            if claim_metadata(txn, &member_claim_key, source)? {
                 let existing = {
                     let table = txn.open_table(MEMBERS)?;
                     match table.get(member_key(body.guild_id, body.author).as_slice())? {
@@ -3673,24 +4241,183 @@ fn insert_guild_event_indexes(
                 removed: true,
                 ..source
             };
-            if claim_metadata(txn, &member_meta_key, source)? {
+            if claim_metadata(txn, &member_claim_key, source)? {
                 let mut table = txn.open_table(MEMBERS)?;
                 table.remove(member_key(body.guild_id, body.author).as_slice())?;
             }
         }
+        // A kick and a ban tombstone the *target*'s roster row, not the
+        // actor's. The claim is the same `(lamport, event_id)` tuple, so a
+        // `MemberJoined` older than the kick cannot recreate the row.
+        EventKind::MemberKicked { target, .. } => {
+            let removed = EventSource {
+                removed: true,
+                ..source
+            };
+            if claim_metadata(txn, &member_meta_key(body.guild_id, *target), removed)? {
+                let mut table = txn.open_table(MEMBERS)?;
+                table.remove(member_key(body.guild_id, *target).as_slice())?;
+            }
+        }
+        EventKind::MemberBanned {
+            target,
+            until,
+            reason,
+        } => {
+            let removed = EventSource {
+                removed: true,
+                ..source
+            };
+            if claim_metadata(txn, &member_meta_key(body.guild_id, *target), removed)? {
+                let mut table = txn.open_table(MEMBERS)?;
+                table.remove(member_key(body.guild_id, *target).as_slice())?;
+            }
+            if claim_metadata(txn, &ban_meta_key(body.guild_id, *target), source)? {
+                let row = BanRow {
+                    until: *until,
+                    reason: reason.trim().to_string(),
+                };
+                let mut table = txn.open_table(BANS)?;
+                let value = postcard::to_allocvec(&row)?;
+                table.insert(ban_key(body.guild_id, *target).as_slice(), value.as_slice())?;
+            }
+        }
+        EventKind::MemberTimedOut {
+            target,
+            until,
+            reason,
+        } => {
+            if claim_metadata(txn, &timeout_meta_key(body.guild_id, *target), source)? {
+                let row = TimeoutRow {
+                    until: *until,
+                    reason: reason.trim().to_string(),
+                };
+                let mut table = txn.open_table(TIMEOUTS)?;
+                let value = postcard::to_allocvec(&row)?;
+                table.insert(
+                    timeout_key(body.guild_id, *target).as_slice(),
+                    value.as_slice(),
+                )?;
+            }
+        }
+        EventKind::RoleCreated {
+            role_id,
+            name,
+            colour,
+            position,
+            permissions,
+            hoist,
+        }
+        | EventKind::RoleUpdated {
+            role_id,
+            name,
+            colour,
+            position,
+            permissions,
+            hoist,
+        } => {
+            let key = role_meta_key(body.guild_id, *role_id);
+            if claim_metadata(txn, &key, source)? {
+                let role = Role {
+                    id: *role_id,
+                    name: name.trim().to_string(),
+                    colour: *colour,
+                    position: *position,
+                    permissions: *permissions,
+                    hoist: *hoist,
+                };
+                let mut table = txn.open_table(ROLES)?;
+                let value = postcard::to_allocvec(&role)?;
+                table.insert(
+                    role_key(body.guild_id, *role_id).as_slice(),
+                    value.as_slice(),
+                )?;
+            }
+        }
+        EventKind::RoleDeleted { role_id } => {
+            let key = role_meta_key(body.guild_id, *role_id);
+            let removed = EventSource {
+                removed: true,
+                ..source
+            };
+            if claim_metadata(txn, &key, removed)? {
+                let mut table = txn.open_table(ROLES)?;
+                table.remove(role_key(body.guild_id, *role_id).as_slice())?;
+            }
+        }
+        EventKind::RoleAssigned { role_id, target } => {
+            let key = role_assign_meta_key(body.guild_id, *target, *role_id);
+            if claim_metadata(txn, &key, source)? {
+                let mut table = txn.open_table(ROLE_ASSIGN)?;
+                table.insert(
+                    role_assign_key(body.guild_id, *target, *role_id).as_slice(),
+                    [1u8].as_slice(),
+                )?;
+            }
+        }
+        EventKind::RoleRevoked { role_id, target } => {
+            let key = role_assign_meta_key(body.guild_id, *target, *role_id);
+            let removed = EventSource {
+                removed: true,
+                ..source
+            };
+            if claim_metadata(txn, &key, removed)? {
+                let mut table = txn.open_table(ROLE_ASSIGN)?;
+                table.remove(role_assign_key(body.guild_id, *target, *role_id).as_slice())?;
+            }
+        }
+        EventKind::ChannelOverrideSet {
+            role_id,
+            target,
+            allow,
+            deny,
+        } => {
+            let key = role_override_meta_key(body.guild_id, *target, *role_id);
+            if claim_metadata(txn, &key, source)? {
+                // A bit in both masks is a deny: clear it from allow so two
+                // peers cannot disagree about the raw row.
+                let role_override = RoleOverride {
+                    role_id: *role_id,
+                    target: *target,
+                    allow: *allow & !*deny,
+                    deny: *deny,
+                };
+                let mut table = txn.open_table(ROLE_OVERRIDE)?;
+                let value = postcard::to_allocvec(&role_override)?;
+                table.insert(
+                    role_override_key(body.guild_id, *target, *role_id).as_slice(),
+                    value.as_slice(),
+                )?;
+            }
+        }
+        EventKind::ChannelOverrideCleared { role_id, target } => {
+            let key = role_override_meta_key(body.guild_id, *target, *role_id);
+            let removed = EventSource {
+                removed: true,
+                ..source
+            };
+            if claim_metadata(txn, &key, removed)? {
+                let mut table = txn.open_table(ROLE_OVERRIDE)?;
+                table.remove(role_override_key(body.guild_id, *target, *role_id).as_slice())?;
+            }
+        }
         // Messages and their modifications carry no metadata of their own: the
         // event index is enough, and edits/deletes are folded at render time.
+        // A purge is the same shape; the fold decides whether it applies.
+        // `OwnershipTransferred` writes the guild row in the meta shard.
         // An unknown kind is indexed without being applied.
         EventKind::Message { .. }
         | EventKind::MessageV2 { .. }
         | EventKind::MessageV3 { .. }
         | EventKind::MessageEdited { .. }
         | EventKind::MessageDeleted { .. }
+        | EventKind::MessagePurged { .. }
         | EventKind::ReactionAdded { .. }
         | EventKind::ReactionRemoved { .. }
         | EventKind::MemberProfileUpdated { .. }
         | EventKind::MemberProfileUpdatedV2 { .. }
-        | EventKind::DirectMessageOpened { .. } => {}
+        | EventKind::DirectMessageOpened { .. }
+        | EventKind::OwnershipTransferred { .. } => {}
         EventKind::Unknown { tag, payload } if *tag == ROSTER_ADOPTED_KIND_TAG => {
             // The marker is carried as an unknown kind until a release claims
             // the tag for a real variant. Peers that predate it store and
@@ -3832,6 +4559,64 @@ fn validate_name<'a>(name: &'a str, kind: &str) -> Result<&'a str> {
         return Err(CoreError::InvalidInput(format!("{kind} cannot be empty")).into());
     }
     Ok(name)
+}
+
+/// A role name is a display string with its own, tighter cap (§3.5).
+///
+/// The raw value is checked, not the trimmed one, so a peer cannot import a
+/// megabyte of leading spaces that the store then trims to 64 bytes.
+fn validate_role_name(name: &str) -> Result<&str> {
+    if name.len() > MAX_ROLE_NAME_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "role name exceeds {MAX_ROLE_NAME_BYTES} bytes"
+        ))
+        .into());
+    }
+    if contains_unsafe_display_chars(name) {
+        return Err(CoreError::InvalidInput(
+            "role name contains control or bidi-format characters".to_string(),
+        )
+        .into());
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(CoreError::InvalidInput("role name cannot be empty".to_string()).into());
+    }
+    Ok(name)
+}
+
+/// A moderation reason may be empty, but it is bounded and display-safe.
+fn validate_reason(reason: &str) -> Result<()> {
+    if reason.len() > MAX_REASON_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "moderation reason exceeds {MAX_REASON_BYTES} bytes"
+        ))
+        .into());
+    }
+    if contains_unsafe_display_chars(reason) {
+        return Err(CoreError::InvalidInput(
+            "moderation reason contains control or bidi-format characters".to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `until` is an absolute Unix timestamp, checked against the event's own
+/// timestamp so two peers agree and a replayed old event still validates.
+///
+/// The window is `(timestamp - 1, timestamp + 28 days)`: a deadline in the
+/// past is inert, and an unbounded future one is a denial of service on every
+/// reader's clock comparison (§3.4).
+fn validate_until(until: u64, timestamp: u64) -> Result<()> {
+    let latest = timestamp.saturating_add(MAX_TIMEOUT_SECS);
+    if until <= timestamp.saturating_sub(1) || until > latest {
+        return Err(CoreError::InvalidInput(format!(
+            "moderation deadline must be within {MAX_TIMEOUT_SECS} seconds of the event"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// Report an internal store error through the public `Storage` boundary.
@@ -4227,6 +5012,340 @@ impl Storage for Store {
 mod tests {
     use super::*;
     use ovvc_core::Storage;
+
+    fn identity(seed: u8) -> Identity {
+        Identity::from_seed([seed; 32])
+    }
+
+    /// A position at `lamport` before every event that shares the value, which
+    /// makes positional assertions independent of the event ids an arrival
+    /// order produces.
+    fn before_lamport(lamport: u64) -> SyncCursor {
+        SyncCursor {
+            lamport,
+            event_id: Some(EventId([0u8; 32])),
+        }
+    }
+
+    /// Sign one link of a manual author chain. The role tests build a fresh
+    /// chain per arrival order so every event still extends the previous one.
+    #[allow(clippy::too_many_arguments)]
+    fn chain_event(
+        identity: &Identity,
+        guild_id: GuildId,
+        seq: u64,
+        lamport: u64,
+        prev: EventId,
+        kind: EventKind,
+    ) -> SignedEvent {
+        identity
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id,
+                channel_id: None,
+                author: identity.author_id(),
+                seq,
+                lamport,
+                timestamp: now_unix(),
+                prev: Some(prev),
+                kind,
+            })
+            .unwrap()
+    }
+
+    /// The base log of a guild: creation, `#general` and the founder's join.
+    fn base_events(identity: &Identity) -> (ovvc_core::CreatedGuild, Vec<SignedEvent>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let created = store.create_guild("roles", identity).unwrap();
+        let events = store
+            .events_after(created.guild.id, SyncCursor::start(), 100, usize::MAX)
+            .unwrap()
+            .events;
+        (created, events)
+    }
+
+    fn import_all(store: &mut Store, events: &[SignedEvent]) {
+        for event in events {
+            store.import_event(event.clone()).unwrap();
+        }
+    }
+
+    /// The same role events delivered in three arrival orders leave the same
+    /// role, assignment, override and history state.
+    #[test]
+    fn role_events_converge_regardless_of_arrival_order() {
+        let alice = identity(81);
+        let bob = identity(82);
+        let (created, base) = base_events(&alice);
+        let guild = created.guild.id;
+        let general = created.general.id;
+        let role_a = RoleId([90u8; 16]);
+        let role_b = RoleId([91u8; 16]);
+
+        // Tag order is arrival order, never meaning: the logical order is the
+        // `lamport`, which is what `claim_metadata` compares.
+        let logical: Vec<(u64, EventKind)> = vec![
+            (
+                10,
+                EventKind::RoleCreated {
+                    role_id: role_a,
+                    name: "Mods".to_string(),
+                    colour: 0x0011_2233,
+                    position: 5,
+                    permissions: Permission::VIEW_CHANNEL
+                        | Permission::SEND_MESSAGES
+                        | Permission::MANAGE_ROLES,
+                    hoist: true,
+                },
+            ),
+            (
+                11,
+                EventKind::RoleUpdated {
+                    role_id: role_a,
+                    name: "Moderators".to_string(),
+                    colour: 0,
+                    position: 6,
+                    permissions: Permission::VIEW_CHANNEL
+                        | Permission::SEND_MESSAGES
+                        | Permission::MANAGE_ROLES
+                        | Permission::KICK_MEMBERS,
+                    hoist: false,
+                },
+            ),
+            (
+                12,
+                EventKind::RoleAssigned {
+                    role_id: role_a,
+                    target: bob.author_id(),
+                },
+            ),
+            (
+                13,
+                EventKind::RoleRevoked {
+                    role_id: role_a,
+                    target: bob.author_id(),
+                },
+            ),
+            (
+                14,
+                EventKind::RoleCreated {
+                    role_id: role_b,
+                    name: "Temp".to_string(),
+                    colour: 0,
+                    position: 2,
+                    permissions: Permission::VIEW_CHANNEL,
+                    hoist: false,
+                },
+            ),
+            (15, EventKind::RoleDeleted { role_id: role_b }),
+            (
+                16,
+                EventKind::ChannelOverrideSet {
+                    role_id: role_a,
+                    target: general,
+                    allow: Permission::VIEW_CHANNEL,
+                    deny: Permission::SEND_MESSAGES,
+                },
+            ),
+        ];
+
+        let head = base.last().expect("base log is not empty");
+        let start_seq = head.body.seq + 1;
+        let start_prev = head.id().unwrap();
+        let orders: [&[usize]; 3] = [
+            &[0, 1, 2, 3, 4, 5, 6],
+            &[6, 5, 4, 3, 2, 1, 0],
+            &[3, 0, 6, 1, 5, 2, 4],
+        ];
+
+        let expected_permissions = Permission::VIEW_CHANNEL
+            | Permission::SEND_MESSAGES
+            | Permission::MANAGE_ROLES
+            | Permission::KICK_MEMBERS;
+
+        for (order_index, order) in orders.iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            import_all(&mut store, &base);
+
+            let mut prev = start_prev;
+            for (seq, &index) in (start_seq..).zip(order.iter()) {
+                let (lamport, kind) = logical[index].clone();
+                let event = chain_event(&alice, guild, seq, lamport, prev, kind);
+                prev = event.id().unwrap();
+                store.import_event(event).unwrap();
+            }
+
+            let role = store
+                .role_inner(guild, role_a)
+                .unwrap()
+                .expect("role A survives");
+            assert_eq!(role.name, "Moderators", "order {order_index}");
+            assert_eq!(role.position, 6, "order {order_index}");
+            assert_eq!(
+                role.permissions, expected_permissions,
+                "order {order_index}"
+            );
+            assert!(store.role_inner(guild, role_b).unwrap().is_none());
+            assert_eq!(store.role_count_inner(guild).unwrap(), 1);
+            assert!(
+                store
+                    .role_ids_of_inner(guild, bob.author_id())
+                    .unwrap()
+                    .is_empty(),
+                "order {order_index}: the revoke wins over the assign"
+            );
+            assert_eq!(
+                store.role_overrides_inner(guild, general).unwrap(),
+                vec![RoleOverride {
+                    role_id: role_a,
+                    target: general,
+                    allow: Permission::VIEW_CHANNEL,
+                    deny: Permission::SEND_MESSAGES,
+                }],
+                "order {order_index}"
+            );
+
+            // Positional history is order-free because it is keyed by
+            // `(lamport, event_id)`, and the logical Lamports never move.
+            assert!(
+                store
+                    .role_granted_at_inner(guild, role_a, bob.author_id(), before_lamport(13))
+                    .unwrap(),
+                "order {order_index}: the grant at 12 is still effective before the revoke"
+            );
+            assert!(
+                !store
+                    .role_granted_at_inner(guild, role_a, bob.author_id(), before_lamport(14))
+                    .unwrap(),
+                "order {order_index}: the revoke at 13 is effective afterwards"
+            );
+        }
+    }
+
+    /// `RoleDeleted` is a tombstone: a newer re-create with the same role id
+    /// wins, and a late older update cannot resurrect the deleted definition.
+    #[test]
+    fn role_delete_then_recreate_converges() {
+        let alice = identity(83);
+        let (created, base) = base_events(&alice);
+        let guild = created.guild.id;
+        let role = RoleId([92u8; 16]);
+
+        let create = |name: &str, lamport: u64| {
+            (
+                lamport,
+                EventKind::RoleCreated {
+                    role_id: role,
+                    name: name.to_string(),
+                    colour: 0,
+                    position: 4,
+                    permissions: Permission::VIEW_CHANNEL,
+                    hoist: false,
+                },
+            )
+        };
+        let logical = [
+            create("first", 10),
+            (11, EventKind::RoleDeleted { role_id: role }),
+            create("second", 12),
+        ];
+        let head = base.last().unwrap();
+        let start_seq = head.body.seq + 1;
+        let start_prev = head.id().unwrap();
+
+        for order in [[0usize, 1, 2].as_slice(), [2usize, 1, 0].as_slice()] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            import_all(&mut store, &base);
+            let mut prev = start_prev;
+            for (seq, &index) in (start_seq..).zip(order.iter()) {
+                let (lamport, kind) = logical[index].clone();
+                let event = chain_event(&alice, guild, seq, lamport, prev, kind);
+                prev = event.id().unwrap();
+                store.import_event(event).unwrap();
+            }
+            let resolved = store
+                .role_inner(guild, role)
+                .unwrap()
+                .expect("the re-created role exists");
+            assert_eq!(resolved.name, "second", "order {order:?}");
+            assert_eq!(store.role_count_inner(guild).unwrap(), 1);
+        }
+    }
+
+    /// A revoke at position P does not retroactively change what an event
+    /// before P was allowed to do, which is the whole point of `ROLE_HISTORY`.
+    #[test]
+    fn a_role_revoked_at_a_position_is_still_granted_before_it() {
+        let alice = identity(84);
+        let bob = identity(85);
+        let (created, base) = base_events(&alice);
+        let guild = created.guild.id;
+        let role = RoleId([93u8; 16]);
+
+        let head = base.last().unwrap();
+        let assign = chain_event(
+            &alice,
+            guild,
+            head.body.seq + 1,
+            10,
+            head.id().unwrap(),
+            EventKind::RoleAssigned {
+                role_id: role,
+                target: bob.author_id(),
+            },
+        );
+        let revoke = chain_event(
+            &alice,
+            guild,
+            assign.body.seq + 1,
+            20,
+            assign.id().unwrap(),
+            EventKind::RoleRevoked {
+                role_id: role,
+                target: bob.author_id(),
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        import_all(&mut store, &base);
+        store.import_event(assign).unwrap();
+        store.import_event(revoke).unwrap();
+
+        // Strictly before the grant: not held.
+        assert!(
+            !store
+                .role_granted_at_inner(guild, role, bob.author_id(), before_lamport(10))
+                .unwrap()
+        );
+        // Between the grant and the revoke: held, including at the revoke's
+        // own Lamport, because the revoke has not been applied yet.
+        assert!(
+            store
+                .role_granted_at_inner(guild, role, bob.author_id(), before_lamport(11))
+                .unwrap()
+        );
+        assert!(
+            store
+                .role_granted_at_inner(guild, role, bob.author_id(), before_lamport(20))
+                .unwrap()
+        );
+        // After the revoke: not held.
+        assert!(
+            !store
+                .role_granted_at_inner(guild, role, bob.author_id(), before_lamport(21))
+                .unwrap()
+        );
+        // The head agrees with the last entry.
+        assert!(
+            store
+                .role_ids_of_inner(guild, bob.author_id())
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     /// A failed index commit must not leave the payload invisible or let a
     /// retry sign a second event at the same sequence.
