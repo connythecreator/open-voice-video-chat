@@ -15,13 +15,20 @@ use ovvc_core::{
     AuthorId, ChannelId, EventId, EventKind, GuildId, SignedEvent, TimelineEntry, timeline,
 };
 use ovvc_remote::ClientEvent;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
+};
 
 use crate::codec::{self, Message};
 use crate::gateway::{Gateway, sanitize_nick};
 use crate::rate::Window;
+
+/// A plaintext or TLS connection, type-erased so the session logic is shared.
+pub trait Connection: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Connection for T {}
+pub type BoxedStream = Box<dyn Connection>;
+type SessionRead = ReadHalf<BoxedStream>;
+type SessionWrite = WriteHalf<BoxedStream>;
 
 const SERVER: &str = "ovvc.local";
 const MAX_SEEN: usize = 8192;
@@ -107,8 +114,8 @@ impl Session {
         }
     }
 
-    pub async fn run(mut self, stream: TcpStream) -> Result<()> {
-        let (read_half, mut write) = stream.into_split();
+    pub async fn run(mut self, stream: BoxedStream) -> Result<()> {
+        let (read_half, mut write) = tokio::io::split(stream);
         let mut reader = BufReader::new(read_half);
         let mut events = self.gateway.client.subscribe();
         let result = self.run_loop(&mut reader, &mut write, &mut events).await;
@@ -118,8 +125,8 @@ impl Session {
 
     async fn run_loop(
         &mut self,
-        reader: &mut BufReader<OwnedReadHalf>,
-        write: &mut OwnedWriteHalf,
+        reader: &mut BufReader<SessionRead>,
+        write: &mut SessionWrite,
         events: &mut tokio::sync::broadcast::Receiver<ClientEvent>,
     ) -> Result<()> {
         self.send_line(
@@ -176,7 +183,7 @@ impl Session {
         Ok(())
     }
 
-    async fn handle(&mut self, message: &Message, write: &mut OwnedWriteHalf) -> Result<bool> {
+    async fn handle(&mut self, message: &Message, write: &mut SessionWrite) -> Result<bool> {
         match message.command.as_str() {
             "CAP" => self.handle_cap(message, write).await?,
             "AUTHENTICATE" => self.handle_authenticate(message, write).await?,
@@ -236,19 +243,19 @@ impl Session {
         Ok(true)
     }
 
-    async fn send_line(&self, write: &mut OwnedWriteHalf, line: &str) -> Result<()> {
+    async fn send_line(&self, write: &mut SessionWrite, line: &str) -> Result<()> {
         write.write_all(line.as_bytes()).await?;
         write.write_all(b"\r\n").await?;
         write.flush().await?;
         Ok(())
     }
 
-    async fn send_message(&self, write: &mut OwnedWriteHalf, message: &Message) -> Result<()> {
+    async fn send_message(&self, write: &mut SessionWrite, message: &Message) -> Result<()> {
         let line = message.encode()?;
         self.send_line(write, &line).await
     }
 
-    async fn send_error(&self, write: &mut OwnedWriteHalf, text: &str) -> Result<()> {
+    async fn send_error(&self, write: &mut SessionWrite, text: &str) -> Result<()> {
         self.send_line(write, &format!("ERROR :{text}")).await
     }
 
@@ -269,7 +276,7 @@ impl Session {
 
     async fn send_numeric(
         &self,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
         code: &str,
         params: &[&str],
         trailing: &str,
@@ -278,12 +285,7 @@ impl Session {
             .await
     }
 
-    async fn send_notice(
-        &self,
-        write: &mut OwnedWriteHalf,
-        target: &str,
-        text: &str,
-    ) -> Result<()> {
+    async fn send_notice(&self, write: &mut SessionWrite, target: &str, text: &str) -> Result<()> {
         let mut message = Message::new("NOTICE");
         message.prefix = Some(SERVER.to_string());
         message.params = vec![target.to_string(), text.to_string()];
@@ -305,7 +307,7 @@ impl Session {
         caps
     }
 
-    async fn handle_cap(&mut self, message: &Message, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn handle_cap(&mut self, message: &Message, write: &mut SessionWrite) -> Result<()> {
         let subcommand = message
             .params
             .first()
@@ -369,7 +371,7 @@ impl Session {
     async fn handle_authenticate(
         &mut self,
         message: &Message,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
     ) -> Result<()> {
         if self.sasl == SaslState::Done {
             self.send_numeric(write, "907", &[], "You have already authenticated")
@@ -426,7 +428,7 @@ impl Session {
         Ok(())
     }
 
-    async fn finish_sasl(&mut self, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn finish_sasl(&mut self, write: &mut SessionWrite) -> Result<()> {
         let payload = std::mem::take(&mut self.sasl_buffer);
         self.sasl = SaslState::Idle;
         let decoded = match BASE64.decode(payload.as_bytes()) {
@@ -484,7 +486,7 @@ impl Session {
         Ok(())
     }
 
-    async fn handle_nick(&mut self, message: &Message, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn handle_nick(&mut self, message: &Message, write: &mut SessionWrite) -> Result<()> {
         let Some(raw) = message.params.first() else {
             self.send_numeric(write, "431", &[], "No nickname given")
                 .await?;
@@ -532,7 +534,7 @@ impl Session {
         Ok(())
     }
 
-    async fn handle_user(&mut self, message: &Message, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn handle_user(&mut self, message: &Message, write: &mut SessionWrite) -> Result<()> {
         if self.registered {
             self.send_numeric(write, "462", &[], "You may not reregister")
                 .await?;
@@ -568,7 +570,7 @@ impl Session {
         self.try_register(write).await
     }
 
-    async fn try_register(&mut self, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn try_register(&mut self, write: &mut SessionWrite) -> Result<()> {
         if self.registered || self.cap_negotiating {
             return Ok(());
         }
@@ -649,7 +651,7 @@ impl Session {
         Ok(())
     }
 
-    async fn handle_join(&mut self, message: &Message, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn handle_join(&mut self, message: &Message, write: &mut SessionWrite) -> Result<()> {
         let Some(targets) = message.params.first() else {
             self.send_numeric(write, "461", &["JOIN"], "Not enough parameters")
                 .await?;
@@ -709,7 +711,7 @@ impl Session {
         Ok(())
     }
 
-    async fn handle_part(&mut self, message: &Message, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn handle_part(&mut self, message: &Message, write: &mut SessionWrite) -> Result<()> {
         let Some(targets) = message.params.first() else {
             self.send_numeric(write, "461", &["PART"], "Not enough parameters")
                 .await?;
@@ -735,7 +737,7 @@ impl Session {
         &mut self,
         channel: &ChannelRef,
         reason: &str,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
     ) -> Result<()> {
         self.joined.remove(&(channel.guild_id, channel.channel_id));
         let prefix = self.self_prefix();
@@ -743,7 +745,7 @@ impl Session {
             .await
     }
 
-    async fn handle_names(&mut self, message: &Message, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn handle_names(&mut self, message: &Message, write: &mut SessionWrite) -> Result<()> {
         if let Some(target) = message.params.first() {
             if let Some(channel) = self.exposed(target) {
                 self.send_names(&channel, write).await?;
@@ -768,7 +770,7 @@ impl Session {
         Ok(())
     }
 
-    async fn send_names(&mut self, channel: &ChannelRef, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn send_names(&mut self, channel: &ChannelRef, write: &mut SessionWrite) -> Result<()> {
         let members = self.gateway.client.list_members(channel.guild_id)?;
         let mut names: Vec<String> = members
             .iter()
@@ -785,7 +787,7 @@ impl Session {
     async fn send_join_history(
         &mut self,
         channel: &ChannelRef,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
     ) -> Result<()> {
         let limit = self.gateway.config.history_limit;
         match self
@@ -808,11 +810,7 @@ impl Session {
         }
     }
 
-    async fn handle_privmsg(
-        &mut self,
-        message: &Message,
-        write: &mut OwnedWriteHalf,
-    ) -> Result<()> {
+    async fn handle_privmsg(&mut self, message: &Message, write: &mut SessionWrite) -> Result<()> {
         let Some(target) = message.params.first() else {
             self.send_numeric(write, "461", &["PRIVMSG"], "Not enough parameters")
                 .await?;
@@ -913,7 +911,7 @@ impl Session {
         Ok(())
     }
 
-    async fn handle_tagmsg(&mut self, message: &Message, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn handle_tagmsg(&mut self, message: &Message, write: &mut SessionWrite) -> Result<()> {
         let Some(target) = message.params.first() else {
             self.send_numeric(write, "461", &["TAGMSG"], "Not enough parameters")
                 .await?;
@@ -993,7 +991,7 @@ impl Session {
         message: &Message,
         emoji: &str,
         add: bool,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
     ) -> Result<()> {
         let Some(target_id) = message
             .tag("+draft/reply")
@@ -1032,7 +1030,7 @@ impl Session {
     async fn handle_chathistory(
         &mut self,
         message: &Message,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
     ) -> Result<()> {
         let Some(subcommand) = message
             .params
@@ -1217,7 +1215,7 @@ impl Session {
 
     async fn send_fail(
         &self,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
         code: &str,
         context: &str,
         description: &str,
@@ -1237,7 +1235,7 @@ impl Session {
         &mut self,
         channel: &ChannelRef,
         events: Vec<SignedEvent>,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
     ) -> Result<()> {
         self.batch_counter = self.batch_counter.wrapping_add(1);
         let batch_id = format!("ovvc{}", self.batch_counter);
@@ -1273,7 +1271,7 @@ impl Session {
         &mut self,
         channel: &ChannelRef,
         events: Vec<SignedEvent>,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
         respect_seen: bool,
         batch: Option<&str>,
     ) -> Result<()> {
@@ -1356,7 +1354,7 @@ impl Session {
         reply: Option<EventId>,
         timestamp: u64,
         batch: Option<&str>,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
     ) -> Result<()> {
         let nick = self.display_nick(channel.guild_id, author);
         self.send_privmsg(
@@ -1376,7 +1374,7 @@ impl Session {
         timestamp: u64,
         batch: Option<&str>,
         edit: Option<EventId>,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
     ) -> Result<()> {
         let mut message = Message::new("PRIVMSG");
         message.prefix = Some(format!("{nick}!u@{SERVER}"));
@@ -1404,7 +1402,7 @@ impl Session {
     async fn on_client_event(
         &mut self,
         event: ClientEvent,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
     ) -> Result<()> {
         let ClientEvent::Event { guild_id, event } = event else {
             return Ok(());
@@ -1519,7 +1517,7 @@ impl Session {
         target: EventId,
         emoji: &str,
         add: bool,
-        write: &mut OwnedWriteHalf,
+        write: &mut SessionWrite,
     ) -> Result<()> {
         if !self.caps.contains("message-tags") || !self.caps.contains("draft/react") {
             return Ok(());
@@ -1543,7 +1541,7 @@ impl Session {
         self.send_message(write, &message).await
     }
 
-    async fn handle_mode(&self, message: &Message, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn handle_mode(&self, message: &Message, write: &mut SessionWrite) -> Result<()> {
         let Some(target) = message.params.first() else {
             self.send_numeric(write, "461", &["MODE"], "Not enough parameters")
                 .await?;
@@ -1558,7 +1556,7 @@ impl Session {
         Ok(())
     }
 
-    async fn handle_topic(&self, message: &Message, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn handle_topic(&self, message: &Message, write: &mut SessionWrite) -> Result<()> {
         let Some(target) = message.params.first() else {
             self.send_numeric(write, "461", &["TOPIC"], "Not enough parameters")
                 .await?;
@@ -1573,7 +1571,7 @@ impl Session {
             .await
     }
 
-    async fn handle_who(&mut self, message: &Message, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn handle_who(&mut self, message: &Message, write: &mut SessionWrite) -> Result<()> {
         let Some(target) = message.params.first() else {
             self.send_numeric(write, "315", &["*"], "End of /WHO list")
                 .await?;
@@ -1600,7 +1598,7 @@ impl Session {
             .await
     }
 
-    async fn handle_whois(&mut self, message: &Message, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn handle_whois(&mut self, message: &Message, write: &mut SessionWrite) -> Result<()> {
         let Some(nick) = message.params.first() else {
             self.send_numeric(write, "461", &["WHOIS"], "Not enough parameters")
                 .await?;
@@ -1639,7 +1637,7 @@ impl Session {
             .await
     }
 
-    async fn handle_list(&self, write: &mut OwnedWriteHalf) -> Result<()> {
+    async fn handle_list(&self, write: &mut SessionWrite) -> Result<()> {
         self.send_numeric(write, "321", &["Channel", "Users  Name"], "Channel list")
             .await?;
         for channel in &self.gateway.channels {

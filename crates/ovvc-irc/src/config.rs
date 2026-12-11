@@ -3,8 +3,7 @@
 //! Defaults are deliberately loopback-only and unauthenticated, because a
 //! loopback listener is already protected by the kernel's peer credentials and
 //! the daemon identity. Any non-loopback bind must carry a TLS certificate and
-//! a token file; this build refuses it outright because it does not implement a
-//! TLS listener (see the design note).
+//! a token file; the listener refuses it without both.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -116,13 +115,14 @@ impl Config {
                     self.bind
                 );
             }
-            // Being explicit is better than silently serving cleartext on a
-            // public interface. The crate has no TLS listener yet.
+        }
+
+        // A TLS listener without SASL would authenticate nobody while exposing
+        // the gateway beyond the kernel's loopback peer check.
+        if self.tls_cert.is_some() && self.token_file.is_none() {
             bail!(
-                "the TLS listener is not implemented in this build; bind {} is refused. \
-                 Use a loopback bind, or terminate TLS in a separate proxy once the \
-                 listener exists",
-                self.bind
+                "tls_cert and tls_key require a token_file; refusing to offer a TLS listener \
+                 without SASL PLAIN"
             );
         }
         Ok(())
