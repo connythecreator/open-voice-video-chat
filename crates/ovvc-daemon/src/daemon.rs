@@ -5043,6 +5043,14 @@ impl Daemon {
                 self.mark_session_offline(guild_id);
                 Ok(Reply::Unit)
             }
+            Op::AdoptRoster { guild_id } => {
+                // The store enforces founder-only and idempotency, so its
+                // error is the useful one: "only the founder ... may adopt" or
+                // "commune ... not found". Mapping it through `to_ipc` keeps
+                // both the text and the taxonomy class.
+                let event = self.client.adopt_roster(guild_id).map_err(to_ipc)?;
+                Ok(Reply::OptionalEvent(event))
+            }
             Op::History {
                 guild_id,
                 channel_id,
@@ -6948,6 +6956,7 @@ fn classify_client_message(message: &str) -> ErrorClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ovvc_core::Storage;
     use tokio::sync::watch;
 
     #[test]
@@ -8494,5 +8503,207 @@ mod tests {
             VoiceProfile::Standard,
         );
         assert_eq!(allowed, ProfileSet::NONE);
+    }
+
+    fn signed_content(
+        identity: &ovvc_core::Identity,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        seq: u64,
+        lamport: u64,
+        prev: Option<ovvc_core::EventId>,
+        body: &str,
+    ) -> ovvc_core::SignedEvent {
+        identity
+            .sign_body(ovvc_core::EventBody {
+                version: ovvc_core::EVENT_VERSION,
+                guild_id,
+                channel_id: Some(channel_id),
+                author: identity.author_id(),
+                seq,
+                lamport,
+                timestamp: ovvc_core::now_unix(),
+                prev,
+                kind: EventKind::Message {
+                    body: body.to_string(),
+                },
+            })
+            .expect("sign content event")
+    }
+
+    fn membership_feature(daemon: &Daemon) -> String {
+        daemon
+            .capabilities()
+            .features
+            .into_iter()
+            .find(|feature| feature.starts_with("membership-auth: "))
+            .expect("the capability report names the membership model")
+    }
+
+    #[tokio::test]
+    async fn adopt_roster_writes_a_marker_and_is_idempotent() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+
+        let Reply::GuildCreated(guild) = daemon
+            .dispatch(Op::CreateGuild {
+                name: "legacy".to_string(),
+            })
+            .await
+            .expect("create guild")
+        else {
+            panic!("expected a created guild");
+        };
+        assert_eq!(membership_feature(&daemon), "membership-auth: legacy");
+
+        let Reply::OptionalEvent(Some(marker)) = daemon
+            .dispatch(Op::AdoptRoster { guild_id: guild.id })
+            .await
+            .expect("adopt roster")
+        else {
+            panic!("the first adoption must write a marker");
+        };
+        assert_eq!(marker.body.author, daemon.client.author_id());
+
+        {
+            let storage = daemon.client.storage();
+            let store = storage.lock().expect("store lock");
+            let adoption = store
+                .roster_adoption(guild.id)
+                .expect("read adoption")
+                .expect("the marker is recorded");
+            assert_eq!(adoption.event_id, marker.id().expect("marker id"));
+        }
+        assert_eq!(membership_feature(&daemon), "membership-auth: roster-v3");
+
+        // The same call against the same roster appends nothing.
+        let Reply::OptionalEvent(None) = daemon
+            .dispatch(Op::AdoptRoster { guild_id: guild.id })
+            .await
+            .expect("adopt roster again")
+        else {
+            panic!("the second adoption must be idempotent");
+        };
+        assert_eq!(membership_feature(&daemon), "membership-auth: roster-v3");
+    }
+
+    #[tokio::test]
+    async fn adopt_roster_refuses_a_non_founder() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let alice = ovvc_core::Identity::from_seed([51u8; 32]);
+        let mut store = ovvc_client::Store::open(dir.path()).expect("store");
+        let created = store
+            .create_guild("founder-only", &alice)
+            .expect("create guild");
+
+        // Bob shares the same store but is not the founder.
+        let bob = ovvc_core::Identity::from_seed([52u8; 32]);
+        let client = Arc::new(
+            Client::with_storage(bob, ovvc_client::shared_storage(store))
+                .expect("in-process client"),
+        );
+        let (shutdown, _) = watch::channel(false);
+        let daemon = Daemon::new(
+            client,
+            Arc::new(ovvc_config::Config::default()),
+            dir.path().to_path_buf(),
+            Endpoint::Unix(dir.path().join("daemon.sock")),
+            shutdown,
+            None,
+        );
+
+        let error = daemon
+            .dispatch(Op::AdoptRoster {
+                guild_id: created.guild.id,
+            })
+            .await
+            .expect_err("a non-founder must be refused");
+        assert_eq!(error.kind, ovvc_ipc::ErrorKind::InvalidInput);
+        assert!(
+            error.message.contains("only the founder"),
+            "unexpected error: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains(&created.guild.id.to_string()),
+            "the error must name the commune: {}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn adoption_turns_legacy_acceptance_into_roster_enforcement() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let Reply::GuildCreated(guild) = daemon
+            .dispatch(Op::CreateGuild {
+                name: "admission".to_string(),
+            })
+            .await
+            .expect("create guild")
+        else {
+            panic!("expected a created guild");
+        };
+        let channel = daemon
+            .client
+            .default_channel(guild.id)
+            .expect("default channel");
+        let storage = daemon.client.storage();
+
+        // Legacy mode accepts a content event from a stranger.
+        let stranger = ovvc_core::Identity::from_seed([61u8; 32]);
+        let lamport = {
+            let store = storage.lock().expect("store lock");
+            store.guild_lamport(guild.id).expect("lamport") + 1
+        };
+        let accepted = signed_content(
+            &stranger,
+            guild.id,
+            channel.id,
+            0,
+            lamport,
+            None,
+            "legacy peer",
+        );
+        let first_id = accepted.id().expect("event id");
+        assert!(
+            storage
+                .lock()
+                .expect("store lock")
+                .import_event(accepted)
+                .expect("legacy mode accepts a non-member")
+        );
+
+        // Adopt through the daemon handler, then the same author is refused.
+        let Reply::OptionalEvent(Some(_)) = daemon
+            .dispatch(Op::AdoptRoster { guild_id: guild.id })
+            .await
+            .expect("adopt roster")
+        else {
+            panic!("adoption must write a marker");
+        };
+        let lamport = {
+            let store = storage.lock().expect("store lock");
+            store.guild_lamport(guild.id).expect("lamport") + 1
+        };
+        let blocked = signed_content(
+            &stranger,
+            guild.id,
+            channel.id,
+            1,
+            lamport,
+            Some(first_id),
+            "after adoption",
+        );
+        let error = storage
+            .lock()
+            .expect("store lock")
+            .import_event(blocked)
+            .expect_err("a non-member must be refused after adoption")
+            .to_string();
+        assert!(
+            error.contains("author not on the roster"),
+            "unexpected error: {error}"
+        );
     }
 }

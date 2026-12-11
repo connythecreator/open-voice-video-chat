@@ -472,6 +472,23 @@ impl Client {
         Ok(())
     }
 
+    /// Freeze the current roster as the admitted set for an existing guild.
+    ///
+    /// Only the founder may do this; the store refuses anyone else. The marker
+    /// is a signed event, so it is broadcast like any other write and peers
+    /// converge on the same admitted set. `Some` is the marker that was
+    /// appended, `None` means the roster was already adopted with the same
+    /// members.
+    pub fn adopt_roster(&self, guild_id: GuildId) -> Result<Option<SignedEvent>> {
+        let event = self
+            .store()
+            .adopt_roster(guild_id, &self.runtime.identity)?;
+        if let Some(event) = event.as_ref() {
+            self.publish(guild_id, event.clone());
+        }
+        Ok(event)
+    }
+
     // --- profiles ---------------------------------------------------------
 
     /// Publish this identity's profile in a guild and broadcast the event.

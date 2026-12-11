@@ -1581,6 +1581,52 @@ fn member_profiles_work_through_the_cli() {
 }
 
 #[test]
+fn guild_adopt_roster_freezes_the_roster_and_refuses_non_founders() {
+    let _guard = serial();
+    let mut pair = connect_pair("e2e-adopt-roster");
+
+    // Adoption freezes the roster as it is *now*, so make sure A has already
+    // learned about B before the founder runs it.
+    let b_short = pair.b.author_id()[..8].to_string();
+    wait_for_cli(&pair.a, &["guild", "show", &pair.guild], NET, &b_short);
+
+    let adopted = pair.a.ok(&["guild", "adopt-roster", &pair.guild]);
+    let marker = field(&adopted.stdout, "marker: ")
+        .unwrap_or_else(|| panic!("no marker line:\n{}", adopted.describe()))
+        .to_string();
+    assert_eq!(marker.len(), 64, "a marker is a full event id: {marker:?}");
+    assert!(
+        adopted.stdout.contains("admission is now enforced"),
+        "adoption must say admission is enforced:\n{}",
+        adopted.describe()
+    );
+
+    // Running it again against the same roster changes nothing.
+    let again = pair.a.ok(&["guild", "adopt-roster", &pair.guild]);
+    assert!(
+        again.stdout.contains("already adopted"),
+        "a second adoption must be idempotent:\n{}",
+        again.describe()
+    );
+
+    // B is a member but not the founder, so the store refuses it.
+    let refused = pair.b.run(&["guild", "adopt-roster", &pair.guild]);
+    assert!(
+        !refused.status.success(),
+        "a non-founder must not adopt the roster:\n{}",
+        refused.describe()
+    );
+    assert!(
+        refused.stderr.contains("only the founder"),
+        "unexpected error for a non-founder:\n{}",
+        refused.describe()
+    );
+
+    pair.a_chat.quit_and_wait();
+    pair.b_chat.quit_and_wait();
+}
+
+#[test]
 fn direct_messages_work_through_the_cli() {
     let _guard = serial();
     let mut pair = connect_pair("e2e-direct-messages");
