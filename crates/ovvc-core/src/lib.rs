@@ -47,7 +47,10 @@ pub use roles::{
     effective_permissions, everyone_role_id, highest_rank, roles_of,
 };
 pub use settings::{NotificationSettings, QuietHours};
-pub use storage::{CreatedGuild, EventPage, SharedStorage, Storage, SyncCursor, shared_storage};
+pub use storage::{
+    CreatedGuild, EventPage, IndexedDirectAnnouncement, SearchPage, SharedStorage, Storage,
+    SyncCursor, shared_storage,
+};
 pub use timeline::{Reaction, ReplyRef, TimelineEntry, timeline};
 
 /// Add an id to a preference list, or remove it, without duplicating it.

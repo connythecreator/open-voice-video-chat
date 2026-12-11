@@ -68,9 +68,9 @@ pub use ovvc_core::{
     MAX_ATTACHMENT_MIME_BYTES, MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_MESSAGE,
     MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
     MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, NotificationSettings,
-    QuietHours, Reaction, ReplyRef, SearchHit, SharedStorage, SignedEvent, Storage, SyncCursor,
-    TimelineEntry, direct_guild_id, has_mention_syntax, hash_bytes, human_size, parse_mentions,
-    shared_storage, timeline, toggle_id,
+    QuietHours, Reaction, ReplyRef, SearchHit, SearchPage, SharedStorage, SignedEvent, Storage,
+    SyncCursor, TimelineEntry, direct_guild_id, has_mention_syntax, hash_bytes, human_size,
+    parse_mentions, shared_storage, timeline, toggle_id,
 };
 pub use ovvc_core::{Diagnostic, ErrorClass};
 pub use ovvc_media::VoiceAudioStats;
@@ -802,50 +802,79 @@ impl Client {
 
     /// Every DM this identity can learn from a stored announcement.
     ///
-    /// Each guild log is walked in pages, which is the same traversal sync uses
-    /// and needs no in-memory state, so the result is identical right after a
-    /// restart. The event is accepted from either direction: the opener wrote
-    /// `peer` in the payload and reads it back, while the recipient recognises
-    /// itself in `peer` and takes the author as the other party. The id is
-    /// re-derived from the pair, so an announcement with a mismatched id is
-    /// discarded rather than trusted.
+    /// The store indexes `DirectMessageOpened` rows, so this reads that small
+    /// index instead of walking every event of every guild. A custom backend
+    /// that keeps no index returns `None` and falls back to the log scan, which
+    /// is the same traversal sync uses and needs no in-memory state, so the
+    /// result is identical right after a restart. The event is accepted from
+    /// either direction: the opener wrote `peer` in the payload and reads it
+    /// back, while the recipient recognises itself in `peer` and takes the
+    /// author as the other party. The id is re-derived from the pair, so an
+    /// announcement with a mismatched id is discarded rather than trusted.
     fn direct_announcements(&self) -> Result<Vec<DirectAnnouncement>> {
         let me = self.author_id();
         let mut found: HashMap<GuildId, DirectAnnouncement> = HashMap::new();
-        for guild in self.list_guilds()? {
-            let mut cursor = None;
-            loop {
-                let page = self.events_since(guild.id, cursor, MAX_PAGE)?;
-                for event in &page.events {
-                    let EventKind::DirectMessageOpened { peer, dm } = &event.body.kind else {
-                        continue;
-                    };
-                    let author = event.body.author;
-                    let (other, opener) = if *peer == me && author != me {
-                        (author, author)
-                    } else if author == me && *peer != me {
-                        (*peer, me)
+        let indexed = self.store().indexed_direct_announcements()?;
+        match indexed {
+            Some(rows) => {
+                for row in rows {
+                    let (other, opener) = if row.peer == me && row.author != me {
+                        (row.author, row.author)
+                    } else if row.author == me && row.peer != me {
+                        (row.peer, me)
                     } else {
                         continue;
                     };
-                    if direct_guild_id(&me, &other) != *dm {
+                    if direct_guild_id(&me, &other) != row.dm {
                         continue;
                     }
-                    found.entry(*dm).or_insert(DirectAnnouncement {
-                        dm: *dm,
+                    found.entry(row.dm).or_insert(DirectAnnouncement {
+                        dm: row.dm,
                         peer: other,
                         opener,
-                        context: guild.id,
-                        announced_at: event.body.timestamp,
+                        context: row.context,
+                        announced_at: row.timestamp,
                     });
                 }
-                let Some(last) = page.events.last() else {
-                    break;
-                };
-                if !page.more {
-                    break;
+            }
+            None => {
+                for guild in self.list_guilds()? {
+                    let mut cursor = None;
+                    loop {
+                        let page = self.events_since(guild.id, cursor, MAX_PAGE)?;
+                        for event in &page.events {
+                            let EventKind::DirectMessageOpened { peer, dm } = &event.body.kind
+                            else {
+                                continue;
+                            };
+                            let author = event.body.author;
+                            let (other, opener) = if *peer == me && author != me {
+                                (author, author)
+                            } else if author == me && *peer != me {
+                                (*peer, me)
+                            } else {
+                                continue;
+                            };
+                            if direct_guild_id(&me, &other) != *dm {
+                                continue;
+                            }
+                            found.entry(*dm).or_insert(DirectAnnouncement {
+                                dm: *dm,
+                                peer: other,
+                                opener,
+                                context: guild.id,
+                                announced_at: event.body.timestamp,
+                            });
+                        }
+                        let Some(last) = page.events.last() else {
+                            break;
+                        };
+                        if !page.more {
+                            break;
+                        }
+                        cursor = Some(SyncCursor::after(last)?);
+                    }
                 }
-                cursor = Some(SyncCursor::after(last)?);
             }
         }
         Ok(found.into_values().collect())

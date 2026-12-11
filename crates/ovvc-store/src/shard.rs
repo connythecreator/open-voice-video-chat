@@ -115,6 +115,40 @@ pub(crate) const ROLE_HISTORY: TableDefinition<&[u8], &[u8]> = TableDefinition::
 pub(crate) const BANS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("bans");
 /// Timeout rows, keyed by guild and author.
 pub(crate) const TIMEOUTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("timeouts");
+/// The latest profile event per author, keyed by guild and author. It is a
+/// derived row: a lost shard rebuilds it from the log, and it lets
+/// `member_profile` answer without folding the guild.
+pub(crate) const PROFILES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("profiles");
+/// Per-author derived activity, keyed by guild and author: last event
+/// timestamp and the count of the author's messages that are not deleted by
+/// that author. Both are log-derived, so they are rebuilt on replay.
+pub(crate) const AUTHOR_ACTIVITY: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("author_activity");
+/// The author of every message event, keyed by guild and event id. A delete
+/// needs it to decide whether the deleter is the message's author, whether
+/// the message arrived before or after the delete.
+pub(crate) const MESSAGE_AUTHOR: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("message_author");
+/// The latest edit per `(target, author)`, keyed by guild, target event and
+/// editing author. Search folds a message from this row instead of assuming an
+/// edit arrives after the message it names.
+pub(crate) const MESSAGE_EDITS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("message_edits");
+/// Message deletions, keyed by guild, target event and deleting author. The
+/// row is written even when the target has not arrived yet, so a later message
+/// is counted as deleted regardless of arrival order.
+pub(crate) const MESSAGE_DELETED: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("message_deleted");
+/// `DirectMessageOpened` announcements, keyed by guild, Lamport and event id.
+/// This is what lets a DM list read announcements without walking every event
+/// of every guild.
+pub(crate) const DM_ANNOUNCEMENTS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("dm_announcements");
+/// Marker that the derived per-event tables above have been backfilled for a
+/// guild. A shard written before they existed has no marker, so the first open
+/// after an upgrade scans its log once to fill them.
+pub(crate) const DERIVED_INDEX: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("derived_index");
 
 /// A location in one guild's segment log, paired with the guild that owns it.
 ///
@@ -238,6 +272,9 @@ impl ShardRouter {
             || !table_exists(&db, EVENTS_BY_GUILD)?
             || !table_exists(&db, ROSTER_MARKER)?
             || !table_exists(&db, ROLES)?
+            || !table_exists(&db, PROFILES)?
+            || !table_exists(&db, MESSAGE_EDITS)?
+            || !table_exists(&db, DM_ANNOUNCEMENTS)?
         {
             initialize_guild(&db)?;
         }
@@ -453,6 +490,13 @@ fn initialize_guild(db: &Database) -> Result<()> {
     txn.open_table(ROLE_HISTORY)?;
     txn.open_table(BANS)?;
     txn.open_table(TIMEOUTS)?;
+    txn.open_table(PROFILES)?;
+    txn.open_table(AUTHOR_ACTIVITY)?;
+    txn.open_table(MESSAGE_AUTHOR)?;
+    txn.open_table(MESSAGE_EDITS)?;
+    txn.open_table(MESSAGE_DELETED)?;
+    txn.open_table(DM_ANNOUNCEMENTS)?;
+    txn.open_table(DERIVED_INDEX)?;
     txn.commit()?;
     Ok(())
 }

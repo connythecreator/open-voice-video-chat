@@ -22,8 +22,8 @@ use ovvc_core::model::{
     ChannelMeta, ChannelView, EVENT_VERSION, EventBody, EventId, EventKind, GuildClock, GuildId,
     GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
     MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, PrevConflict,
-    ROSTER_ADOPTED_KIND_TAG, RoleId, RosterAdoption, SignedEvent, direct_guild_id, now_unix,
-    supported_event_version,
+    ROSTER_ADOPTED_KIND_TAG, RoleId, RosterAdoption, SearchHit, SignedEvent, direct_guild_id,
+    now_unix, supported_event_version,
 };
 use ovvc_core::roles::{
     AuthorizeFacts, DEFAULT_EVERYONE, MAX_REASON_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_POSITION,
@@ -31,7 +31,9 @@ use ovvc_core::roles::{
     authorize, effective_permissions, everyone_role_id, highest_rank, roles_of,
 };
 use ovvc_core::timeline::{TimelineEntry, timeline};
-use ovvc_core::{CreatedGuild, EventPage, Storage, SyncCursor};
+use ovvc_core::{
+    CreatedGuild, EventPage, IndexedDirectAnnouncement, SearchPage, Storage, SyncCursor,
+};
 
 use crate::error::Result;
 use crate::fsutil::create_dir_private;
@@ -40,9 +42,10 @@ use crate::log::{
     scan_guild_from, scan_resume_matches,
 };
 use crate::shard::{
-    AUTHOR_CONFLICT, AUTHOR_STATE, BANS, BLOBS, CATEGORIES, CHANNEL_LAYOUT, CHANNELS,
-    EVENTS_BY_CHANNEL, EVENTS_BY_GUILD, EVENTS_BY_ID, EventRef, GUILD_CLOCK, GUILDS,
-    MEMBER_HISTORY, MEMBERS, META_SOURCE, READ_STATE, RECOVERY_STATE, ROLE_ASSIGN, ROLE_HISTORY,
+    AUTHOR_ACTIVITY, AUTHOR_CONFLICT, AUTHOR_STATE, BANS, BLOBS, CATEGORIES, CHANNEL_LAYOUT,
+    CHANNELS, DERIVED_INDEX, DM_ANNOUNCEMENTS, EVENTS_BY_CHANNEL, EVENTS_BY_GUILD, EVENTS_BY_ID,
+    EventRef, GUILD_CLOCK, GUILDS, MEMBER_HISTORY, MEMBERS, MESSAGE_AUTHOR, MESSAGE_DELETED,
+    MESSAGE_EDITS, META_SOURCE, PROFILES, READ_STATE, RECOVERY_STATE, ROLE_ASSIGN, ROLE_HISTORY,
     ROLE_OVERRIDE, ROLES, ROSTER_ADOPTION, ROSTER_MARKER, ShardRouter, TIMEOUTS,
 };
 
@@ -364,6 +367,54 @@ const IMPORT_BATCH_EVENTS: usize = 500;
 /// could hold half a gigabyte. 4 MiB is a handful of maximum-size events or
 /// thousands of ordinary ones, and keeps the log write burst one fsync.
 const IMPORT_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// How many event rows one search scan may inspect before it stops.
+///
+/// Search runs under the caller's store mutex, so an unbounded walk of a huge
+/// guild would block every other operation for its whole duration. The bound
+/// is generous for ordinary guilds (the newest 20,000 events) and finite for a
+/// pathological one; when it is hit, `SearchPage::more` is true so the caller
+/// knows the answer is partial instead of silently wrong. A query with no
+/// matches cannot run longer than this.
+const SEARCH_SCAN_EVENTS: usize = 20_000;
+
+/// The latest edit of one message by one author, as the derived index stores
+/// it. Search reads this row instead of collecting edit events during a walk.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct EditRecord {
+    lamport: u64,
+    event_id: EventId,
+    body: String,
+}
+
+/// The latest profile event for one author, as the derived index stores it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ProfileRecord {
+    lamport: u64,
+    event_id: EventId,
+    about: String,
+    pronouns: String,
+    links: Vec<String>,
+    avatar: Option<AttachmentId>,
+    updated_at: u64,
+}
+
+/// Derived per-author activity: the fold `member_profile` used to compute by
+/// walking the whole guild.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+struct AuthorActivity {
+    last_activity: u64,
+    message_count: u64,
+}
+
+/// One `DirectMessageOpened` row in a guild's derived announcement index.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DmAnnouncement {
+    dm: GuildId,
+    author: AuthorId,
+    peer: AuthorId,
+    timestamp: u64,
+}
 
 /// One page of imported events waiting for its single log sync and commit pair.
 ///
@@ -3144,80 +3195,46 @@ impl Store {
         self.append_new_event(guild_id, None, kind, identity)
     }
 
-    /// Resolve the latest profile and derive activity by folding the guild log.
+    /// Resolve the latest profile and derived activity from the small
+    /// per-author indexes.
     ///
-    /// There is deliberately no profile table: the latest `(lamport, event_id)`
-    /// profile is a pure function of the event log, and the same fold supplies
-    /// the message count and last activity. The whole guild is walked, so this
-    /// is O(log) in the guild's event count and allocates only what the fold
-    /// needs; calling it once per opened profile page is fine.
+    /// The rows are maintained on apply and rebuilt from the log on replay or
+    /// on the one-time backfill, so this reads two rows instead of folding the
+    /// guild. The old fold is still the definition: the latest
+    /// `(lamport, event_id)` profile wins, `last_activity` is the newest event
+    /// timestamp, and `message_count` counts the author's messages that the
+    /// author has not deleted.
     fn member_profile_inner(&self, guild_id: GuildId, author: AuthorId) -> Result<MemberProfile> {
         let member = self
             .get_member_inner(guild_id, author)?
             .ok_or_else(|| CoreError::NotFound(format!("member {author} in commune {guild_id}")))?;
-        let events = self.all_guild_events_inner(guild_id)?;
-
-        let mut latest: Option<(u64, EventId, &SignedEvent)> = None;
-        let mut last_activity = 0u64;
-        for event in &events {
-            if event.body.author != author {
-                continue;
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let profile = {
+            let table = txn.open_table(PROFILES)?;
+            match table.get(member_key(guild_id, author).as_slice())? {
+                Some(value) => Some(postcard::from_bytes::<ProfileRecord>(value.value())?),
+                None => None,
             }
-            last_activity = last_activity.max(event.body.timestamp);
-            if matches!(
-                event.body.kind,
-                EventKind::MemberProfileUpdated { .. } | EventKind::MemberProfileUpdatedV2 { .. }
-            ) {
-                let event_id = event.id()?;
-                let candidate = (event.body.lamport, event_id);
-                let better = latest
-                    .as_ref()
-                    .is_none_or(|(lamport, current, _)| candidate > (*lamport, *current));
-                if better {
-                    latest = Some((candidate.0, candidate.1, event));
-                }
+        };
+        let activity = {
+            let table = txn.open_table(AUTHOR_ACTIVITY)?;
+            match table.get(member_key(guild_id, author).as_slice())? {
+                Some(value) => postcard::from_bytes::<AuthorActivity>(value.value())?,
+                None => AuthorActivity::default(),
             }
-        }
-
-        let (about, pronouns, links, avatar, updated_at) = match latest {
-            Some((_, _, event)) => match &event.body.kind {
-                EventKind::MemberProfileUpdated {
-                    about,
-                    pronouns,
-                    links,
-                } => (
-                    about.clone(),
-                    pronouns.clone(),
-                    links.clone(),
-                    None,
-                    event.body.timestamp,
-                ),
-                EventKind::MemberProfileUpdatedV2 {
-                    about,
-                    pronouns,
-                    links,
-                    avatar,
-                } => (
-                    about.clone(),
-                    pronouns.clone(),
-                    links.clone(),
-                    Some(*avatar),
-                    event.body.timestamp,
-                ),
-                _ => (String::new(), String::new(), Vec::new(), None, 0),
-            },
-            None => (String::new(), String::new(), Vec::new(), None, 0),
         };
 
-        let message_count = timeline(&events)?
-            .into_iter()
-            .filter(|entry| {
-                matches!(
-                    entry,
-                    TimelineEntry::Message { event, .. } if event.body.author == author
-                )
-            })
-            .count() as u64;
+        let (about, pronouns, links, avatar, updated_at) = match profile {
+            Some(profile) => (
+                profile.about,
+                profile.pronouns,
+                profile.links,
+                profile.avatar,
+                profile.updated_at,
+            ),
+            None => (String::new(), String::new(), Vec::new(), None, 0),
+        };
 
         Ok(MemberProfile {
             guild_id,
@@ -3229,9 +3246,129 @@ impl Store {
             avatar,
             joined_at: member.joined_at,
             updated_at,
-            message_count,
-            last_activity,
+            message_count: activity.message_count,
+            last_activity: activity.last_activity,
         })
+    }
+
+    /// Bounded, newest-first search over the guild's event index.
+    ///
+    /// The walk reads `EVENTS_BY_GUILD` backwards and stops at `limit` folded
+    /// hits. Each message's effective body is read from the `MESSAGE_EDITS`
+    /// row for `(message, author)` and its deletion from `MESSAGE_DELETED`, so
+    /// the walk makes no assumption about the order modifications arrived in.
+    ///
+    /// Records are decoded with `read_event`, which checks the framing and the
+    /// record checksum but does not re-run Ed25519. The log is verified on
+    /// open, import and append, and a tampered disk is caught by that
+    /// verification, so a read path must not pay a signature check per event on
+    /// every query. This is the same assumption `events_after` makes internally;
+    /// it skips the explicit `verify()` only here because search can visit tens
+    /// of thousands of records per call.
+    ///
+    /// `more` is true when the scan bound (or the caller's limit) ended the
+    /// walk with older rows still present.
+    fn search_inner(&self, guild_id: GuildId, query: &str, limit: usize) -> Result<SearchPage> {
+        let query = query.trim();
+        if query.is_empty() || limit == 0 {
+            return Ok(SearchPage {
+                hits: Vec::new(),
+                more: false,
+            });
+        }
+        let needle = query.to_lowercase();
+
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(EVENTS_BY_GUILD)?;
+        let edits = txn.open_table(MESSAGE_EDITS)?;
+        let deletions = txn.open_table(MESSAGE_DELETED)?;
+        let prefix = guild_id.as_bytes();
+        let mut end = prefix.to_vec();
+        end.extend_from_slice(&[0xff; 40]);
+        let mut rows = table
+            .range::<&[u8]>(prefix.as_slice()..end.as_slice())?
+            .rev();
+
+        let mut hits = Vec::new();
+        let mut scanned = 0usize;
+        let mut more = false;
+
+        while let Some(item) = rows.next() {
+            let (key_guard, value_guard) = item?;
+            if !key_guard.value().starts_with(prefix) {
+                break;
+            }
+            if key_guard.value().len() != 72 {
+                continue;
+            }
+            let location = EventLocation::from_bytes(value_guard.value())?;
+            drop(value_guard);
+            drop(key_guard);
+            if scanned >= SEARCH_SCAN_EVENTS {
+                more = true;
+                break;
+            }
+            scanned += 1;
+
+            let event = read_event(&self.guild_dir(guild_id), location)?;
+            let kind = &event.body.kind;
+            if kind.is_message() {
+                let event_id = event.id()?;
+                let author = event.body.author;
+                let key = message_id_author_key(guild_id, event_id, author);
+                let deleted = deletions.get(key.as_slice())?.is_some();
+                if deleted {
+                    if hits.len() == limit {
+                        more = rows.next().is_some();
+                        break;
+                    }
+                    continue;
+                }
+                let body = match edits.get(key.as_slice())? {
+                    Some(value) => postcard::from_bytes::<EditRecord>(value.value())?.body,
+                    None => kind
+                        .message_body()
+                        .expect("is_message implies a body")
+                        .to_string(),
+                };
+                if body.to_lowercase().contains(&needle) {
+                    hits.push(SearchHit { event, body });
+                }
+            }
+
+            if hits.len() == limit {
+                more = rows.next().is_some();
+                break;
+            }
+        }
+        Ok(SearchPage { hits, more })
+    }
+
+    /// Every index announcement, grouped the way `list_guilds` orders guilds.
+    fn dm_announcements_inner(&self) -> Result<Vec<IndexedDirectAnnouncement>> {
+        let mut announcements = Vec::new();
+        for guild in self.list_guilds_inner()? {
+            let db = self.guild_db(guild.id)?;
+            let txn = db.begin_read()?;
+            let table = txn.open_table(DM_ANNOUNCEMENTS)?;
+            let prefix = guild.id.as_bytes();
+            for item in table.iter()? {
+                let (key, value) = item?;
+                if !key.value().starts_with(prefix) {
+                    continue;
+                }
+                let row = postcard::from_bytes::<DmAnnouncement>(value.value())?;
+                announcements.push(IndexedDirectAnnouncement {
+                    context: guild.id,
+                    dm: row.dm,
+                    author: row.author,
+                    peer: row.peer,
+                    timestamp: row.timestamp,
+                });
+            }
+        }
+        Ok(announcements)
     }
 
     fn announce_direct_message_inner(
@@ -3257,24 +3394,6 @@ impl Store {
             EventKind::DirectMessageOpened { peer, dm },
             identity,
         )
-    }
-
-    /// Every event in a guild in `(lamport, event_id)` order.
-    fn all_guild_events_inner(&self, guild_id: GuildId) -> Result<Vec<SignedEvent>> {
-        let mut events = Vec::new();
-        let mut cursor = SyncCursor::start();
-        loop {
-            let page = self.events_after_inner(guild_id, cursor, 500, 8 * 1024 * 1024)?;
-            if page.events.is_empty() {
-                break;
-            }
-            cursor = SyncCursor::after(page.events.last().expect("non-empty page"))?;
-            events.extend(page.events);
-            if !page.more {
-                break;
-            }
-        }
-        Ok(events)
     }
 
     fn leave_guild_inner(
@@ -3916,6 +4035,13 @@ impl Store {
             }
         }
 
+        // Fill the derived per-author/profile/DM rows for a shard written
+        // before they existed. A guild whose log was replayed above already
+        // carries its marker, so this only pays one scan per upgraded shard.
+        for (guild_id, path) in &guilds {
+            self.backfill_derived_indexes(*guild_id, path)?;
+        }
+
         // Classify pre-existing guilds only after stale index rows are gone:
         // the scan reads through `events_after`, and a location pointing at a
         // repaired-away tail would fail with UnexpectedEof.
@@ -4035,10 +4161,80 @@ impl Store {
         })?;
         flush_recovery_batch(&db, self.shards.meta(), guild_id, &mut pending)?;
         write_recovery_cursor(self.shards.meta(), guild_id, &position)?;
+        // A whole-log replay built the derived rows from every event, so the
+        // one-time backfill has nothing to do for this guild.
+        if !incremental {
+            write_derived_marker(&db, guild_id)?;
+        }
         // A repaired tail means an index row may point at the record that was
         // just cut. Report the guild as rescanned so the caller prunes it; a
         // clean resume is the only case that does not need the pass.
         Ok(!incremental || truncated)
+    }
+
+    /// Fill the derived profile/activity/message/DM rows for a guild whose log
+    /// was indexed before those tables existed.
+    ///
+    /// The scan is one pass over the log, without signature checks: recovery
+    /// already verified every record on the open that indexed it, and the
+    /// shard's marker is only written after the whole pass succeeds. A crash
+    /// mid-pass leaves the marker absent, so the next open clears the partial
+    /// rows and starts over instead of double counting messages.
+    fn backfill_derived_indexes(&self, guild_id: GuildId, path: &Path) -> Result<()> {
+        {
+            let db = self.guild_db(guild_id)?;
+            let txn = db.begin_read()?;
+            if txn
+                .open_table(DERIVED_INDEX)?
+                .get(guild_id.as_bytes().as_slice())?
+                .is_some()
+            {
+                return Ok(());
+            }
+        }
+
+        let db = self.guild_db(guild_id)?;
+        {
+            let txn = db.begin_write()?;
+            let prefix = guild_id.as_bytes();
+            for definition in [
+                PROFILES,
+                AUTHOR_ACTIVITY,
+                MESSAGE_AUTHOR,
+                MESSAGE_EDITS,
+                MESSAGE_DELETED,
+                DM_ANNOUNCEMENTS,
+            ] {
+                let mut table = txn.open_table(definition)?;
+                table.retain(|key, _| !key.starts_with(prefix))?;
+            }
+            txn.commit()?;
+        }
+
+        let mut txn = Some(db.begin_write()?);
+        let mut indexed = 0usize;
+        scan_guild_from(path, false, None, |_, event| {
+            update_derived_indexes(
+                txn.as_ref().expect("transaction open"),
+                &event.body,
+                event.id()?,
+            )?;
+            indexed += 1;
+            if indexed >= RECOVERY_BATCH_EVENTS {
+                let finished = txn.take().expect("transaction open");
+                finished.commit()?;
+                txn = Some(db.begin_write()?);
+                indexed = 0;
+            }
+            Ok(())
+        })?;
+        let finished = txn.take().expect("transaction open");
+        {
+            let mut table = finished.open_table(DERIVED_INDEX)?;
+            table.insert(guild_id.as_bytes().as_slice(), DERIVED_INDEX_VERSION)?;
+        }
+        finished.commit()?;
+        Ok(())
     }
 
     /// Whether a guild's shard already has the event-index row for one event.
@@ -4178,6 +4374,20 @@ fn read_recovery_cursor(db: &Database, guild_id: GuildId) -> Result<Option<ScanP
 fn write_recovery_cursor(db: &Database, guild_id: GuildId, position: &ScanPosition) -> Result<()> {
     let txn = db.begin_write()?;
     write_recovery_cursor_in(&txn, guild_id, position)?;
+    txn.commit()?;
+    Ok(())
+}
+
+/// Value stored in `DERIVED_INDEX` once a guild's derived rows are complete.
+const DERIVED_INDEX_VERSION: &[u8] = b"derived-v1";
+
+/// Record that `guild_id`'s derived rows were rebuilt from its whole log.
+fn write_derived_marker(db: &Database, guild_id: GuildId) -> Result<()> {
+    let txn = db.begin_write()?;
+    {
+        let mut table = txn.open_table(DERIVED_INDEX)?;
+        table.insert(guild_id.as_bytes().as_slice(), DERIVED_INDEX_VERSION)?;
+    }
     txn.commit()?;
     Ok(())
 }
@@ -5201,7 +5411,185 @@ fn insert_guild_event_indexes(
         }
     }
 
+    update_derived_indexes(txn, body, event_id)?;
     Ok(())
+}
+
+/// Maintain the small derived indexes `member_profile` and the DM list read.
+///
+/// Every row here is a pure function of the event log, so recovery replay
+/// rebuilds it from scratch after a lost shard, and the one-time backfill does
+/// the same for a shard written before these tables existed. Keeping them in
+/// the same write transaction as the event index is what makes that true.
+fn update_derived_indexes(
+    txn: &WriteTransaction,
+    body: &EventBody,
+    event_id: EventId,
+) -> Result<()> {
+    let guild_id = body.guild_id;
+    let activity_key = member_key(guild_id, body.author);
+    let mut activity = {
+        let table = txn.open_table(AUTHOR_ACTIVITY)?;
+        match table.get(activity_key.as_slice())? {
+            Some(value) => postcard::from_bytes(value.value())?,
+            None => AuthorActivity::default(),
+        }
+    };
+    activity.last_activity = activity.last_activity.max(body.timestamp);
+
+    match &body.kind {
+        EventKind::Message { .. } | EventKind::MessageV2 { .. } | EventKind::MessageV3 { .. } => {
+            {
+                let mut table = txn.open_table(MESSAGE_AUTHOR)?;
+                table.insert(
+                    message_id_key(guild_id, event_id).as_slice(),
+                    body.author.as_bytes().as_slice(),
+                )?;
+            }
+            // A delete that arrived before its target left this tombstone. It
+            // only counts when the deleter is the message's author, which is
+            // the same rule `timeline` applies.
+            let deleted = {
+                let table = txn.open_table(MESSAGE_DELETED)?;
+                table
+                    .get(message_id_author_key(guild_id, event_id, body.author).as_slice())?
+                    .is_some()
+            };
+            if !deleted {
+                activity.message_count = activity.message_count.saturating_add(1);
+            }
+        }
+        EventKind::MessageEdited { target, body: text } => {
+            let key = message_id_author_key(guild_id, *target, body.author);
+            let current = {
+                let table = txn.open_table(MESSAGE_EDITS)?;
+                match table.get(key.as_slice())? {
+                    Some(value) => Some(postcard::from_bytes::<EditRecord>(value.value())?),
+                    None => None,
+                }
+            };
+            if current.as_ref().is_none_or(|current| {
+                (body.lamport, event_id) > (current.lamport, current.event_id)
+            }) {
+                let record = EditRecord {
+                    lamport: body.lamport,
+                    event_id,
+                    body: text.clone(),
+                };
+                let value = postcard::to_allocvec(&record)?;
+                let mut table = txn.open_table(MESSAGE_EDITS)?;
+                table.insert(key.as_slice(), value.as_slice())?;
+            }
+        }
+        EventKind::MessageDeleted { target } => {
+            let target_author = {
+                let table = txn.open_table(MESSAGE_AUTHOR)?;
+                table
+                    .get(message_id_key(guild_id, *target).as_slice())?
+                    .map(|value| value.value().to_vec())
+            };
+            if target_author.as_deref() == Some(body.author.as_bytes().as_slice()) {
+                activity.message_count = activity.message_count.saturating_sub(1);
+            }
+            let mut table = txn.open_table(MESSAGE_DELETED)?;
+            table.insert(
+                message_id_author_key(guild_id, *target, body.author).as_slice(),
+                [1u8].as_slice(),
+            )?;
+        }
+        EventKind::MemberProfileUpdated {
+            about,
+            pronouns,
+            links,
+        } => {
+            upsert_profile(txn, body, event_id, about, pronouns, links, None)?;
+        }
+        EventKind::MemberProfileUpdatedV2 {
+            about,
+            pronouns,
+            links,
+            avatar,
+        } => {
+            upsert_profile(txn, body, event_id, about, pronouns, links, Some(*avatar))?;
+        }
+        EventKind::DirectMessageOpened { peer, dm } => {
+            let row = DmAnnouncement {
+                dm: *dm,
+                author: body.author,
+                peer: *peer,
+                timestamp: body.timestamp,
+            };
+            let value = postcard::to_allocvec(&row)?;
+            let mut table = txn.open_table(DM_ANNOUNCEMENTS)?;
+            table.insert(
+                dm_announcement_key(guild_id, body.lamport, event_id).as_slice(),
+                value.as_slice(),
+            )?;
+        }
+        _ => {}
+    }
+
+    let mut table = txn.open_table(AUTHOR_ACTIVITY)?;
+    let value = postcard::to_allocvec(&activity)?;
+    table.insert(activity_key.as_slice(), value.as_slice())?;
+    Ok(())
+}
+
+/// Store a profile event when it is newer than the row already held.
+fn upsert_profile(
+    txn: &WriteTransaction,
+    body: &EventBody,
+    event_id: EventId,
+    about: &str,
+    pronouns: &str,
+    links: &[String],
+    avatar: Option<AttachmentId>,
+) -> Result<()> {
+    let key = member_key(body.guild_id, body.author);
+    let current = {
+        let table = txn.open_table(PROFILES)?;
+        match table.get(key.as_slice())? {
+            Some(value) => Some(postcard::from_bytes::<ProfileRecord>(value.value())?),
+            None => None,
+        }
+    };
+    if let Some(current) = current
+        && (current.lamport, current.event_id) >= (body.lamport, event_id)
+    {
+        return Ok(());
+    }
+    let record = ProfileRecord {
+        lamport: body.lamport,
+        event_id,
+        about: about.to_string(),
+        pronouns: pronouns.to_string(),
+        links: links.to_vec(),
+        avatar,
+        updated_at: body.timestamp,
+    };
+    let value = postcard::to_allocvec(&record)?;
+    let mut table = txn.open_table(PROFILES)?;
+    table.insert(key.as_slice(), value.as_slice())?;
+    Ok(())
+}
+
+fn message_id_key(guild_id: GuildId, event_id: EventId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(64);
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(event_id.as_bytes());
+    key
+}
+
+fn message_id_author_key(guild_id: GuildId, target: EventId, author: AuthorId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(96);
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(target.as_bytes());
+    key.extend_from_slice(author.as_bytes());
+    key
+}
+
+fn dm_announcement_key(guild_id: GuildId, lamport: u64, event_id: EventId) -> Vec<u8> {
+    guild_event_key(guild_id, lamport, event_id)
 }
 
 fn guild_dir(root: &Path, guild_id: GuildId) -> PathBuf {
@@ -5600,6 +5988,11 @@ impl Storage for Store {
         core_result(self.has_event_inner(event_id))
     }
 
+    fn search_page(&self, guild_id: GuildId, query: &str, limit: usize) -> CoreResult<SearchPage> {
+        self.flush_import_batch()?;
+        core_result(self.search_inner(guild_id, query, limit))
+    }
+
     fn events_after(
         &self,
         guild_id: GuildId,
@@ -5744,6 +6137,11 @@ impl Storage for Store {
     fn member_profile(&self, guild_id: GuildId, author: AuthorId) -> CoreResult<MemberProfile> {
         self.flush_import_batch()?;
         core_result(self.member_profile_inner(guild_id, author))
+    }
+
+    fn indexed_direct_announcements(&self) -> CoreResult<Option<Vec<IndexedDirectAnnouncement>>> {
+        self.flush_import_batch()?;
+        core_result(self.dm_announcements_inner().map(Some))
     }
 
     fn announce_direct_message(

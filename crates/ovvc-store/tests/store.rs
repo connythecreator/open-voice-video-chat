@@ -4,9 +4,11 @@ use std::io::Write;
 
 use ovvc_core::error::CoreError;
 use ovvc_core::model::now_unix;
+use ovvc_core::timeline::{TimelineEntry, timeline};
 use ovvc_core::{
     AttachmentId, ChannelId, ChannelKind, EventBody, EventId, EventKind, GuildId, Identity,
-    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS, SignedEvent, Storage, SyncCursor, direct_guild_id,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS, SearchHit, SignedEvent, Storage, SyncCursor,
+    direct_guild_id,
 };
 use ovvc_store::{RECORD_CHECKSUM_FLAG, SEGMENT_MAGIC, Store};
 use tempfile::tempdir;
@@ -3184,4 +3186,270 @@ fn direct_guild_id_is_stable() {
         direct_guild_id(&alice, &bob).to_hex(),
         "b7dcbc6e7c704c0542a7ad26533eaa29fb707b6829ee98475b646f54179aac13"
     );
+}
+
+/// Sign the next link of one author's chain.
+#[allow(clippy::too_many_arguments)]
+fn chain_sign(
+    identity: &Identity,
+    guild: GuildId,
+    channel: Option<ChannelId>,
+    seq: &mut u64,
+    lamport: &mut u64,
+    prev: &mut Option<EventId>,
+    kind: EventKind,
+) -> SignedEvent {
+    let event = identity
+        .sign_body(EventBody {
+            version: 1,
+            guild_id: guild,
+            channel_id: channel,
+            author: identity.author_id(),
+            seq: *seq,
+            lamport: *lamport,
+            timestamp: now_unix(),
+            prev: *prev,
+            kind,
+        })
+        .unwrap();
+    *seq += 1;
+    *lamport += 1;
+    *prev = Some(event.id().unwrap());
+    event
+}
+
+/// Write a guild's whole history as one legacy (unchecksummed) segment. Tests
+/// use this to build guilds far larger than the import path can cheaply
+/// produce: the store verifies every signature on open, which is exactly the
+/// one-time cost the read paths are allowed to rely on.
+fn write_legacy_segment(root: &std::path::Path, guild_id: GuildId, events: &[SignedEvent]) {
+    let events_dir = guild_events_dir(root, guild_id);
+    fs::create_dir_all(&events_dir).unwrap();
+    let mut file = fs::File::create(events_dir.join("00000001.seg")).unwrap();
+    file.write_all(SEGMENT_MAGIC).unwrap();
+    for event in events {
+        let payload = event.to_bytes().unwrap();
+        file.write_all(&(payload.len() as u32).to_le_bytes())
+            .unwrap();
+        file.write_all(&payload).unwrap();
+    }
+    file.sync_all().unwrap();
+}
+
+/// A reference implementation of the old default: load the whole log, fold it
+/// with `timeline`, then walk it backwards.
+fn reference_search(store: &Store, guild_id: GuildId, query: &str, limit: usize) -> Vec<SearchHit> {
+    let query = query.trim();
+    if query.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let needle = query.to_lowercase();
+    let mut events = Vec::new();
+    let mut cursor = SyncCursor::start();
+    loop {
+        let page = store
+            .events_after(guild_id, cursor, 500, 8 * 1024 * 1024)
+            .unwrap();
+        if page.events.is_empty() {
+            break;
+        }
+        cursor = SyncCursor::after(page.events.last().unwrap()).unwrap();
+        events.extend(page.events);
+        if !page.more {
+            break;
+        }
+    }
+    let mut hits = Vec::new();
+    for entry in timeline(&events).unwrap().into_iter().rev() {
+        if hits.len() == limit {
+            break;
+        }
+        if let TimelineEntry::Message { event, body, .. } = entry
+            && body.to_lowercase().contains(&needle)
+        {
+            hits.push(SearchHit {
+                event: event.clone(),
+                body,
+            });
+        }
+    }
+    hits
+}
+
+/// Search must keep the old fold's answers: same newest-first order, same
+/// case-insensitive matching, same edit/delete handling, same limit.
+#[test]
+fn search_matches_the_log_fold_for_every_query_shape() {
+    let alice = identity(90);
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let created = store.create_guild("search", &alice).unwrap();
+    let guild = created.guild.id;
+    let channel = created.general.id;
+    for body in [
+        "alpha common one",
+        "beta common two",
+        "gamma rare needle",
+        "delta common three",
+        "epsilon ordinary",
+    ] {
+        store.post_message(guild, channel, body, &alice).unwrap();
+    }
+    let edited = store
+        .post_message(guild, channel, "will be edited", &alice)
+        .unwrap();
+    store
+        .edit_message(guild, edited.id().unwrap(), "edited common tail", &alice)
+        .unwrap();
+    let deleted = store
+        .post_message(guild, channel, "common but deleted", &alice)
+        .unwrap();
+    store
+        .delete_message(guild, deleted.id().unwrap(), &alice)
+        .unwrap();
+
+    for query in ["rare", "common", "absent", "  COMMON  ", ""] {
+        for limit in [0usize, 1, 3, 100] {
+            assert_eq!(
+                store.search(guild, query, limit).unwrap(),
+                reference_search(&store, guild, query, limit),
+                "query {query:?} limit {limit}"
+            );
+        }
+    }
+
+    // The bounded backend still reports a complete scan on a small guild.
+    let page = store.search_page(guild, "absent", 10).unwrap();
+    assert!(page.hits.is_empty());
+    assert!(!page.more, "the whole guild fits in the scan bound");
+}
+
+/// The derived profile row must follow the log: several local updates move the
+/// profile forward, and an imported event with an older Lamport cannot win.
+#[test]
+fn profile_index_keeps_the_newest_event_and_rejects_an_older_one() {
+    let alice = identity(91);
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let created = store.create_guild("profiles", &alice).unwrap();
+    let guild = created.guild.id;
+
+    store
+        .set_profile(guild, &alice, "first", "she/her", &[], None)
+        .unwrap();
+    store
+        .set_profile(guild, &alice, "second", "", &[], None)
+        .unwrap();
+    let newest = store
+        .set_profile(guild, &alice, "third", "they/them", &[], None)
+        .unwrap();
+    let resolved = store.member_profile(guild, alice.author_id()).unwrap();
+    assert_eq!(resolved.about, "third");
+    assert_eq!(resolved.pronouns, "they/them");
+    assert_eq!(resolved.updated_at, newest.body.timestamp);
+
+    // Extend the author's chain with a profile whose Lamport is lower than the
+    // winning one but whose seq/prev are valid. The log's order is
+    // `(lamport, event_id)`, so this one must lose.
+    let events = store
+        .events_after(guild, SyncCursor::start(), 500, 8 * 1024 * 1024)
+        .unwrap()
+        .events;
+    let head = events.last().unwrap();
+    assert_eq!(head.body.author, alice.author_id());
+    let older = alice
+        .sign_body(EventBody {
+            version: 1,
+            guild_id: guild,
+            channel_id: None,
+            author: alice.author_id(),
+            seq: head.body.seq + 1,
+            lamport: newest.body.lamport.saturating_sub(1),
+            timestamp: now_unix(),
+            prev: Some(head.id().unwrap()),
+            kind: EventKind::MemberProfileUpdated {
+                about: "older".to_string(),
+                pronouns: String::new(),
+                links: Vec::new(),
+            },
+        })
+        .unwrap();
+    assert!(older.body.lamport < newest.body.lamport);
+    assert!(store.import_event(older).unwrap());
+
+    let resolved = store.member_profile(guild, alice.author_id()).unwrap();
+    assert_eq!(resolved.about, "third", "the lower Lamport must lose");
+    assert_eq!(resolved.pronouns, "they/them");
+}
+
+/// A scan bound must stop a no-match query on a guild larger than the bound
+/// and say so. `more` is the only honest way to distinguish "no matches" from
+/// "stopped looking".
+#[test]
+fn search_bound_stops_a_large_no_match_query_and_reports_more() {
+    let alice = identity(92);
+    let dir = tempdir().unwrap();
+    let guild = GuildId([33u8; 32]);
+    let channel = ChannelId([44u8; 16]);
+    let mut events = Vec::new();
+    let mut seq = 0u64;
+    let mut lamport = 1u64;
+    let mut prev = None;
+    for kind in [
+        EventKind::GuildCreated {
+            name: "bounded".to_string(),
+        },
+        EventKind::ChannelCreated {
+            name: "general".to_string(),
+        },
+        EventKind::MemberJoined {
+            display_name: "Alice".to_string(),
+        },
+    ] {
+        let channel_id = match kind {
+            EventKind::ChannelCreated { .. } => Some(channel),
+            _ => None,
+        };
+        events.push(chain_sign(
+            &alice,
+            guild,
+            channel_id,
+            &mut seq,
+            &mut lamport,
+            &mut prev,
+            kind,
+        ));
+    }
+    // More messages than one search scan may inspect.
+    for index in 0..25_000 {
+        let body = if index == 24_999 {
+            "newest token".to_string()
+        } else {
+            format!("ordinary message {index}")
+        };
+        events.push(chain_sign(
+            &alice,
+            guild,
+            Some(channel),
+            &mut seq,
+            &mut lamport,
+            &mut prev,
+            EventKind::Message { body },
+        ));
+    }
+    write_legacy_segment(dir.path(), guild, &events);
+
+    let store = Store::open(dir.path()).unwrap();
+    let page = store.search_page(guild, "absenttoken", 10).unwrap();
+    assert!(page.hits.is_empty());
+    assert!(
+        page.more,
+        "a guild larger than the scan bound must report a partial search"
+    );
+    assert!(store.search(guild, "absenttoken", 10).unwrap().is_empty());
+
+    // The newest events are still searched, so a rare term there is found.
+    let recent = store.search(guild, "token", 10).unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].body, "newest token");
 }
