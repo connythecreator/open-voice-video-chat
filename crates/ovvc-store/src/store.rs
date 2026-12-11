@@ -22,13 +22,13 @@ use ovvc_core::model::{
     ChannelMeta, ChannelView, EVENT_VERSION, EventBody, EventId, EventKind, GuildClock, GuildId,
     GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
     MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, PrevConflict,
-    ROSTER_ADOPTED_KIND_TAG, RoleId, RosterAdoption, SearchHit, SignedEvent, direct_guild_id,
-    now_unix, supported_event_version,
+    ROSTER_ADOPTED_KIND_TAG, RoleId, RosterAdoption, SearchHit, SignedEvent, ThreadView,
+    direct_guild_id, now_unix, supported_event_version,
 };
 use ovvc_core::roles::{
     AuthorizeFacts, DEFAULT_EVERYONE, MAX_REASON_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_POSITION,
     MAX_ROLES_PER_GUILD, MAX_TIMEOUT_SECS, ModerationTarget, Permission, Role, RoleOverride,
-    authorize, effective_permissions, everyone_role_id, highest_rank, roles_of,
+    RoleWrite, authorize, effective_permissions, everyone_role_id, highest_rank, roles_of,
 };
 use ovvc_core::timeline::{TimelineEntry, timeline};
 use ovvc_core::{
@@ -46,7 +46,7 @@ use crate::shard::{
     CHANNELS, DERIVED_INDEX, DM_ANNOUNCEMENTS, EVENTS_BY_CHANNEL, EVENTS_BY_GUILD, EVENTS_BY_ID,
     EventRef, GUILD_CLOCK, GUILDS, MEMBER_HISTORY, MEMBERS, MESSAGE_AUTHOR, MESSAGE_DELETED,
     MESSAGE_EDITS, META_SOURCE, PROFILES, READ_STATE, RECOVERY_STATE, ROLE_ASSIGN, ROLE_HISTORY,
-    ROLE_OVERRIDE, ROLES, ROSTER_ADOPTION, ROSTER_MARKER, ShardRouter, TIMEOUTS,
+    ROLE_OVERRIDE, ROLES, ROSTER_ADOPTION, ROSTER_MARKER, ShardRouter, THREAD_PARENT, TIMEOUTS,
 };
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -763,6 +763,12 @@ impl Store {
         if kind == ChannelKind::Text && parent.is_none() {
             return self.create_channel_inner(guild_id, name, identity);
         }
+        if kind == ChannelKind::Thread {
+            return Err(CoreError::InvalidInput(
+                "a thread must name its parent message; use create_thread".to_string(),
+            )
+            .into());
+        }
         if self.get_guild_inner(guild_id)?.is_none() {
             return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
         }
@@ -787,6 +793,114 @@ impl Store {
             .get_channel_inner(guild_id, channel_id)?
             .ok_or_else(|| CoreError::NotFound(format!("channel {channel_id}")))?;
         Ok((channel, event))
+    }
+
+    fn create_thread_inner(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        parent_message: EventId,
+        identity: &Identity,
+    ) -> Result<(ChannelMeta, SignedEvent)> {
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        let name = validate_name(name, "thread name")?;
+        // Resolving the parent first gives the caller one stable error for a
+        // missing message, a reply to a non-message, a nested thread or a
+        // voice/forum parent; the write gate then applies `CREATE_THREADS`.
+        self.validate_thread_parent_inner(guild_id, parent_message)?;
+        let channel_id = random_channel_id();
+        let event = self.append_new_event(
+            guild_id,
+            Some(channel_id),
+            EventKind::ChannelCreatedV3 {
+                name: name.to_string(),
+                kind: ChannelKind::Thread,
+                // A thread is placed by its parent message, not by a sidebar
+                // category; leaving this `None` keeps `ChannelView::parent`
+                // meaning exactly what it did before threads existed.
+                parent: None,
+                parent_message: Some(parent_message),
+            },
+            identity,
+        )?;
+        let channel = self
+            .get_channel_inner(guild_id, channel_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("channel {channel_id}")))?;
+        Ok((channel, event))
+    }
+
+    /// Resolve a thread's parent message to the text channel it belongs to.
+    fn validate_thread_parent_inner(
+        &self,
+        guild_id: GuildId,
+        parent_message: EventId,
+    ) -> Result<ChannelId> {
+        let event = self
+            .get_event_inner(guild_id, parent_message)?
+            .ok_or_else(|| CoreError::NotFound(format!("parent message {parent_message}")))?;
+        if !event.body.kind.is_message() {
+            return Err(CoreError::InvalidInput(format!(
+                "parent message {parent_message} is not a message"
+            ))
+            .into());
+        }
+        let parent_channel = event.body.channel_id.ok_or_else(|| {
+            CoreError::InvalidInput(format!("parent message {parent_message} has no channel"))
+        })?;
+        let Some(layout) = self.channel_layout_inner(guild_id, parent_channel)? else {
+            return Err(CoreError::NotFound(format!("channel {parent_channel}")).into());
+        };
+        let kind = layout.kind;
+        if kind == ChannelKind::Thread {
+            return Err(CoreError::InvalidInput(
+                "nested threads are not allowed: the parent message is already in a thread"
+                    .to_string(),
+            )
+            .into());
+        }
+        if !kind.is_textual() {
+            return Err(CoreError::InvalidInput(format!(
+                "threads can only be opened on a text channel, not a {} channel",
+                kind.label()
+            ))
+            .into());
+        }
+        Ok(parent_channel)
+    }
+
+    fn channel_layout_inner(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Result<Option<ChannelLayout>> {
+        if self.get_channel_inner(guild_id, channel_id)?.is_none() {
+            return Ok(None);
+        }
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(CHANNEL_LAYOUT)?;
+        let Some(value) = table.get(channel_key(guild_id, channel_id).as_slice())? else {
+            // A channel created before `ChannelCreatedV2` has no layout row;
+            // it is a plain text channel.
+            return Ok(Some(ChannelLayout::default()));
+        };
+        Ok(Some(postcard::from_bytes(value.value())?))
+    }
+
+    fn thread_parent_message_inner(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Result<Option<EventId>> {
+        let db = self.guild_db(guild_id)?;
+        let txn = db.begin_read()?;
+        let table = txn.open_table(THREAD_PARENT)?;
+        let Some(value) = table.get(channel_key(guild_id, channel_id).as_slice())? else {
+            return Ok(None);
+        };
+        Ok(Some(EventId::from_slice(value.value())?))
     }
 
     fn create_category_inner(
@@ -1687,7 +1801,12 @@ impl Store {
                     )
                     .into());
                 };
-                let _ = kind;
+                if *kind == ChannelKind::Thread {
+                    return Err(CoreError::InvalidInput(
+                        "a thread must name its parent message".to_string(),
+                    )
+                    .into());
+                }
                 if self
                     .get_category_inner(body.guild_id, channel_id)?
                     .is_some()
@@ -1713,6 +1832,67 @@ impl Store {
                         body.guild_id
                     ))
                     .into());
+                }
+            }
+            EventKind::ChannelCreatedV3 {
+                name,
+                kind,
+                parent,
+                parent_message,
+            } => {
+                validate_name(name, "channel name")?;
+                if guild.is_none() {
+                    return Err(CoreError::NotFound(format!("commune {}", body.guild_id)).into());
+                }
+                let Some(channel_id) = body.channel_id else {
+                    return Err(CoreError::InvalidInput(
+                        "channel creation has no channel id".to_string(),
+                    )
+                    .into());
+                };
+                if self
+                    .get_category_inner(body.guild_id, channel_id)?
+                    .is_some()
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "channel id {channel_id} is already a category"
+                    ))
+                    .into());
+                }
+                if let Some(existing) = self.get_channel_inner(body.guild_id, channel_id)?
+                    && existing.created_by != body.author
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "channel {channel_id} already belongs to another creator"
+                    ))
+                    .into());
+                }
+                if let Some(parent) = parent
+                    && self.get_category_inner(body.guild_id, *parent)?.is_none()
+                {
+                    return Err(CoreError::NotFound(format!(
+                        "category {parent} in commune {}",
+                        body.guild_id
+                    ))
+                    .into());
+                }
+                match (kind, parent_message) {
+                    (ChannelKind::Thread, Some(parent_message)) => {
+                        self.validate_thread_parent_inner(body.guild_id, *parent_message)?;
+                    }
+                    (ChannelKind::Thread, None) => {
+                        return Err(CoreError::InvalidInput(
+                            "a thread must name its parent message".to_string(),
+                        )
+                        .into());
+                    }
+                    (_, Some(_)) => {
+                        return Err(CoreError::InvalidInput(
+                            "only a thread channel may name a parent message".to_string(),
+                        )
+                        .into());
+                    }
+                    (_, None) => {}
                 }
             }
             EventKind::ChannelRenamed { target, name } => {
@@ -2564,7 +2744,46 @@ impl Store {
         Ok(postcard::from_bytes::<ChannelLayout>(value.value())?.parent)
     }
 
+    /// The channel a thread hangs off, or `None` for an ordinary channel.
+    fn thread_parent_channel_inner(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Result<Option<ChannelId>> {
+        let Some(parent_message) = self.thread_parent_message_inner(guild_id, channel_id)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .get_event_inner(guild_id, parent_message)?
+            .and_then(|event| event.body.channel_id))
+    }
+
+    /// The level above `channel` in the permission compute order.
+    ///
+    /// For an ordinary channel this is its category. A thread inherits its
+    /// parent channel's permissions instead, so the parent channel is the
+    /// "category" level and the thread's own overrides are the channel level.
+    fn permission_category_inner(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Result<Option<ChannelId>> {
+        if let Some(parent) = self.thread_parent_channel_inner(guild_id, channel_id)? {
+            return Ok(Some(parent));
+        }
+        self.channel_parent_inner(guild_id, channel_id)
+    }
+
     /// Every override that applies to `channel` and its category.
+    ///
+    /// A thread is its own override target, but it inherits the parent
+    /// channel's and the parent channel's category's overrides. Those are
+    /// retargeted onto the parent channel, which is the level
+    /// [`Self::permission_category_inner`] hands to the pure function, so they
+    /// apply before the thread's own overrides and the thread can re-allow a
+    /// denied bit. Combining two inherited levels in one pass makes deny win
+    /// across both instead of ordering parent over category; that is stated
+    /// here because the pure function has exactly two levels by design.
     fn overrides_for_inner(
         &self,
         guild_id: GuildId,
@@ -2577,6 +2796,21 @@ impl Store {
         let mut overrides = self.role_overrides_inner(guild_id, channel)?;
         if let Some(category) = category {
             overrides.extend(self.role_overrides_inner(guild_id, category)?);
+        }
+        if let Some(parent_channel) = self.thread_parent_channel_inner(guild_id, channel)?
+            && category == Some(parent_channel)
+        {
+            let mut inherited = Vec::new();
+            if let Some(thread_category) = self.channel_parent_inner(guild_id, channel)? {
+                inherited.extend(self.role_overrides_inner(guild_id, thread_category)?);
+            }
+            if let Some(parent_category) = self.channel_parent_inner(guild_id, parent_channel)? {
+                inherited.extend(self.role_overrides_inner(guild_id, parent_category)?);
+            }
+            for mut role_override in inherited {
+                role_override.target = parent_channel;
+                overrides.push(role_override);
+            }
         }
         Ok(overrides)
     }
@@ -2594,13 +2828,30 @@ impl Store {
         let guild_id = body.guild_id;
         let author = body.author;
         let roles = self.roles_held_inner(guild_id, author, lookup)?;
-        let (channel, category) = match body.channel_id {
+        let (mut channel, mut category) = match body.channel_id {
             Some(channel_id) => (
                 Some(channel_id),
-                self.channel_parent_inner(guild_id, channel_id)?,
+                self.permission_category_inner(guild_id, channel_id)?,
             ),
             None => (None, None),
         };
+        // The thread does not have a layout or parent row yet while its own
+        // creation event is being authorized, so evaluate `CREATE_THREADS` on
+        // the parent channel. That is what makes a parent-channel deny apply to
+        // opening a thread, and it matches the inheritance rule every later
+        // message in the thread gets.
+        if let EventKind::ChannelCreatedV3 {
+            kind: ChannelKind::Thread,
+            parent_message: Some(parent_message),
+            ..
+        } = &body.kind
+            && let Some(parent_channel) = self
+                .get_event_inner(guild_id, *parent_message)?
+                .and_then(|event| event.body.channel_id)
+        {
+            channel = Some(parent_channel);
+            category = self.channel_parent_inner(guild_id, parent_channel)?;
+        }
         let overrides = self.overrides_for_inner(guild_id, channel, category)?;
 
         let mut target_role: Option<Role> = None;
@@ -2723,6 +2974,172 @@ impl Store {
         self.authorize_body(body, RoleLookup::Head, guild.founder)
     }
 
+    /// Map one [`RoleWrite`] to the signed event the log carries.
+    ///
+    /// The structural checks run here, before [`Self::append_new_event`],
+    /// because the local gate authorizes an event but does not re-run
+    /// `validate_import`'s structural rules. That keeps a local write to the
+    /// same bar an import meets for field limits, unknown bits, `@everyone`
+    /// and override-target existence. Everything authorization-shaped is left
+    /// to the ordinary local gate, so this path cannot diverge from import.
+    fn append_role_write_inner(
+        &mut self,
+        guild_id: GuildId,
+        write: RoleWrite,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        let kind = match write {
+            RoleWrite::Create {
+                name,
+                colour,
+                position,
+                permissions,
+            } => {
+                let name = validate_role_name(&name)?.to_string();
+                let role_id = random_role_id(guild_id);
+                self.validate_role_definition(
+                    guild_id,
+                    &role_id,
+                    &name,
+                    position,
+                    permissions,
+                    false,
+                )?;
+                if self.role_count_inner(guild_id)? >= MAX_ROLES_PER_GUILD {
+                    return Err(CoreError::InvalidInput(format!(
+                        "role limit reached: commune {guild_id} already has {MAX_ROLES_PER_GUILD} roles; delete one first"
+                    ))
+                    .into());
+                }
+                EventKind::RoleCreated {
+                    role_id,
+                    name,
+                    colour,
+                    position,
+                    permissions,
+                    hoist: false,
+                }
+            }
+            RoleWrite::Update {
+                role_id,
+                name,
+                colour,
+                position,
+                permissions,
+            } => {
+                let name = validate_role_name(&name)?.to_string();
+                self.validate_role_definition(
+                    guild_id,
+                    &role_id,
+                    &name,
+                    position,
+                    permissions,
+                    // `@everyone` has no creation event; editing it is how a
+                    // guild changes its base bits. The gate still refuses a
+                    // non-founder edit.
+                    true,
+                )?;
+                // `hoist` is rendering-only and not writable in v1, so an
+                // update keeps the stored value instead of un-hoisting a role
+                // that an imported event hoisted.
+                let hoist = self
+                    .role_inner(guild_id, role_id)?
+                    .map(|role| role.hoist)
+                    .unwrap_or(false);
+                EventKind::RoleUpdated {
+                    role_id,
+                    name,
+                    colour,
+                    position,
+                    permissions,
+                    hoist,
+                }
+            }
+            RoleWrite::Delete { role_id } => {
+                if role_id == everyone_role_id(guild_id) {
+                    return Err(CoreError::InvalidInput(
+                        "the @everyone role is implicit and cannot be deleted".to_string(),
+                    )
+                    .into());
+                }
+                EventKind::RoleDeleted { role_id }
+            }
+            RoleWrite::Assign { role_id, target } => {
+                if role_id == everyone_role_id(guild_id) {
+                    return Err(CoreError::InvalidInput(
+                        "the @everyone role is held implicitly and cannot be assigned or revoked"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                EventKind::RoleAssigned { role_id, target }
+            }
+            RoleWrite::Revoke { role_id, target } => {
+                if role_id == everyone_role_id(guild_id) {
+                    return Err(CoreError::InvalidInput(
+                        "the @everyone role is held implicitly and cannot be assigned or revoked"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                EventKind::RoleRevoked { role_id, target }
+            }
+            RoleWrite::OverrideSet {
+                role_id,
+                target_channel,
+                allow,
+                deny,
+            } => {
+                if Permission::has_unknown_bits(allow) || Permission::has_unknown_bits(deny) {
+                    return Err(CoreError::InvalidInput(
+                        "override names a permission bit this release does not define".to_string(),
+                    )
+                    .into());
+                }
+                if self.get_channel_inner(guild_id, target_channel)?.is_none()
+                    && self.get_category_inner(guild_id, target_channel)?.is_none()
+                {
+                    return Err(CoreError::NotFound(format!(
+                        "override target not found: {target_channel}"
+                    ))
+                    .into());
+                }
+                EventKind::ChannelOverrideSet {
+                    role_id,
+                    target: target_channel,
+                    // A bit in both masks is a deny: clear it from allow so
+                    // the signed event and the stored row are canonical.
+                    allow: allow & !deny,
+                    deny,
+                }
+            }
+            RoleWrite::OverrideClear {
+                role_id,
+                target_channel,
+            } => {
+                if self.get_channel_inner(guild_id, target_channel)?.is_none()
+                    && self.get_category_inner(guild_id, target_channel)?.is_none()
+                {
+                    return Err(CoreError::NotFound(format!(
+                        "override target not found: {target_channel}"
+                    ))
+                    .into());
+                }
+                EventKind::ChannelOverrideCleared {
+                    role_id,
+                    target: target_channel,
+                }
+            }
+        };
+        // The local write gate signs and authorizes this exactly as it would
+        // an imported event: membership, `MANAGE_ROLES`, rank, permission
+        // subset, `@everyone` and unknown-bit hygiene all run there.
+        self.append_new_event(guild_id, None, kind, identity)
+    }
+
     /// The read side of the role gate, used by the transport for requests that
     /// have no event to authorize (§5.3: `Control`, `Media`).
     fn permissions_at_inner(
@@ -2738,7 +3155,7 @@ impl Store {
         let (channel, category) = match channel {
             Some(channel_id) => (
                 Some(channel_id),
-                self.channel_parent_inner(guild_id, channel_id)?,
+                self.permission_category_inner(guild_id, channel_id)?,
             ),
             None => (None, None),
         };
@@ -3558,6 +3975,66 @@ impl Store {
             key_a.cmp(&key_b)
         });
         Ok(views)
+    }
+
+    fn list_threads_inner(
+        &self,
+        guild_id: GuildId,
+        parent_channel: Option<ChannelId>,
+        parent_message: Option<EventId>,
+    ) -> Result<Vec<ThreadView>> {
+        let views = self.list_channel_views_inner(guild_id)?;
+        let db = self.guild_db(guild_id)?;
+        let parents: Vec<(ChannelId, EventId)> = {
+            let txn = db.begin_read()?;
+            let table = txn.open_table(THREAD_PARENT)?;
+            let mut parents = Vec::new();
+            for view in views.iter().filter(|view| view.kind == ChannelKind::Thread) {
+                let Some(value) = table.get(channel_key(guild_id, view.id).as_slice())? else {
+                    continue;
+                };
+                parents.push((view.id, EventId::from_slice(value.value())?));
+            }
+            parents
+        };
+
+        let mut threads = Vec::new();
+        for view in views
+            .into_iter()
+            .filter(|view| view.kind == ChannelKind::Thread)
+        {
+            let Some((_, message_id)) = parents.iter().find(|(id, _)| *id == view.id) else {
+                continue;
+            };
+            let message_id = *message_id;
+            if parent_message.is_some_and(|wanted| wanted != message_id) {
+                continue;
+            }
+            // The creation event stores the message, not the channel, so the
+            // channel is resolved from the message that actually carries it.
+            let Some(parent_channel_id) = self
+                .get_event_inner(guild_id, message_id)?
+                .and_then(|event| event.body.channel_id)
+            else {
+                continue;
+            };
+            if parent_channel.is_some_and(|wanted| wanted != parent_channel_id) {
+                continue;
+            }
+            threads.push(ThreadView {
+                channel: view,
+                parent_channel: parent_channel_id,
+                parent_message: message_id,
+            });
+        }
+        threads.sort_by(|a, b| {
+            a.channel
+                .created_at
+                .cmp(&b.channel.created_at)
+                .then_with(|| a.channel.name.cmp(&b.channel.name))
+                .then_with(|| a.channel.id.cmp(&b.channel.id))
+        });
+        Ok(threads)
     }
 
     fn list_members_inner(&self, guild_id: GuildId) -> Result<Vec<MemberInfo>> {
@@ -4768,6 +5245,14 @@ fn layout_meta_key(guild_id: GuildId, channel_id: ChannelId) -> Vec<u8> {
     key
 }
 
+fn thread_meta_key(guild_id: GuildId, channel_id: ChannelId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(49);
+    key.push(b't');
+    key.extend_from_slice(guild_id.as_bytes());
+    key.extend_from_slice(channel_id.as_bytes());
+    key
+}
+
 fn category_meta_key(guild_id: GuildId, category_id: ChannelId) -> Vec<u8> {
     let mut key = Vec::with_capacity(49);
     key.push(b'k');
@@ -5132,6 +5617,54 @@ fn insert_guild_event_indexes(
                         channel_key(body.guild_id, channel_id).as_slice(),
                         value.as_slice(),
                     )?;
+                }
+            }
+        }
+        EventKind::ChannelCreatedV3 {
+            name,
+            kind,
+            parent,
+            parent_message,
+        } => {
+            if let Some(channel_id) = body.channel_id {
+                let key = channel_meta_key(body.guild_id, channel_id);
+                if claim_metadata(txn, &key, source)? {
+                    let channel = ChannelMeta {
+                        id: channel_id,
+                        guild_id: body.guild_id,
+                        name: name.trim().to_string(),
+                        created_by: body.author,
+                        created_at: body.timestamp,
+                    };
+                    let mut table = txn.open_table(CHANNELS)?;
+                    let value = postcard::to_allocvec(&channel)?;
+                    table.insert(
+                        channel_key(body.guild_id, channel_id).as_slice(),
+                        value.as_slice(),
+                    )?;
+                }
+                let layout_key = layout_meta_key(body.guild_id, channel_id);
+                if claim_metadata(txn, &layout_key, source)? {
+                    let layout = ChannelLayout {
+                        kind: *kind,
+                        parent: *parent,
+                    };
+                    let mut table = txn.open_table(CHANNEL_LAYOUT)?;
+                    let value = postcard::to_allocvec(&layout)?;
+                    table.insert(
+                        channel_key(body.guild_id, channel_id).as_slice(),
+                        value.as_slice(),
+                    )?;
+                }
+                if let Some(parent_message) = parent_message {
+                    let parent_key = thread_meta_key(body.guild_id, channel_id);
+                    if claim_metadata(txn, &parent_key, source)? {
+                        let mut table = txn.open_table(THREAD_PARENT)?;
+                        table.insert(
+                            channel_key(body.guild_id, channel_id).as_slice(),
+                            parent_message.as_bytes().as_slice(),
+                        )?;
+                    }
                 }
             }
         }
@@ -5678,6 +6211,20 @@ fn random_channel_id() -> ChannelId {
     ChannelId(bytes)
 }
 
+/// A fresh role id that can never collide with the guild's derived
+/// `@everyone` id (§2.3). The retry is a guard, not a distribution fix.
+fn random_role_id(guild_id: GuildId) -> RoleId {
+    let everyone = everyone_role_id(guild_id);
+    loop {
+        let mut bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut bytes);
+        let role_id = RoleId(bytes);
+        if role_id != everyone {
+            return role_id;
+        }
+    }
+}
+
 fn validate_name<'a>(name: &'a str, kind: &str) -> Result<&'a str> {
     // Check the raw value, not the trimmed one. Trimming a multi-megabyte
     // string down to 100 bytes and then storing the original would let a peer
@@ -5848,6 +6395,29 @@ impl Storage for Store {
             self.create_channel_in_inner(guild_id, name, kind, parent, identity)
                 .map(|(channel, event)| (channel, Some(event))),
         )
+    }
+
+    fn create_thread(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        parent_message: EventId,
+        identity: &Identity,
+    ) -> CoreResult<(ChannelMeta, Option<SignedEvent>)> {
+        self.flush_import_batch()?;
+        core_result(
+            self.create_thread_inner(guild_id, name, parent_message, identity)
+                .map(|(channel, event)| (channel, Some(event))),
+        )
+    }
+
+    fn list_threads(
+        &self,
+        guild_id: GuildId,
+        parent_channel: Option<ChannelId>,
+        parent_message: Option<EventId>,
+    ) -> CoreResult<Vec<ThreadView>> {
+        core_result(self.list_threads_inner(guild_id, parent_channel, parent_message))
     }
 
     fn rename_channel(
@@ -6079,6 +6649,16 @@ impl Storage for Store {
     ) -> CoreResult<u64> {
         self.flush_import_batch()?;
         core_result(self.permissions_at_inner(guild_id, author, channel))
+    }
+
+    fn append_role_write(
+        &mut self,
+        guild_id: GuildId,
+        write: RoleWrite,
+        identity: &Identity,
+    ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
+        core_result(self.append_role_write_inner(guild_id, write, identity))
     }
 
     fn roster_adoption(&self, guild_id: GuildId) -> CoreResult<Option<RosterAdoption>> {
@@ -6344,6 +6924,227 @@ mod tests {
         events
     }
 
+    fn message_bodies(events: &[SignedEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| event.body.kind.message_body().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn thread_messages_do_not_leak_into_the_parent_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(231);
+        let created = store.create_guild("threads", &founder).unwrap();
+        let guild = created.guild.id;
+        let general = created.general.id;
+
+        let root = store
+            .post_message(guild, general, "root message", &founder)
+            .unwrap();
+        let (thread, _) = store
+            .create_thread(guild, "follow-up", root.id().unwrap(), &founder)
+            .unwrap();
+        store
+            .post_message(guild, thread.id, "thread reply", &founder)
+            .unwrap();
+        store
+            .post_message(guild, general, "sibling message", &founder)
+            .unwrap();
+
+        let parent_history = store.history(guild, general, 100).unwrap();
+        let parent_bodies = message_bodies(&parent_history);
+        assert!(parent_bodies.contains(&"root message".to_string()));
+        assert!(parent_bodies.contains(&"sibling message".to_string()));
+        assert!(
+            !parent_bodies.contains(&"thread reply".to_string()),
+            "a thread message leaked into the parent history: {parent_bodies:?}"
+        );
+
+        let thread_history = store.history(guild, thread.id, 100).unwrap();
+        let thread_bodies = message_bodies(&thread_history);
+        assert!(thread_bodies.contains(&"thread reply".to_string()));
+        assert!(
+            !thread_bodies.contains(&"root message".to_string())
+                && !thread_bodies.contains(&"sibling message".to_string()),
+            "a parent message leaked into the thread history: {thread_bodies:?}"
+        );
+
+        for threads in [
+            store.list_threads(guild, Some(general), None).unwrap(),
+            store
+                .list_threads(guild, None, Some(root.id().unwrap()))
+                .unwrap(),
+            store
+                .list_threads(guild, Some(general), Some(root.id().unwrap()))
+                .unwrap(),
+        ] {
+            assert_eq!(threads.len(), 1);
+            assert_eq!(threads[0].channel.id, thread.id);
+            assert_eq!(threads[0].channel.kind, ChannelKind::Thread);
+            assert_eq!(threads[0].parent_channel, general);
+            assert_eq!(threads[0].parent_message, root.id().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_thread_cannot_be_opened_under_another_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(232);
+        let created = store.create_guild("nested", &founder).unwrap();
+        let guild = created.guild.id;
+        let general = created.general.id;
+
+        let root = store
+            .post_message(guild, general, "root", &founder)
+            .unwrap();
+        let (thread, _) = store
+            .create_thread(guild, "first", root.id().unwrap(), &founder)
+            .unwrap();
+        let inside = store
+            .post_message(guild, thread.id, "inside", &founder)
+            .unwrap();
+        let error = store
+            .create_thread(guild, "second", inside.id().unwrap(), &founder)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("nested threads are not allowed"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_thread_cannot_be_opened_on_a_voice_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(233);
+        let created = store.create_guild("voice", &founder).unwrap();
+        let guild = created.guild.id;
+        let (voice, _) = store
+            .create_channel_in(guild, "stage", ChannelKind::Voice, None, &founder)
+            .unwrap();
+        let message = store
+            .post_message(guild, voice.id, "hello", &founder)
+            .unwrap();
+        let error = store
+            .create_thread(guild, "topic", message.id().unwrap(), &founder)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("text channel"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn a_thread_needs_a_message_that_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(234);
+        let created = store.create_guild("missing", &founder).unwrap();
+        let guild = created.guild.id;
+        let error = store
+            .create_thread(guild, "topic", EventId([9u8; 32]), &founder)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("parent message"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn opening_a_thread_needs_create_threads_but_the_founder_is_exempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(235);
+        let member = identity(236);
+        let created = store.create_guild("permissions", &founder).unwrap();
+        let guild = created.guild.id;
+        let general = created.general.id;
+
+        store
+            .append_member_joined(guild, "bob", &member)
+            .unwrap()
+            .expect("a new member joins");
+
+        // Remove only CREATE_THREADS from @everyone; the member keeps the send
+        // bit, so they can post the message a thread would hang from.
+        let everyone = everyone_role_id(guild);
+        store
+            .append_new_event(
+                guild,
+                None,
+                EventKind::RoleUpdated {
+                    role_id: everyone,
+                    name: "everyone".to_string(),
+                    colour: 0,
+                    position: 0,
+                    permissions: DEFAULT_EVERYONE & !Permission::CREATE_THREADS,
+                    hoist: false,
+                },
+                &founder,
+            )
+            .unwrap();
+
+        let root = store
+            .post_message(guild, general, "member root", &member)
+            .unwrap();
+        let error = store
+            .create_thread(guild, "denied", root.id().unwrap(), &member)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("permission denied: create threads"),
+            "unexpected error: {error}"
+        );
+
+        // Restore the guild-wide bit and deny it on the parent channel
+        // instead. A thread inherits the parent channel's overrides, so the
+        // member is still refused even though `@everyone` allows the bit.
+        store
+            .append_new_event(
+                guild,
+                None,
+                EventKind::RoleUpdated {
+                    role_id: everyone,
+                    name: "everyone".to_string(),
+                    colour: 0,
+                    position: 0,
+                    permissions: DEFAULT_EVERYONE,
+                    hoist: false,
+                },
+                &founder,
+            )
+            .unwrap();
+        store
+            .append_new_event(
+                guild,
+                None,
+                EventKind::ChannelOverrideSet {
+                    role_id: everyone,
+                    target: general,
+                    allow: 0,
+                    deny: Permission::CREATE_THREADS,
+                },
+                &founder,
+            )
+            .unwrap();
+        let error = store
+            .create_thread(guild, "denied-again", root.id().unwrap(), &member)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("permission denied: create threads"),
+            "unexpected error: {error}"
+        );
+
+        // The founder floor is absolute (§4.3), so the same write succeeds.
+        store
+            .create_thread(guild, "allowed", root.id().unwrap(), &founder)
+            .unwrap();
+    }
+
     /// A page commit is one fsync and one guild+meta transaction pair per
     /// bounded chunk, not three fsyncs per event.
     #[test]
@@ -6519,6 +7320,237 @@ mod tests {
         drop(reopened);
         let reopened_again = Store::open(dir.path()).unwrap();
         assert_eq!(reopened_again.recovery_indexed.load(Ordering::SeqCst), 0);
+    }
+
+    /// Every local role write appends the expected signed event, and the head
+    /// state reflects it: a revoke removes the role from the member's
+    /// effective permissions and a delete tombstones the definition.
+    #[test]
+    fn local_role_writes_append_events_and_change_effective_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(94);
+        let member = identity(95);
+        let created = store.create_guild("role writes", &founder).unwrap();
+        let guild = created.guild.id;
+        let general = created.general.id;
+        store
+            .append_member_joined(guild, "bob", &member)
+            .unwrap()
+            .expect("a new member joins");
+
+        // Create: the daemon allocates the id, so the event names it.
+        let created_event = store
+            .append_role_write(
+                guild,
+                RoleWrite::Create {
+                    name: "  Moderate  ".to_string(),
+                    colour: 0x0011_2233,
+                    position: 3,
+                    permissions: Permission::MANAGE_MESSAGES,
+                },
+                &founder,
+            )
+            .unwrap();
+        assert_eq!(created_event.body.author, founder.author_id());
+        let role_id = match &created_event.body.kind {
+            EventKind::RoleCreated { role_id, name, .. } => {
+                assert_eq!(name, "Moderate", "the write path trims the name");
+                *role_id
+            }
+            other => panic!("expected RoleCreated, got {other:?}"),
+        };
+        assert_eq!(
+            store
+                .role_inner(guild, role_id)
+                .unwrap()
+                .unwrap()
+                .permissions,
+            Permission::MANAGE_MESSAGES
+        );
+
+        // Assign, then assert the member's effective bits include the role's.
+        let assigned = store
+            .append_role_write(
+                guild,
+                RoleWrite::Assign {
+                    role_id,
+                    target: member.author_id(),
+                },
+                &founder,
+            )
+            .unwrap();
+        assert!(matches!(assigned.body.kind, EventKind::RoleAssigned { .. }));
+        assert_ne!(
+            store
+                .permissions_at_inner(guild, member.author_id(), Some(general))
+                .unwrap()
+                & Permission::MANAGE_MESSAGES,
+            0
+        );
+
+        // Revoke removes it from the member's effective permissions.
+        let revoked = store
+            .append_role_write(
+                guild,
+                RoleWrite::Revoke {
+                    role_id,
+                    target: member.author_id(),
+                },
+                &founder,
+            )
+            .unwrap();
+        assert!(matches!(revoked.body.kind, EventKind::RoleRevoked { .. }));
+        assert_eq!(
+            store
+                .permissions_at_inner(guild, member.author_id(), Some(general))
+                .unwrap()
+                & Permission::MANAGE_MESSAGES,
+            0
+        );
+
+        // Assign again so an override has something to affect on the channel.
+        store
+            .append_role_write(
+                guild,
+                RoleWrite::Assign {
+                    role_id,
+                    target: member.author_id(),
+                },
+                &founder,
+            )
+            .unwrap();
+        let override_set = store
+            .append_role_write(
+                guild,
+                RoleWrite::OverrideSet {
+                    role_id,
+                    target_channel: general,
+                    allow: 0,
+                    deny: Permission::MANAGE_MESSAGES,
+                },
+                &founder,
+            )
+            .unwrap();
+        assert!(matches!(
+            override_set.body.kind,
+            EventKind::ChannelOverrideSet {
+                target,
+                deny: Permission::MANAGE_MESSAGES,
+                ..
+            } if target == general
+        ));
+        assert_eq!(
+            store
+                .permissions_at_inner(guild, member.author_id(), Some(general))
+                .unwrap()
+                & Permission::MANAGE_MESSAGES,
+            0,
+            "the channel deny removes the role's bit"
+        );
+
+        let cleared = store
+            .append_role_write(
+                guild,
+                RoleWrite::OverrideClear {
+                    role_id,
+                    target_channel: general,
+                },
+                &founder,
+            )
+            .unwrap();
+        assert!(matches!(
+            cleared.body.kind,
+            EventKind::ChannelOverrideCleared { .. }
+        ));
+        assert_ne!(
+            store
+                .permissions_at_inner(guild, member.author_id(), Some(general))
+                .unwrap()
+                & Permission::MANAGE_MESSAGES,
+            0,
+            "clearing the deny restores the role's bit"
+        );
+
+        // Update rewrites the definition.
+        let updated = store
+            .append_role_write(
+                guild,
+                RoleWrite::Update {
+                    role_id,
+                    name: "Mods".to_string(),
+                    colour: 0,
+                    position: 4,
+                    permissions: Permission::MANAGE_MESSAGES,
+                },
+                &founder,
+            )
+            .unwrap();
+        assert!(matches!(updated.body.kind, EventKind::RoleUpdated { .. }));
+        assert_eq!(
+            store.role_inner(guild, role_id).unwrap().unwrap().name,
+            "Mods"
+        );
+
+        // Delete tombstones the row; the still-assigned role is inert.
+        let deleted = store
+            .append_role_write(guild, RoleWrite::Delete { role_id }, &founder)
+            .unwrap();
+        assert!(matches!(deleted.body.kind, EventKind::RoleDeleted { .. }));
+        assert!(store.role_inner(guild, role_id).unwrap().is_none());
+        assert_eq!(store.role_count_inner(guild).unwrap(), 0);
+        assert_eq!(
+            store
+                .permissions_at_inner(guild, member.author_id(), None)
+                .unwrap()
+                & Permission::MANAGE_MESSAGES,
+            0,
+            "a deleted role contributes no bits even while the assignment row stays"
+        );
+    }
+
+    /// A role write the gate refuses writes nothing: the event count and the
+    /// guild lamport are unchanged.
+    #[test]
+    fn a_refused_local_role_write_appends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(96);
+        let created = store.create_guild("refused", &founder).unwrap();
+        let guild = created.guild.id;
+        let before = store
+            .events_after(guild, SyncCursor::start(), 1000, usize::MAX)
+            .unwrap()
+            .events
+            .len();
+        let lamport_before = store.guild_lamport(guild).unwrap();
+
+        let error = store
+            .append_role_write(
+                guild,
+                RoleWrite::Create {
+                    // An undefined bit is a structural refusal.
+                    name: "Bad".to_string(),
+                    colour: 0,
+                    position: 1,
+                    permissions: 1 << 18,
+                },
+                &founder,
+            )
+            .expect_err("an unknown permission bit is refused");
+        assert!(
+            error.to_string().contains("does not define"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            store
+                .events_after(guild, SyncCursor::start(), 1000, usize::MAX)
+                .unwrap()
+                .events
+                .len(),
+            before
+        );
+        assert_eq!(store.guild_lamport(guild).unwrap(), lamport_before);
     }
 
     /// The same role events delivered in three arrival orders leave the same

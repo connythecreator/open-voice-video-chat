@@ -25,6 +25,7 @@ use crate::model::{
     AdmissionProof, AdmissionRecord, AuthorId, ChannelId, ChannelMeta, EventId, GuildId, GuildMeta,
     MemberInfo, PrevConflict, RosterAdoption, SearchHit, SignedEvent,
 };
+use crate::roles::RoleWrite;
 use crate::timeline::{TimelineEntry, timeline};
 
 /// A guild created together with its default `#general` channel.
@@ -235,6 +236,37 @@ pub trait Storage: Send {
         Err(CoreError::InvalidInput(
             "this storage backend does not support channel kinds or categories".to_string(),
         ))
+    }
+
+    /// Open a thread under `parent_message` in one text channel.
+    ///
+    /// The backend must resolve `parent_message` to its channel and refuse a
+    /// missing, non-message, nested or voice/forum parent. Returns the thread
+    /// channel and the signed creation event when the backend records one, so
+    /// the facade can broadcast it to peers that are already online.
+    fn create_thread(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        parent_message: EventId,
+        identity: &Identity,
+    ) -> Result<(ChannelMeta, Option<SignedEvent>)> {
+        let _ = (guild_id, name, parent_message, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support threads".to_string(),
+        ))
+    }
+
+    /// Threads in a guild, optionally narrowed to one parent channel and one
+    /// parent message, in creation order.
+    fn list_threads(
+        &self,
+        guild_id: GuildId,
+        parent_channel: Option<ChannelId>,
+        parent_message: Option<EventId>,
+    ) -> Result<Vec<crate::model::ThreadView>> {
+        let _ = (guild_id, parent_channel, parent_message);
+        Ok(Vec::new())
     }
 
     /// Rename a channel. Returns the signed event when the backend records one.
@@ -630,6 +662,27 @@ pub trait Storage: Send {
         let _ = (guild_id, author, channel);
         Err(CoreError::Backend(
             "this storage backend cannot compute permissions".to_string(),
+        ))
+    }
+
+    /// Apply one role write as the local identity and return the signed event.
+    ///
+    /// The backend allocates the id for [`RoleWrite::Create`], validates the
+    /// definition structurally and appends the event through its ordinary
+    /// local write path, so the same authorization gate, rank rules,
+    /// `@everyone` restrictions and unknown-bit hygiene apply as for an
+    /// imported event. A refused write returns the gate's error and writes
+    /// nothing. Backends that cannot append role events refuse rather than
+    /// silently dropping the write.
+    fn append_role_write(
+        &mut self,
+        guild_id: GuildId,
+        write: RoleWrite,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        let _ = (guild_id, write, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support role writes".to_string(),
         ))
     }
 

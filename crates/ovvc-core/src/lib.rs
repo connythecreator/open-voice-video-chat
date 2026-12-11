@@ -33,7 +33,7 @@ pub use model::{
     GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
     MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MEMBER_JOINED_V2_KIND_TAG, MemberInfo,
     MemberProfile, PrevConflict, ROSTER_ADOPTED_KIND_TAG, RoleId, RosterAdoption, SearchHit,
-    SignedEvent, decode_canonical, direct_guild_id, now_unix, supported_event_version,
+    SignedEvent, ThreadView, decode_canonical, direct_guild_id, now_unix, supported_event_version,
 };
 pub use policy::{
     CallScope, ClientPolicyFloor, Discovery, GuildPolicy, GuildTopology, HardwareKeys, HubMode,
@@ -43,8 +43,8 @@ pub use policy::{
 pub use roles::{
     AuthorizeFacts, DEFAULT_EVERYONE, MAX_REASON_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_POSITION,
     MAX_ROLES_PER_GUILD, MAX_TIMEOUT_SECS, ModerationTarget, Permission, PermissionDenied, Rank,
-    Role, RoleOverride, authorize, can_manage_definition, can_manage_role, can_moderate, denied,
-    effective_permissions, everyone_role_id, highest_rank, roles_of,
+    Role, RoleOverride, RoleWrite, authorize, can_manage_definition, can_manage_role, can_moderate,
+    denied, effective_permissions, everyone_role_id, highest_rank, roles_of,
 };
 pub use settings::{NotificationSettings, QuietHours};
 pub use storage::{

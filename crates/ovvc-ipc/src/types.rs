@@ -5,6 +5,7 @@ use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
     ChannelView, ClientPolicyFloor, DirectConversation, EventId, EventPage, GuildId, GuildMeta,
     GuildPolicy, Invite, MAX_ATTACHMENT_BYTES, MemberInfo, MemberProfile, SignedEvent, SyncCursor,
+    ThreadView,
 };
 use serde::{Deserialize, Serialize};
 
@@ -71,7 +72,14 @@ use crate::transport::Endpoint;
 /// (`Op::Permissions`). They are appended at the end of [`Op`] and [`Reply`],
 /// behind the new `events-after`, `channel-events-after`, `read-cursor` and
 /// `permissions` daemon names, so an older daemon is never sent one.
-pub const IPC_PROTOCOL: &str = "11.3";
+/// Version 11.4 adds thread creation and listing (`Op::CreateThread`,
+/// `Op::ListThreads`) and the `Reply::Threads` payload. They are appended at
+/// the end of [`Op`] and [`Reply`] behind the `threads` daemon name, so no
+/// older discriminant moves and a new client checks the daemon first.
+/// Version 11.5 appends `Op::RoleWrite`, which carries one [`RoleWrite`] and
+/// reuses `Reply::Event` (or `Reply::Unit` for a clear), behind the
+/// daemon-only `role-write` capability. No existing discriminant moves.
+pub const IPC_PROTOCOL: &str = "11.5";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -176,7 +184,14 @@ pub const IPC_PROTOCOL: &str = "11.3";
 ///    permission read model (`Permissions`) were appended to [`Op`] and
 ///    [`Reply`]. Each is behind its own daemon capability name, so an older
 ///    daemon that never receives one is fine.
-pub const IPC_VERSION: u16 = 30;
+/// 31: protocol 11.4. Thread creation and listing (`CreateThread`,
+///    `ListThreads`) and `Reply::Threads` were appended to [`Op`] and
+///    [`Reply`] behind the daemon-only `threads` capability.
+/// 32: protocol 11.5. `Op::RoleWrite` carries one `RoleWrite` and answers with
+///    `Reply::Event` (or `Reply::Unit` for an override clear), behind the
+///    daemon-only `role-write` capability. It is appended after `ListThreads`
+///    so no existing discriminant moves.
+pub const IPC_VERSION: u16 = 32;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -260,6 +275,21 @@ pub const CAP_READ_CURSOR: &str = "read-cursor";
 /// A frontend checks this before sending [`Op::Permissions`]. The reply is the
 /// local author's own bits only, never another member's.
 pub const CAP_PERMISSIONS: &str = "permissions";
+/// The daemon can create and list threads under a message.
+///
+/// It is advertised by the daemon only. A new frontend checks it before
+/// sending [`Op::CreateThread`] or [`Op::ListThreads`]; keeping it out of
+/// [`CLIENT_CAPABILITIES`] means an older daemon still accepts the new client's
+/// `Hello` instead of rejecting an unknown capability name.
+pub const CAP_THREADS: &str = "threads";
+/// The daemon accepts [`Op::RoleWrite`] for durable role definitions,
+/// assignments and channel overrides.
+///
+/// It is advertised by the daemon only. A frontend checks it before sending a
+/// role write, so an older daemon is never asked for an op it cannot decode
+/// and the UI can say the tab is read-only instead of sending a write it knows
+/// will fail.
+pub const CAP_ROLE_WRITE: &str = "role-write";
 
 /// Everything this build's daemon can serve.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -281,6 +311,8 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_CHANNEL_EVENTS_AFTER,
     CAP_READ_CURSOR,
     CAP_PERMISSIONS,
+    CAP_THREADS,
+    CAP_ROLE_WRITE,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -564,6 +596,7 @@ pub struct ChannelTreeDto {
     pub channels: Vec<ChannelView>,
 }
 
+pub use ovvc_core::RoleWrite;
 pub use ovvc_core::{Diagnostic, ErrorClass, NotificationSettings, QuietHours};
 
 /// Counters for the local member's audio engine in one call.
@@ -958,6 +991,42 @@ pub enum Op {
         guild_id: GuildId,
         channel_id: ChannelId,
     },
+    /// Open a thread under one message. Appended after [`Op::Permissions`] so
+    /// no older discriminant moves; gated by [`CAP_THREADS`].
+    ///
+    /// The parent message must be a message in a text channel. A nested or
+    /// voice/forum parent is refused by the daemon with a stable error.
+    CreateThread {
+        guild_id: GuildId,
+        name: String,
+        parent_message: EventId,
+    },
+    /// Threads under one parent channel, optionally narrowed to a single
+    /// parent message. Appended after [`Op::CreateThread`].
+    ListThreads {
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: Option<EventId>,
+    },
+    /// One durable role write: create, update, delete, assign, revoke, set an
+    /// override or clear one.
+    ///
+    /// The daemon signs as its local identity and appends the event through
+    /// the ordinary local gate, so the same `authorize()` rules, rank checks,
+    /// `@everyone` restrictions and unknown-bit hygiene apply as for an
+    /// imported event. A refused write returns the classed error and writes
+    /// nothing.
+    ///
+    /// The reply is [`Reply::Event`] carrying the signed event that was
+    /// written, except for [`RoleWrite::OverrideClear`], which answers
+    /// [`Reply::Unit`] (the clear still writes a `ChannelOverrideCleared`
+    /// event, which reaches subscribers through the event stream). Appended
+    /// after [`Op::ListThreads`] so no earlier discriminant moves; gated by
+    /// [`CAP_ROLE_WRITE`].
+    RoleWrite {
+        guild_id: GuildId,
+        write: RoleWrite,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1034,6 +1103,9 @@ pub enum Reply {
     Permissions {
         bits: u64,
     },
+    /// Threads in one parent channel, from [`Op::ListThreads`]. Appended after
+    /// [`Reply::Permissions`]; an older daemon never sends it.
+    Threads(Vec<ThreadView>),
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -1409,8 +1481,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "11.3");
-        assert_eq!(IPC_VERSION, 30);
+        assert_eq!(IPC_PROTOCOL, "11.5");
+        assert_eq!(IPC_VERSION, 32);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
         // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
         // both the audio event and the welcome are unsafe to decode from an
@@ -1817,8 +1889,8 @@ mod tests {
 
     #[test]
     fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.3");
-        assert_eq!(IPC_VERSION, 30);
+        assert_eq!(IPC_PROTOCOL, "11.5");
+        assert_eq!(IPC_VERSION, 32);
     }
 
     #[test]
@@ -1863,6 +1935,98 @@ mod tests {
         assert_eq!(roundtrip(&written), written);
         let already = Reply::OptionalEvent(None);
         assert_eq!(roundtrip(&already), already);
+    }
+
+    #[test]
+    fn every_role_write_variant_and_reply_roundtrips() {
+        let guild_id = GuildId([11u8; 32]);
+        let role_id = ovvc_core::RoleId([12u8; 16]);
+        let target = AuthorId([13u8; 32]);
+        let target_channel = ChannelId([14u8; 16]);
+
+        let writes = [
+            RoleWrite::Create {
+                name: "Moderators".to_string(),
+                colour: 0x0011_2233,
+                position: 7,
+                permissions: ovvc_core::Permission::MANAGE_ROLES
+                    | ovvc_core::Permission::VIEW_CHANNEL,
+            },
+            RoleWrite::Update {
+                role_id,
+                name: "Mods".to_string(),
+                colour: 0,
+                position: 8,
+                permissions: ovvc_core::Permission::VIEW_CHANNEL,
+            },
+            RoleWrite::Delete { role_id },
+            RoleWrite::Assign { role_id, target },
+            RoleWrite::Revoke { role_id, target },
+            RoleWrite::OverrideSet {
+                role_id,
+                target_channel,
+                allow: ovvc_core::Permission::VIEW_CHANNEL,
+                deny: ovvc_core::Permission::SEND_MESSAGES,
+            },
+            RoleWrite::OverrideClear {
+                role_id,
+                target_channel,
+            },
+        ];
+        for write in writes {
+            let request = Op::RoleWrite {
+                guild_id,
+                write: write.clone(),
+            };
+            assert_eq!(roundtrip(&request), request);
+        }
+
+        let identity = ovvc_core::Identity::from_seed([15u8; 32]);
+        let event = identity
+            .sign_body(ovvc_core::EventBody {
+                version: ovvc_core::EVENT_VERSION,
+                guild_id,
+                channel_id: None,
+                author: identity.author_id(),
+                seq: 0,
+                lamport: 1,
+                timestamp: ovvc_core::now_unix(),
+                prev: None,
+                kind: ovvc_core::EventKind::RoleCreated {
+                    role_id,
+                    name: "Moderators".to_string(),
+                    colour: 0,
+                    position: 7,
+                    permissions: ovvc_core::Permission::VIEW_CHANNEL,
+                    hoist: false,
+                },
+            })
+            .expect("sign role event");
+        let written = Reply::Event(event);
+        assert_eq!(roundtrip(&written), written);
+        // A clear answers with a bare unit, not a new reply variant.
+        let cleared = Reply::Unit;
+        assert_eq!(roundtrip(&cleared), cleared);
+    }
+
+    #[test]
+    fn the_role_write_capability_is_advertised_by_the_daemon() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_ROLE_WRITE));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_ROLE_WRITE));
+        let welcome = Welcome::for_daemon(
+            "0.1.0",
+            AuthorId([1u8; 32]),
+            "00",
+            None,
+            "/d",
+            Endpoint::Unix("/s".into()),
+        );
+        assert!(
+            welcome
+                .capabilities
+                .iter()
+                .any(|name| name == CAP_ROLE_WRITE)
+        );
     }
 
     #[test]
@@ -1916,5 +2080,55 @@ mod tests {
             bits: ovvc_core::Permission::VIEW_CHANNEL,
         };
         assert_eq!(roundtrip(&limited), limited);
+    }
+
+    #[test]
+    fn the_thread_ops_and_reply_roundtrip() {
+        let guild_id = GuildId([7u8; 32]);
+        let channel_id = ChannelId([8u8; 16]);
+        let thread_id = ChannelId([9u8; 16]);
+        let parent_message = EventId([10u8; 32]);
+
+        for op in [
+            Op::CreateThread {
+                guild_id,
+                name: "follow-up".to_string(),
+                parent_message,
+            },
+            Op::ListThreads {
+                guild_id,
+                parent_channel: channel_id,
+                parent_message: Some(parent_message),
+            },
+            Op::ListThreads {
+                guild_id,
+                parent_channel: channel_id,
+                parent_message: None,
+            },
+        ] {
+            assert_eq!(roundtrip(&op), op);
+        }
+
+        let view = ChannelView {
+            id: thread_id,
+            guild_id,
+            name: "follow-up".to_string(),
+            created_by: AuthorId([11u8; 32]),
+            created_at: 12,
+            kind: ChannelKind::Thread,
+            parent: None,
+        };
+        let threads = Reply::Threads(vec![ThreadView {
+            channel: view,
+            parent_channel: channel_id,
+            parent_message,
+        }]);
+        assert_eq!(roundtrip(&threads), threads);
+    }
+
+    #[test]
+    fn threads_is_a_daemon_only_capability() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_THREADS));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_THREADS));
     }
 }

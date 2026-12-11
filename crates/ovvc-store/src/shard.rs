@@ -74,6 +74,13 @@ pub(crate) const CATEGORIES: TableDefinition<&[u8], &[u8]> = TableDefinition::ne
 /// A channel's kind and parent category.
 pub(crate) const CHANNEL_LAYOUT: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("channel_layout");
+/// A thread channel's parent message, keyed by guild and thread channel id.
+///
+/// The value is a 32-byte event id. It lives in its own table
+/// rather than widening `ChannelLayout`, so a shard written before threads
+/// existed still decodes its layout rows byte-for-byte.
+pub(crate) const THREAD_PARENT: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("thread_parent");
 /// How far recovery has validated a guild's log. Lives in the meta shard, so
 /// losing `index.redb` forces a rebuild rather than leaving the guild shards
 /// claiming an index the meta directory no longer has.
@@ -272,6 +279,7 @@ impl ShardRouter {
             || !table_exists(&db, EVENTS_BY_GUILD)?
             || !table_exists(&db, ROSTER_MARKER)?
             || !table_exists(&db, ROLES)?
+            || !table_exists(&db, THREAD_PARENT)?
             || !table_exists(&db, PROFILES)?
             || !table_exists(&db, MESSAGE_EDITS)?
             || !table_exists(&db, DM_ANNOUNCEMENTS)?
@@ -480,6 +488,7 @@ fn initialize_guild(db: &Database) -> Result<()> {
     txn.open_table(READ_STATE)?;
     txn.open_table(CATEGORIES)?;
     txn.open_table(CHANNEL_LAYOUT)?;
+    txn.open_table(THREAD_PARENT)?;
     txn.open_table(MEMBER_HISTORY)?;
     txn.open_table(ROSTER_ADOPTION)?;
     txn.open_table(ROSTER_MARKER)?;

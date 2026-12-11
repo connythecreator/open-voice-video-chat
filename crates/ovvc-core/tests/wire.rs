@@ -256,6 +256,12 @@ fn channel_organisation_events_roundtrip_and_verify() {
             kind: ChannelKind::Voice,
             parent: Some(category),
         },
+        EventKind::ChannelCreatedV3 {
+            name: "follow-up".to_string(),
+            kind: ChannelKind::Thread,
+            parent: None,
+            parent_message: Some(EventId([26u8; 32])),
+        },
         EventKind::ChannelRenamed {
             target: channel,
             name: "daily-standup".to_string(),

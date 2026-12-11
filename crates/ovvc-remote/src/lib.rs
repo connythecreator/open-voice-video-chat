@@ -25,13 +25,13 @@ use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
     ChannelView, CoreError, DirectConversation, EventId, EventPage, GuildId, GuildMeta, Invite,
-    MemberInfo, MemberProfile, QuietHours, SignedEvent, SyncCursor,
+    MemberInfo, MemberProfile, QuietHours, RoleWrite, SignedEvent, SyncCursor, ThreadView,
 };
 use ovvc_ipc::{
     CAP_AUDIO_DEVICES, CAP_CAPABILITIES, CAP_CHANNEL_EVENTS_AFTER, CAP_EVENTS_AFTER,
-    CAP_PERMISSIONS, CAP_READ_CURSOR, DaemonCapabilities, DaemonClient, DaemonEvent,
-    DaemonStatusDto, Endpoint, ErrorKind, IPC_PROTOCOL, NotificationReason, NotificationSettings,
-    Op, PolicyView, Reply, VoiceAudioStats, endpoint_ready, protocol_major,
+    CAP_PERMISSIONS, CAP_READ_CURSOR, CAP_ROLE_WRITE, DaemonCapabilities, DaemonClient,
+    DaemonEvent, DaemonStatusDto, Endpoint, ErrorKind, IPC_PROTOCOL, NotificationReason,
+    NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats, endpoint_ready, protocol_major,
 };
 #[cfg(unix)]
 use ovvc_ipc::{default_socket_path, read_daemon_info};
@@ -807,6 +807,38 @@ impl RemoteClient {
         }
     }
 
+    pub fn create_thread(
+        &self,
+        guild_id: GuildId,
+        name: &str,
+        parent_message: EventId,
+    ) -> ClientResult<ChannelMeta> {
+        match self.call(Op::CreateThread {
+            guild_id,
+            name: name.to_string(),
+            parent_message,
+        })? {
+            Reply::Channel(channel) => Ok(channel),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn list_threads(
+        &self,
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: Option<EventId>,
+    ) -> ClientResult<Vec<ThreadView>> {
+        match self.call(Op::ListThreads {
+            guild_id,
+            parent_channel,
+            parent_message,
+        })? {
+            Reply::Threads(threads) => Ok(threads),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub fn create_category(&self, guild_id: GuildId, name: &str) -> ClientResult<CategoryMeta> {
         match self.call(Op::CreateCategory {
             guild_id,
@@ -1343,6 +1375,30 @@ impl RemoteClient {
             channel_id,
         })? {
             Reply::ReadCursor { cursor } => Ok(cursor),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Apply one durable role write on the daemon.
+    ///
+    /// `Some` is the signed event the daemon wrote. `None` is
+    /// [`RoleWrite::OverrideClear`], whose reply is `Unit`; the clear still
+    /// writes a `ChannelOverrideCleared` event, which arrives on the event
+    /// stream like any other write. A daemon that predates the role-write op
+    /// is refused before any request is sent.
+    pub fn role_write(
+        &self,
+        guild_id: GuildId,
+        write: RoleWrite,
+    ) -> ClientResult<Option<SignedEvent>> {
+        if !self.supports(CAP_ROLE_WRITE) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the role-write capability"
+            )));
+        }
+        match self.call(Op::RoleWrite { guild_id, write })? {
+            Reply::Event(event) => Ok(Some(event)),
+            Reply::Unit => Ok(None),
             other => Err(unexpected(other)),
         }
     }

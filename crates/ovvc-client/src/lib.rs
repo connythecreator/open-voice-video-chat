@@ -68,9 +68,9 @@ pub use ovvc_core::{
     MAX_ATTACHMENT_MIME_BYTES, MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_MESSAGE,
     MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
     MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, NotificationSettings,
-    QuietHours, Reaction, ReplyRef, SearchHit, SearchPage, SharedStorage, SignedEvent, Storage,
-    SyncCursor, TimelineEntry, direct_guild_id, has_mention_syntax, hash_bytes, human_size,
-    parse_mentions, shared_storage, timeline, toggle_id,
+    QuietHours, Reaction, ReplyRef, RoleWrite, SearchHit, SearchPage, SharedStorage, SignedEvent,
+    Storage, SyncCursor, ThreadView, TimelineEntry, direct_guild_id, has_mention_syntax,
+    hash_bytes, human_size, parse_mentions, shared_storage, timeline, toggle_id,
 };
 pub use ovvc_core::{Diagnostic, ErrorClass};
 pub use ovvc_media::VoiceAudioStats;
@@ -370,6 +370,36 @@ impl Client {
             self.publish(guild_id, event);
         }
         Ok(channel)
+    }
+
+    /// Open a thread under `parent_message` and broadcast its
+    /// `ChannelCreatedV3` event, so peers that are online see the thread
+    /// immediately instead of waiting for the next history sync.
+    pub fn create_thread(
+        &self,
+        guild_id: GuildId,
+        name: &str,
+        parent_message: EventId,
+    ) -> Result<ChannelMeta> {
+        let (channel, event) =
+            self.store()
+                .create_thread(guild_id, name, parent_message, &self.runtime.identity)?;
+        if let Some(event) = event {
+            self.publish(guild_id, event);
+        }
+        Ok(channel)
+    }
+
+    /// Threads under one parent channel, optionally narrowed to one message.
+    pub fn list_threads(
+        &self,
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: Option<EventId>,
+    ) -> Result<Vec<ThreadView>> {
+        Ok(self
+            .store()
+            .list_threads(guild_id, Some(parent_channel), parent_message)?)
     }
 
     /// Rename a channel and broadcast the rename.
@@ -1092,6 +1122,27 @@ impl Client {
                 return Ok(cursor);
             }
         }
+    }
+
+    /// Apply one durable role write and broadcast the signed event.
+    ///
+    /// The store allocates a role id for [`RoleWrite::Create`], validates the
+    /// definition structurally and appends the event through the ordinary
+    /// local gate, so the same authorization rules an imported event meets
+    /// apply here. A refused write returns the gate's error and writes
+    /// nothing.
+    ///
+    /// `Some` is the event that was written. `None` is
+    /// [`RoleWrite::OverrideClear`], whose IPC reply is `Unit`; the clear still
+    /// writes a `ChannelOverrideCleared` event, which this method broadcasts
+    /// and which subscribers receive on the event stream.
+    pub fn role_write(&self, guild_id: GuildId, write: RoleWrite) -> Result<Option<SignedEvent>> {
+        let clears = matches!(&write, RoleWrite::OverrideClear { .. });
+        let event = self
+            .store()
+            .append_role_write(guild_id, write, &self.runtime.identity)?;
+        self.publish(guild_id, event.clone());
+        Ok(if clears { None } else { Some(event) })
     }
 
     /// The effective permission bits the local author holds in one channel.
