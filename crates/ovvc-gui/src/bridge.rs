@@ -146,6 +146,19 @@ impl Bridge {
     }
 }
 
+/// Turn one daemon event into the message the UI thread should receive.
+///
+/// The daemon's `Resync` is a request to refetch from storage, not an event to
+/// fold into the incremental view, so it becomes [`Message::Resync`] and takes
+/// the same path as a lag the bridge sees on its own receiver.
+fn event_message(event: DaemonEvent) -> Message {
+    if matches!(event, DaemonEvent::Resync { .. }) {
+        Message::Resync
+    } else {
+        Message::Event(event)
+    }
+}
+
 async fn supervisor(
     endpoint: Endpoint,
     cache_dir: PathBuf,
@@ -228,11 +241,7 @@ async fn supervisor(
                         // socket, which the local receiver cannot see. Reuse
                         // the same refetch path as our own `Lagged` instead of
                         // folding the signal into the incremental view.
-                        if matches!(event, DaemonEvent::Resync { .. }) {
-                            let _ = messages.send(Message::Resync).await;
-                        } else {
-                            let _ = messages.send(Message::Event(event)).await;
-                        }
+                        let _ = messages.send(event_message(event)).await;
                         ctx.request_repaint();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -436,5 +445,20 @@ mod tests {
         assert_eq!(safe_file_name("a\u{1}b"), "a_b");
         assert_eq!(safe_file_name(&"x".repeat(200)).len(), 80);
         assert!(!safe_file_name(&format!("{}.txt", "..".repeat(50))).starts_with('.'));
+    }
+
+    #[test]
+    fn a_daemon_resync_uses_the_application_refetch_path() {
+        assert!(matches!(
+            event_message(DaemonEvent::Resync { skipped: 4 }),
+            Message::Resync
+        ));
+        assert!(matches!(
+            event_message(DaemonEvent::Connected {
+                daemon_version: "0.1.0".to_string(),
+                author_id: AuthorId([0; 32]),
+            }),
+            Message::Event(DaemonEvent::Connected { .. })
+        ));
     }
 }

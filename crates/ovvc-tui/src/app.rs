@@ -3614,6 +3614,42 @@ mod tests {
     }
 
     #[test]
+    fn a_resync_event_reloads_the_transcript_from_storage() {
+        let (_dir, client, mut app, _id) = app_with_message();
+        let guild = app.current_guild().expect("guild").id;
+        let channel = app.current_channel().expect("channel").id;
+        // A message that arrived while the event stream was lagging: the
+        // incremental handler never saw it, so only a storage refetch can put
+        // it in the window.
+        let missed = client
+            .post_message(guild, channel, "arrived while the event stream lagged")
+            .expect("missed message")
+            .id()
+            .expect("missing id");
+
+        app.on_client_event_result(Ok(ClientEvent::Resync { skipped: 5 }));
+        assert!(
+            app.status.contains("history may be stale"),
+            "status must warn that history is stale, got {:?}",
+            app.status
+        );
+        assert!(
+            app.messages
+                .iter()
+                .all(|event| event.id().ok() != Some(missed)),
+            "the missed message was not loaded before the refetch"
+        );
+
+        app.flush_dirty();
+        assert!(
+            app.messages
+                .iter()
+                .any(|event| event.id().ok() == Some(missed)),
+            "the resync did not reload the missed message from storage"
+        );
+    }
+
+    #[test]
     fn edit_delete_and_reactions_reach_the_folded_timeline() {
         let (_dir, client, mut app, id) = app_with_message();
         let full = id.to_hex();
