@@ -14,8 +14,8 @@ use std::process::ExitStatus;
 
 use crate::error::{PluginError, Result};
 use crate::manifest::SignedManifest;
-use crate::policy::{PolicyFloor, admit};
-use crate::sandbox::SandboxSupport;
+use crate::policy::{Admitted, PolicyFloor, admit};
+use crate::sandbox::{Sandbox, SandboxSupport};
 
 /// What a completed plugin process produced.
 #[derive(Debug, Clone)]
@@ -27,6 +27,28 @@ pub struct RunOutcome {
     pub stdout: String,
     /// Captured standard error, lossily decoded as UTF-8.
     pub stderr: String,
+}
+
+/// Choose the backend to run an admitted plugin under, and refuse when that
+/// backend cannot grant every capability the plugin was admitted for.
+///
+/// This is the single place backend selection and capability grantability are
+/// decided, shared by the one-shot [`run_plugin`] path and the long-lived
+/// [`crate::PluginHost`]. It performs no admission of its own; callers pass an
+/// [`Admitted`] they already obtained from [`admit`].
+pub fn confine(admitted: &Admitted, support: &SandboxSupport) -> Result<Sandbox> {
+    let Some(sandbox) = support.best() else {
+        return Err(PluginError::NoSandboxBackend);
+    };
+    for capability in admitted.capabilities.iter() {
+        if !sandbox.grants(capability) {
+            return Err(PluginError::CapabilityNotGrantable {
+                backend: sandbox.backend(),
+                capability,
+            });
+        }
+    }
+    Ok(sandbox)
 }
 
 /// Admit and run a third-party plugin under the best available sandbox.
@@ -41,18 +63,7 @@ pub fn run_plugin(
     support: &SandboxSupport,
 ) -> Result<RunOutcome> {
     let admitted = admit(&signed.manifest, &signed.signature, dir, floor)?;
-
-    let Some(sandbox) = support.best() else {
-        return Err(PluginError::NoSandboxBackend);
-    };
-    for capability in admitted.capabilities.iter() {
-        if !sandbox.grants(capability) {
-            return Err(PluginError::CapabilityNotGrantable {
-                backend: sandbox.backend(),
-                capability,
-            });
-        }
-    }
+    let sandbox = confine(&admitted, support)?;
 
     let output = sandbox
         .command(&admitted.dir, &admitted.entrypoint)

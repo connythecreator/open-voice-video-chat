@@ -15,6 +15,12 @@
 //!   bubblewrap is wired to an exec today.
 //! * [`run::run_plugin`] admits a plugin, then starts it under the best
 //!   available backend, and refuses when there is none.
+//! * [`host`] is the long-lived host runtime: it registers admitted plugins,
+//!   keeps one sandboxed process per plugin, enforces a real wall-clock budget,
+//!   and dispatches the typed [`hooks`] vocabulary in a deterministic order.
+//!   Memory limits are cgroup-only and are refused rather than pretended.
+//!
+//! The host is a library; no daemon wiring exists yet.
 //!
 //! # Refuse by default
 //!
@@ -71,6 +77,8 @@ mod hex;
 
 pub mod capability;
 pub mod error;
+pub mod hooks;
+pub mod host;
 pub mod manifest;
 pub mod policy;
 pub mod run;
@@ -78,9 +86,14 @@ pub mod sandbox;
 
 pub use capability::{Capability, CapabilitySet};
 pub use error::{PluginError, Result};
+pub use hooks::{
+    DispatchOutcome, DispatchReport, HookGrants, HookKind, HookKindSet, HookReply, HookRequest,
+    PluginDispatch, ReplyPayload, SkipReason,
+};
+pub use host::{HostConfig, PluginHost, RegisteredPlugin};
 pub use manifest::{
     ABI_VERSION, MANIFEST_SIGNING_DOMAIN, PluginManifest, SignedManifest, file_hash,
 };
 pub use policy::{Admitted, PolicyFloor, admit};
-pub use run::{RunOutcome, run_plugin};
+pub use run::{RunOutcome, confine, run_plugin};
 pub use sandbox::{Backend, BackendState, Sandbox, SandboxSupport};
