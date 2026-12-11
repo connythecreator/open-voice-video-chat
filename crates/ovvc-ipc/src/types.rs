@@ -56,7 +56,12 @@ use crate::transport::Endpoint;
 /// (`media_key_schedule` and `key_confirmed`), so a 10.x frontend would
 /// misdecode the first audio event. The major number is bumped rather than
 /// relying on capability negotiation for a stats shape.
-pub const IPC_PROTOCOL: &str = "11.0";
+/// Version 11.1 adds `DaemonEvent::Resync { skipped }`, sent when a frontend
+/// falls behind the event ring. It is additive like the 9.x event additions, so
+/// the minor number moves and an old frontend that never receives one keeps
+/// working; a frontend that does receive it fails at that event, which is why
+/// the numeric counter also moves.
+pub const IPC_PROTOCOL: &str = "11.1";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -151,7 +156,9 @@ pub const IPC_PROTOCOL: &str = "11.0";
 ///    `media_key_schedule` and `key_confirmed`. The new fields change the
 ///    postcard shape, so the major number is bumped to refuse an old daemon
 ///    at the handshake rather than fail on the first audio event.
-pub const IPC_VERSION: u16 = 27;
+/// 28: protocol 11.1. `DaemonEvent::Resync { skipped }` reports a frontend
+///    that fell behind the event ring; the frontend reloads from storage.
+pub const IPC_VERSION: u16 = 28;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -1291,8 +1298,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "11.0");
-        assert_eq!(IPC_VERSION, 27);
+        assert_eq!(IPC_PROTOCOL, "11.1");
+        assert_eq!(IPC_VERSION, 28);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
         // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
         // both the audio event and the welcome are unsafe to decode from an
@@ -1699,7 +1706,18 @@ mod tests {
 
     #[test]
     fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.0");
-        assert_eq!(IPC_VERSION, 27);
+        assert_eq!(IPC_PROTOCOL, "11.1");
+        assert_eq!(IPC_VERSION, 28);
+    }
+
+    #[test]
+    fn resync_is_a_known_daemon_event() {
+        let event = DaemonEvent::Resync { skipped: 7 };
+        assert_eq!(roundtrip(&event), event);
+        assert!(
+            serde_json::to_string(&event)
+                .expect("resync serialises")
+                .contains("Resync")
+        );
     }
 }
