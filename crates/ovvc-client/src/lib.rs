@@ -69,8 +69,8 @@ pub use ovvc_core::{
     MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
     MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, NotificationSettings,
     QuietHours, Reaction, ReplyRef, SearchHit, SearchPage, SharedStorage, SignedEvent, Storage,
-    SyncCursor, TimelineEntry, direct_guild_id, has_mention_syntax, hash_bytes, human_size,
-    parse_mentions, shared_storage, timeline, toggle_id,
+    SyncCursor, ThreadView, TimelineEntry, direct_guild_id, has_mention_syntax, hash_bytes,
+    human_size, parse_mentions, shared_storage, timeline, toggle_id,
 };
 pub use ovvc_core::{Diagnostic, ErrorClass};
 pub use ovvc_media::VoiceAudioStats;
@@ -370,6 +370,36 @@ impl Client {
             self.publish(guild_id, event);
         }
         Ok(channel)
+    }
+
+    /// Open a thread under `parent_message` and broadcast its
+    /// `ChannelCreatedV3` event, so peers that are online see the thread
+    /// immediately instead of waiting for the next history sync.
+    pub fn create_thread(
+        &self,
+        guild_id: GuildId,
+        name: &str,
+        parent_message: EventId,
+    ) -> Result<ChannelMeta> {
+        let (channel, event) =
+            self.store()
+                .create_thread(guild_id, name, parent_message, &self.runtime.identity)?;
+        if let Some(event) = event {
+            self.publish(guild_id, event);
+        }
+        Ok(channel)
+    }
+
+    /// Threads under one parent channel, optionally narrowed to one message.
+    pub fn list_threads(
+        &self,
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: Option<EventId>,
+    ) -> Result<Vec<ThreadView>> {
+        Ok(self
+            .store()
+            .list_threads(guild_id, Some(parent_channel), parent_message)?)
     }
 
     /// Rename a channel and broadcast the rename.

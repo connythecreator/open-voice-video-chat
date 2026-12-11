@@ -5,6 +5,7 @@ use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
     ChannelView, ClientPolicyFloor, DirectConversation, EventId, EventPage, GuildId, GuildMeta,
     GuildPolicy, Invite, MAX_ATTACHMENT_BYTES, MemberInfo, MemberProfile, SignedEvent, SyncCursor,
+    ThreadView,
 };
 use serde::{Deserialize, Serialize};
 
@@ -71,7 +72,11 @@ use crate::transport::Endpoint;
 /// (`Op::Permissions`). They are appended at the end of [`Op`] and [`Reply`],
 /// behind the new `events-after`, `channel-events-after`, `read-cursor` and
 /// `permissions` daemon names, so an older daemon is never sent one.
-pub const IPC_PROTOCOL: &str = "11.3";
+/// Version 11.4 adds thread creation and listing (`Op::CreateThread`,
+/// `Op::ListThreads`) and the `Reply::Threads` payload. They are appended at
+/// the end of [`Op`] and [`Reply`] behind the `threads` daemon name, so no
+/// older discriminant moves and a new client checks the daemon first.
+pub const IPC_PROTOCOL: &str = "11.4";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -176,7 +181,10 @@ pub const IPC_PROTOCOL: &str = "11.3";
 ///    permission read model (`Permissions`) were appended to [`Op`] and
 ///    [`Reply`]. Each is behind its own daemon capability name, so an older
 ///    daemon that never receives one is fine.
-pub const IPC_VERSION: u16 = 30;
+/// 31: protocol 11.4. Thread creation and listing (`CreateThread`,
+///    `ListThreads`) and `Reply::Threads` were appended to [`Op`] and
+///    [`Reply`] behind the daemon-only `threads` capability.
+pub const IPC_VERSION: u16 = 31;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -260,6 +268,13 @@ pub const CAP_READ_CURSOR: &str = "read-cursor";
 /// A frontend checks this before sending [`Op::Permissions`]. The reply is the
 /// local author's own bits only, never another member's.
 pub const CAP_PERMISSIONS: &str = "permissions";
+/// The daemon can create and list threads under a message.
+///
+/// It is advertised by the daemon only. A new frontend checks it before
+/// sending [`Op::CreateThread`] or [`Op::ListThreads`]; keeping it out of
+/// [`CLIENT_CAPABILITIES`] means an older daemon still accepts the new client's
+/// `Hello` instead of rejecting an unknown capability name.
+pub const CAP_THREADS: &str = "threads";
 
 /// Everything this build's daemon can serve.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -281,6 +296,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_CHANNEL_EVENTS_AFTER,
     CAP_READ_CURSOR,
     CAP_PERMISSIONS,
+    CAP_THREADS,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -958,6 +974,23 @@ pub enum Op {
         guild_id: GuildId,
         channel_id: ChannelId,
     },
+    /// Open a thread under one message. Appended after [`Op::Permissions`] so
+    /// no older discriminant moves; gated by [`CAP_THREADS`].
+    ///
+    /// The parent message must be a message in a text channel. A nested or
+    /// voice/forum parent is refused by the daemon with a stable error.
+    CreateThread {
+        guild_id: GuildId,
+        name: String,
+        parent_message: EventId,
+    },
+    /// Threads under one parent channel, optionally narrowed to a single
+    /// parent message. Appended after [`Op::CreateThread`].
+    ListThreads {
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: Option<EventId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1034,6 +1067,9 @@ pub enum Reply {
     Permissions {
         bits: u64,
     },
+    /// Threads in one parent channel, from [`Op::ListThreads`]. Appended after
+    /// [`Reply::Permissions`]; an older daemon never sends it.
+    Threads(Vec<ThreadView>),
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -1409,8 +1445,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "11.3");
-        assert_eq!(IPC_VERSION, 30);
+        assert_eq!(IPC_PROTOCOL, "11.4");
+        assert_eq!(IPC_VERSION, 31);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
         // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
         // both the audio event and the welcome are unsafe to decode from an
@@ -1817,8 +1853,8 @@ mod tests {
 
     #[test]
     fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.3");
-        assert_eq!(IPC_VERSION, 30);
+        assert_eq!(IPC_PROTOCOL, "11.4");
+        assert_eq!(IPC_VERSION, 31);
     }
 
     #[test]
@@ -1916,5 +1952,55 @@ mod tests {
             bits: ovvc_core::Permission::VIEW_CHANNEL,
         };
         assert_eq!(roundtrip(&limited), limited);
+    }
+
+    #[test]
+    fn the_thread_ops_and_reply_roundtrip() {
+        let guild_id = GuildId([7u8; 32]);
+        let channel_id = ChannelId([8u8; 16]);
+        let thread_id = ChannelId([9u8; 16]);
+        let parent_message = EventId([10u8; 32]);
+
+        for op in [
+            Op::CreateThread {
+                guild_id,
+                name: "follow-up".to_string(),
+                parent_message,
+            },
+            Op::ListThreads {
+                guild_id,
+                parent_channel: channel_id,
+                parent_message: Some(parent_message),
+            },
+            Op::ListThreads {
+                guild_id,
+                parent_channel: channel_id,
+                parent_message: None,
+            },
+        ] {
+            assert_eq!(roundtrip(&op), op);
+        }
+
+        let view = ChannelView {
+            id: thread_id,
+            guild_id,
+            name: "follow-up".to_string(),
+            created_by: AuthorId([11u8; 32]),
+            created_at: 12,
+            kind: ChannelKind::Thread,
+            parent: None,
+        };
+        let threads = Reply::Threads(vec![ThreadView {
+            channel: view,
+            parent_channel: channel_id,
+            parent_message,
+        }]);
+        assert_eq!(roundtrip(&threads), threads);
+    }
+
+    #[test]
+    fn threads_is_a_daemon_only_capability() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_THREADS));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_THREADS));
     }
 }

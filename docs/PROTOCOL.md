@@ -21,7 +21,7 @@ refused at the boundary instead of being misread.
 | Invite | 3, with versions 1 and 2 decodable | `INVITE_VERSION` |
 | Guild sync protocol | `/ovvc/3`, with `/ovvc/2` refused at the handshake | `PROTOCOL` |
 | Control plane | 11 | `CONTROL_VERSION` |
-| Local IPC | 11.3, flat counter 30 | `IPC_PROTOCOL`, `IPC_VERSION` |
+| Local IPC | 11.4, flat counter 31 | `IPC_PROTOCOL`, `IPC_VERSION` |
 | Guild policy | 2 | `POLICY_VERSION` |
 | Configuration file | 2 | `CONFIG_VERSION` |
 | Media packet | 1 | `MEDIA_VERSION` |
@@ -342,18 +342,20 @@ another user on the same host cannot attach.
   After the handshake the limit is `MAX_ATTACHMENT_BYTES` plus 1 MiB, because
   `PutBlob` carries a whole attachment in one frame, so neither end needs a
   chunked upload protocol.
-* **Compatibility.** `IPC_PROTOCOL` is 11.3 and the flat `IPC_VERSION` counter
-  is 28. Compatibility is decided on the major number alone, so an 11.x client
+* **Compatibility.** `IPC_PROTOCOL` is 11.4 and the flat `IPC_VERSION` counter
+  is 31. Compatibility is decided on the major number alone, so an 11.x client
   and an 11.y daemon keep talking when only additive frames changed. A
   postcard-incompatible shape change bumps the major number. Version 10.0
   added the adaptive voice-profile fields to `VoiceAudioStats`; version 11.0
   added `media_key_schedule` and `key_confirmed`, a postcard shape change that
   a 10.x frontend cannot decode; version 11.1 adds `DaemonEvent::Resync
-  { skipped }` (`91a5575`), an additive frame.
+  { skipped }` (`91a5575`), an additive frame. Version 11.4 appends
+  `Op::CreateThread`, `Op::ListThreads` and `Reply::Threads` behind the
+  daemon-only `threads` capability, so no older discriminant moves.
 * **Capabilities.** The registry is closed and both ends only advertise known
   names. The daemon advertises `voice`, `voice-audio`, `control`, `presence`,
-  `typing`, `dm`, `attachments`, `notifications`, `policy`, `capabilities` and
-  `pq-hybrid`. A frontend also advertises `theme`. An unknown client capability
+  `typing`, `dm`, `attachments`, `notifications`, `policy`, `capabilities`,
+  `pq-hybrid` and `threads`. A frontend also advertises `theme`. An unknown client capability
   is rejected so a new client cannot assume an old daemon understands it.
 * **Runtime report.** `Op::Capabilities` returns what this build actually
   compiled and selected: audio backends, the selected backend, implemented

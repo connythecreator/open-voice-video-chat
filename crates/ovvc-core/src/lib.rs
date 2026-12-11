@@ -33,7 +33,7 @@ pub use model::{
     GuildMeta, MAX_EMOJI_BYTES, MAX_MENTIONS, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
     MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MEMBER_JOINED_V2_KIND_TAG, MemberInfo,
     MemberProfile, PrevConflict, ROSTER_ADOPTED_KIND_TAG, RoleId, RosterAdoption, SearchHit,
-    SignedEvent, decode_canonical, direct_guild_id, now_unix, supported_event_version,
+    SignedEvent, ThreadView, decode_canonical, direct_guild_id, now_unix, supported_event_version,
 };
 pub use policy::{
     CallScope, ClientPolicyFloor, Discovery, GuildPolicy, GuildTopology, HardwareKeys, HubMode,

@@ -309,6 +309,19 @@ pub enum EventKind {
         kind: ChannelKind,
         parent: Option<ChannelId>,
     },
+    /// A channel that can also name the message it was opened from.
+    ///
+    /// This is the thread creation event. `parent_message` is `Some` exactly
+    /// when `kind` is [`ChannelKind::Thread`]; the thread's parent channel is
+    /// the channel that message belongs to, so it is not repeated here. A peer
+    /// that predates the kind treats it as `Unknown` and keeps the bytes, the
+    /// same compatibility rule [`EventKind::ChannelCreatedV2`] follows.
+    ChannelCreatedV3 {
+        name: String,
+        kind: ChannelKind,
+        parent: Option<ChannelId>,
+        parent_message: Option<EventId>,
+    },
     /// Renames an existing channel. The target travels in `channel_id`.
     ///
     /// Any member may rename for now; Phase 2.1 makes this a permission once
@@ -536,10 +549,16 @@ impl AdmissionProof {
 
 /// What a channel is for.
 ///
-/// Text and announcement channels are fully backed today. Voice and forum are
-/// declared so the sidebar, dialogs and event log can carry them now; media
-/// sessions land in Phase 3 and threads in Phase 2.5, and until then the
+/// Text, announcement and thread channels carry messages today. Voice and forum
+/// are declared so the sidebar, dialogs and event log can carry them now; media
+/// sessions land in Phase 3 and forum threads after that, and until then the
 /// frontends show an honest placeholder instead of pretending to join.
+///
+/// [`ChannelKind::Thread`] is a channel with a parent message, not a separate
+/// event log: the thread's id is a normal [`ChannelId`] and its messages are
+/// ordinary message events keyed by that id, so edits, reactions, replies,
+/// search and history all work unchanged. The parent message is carried by
+/// [`EventKind::ChannelCreatedV3`] and stored in the thread's parent row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ChannelKind {
     #[default]
@@ -547,6 +566,9 @@ pub enum ChannelKind {
     Announcement,
     Voice,
     Forum,
+    /// A channel opened from one message in a text channel. Threads do not
+    /// nest: their parent message must belong to a non-thread text channel.
+    Thread,
 }
 
 impl ChannelKind {
@@ -557,6 +579,7 @@ impl ChannelKind {
             ChannelKind::Announcement => '!',
             ChannelKind::Voice => '~',
             ChannelKind::Forum => '?',
+            ChannelKind::Thread => '>',
         }
     }
 
@@ -566,13 +589,17 @@ impl ChannelKind {
             ChannelKind::Announcement => "announcement",
             ChannelKind::Voice => "voice",
             ChannelKind::Forum => "forum",
+            ChannelKind::Thread => "thread",
         }
     }
 
     /// Whether the channel can carry messages today. A voice or forum channel
     /// opens a placeholder rather than a transcript.
     pub const fn is_textual(self) -> bool {
-        matches!(self, ChannelKind::Text | ChannelKind::Announcement)
+        matches!(
+            self,
+            ChannelKind::Text | ChannelKind::Announcement | ChannelKind::Thread
+        )
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -581,6 +608,7 @@ impl ChannelKind {
             "announcement" | "announce" => Some(ChannelKind::Announcement),
             "voice" => Some(ChannelKind::Voice),
             "forum" => Some(ChannelKind::Forum),
+            "thread" => Some(ChannelKind::Thread),
             _ => None,
         }
     }
@@ -598,6 +626,23 @@ pub struct ChannelView {
     pub created_at: u64,
     pub kind: ChannelKind,
     pub parent: Option<ChannelId>,
+}
+
+/// A thread resolved to the channel it lives in and the message it was opened
+/// from.
+///
+/// [`ChannelView`] stays exactly as it was: adding a field there would break
+/// every existing struct literal (including the GUI's) and every old postcard
+/// caller. A thread is still a channel, so its view is embedded rather than
+/// duplicated, and the two thread-only fields live here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadView {
+    /// The thread's channel row and layout (kind is [`ChannelKind::Thread`]).
+    pub channel: ChannelView,
+    /// The text channel the parent message belongs to.
+    pub parent_channel: ChannelId,
+    /// The message the thread was opened from.
+    pub parent_message: EventId,
 }
 
 /// A named channel category.
@@ -985,6 +1030,12 @@ event_kind_table! {
         kind: ChannelKind,
         parent: Option<ChannelId>
     } = 14,
+    ChannelCreatedV3 {
+        name: String,
+        kind: ChannelKind,
+        parent: Option<ChannelId>,
+        parent_message: Option<EventId>
+    } = 45,
     ChannelRenamed { target: ChannelId, name: String } = 15,
     ChannelMoved { target: ChannelId, parent: Option<ChannelId> } = 16,
     MemberProfileUpdated {
@@ -1499,6 +1550,15 @@ mod tests {
                 "OwnershipTransferred",
                 EventKind::OwnershipTransferred { target: peer },
             ),
+            (
+                "ChannelCreatedV3",
+                EventKind::ChannelCreatedV3 {
+                    name: "follow-up".to_string(),
+                    kind: ChannelKind::Thread,
+                    parent: None,
+                    parent_message: Some(target),
+                },
+            ),
         ]
     }
 
@@ -1573,7 +1633,13 @@ mod tests {
         ];
 
         let kinds = sample_kinds();
-        let start = kinds.len() - expected.len();
+        // The role block is not the tail of the sample list any more:
+        // `ChannelCreatedV3` (tag 45) follows it. Find the block by name so a
+        // later additive kind cannot silently shift this pin.
+        let start = kinds
+            .iter()
+            .position(|(name, _)| *name == "RoleCreated")
+            .expect("the role sample block is present");
         for (offset, (name, expected_hex)) in expected.iter().enumerate() {
             assert_eq!(kinds[start + offset].0, *name, "golden vector order");
             let actual = hex::encode(
@@ -1734,6 +1800,38 @@ mod tests {
                 "kind_payload",
             ]
             .as_slice()
+        );
+    }
+
+    #[test]
+    fn thread_is_a_textual_channel_kind() {
+        let encoded = postcard::to_allocvec(&ChannelKind::Thread).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<ChannelKind>(&encoded).unwrap(),
+            ChannelKind::Thread
+        );
+        assert_eq!(ChannelKind::Thread.label(), "thread");
+        assert_eq!(ChannelKind::Thread.glyph(), '>');
+        assert!(ChannelKind::Thread.is_textual());
+        assert_eq!(ChannelKind::from_name("thread"), Some(ChannelKind::Thread));
+        assert_eq!(ChannelKind::from_name("Thread"), Some(ChannelKind::Thread));
+    }
+
+    /// The thread creation kind is a new tag, not a field added to
+    /// `ChannelCreatedV2`, so this vector pins both the tag and the
+    /// `(name, kind, parent, parent_message)` tuple.
+    #[test]
+    fn thread_creation_wire_vector_is_pinned() {
+        let kind = EventKind::ChannelCreatedV3 {
+            name: "follow-up".to_string(),
+            kind: ChannelKind::Thread,
+            parent: None,
+            parent_message: Some(EventId([8u8; 32])),
+        };
+        let actual = hex::encode(golden_body(kind).canonical_bytes().unwrap());
+        assert_eq!(
+            actual,
+            "020101010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030405060107070707070707070707070707070707070707070707070707070707070707072d2d09666f6c6c6f772d75700400010808080808080808080808080808080808080808080808080808080808080808"
         );
     }
 

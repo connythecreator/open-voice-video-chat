@@ -3082,6 +3082,7 @@ impl App {
                     }
                     EventKind::ChannelCreated { .. }
                     | EventKind::ChannelCreatedV2 { .. }
+                    | EventKind::ChannelCreatedV3 { .. }
                     | EventKind::CategoryCreated { .. }
                     | EventKind::ChannelRenamed { .. }
                     | EventKind::ChannelMoved { .. } => {

@@ -671,6 +671,22 @@ fn sorted(mut values: Vec<String>) -> Vec<String> {
     values
 }
 
+/// The short event id printed by `ovvc history` for the line ending in `body`.
+fn event_short_for(history: &str, body: &str) -> String {
+    let line = history
+        .lines()
+        .find(|line| line.starts_with('[') && line.ends_with(body))
+        .unwrap_or_else(|| panic!("no history line ends with {body:?}:\n{history}"));
+    let rest = line
+        .split_once("] ")
+        .unwrap_or_else(|| panic!("unexpected history line: {line:?}"))
+        .1;
+    rest.split_once(' ')
+        .unwrap_or_else(|| panic!("unexpected history line: {line:?}"))
+        .0
+        .to_string()
+}
+
 /// Re-run a CLI command until its stdout contains `needle`.
 ///
 /// Profile and direct-message changes cross the network as ordinary events,
@@ -800,6 +816,68 @@ fn bidirectional_messages() {
 
     pair.b_chat.send_line("hello from B");
     pair.a_chat.wait_for("hello from B", NET);
+
+    pair.a_chat.quit_and_wait();
+    pair.b_chat.quit_and_wait();
+}
+
+#[test]
+fn threads_are_listed_and_kept_out_of_the_parent_history() {
+    let _guard = serial();
+    let mut pair = connect_pair("e2e-threads");
+
+    pair.a.send(&pair.guild, "general", "thread root");
+    // B needs the root before it can resolve the thread's parent.
+    wait_for_cli(
+        &pair.b,
+        &["history", &pair.guild, "general", "--limit", "20"],
+        NET,
+        "thread root",
+    );
+    let history = pair.a.history(&pair.guild, "general", 20);
+    let root = event_short_for(&history, "thread root");
+
+    pair.a
+        .ok(&[
+            "channel",
+            "create",
+            &pair.guild,
+            "topic",
+            "--thread-of",
+            &root,
+        ])
+        .require_success();
+    pair.a.send(&pair.guild, "topic", "thread reply from A");
+
+    // The thread and its message cross the network as ordinary events.
+    let list_args = ["thread", "list", &pair.guild, "general", &root];
+    wait_for_cli(&pair.b, &list_args, NET, "topic");
+    pair.b.send(&pair.guild, "topic", "thread reply from B");
+    wait_for_cli(
+        &pair.a,
+        &["history", &pair.guild, "topic", "--limit", "50"],
+        NET,
+        "thread reply from B",
+    );
+
+    // The parent history sees the root and neither thread reply; the thread
+    // history sees both replies and not the root.
+    let parent_history = pair.b.history(&pair.guild, "general", 50);
+    assert!(parent_history.contains("thread root"));
+    assert!(
+        !parent_history.contains("thread reply"),
+        "thread messages leaked into the parent history:\n{parent_history}"
+    );
+    let thread_history = pair.b.history(&pair.guild, "topic", 50);
+    assert!(
+        thread_history.contains("thread reply from A")
+            && thread_history.contains("thread reply from B"),
+        "thread history is missing a reply:\n{thread_history}"
+    );
+    assert!(
+        !thread_history.contains("thread root"),
+        "the parent root leaked into the thread history:\n{thread_history}"
+    );
 
     pair.a_chat.quit_and_wait();
     pair.b_chat.quit_and_wait();

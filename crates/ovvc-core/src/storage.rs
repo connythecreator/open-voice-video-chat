@@ -237,6 +237,37 @@ pub trait Storage: Send {
         ))
     }
 
+    /// Open a thread under `parent_message` in one text channel.
+    ///
+    /// The backend must resolve `parent_message` to its channel and refuse a
+    /// missing, non-message, nested or voice/forum parent. Returns the thread
+    /// channel and the signed creation event when the backend records one, so
+    /// the facade can broadcast it to peers that are already online.
+    fn create_thread(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        parent_message: EventId,
+        identity: &Identity,
+    ) -> Result<(ChannelMeta, Option<SignedEvent>)> {
+        let _ = (guild_id, name, parent_message, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support threads".to_string(),
+        ))
+    }
+
+    /// Threads in a guild, optionally narrowed to one parent channel and one
+    /// parent message, in creation order.
+    fn list_threads(
+        &self,
+        guild_id: GuildId,
+        parent_channel: Option<ChannelId>,
+        parent_message: Option<EventId>,
+    ) -> Result<Vec<crate::model::ThreadView>> {
+        let _ = (guild_id, parent_channel, parent_message);
+        Ok(Vec::new())
+    }
+
     /// Rename a channel. Returns the signed event when the backend records one.
     fn rename_channel(
         &mut self,
