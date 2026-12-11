@@ -1265,6 +1265,22 @@ mod tests {
                     avatar: AttachmentId([9u8; 32]),
                 },
             ),
+            (
+                "MemberJoinedV2",
+                EventKind::MemberJoinedV2 {
+                    display_name: "joiner".to_string(),
+                    admission: AdmissionProof::new(
+                        Invite::new(
+                            GuildId([1u8; 32]),
+                            "commune".to_string(),
+                            &Identity::from_seed([4u8; 32]),
+                            Vec::new(),
+                            None,
+                        )
+                        .expect("mint a sample invite"),
+                    ),
+                },
+            ),
         ]
     }
 
