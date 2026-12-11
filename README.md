@@ -17,7 +17,7 @@ This tree is the v0.1 development line. Nothing is tagged or published yet.
 
 The v0.1 surface is text communes and direct messages, presence, attachments,
 search, reactions, replies, edit and delete, themes, settings, the setup flow,
-the network map and star voice.
+the network map, star voice, video, avatars and an optional IRCv3 gateway.
 
 * **Signed, replicated history.** Guilds, channels, categories, messages,
   replies, mentions, edits, deletes, reactions, reads, member profiles and
@@ -59,6 +59,11 @@ the network map and star voice.
 * **One daemon, several frontends.** The daemon owns the store, the identity
   and every network node, and the CLI, TUI and GUI attach over a local Unix
   socket. The GUI starts a daemon when none is running.
+* **An optional IRCv3 gateway.** `ovvc-irc` is an opt-in frontend over
+  `ovvc-remote`: it never owns identity and never writes a new event kind, and
+  every accepted IRC line becomes an ordinary ovvc event signed by the daemon's
+  author. In this pass it binds loopback only: the TLS listener and the typing
+  indicator are not implemented (see below).
 * **Themes and settings.** Built-in defaults, a system file, system drop-ins, a
   user file, a named profile, environment variables and flags, in that order.
   Themes load from `theme.toml` or a named preset.
@@ -81,12 +86,18 @@ controls. The policy view is read-only.
 * **Policy enforcement.** Guild policy is a signed, versioned read model. The
   settings and policy views are read-only, and enforcement, signed policy
   events and policy-driven media keys are not in v0.1.
-* **Server-authoritative communes and sharding.** The storage trait and the
-  event model leave room for both, but the shipped v0.1 replicates the full
-  history and does not shard it.
+* **Server-authoritative communes, history sharding and IRC over TLS.**
+  The storage trait and the event model leave room for a server-authoritative
+  mode, but it is not implemented. The local index is sharded by commune
+  (`index.redb`, `shards/<guild_hex>.redb`, `blobs/<nn>.redb`), yet every member
+  still replicates the full event log: there is no erasure coding and no split
+  of history across peers, and `EVENTS_BY_ID` stays one global table. The IRC
+  gateway has no TLS listener and refuses a non-loopback bind; `+typing` is a
+  NOTICE.
 * **Relay-only mode, hiding your IP and channel deletion.**
-* **Windows and WSL parity.** The daemon and every frontend cross-check for
-  `x86_64-pc-windows-msvc` and attach over a per-user named pipe in this tree.
+* **Windows and WSL parity.** The daemon and the CLI, TUI and GUI cross-check
+  for `x86_64-pc-windows-msvc` and attach over a per-user named pipe in this
+  tree.
   WASAPI audio, WGC capture, a Windows tray, packaging and a two-machine
   Windows test are still open, so Linux remains the supported platform for
   v0.1.
@@ -134,10 +145,15 @@ The binaries land in `target/release`:
 | `ovvc-tui` | Terminal client |
 | `ovvc-gui` | egui desktop client |
 | `ovvc-daemon` | Local store, IPC server and network node |
+| `ovvc-irc` | Opt-in IRCv3 gateway over `ovvc-remote` |
 | `ovvc-server` | Optional libp2p relay |
 
-For static musl builds, installation, the systemd user unit, the desktop entry
-and the signed-release flow, see [docs/PACKAGING.md](docs/PACKAGING.md).
+For the musl build scripts, installation, the systemd user unit, the desktop
+entry and the signed-release skeleton, see
+[docs/PACKAGING.md](docs/PACKAGING.md). Static musl is proven manually for the
+four headless binaries (`fd1d2db`), but the GUI is a dynamic musl companion,
+there is no CI musl job, and no packaged or signed release has been built or
+published.
 
 The default build uses the silent null audio backend. Build the daemon with
 the live PipeWire backend when the headers are staged:
@@ -216,6 +232,10 @@ scripts/star-media-verify.sh --direct # two-person libp2p and WebRTC calls
 scripts/star-media-verify.sh --all    # the above plus takeover and jitter
 scripts/manual-udp-call.sh            # two isolated GUI clients on the custom UDP path
 ```
+
+These start multiple processes and daemons on one host. A physical
+three-machine star call with a real takeover and leaf rejoin is still
+unverified, as is real-hardware audio and video capture.
 
 Infrastructure tests that need a display, DBus, a pseudo terminal or a Vulkan
 rasteriser:
