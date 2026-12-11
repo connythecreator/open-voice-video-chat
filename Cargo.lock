@@ -5945,6 +5945,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ovvc-sdk"
+version = "0.1.0"
+dependencies = [
+ "ovvc-control",
+ "ovvc-core",
+ "ovvc-ipc",
+ "ovvc-remote",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ovvc-server"
 version = "0.1.0"
 dependencies = [

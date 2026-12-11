@@ -622,6 +622,22 @@ impl RemoteClient {
         }
     }
 
+    /// The IPC protocol the daemon named in its `Welcome`, for a caller that
+    /// wants to explain a version mismatch instead of only seeing the
+    /// handshake refusal.
+    pub fn daemon_protocol(&self) -> Option<String> {
+        self.client.state().daemon.map(|welcome| welcome.protocol)
+    }
+
+    /// Every capability name the daemon advertised in its `Welcome`.
+    ///
+    /// The SDK derives its own bitmask from this list; it never sends a
+    /// capability name of its own, because the daemon rejects unknown client
+    /// names and the registry is closed.
+    pub fn daemon_capability_names(&self) -> Vec<String> {
+        self.client.state().capabilities
+    }
+
     /// Whether the daemon advertised `capability` in its `Welcome`.
     fn supports(&self, capability: &str) -> bool {
         self.client
@@ -901,6 +917,39 @@ impl RemoteClient {
         self.expect_unit(Op::SetPresence { guild_id, status })
     }
 
+    /// Publish this author's typing state in one channel.
+    ///
+    /// The daemon signs a control frame with an absolute six-second expiry; a
+    /// caller that stops early should send `typing = false` instead of relying
+    /// on the expiry.
+    pub fn set_typing(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        typing: bool,
+    ) -> ClientResult<()> {
+        self.expect_unit(Op::SetTyping {
+            guild_id,
+            channel_id,
+            typing,
+        })
+    }
+
+    /// Leave a control session and return the snapshot after the leave.
+    pub fn control_leave(
+        &self,
+        guild_id: GuildId,
+        session_id: SessionId,
+    ) -> ClientResult<ovvc_control::ControlSnapshot> {
+        match self.call(Op::ControlLeave {
+            guild_id,
+            session_id,
+        })? {
+            Reply::Control(snapshot) => Ok(snapshot),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub fn voice_join(
         &self,
         guild_id: GuildId,
@@ -1151,6 +1200,22 @@ impl RemoteClient {
         }
     }
 
+    /// Start or join the one-to-one voice call in a direct-message guild.
+    ///
+    /// The daemon finds or creates the call channel and joins it through the
+    /// same path as [`Self::voice_join`], so the returned snapshot is the call
+    /// after the join. A frontend checks the `dm-call` capability first; the
+    /// SDK does that on its own surface.
+    pub fn start_dm_call(&self, guild_id: GuildId) -> ClientResult<(ChannelId, VoiceSnapshot)> {
+        match self.call(Op::StartDmCall { guild_id })? {
+            Reply::DmCall {
+                channel_id,
+                snapshot,
+            } => Ok((channel_id, snapshot)),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub fn history(
         &self,
         guild_id: GuildId,
@@ -1181,6 +1246,18 @@ impl RemoteClient {
             limit,
         })? {
             Reply::HistoryPage(page) => Ok(page),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// One event by id, `None` when this daemon's store does not have it.
+    pub fn get_event(
+        &self,
+        guild_id: GuildId,
+        event_id: EventId,
+    ) -> ClientResult<Option<SignedEvent>> {
+        match self.call(Op::GetEvent { guild_id, event_id })? {
+            Reply::OptionalEvent(event) => Ok(event),
             other => Err(unexpected(other)),
         }
     }

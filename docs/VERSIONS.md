@@ -51,9 +51,10 @@ mismatch fails the check. The gate runs it before tagging.
 | `MEDIA_KEY_VERSION` | media key schedule version | `ovvc-crypto` |
 | `SIGNATURE_ENVELOPE_VERSION` | hybrid signature envelope | `ovvc-crypto` |
 | `ABI_VERSION` | plugin manifest ABI | `ovvc-plugin` |
+| `SDK_VERSION` | client SDK crate version | `ovvc-sdk` |
 
-`SDK_VERSION` is added to this set when the `ovvc-sdk` crate lands, and pinned
-in the same commit that creates it.
+`SDK_VERSION` pins the Rust SDK crate. The wire contract it speaks is
+`IPC_PROTOCOL`; the crate version moves independently of the wire.
 
 ## Machine-readable pins
 
@@ -76,4 +77,5 @@ COURIER_VERSION=1
 MEDIA_KEY_VERSION=2
 SIGNATURE_ENVELOPE_VERSION=1
 ABI_VERSION=1
+SDK_VERSION=0.1.0
 ```
