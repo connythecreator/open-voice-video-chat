@@ -95,6 +95,9 @@ pub struct Config {
     pub media: MediaConfig,
     pub plugins: PluginsConfig,
     pub policy: PolicyDefaults,
+    /// The opt-in low-bandwidth profile. Off by default; when off every other
+    /// section behaves exactly as before.
+    pub low_bandwidth: LowBandwidthConfig,
 }
 
 impl Default for Config {
@@ -111,6 +114,7 @@ impl Default for Config {
             media: MediaConfig::default(),
             plugins: PluginsConfig::default(),
             policy: PolicyDefaults::default(),
+            low_bandwidth: LowBandwidthConfig::default(),
         }
     }
 }
@@ -144,7 +148,74 @@ impl Config {
             .media
             .validate()
             .map_err(|error| ConfigError::Invalid(format!("policy.media: {error}")))?;
+        self.low_bandwidth.validate()?;
         Ok(())
+    }
+
+    /// The audio profile the daemon should actually run.
+    ///
+    /// A low-bandwidth profile caps the configured profile at `voice-low`
+    /// rather than rejecting a higher one: the user asked for a link that
+    /// cannot carry more, and the cap belongs to that profile.
+    pub fn effective_audio_profile(&self) -> &str {
+        if self.low_bandwidth.enabled {
+            "voice-low"
+        } else {
+            &self.audio.profile
+        }
+    }
+
+    /// The media policy a commune runs with.
+    ///
+    /// Low bandwidth replaces the configured media policy with the capped
+    /// preset. It never relaxes a stricter one: this is the local profile's
+    /// own decision, and the preset is the stricter media plane.
+    pub fn effective_media_policy(&self) -> ovvc_core::MediaPolicy {
+        if self.low_bandwidth.enabled {
+            ovvc_core::MediaPolicy::low_bandwidth()
+        } else {
+            self.policy.media.clone()
+        }
+    }
+
+    /// The transport settings a low-bandwidth node starts with.
+    pub fn low_bandwidth_transport(&self) -> Option<ovvc_core::LowBandwidthTransport> {
+        self.low_bandwidth
+            .enabled
+            .then_some(ovvc_core::LowBandwidthTransport {
+                coalesce_ms: self.low_bandwidth.coalesce_ms,
+                compress: self.low_bandwidth.compression,
+            })
+    }
+
+    /// The `signatures: ...` line the capability report carries.
+    pub fn signature_report(&self) -> String {
+        format!(
+            "signatures: {}",
+            self.low_bandwidth.signatures.report_name()
+        )
+    }
+
+    /// Human-readable warnings a low-bandwidth profile must print at start.
+    ///
+    /// Empty for the default configuration, so no existing run grows output.
+    pub fn low_bandwidth_warnings(&self) -> Vec<String> {
+        if !self.low_bandwidth.enabled {
+            return Vec::new();
+        }
+        let mut warnings = vec![format!(
+            "low-bandwidth profile on: voice capped at {}, video and screen sharing disabled",
+            self.effective_audio_profile()
+        )];
+        if self.low_bandwidth.signatures == ovvc_core::EventSignaturePolicy::Ed25519 {
+            warnings.push(
+                "low-bandwidth signatures = \"ed25519\": new events use a 64-byte classical \
+                 signature and have NO post-quantum authenticity claim. This is an explicit \
+                 downgrade, not the default."
+                    .to_string(),
+            );
+        }
+        warnings
     }
 
     /// A commented, fully populated file that can be written by `ovvc config
@@ -378,6 +449,12 @@ impl AudioConfig {
                 self.profile
             )));
         }
+        if self.profile == "voice-minimal" {
+            return Err(ConfigError::Invalid(
+                "audio.profile: voice-minimal needs the Codec 2 backend, which this build does not implement"
+                    .to_string(),
+            ));
+        }
         if !SAMPLE_RATES.contains(&self.sample_rate) {
             return Err(ConfigError::Invalid(format!(
                 "audio.sample_rate: {} is not one of {SAMPLE_RATES:?}",
@@ -407,6 +484,18 @@ pub struct VideoConfig {
     pub codecs: Vec<String>,
     pub hardware_accel: bool,
     pub screen_share_codec: String,
+    /// V4L2 camera index used for camera capture.
+    pub camera_index: u32,
+    /// Screen capture output width in pixels; must be even and non-zero.
+    pub screen_width: u32,
+    /// Screen capture output height in pixels; must be even and non-zero.
+    pub screen_height: u32,
+    /// Screen capture frame rate; must be non-zero.
+    pub screen_fps: u32,
+    /// Draw the mouse pointer into the screen stream.
+    pub screen_cursor: bool,
+    /// Encoder constant quality (CRF), from 20 (best) to 45 (smallest).
+    pub screen_quality: u8,
 }
 
 impl Default for VideoConfig {
@@ -421,6 +510,12 @@ impl Default for VideoConfig {
             ],
             hardware_accel: true,
             screen_share_codec: "h264".to_string(),
+            camera_index: 0,
+            screen_width: 1920,
+            screen_height: 1080,
+            screen_fps: 15,
+            screen_cursor: true,
+            screen_quality: 35,
         }
     }
 }
@@ -456,6 +551,29 @@ impl VideoConfig {
             return Err(ConfigError::Invalid(format!(
                 "video.screen_share_codec: {:?} must be 1 to 24 lowercase ascii, digit or '-' bytes",
                 self.screen_share_codec
+            )));
+        }
+        for (field, value) in [("width", self.screen_width), ("height", self.screen_height)] {
+            if value == 0 {
+                return Err(ConfigError::Invalid(format!(
+                    "video.screen_{field}: must be non-zero"
+                )));
+            }
+            if !value.is_multiple_of(2) {
+                return Err(ConfigError::Invalid(format!(
+                    "video.screen_{field}: must be even, got {value}"
+                )));
+            }
+        }
+        if self.screen_fps == 0 {
+            return Err(ConfigError::Invalid(
+                "video.screen_fps: must be non-zero".to_string(),
+            ));
+        }
+        if !(20..=45).contains(&self.screen_quality) {
+            return Err(ConfigError::Invalid(format!(
+                "video.screen_quality: must be between 20 and 45, got {}",
+                self.screen_quality
             )));
         }
         Ok(())
@@ -586,13 +704,59 @@ fn is_turn_url(server: &str) -> bool {
     server.starts_with("turn:") || server.starts_with("turns:")
 }
 
-/// Plugin loading policy and search paths.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+/// Capability names a manifest may declare.
+///
+/// This mirrors `ovvc_plugin::Capability::ALL` so configuration can reject a
+/// misspelt capability instead of silently granting nothing. `ovvc-config`
+/// deliberately does not depend on `ovvc-plugin`; the names are the stable
+/// on-disk/wire contract, not an internal enum.
+const PLUGIN_CAPABILITIES: [&str; 5] =
+    ["read-messages", "read-members", "storage", "network", "ui"];
+
+/// Plugin loading policy, search paths and the local policy floor.
+///
+/// A stock configuration is empty: no directory, no trusted author and no
+/// capability, so the daemon loads nothing and behaves exactly as before. The
+/// floor is local-only; there is no network install and no remote registry.
+///
+/// A plugin can never post a message. A command hook may ask the daemon to add
+/// the invoking user's reaction, and a notification rule may only suppress or
+/// allow a notification the daemon already decided on. There is no
+/// `send-messages` capability and no command-to-`post_message` path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PluginsConfig {
+    /// Which third-party code this device accepts. `BuiltInOnly` (the shipped
+    /// default) loads nothing regardless of `dirs`.
     pub policy: ovvc_core::PluginPolicy,
+    /// Plugin directories. Each directory contains a `manifest.json` (a signed
+    /// manifest) and the files it hashes. The daemon admits each directory
+    /// through the floor before it starts it.
     pub dirs: Vec<PathBuf>,
+    /// Retained for compatibility with the pre-wiring field. It is not a trust
+    /// control: trust is `trusted_authors`, because a plugin name is spoofable.
     pub allowed: Vec<String>,
+    /// Ed25519 public keys (64 lowercase hex characters) trusted to sign
+    /// manifests. Empty trusts nobody, the safe default.
+    pub trusted_authors: Vec<String>,
+    /// Capability names any plugin may declare. Empty allows nothing, so a
+    /// plugin that asks for any capability is refused at admission.
+    pub allowed_capabilities: Vec<String>,
+    /// Per-invocation wall-clock budget for one hook, in milliseconds.
+    pub hook_timeout_ms: u64,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            policy: ovvc_core::PluginPolicy::default(),
+            dirs: Vec::new(),
+            allowed: Vec::new(),
+            trusted_authors: Vec::new(),
+            allowed_capabilities: Vec::new(),
+            hook_timeout_ms: 2_000,
+        }
+    }
 }
 
 impl PluginsConfig {
@@ -624,8 +788,52 @@ impl PluginsConfig {
                 )));
             }
         }
+        if self.trusted_authors.len() > 256 {
+            return Err(ConfigError::Invalid(format!(
+                "plugins.trusted_authors: at most 256 keys, got {}",
+                self.trusted_authors.len()
+            )));
+        }
+        for author in &self.trusted_authors {
+            if !is_ed25519_hex(author) {
+                return Err(ConfigError::Invalid(format!(
+                    "plugins.trusted_authors: {author:?} is not a 64-character lowercase hex \
+                     ed25519 public key"
+                )));
+            }
+        }
+        if self.allowed_capabilities.len() > PLUGIN_CAPABILITIES.len() {
+            return Err(ConfigError::Invalid(format!(
+                "plugins.allowed_capabilities: at most {} entries, got {}",
+                PLUGIN_CAPABILITIES.len(),
+                self.allowed_capabilities.len()
+            )));
+        }
+        for capability in &self.allowed_capabilities {
+            if !PLUGIN_CAPABILITIES.contains(&capability.as_str()) {
+                return Err(ConfigError::Invalid(format!(
+                    "plugins.allowed_capabilities: {capability:?} is not a known capability \
+                     (one of {})",
+                    PLUGIN_CAPABILITIES.join(", ")
+                )));
+            }
+        }
+        if !(1..=60_000).contains(&self.hook_timeout_ms) {
+            return Err(ConfigError::Invalid(format!(
+                "plugins.hook_timeout_ms: expected 1 to 60000, got {}",
+                self.hook_timeout_ms
+            )));
+        }
         Ok(())
     }
+}
+
+/// Whether `value` is a canonical 64-character lowercase hex ed25519 key.
+fn is_ed25519_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Policy floors a member applies on top of whatever a guild requires.
@@ -634,6 +842,57 @@ impl PluginsConfig {
 pub struct PolicyDefaults {
     pub client_floor: ovvc_core::ClientPolicyFloor,
     pub media: ovvc_core::MediaPolicy,
+}
+
+/// The opt-in low-bandwidth profile.
+///
+/// Every field is inert until `enabled = true`. The default is off, and a
+/// default configuration produces the same event signatures, media policy and
+/// transport bytes as before this section existed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LowBandwidthConfig {
+    /// Turn the profile on for this device.
+    pub enabled: bool,
+    /// How new events are signed. `hybrid` (the default) keeps Ed25519 +
+    /// ML-DSA-65. `ed25519` is the 64-byte classical shape and is refused
+    /// unless `enabled = true`, so it can never be selected silently.
+    pub signatures: ovvc_core::EventSignaturePolicy,
+    /// At most one typing/presence/read-marker send per this many
+    /// milliseconds.
+    pub coalesce_ms: u64,
+    /// Compress `Sync` response payloads above the transport threshold.
+    pub compression: bool,
+}
+
+impl Default for LowBandwidthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            signatures: ovvc_core::EventSignaturePolicy::Hybrid,
+            coalesce_ms: ovvc_core::DEFAULT_COALESCE_MS,
+            compression: true,
+        }
+    }
+}
+
+impl LowBandwidthConfig {
+    fn validate(&self) -> Result<()> {
+        if !(100..=60_000).contains(&self.coalesce_ms) {
+            return Err(ConfigError::Invalid(format!(
+                "low_bandwidth.coalesce_ms: expected 100 to 60000, got {}",
+                self.coalesce_ms
+            )));
+        }
+        if self.signatures == ovvc_core::EventSignaturePolicy::Ed25519 && !self.enabled {
+            return Err(ConfigError::Invalid(
+                "low_bandwidth.signatures = \"ed25519\" is an explicit downgrade: set \
+                 low_bandwidth.enabled = true as well, or leave signatures = \"hybrid\""
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Reject `Some(path)` when the path is the empty string.
@@ -667,6 +926,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn low_bandwidth_is_off_by_default_and_inert() {
+        let config = Config::default();
+        assert!(!config.low_bandwidth.enabled);
+        assert_eq!(
+            config.low_bandwidth.signatures,
+            ovvc_core::EventSignaturePolicy::Hybrid
+        );
+        assert_eq!(config.effective_audio_profile(), "voice-standard");
+        assert_eq!(config.effective_media_policy(), config.policy.media);
+        assert!(config.low_bandwidth_transport().is_none());
+        assert!(config.low_bandwidth_warnings().is_empty());
+        assert_eq!(config.signature_report(), "signatures: hybrid-v1");
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn low_bandwidth_caps_media_and_reports_its_signature_policy() {
+        let mut config = Config::default();
+        config.low_bandwidth.enabled = true;
+        config.low_bandwidth.signatures = ovvc_core::EventSignaturePolicy::Ed25519;
+        config.validate().unwrap();
+
+        assert_eq!(config.effective_audio_profile(), "voice-low");
+        let media = config.effective_media_policy();
+        assert_eq!(media.max_audio_bitrate_kbps, 32);
+        assert_eq!(media.max_video_bitrate_kbps, 0);
+        assert!(!media.video_enabled());
+        assert_eq!(
+            config.low_bandwidth_transport(),
+            Some(ovvc_core::LowBandwidthTransport {
+                coalesce_ms: 1_000,
+                compress: true,
+            })
+        );
+        assert_eq!(config.signature_report(), "signatures: ed25519");
+        let warnings = config.low_bandwidth_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("NO post-quantum")),
+            "{warnings:?}"
+        );
+
+        let text = Config::default_toml();
+        assert!(text.contains("[low_bandwidth]"), "{text}");
+        assert!(text.contains("enabled = false"), "{text}");
+    }
+
+    #[test]
+    fn ed25519_signatures_cannot_be_selected_without_enabling_the_profile() {
+        let mut config = Config::default();
+        config.low_bandwidth.signatures = ovvc_core::EventSignaturePolicy::Ed25519;
+        let error = config
+            .validate()
+            .expect_err("a silent downgrade must be refused");
+        assert!(error.to_string().contains("explicit downgrade"), "{error}");
+
+        config.low_bandwidth.enabled = true;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn low_bandwidth_coalescing_is_bounded() {
+        let mut config = Config::default();
+        config.low_bandwidth.enabled = true;
+        config.low_bandwidth.coalesce_ms = 0;
+        assert!(config.validate().is_err());
+        config.low_bandwidth.coalesce_ms = 60_001;
+        assert!(config.validate().is_err());
+        config.low_bandwidth.coalesce_ms = 1_000;
+        config.validate().unwrap();
+    }
+
+    #[test]
     fn defaults_validate_and_default_toml_round_trips() {
         let defaults = Config::default();
         defaults.validate().unwrap();
@@ -674,6 +1007,52 @@ mod tests {
         let text = Config::default_toml();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed, defaults);
+    }
+
+    #[test]
+    fn a_stock_plugin_section_loads_nothing() {
+        let plugins = PluginsConfig::default();
+        assert_eq!(plugins.policy, ovvc_core::PluginPolicy::BuiltInOnly);
+        assert!(plugins.dirs.is_empty());
+        assert!(plugins.trusted_authors.is_empty());
+        assert!(plugins.allowed_capabilities.is_empty());
+        assert_eq!(plugins.hook_timeout_ms, 2_000);
+        Config::default()
+            .validate()
+            .expect("a stock config validates");
+    }
+
+    #[test]
+    fn plugin_floor_values_are_validated() {
+        let mut config = Config::default();
+        config.plugins.trusted_authors = vec!["not-a-key".to_string()];
+        assert!(
+            config.validate().is_err(),
+            "a trusted author must be a 64-character lowercase hex key"
+        );
+
+        config.plugins.trusted_authors = vec!["0".repeat(64)];
+        config.plugins.allowed_capabilities = vec!["teleport".to_string()];
+        assert!(
+            config.validate().is_err(),
+            "an unknown capability must be refused, not silently ignored"
+        );
+
+        config.plugins.allowed_capabilities = vec!["send-messages".to_string()];
+        assert!(
+            config.validate().is_err(),
+            "the removed send-messages capability must be refused"
+        );
+
+        config.plugins.allowed_capabilities = vec!["read-messages".to_string()];
+        config.plugins.hook_timeout_ms = 0;
+        assert!(
+            config.validate().is_err(),
+            "a zero budget would fail every hook"
+        );
+
+        config.plugins.hook_timeout_ms = 2_000;
+        config.validate().expect("a valid floor");
     }
 
     #[test]
@@ -785,6 +1164,59 @@ mod tests {
 
         config.video.codecs = vec!["vp9".to_string()];
         config.video.screen_share_codec = "h264".to_string();
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn video_capture_defaults_match_the_shipped_behavior() {
+        let video = VideoConfig::default();
+        assert_eq!(video.camera_index, 0);
+        assert_eq!(video.screen_width, 1920);
+        assert_eq!(video.screen_height, 1080);
+        assert_eq!(video.screen_fps, 15);
+        assert!(video.screen_cursor);
+        assert_eq!(video.screen_quality, 35);
+    }
+
+    #[test]
+    fn an_older_video_section_gets_the_capture_defaults() {
+        let video: VideoConfig = toml::from_str(
+            r#"
+            engine = "webrtc"
+            codecs = ["vp9"]
+            hardware_accel = true
+            screen_share_codec = "h264"
+            "#,
+        )
+        .expect("an older video section still parses");
+        assert_eq!(video.camera_index, 0);
+        assert_eq!(video.screen_width, 1920);
+        assert_eq!(video.screen_height, 1080);
+        assert_eq!(video.screen_fps, 15);
+        assert!(video.screen_cursor);
+        assert_eq!(video.screen_quality, 35);
+    }
+
+    #[test]
+    fn video_capture_values_are_validated() {
+        let mut config = Config::default();
+        config.video.screen_width = 1281;
+        assert!(config.validate().is_err(), "an odd width was accepted");
+        config.video.screen_width = 1280;
+        config.video.screen_height = 721;
+        assert!(config.validate().is_err(), "an odd height was accepted");
+        config.video.screen_height = 720;
+        config.video.screen_width = 0;
+        assert!(config.validate().is_err(), "a zero width was accepted");
+        config.video.screen_width = 1280;
+        config.video.screen_fps = 0;
+        assert!(config.validate().is_err(), "a zero frame rate was accepted");
+        config.video.screen_fps = 30;
+        config.video.screen_quality = 19;
+        assert!(config.validate().is_err(), "a low CRF was accepted");
+        config.video.screen_quality = 46;
+        assert!(config.validate().is_err(), "a high CRF was accepted");
+        config.video.screen_quality = 45;
         assert!(config.validate().is_ok());
     }
 
@@ -971,5 +1403,20 @@ mod tests {
 
         config.media.ice_servers = vec!["stun:x".to_string(); MAX_ICE_SERVERS + 1];
         assert!(config.validate().is_err(), "at most eight servers");
+    }
+
+    #[test]
+    fn voice_minimal_is_rejected_with_the_codec2_message() {
+        let mut config = Config::default();
+        config.audio.profile = "voice-minimal".to_string();
+        let error = config.validate().expect_err("minimal has no backend");
+        assert!(error.to_string().contains("Codec 2"), "{error}");
+    }
+
+    #[test]
+    fn voice_low_is_accepted_as_a_ceiling() {
+        let mut config = Config::default();
+        config.audio.profile = "voice-low".to_string();
+        assert!(config.validate().is_ok());
     }
 }

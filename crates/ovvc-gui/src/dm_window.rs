@@ -9,8 +9,15 @@
 use egui::Align;
 use ovvc_control::PresenceStatus;
 
+use crate::metrics as m;
 use crate::state::{Action, AppState};
 use crate::theme;
+
+/// The registry entry for the last refused direct call. The bar shows the
+/// stable code and title; the raw daemon message stays out of the frame.
+fn dm_call_code(state: &AppState) -> Option<&'static ovvc_frontend::ErrorCode> {
+    state.dm.call_code.and_then(ovvc_frontend::error_code_by_id)
+}
 
 /// Draw the whole direct-message window into the viewport's root UI.
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
@@ -31,14 +38,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("ovvc // dms")
-                .size(13.0)
+                .size(m::TYPE_READ)
                 .strong()
                 .color(t.bright),
         );
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add(egui::Button::new(
-                    egui::RichText::new("[x]").size(11.0).color(t.muted),
+                    egui::RichText::new("[x]")
+                        .size(m::TYPE_SMALL)
+                        .color(t.muted),
                 ))
                 .on_hover_text(if state.dm.detached {
                     "Return this page to the main window"
@@ -56,7 +65,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             if !state.dm.detached
                 && ui
                     .add(egui::Button::new(
-                        egui::RichText::new("[o] window").size(11.0).color(t.muted),
+                        egui::RichText::new("[o] window")
+                            .size(m::TYPE_SMALL)
+                            .color(t.muted),
                     ))
                     .on_hover_text("Open direct messages in their own window")
                     .clicked()
@@ -68,7 +79,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 && state.supports_capability(ovvc_ipc::CAP_DM_CALL)
                 && ui
                     .add(egui::Button::new(
-                        egui::RichText::new("[call]").size(11.0).color(t.muted),
+                        egui::RichText::new("[call]")
+                            .size(m::TYPE_SMALL)
+                            .color(t.muted),
                     ))
                     .on_hover_text("Start a call in this conversation")
                     .clicked()
@@ -79,7 +92,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             if selected.is_some()
                 && ui
                     .add(egui::Button::new(
-                        egui::RichText::new("[search]").size(11.0).color(t.muted),
+                        egui::RichText::new("[search]")
+                            .size(m::TYPE_SMALL)
+                            .color(t.muted),
                     ))
                     .on_hover_text("Search this conversation")
                     .clicked()
@@ -105,10 +120,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     } else {
                         "net:offline"
                     })
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(if state.connected { t.green } else { t.red }),
                 );
-                ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
+                ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
                 let peers = state.online_peers();
                 ui.label(
                     egui::RichText::new(if peers == 1 {
@@ -116,28 +131,34 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     } else {
                         format!("{peers} peers")
                     })
-                    .size(10.0)
+                    .size(m::TYPE_MICRO)
                     .color(t.muted),
                 );
-                ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
-                ui.label(egui::RichText::new("dms").size(10.0).color(t.muted));
-                if let Some(error) = &state.error {
-                    ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
-                    ui.label(egui::RichText::new(error).size(10.0).color(t.red));
-                }
-                // A refused call start has no call channel yet, so its error
-                // belongs on the status row rather than inside the bar.
+                ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
+                ui.label(
+                    egui::RichText::new("dms")
+                        .size(m::TYPE_MICRO)
+                        .color(t.muted),
+                );
+                // The global error list is the only error home; this row is a
+                // status row, not a place for a daemon message. A refused call
+                // start shows its registry code instead.
                 if state.dm.call_channel.is_none()
-                    && let Some(error) = &state.dm.call_error
+                    && let Some(code) = dm_call_code(state)
                 {
-                    ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
-                    ui.label(egui::RichText::new(error).size(10.0).color(t.red));
+                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
+                    ui.label(
+                        egui::RichText::new(format!("{} {}", code.id, code.title))
+                            .size(m::TYPE_MICRO)
+                            .color(t.red),
+                    )
+                    .on_hover_text("Diagnostics has the log");
                 }
                 if let Some(conversation) = &selected {
-                    ui.label(egui::RichText::new("|").size(10.0).color(t.faint));
+                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
                     ui.label(
                         egui::RichText::new(&conversation.peer.display_name)
-                            .size(10.0)
+                            .size(m::TYPE_MICRO)
                             .color(t.muted),
                     );
                 }
@@ -145,7 +166,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     if let Some(identity) = state.identity {
                         ui.label(
                             egui::RichText::new(format!("@{}", state.display_name(identity)))
-                                .size(10.0)
+                                .size(m::TYPE_MICRO)
                                 .color(t.muted),
                         );
                     }
@@ -164,7 +185,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         .show(ui, |ui| {
             let mut send = false;
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(">").size(12.0).color(t.accent));
+                ui.label(egui::RichText::new(">").size(m::TYPE_LABEL).color(t.accent));
                 let response = ui.add_sized(
                     [(ui.available_width() - 96.0).max(120.0), 26.0],
                     egui::TextEdit::singleline(&mut state.dm.composer)
@@ -178,7 +199,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     .add(
                         egui::Button::new(
                             egui::RichText::new("[>] send")
-                                .size(12.0)
+                                .size(m::TYPE_LABEL)
                                 .color(t.select_fg),
                         )
                         .fill(t.accent),
@@ -190,8 +211,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             });
             ui.label(
                 egui::RichText::new("enter: send  shift+enter: newline")
-                    .size(9.0)
-                    .color(t.faint),
+                    .size(m::TYPE_SMALL)
+                    .color(t.muted),
             );
             if send
                 && let (Some(guild_id), Some(channel_id)) = (state.dm.selected, state.dm.channel)
@@ -236,7 +257,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                         if ui
                             .add(egui::Button::new(
                                 egui::RichText::new("[x] leave call")
-                                    .size(11.0)
+                                    .size(m::TYPE_SMALL)
                                     .color(t.select_fg),
                             ))
                             .clicked()
@@ -249,7 +270,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     } else if ui
                         .add(egui::Button::new(
                             egui::RichText::new("[ join call ]")
-                                .size(11.0)
+                                .size(m::TYPE_SMALL)
                                 .color(t.select_fg),
                         ))
                         .clicked()
@@ -274,7 +295,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     if ui
                         .add(egui::Button::new(
                             egui::RichText::new(if muted { "[muted]" } else { "[mute]" })
-                                .size(10.0)
+                                .size(m::TYPE_MICRO)
                                 .color(if muted { t.yellow } else { t.muted }),
                         ))
                         .clicked()
@@ -284,7 +305,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     if ui
                         .add(egui::Button::new(
                             egui::RichText::new(if deafened { "[deafened]" } else { "[deafen]" })
-                                .size(10.0)
+                                .size(m::TYPE_MICRO)
                                 .color(if deafened { t.yellow } else { t.muted }),
                         ))
                         .clicked()
@@ -294,7 +315,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     if ui
                         .add(egui::Button::new(
                             egui::RichText::new(if push_to_talk { "[ptt on]" } else { "[ptt]" })
-                                .size(10.0)
+                                .size(m::TYPE_MICRO)
                                 .color(if push_to_talk { t.green } else { t.muted }),
                         ))
                         .clicked()
@@ -309,19 +330,24 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                             .collect();
                         ui.label(
                             egui::RichText::new(names.join(", "))
-                                .size(10.0)
+                                .size(m::TYPE_MICRO)
                                 .color(t.muted),
                         );
                     }
                     if let Some(audio) = &state.dm.call_audio {
                         ui.label(
-                            egui::RichText::new(format!("{} packets", audio.packets))
-                                .size(10.0)
-                                .color(t.faint),
+                            egui::RichText::new(crate::ui::audio_status(audio).0)
+                                .size(m::TYPE_MICRO)
+                                .color(t.muted),
                         );
                     }
-                    if let Some(error) = &state.dm.call_error {
-                        ui.label(egui::RichText::new(error).size(10.0).color(t.red));
+                    if let Some(code) = dm_call_code(state) {
+                        ui.label(
+                            egui::RichText::new(format!("{} {}", code.id, code.title))
+                                .size(m::TYPE_MICRO)
+                                .color(t.red),
+                        )
+                        .on_hover_text("Diagnostics has the log");
                     }
                 });
             });
@@ -333,7 +359,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         .show(ui, |ui| {
             ui.label(
                 egui::RichText::new("conversations")
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
             egui::ScrollArea::vertical()
@@ -348,11 +374,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                             label.push_str(&format!(" [{unread}]"));
                         }
                         let mut button = egui::Button::new(
-                            egui::RichText::new(label).size(12.0).color(if is_selected {
-                                t.select_fg
-                            } else {
-                                t.text
-                            }),
+                            egui::RichText::new(label)
+                                .size(m::TYPE_LABEL)
+                                .color(if is_selected { t.select_fg } else { t.text }),
                         )
                         .frame(false);
                         if is_selected {
@@ -369,7 +393,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         .exact_size(180.0)
         .resizable(false)
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("profile").size(11.0).color(t.muted));
+            ui.label(
+                egui::RichText::new("profile")
+                    .size(m::TYPE_SMALL)
+                    .color(t.muted),
+            );
             if let Some(conversation) = &selected {
                 crate::ui::avatar_tile(
                     ui,
@@ -381,7 +409,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 );
                 ui.label(
                     egui::RichText::new(&conversation.peer.display_name)
-                        .size(13.0)
+                        .size(m::TYPE_READ)
                         .strong()
                         .color(t.bright),
                 );
@@ -389,7 +417,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     egui::RichText::new(presence_line(
                         state.presence_for(conversation.peer.author),
                     ))
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.muted),
                 );
                 let media = state
@@ -401,7 +429,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 if media > 0 {
                     ui.label(
                         egui::RichText::new(format!("[media] {media} files"))
-                            .size(11.0)
+                            .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
                 }
@@ -416,13 +444,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(&conversation.peer.display_name)
-                    .size(14.0)
+                    .size(m::TYPE_BODY_READ)
                     .strong()
                     .color(t.bright),
             );
             ui.label(
                 egui::RichText::new(presence_line(state.presence_for(conversation.peer.author)))
-                    .size(11.0)
+                    .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
         });
@@ -439,7 +467,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 }
                 if ui
                     .add(egui::Button::new(
-                        egui::RichText::new("[>] find").size(11.0).color(t.bright),
+                        egui::RichText::new("[>] find")
+                            .size(m::TYPE_SMALL)
+                            .color(t.bright),
                     ))
                     .clicked()
                 {
@@ -472,7 +502,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             .show(ui, |ui| {
                 for message in &state.dm.messages {
                     let response = ui.scope(|ui| {
-                        crate::ui::message_row(ui, state, guild_id, message, actions, &t);
+                        crate::ui::message_row(
+                            ui,
+                            state,
+                            guild_id,
+                            state.dm.channel,
+                            message,
+                            actions,
+                            &t,
+                        );
                     });
                     if jump == Some(message.event_id) {
                         jump_rect = Some(response.response.rect);
@@ -499,7 +537,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             );
         }
         let call_snapshot = state.dm.call_voice.clone();
-        crate::ui::draw_call_stage(ui, state, call_snapshot.as_ref(), &t);
+        let stage_h = ui.available_height().clamp(120.0, 220.0);
+        crate::ui::draw_call_stage(ui, state, call_snapshot.as_ref(), &t, stage_h);
     });
 }
 
@@ -512,7 +551,7 @@ fn draw_dm_hits(
     ui.add_space(4.0);
     ui.label(
         egui::RichText::new(format!("{} results", state.dm.search_hits.len()))
-            .size(11.0)
+            .size(m::TYPE_SMALL)
             .color(t.muted),
     );
     egui::ScrollArea::vertical()
@@ -521,7 +560,7 @@ fn draw_dm_hits(
             if state.dm.searching {
                 ui.label(
                     egui::RichText::new("-- searching --")
-                        .size(11.0)
+                        .size(m::TYPE_SMALL)
                         .color(t.faint),
                 );
                 return;
@@ -533,7 +572,7 @@ fn draw_dm_hits(
                     .add(
                         egui::Button::new(
                             egui::RichText::new(format!("<{name}>\n  {preview}"))
-                                .size(12.0)
+                                .size(m::TYPE_LABEL)
                                 .color(t.text),
                         )
                         .frame(false)

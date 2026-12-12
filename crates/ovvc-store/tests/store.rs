@@ -4,9 +4,11 @@ use std::io::Write;
 
 use ovvc_core::error::CoreError;
 use ovvc_core::model::now_unix;
+use ovvc_core::timeline::{TimelineEntry, timeline};
 use ovvc_core::{
     AttachmentId, ChannelId, ChannelKind, EventBody, EventId, EventKind, GuildId, Identity,
-    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS, SignedEvent, Storage, SyncCursor, direct_guild_id,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINKS, SearchHit, SignedEvent, Storage, SyncCursor,
+    direct_guild_id,
 };
 use ovvc_store::{RECORD_CHECKSUM_FLAG, SEGMENT_MAGIC, Store};
 use tempfile::tempdir;
@@ -676,11 +678,11 @@ fn imported_events_are_validated() {
         guild_id: created.guild.id,
         channel_id: Some(created.general.id),
         author: mallory.author_id(),
-        seq: 1,
+        // The first event this store sees from mallory starts the chain.
+        seq: 0,
         lamport,
         timestamp: now_unix(),
-        // A non-first event always names its predecessor.
-        prev: Some(EventId([7u8; 32])),
+        prev: None,
         kind: EventKind::Message {
             body: "hello".to_string(),
         },
@@ -1130,10 +1132,10 @@ fn imported_text_rejects_terminal_escapes_and_raw_oversize() {
         guild_id: created.guild.id,
         channel_id: Some(created.general.id),
         author: mallory.author_id(),
-        seq: 1,
+        seq: 0,
         lamport,
         timestamp: now_unix(),
-        prev: Some(EventId([3u8; 32])),
+        prev: None,
         kind: EventKind::Message {
             body: text.to_string(),
         },
@@ -1154,10 +1156,10 @@ fn imported_text_rejects_terminal_escapes_and_raw_oversize() {
         guild_id: created.guild.id,
         channel_id: None,
         author: mallory.author_id(),
-        seq: 1,
+        seq: 0,
         lamport,
         timestamp: now_unix(),
-        prev: Some(EventId([4u8; 32])),
+        prev: None,
         kind: EventKind::MemberJoined {
             display_name: long_name,
         },
@@ -1176,10 +1178,10 @@ fn imported_text_rejects_terminal_escapes_and_raw_oversize() {
         guild_id: created.guild.id,
         channel_id: None,
         author: mallory.author_id(),
-        seq: 1,
+        seq: 0,
         lamport,
         timestamp: now_unix(),
-        prev: Some(EventId([5u8; 32])),
+        prev: None,
         kind: EventKind::MemberJoined {
             display_name: "  bob  ".to_string(),
         },
@@ -1250,53 +1252,78 @@ fn metadata_converges_regardless_of_arrival_order() {
     );
 
     // A later rename by the founder, and an older one that arrives after it.
-    let rename = alice
+    // The prev-chain rule fixes each author's order, so the two arrival orders
+    // are built as two valid chains: in the first the newer rename arrives
+    // first, in the second the older stale restatement arrives first.
+    let head = events[4].id().unwrap();
+    let rename_first = alice
         .sign_body(EventBody {
             version: 1,
             guild_id: guild,
             channel_id: None,
             author: alice.author_id(),
-            seq: 100,
+            seq: 5,
             lamport: 100,
             timestamp: now_unix(),
-            prev: Some(EventId([1u8; 32])),
+            prev: Some(head),
             kind: EventKind::GuildCreated {
                 name: "renamed".to_string(),
             },
         })
         .unwrap();
-    let stale = alice
+    let stale_after = alice
         .sign_body(EventBody {
             version: 1,
             guild_id: guild,
             channel_id: None,
             author: alice.author_id(),
-            seq: 101,
+            seq: 6,
             lamport: 50,
             timestamp: now_unix(),
-            prev: Some(EventId([2u8; 32])),
+            prev: Some(rename_first.id().unwrap()),
             kind: EventKind::GuildCreated {
                 name: "stale".to_string(),
             },
         })
         .unwrap();
+    let stale_first = alice
+        .sign_body(EventBody {
+            version: 1,
+            guild_id: guild,
+            channel_id: None,
+            author: alice.author_id(),
+            seq: 5,
+            lamport: 50,
+            timestamp: now_unix(),
+            prev: Some(head),
+            kind: EventKind::GuildCreated {
+                name: "stale".to_string(),
+            },
+        })
+        .unwrap();
+    let rename_after = alice
+        .sign_body(EventBody {
+            version: 1,
+            guild_id: guild,
+            channel_id: None,
+            author: alice.author_id(),
+            seq: 6,
+            lamport: 100,
+            timestamp: now_unix(),
+            prev: Some(stale_first.id().unwrap()),
+            kind: EventKind::GuildCreated {
+                name: "renamed".to_string(),
+            },
+        })
+        .unwrap();
 
-    let mut orders = Vec::new();
-    let mut first = events.clone();
-    first.push(rename.clone());
-    first.push(stale.clone());
-    orders.push(first);
-
-    let second = vec![
-        events[0].clone(),
-        rename.clone(),
-        events[1].clone(),
-        events[4].clone(),
-        events[2].clone(),
-        events[3].clone(),
-        stale.clone(),
-    ];
-    orders.push(second);
+    let mut newer_first = events.clone();
+    newer_first.push(rename_first);
+    newer_first.push(stale_after);
+    let mut older_first = events.clone();
+    older_first.push(stale_first);
+    older_first.push(rename_after);
+    let orders = [newer_first, older_first];
 
     for (index, order) in orders.into_iter().enumerate() {
         let dir = tempdir().unwrap();
@@ -1344,44 +1371,50 @@ fn leaving_tombstones_the_roster_row_until_a_newer_join() {
     };
     assert_eq!(events.len(), 4);
 
+    // The new prev-chain rule requires these synthetic events to extend
+    // Alice's real chain (seq 0..3 ends with the rename above).
+    let head = events.last().unwrap().id().unwrap();
     let leave = alice
         .sign_body(EventBody {
             version: 1,
             guild_id: guild,
             channel_id: None,
             author: alice.author_id(),
-            seq: 10,
+            seq: 4,
             lamport: 20,
             timestamp: now_unix(),
-            prev: Some(EventId([6u8; 32])),
+            prev: Some(head),
             kind: EventKind::MemberLeft,
         })
         .unwrap();
+    let leave_id = leave.id().unwrap();
     let old_message = alice
         .sign_body(EventBody {
             version: 1,
             guild_id: guild,
             channel_id: Some(channel),
             author: alice.author_id(),
-            seq: 9,
+            seq: 5,
+            // Older than the leave in Lamport order, but later in the chain.
             lamport: 5,
             timestamp: now_unix(),
-            prev: Some(EventId([7u8; 32])),
+            prev: Some(leave_id),
             kind: EventKind::Message {
                 body: "sent before leaving".to_string(),
             },
         })
         .unwrap();
+    let old_message_id = old_message.id().unwrap();
     let rejoin = alice
         .sign_body(EventBody {
             version: 1,
             guild_id: guild,
             channel_id: None,
             author: alice.author_id(),
-            seq: 30,
+            seq: 6,
             lamport: 40,
             timestamp: now_unix(),
-            prev: Some(EventId([8u8; 32])),
+            prev: Some(old_message_id),
             kind: EventKind::MemberJoined {
                 display_name: "Alice again".to_string(),
             },
@@ -1596,10 +1629,11 @@ fn a_forged_edit_that_arrives_before_its_target_never_applies() {
             guild_id: created.guild.id,
             channel_id: Some(created.general.id),
             author: mallory.author_id(),
-            seq: 1,
+            // Mallory's first event in this store starts her chain.
+            seq: 0,
             lamport: message.body.lamport + 1,
             timestamp: now_unix(),
-            prev: Some(EventId([5u8; 32])),
+            prev: None,
             kind: EventKind::MessageEdited {
                 target: message.id().unwrap(),
                 body: "pwned".to_string(),
@@ -1609,9 +1643,14 @@ fn a_forged_edit_that_arrives_before_its_target_never_applies() {
 
     let mut b = Store::open(dir_b.path()).unwrap();
     for event in &events {
+        // The founder's chain must reach her join before the message, so the
+        // message can extend it. The forged edit still arrives before its
+        // target.
         if matches!(
             event.body.kind,
-            EventKind::GuildCreated { .. } | EventKind::ChannelCreated { .. }
+            EventKind::GuildCreated { .. }
+                | EventKind::ChannelCreated { .. }
+                | EventKind::MemberJoined { .. }
         ) {
             assert!(b.import_event(event.clone()).unwrap());
         }
@@ -2687,18 +2726,15 @@ fn categories_and_channel_layout_survive_any_import_order() {
         "guild, general, founder join, category, channel, rename, move"
     );
 
-    // A second store receives the tail events in the opposite order. The
-    // layout must still resolve to the same channel: kind from creation, the
-    // latest name, and the root parent from the move.
+    // A second store receives the same chain. The prev-chain rule fixes the
+    // founder's order, so the tail must arrive in sequence; the layout still
+    // resolves to the same channel: kind from creation, the latest name, and
+    // the root parent from the move.
     let other_dir = tempdir().unwrap();
     let mut importer = Store::open(other_dir.path()).unwrap();
-    importer.import_event(events[0].clone()).unwrap();
-    importer.import_event(events[1].clone()).unwrap();
-    importer.import_event(events[2].clone()).unwrap();
-    importer.import_event(events[3].clone()).unwrap();
-    importer.import_event(events[4].clone()).unwrap();
-    importer.import_event(events[6].clone()).unwrap();
-    importer.import_event(events[5].clone()).unwrap();
+    for event in &events {
+        importer.import_event(event.clone()).unwrap();
+    }
 
     let categories = importer.list_categories(guild).unwrap();
     assert_eq!(categories, vec![category.clone()]);
@@ -2921,8 +2957,17 @@ fn profile_tie_break_converges_regardless_of_arrival_order() {
     };
 
     // Two signed profile updates at the same Lamport clock. Their bodies (and
-    // therefore ids) differ, so the id breaks the tie deterministically.
-    let profile = |seq: u64, about: &str| {
+    // therefore ids) differ, so the id breaks the tie deterministically. The
+    // prev-chain rule fixes each author's order, so the two arrival orders are
+    // built as two valid chains: in the first "first" leads, in the second
+    // "second" leads.
+    let head = creation
+        .iter()
+        .rfind(|event| event.body.author == alice.author_id())
+        .unwrap()
+        .id()
+        .unwrap();
+    let profile = |seq: u64, about: &str, prev: EventId| {
         alice
             .sign_body(EventBody {
                 version: 1,
@@ -2932,7 +2977,7 @@ fn profile_tie_break_converges_regardless_of_arrival_order() {
                 seq,
                 lamport: 10,
                 timestamp: now_unix(),
-                prev: Some(EventId([4u8; 32])),
+                prev: Some(prev),
                 kind: EventKind::MemberProfileUpdated {
                     about: about.to_string(),
                     pronouns: String::new(),
@@ -2941,44 +2986,43 @@ fn profile_tie_break_converges_regardless_of_arrival_order() {
             })
             .unwrap()
     };
-    let first = profile(100, "first");
-    let second = profile(101, "second");
-    assert_ne!(first.id().unwrap(), second.id().unwrap());
-    let expected = if first.id().unwrap() > second.id().unwrap() {
-        "first"
-    } else {
-        "second"
-    };
 
-    let mut winner = None;
     for order in [false, true] {
+        let (earlier, later) = if order {
+            let second = profile(4, "second", head);
+            let second_id = second.id().unwrap();
+            let first = profile(5, "first", second_id);
+            (second, first)
+        } else {
+            let first = profile(4, "first", head);
+            let first_id = first.id().unwrap();
+            let second = profile(5, "second", first_id);
+            (first, second)
+        };
         let dir = tempdir().unwrap();
         let mut store = Store::open(dir.path()).unwrap();
         for event in &creation {
             store.import_event(event.clone()).unwrap();
         }
-        let pair = if order {
-            [&second, &first]
-        } else {
-            [&first, &second]
-        };
-        for event in pair {
-            store.import_event(event.clone()).unwrap();
-        }
+        store.import_event(earlier.clone()).unwrap();
+        store.import_event(later.clone()).unwrap();
         let resolved = store.member_profile(guild, alice.author_id()).unwrap();
+        let winner = if earlier.id().unwrap() > later.id().unwrap() {
+            match &earlier.body.kind {
+                EventKind::MemberProfileUpdated { about, .. } => about.clone(),
+                _ => unreachable!(),
+            }
+        } else {
+            match &later.body.kind {
+                EventKind::MemberProfileUpdated { about, .. } => about.clone(),
+                _ => unreachable!(),
+            }
+        };
         assert_eq!(
-            resolved.about, expected,
+            resolved.about, winner,
             "order {order}: the greater (lamport, event id) must win"
         );
-        match &winner {
-            None => winner = Some(resolved.about),
-            Some(previous) => assert_eq!(
-                previous, &resolved.about,
-                "order {order} resolved a different profile"
-            ),
-        }
     }
-    assert_eq!(winner.as_deref(), Some(expected));
 }
 
 /// A direct conversation is an ordinary guild under an id both keys derive.
@@ -3141,4 +3185,270 @@ fn direct_guild_id_is_stable() {
         direct_guild_id(&alice, &bob).to_hex(),
         "b7dcbc6e7c704c0542a7ad26533eaa29fb707b6829ee98475b646f54179aac13"
     );
+}
+
+/// Sign the next link of one author's chain.
+#[allow(clippy::too_many_arguments)]
+fn chain_sign(
+    identity: &Identity,
+    guild: GuildId,
+    channel: Option<ChannelId>,
+    seq: &mut u64,
+    lamport: &mut u64,
+    prev: &mut Option<EventId>,
+    kind: EventKind,
+) -> SignedEvent {
+    let event = identity
+        .sign_body(EventBody {
+            version: 1,
+            guild_id: guild,
+            channel_id: channel,
+            author: identity.author_id(),
+            seq: *seq,
+            lamport: *lamport,
+            timestamp: now_unix(),
+            prev: *prev,
+            kind,
+        })
+        .unwrap();
+    *seq += 1;
+    *lamport += 1;
+    *prev = Some(event.id().unwrap());
+    event
+}
+
+/// Write a guild's whole history as one legacy (unchecksummed) segment. Tests
+/// use this to build guilds far larger than the import path can cheaply
+/// produce: the store verifies every signature on open, which is exactly the
+/// one-time cost the read paths are allowed to rely on.
+fn write_legacy_segment(root: &std::path::Path, guild_id: GuildId, events: &[SignedEvent]) {
+    let events_dir = guild_events_dir(root, guild_id);
+    fs::create_dir_all(&events_dir).unwrap();
+    let mut file = fs::File::create(events_dir.join("00000001.seg")).unwrap();
+    file.write_all(SEGMENT_MAGIC).unwrap();
+    for event in events {
+        let payload = event.to_bytes().unwrap();
+        file.write_all(&(payload.len() as u32).to_le_bytes())
+            .unwrap();
+        file.write_all(&payload).unwrap();
+    }
+    file.sync_all().unwrap();
+}
+
+/// A reference implementation of the old default: load the whole log, fold it
+/// with `timeline`, then walk it backwards.
+fn reference_search(store: &Store, guild_id: GuildId, query: &str, limit: usize) -> Vec<SearchHit> {
+    let query = query.trim();
+    if query.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let needle = query.to_lowercase();
+    let mut events = Vec::new();
+    let mut cursor = SyncCursor::start();
+    loop {
+        let page = store
+            .events_after(guild_id, cursor, 500, 8 * 1024 * 1024)
+            .unwrap();
+        if page.events.is_empty() {
+            break;
+        }
+        cursor = SyncCursor::after(page.events.last().unwrap()).unwrap();
+        events.extend(page.events);
+        if !page.more {
+            break;
+        }
+    }
+    let mut hits = Vec::new();
+    for entry in timeline(&events).unwrap().into_iter().rev() {
+        if hits.len() == limit {
+            break;
+        }
+        if let TimelineEntry::Message { event, body, .. } = entry
+            && body.to_lowercase().contains(&needle)
+        {
+            hits.push(SearchHit {
+                event: event.clone(),
+                body,
+            });
+        }
+    }
+    hits
+}
+
+/// Search must keep the old fold's answers: same newest-first order, same
+/// case-insensitive matching, same edit/delete handling, same limit.
+#[test]
+fn search_matches_the_log_fold_for_every_query_shape() {
+    let alice = identity(90);
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let created = store.create_guild("search", &alice).unwrap();
+    let guild = created.guild.id;
+    let channel = created.general.id;
+    for body in [
+        "alpha common one",
+        "beta common two",
+        "gamma rare needle",
+        "delta common three",
+        "epsilon ordinary",
+    ] {
+        store.post_message(guild, channel, body, &alice).unwrap();
+    }
+    let edited = store
+        .post_message(guild, channel, "will be edited", &alice)
+        .unwrap();
+    store
+        .edit_message(guild, edited.id().unwrap(), "edited common tail", &alice)
+        .unwrap();
+    let deleted = store
+        .post_message(guild, channel, "common but deleted", &alice)
+        .unwrap();
+    store
+        .delete_message(guild, deleted.id().unwrap(), &alice)
+        .unwrap();
+
+    for query in ["rare", "common", "absent", "  COMMON  ", ""] {
+        for limit in [0usize, 1, 3, 100] {
+            assert_eq!(
+                store.search(guild, query, limit).unwrap(),
+                reference_search(&store, guild, query, limit),
+                "query {query:?} limit {limit}"
+            );
+        }
+    }
+
+    // The bounded backend still reports a complete scan on a small guild.
+    let page = store.search_page(guild, "absent", 10).unwrap();
+    assert!(page.hits.is_empty());
+    assert!(!page.more, "the whole guild fits in the scan bound");
+}
+
+/// The derived profile row must follow the log: several local updates move the
+/// profile forward, and an imported event with an older Lamport cannot win.
+#[test]
+fn profile_index_keeps_the_newest_event_and_rejects_an_older_one() {
+    let alice = identity(91);
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let created = store.create_guild("profiles", &alice).unwrap();
+    let guild = created.guild.id;
+
+    store
+        .set_profile(guild, &alice, "first", "she/her", &[], None)
+        .unwrap();
+    store
+        .set_profile(guild, &alice, "second", "", &[], None)
+        .unwrap();
+    let newest = store
+        .set_profile(guild, &alice, "third", "they/them", &[], None)
+        .unwrap();
+    let resolved = store.member_profile(guild, alice.author_id()).unwrap();
+    assert_eq!(resolved.about, "third");
+    assert_eq!(resolved.pronouns, "they/them");
+    assert_eq!(resolved.updated_at, newest.body.timestamp);
+
+    // Extend the author's chain with a profile whose Lamport is lower than the
+    // winning one but whose seq/prev are valid. The log's order is
+    // `(lamport, event_id)`, so this one must lose.
+    let events = store
+        .events_after(guild, SyncCursor::start(), 500, 8 * 1024 * 1024)
+        .unwrap()
+        .events;
+    let head = events.last().unwrap();
+    assert_eq!(head.body.author, alice.author_id());
+    let older = alice
+        .sign_body(EventBody {
+            version: 1,
+            guild_id: guild,
+            channel_id: None,
+            author: alice.author_id(),
+            seq: head.body.seq + 1,
+            lamport: newest.body.lamport.saturating_sub(1),
+            timestamp: now_unix(),
+            prev: Some(head.id().unwrap()),
+            kind: EventKind::MemberProfileUpdated {
+                about: "older".to_string(),
+                pronouns: String::new(),
+                links: Vec::new(),
+            },
+        })
+        .unwrap();
+    assert!(older.body.lamport < newest.body.lamport);
+    assert!(store.import_event(older).unwrap());
+
+    let resolved = store.member_profile(guild, alice.author_id()).unwrap();
+    assert_eq!(resolved.about, "third", "the lower Lamport must lose");
+    assert_eq!(resolved.pronouns, "they/them");
+}
+
+/// A scan bound must stop a no-match query on a guild larger than the bound
+/// and say so. `more` is the only honest way to distinguish "no matches" from
+/// "stopped looking".
+#[test]
+fn search_bound_stops_a_large_no_match_query_and_reports_more() {
+    let alice = identity(92);
+    let dir = tempdir().unwrap();
+    let guild = GuildId([33u8; 32]);
+    let channel = ChannelId([44u8; 16]);
+    let mut events = Vec::new();
+    let mut seq = 0u64;
+    let mut lamport = 1u64;
+    let mut prev = None;
+    for kind in [
+        EventKind::GuildCreated {
+            name: "bounded".to_string(),
+        },
+        EventKind::ChannelCreated {
+            name: "general".to_string(),
+        },
+        EventKind::MemberJoined {
+            display_name: "Alice".to_string(),
+        },
+    ] {
+        let channel_id = match kind {
+            EventKind::ChannelCreated { .. } => Some(channel),
+            _ => None,
+        };
+        events.push(chain_sign(
+            &alice,
+            guild,
+            channel_id,
+            &mut seq,
+            &mut lamport,
+            &mut prev,
+            kind,
+        ));
+    }
+    // More messages than one search scan may inspect.
+    for index in 0..25_000 {
+        let body = if index == 24_999 {
+            "newest token".to_string()
+        } else {
+            format!("ordinary message {index}")
+        };
+        events.push(chain_sign(
+            &alice,
+            guild,
+            Some(channel),
+            &mut seq,
+            &mut lamport,
+            &mut prev,
+            EventKind::Message { body },
+        ));
+    }
+    write_legacy_segment(dir.path(), guild, &events);
+
+    let store = Store::open(dir.path()).unwrap();
+    let page = store.search_page(guild, "absenttoken", 10).unwrap();
+    assert!(page.hits.is_empty());
+    assert!(
+        page.more,
+        "a guild larger than the scan bound must report a partial search"
+    );
+    assert!(store.search(guild, "absenttoken", 10).unwrap().is_empty());
+
+    // The newest events are still searched, so a rare term there is found.
+    let recent = store.search(guild, "token", 10).unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].body, "newest token");
 }

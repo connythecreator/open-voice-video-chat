@@ -11,19 +11,19 @@ categories.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "ovvc"
+name = "ovvc-cli"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
-ovvc-client = { path = "../ovvc-client" }
 ovvc-config = { path = "../ovvc-config" }
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
 ovvc-frontend = { path = "../ovvc-frontend" }
 ovvc-ipc = { path = "../ovvc-ipc" }
+ovvc-net = { path = "../ovvc-net" }
 ovvc-remote = { path = "../ovvc-remote" }
 ovvc-theme = { path = "../ovvc-theme" }
 serde.workspace = true
@@ -32,4 +32,6 @@ time.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "sync", "time"] }
 
 [dev-dependencies]
+libc.workspace = true
+ovvc-client = { path = "../ovvc-client" }
 tempfile.workspace = true

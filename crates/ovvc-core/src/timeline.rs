@@ -7,6 +7,9 @@
 //! * a modification only applies when its author is the author of the target
 //!   message (role-based moderation arrives with roles in Phase 2, and will
 //!   extend this check rather than bypass it);
+//! * a moderator purge is terminal like a delete and renders a tombstone, so a
+//!   purged message never silently disappears; the purge itself is authorized
+//!   by the write/import gate, because this fold has no role state;
 //! * among the edits that apply, the greatest `(lamport, event_id)` wins, which
 //!   is the same deterministic order the event log itself uses;
 //! * a delete is terminal: once an authorized delete has been applied, a later
@@ -69,6 +72,7 @@ struct MessageState<'a> {
     body: String,
     edited: bool,
     deleted: bool,
+    purged: bool,
     reply_to: Option<EventId>,
     mentions: &'a [AuthorId],
 }
@@ -134,13 +138,16 @@ pub fn timeline<'a>(events: &'a [SignedEvent]) -> Result<Vec<TimelineEntry<'a>>>
                 body,
                 edited: false,
                 deleted: false,
+                purged: false,
                 reply_to: kind.reply_to(),
                 mentions: kind.mentions(),
             });
             messages_by_id.entry(id).or_insert(event);
         } else if matches!(
             kind,
-            EventKind::MessageEdited { .. } | EventKind::MessageDeleted { .. }
+            EventKind::MessageEdited { .. }
+                | EventKind::MessageDeleted { .. }
+                | EventKind::MessagePurged { .. }
         ) {
             modifications.push((event.body.lamport, event.id()?, event));
         } else if kind.reaction().is_some() {
@@ -157,6 +164,7 @@ pub fn timeline<'a>(events: &'a [SignedEvent]) -> Result<Vec<TimelineEntry<'a>>>
                 if let Some(state) = states.get_mut(target)
                     && state.author == event.body.author
                     && !state.deleted
+                    && !state.purged
                 {
                     state.body = body.clone();
                     state.edited = true;
@@ -167,6 +175,13 @@ pub fn timeline<'a>(events: &'a [SignedEvent]) -> Result<Vec<TimelineEntry<'a>>>
                     && state.author == event.body.author
                 {
                     state.deleted = true;
+                }
+            }
+            // A purge is authorized by the write/import gate and applies to
+            // anyone's message. It is terminal: no later edit can revive it.
+            EventKind::MessagePurged { target, .. } => {
+                if let Some(state) = states.get_mut(target) {
+                    state.purged = true;
                 }
             }
             _ => {}
@@ -200,7 +215,7 @@ pub fn timeline<'a>(events: &'a [SignedEvent]) -> Result<Vec<TimelineEntry<'a>>>
             let Some(state) = states.get(&id) else {
                 continue;
             };
-            if state.deleted {
+            if state.deleted || state.purged {
                 out.push(TimelineEntry::Deleted { event });
                 continue;
             }
@@ -211,7 +226,7 @@ pub fn timeline<'a>(events: &'a [SignedEvent]) -> Result<Vec<TimelineEntry<'a>>>
                     event: target_event,
                     body: states
                         .get(&target)
-                        .filter(|target_state| !target_state.deleted)
+                        .filter(|target_state| !target_state.deleted && !target_state.purged)
                         .map(|target_state| target_state.body.clone()),
                 })
             });
@@ -228,7 +243,9 @@ pub fn timeline<'a>(events: &'a [SignedEvent]) -> Result<Vec<TimelineEntry<'a>>>
             });
         } else if matches!(
             kind,
-            EventKind::MessageEdited { .. } | EventKind::MessageDeleted { .. }
+            EventKind::MessageEdited { .. }
+                | EventKind::MessageDeleted { .. }
+                | EventKind::MessagePurged { .. }
         ) {
             // Folded away.
         } else if kind.reaction().is_some() {
@@ -315,6 +332,18 @@ mod tests {
         event_with(identity, seq, lamport, EventKind::MessageDeleted { target })
     }
 
+    fn purge(identity: &Identity, seq: u64, lamport: u64, target: EventId) -> SignedEvent {
+        event_with(
+            identity,
+            seq,
+            lamport,
+            EventKind::MessagePurged {
+                target,
+                reason: "spam".to_string(),
+            },
+        )
+    }
+
     fn react(
         identity: &Identity,
         seq: u64,
@@ -392,6 +421,43 @@ mod tests {
         let shuffled = timeline(&shuffled_events).unwrap();
         assert_eq!(body_of(&forward), vec![Some("v3")]);
         assert_eq!(body_of(&forward), body_of(&shuffled));
+    }
+
+    #[test]
+    fn a_purge_by_another_author_replaces_the_message_with_a_tombstone() {
+        let alice = Identity::generate();
+        let moderator = Identity::generate();
+        let original = message(&alice, 0, 1, "spam");
+        let target = original.id().unwrap();
+        let removed = purge(&moderator, 0, 2, target);
+        let events = [original, removed];
+        let entries = timeline(&events).unwrap();
+        // The tombstone is the original message entry, so the purge is visible
+        // rather than silently dropping the message from the window.
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(entries[0], TimelineEntry::Deleted { .. }));
+    }
+
+    #[test]
+    fn a_purge_is_terminal_and_ignores_a_later_edit() {
+        let alice = Identity::generate();
+        let moderator = Identity::generate();
+        let original = message(&alice, 0, 1, "spam");
+        let target = original.id().unwrap();
+        let removed = purge(&moderator, 0, 2, target);
+        let revisionist = edit(&alice, 1, 3, target, "back");
+        let events = [original, removed, revisionist];
+        let entries = timeline(&events).unwrap();
+        assert!(matches!(entries[0], TimelineEntry::Deleted { .. }));
+    }
+
+    #[test]
+    fn a_purge_of_a_target_outside_the_window_is_inert() {
+        let moderator = Identity::generate();
+        let orphan = purge(&moderator, 0, 2, EventId([3; 32]));
+        let events = [orphan];
+        let entries = timeline(&events).unwrap();
+        assert!(entries.is_empty());
     }
 
     #[test]

@@ -10,13 +10,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 fail=0
+skip_live_audio=${OVVC_SKIP_LIVE_AUDIO:-0}
 step() { printf '\n== %s ==\n' "$*"; }
 ok() { printf 'ok: %s\n' "$*"; }
 bad() { printf 'FAIL: %s\n' "$*" >&2; fail=1; }
 
 # Start a real daemon with a config and read its runtime capability report
 # through `ovvc doctor --json`, which asks the daemon for Op::Capabilities.
-# The report must name the expected backend and must call video a descriptor.
+# The report must name the expected backend and must report video as a live
+# service, not a descriptor.
 runtime_report() {
     local label="$1"
     local backend="$2"
@@ -42,7 +44,7 @@ runtime_report() {
     local report=""
     if [ "$bound" -eq 1 ]; then
         report=$(HOME="$root/home" XDG_RUNTIME_DIR="$root/run" \
-            target/debug/ovvc --config "$config" doctor --json 2>/dev/null || true)
+            target/debug/ovvc-cli --config "$config" doctor --json 2>/dev/null || true)
     fi
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -58,8 +60,8 @@ runtime_report() {
 
     if ! printf '%s' "$report" | grep -q '"audio_backends_compiled"'; then
         bad "runtime capability report ($label): no compiled backend field"
-    elif ! printf '%s' "$report" | grep -q '"video_descriptor_only": true'; then
-        bad "runtime capability report ($label): video was not reported as a descriptor"
+    elif ! printf '%s' "$report" | grep -q '"video_descriptor_only": false'; then
+        bad "runtime capability report ($label): video was reported as descriptor-only"
     elif ! printf '%s' "$report" | grep -q "\"$want\""; then
         bad "runtime capability report ($label): expected $want in the report"
     else
@@ -100,7 +102,12 @@ else
 fi
 
 step "live daemon feature and device probe"
-if command -v pw-cli >/dev/null 2>&1; then
+if [ "$skip_live_audio" = "1" ]; then
+    # The live branch opens the capture device, so it is skipped whole when the
+    # caller is using the machine for a call. The null probe, the two-daemon
+    # tests and config validation still run above and below.
+    echo "skip: live audio"
+elif command -v pw-cli >/dev/null 2>&1; then
     # shellcheck disable=SC1091
     source scripts/audio-dev-env.sh
     if cargo build -p ovvc-daemon --features pipewire; then

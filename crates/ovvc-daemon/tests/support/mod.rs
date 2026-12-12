@@ -12,11 +12,138 @@ use ovvc_ipc::endpoint_ready;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The daemon binary Cargo built for this test target.
 pub const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
+
+/// How long a daemon gets to exit after `SIGTERM` during teardown before it is
+/// `SIGKILL`ed.
+const GRACE: Duration = Duration::from_secs(2);
+
+/// Pids of daemons this test binary spawned and has not reaped yet. The
+/// per-binary registry is what lets [`assert_no_live_children`] turn a silent
+/// leak into a failing test instead of an orphan that poisons the next run.
+static LIVE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn track(child: &Child) {
+    LIVE.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(child.id());
+}
+
+fn untrack(pid: u32) {
+    LIVE.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|tracked| *tracked != pid);
+}
+
+/// Whether a pid still names a running (or zombie) process.
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    // Signal 0 probes existence without delivering anything. `EPERM` means it
+    // exists but belongs to another user, which is still alive.
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    // There is no portable signal-0 probe. The registry is still drained on
+    // reap, so a missed assertion only affects the diagnostic, not teardown.
+    false
+}
+
+/// Fail the calling test if a daemon it spawned is still running, and kill it
+/// so it cannot collide with the next test.
+///
+/// [`SerialGuard`] calls this automatically at the end of a passing test, so a
+/// forgotten `drop` surfaces as a named failure on the test that leaked it.
+#[track_caller]
+pub fn assert_no_live_children() {
+    let mut registry = LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let leaked: Vec<u32> = registry
+        .iter()
+        .copied()
+        .filter(|pid| process_alive(*pid))
+        .collect();
+    registry.clear();
+    if leaked.is_empty() {
+        return;
+    }
+    #[cfg(unix)]
+    for pid in &leaked {
+        unsafe {
+            libc::kill(*pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    panic!("test left ovvc-daemon process(es) running: {leaked:?}; they were killed");
+}
+
+/// A test-binary-wide lock that also checks for leaked daemons.
+///
+/// Tests that touch loopback libp2p swarms, mDNS or fixed loopback addresses
+/// must be serial with each other inside one test binary. Returning this
+/// guard instead of a bare `MutexGuard` keeps that requirement explicit and
+/// adds the end-of-test leak assertion without a second declaration.
+pub struct SerialGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Drop for SerialGuard {
+    fn drop(&mut self) {
+        // Panicking while unwinding would abort the whole test binary, so a
+        // failed test reports its own panic and cleanup is left to `Drop`.
+        if !std::thread::panicking() {
+            assert_no_live_children();
+        }
+    }
+}
+
+/// Serialize a test inside its binary and check that it leaves no daemon.
+pub fn serial() -> SerialGuard {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SerialGuard(
+        SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
+
+/// Make the child die with the test process.
+///
+/// The `Drop` impl below covers an assertion panic, but a test harness that is
+/// interrupted or `SIGKILL`ed never unwinds. Linux delivers `SIGKILL` to the
+/// child when the spawning thread dies (`PR_SET_PDEATHSIG`), so no daemon
+/// survives the run that created it.
+pub fn harden(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `prctl` and `getppid` are async-signal-safe, which is the
+        // only requirement for a `pre_exec` hook.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The parent may have died between fork and prctl; in that
+                // case the death signal will never arrive, so exit now rather
+                // than orphaning the daemon.
+                if libc::getppid() == 1 {
+                    return Err(std::io::Error::other(
+                        "the test process exited while spawning the daemon",
+                    ));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+    }
+}
 
 /// A running daemon and the temporary root that owns its files.
 pub struct DaemonProcess {
@@ -36,6 +163,7 @@ impl DaemonProcess {
     /// Wrap an already spawned child listening on a Unix socket.
     pub fn new(child: Child, dir: TempDir, socket: PathBuf, data_dir: PathBuf) -> Self {
         let endpoint = Endpoint::Unix(socket.clone());
+        track(&child);
         Self {
             child,
             dir,
@@ -52,6 +180,7 @@ impl DaemonProcess {
         endpoint: Endpoint,
         data_dir: PathBuf,
     ) -> Self {
+        track(&child);
         let socket = endpoint
             .as_path()
             .map(Path::to_path_buf)
@@ -162,7 +291,10 @@ impl DaemonProcess {
         let deadline = Instant::now() + budget;
         loop {
             match self.child.try_wait() {
-                Ok(Some(status)) => return Some(status),
+                Ok(Some(status)) => {
+                    untrack(self.child.id());
+                    return Some(status);
+                }
                 Ok(None) if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
@@ -177,7 +309,10 @@ impl DaemonProcess {
         let deadline = Instant::now() + budget;
         loop {
             match self.child.try_wait() {
-                Ok(Some(status)) => return Some(status),
+                Ok(Some(status)) => {
+                    untrack(self.child.id());
+                    return Some(status);
+                }
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(25));
                 }
@@ -191,6 +326,53 @@ impl DaemonProcess {
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        untrack(self.child.id());
+    }
+
+    /// Stop the daemon for teardown: `SIGTERM` first, then `SIGKILL` after
+    /// [`GRACE`], and always reap it.
+    fn terminate(&mut self) {
+        if self.child.try_wait().ok().flatten().is_some() {
+            untrack(self.child.id());
+            return;
+        }
+        #[cfg(unix)]
+        let signalled = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) == 0 };
+        #[cfg(not(unix))]
+        let signalled = false;
+
+        if signalled {
+            let deadline = Instant::now() + GRACE;
+            while Instant::now() < deadline {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => {
+                        untrack(self.child.id());
+                        return;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        untrack(self.child.id());
+    }
+
+    /// Fail if this daemon is still running when the test expected it gone.
+    #[track_caller]
+    pub fn assert_reaped(&mut self) {
+        match self.child.try_wait() {
+            Ok(Some(_)) => untrack(self.child.id()),
+            Ok(None) => panic!(
+                "ovvc-daemon pid {} is still running when the test expected it gone",
+                self.child.id()
+            ),
+            Err(error) => panic!(
+                "could not check ovvc-daemon pid {}: {error}",
+                self.child.id()
+            ),
         }
     }
 
@@ -206,8 +388,15 @@ impl DaemonProcess {
 
 impl Drop for DaemonProcess {
     fn drop(&mut self) {
-        self.kill();
+        self.terminate();
     }
+}
+
+/// Track a child a test spawned outside [`DaemonProcess::new`], so the
+/// end-of-test assertion sees it too. The caller still owns the `Child` and
+/// must reap it.
+pub fn track_child(child: &Child) {
+    track(child);
 }
 
 /// The directories an isolated daemon needs under a fresh temporary root.
@@ -289,6 +478,7 @@ pub fn isolate(command: &mut Command, root: &Path) {
 
 /// Spawn a daemon with its stderr discarded.
 pub fn spawn(command: &mut Command) -> Child {
+    harden(command);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -299,6 +489,7 @@ pub fn spawn(command: &mut Command) -> Child {
 
 /// Spawn a daemon whose stderr is captured for a startup-failure report.
 pub fn spawn_captured(command: &mut Command) -> Child {
+    harden(command);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

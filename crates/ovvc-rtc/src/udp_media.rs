@@ -83,7 +83,8 @@ pub struct OutgoingFrame {
     pub timestamp_90k: u32,
     pub keyframe: bool,
     pub meta: FrameMeta,
-    pub payload: Vec<u8>,
+    /// Shared so one captured or forwarded frame is not copied once per peer.
+    pub payload: Arc<[u8]>,
 }
 
 /// What the actor reports.
@@ -130,6 +131,32 @@ impl UdpMediaHandle {
             })
             .await
             .map_err(|_| "the media peer has stopped".to_string())
+    }
+
+    /// Send one video frame without waiting for a slow peer.
+    ///
+    /// A full queue drops the frame. Video recovers on the next keyframe, and
+    /// a shared media pump must never block on one peer's punch or scan.
+    pub fn try_send_frame(&self, frame: OutgoingFrame) -> Result<(), String> {
+        match self.commands.try_send(Command::Video(frame)) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err("the media peer has stopped".to_string())
+            }
+        }
+    }
+
+    /// Send one Opus frame without waiting for a slow peer.
+    pub fn try_send_audio(&self, timestamp_48k: u32, payload: Vec<u8>) -> Result<(), String> {
+        match self.commands.try_send(Command::Audio {
+            timestamp_48k,
+            payload,
+        }) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err("the media peer has stopped".to_string())
+            }
+        }
     }
 
     /// Stop the actor and close its socket.
@@ -337,7 +364,12 @@ async fn send_audio(
         OPUS_PAYLOAD_TYPE,
         (*counter & 0xFFFF) as u16,
     );
-    let Ok(packet) = packetiser.packetise_audio(timestamp_48k, payload, config.audio_mtu) else {
+    let Ok(packet) = packetiser.packetise_audio(
+        timestamp_48k,
+        payload,
+        // Leave room for the AEAD tag so the datagram stays inside the MTU.
+        config.audio_mtu.saturating_sub(STREAM_TAG_BYTES),
+    ) else {
         return;
     };
     let Ok(sealed) = sealer.seal(config.audio_ssrc, *counter, &packet.payload) else {
@@ -380,14 +412,15 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::Arc;
 
-    use ovvc_crypto::{STREAM_KEY_BYTES, StreamSealer};
-    use ovvc_media::rtp::{FrameMeta, FrameSource};
+    use ovvc_crypto::{STREAM_KEY_BYTES, STREAM_TAG_BYTES, StreamSealer};
+    use ovvc_media::rtp::{FrameMeta, FrameSource, RTP_HEADER_BYTES};
     use tokio::net::UdpSocket;
     use tokio::sync::mpsc;
     use tokio::time::{Duration, timeout};
 
     use super::{
-        DEFAULT_AUDIO_MTU, DEFAULT_VIDEO_MTU, OutgoingFrame, UdpMediaConfig, UdpMediaEvent, spawn,
+        DEFAULT_AUDIO_MTU, DEFAULT_VIDEO_MTU, OutgoingFrame, UdpMediaConfig, UdpMediaEvent,
+        UdpMediaHandle, spawn,
     };
 
     fn frame(len: usize) -> Vec<u8> {
@@ -454,7 +487,7 @@ mod tests {
             timestamp_90k: 90_000,
             keyframe: true,
             meta,
-            payload: data.clone(),
+            payload: data.clone().into(),
         })
         .await
         .expect("send");
@@ -577,5 +610,47 @@ mod tests {
             panic!("expected audio");
         };
         assert_eq!(payload, b"scanned");
+    }
+
+    #[tokio::test]
+    async fn a_full_media_queue_drops_instead_of_blocking() {
+        let (commands, _receiver) = mpsc::channel(1);
+        let handle = UdpMediaHandle { commands };
+        handle
+            .try_send_audio(0, b"first".to_vec())
+            .expect("the first frame queues");
+        handle
+            .try_send_audio(0, b"second".to_vec())
+            .expect("a full queue drops the frame without blocking");
+    }
+
+    #[tokio::test]
+    async fn an_audio_datagram_stays_inside_the_audio_mtu() {
+        let (a_socket, a_addr) = socket().await;
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.expect("receiver");
+        let receiver_addr = receiver.local_addr().expect("receiver addr");
+        let (a_tx, _a_rx) = mpsc::channel(4);
+        let a = spawn(
+            a_socket,
+            config(receiver_addr, 1),
+            sealer(),
+            sealer(),
+            sealer(),
+            sealer(),
+            a_tx,
+        );
+        let payload = vec![7u8; DEFAULT_AUDIO_MTU - STREAM_TAG_BYTES - RTP_HEADER_BYTES];
+        a.send_audio(960, payload).await.expect("send");
+
+        let mut buffer = vec![0u8; DEFAULT_AUDIO_MTU + 64];
+        let (length, source) = timeout(Duration::from_secs(2), receiver.recv_from(&mut buffer))
+            .await
+            .expect("a datagram arrives")
+            .expect("recv");
+        assert_eq!(source, a_addr);
+        assert_eq!(
+            length, DEFAULT_AUDIO_MTU,
+            "the tag must fit inside the audio MTU"
+        );
     }
 }

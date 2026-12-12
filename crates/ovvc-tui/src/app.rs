@@ -5,18 +5,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use ovvc_client::{
-    AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, ClientEvent, Diagnostic,
-    DirectConversation, ErrorClass, EventId, EventKind, EventPage, GuildId, GuildMeta, Invite,
-    MAX_ATTACHMENT_BYTES, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
-    MAX_PROFILE_PRONOUNS_BYTES, MemberInfo, MemberProfile, Multiaddr, NetworkOptions,
-    NotificationSettings, PeerId, QuietHours, SignedEvent, SyncCursor, parse_mentions,
-    peer_id_for_author,
-};
 use ovvc_control::{ControlKind, PresenceStatus};
+use ovvc_core::{
+    AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView, Diagnostic, DirectConversation,
+    ErrorClass, EventId, EventKind, EventPage, GuildId, GuildMeta, Invite, MAX_ATTACHMENT_BYTES,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
+    MemberInfo, MemberProfile, NotificationSettings, QuietHours, SignedEvent, SyncCursor,
+    parse_mentions, toggle_id,
+};
 use ovvc_frontend::{Presence, parse_minute};
 use ovvc_ipc::{AudioDeviceDto, PolicyView};
-use ovvc_remote::{AudioDeviceState, Frontend};
+use ovvc_remote::{
+    AudioDeviceState, ClientEvent, Frontend, Multiaddr, NetworkOptions, PeerId, peer_id_for_author,
+};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::broadcast;
 
@@ -2893,17 +2894,24 @@ impl App {
     ) {
         match result {
             Ok(event) => self.on_client_event(event),
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                self.status = format!("skipped {skipped} network events");
-                self.guilds_dirty = true;
-                self.channels_dirty = true;
-                self.messages_dirty = true;
-                self.members_dirty = true;
-            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => self.reload_after_lag(skipped),
             Err(broadcast::error::RecvError::Closed) => {
                 self.status = "event stream closed".to_string();
             }
         }
+    }
+
+    /// Drop every cached list and reload it from storage after events were
+    /// lost. The gap is invisible to the incremental event handlers, so a
+    /// page that only merges the events it did receive could stay stale
+    /// forever. This is the same reload path a fresh sync uses.
+    fn reload_after_lag(&mut self, skipped: u64) {
+        self.status = format!("history may be stale: {skipped} events were dropped; reloading");
+        self.guilds_dirty = true;
+        self.channels_dirty = true;
+        self.messages_dirty = true;
+        self.members_dirty = true;
+        self.unread_dirty = true;
     }
 
     /// Put a classified daemon diagnostic on the error strip.
@@ -3056,6 +3064,7 @@ impl App {
                         }
                     }
                     EventKind::MemberJoined { .. }
+                    | EventKind::MemberJoinedV2 { .. }
                     | EventKind::MemberRenamed { .. }
                     | EventKind::MemberLeft => {
                         self.members_dirty = true;
@@ -3073,6 +3082,7 @@ impl App {
                     }
                     EventKind::ChannelCreated { .. }
                     | EventKind::ChannelCreatedV2 { .. }
+                    | EventKind::ChannelCreatedV3 { .. }
                     | EventKind::CategoryCreated { .. }
                     | EventKind::ChannelRenamed { .. }
                     | EventKind::ChannelMoved { .. } => {
@@ -3097,6 +3107,30 @@ impl App {
                         // announcement in this guild also belongs in the list.
                         self.direct_dirty = true;
                     }
+                    // Friends have no TUI view yet. The events still fold in
+                    // the daemon's social graph, which is shared by every
+                    // frontend; this terminal only ignores their arrival.
+                    EventKind::FriendRequested { .. } | EventKind::FriendResponded { .. } => {}
+                    // A kick or a ban changes the roster row the member list
+                    // reads, so refresh it. Role state has no TUI view yet;
+                    // the remaining moderation kinds do not change this
+                    // window's rendered state.
+                    EventKind::MemberKicked { .. } | EventKind::MemberBanned { .. } => {
+                        self.members_dirty = true;
+                        self.direct_dirty = true;
+                    }
+                    EventKind::RoleCreated { .. }
+                    | EventKind::RoleUpdated { .. }
+                    | EventKind::RoleDeleted { .. }
+                    | EventKind::RoleAssigned { .. }
+                    | EventKind::RoleRevoked { .. }
+                    | EventKind::ChannelOverrideSet { .. }
+                    | EventKind::ChannelOverrideCleared { .. }
+                    | EventKind::MemberTimedOut { .. }
+                    | EventKind::MessagePurged { .. }
+                    | EventKind::OwnershipTransferred { .. }
+                    | EventKind::CustomEmojiCreated { .. }
+                    | EventKind::CustomEmojiDeleted { .. } => {}
                     // An event kind from a newer peer. It is stored in the log,
                     // but this binary has nothing to render or apply for it.
                     EventKind::Unknown { .. } => {}
@@ -3193,6 +3227,10 @@ impl App {
                 channel_id,
                 stats,
             } => self.voice_on_audio(guild_id, channel_id, stats),
+            // The forwarder between the daemon and this process dropped
+            // events. Reload everything from storage; the same handler covers
+            // a lag this process detects on its own receiver.
+            ClientEvent::Resync { skipped } => self.reload_after_lag(skipped),
             // `ClientEvent` is non-exhaustive so a newer daemon can add an
             // event this binary has nothing to render for.
             _ => {}
@@ -3501,16 +3539,6 @@ fn policy_lines(view: &PolicyView) -> Vec<String> {
     lines
 }
 
-fn toggle_id<T: PartialEq + Copy>(list: &mut Vec<T>, id: T, mute: bool) {
-    if mute {
-        if !list.contains(&id) {
-            list.push(id);
-        }
-    } else {
-        list.retain(|item| *item != id);
-    }
-}
-
 fn is_dialable(address: &str) -> bool {
     !address.starts_with("/ip4/0.0.0.0/") && !address.starts_with("/ip6/::/")
 }
@@ -3609,6 +3637,42 @@ mod tests {
         .expect("app");
         app.reload_messages();
         (dir, client, app, message.id().expect("id"))
+    }
+
+    #[test]
+    fn a_resync_event_reloads_the_transcript_from_storage() {
+        let (_dir, client, mut app, _id) = app_with_message();
+        let guild = app.current_guild().expect("guild").id;
+        let channel = app.current_channel().expect("channel").id;
+        // A message that arrived while the event stream was lagging: the
+        // incremental handler never saw it, so only a storage refetch can put
+        // it in the window.
+        let missed = client
+            .post_message(guild, channel, "arrived while the event stream lagged")
+            .expect("missed message")
+            .id()
+            .expect("missing id");
+
+        app.on_client_event_result(Ok(ClientEvent::Resync { skipped: 5 }));
+        assert!(
+            app.status.contains("history may be stale"),
+            "status must warn that history is stale, got {:?}",
+            app.status
+        );
+        assert!(
+            app.messages
+                .iter()
+                .all(|event| event.id().ok() != Some(missed)),
+            "the missed message was not loaded before the refetch"
+        );
+
+        app.flush_dirty();
+        assert!(
+            app.messages
+                .iter()
+                .any(|event| event.id().ok() == Some(missed)),
+            "the resync did not reload the missed message from storage"
+        );
     }
 
     #[test]

@@ -23,7 +23,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_core::{GuildId, SignedEvent};
@@ -34,12 +33,9 @@ const STARTUP: Duration = Duration::from_secs(15);
 const SYNC_BUDGET: Duration = Duration::from_secs(45);
 const SHUTDOWN: Duration = Duration::from_secs(10);
 
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Serialize this binary's daemons and fail the test if one is left running.
+fn serial() -> support::SerialGuard {
+    support::serial()
 }
 
 #[path = "support/mod.rs"]

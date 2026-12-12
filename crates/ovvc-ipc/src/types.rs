@@ -5,6 +5,7 @@ use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
     ChannelView, ClientPolicyFloor, DirectConversation, EventId, EventPage, GuildId, GuildMeta,
     GuildPolicy, Invite, MAX_ATTACHMENT_BYTES, MemberInfo, MemberProfile, SignedEvent, SyncCursor,
+    ThreadView,
 };
 use serde::{Deserialize, Serialize};
 
@@ -50,9 +51,59 @@ use crate::transport::Endpoint;
 /// [`Reply`], so no existing variant index moves. The `video` and
 /// `audio-devices` capabilities let a frontend check for them before asking.
 ///
-/// Compatibility is decided on the major number alone, so a 9.x client and a
-/// 9.y daemon keep talking when only additive frames changed.
-pub const IPC_PROTOCOL: &str = "9.5";
+/// Compatibility is decided on the major number alone, so a 10.x client and a
+/// 10.y daemon keep talking when only additive frames changed.
+/// Version 11.0 adds the hybrid media-key fields to `VoiceAudioStats`
+/// (`media_key_schedule` and `key_confirmed`), so a 10.x frontend would
+/// misdecode the first audio event. The major number is bumped rather than
+/// relying on capability negotiation for a stats shape.
+/// Version 11.1 adds `DaemonEvent::Resync { skipped }`, sent when a frontend
+/// falls behind the event ring. It is additive like the 9.x event additions, so
+/// the minor number moves and an old frontend that never receives one keeps
+/// working; a frontend that does receive it fails at that event, which is why
+/// the numeric counter also moves.
+/// Version 11.2 adds `Op::AdoptRoster`, which records the founder's roster
+/// marker so admission becomes enforced for an existing guild. It is appended
+/// after every older variant and reuses `Reply::OptionalEvent`, so no existing
+/// discriminant moves and an old daemon that never receives the op is fine.
+/// Version 11.3 adds forward history (`Op::EventsAfter` and
+/// `Op::ChannelEventsAfter`), the per-channel read watermark
+/// (`Op::ReadCursor`) and the effective permission read model
+/// (`Op::Permissions`). They are appended at the end of [`Op`] and [`Reply`],
+/// behind the new `events-after`, `channel-events-after`, `read-cursor` and
+/// `permissions` daemon names, so an older daemon is never sent one.
+/// Version 11.4 adds thread creation and listing (`Op::CreateThread`,
+/// `Op::ListThreads`) and the `Reply::Threads` payload. They are appended at
+/// the end of [`Op`] and [`Reply`] behind the `threads` daemon name, so no
+/// older discriminant moves and a new client checks the daemon first.
+/// Version 11.5 appends `Op::RoleWrite`, which carries one [`RoleWrite`] and
+/// reuses `Reply::Event` (or `Reply::Unit` for a clear), behind the
+/// daemon-only `role-write` capability. No existing discriminant moves.
+/// Version 11.6 appends `Op::Moderation` and `Op::ModerationState`, which
+/// carry a [`ModerationAction`] and answer [`Reply::Event`] and
+/// [`Reply::ModerationState`], behind the daemon-only `moderation` capability.
+/// Version 11.7 appends `Op::SetLowBandwidth`, which toggles the local
+/// low-bandwidth transport/media profile, behind the daemon-only
+/// `low-bandwidth` capability. No existing discriminant moves.
+/// Version 11.8 appends `Op::EmojiWrite` and `Op::EmojiList` and the
+/// `Reply::Emojis` payload for custom guild emoji and stickers, behind the
+/// daemon-only `emoji` capability. No existing discriminant moves.
+/// Version 11.9 appends `Op::GetVideoOptions` and `Op::SetVideoOptions` and the
+/// `Reply::VideoOptions` payload for camera and screen capture tuning, behind
+/// the daemon-only `video-options` capability. The variants are appended, so an
+/// old client that does not advertise the capability never receives them and
+/// an older daemon is never asked for one.
+///
+/// Version 11.10 appends the friends and direct-message privacy ops
+/// (`ListFriends`, `GetSocialSettings`, `SetSocialSettings`,
+/// `SendFriendRequest`, `RespondFriendRequest`, `BlockPeer`, `UnblockPeer`),
+/// the `Reply::Friends`/`Reply::SocialSettings` payloads and the
+/// `DaemonEvent::FriendsChanged` refresh event, behind the daemon-only
+/// `social` capability. Every variant is appended, so no discriminant moves.
+///
+/// Version 11.11 appends `Op::DeleteGuild` for deleting this device's local
+/// copy after leaving, behind the daemon-only `commune-delete` capability.
+pub const IPC_PROTOCOL: &str = "11.11";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -138,7 +189,57 @@ pub const IPC_PROTOCOL: &str = "9.5";
 ///    so no earlier discriminant moves.
 /// 25: protocol 9.5. `ConnectionStateDto` gained the measured NAT profile and
 ///    `NetworkOptionsDto` gained the STUN server list used to measure it.
-pub const IPC_VERSION: u16 = 25;
+/// 26: protocol 10.0. `VoiceAudioStats` gained the adaptive voice-profile
+///    fields `profile`, `allowed_profiles` and `downlink_profile`. The new
+///    fields change the postcard shape, so the major number is bumped to
+///    refuse an old daemon at the handshake rather than fail on the first
+///    audio event.
+/// 27: protocol 11.0. `VoiceAudioStats` gained the hybrid media-key fields
+///    `media_key_schedule` and `key_confirmed`. The new fields change the
+///    postcard shape, so the major number is bumped to refuse an old daemon
+///    at the handshake rather than fail on the first audio event.
+/// 28: protocol 11.1. `DaemonEvent::Resync { skipped }` reports a frontend
+///    that fell behind the event ring; the frontend reloads from storage.
+/// 29: protocol 11.2. `Op::AdoptRoster` lets the founder freeze the current
+///    roster and enforce admission for an existing guild. It is appended and
+///    returns `Reply::OptionalEvent`, so no older variant index moves.
+/// 30: protocol 11.3. Forward history (`EventsAfter`, `ChannelEventsAfter`),
+///    the per-channel read watermark (`ReadCursor`) and the effective
+///    permission read model (`Permissions`) were appended to [`Op`] and
+///    [`Reply`]. Each is behind its own daemon capability name, so an older
+///    daemon that never receives one is fine.
+/// 31: protocol 11.4. Thread creation and listing (`CreateThread`,
+///    `ListThreads`) and `Reply::Threads` were appended to [`Op`] and
+///    [`Reply`] behind the daemon-only `threads` capability.
+/// 32: protocol 11.5. `Op::RoleWrite` carries one `RoleWrite` and answers with
+///    `Reply::Event` (or `Reply::Unit` for an override clear), behind the
+///    daemon-only `role-write` capability. It is appended after `ListThreads`
+///    so no existing discriminant moves.
+/// 33: protocol 11.6. `Op::Moderation` carries one `ModerationAction` and
+///    answers `Reply::Event`; `Op::ModerationState` answers the caller's own
+///    `Reply::ModerationState`. Both are appended after `RoleWrite` behind the
+///    daemon-only `moderation` capability, so no existing discriminant moves.
+/// 34: protocol 11.7. `Op::SetLowBandwidth` toggles the local transport and
+///    media profile and answers `Reply::Unit`. It is appended after
+///    `ModerationState` behind the daemon-only `low-bandwidth` capability, so
+///    no existing discriminant moves and an older daemon never sees it.
+/// 35: protocol 11.8. `Op::EmojiWrite` creates or deletes a custom emoji or
+///    sticker and answers `Reply::Event`; `Op::EmojiList` answers
+///    `Reply::Emojis`. Both are appended after `SetLowBandwidth` behind the
+///    daemon-only `emoji` capability, so no existing discriminant moves and an
+///    older daemon never sees them.
+/// 36: protocol 11.9. `Op::GetVideoOptions` and `Op::SetVideoOptions` read and
+///    change the camera and screen capture settings and answer
+///    `Reply::VideoOptions`. Both are appended after `EmojiList` behind the
+///    daemon-only `video-options` capability, so no existing discriminant
+///    moves and an older daemon never sees them.
+/// 37: protocol 11.10. The friends and direct-message privacy ops, the
+///    `Reply::Friends`/`Reply::SocialSettings` payloads and
+///    `DaemonEvent::FriendsChanged` were appended behind the daemon-only
+///    `social` capability, so no existing discriminant moves.
+/// 38: protocol 11.11. `Op::DeleteGuild` was appended behind the daemon-only
+///    `commune-delete` capability.
+pub const IPC_VERSION: u16 = 38;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -201,6 +302,87 @@ pub const CAP_CAPABILITIES: &str = "capabilities";
 /// [`Op::SetAudioDevices`], so an older daemon is never asked for an op it
 /// cannot decode.
 pub const CAP_AUDIO_DEVICES: &str = "audio-devices";
+/// The daemon derives media keys with the X-Wing hybrid KEM and confirms them
+/// before accepting media.
+pub const CAP_PQ_HYBRID: &str = "pq-hybrid";
+/// The daemon can page a guild's event log forwards from a cursor.
+///
+/// A frontend checks this before sending [`Op::EventsAfter`], so an older
+/// daemon is never asked for an op it cannot decode.
+pub const CAP_EVENTS_AFTER: &str = "events-after";
+/// The daemon can page one channel's log forwards from a cursor.
+///
+/// A frontend checks this before sending [`Op::ChannelEventsAfter`].
+pub const CAP_CHANNEL_EVENTS_AFTER: &str = "channel-events-after";
+/// The daemon can report the stored per-channel read watermark.
+///
+/// A frontend checks this before sending [`Op::ReadCursor`].
+pub const CAP_READ_CURSOR: &str = "read-cursor";
+/// The daemon can report the local author's effective permission bits.
+///
+/// A frontend checks this before sending [`Op::Permissions`]. The reply is the
+/// local author's own bits only, never another member's.
+pub const CAP_PERMISSIONS: &str = "permissions";
+/// The daemon can create and list threads under a message.
+///
+/// It is advertised by the daemon only. A new frontend checks it before
+/// sending [`Op::CreateThread`] or [`Op::ListThreads`]; keeping it out of
+/// [`CLIENT_CAPABILITIES`] means an older daemon still accepts the new client's
+/// `Hello` instead of rejecting an unknown capability name.
+pub const CAP_THREADS: &str = "threads";
+/// The daemon accepts [`Op::RoleWrite`] for durable role definitions,
+/// assignments and channel overrides.
+///
+/// It is advertised by the daemon only. A frontend checks it before sending a
+/// role write, so an older daemon is never asked for an op it cannot decode
+/// and the UI can say the tab is read-only instead of sending a write it knows
+/// will fail.
+pub const CAP_ROLE_WRITE: &str = "role-write";
+/// The daemon accepts [`Op::Moderation`] for kick, ban, timeout and purge, and
+/// can answer [`Op::ModerationState`] with the caller's own state.
+///
+/// It is advertised by the daemon only. A frontend checks it before sending a
+/// moderation write or a state read, so an older daemon is never asked for an
+/// op it cannot decode and the UI can hide the action instead of failing.
+pub const CAP_MODERATION: &str = "moderation";
+/// The daemon accepts [`Op::SetLowBandwidth`].
+///
+/// Advertised by the daemon only, so an older daemon never sees the op. A new
+/// frontend checks it before sending the toggle; the CLI's `--low-bandwidth`
+/// flag uses it when a daemon is already running.
+pub const CAP_LOW_BANDWIDTH: &str = "low-bandwidth";
+/// The daemon accepts custom-emoji writes and can list a guild's expressions.
+///
+/// Advertised by the daemon only. A frontend checks it before sending
+/// [`Op::EmojiWrite`] or [`Op::EmojiList`], so an older daemon is never asked
+/// for an op it cannot decode.
+pub const CAP_EMOJI: &str = "emoji";
+/// The daemon accepts camera and screen capture option reads and writes.
+///
+/// Advertised by the daemon only. A frontend checks it before sending
+/// [`Op::GetVideoOptions`] or [`Op::SetVideoOptions`], so an older daemon is
+/// never asked for an op it cannot decode; the same name keeps an older client
+/// from receiving a `Reply::VideoOptions` it cannot read.
+pub const CAP_VIDEO_OPTIONS: &str = "video-options";
+/// The daemon holds the local friend graph and enforces direct-message
+/// privacy.
+///
+/// Advertised by the daemon only. A frontend checks it before sending
+/// [`Op::ListFriends`], [`Op::GetSocialSettings`], [`Op::SetSocialSettings`],
+/// [`Op::SendFriendRequest`], [`Op::RespondFriendRequest`], [`Op::BlockPeer`]
+/// or [`Op::UnblockPeer`], and before expecting `DaemonEvent::FriendsChanged`,
+/// so an older daemon is never asked for an op it cannot decode.
+pub const CAP_SOCIAL: &str = "social";
+/// The daemon can delete a commune's local copy (`Op::DeleteGuild`). The
+/// control is hidden when an older daemon does not advertise it; the name is
+/// deliberately absent from [`CLIENT_CAPABILITIES`], so a new window still
+/// handshakes with an older daemon.
+pub const CAP_COMMUNE_DELETE: &str = "commune-delete";
+/// The stable refusal token a daemon uses when direct messages are restricted
+/// to friends. A frontend may match it without parsing a human sentence.
+pub const DM_FRIENDS_ONLY: &str = "DM_FRIENDS_ONLY";
+/// The stable refusal token a daemon uses when the peer is locally blocked.
+pub const PEER_BLOCKED: &str = "PEER_BLOCKED";
 
 /// Everything this build's daemon can serve.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -217,6 +399,19 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_POLICY,
     CAP_CAPABILITIES,
     CAP_AUDIO_DEVICES,
+    CAP_PQ_HYBRID,
+    CAP_EVENTS_AFTER,
+    CAP_CHANNEL_EVENTS_AFTER,
+    CAP_READ_CURSOR,
+    CAP_PERMISSIONS,
+    CAP_THREADS,
+    CAP_ROLE_WRITE,
+    CAP_MODERATION,
+    CAP_LOW_BANDWIDTH,
+    CAP_EMOJI,
+    CAP_VIDEO_OPTIONS,
+    CAP_SOCIAL,
+    CAP_COMMUNE_DELETE,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -238,6 +433,7 @@ pub const CLIENT_CAPABILITIES: &[&str] = &[
     CAP_NOTIFICATIONS,
     CAP_POLICY,
     CAP_THEME,
+    CAP_SOCIAL,
 ];
 
 /// The major number of a `major.minor` protocol string, `None` when it is not
@@ -470,6 +666,11 @@ pub struct DaemonCapabilities {
     /// `e2ee`. `live-audio` means a native device backend is compiled in, not
     /// that a call has one open.
     pub features: Vec<String>,
+    /// The stable host-firewall line for the configured listen port, for
+    /// example `firewall: ufw active, port 41000 blocked` or
+    /// `firewall: none detected`. Older daemons do not send it.
+    #[serde(default)]
+    pub firewall: String,
     /// Video is a descriptor only: no capture, track, screen-share op or live
     /// codec path exists in this build.
     pub video_descriptor_only: bool,
@@ -493,6 +694,77 @@ pub struct AudioDeviceDto {
     pub output: bool,
 }
 
+/// The camera and screen capture settings the daemon applies to the next
+/// capture it starts.
+///
+/// These are the only capture settings the current backends honour. The V4L2
+/// camera opens by index and picks its own native size and rate, so there is no
+/// camera width, height or fps here to pretend otherwise. `screen_quality` is
+/// the encoder CRF and is validated to a fixed range so a frontend cannot
+/// request a lossless or unintelligible stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoOptions {
+    /// V4L2 camera index passed to the capture backend.
+    pub camera_index: u32,
+    /// Maximum screen capture box width; the frame preserves the source
+    /// aspect and is fitted inside this box. Even and non-zero.
+    pub screen_width: u32,
+    /// Maximum screen capture box height; the frame preserves the source
+    /// aspect and is fitted inside this box. Even and non-zero.
+    pub screen_height: u32,
+    /// Screen capture frame rate; must be non-zero.
+    pub screen_fps: u32,
+    /// Draw the mouse pointer into the screen stream.
+    pub screen_cursor: bool,
+    /// Encoder constant quality (CRF), from 20 (best) to 45 (smallest).
+    pub screen_quality: u8,
+}
+
+/// The smallest CRF a screen capture may ask for.
+pub const VIDEO_QUALITY_MIN: u8 = 20;
+/// The largest CRF a screen capture may ask for.
+pub const VIDEO_QUALITY_MAX: u8 = 45;
+
+impl Default for VideoOptions {
+    fn default() -> Self {
+        Self {
+            camera_index: 0,
+            screen_width: 1920,
+            screen_height: 1080,
+            screen_fps: 15,
+            screen_cursor: true,
+            screen_quality: 35,
+        }
+    }
+}
+
+impl VideoOptions {
+    /// Check values that a capture backend would otherwise refuse later.
+    ///
+    /// The configuration applies the same rules at load time; this is the live
+    /// setter's gate so a bad picker value never reaches a capture thread.
+    pub fn validate(&self) -> Result<(), String> {
+        for (label, value) in [("width", self.screen_width), ("height", self.screen_height)] {
+            if value == 0 {
+                return Err(format!("screen_{label} must be non-zero"));
+            }
+            if !value.is_multiple_of(2) {
+                return Err(format!("screen_{label} must be even, got {value}"));
+            }
+        }
+        if self.screen_fps == 0 {
+            return Err("screen_fps must be non-zero".to_string());
+        }
+        if !(VIDEO_QUALITY_MIN..=VIDEO_QUALITY_MAX).contains(&self.screen_quality) {
+            return Err(format!(
+                "screen_quality must be between {VIDEO_QUALITY_MIN} and {VIDEO_QUALITY_MAX}, got {}",
+                self.screen_quality
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A guild's sidebar: categories plus every channel with its kind resolved.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelTreeDto {
@@ -500,13 +772,17 @@ pub struct ChannelTreeDto {
     pub channels: Vec<ChannelView>,
 }
 
+pub use ovvc_core::RoleWrite;
+pub use ovvc_core::{CustomEmoji, EmojiWrite};
 pub use ovvc_core::{Diagnostic, ErrorClass, NotificationSettings, QuietHours};
+pub use ovvc_core::{FriendEntry, FriendState, PresencePolicy, RequestPolicy, SocialSettings};
+pub use ovvc_core::{ModerationAction, ModerationState};
 
 /// Counters for the local member's audio engine in one call.
 ///
 /// The definition lives in `ovvc-media` so the client event surface can name
 /// it without the frontend SDK depending on the local daemon protocol.
-pub use ovvc_control::VoiceAudioStats;
+pub use ovvc_control::{MediaKeySchedule, VoiceAudioStats};
 
 /// Which capture the local video service should run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -838,6 +1114,212 @@ pub enum Op {
     StartDmCall {
         guild_id: GuildId,
     },
+    /// Freeze the current roster as the admitted set for an existing guild.
+    ///
+    /// Only the guild's founder may record the marker. The reply is
+    /// [`Reply::OptionalEvent`]: `Some` carries the signed marker event that
+    /// was written, `None` means the roster was already adopted with the same
+    /// members and nothing changed. Appended after [`Op::StartDmCall`] so no
+    /// earlier variant index moves.
+    AdoptRoster {
+        guild_id: GuildId,
+    },
+    /// One page of a guild's whole event log, walking forwards from `cursor`.
+    ///
+    /// `cursor = None` starts at the beginning. This is not channel-scoped:
+    /// channel creation, membership and message events all appear in
+    /// `(lamport, event_id)` order, which is what a frontend needs to rebuild
+    /// its view after a restart. Appended after [`Op::AdoptRoster`] so no
+    /// earlier variant index moves; gated by [`CAP_EVENTS_AFTER`].
+    EventsAfter {
+        guild_id: GuildId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    },
+    /// One page of one channel's log, walking forwards from `cursor`.
+    ///
+    /// `cursor = None` starts at the channel's first event. The page is
+    /// ordered oldest first, so it can be appended directly to a transcript.
+    /// Appended after [`Op::EventsAfter`]; gated by
+    /// [`CAP_CHANNEL_EVENTS_AFTER`].
+    ChannelEventsAfter {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        limit: usize,
+    },
+    /// The stored read watermark for the local author in one channel.
+    ///
+    /// The cursor is the same `(lamport, event_id)` position the backwards and
+    /// forwards pages use, and `SyncCursor::start()` when nothing was marked.
+    /// The daemon answers for its own author only, so a frontend cannot use
+    /// this to read another member's state. Appended after
+    /// [`Op::ChannelEventsAfter`]; gated by [`CAP_READ_CURSOR`].
+    ReadCursor {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// The effective permission bits the local author holds in one channel.
+    ///
+    /// Read-only and presentation-only: a channel the author cannot see still
+    /// answers with that author's bits (without `VIEW_CHANNEL`), so a UI can
+    /// disable a control instead of discovering the refusal on write. The
+    /// reply never names another member or carries their bits. Appended after
+    /// [`Op::ReadCursor`]; gated by [`CAP_PERMISSIONS`].
+    Permissions {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// Open a thread under one message. Appended after [`Op::Permissions`] so
+    /// no older discriminant moves; gated by [`CAP_THREADS`].
+    ///
+    /// The parent message must be a message in a text channel. A nested or
+    /// voice/forum parent is refused by the daemon with a stable error.
+    CreateThread {
+        guild_id: GuildId,
+        name: String,
+        parent_message: EventId,
+    },
+    /// Threads under one parent channel, optionally narrowed to a single
+    /// parent message. Appended after [`Op::CreateThread`].
+    ListThreads {
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: Option<EventId>,
+    },
+    /// One durable role write: create, update, delete, assign, revoke, set an
+    /// override or clear one.
+    ///
+    /// The daemon signs as its local identity and appends the event through
+    /// the ordinary local gate, so the same `authorize()` rules, rank checks,
+    /// `@everyone` restrictions and unknown-bit hygiene apply as for an
+    /// imported event. A refused write returns the classed error and writes
+    /// nothing.
+    ///
+    /// The reply is [`Reply::Event`] carrying the signed event that was
+    /// written, except for [`RoleWrite::OverrideClear`], which answers
+    /// [`Reply::Unit`] (the clear still writes a `ChannelOverrideCleared`
+    /// event, which reaches subscribers through the event stream). Appended
+    /// after [`Op::ListThreads`] so no earlier discriminant moves; gated by
+    /// [`CAP_ROLE_WRITE`].
+    RoleWrite {
+        guild_id: GuildId,
+        write: RoleWrite,
+    },
+    /// One durable moderation action: kick, ban, timeout or purge.
+    ///
+    /// The daemon signs as its local identity and appends the event through
+    /// the ordinary local gate, so the same `authorize()` rules, moderation
+    /// rank and ban/timeout checks apply as for an imported event. A refused
+    /// action returns the classed error and writes nothing. The reply is
+    /// [`Reply::Event`] carrying the signed event. Appended after
+    /// [`Op::RoleWrite`] so no earlier discriminant moves; gated by
+    /// [`CAP_MODERATION`].
+    Moderation {
+        guild_id: GuildId,
+        action: ModerationAction,
+    },
+    /// The local author's own ban/timeout state in one guild.
+    ///
+    /// Only actions in force are reported: an expired ban or timeout is
+    /// filtered out. The reply is [`Reply::ModerationState`]. Appended after
+    /// [`Op::Moderation`] and gated by [`CAP_MODERATION`].
+    ModerationState {
+        guild_id: GuildId,
+    },
+    /// Turn the local low-bandwidth transport profile on or off.
+    ///
+    /// This is a device setting, not a guild policy: it changes the frames this
+    /// daemon sends (coalescing and response compression) and caps media for
+    /// calls it starts. Appended after [`Op::ModerationState`] so no older
+    /// discriminant moves; gated by [`CAP_LOW_BANDWIDTH`]. The reply is
+    /// [`Reply::Unit`]. A profile that uses `signatures = "ed25519"` must still
+    /// be set in the configuration file and takes effect on the next daemon
+    /// start, so this op can never cause a silent signature downgrade.
+    SetLowBandwidth {
+        enabled: bool,
+    },
+    /// One durable custom-emoji write: create an emoji or sticker, or delete
+    /// one by name.
+    ///
+    /// The daemon signs as its local identity and appends the event through
+    /// the ordinary local gate, so the same `MANAGE_EXPRESSIONS` rule applies
+    /// as for an imported event. A refused write returns the classed error and
+    /// writes nothing; a successful write answers [`Reply::Event`]. Appended
+    /// after [`Op::SetLowBandwidth`] so no earlier discriminant moves; gated by
+    /// [`CAP_EMOJI`].
+    EmojiWrite {
+        guild_id: GuildId,
+        write: EmojiWrite,
+    },
+    /// Every live custom emoji and sticker in one guild, in name order.
+    ///
+    /// Answers [`Reply::Emojis`]. Appended after [`Op::EmojiWrite`] and gated
+    /// by [`CAP_EMOJI`].
+    EmojiList {
+        guild_id: GuildId,
+    },
+    /// Read the camera and screen capture settings the daemon will apply to
+    /// the next capture. Answers [`Reply::VideoOptions`]. Appended after
+    /// [`Op::EmojiList`] so no older discriminant moves; gated by
+    /// [`CAP_VIDEO_OPTIONS`].
+    GetVideoOptions,
+    /// Change the camera and screen capture settings.
+    ///
+    /// A running capture is stopped and restarted with the new settings when
+    /// its source is affected, and the reply echoes the values that are now in
+    /// force. Appended after [`Op::GetVideoOptions`] so no older discriminant
+    /// moves; gated by [`CAP_VIDEO_OPTIONS`].
+    SetVideoOptions {
+        options: VideoOptions,
+    },
+    /// Every relationship the local graph holds, sorted by author. Appended
+    /// after [`Op::SetVideoOptions`] so no older discriminant moves; gated by
+    /// [`CAP_SOCIAL`].
+    ListFriends,
+    /// The local privacy settings. Answers [`Reply::SocialSettings`]. Appended
+    /// after [`Op::ListFriends`] and gated by [`CAP_SOCIAL`].
+    GetSocialSettings,
+    /// Replace the local privacy settings. The daemon validates and persists
+    /// them before answering with the settings now in force. Appended after
+    /// [`Op::GetSocialSettings`] and gated by [`CAP_SOCIAL`].
+    SetSocialSettings {
+        settings: SocialSettings,
+    },
+    /// Append a signed `FriendRequested` to `guild_id` and answer
+    /// [`Reply::Event`]. The peer must be a member of `guild_id`, and the
+    /// refreshed list reaches a frontend as [`DaemonEvent::FriendsChanged`].
+    /// Appended after [`Op::SetSocialSettings`] and gated by [`CAP_SOCIAL`].
+    SendFriendRequest {
+        guild_id: GuildId,
+        peer: AuthorId,
+    },
+    /// Append a signed `FriendResponded` to `guild_id` and answer
+    /// [`Reply::Event`]. Appended after [`Op::SendFriendRequest`] and gated by
+    /// [`CAP_SOCIAL`].
+    RespondFriendRequest {
+        guild_id: GuildId,
+        peer: AuthorId,
+        accepted: bool,
+    },
+    /// Add `peer` to the local block list and answer the refreshed list.
+    /// Appended after [`Op::RespondFriendRequest`] and gated by
+    /// [`CAP_SOCIAL`].
+    BlockPeer {
+        peer: AuthorId,
+    },
+    /// Remove `peer` from the local block list and answer the refreshed list.
+    /// Appended after [`Op::BlockPeer`] and gated by [`CAP_SOCIAL`].
+    UnblockPeer {
+        peer: AuthorId,
+    },
+    /// Leave a commune if still a member, then delete its local event log,
+    /// index shard and metadata on this device. Other members keep their
+    /// copies. Appended after [`Op::UnblockPeer`] and gated by
+    /// [`CAP_COMMUNE_DELETE`].
+    DeleteGuild {
+        guild_id: GuildId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -899,6 +1381,42 @@ pub enum Reply {
         channel_id: ChannelId,
         snapshot: ovvc_control::VoiceSnapshot,
     },
+    /// The stored read watermark from [`Op::ReadCursor`].
+    ///
+    /// `cursor` is `SyncCursor::start()` when nothing was marked. Appended
+    /// after [`Reply::DmCall`].
+    ReadCursor {
+        cursor: SyncCursor,
+    },
+    /// The local author's effective permission bits from [`Op::Permissions`].
+    ///
+    /// The founder and an administrator answer `u64::MAX`, so a caller must
+    /// test `bits & BIT != 0` rather than compare against a mask. Appended
+    /// after [`Reply::ReadCursor`].
+    Permissions {
+        bits: u64,
+    },
+    /// Threads in one parent channel, from [`Op::ListThreads`]. Appended after
+    /// [`Reply::Permissions`]; an older daemon never sends it.
+    Threads(Vec<ThreadView>),
+    /// The local author's own active ban/timeout state, from
+    /// [`Op::ModerationState`]. Appended after [`Reply::Threads`]; an older
+    /// daemon never sends it.
+    ModerationState(ModerationState),
+    /// Every live custom emoji and sticker, from [`Op::EmojiList`]. Appended
+    /// after [`Reply::ModerationState`]; an older daemon never sends it.
+    Emojis(Vec<CustomEmoji>),
+    /// The camera and screen capture settings in force, from
+    /// [`Op::GetVideoOptions`] and [`Op::SetVideoOptions`]. Appended after
+    /// [`Reply::Emojis`]; an older daemon never sends it.
+    VideoOptions(VideoOptions),
+    /// Every relationship the local graph holds, from [`Op::ListFriends`] and
+    /// as the answer to every friend write. Appended after
+    /// [`Reply::VideoOptions`]; an older daemon never sends it.
+    Friends(Vec<FriendEntry>),
+    /// The local privacy settings, from [`Op::GetSocialSettings`] and
+    /// [`Op::SetSocialSettings`]. Appended after [`Reply::Friends`].
+    SocialSettings(SocialSettings),
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -1037,6 +1555,27 @@ pub enum DaemonEvent {
         height: u32,
         keyframe: bool,
         payload: Vec<u8>,
+    },
+    /// This connection's forwarder fell behind the daemon's event ring and the
+    /// daemon dropped `skipped` events before it could write them.
+    ///
+    /// The loss happens between the daemon's broadcast and this connection's
+    /// socket, so the frontend cannot observe it on its own receiver. A
+    /// frontend that receives this must reload its history and control state
+    /// from storage instead of trusting the incremental events it did get.
+    /// Lags that a frontend can detect itself (its local receiver reports
+    /// `Lagged`) already have their own resync path and are not signalled
+    /// twice.
+    Resync {
+        skipped: u64,
+    },
+    /// The local friend graph changed. `friends` is the refreshed list, so a
+    /// frontend can replace its view without a second request. Sent whenever a
+    /// signed friend event is folded (a local echo or a remote one) and when a
+    /// local block changes the list. Appended after [`DaemonEvent::Resync`];
+    /// only sent to clients that advertise [`CAP_SOCIAL`].
+    FriendsChanged {
+        friends: Vec<FriendEntry>,
     },
 }
 
@@ -1261,25 +1800,25 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "9.5");
-        assert_eq!(IPC_VERSION, 25);
-        assert_eq!(protocol_major(IPC_PROTOCOL), Some(9));
-        // An 8.x daemon has a string `socket` where this build expects a typed
-        // endpoint, so both the control snapshot and the welcome are unsafe to
-        // decode from an older peer.
-        assert_ne!(protocol_major("8.0"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("7.0"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("6.0"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("5.0"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("4.0"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("3.1"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("2.0"), protocol_major(IPC_PROTOCOL));
-        assert_ne!(protocol_major("1.0"), protocol_major(IPC_PROTOCOL));
-        // A 9.0 client and a 9.y daemon share a major and keep talking.
-        assert_eq!(protocol_major("9.0"), protocol_major(IPC_PROTOCOL));
-        assert_eq!(protocol_major("9.3"), protocol_major(IPC_PROTOCOL));
-        assert_eq!(protocol_major("9.4"), protocol_major(IPC_PROTOCOL));
-        assert_eq!(protocol_major("9.5"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(IPC_PROTOCOL, "11.11");
+        assert_eq!(IPC_VERSION, 38);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
+        // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
+        // both the audio event and the welcome are unsafe to decode from an
+        // older peer. Every older major stays fenced for the same reason.
+        for older in [
+            "10.5", "10.0", "9.5", "9.4", "9.3", "9.0", "8.0", "7.0", "6.0", "5.0", "4.0", "3.1",
+            "2.0", "1.0",
+        ] {
+            assert_ne!(
+                protocol_major(older),
+                protocol_major(IPC_PROTOCOL),
+                "{older} must be fenced"
+            );
+        }
+        // An 11.0 client and an 11.y daemon share a major and keep talking.
+        assert_eq!(protocol_major("11.0"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(protocol_major("11.9"), protocol_major(IPC_PROTOCOL));
     }
 
     #[test]
@@ -1330,6 +1869,25 @@ mod tests {
                 .capabilities
                 .iter()
                 .any(|name| name == CAP_AUDIO_DEVICES)
+        );
+    }
+
+    #[test]
+    fn the_pq_hybrid_capability_is_advertised_by_the_daemon() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_PQ_HYBRID));
+        let welcome = Welcome::for_daemon(
+            "0.1.0",
+            AuthorId([1u8; 32]),
+            "00",
+            None,
+            "/d",
+            Endpoint::Unix("/s".into()),
+        );
+        assert!(
+            welcome
+                .capabilities
+                .iter()
+                .any(|name| name == CAP_PQ_HYBRID)
         );
     }
 
@@ -1395,6 +1953,7 @@ mod tests {
                 "live-audio".to_string(),
                 "e2ee".to_string(),
             ],
+            firewall: "firewall: none detected".to_string(),
             video_descriptor_only: true,
         };
         assert_eq!(roundtrip(&Op::Capabilities), Op::Capabilities);
@@ -1647,5 +2206,518 @@ mod tests {
         for op in ops {
             assert_eq!(roundtrip(&op), op);
         }
+    }
+
+    #[test]
+    fn the_audio_profile_fields_are_in_protocol_11() {
+        assert_eq!(IPC_PROTOCOL, "11.11");
+        assert_eq!(IPC_VERSION, 38);
+    }
+
+    #[test]
+    fn resync_is_a_known_daemon_event() {
+        let event = DaemonEvent::Resync { skipped: 7 };
+        assert_eq!(roundtrip(&event), event);
+        assert!(
+            serde_json::to_string(&event)
+                .expect("resync serialises")
+                .contains("Resync")
+        );
+    }
+
+    #[test]
+    fn the_adopt_roster_op_and_optional_event_reply_roundtrip() {
+        let request = Op::AdoptRoster {
+            guild_id: GuildId([5u8; 32]),
+        };
+        assert_eq!(roundtrip(&request), request);
+
+        let identity = ovvc_core::Identity::from_seed([6u8; 32]);
+        let marker = identity
+            .sign_body(ovvc_core::EventBody {
+                version: ovvc_core::EVENT_VERSION,
+                guild_id: GuildId([5u8; 32]),
+                channel_id: None,
+                author: identity.author_id(),
+                seq: 0,
+                lamport: 1,
+                timestamp: ovvc_core::now_unix(),
+                prev: None,
+                kind: ovvc_core::EventKind::Unknown {
+                    tag: ovvc_core::ROSTER_ADOPTED_KIND_TAG,
+                    payload: Vec::new(),
+                },
+            })
+            .expect("sign marker");
+
+        // `Some` is the marker that was written; `None` is the idempotent
+        // answer when the roster was already adopted.
+        let written = Reply::OptionalEvent(Some(marker));
+        assert_eq!(roundtrip(&written), written);
+        let already = Reply::OptionalEvent(None);
+        assert_eq!(roundtrip(&already), already);
+    }
+
+    #[test]
+    fn every_role_write_variant_and_reply_roundtrips() {
+        let guild_id = GuildId([11u8; 32]);
+        let role_id = ovvc_core::RoleId([12u8; 16]);
+        let target = AuthorId([13u8; 32]);
+        let target_channel = ChannelId([14u8; 16]);
+
+        let writes = [
+            RoleWrite::Create {
+                name: "Moderators".to_string(),
+                colour: 0x0011_2233,
+                position: 7,
+                permissions: ovvc_core::Permission::MANAGE_ROLES
+                    | ovvc_core::Permission::VIEW_CHANNEL,
+            },
+            RoleWrite::Update {
+                role_id,
+                name: "Mods".to_string(),
+                colour: 0,
+                position: 8,
+                permissions: ovvc_core::Permission::VIEW_CHANNEL,
+            },
+            RoleWrite::Delete { role_id },
+            RoleWrite::Assign { role_id, target },
+            RoleWrite::Revoke { role_id, target },
+            RoleWrite::OverrideSet {
+                role_id,
+                target_channel,
+                allow: ovvc_core::Permission::VIEW_CHANNEL,
+                deny: ovvc_core::Permission::SEND_MESSAGES,
+            },
+            RoleWrite::OverrideClear {
+                role_id,
+                target_channel,
+            },
+        ];
+        for write in writes {
+            let request = Op::RoleWrite {
+                guild_id,
+                write: write.clone(),
+            };
+            assert_eq!(roundtrip(&request), request);
+        }
+
+        let identity = ovvc_core::Identity::from_seed([15u8; 32]);
+        let event = identity
+            .sign_body(ovvc_core::EventBody {
+                version: ovvc_core::EVENT_VERSION,
+                guild_id,
+                channel_id: None,
+                author: identity.author_id(),
+                seq: 0,
+                lamport: 1,
+                timestamp: ovvc_core::now_unix(),
+                prev: None,
+                kind: ovvc_core::EventKind::RoleCreated {
+                    role_id,
+                    name: "Moderators".to_string(),
+                    colour: 0,
+                    position: 7,
+                    permissions: ovvc_core::Permission::VIEW_CHANNEL,
+                    hoist: false,
+                },
+            })
+            .expect("sign role event");
+        let written = Reply::Event(event);
+        assert_eq!(roundtrip(&written), written);
+        // A clear answers with a bare unit, not a new reply variant.
+        let cleared = Reply::Unit;
+        assert_eq!(roundtrip(&cleared), cleared);
+    }
+
+    #[test]
+    fn every_moderation_action_and_reply_roundtrips() {
+        let guild_id = GuildId([21u8; 32]);
+        let target = AuthorId([22u8; 32]);
+        let message_id = EventId([23u8; 32]);
+
+        let actions = [
+            ModerationAction::Kick {
+                target,
+                reason: "spam".to_string(),
+            },
+            ModerationAction::Ban {
+                target,
+                until: None,
+                reason: "raid".to_string(),
+            },
+            ModerationAction::Ban {
+                target,
+                until: Some(1_700_000_000),
+                reason: "cool off".to_string(),
+            },
+            ModerationAction::Timeout {
+                target,
+                until: 1_700_000_000,
+                reason: "slow down".to_string(),
+            },
+            ModerationAction::Purge {
+                target: message_id,
+                reason: "off topic".to_string(),
+            },
+        ];
+        for action in actions {
+            let request = Op::Moderation {
+                guild_id,
+                action: action.clone(),
+            };
+            assert_eq!(roundtrip(&request), request);
+        }
+
+        let state_request = Op::ModerationState { guild_id };
+        assert_eq!(roundtrip(&state_request), state_request);
+
+        let identity = ovvc_core::Identity::from_seed([24u8; 32]);
+        let event = identity
+            .sign_body(ovvc_core::EventBody {
+                version: ovvc_core::EVENT_VERSION,
+                guild_id,
+                channel_id: None,
+                author: identity.author_id(),
+                seq: 0,
+                lamport: 1,
+                timestamp: ovvc_core::now_unix(),
+                prev: None,
+                kind: ovvc_core::EventKind::MemberKicked {
+                    target,
+                    reason: "spam".to_string(),
+                },
+            })
+            .expect("sign moderation event");
+        let written = Reply::Event(event);
+        assert_eq!(roundtrip(&written), written);
+
+        let empty = Reply::ModerationState(ModerationState::default());
+        assert_eq!(roundtrip(&empty), empty);
+        let active = Reply::ModerationState(ModerationState {
+            ban: Some(ovvc_core::BanStatus {
+                until: None,
+                reason: "raid".to_string(),
+            }),
+            timeout: Some(ovvc_core::TimeoutStatus {
+                until: 1_700_000_000,
+                reason: "slow down".to_string(),
+            }),
+        });
+        assert_eq!(roundtrip(&active), active);
+    }
+
+    #[test]
+    fn every_emoji_write_variant_and_reply_roundtrips() {
+        let guild_id = GuildId([31u8; 32]);
+        let image = AttachmentId([32u8; 32]);
+
+        let writes = [
+            EmojiWrite::Create {
+                name: "party".to_string(),
+                image,
+                animated: true,
+                kind: ovvc_core::EmojiKind::Sticker,
+            },
+            EmojiWrite::Delete {
+                name: "party".to_string(),
+            },
+        ];
+        for write in writes {
+            let request = Op::EmojiWrite {
+                guild_id,
+                write: write.clone(),
+            };
+            assert_eq!(roundtrip(&request), request);
+        }
+
+        let list = Op::EmojiList { guild_id };
+        assert_eq!(roundtrip(&list), list);
+
+        let emoji = CustomEmoji {
+            guild_id,
+            name: "party".to_string(),
+            image,
+            animated: false,
+            kind: ovvc_core::EmojiKind::Emoji,
+            lamport: 7,
+            event_id: EventId([33u8; 32]),
+        };
+        let reply = Reply::Emojis(vec![emoji]);
+        assert_eq!(roundtrip(&reply), reply);
+    }
+
+    #[test]
+    fn the_emoji_capability_is_advertised_by_the_daemon_only() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_EMOJI));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_EMOJI));
+    }
+
+    #[test]
+    fn the_video_option_ops_and_reply_roundtrip() {
+        let get = Op::GetVideoOptions;
+        assert_eq!(roundtrip(&get), get);
+
+        let options = VideoOptions {
+            camera_index: 2,
+            screen_width: 1280,
+            screen_height: 720,
+            screen_fps: 30,
+            screen_cursor: false,
+            screen_quality: 28,
+        };
+        let set = Op::SetVideoOptions {
+            options: options.clone(),
+        };
+        assert_eq!(roundtrip(&set), set);
+
+        let reply = Reply::VideoOptions(options);
+        assert_eq!(roundtrip(&reply), reply);
+    }
+
+    #[test]
+    fn video_options_validation_rejects_bad_values() {
+        VideoOptions::default()
+            .validate()
+            .expect("the defaults are valid");
+
+        let mut options = VideoOptions {
+            screen_width: 1281,
+            ..VideoOptions::default()
+        };
+        assert!(options.validate().is_err(), "odd width accepted");
+        options.screen_width = 0;
+        assert!(options.validate().is_err(), "zero width accepted");
+        options = VideoOptions {
+            screen_height: 1081,
+            ..VideoOptions::default()
+        };
+        assert!(options.validate().is_err(), "odd height accepted");
+        options = VideoOptions {
+            screen_fps: 0,
+            ..VideoOptions::default()
+        };
+        assert!(options.validate().is_err(), "zero fps accepted");
+        options = VideoOptions {
+            screen_quality: VIDEO_QUALITY_MIN - 1,
+            ..VideoOptions::default()
+        };
+        assert!(
+            options.validate().is_err(),
+            "quality below the range accepted"
+        );
+        options.screen_quality = VIDEO_QUALITY_MAX + 1;
+        assert!(
+            options.validate().is_err(),
+            "quality above the range accepted"
+        );
+        options.screen_quality = VIDEO_QUALITY_MIN;
+        assert!(options.validate().is_ok());
+        options.screen_quality = VIDEO_QUALITY_MAX;
+        assert!(options.validate().is_ok());
+    }
+
+    #[test]
+    fn the_video_options_capability_is_advertised_by_the_daemon_only() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_VIDEO_OPTIONS));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_VIDEO_OPTIONS));
+    }
+
+    #[test]
+    fn the_moderation_capability_is_advertised_by_the_daemon() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_MODERATION));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_MODERATION));
+        let welcome = Welcome::for_daemon(
+            "0.1.0",
+            AuthorId([1u8; 32]),
+            "00",
+            None,
+            "/d",
+            Endpoint::Unix("/s".into()),
+        );
+        assert!(
+            welcome
+                .capabilities
+                .iter()
+                .any(|name| name == CAP_MODERATION)
+        );
+    }
+
+    #[test]
+    fn the_role_write_capability_is_advertised_by_the_daemon() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_ROLE_WRITE));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_ROLE_WRITE));
+        let welcome = Welcome::for_daemon(
+            "0.1.0",
+            AuthorId([1u8; 32]),
+            "00",
+            None,
+            "/d",
+            Endpoint::Unix("/s".into()),
+        );
+        assert!(
+            welcome
+                .capabilities
+                .iter()
+                .any(|name| name == CAP_ROLE_WRITE)
+        );
+    }
+
+    #[test]
+    fn the_forward_read_and_permission_ops_roundtrip() {
+        let guild_id = GuildId([7u8; 32]);
+        let channel_id = ChannelId([8u8; 16]);
+        let cursor = SyncCursor {
+            lamport: 42,
+            event_id: Some(EventId([9u8; 32])),
+        };
+
+        for op in [
+            Op::EventsAfter {
+                guild_id,
+                cursor: None,
+                limit: 50,
+            },
+            Op::EventsAfter {
+                guild_id,
+                cursor: Some(cursor),
+                limit: 50,
+            },
+            Op::ChannelEventsAfter {
+                guild_id,
+                channel_id,
+                cursor: Some(cursor),
+                limit: 50,
+            },
+            Op::ReadCursor {
+                guild_id,
+                channel_id,
+            },
+            Op::Permissions {
+                guild_id,
+                channel_id,
+            },
+        ] {
+            assert_eq!(roundtrip(&op), op);
+        }
+
+        let read = Reply::ReadCursor { cursor };
+        assert_eq!(roundtrip(&read), read);
+        let start = Reply::ReadCursor {
+            cursor: SyncCursor::start(),
+        };
+        assert_eq!(roundtrip(&start), start);
+
+        let permissions = Reply::Permissions { bits: u64::MAX };
+        assert_eq!(roundtrip(&permissions), permissions);
+        let limited = Reply::Permissions {
+            bits: ovvc_core::Permission::VIEW_CHANNEL,
+        };
+        assert_eq!(roundtrip(&limited), limited);
+    }
+
+    #[test]
+    fn the_thread_ops_and_reply_roundtrip() {
+        let guild_id = GuildId([7u8; 32]);
+        let channel_id = ChannelId([8u8; 16]);
+        let thread_id = ChannelId([9u8; 16]);
+        let parent_message = EventId([10u8; 32]);
+
+        for op in [
+            Op::CreateThread {
+                guild_id,
+                name: "follow-up".to_string(),
+                parent_message,
+            },
+            Op::ListThreads {
+                guild_id,
+                parent_channel: channel_id,
+                parent_message: Some(parent_message),
+            },
+            Op::ListThreads {
+                guild_id,
+                parent_channel: channel_id,
+                parent_message: None,
+            },
+        ] {
+            assert_eq!(roundtrip(&op), op);
+        }
+
+        let view = ChannelView {
+            id: thread_id,
+            guild_id,
+            name: "follow-up".to_string(),
+            created_by: AuthorId([11u8; 32]),
+            created_at: 12,
+            kind: ChannelKind::Thread,
+            parent: None,
+        };
+        let threads = Reply::Threads(vec![ThreadView {
+            channel: view,
+            parent_channel: channel_id,
+            parent_message,
+        }]);
+        assert_eq!(roundtrip(&threads), threads);
+    }
+
+    #[test]
+    fn threads_is_a_daemon_only_capability() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_THREADS));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_THREADS));
+    }
+
+    #[test]
+    fn the_social_ops_and_replies_roundtrip() {
+        let guild_id = GuildId([41u8; 32]);
+        let peer = AuthorId([42u8; 32]);
+        for op in [
+            Op::ListFriends,
+            Op::GetSocialSettings,
+            Op::SetSocialSettings {
+                settings: SocialSettings::default(),
+            },
+            Op::SendFriendRequest { guild_id, peer },
+            Op::RespondFriendRequest {
+                guild_id,
+                peer,
+                accepted: true,
+            },
+            Op::BlockPeer { peer },
+            Op::UnblockPeer { peer },
+        ] {
+            assert_eq!(roundtrip(&op), op);
+        }
+
+        let settings = SocialSettings {
+            allow_non_friend_dms: true,
+            requests: RequestPolicy::FriendsOfFriends,
+            presence: PresencePolicy::Nobody,
+        };
+        assert_eq!(roundtrip(&settings), settings);
+
+        let entry = FriendEntry {
+            author: peer,
+            state: FriendState::Incoming,
+            last_event: Some(EventId([43u8; 32])),
+            last_lamport: 9,
+        };
+        let friends = Reply::Friends(vec![entry.clone()]);
+        assert_eq!(roundtrip(&friends), friends);
+        let settings_reply = Reply::SocialSettings(settings.clone());
+        assert_eq!(roundtrip(&settings_reply), settings_reply);
+        let event = DaemonEvent::FriendsChanged {
+            friends: vec![entry],
+        };
+        assert_eq!(roundtrip(&event), event);
+    }
+
+    #[test]
+    fn social_is_a_daemon_only_capability_with_stable_refusal_tokens() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_SOCIAL));
+        assert!(CLIENT_CAPABILITIES.contains(&CAP_SOCIAL));
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_COMMUNE_DELETE));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_COMMUNE_DELETE));
+        assert_eq!(DM_FRIENDS_ONLY, "DM_FRIENDS_ONLY");
+        assert_eq!(PEER_BLOCKED, "PEER_BLOCKED");
     }
 }

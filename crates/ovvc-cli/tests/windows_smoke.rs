@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use ovvc_ipc::{DaemonClient, Endpoint, Op};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc");
+const BIN: &str = env!("CARGO_BIN_EXE_ovvc-cli");
 
 fn isolate(command: &mut Command, root: &Path) {
     command

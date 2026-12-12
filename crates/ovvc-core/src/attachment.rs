@@ -162,6 +162,33 @@ pub fn attachment_for_file(path: &std::path::Path, bytes: &[u8]) -> Result<Attac
     })
 }
 
+/// A file name a download or save action can use without escaping its
+/// directory.
+///
+/// The announced name comes from a peer, so path separators, control bytes and
+/// leading dots are replaced rather than trusted. The same rule is used by the
+/// GUI, the CLI and anything else that materialises an attachment on disk.
+pub fn safe_file_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .take(80)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | ' ') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while out.starts_with('.') {
+        out.remove(0);
+    }
+    if out.trim().is_empty() {
+        out = "attachment".to_string();
+    }
+    out
+}
+
 /// A conservative MIME guess from the extension, shared by the frontends.
 pub fn mime_for_path(path: &std::path::Path) -> String {
     let extension = path

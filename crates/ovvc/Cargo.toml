@@ -1,0 +1,49 @@
+[package]
+name = "ovvc"
+description = "One binary that runs the ovvc window, terminal, daemon, CLI and IRC gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ovvc"
+path = "src/main.rs"
+
+[features]
+# A normal build carries every component and the camera, so one compile gives
+# the product a person expects. `--no-default-features --features all` is the
+# same without the V4L2 camera bindings, for a machine without libclang.
+# PipeWire audio is opt-in with `--features pipewire`; the default Linux build
+# uses the runtime-loaded ALSA backend and needs no PipeWire headers.
+default = ["full"]
+full = ["all", "v4l2"]
+all = ["cli", "daemon", "tui", "irc", "gui", "notify", "tray"]
+cli = ["dep:ovvc-cli"]
+daemon = ["dep:ovvc-daemon"]
+tui = ["dep:ovvc-tui"]
+irc = ["dep:ovvc-irc"]
+gui = ["dep:ovvc-gui", "ovvc-gui/desktop"]
+# The daemon's optional desktop integrations, off with `--no-default-features`.
+notify = ["daemon", "ovvc-daemon/notify"]
+tray = ["daemon", "ovvc-daemon/tray"]
+# The V4L2 camera source. It needs libclang and the kernel headers at build
+# time, which is why the product build opts in here rather than in the daemon's
+# own defaults; screen capture works without it.
+v4l2 = ["daemon", "ovvc-daemon/v4l2"]
+# Native PipeWire audio. It links libpipewire at build time and runtime, so it
+# stays opt-in; ALSA is compiled into the default Linux daemon and loaded at
+# runtime, so a default call still has a live device.
+pipewire = ["daemon", "ovvc-daemon/pipewire"]
+
+[dependencies]
+anyhow.workspace = true
+ovvc-cli = { path = "../ovvc-cli", optional = true }
+ovvc-daemon = { path = "../ovvc-daemon", optional = true, default-features = false }
+ovvc-gui = { path = "../ovvc-gui", optional = true, default-features = false }
+ovvc-irc = { path = "../ovvc-irc", optional = true }
+ovvc-tui = { path = "../ovvc-tui", optional = true }

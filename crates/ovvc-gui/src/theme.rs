@@ -99,6 +99,21 @@ fn rgb(color: ovvc_theme::Rgb) -> Color32 {
     Color32::from_rgb(color.r, color.g, color.b)
 }
 
+/// Move `from` toward `to` by `amount`, keeping the channels opaque.
+fn lift(from: Color32, to: Color32, amount: f32) -> Color32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let channel = |from: u8, to: u8| {
+        (from as f32 + (to as f32 - from as f32) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(
+        channel(from.r(), to.r()),
+        channel(from.g(), to.g()),
+        channel(from.b(), to.b()),
+    )
+}
+
 impl Default for Palette {
     fn default() -> Self {
         Self::from(&Theme::default())
@@ -106,6 +121,17 @@ impl Default for Palette {
 }
 
 impl Palette {
+    /// Lift the low-contrast tokens without moving any layout.
+    ///
+    /// Increased contrast raises `faint` to the ordinary `muted` colour and
+    /// strengthens the hairline border toward the body text colour, so text and
+    /// rules stay legible against the panel and chat surfaces.
+    pub fn with_increased_contrast(mut self) -> Self {
+        self.faint = self.muted;
+        self.border = lift(self.border, self.text, 0.6);
+        self
+    }
+
     pub fn author_color(&self, seed: &[u8]) -> Color32 {
         if self.authors.is_empty() {
             return self.text;
@@ -187,7 +213,8 @@ impl Palette {
         style.interaction.tooltip_delay = 3.0;
         style.spacing.item_spacing = egui::vec2(6.0, 3.0);
         style.spacing.button_padding = egui::vec2(5.0, 2.0);
-        style.spacing.interact_size = egui::vec2(20.0, 18.0);
+        style.spacing.interact_size =
+            egui::vec2(crate::metrics::INTERACT_W, crate::metrics::INTERACT_H);
         // A hairline scroll bar matches the terminal rules rather than the
         // rounded floating bar egui draws by default. egui 0.37 has no
         // per-palette bar fill or corner radius fields on `ScrollStyle`; the
@@ -242,6 +269,16 @@ pub fn install_with(ctx: &egui::Context, palette: Palette) {
 }
 
 pub fn palette(ctx: &egui::Context) -> Palette {
+    let palette = base_palette(ctx);
+    if crate::preferences::increased_contrast(ctx) {
+        palette.with_increased_contrast()
+    } else {
+        palette
+    }
+}
+
+/// The palette exactly as installed, before accessibility adjustments.
+fn base_palette(ctx: &egui::Context) -> Palette {
     ctx.data(|data| data.get_temp::<Palette>(Palette::id()))
         .unwrap_or_default()
 }
@@ -258,6 +295,14 @@ mod tests {
             ctx.style_of(egui::Theme::Dark).interaction.tooltip_delay,
             3.0
         );
+    }
+
+    #[test]
+    fn interaction_targets_meet_the_24px_floor() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let target = ctx.style_of(egui::Theme::Dark).spacing.interact_size;
+        assert!(target.x >= 24.0 && target.y >= 24.0, "{target:?}");
     }
 
     #[test]
@@ -389,7 +434,7 @@ pub fn active(ctx: &egui::Context) -> Preset {
     if let Some(preset) = ctx.data(|data| data.get_temp::<Preset>(preset_id())) {
         return preset;
     }
-    let palette = palette(ctx);
+    let palette = base_palette(ctx);
     Preset::all()
         .iter()
         .copied()

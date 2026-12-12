@@ -155,12 +155,26 @@ mod tests {
         let call = CallId::for_channel(ovvc_core::ChannelId([7; 16]));
         let mut ring_a = MediaKeyring::generate(a, call);
         let mut ring_b = MediaKeyring::generate(b, call);
+        let a_key = ring_a.encapsulation_key().to_vec();
+        let b_key = ring_b.encapsulation_key().to_vec();
+        let epoch = ring_a.epoch();
         ring_a
-            .install_peer(b, ring_a.epoch(), ring_b.public_key())
+            .install_peer_key(b, epoch, &b_key)
             .expect("a knows b");
         ring_b
-            .install_peer(a, ring_b.epoch(), ring_a.public_key())
+            .install_peer_key(a, epoch, &a_key)
             .expect("b knows a");
+        let ciphertext = ring_a.encapsulate_for(b, epoch).expect("a encapsulates");
+        let b_tag = ring_b
+            .install_ciphertext(a, epoch, &ciphertext)
+            .expect("b decapsulates");
+        let a_tag = ring_a.confirmation_tag(b, epoch).expect("a tag");
+        ring_b
+            .verify_confirmation(a, epoch, a_tag)
+            .expect("b confirms");
+        ring_a
+            .verify_confirmation(b, epoch, b_tag)
+            .expect("a confirms");
         (ring_a, ring_b, a, b)
     }
 

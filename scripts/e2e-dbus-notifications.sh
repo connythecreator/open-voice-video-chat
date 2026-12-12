@@ -15,6 +15,7 @@
 # the developer's real session bus or notification daemon.
 
 set -euo pipefail
+export OVVC_NET_ALLOW_LOCAL=1
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 

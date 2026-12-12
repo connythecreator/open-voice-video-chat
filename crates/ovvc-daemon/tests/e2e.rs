@@ -10,8 +10,13 @@
 //! Run with:
 //!
 //! ```text
-//! cargo test -p ovvc-daemon --test e2e -- --test-threads=1
+//! cargo test -p ovvc-daemon --test e2e
 //! ```
+//!
+//! Every test holds [`support::serial`] because the scenarios restart daemons
+//! on the same loopback interface and the store/timing budgets assume one
+//! scenario at a time. The guard also fails a test that leaves its daemon
+//! behind.
 
 #![cfg(unix)]
 // The serial guard deliberately spans the whole (async) test so one daemon
@@ -20,8 +25,7 @@
 #![allow(clippy::await_holding_lock)]
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ovvc_control::{PresenceStatus, SessionId};
@@ -36,12 +40,9 @@ const SHUTDOWN: Duration = Duration::from_secs(10);
 /// Two daemons in one test binary share the loopback interface and mDNS is not
 /// involved here, but a fixed test name still makes failures easier to read if
 /// they are ever run in parallel with a real two-daemon scenario.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Serialize this binary's daemons and fail the test if one is left running.
+fn serial() -> support::SerialGuard {
+    support::serial()
 }
 
 #[path = "support/mod.rs"]
@@ -917,12 +918,7 @@ impl DaemonProcess {
         for arg in args {
             command.arg(arg);
         }
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn ovvc-daemon");
+        let child = support::spawn(&mut command);
         DaemonProcess::new(child, dir, socket, data_dir.to_path_buf())
     }
 
@@ -940,12 +936,7 @@ impl DaemonProcess {
         if online {
             command.arg("--online");
         }
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn ovvc-daemon");
+        let child = support::spawn(&mut command);
         DaemonProcess::new(child, dir, socket, data_dir.to_path_buf())
     }
 }

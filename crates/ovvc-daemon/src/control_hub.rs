@@ -15,6 +15,8 @@ use ovvc_control::{
 };
 use ovvc_core::{AuthorId, ChannelId, GuildId, Identity, MediaPolicy};
 use ovvc_ipc::DaemonEvent;
+use ovvc_media::PeerQuality;
+use ovvc_media::{MediaLimits, VoiceProfile};
 
 pub struct HubOutcome {
     pub events: Vec<DaemonEvent>,
@@ -22,10 +24,20 @@ pub struct HubOutcome {
     pub snapshot: ControlSnapshot,
 }
 
+/// Hard ceiling on sessions one hub keeps, independent of the expire pass.
+///
+/// A guild needs one session plus one per live call, so this is far above any
+/// real workspace and only bounds a peer that churns session ids faster than
+/// `expire` runs.
+const MAX_SESSIONS: usize = 4_096;
+
 #[derive(Debug)]
 struct SessionState {
     session: ControlSession,
     nonce: NonceSource,
+    /// Monotonic use counter, used to evict the least recently touched
+    /// session when the map is at its cap.
+    touched: u64,
 }
 
 pub struct ControlHub {
@@ -35,12 +47,16 @@ pub struct ControlHub {
     /// provisional per-commune policy, so every peer started with the same
     /// profile derives the same call scope and hub choice.
     media_policy: MediaPolicy,
+    /// The local media caps a call may not exceed.
+    media_limits: MediaLimits,
     election_config: ElectionConfig,
     /// The latest measured local capacity, before the per-call member count is
     /// stamped on it. The daemon replaces this every control tick from real
     /// CPU, memory, transport and failure samples.
     local_priority: Priority,
     sessions: HashMap<(GuildId, SessionId), SessionState>,
+    /// Counter behind `SessionState::touched`.
+    touch: u64,
 }
 
 impl ControlHub {
@@ -55,15 +71,44 @@ impl ControlHub {
     }
 
     /// A hub whose calls use `media_policy` for their scope and hub choice.
+    #[cfg(test)]
     pub fn with_media_policy(identity: Identity, media_policy: MediaPolicy) -> Self {
+        Self::with_media_policy_and_limits(identity, media_policy, MediaLimits::default())
+    }
+
+    /// A hub whose calls also apply local [`MediaLimits`].
+    pub fn with_media_policy_and_limits(
+        identity: Identity,
+        media_policy: MediaPolicy,
+        media_limits: MediaLimits,
+    ) -> Self {
         let election_config = ElectionConfig::default().with_hub_policy(&media_policy.hub);
         Self {
             identity,
             media_policy,
+            media_limits,
             election_config,
             local_priority: Priority::local(),
             sessions: HashMap::new(),
+            touch: 0,
         }
+    }
+
+    /// Replace the media policy and caps for new and live sessions.
+    pub fn set_media_policy(
+        &mut self,
+        media_policy: MediaPolicy,
+        media_limits: MediaLimits,
+        now_ms: u64,
+    ) {
+        self.election_config = ElectionConfig::default().with_hub_policy(&media_policy.hub);
+        for state in self.sessions.values_mut() {
+            state
+                .session
+                .set_media_policy(media_policy.clone(), media_limits, now_ms);
+        }
+        self.media_policy = media_policy;
+        self.media_limits = media_limits;
     }
 
     /// Replace the measured local capacity advertised in `Claim` and
@@ -94,6 +139,28 @@ impl ControlHub {
         self.local_priority
     }
 
+    /// Evict one session when the map is at its cap.
+    ///
+    /// An idle session goes first, oldest first, because it rebuilds from one
+    /// frame. Only when every session is busy does the least recently touched
+    /// one go, which still bounds memory without ever crossing the cap.
+    fn evict_to_cap(&mut self) {
+        if self.sessions.len() < MAX_SESSIONS {
+            return;
+        }
+        let now = ovvc_control::now_ms();
+        let victim = self
+            .sessions
+            .iter()
+            .filter(|(_, state)| state.session.is_idle(now))
+            .min_by_key(|(_, state)| state.touched)
+            .or_else(|| self.sessions.iter().min_by_key(|(_, state)| state.touched))
+            .map(|(key, _)| *key);
+        if let Some(key) = victim {
+            self.sessions.remove(&key);
+        }
+    }
+
     fn ensure_session(
         &mut self,
         guild_id: GuildId,
@@ -101,18 +168,27 @@ impl ControlHub {
         members: &[AuthorId],
     ) -> &mut SessionState {
         let key = (guild_id, session_id);
+        if !self.sessions.contains_key(&key) {
+            self.evict_to_cap();
+        }
+        self.touch = self.touch.wrapping_add(1);
+        let touched = self.touch;
         let media_policy = self.media_policy.clone();
+        let media_limits = self.media_limits;
         let election_config = self.election_config;
         let entry = self.sessions.entry(key).or_insert_with(|| SessionState {
-            session: ControlSession::with_policy(
+            session: ControlSession::with_policy_and_limits(
                 guild_id,
                 session_id,
                 election_config,
                 members.iter().copied(),
                 media_policy,
+                media_limits,
             ),
             nonce: NonceSource::new(),
+            touched,
         });
+        entry.touched = touched;
         entry.session.replace_members(members.iter().copied());
         entry
     }
@@ -191,7 +267,7 @@ impl ControlHub {
             members,
             ControlKind::VoiceJoin {
                 channel_id,
-                profiles: ProfileSet::ALL,
+                profiles: ProfileSet::OPUS,
                 muted,
                 deafened,
                 push_to_talk,
@@ -346,7 +422,7 @@ impl ControlHub {
         channel_id: ChannelId,
         members: &[AuthorId],
         epoch: u32,
-        public_key: [u8; 32],
+        encapsulation_key: Vec<u8>,
         now: u64,
     ) -> Result<HubOutcome, ControlError> {
         let session_id = SessionId::for_voice_channel(guild_id, channel_id);
@@ -357,7 +433,61 @@ impl ControlHub {
             ControlKind::VoiceKey {
                 channel_id,
                 epoch,
-                public_key,
+                encapsulation_key,
+            },
+        )?;
+        self.apply_local(frame, members, now)
+    }
+
+    /// Sign one hybrid KEM ciphertext frame addressed to a single peer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_voice_key_ciphertext(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        epoch: u32,
+        to: AuthorId,
+        ciphertext: Vec<u8>,
+        now: u64,
+    ) -> Result<HubOutcome, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let frame = self.sign(
+            guild_id,
+            session_id,
+            members,
+            ControlKind::VoiceKeyCiphertext {
+                channel_id,
+                epoch,
+                to,
+                ciphertext,
+            },
+        )?;
+        self.apply_local(frame, members, now)
+    }
+
+    /// Sign one key-confirmation frame addressed to a single peer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_voice_key_confirm(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        epoch: u32,
+        to: AuthorId,
+        tag: [u8; 32],
+        now: u64,
+    ) -> Result<HubOutcome, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let frame = self.sign(
+            guild_id,
+            session_id,
+            members,
+            ControlKind::VoiceKeyConfirm {
+                channel_id,
+                epoch,
+                to,
+                tag,
             },
         )?;
         self.apply_local(frame, members, now)
@@ -511,15 +641,38 @@ impl ControlHub {
         })
     }
 
-    /// Expire typing markers, leases and stale presence in every session.
+    /// Expire typing markers, leases and stale presence in every session, and
+    /// drop the sessions that are left with nothing in them.
+    ///
+    /// Dropping an idle session is safe: its state is ephemeral and a peer
+    /// rebuilds it from the next `Join` or `VoiceJoin`. Without this, a peer
+    /// that knows the guild id could pin one empty session per random session
+    /// id for the lifetime of the daemon.
+    ///
+    /// The canonical guild session is exempt. There is exactly one per guild,
+    /// so it cannot be used to pin unbounded state, and a frontend that is
+    /// only watching the roster needs it to keep showing members as offline
+    /// after their presence lease expires. Dropping it turned an expired
+    /// presence into a vanished member.
     pub fn expire(&mut self, now: u64) -> Vec<DaemonEvent> {
         let identity = self.identity.clone();
         let mut events = Vec::new();
-        for ((guild_id, session_id), state) in &mut self.sessions {
+        let keys: Vec<(GuildId, SessionId)> = self.sessions.keys().copied().collect();
+        let mut drop_keys = Vec::new();
+        for key in keys {
+            let state = self
+                .sessions
+                .get_mut(&key)
+                .expect("session key came from this map");
             let effects = state.session.expire(now);
-            let (mut produced, _) =
-                effects_for(&identity, state, *guild_id, *session_id, effects, now);
+            let (mut produced, _) = effects_for(&identity, state, key.0, key.1, effects, now);
             events.append(&mut produced);
+            if state.session.is_idle(now) && key.1 != SessionId::for_guild(key.0) {
+                drop_keys.push(key);
+            }
+        }
+        for key in drop_keys {
+            self.sessions.remove(&key);
         }
         events
     }
@@ -531,7 +684,11 @@ impl ControlHub {
     /// timed out by the media plane. A coordinator `Heartbeat` renews the
     /// election lease, so a live master is not replaced by its backup every
     /// `lease_ms + takeover_grace_ms`.
-    pub fn heartbeat(&mut self, now: u64) -> Result<Vec<ControlFrame>, ControlError> {
+    pub fn heartbeat(
+        &mut self,
+        now: u64,
+        profiles: &HashMap<(GuildId, ChannelId), VoiceProfile>,
+    ) -> Result<Vec<ControlFrame>, ControlError> {
         let identity = self.identity.clone();
         let author = identity.author_id();
         let keys: Vec<(GuildId, SessionId)> = self.sessions.keys().copied().collect();
@@ -542,18 +699,64 @@ impl ControlHub {
                 .get_mut(&key)
                 .expect("session key came from this map");
             for channel_id in state.session.voice_channels_with(author) {
+                let profile = profiles
+                    .get(&(key.0, channel_id))
+                    .copied()
+                    .unwrap_or(VoiceProfile::Standard);
                 let frame = ControlFrame::sign(
                     &identity,
                     key.0,
                     key.1,
                     state.session.election.term(),
-                    ControlKind::VoiceHeartbeat { channel_id },
+                    ControlKind::VoiceHeartbeat {
+                        channel_id,
+                        profile,
+                    },
                     state.nonce.next(),
                 )?;
                 // Applying it locally refreshes this daemon's own member
                 // lease as well.
                 state.session.apply(&frame, now)?;
                 outgoing.push(frame);
+
+                // Republish the local state with the heartbeat. Speaking is
+                // edge-triggered and `VoiceJoin` carries no speaking flag, so
+                // a peer that joins late or restarts misses a transition that
+                // happened while it was away. A periodic state frame makes the
+                // roster and the speaker converge within one interval, and it
+                // also repairs a state frame lost or reordered next to a join.
+                let local_state = state
+                    .session
+                    .snapshot(now)
+                    .voice
+                    .into_iter()
+                    .find(|call| call.channel_id == channel_id)
+                    .and_then(|call| {
+                        call.members
+                            .into_iter()
+                            .find(|member| member.author == author)
+                    })
+                    .map(|member| member.state);
+                if let Some(local_state) = local_state {
+                    let frame = ControlFrame::sign(
+                        &identity,
+                        key.0,
+                        key.1,
+                        state.session.election.term(),
+                        ControlKind::VoiceState {
+                            channel_id,
+                            muted: local_state.muted,
+                            deafened: local_state.deafened,
+                            push_to_talk: local_state.push_to_talk,
+                            speaking: local_state.speaking,
+                            video: local_state.video,
+                            screen_share: local_state.screen_share,
+                        },
+                        state.nonce.next(),
+                    )?;
+                    state.session.apply(&frame, now)?;
+                    outgoing.push(frame);
+                }
             }
             // Every call member refreshes its priority, not only the master
             // and backup. A plain member's one-shot `Claim` at join can be
@@ -599,6 +802,26 @@ impl ControlHub {
             kind,
             state.nonce.next(),
         )
+    }
+
+    /// Sign a receiver quality report for one call without applying it.
+    ///
+    /// A quality report changes no session state, so there is nothing to
+    /// apply locally. The daemon broadcasts the frame to the other members.
+    pub fn voice_quality(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        reports: Vec<PeerQuality>,
+    ) -> Result<Option<ControlFrame>, ControlError> {
+        let session_id = SessionId::for_voice_channel(guild_id, channel_id);
+        let kind = ControlKind::VoiceQuality {
+            channel_id,
+            window_ms: 2_000,
+            reports,
+        };
+        self.sign(guild_id, session_id, members, kind).map(Some)
     }
 
     fn apply_local(
@@ -766,7 +989,9 @@ mod tests {
         hub.set_local_priority(measured);
         assert_eq!(hub.local_priority().cpu_load_pct, 77);
 
-        let frames = hub.heartbeat(start + 1_000).expect("heartbeats sign");
+        let frames = hub
+            .heartbeat(start + 1_000, &HashMap::new())
+            .expect("heartbeats sign");
         let heartbeat = frames
             .iter()
             .find_map(|frame| match &frame.kind {
@@ -806,7 +1031,7 @@ mod tests {
                 session_id,
                 ControlKind::VoiceJoin {
                     channel_id: channel,
-                    profiles: ovvc_control::ProfileSet::ALL,
+                    profiles: ovvc_control::ProfileSet::OPUS,
                     muted: false,
                     deafened: false,
                     push_to_talk: false,
@@ -890,7 +1115,9 @@ mod tests {
         // running the same heartbeat-then-expire pair the daemon tick uses.
         for step in 1..=25u64 {
             let now = start + step * 1_000;
-            let frames = hub.heartbeat(now).expect("heartbeats sign");
+            let frames = hub
+                .heartbeat(now, &HashMap::new())
+                .expect("heartbeats sign");
             assert!(
                 frames
                     .iter()
@@ -931,5 +1158,76 @@ mod tests {
                 "the election term churned at step {step}"
             );
         }
+    }
+
+    #[test]
+    fn an_idle_random_session_is_dropped() {
+        let local = Identity::generate();
+        let guild = GuildId([12; 32]);
+        let session = SessionId([0x42; 16]);
+        let members = vec![local.author_id()];
+        let mut hub = ControlHub::new(local.clone());
+        let start = now_ms();
+        hub.join(guild, session, &members, "watcher", start)
+            .expect("join");
+        let later = start + ElectionConfig::default().presence_ttl_ms() + 1;
+        let _ = hub.expire(later);
+        let snapshot = hub.snapshot(guild, session, &members, later);
+        assert!(
+            snapshot
+                .roster
+                .iter()
+                .all(|member| member.author != local.author_id()),
+            "an idle non-canonical session must be evicted"
+        );
+    }
+
+    #[test]
+    fn an_idle_guild_session_keeps_its_offline_roster() {
+        let local = Identity::generate();
+        let guild = GuildId([11; 32]);
+        let session = SessionId::for_guild(guild);
+        let members = vec![local.author_id()];
+        let mut hub = ControlHub::new(local.clone());
+        let start = now_ms();
+        hub.join(guild, session, &members, "watcher", start)
+            .expect("join");
+        let later = start + ElectionConfig::default().presence_ttl_ms() + 1;
+        let _ = hub.expire(later);
+        let snapshot = hub.snapshot(guild, session, &members, later);
+        let member = snapshot
+            .roster
+            .iter()
+            .find(|member| member.author == local.author_id())
+            .expect("the canonical guild session must keep the member");
+        assert_eq!(
+            member.presence,
+            PresenceStatus::Offline,
+            "an expired presence lease must show the member offline, not remove it"
+        );
+    }
+
+    #[test]
+    fn a_quality_frame_is_signed_for_the_call_session() {
+        let local = Identity::generate();
+        let guild = GuildId([8; 32]);
+        let channel = ChannelId([4; 16]);
+        let members = vec![local.author_id()];
+        let mut hub = ControlHub::with_media_policy(local.clone(), media_policy(CallScope::Star));
+        let reports = vec![PeerQuality {
+            sender: local.author_id(),
+            loss_permille: 40,
+            received: 48,
+            expected: 50,
+        }];
+        let frame = hub
+            .voice_quality(guild, channel, &members, reports)
+            .expect("sign")
+            .expect("frame");
+        assert_eq!(
+            frame.session_id,
+            SessionId::for_voice_channel(guild, channel)
+        );
+        assert!(matches!(frame.kind, ControlKind::VoiceQuality { .. }));
     }
 }

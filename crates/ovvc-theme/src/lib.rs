@@ -135,12 +135,25 @@ pub enum Preset {
     Amber,
     Ice,
     Paper,
+    Ember,
+    Ash,
+    Void,
+    Moss,
 }
 
 impl Preset {
     /// Every preset in picker order, default first.
     pub fn all() -> &'static [Preset] {
-        &[Preset::Phosphor, Preset::Amber, Preset::Ice, Preset::Paper]
+        &[
+            Preset::Phosphor,
+            Preset::Amber,
+            Preset::Ice,
+            Preset::Paper,
+            Preset::Ember,
+            Preset::Ash,
+            Preset::Void,
+            Preset::Moss,
+        ]
     }
 
     /// The stable lowercase name written to `theme.toml` as `preset = "..."`.
@@ -150,6 +163,10 @@ impl Preset {
             Preset::Amber => "amber",
             Preset::Ice => "ice",
             Preset::Paper => "paper",
+            Preset::Ember => "ember",
+            Preset::Ash => "ash",
+            Preset::Void => "void",
+            Preset::Moss => "moss",
         }
     }
 
@@ -160,6 +177,10 @@ impl Preset {
             Preset::Amber => "Amber",
             Preset::Ice => "Ice",
             Preset::Paper => "Paper",
+            Preset::Ember => "Ember",
+            Preset::Ash => "Ash",
+            Preset::Void => "Void",
+            Preset::Moss => "Moss",
         }
     }
 
@@ -170,6 +191,12 @@ impl Preset {
             Preset::Amber => "Amber and cream on near-black, a warm CRT terminal",
             Preset::Ice => "Cool cyan and blue on near-black",
             Preset::Paper => "Dark ink on warm paper, a light terminal",
+            Preset::Ember => "Warm red and amber on near-black, a smouldering terminal",
+            Preset::Ash => "Graphite greys with a bright white accent, stark and monochrome",
+            Preset::Void => "Deep blue-black with cyan and ice accents, a cold empty terminal",
+            Preset::Moss => {
+                "Olive and dark green with warm off-white text, a quiet forest terminal"
+            }
         }
     }
 
@@ -220,6 +247,42 @@ const PAPER_AUTHORS: [Rgb; 6] = [
     Rgb::new(0x8a, 0x2f, 0x7a),
     Rgb::new(0x00, 0x6b, 0x7a),
     Rgb::new(0x20, 0x26, 0x1f),
+];
+
+const EMBER_AUTHORS: [Rgb; 6] = [
+    Rgb::new(0xff, 0xb0, 0x4a),
+    Rgb::new(0xff, 0x7a, 0x6b),
+    Rgb::new(0xff, 0xd9, 0xa8),
+    Rgb::new(0xa8, 0xd0, 0x6a),
+    Rgb::new(0x7f, 0xd4, 0xc1),
+    Rgb::new(0x86, 0xad, 0xff),
+];
+
+const ASH_AUTHORS: [Rgb; 6] = [
+    Rgb::new(0xff, 0xff, 0xff),
+    Rgb::new(0xd0, 0xd0, 0xd4),
+    Rgb::new(0xb0, 0xb0, 0xb6),
+    Rgb::new(0xc8, 0xd8, 0xc8),
+    Rgb::new(0xc8, 0xc8, 0xe0),
+    Rgb::new(0xe0, 0xd0, 0xc0),
+];
+
+const VOID_AUTHORS: [Rgb; 6] = [
+    Rgb::new(0x55, 0xe0, 0xff),
+    Rgb::new(0x6a, 0xa8, 0xff),
+    Rgb::new(0x59, 0xe6, 0xa8),
+    Rgb::new(0xb1, 0x8c, 0xff),
+    Rgb::new(0xe8, 0xf8, 0xff),
+    Rgb::new(0xff, 0xd1, 0x66),
+];
+
+const MOSS_AUTHORS: [Rgb; 6] = [
+    Rgb::new(0xb8, 0xc9, 0x6a),
+    Rgb::new(0x9c, 0xcf, 0x5c),
+    Rgb::new(0xe8, 0xe4, 0xcc),
+    Rgb::new(0xe6, 0xc8, 0x66),
+    Rgb::new(0x7f, 0xc9, 0xb0),
+    Rgb::new(0xcf, 0xa0, 0xc0),
 ];
 
 fn amber_colors() -> Colors {
@@ -303,6 +366,110 @@ fn paper_colors() -> Colors {
     }
 }
 
+fn ember_colors() -> Colors {
+    Colors {
+        background: Rgb::new(0x0e, 0x08, 0x07),
+        panel: Rgb::new(0x14, 0x0c, 0x0a),
+        chat: Rgb::new(0x10, 0x09, 0x08),
+        input: Rgb::new(0x09, 0x05, 0x04),
+        hover: Rgb::new(0x2a, 0x15, 0x10),
+        border: Rgb::new(0x4a, 0x24, 0x18),
+        accent: Rgb::new(0xff, 0x7a, 0x45),
+        accent_dim: Rgb::new(0x5a, 0x24, 0x15),
+        text: Rgb::new(0xf0, 0xcb, 0xb0),
+        bright: Rgb::new(0xff, 0xf0, 0xe2),
+        muted: Rgb::new(0xc4, 0x9a, 0x7c),
+        faint: Rgb::new(0x92, 0x6e, 0x58),
+        green: Rgb::new(0xa8, 0xd0, 0x6a),
+        yellow: Rgb::new(0xff, 0xc8, 0x66),
+        red: Rgb::new(0xff, 0x6b, 0x5e),
+        cyan: Rgb::new(0x7f, 0xd4, 0xc1),
+        magenta: Rgb::new(0xe3, 0x9a, 0xd6),
+        blue: Rgb::new(0x86, 0xad, 0xff),
+        code: Rgb::new(0x1a, 0x0f, 0x0b),
+        selection_background: Rgb::new(0xff, 0x7a, 0x45),
+        selection_foreground: Rgb::new(0x0e, 0x08, 0x07),
+    }
+}
+
+fn ash_colors() -> Colors {
+    Colors {
+        background: Rgb::new(0x0c, 0x0c, 0x0d),
+        panel: Rgb::new(0x12, 0x12, 0x14),
+        chat: Rgb::new(0x0e, 0x0e, 0x10),
+        input: Rgb::new(0x08, 0x08, 0x0a),
+        hover: Rgb::new(0x1d, 0x1d, 0x20),
+        border: Rgb::new(0x34, 0x34, 0x3a),
+        accent: Rgb::new(0xff, 0xff, 0xff),
+        accent_dim: Rgb::new(0x3a, 0x3a, 0x40),
+        text: Rgb::new(0xc8, 0xc8, 0xcc),
+        bright: Rgb::new(0xff, 0xff, 0xff),
+        muted: Rgb::new(0x9a, 0x9a, 0xa0),
+        faint: Rgb::new(0x74, 0x74, 0x7a),
+        green: Rgb::new(0xa8, 0xc8, 0xa0),
+        yellow: Rgb::new(0xd8, 0xd0, 0xa0),
+        red: Rgb::new(0xd8, 0xa8, 0xa8),
+        cyan: Rgb::new(0xa8, 0xc8, 0xd0),
+        magenta: Rgb::new(0xc8, 0xb0, 0xc8),
+        blue: Rgb::new(0xa8, 0xb4, 0xd0),
+        code: Rgb::new(0x17, 0x17, 0x1a),
+        selection_background: Rgb::new(0xff, 0xff, 0xff),
+        selection_foreground: Rgb::new(0x0c, 0x0c, 0x0d),
+    }
+}
+
+fn void_colors() -> Colors {
+    Colors {
+        background: Rgb::new(0x04, 0x06, 0x0f),
+        panel: Rgb::new(0x08, 0x0c, 0x18),
+        chat: Rgb::new(0x05, 0x08, 0x10),
+        input: Rgb::new(0x02, 0x04, 0x0a),
+        hover: Rgb::new(0x0d, 0x18, 0x30),
+        border: Rgb::new(0x1a, 0x2a, 0x4a),
+        accent: Rgb::new(0x55, 0xe0, 0xff),
+        accent_dim: Rgb::new(0x12, 0x3a, 0x52),
+        text: Rgb::new(0xb0, 0xca, 0xdd),
+        bright: Rgb::new(0xe8, 0xf8, 0xff),
+        muted: Rgb::new(0x7c, 0x98, 0xb0),
+        faint: Rgb::new(0x5a, 0x70, 0x88),
+        green: Rgb::new(0x59, 0xe6, 0xa8),
+        yellow: Rgb::new(0xff, 0xd1, 0x66),
+        red: Rgb::new(0xff, 0x6b, 0x7a),
+        cyan: Rgb::new(0x55, 0xe0, 0xff),
+        magenta: Rgb::new(0xb1, 0x8c, 0xff),
+        blue: Rgb::new(0x6a, 0xa8, 0xff),
+        code: Rgb::new(0x0a, 0x12, 0x22),
+        selection_background: Rgb::new(0x55, 0xe0, 0xff),
+        selection_foreground: Rgb::new(0x04, 0x06, 0x0f),
+    }
+}
+
+fn moss_colors() -> Colors {
+    Colors {
+        background: Rgb::new(0x0a, 0x0d, 0x06),
+        panel: Rgb::new(0x0f, 0x13, 0x09),
+        chat: Rgb::new(0x0b, 0x0e, 0x07),
+        input: Rgb::new(0x06, 0x08, 0x04),
+        hover: Rgb::new(0x1a, 0x21, 0x10),
+        border: Rgb::new(0x2f, 0x3a, 0x1c),
+        accent: Rgb::new(0xb8, 0xc9, 0x6a),
+        accent_dim: Rgb::new(0x3a, 0x4a, 0x18),
+        text: Rgb::new(0xe8, 0xe4, 0xcc),
+        bright: Rgb::new(0xfb, 0xf8, 0xe6),
+        muted: Rgb::new(0xb0, 0xad, 0x8a),
+        faint: Rgb::new(0x8a, 0x88, 0x68),
+        green: Rgb::new(0x9c, 0xcf, 0x5c),
+        yellow: Rgb::new(0xe6, 0xc8, 0x66),
+        red: Rgb::new(0xe0, 0x7a, 0x5e),
+        cyan: Rgb::new(0x7f, 0xc9, 0xb0),
+        magenta: Rgb::new(0xcf, 0xa0, 0xc0),
+        blue: Rgb::new(0x9a, 0xb0, 0xd8),
+        code: Rgb::new(0x12, 0x18, 0x08),
+        selection_background: Rgb::new(0xb8, 0xc9, 0x6a),
+        selection_foreground: Rgb::new(0x0a, 0x0d, 0x06),
+    }
+}
+
 /// The type scale. A terminal has one cell size, so the TUI ignores these,
 /// but it parses them so the same file works in both frontends.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -377,6 +544,10 @@ impl Theme {
             Preset::Amber => Self::from_colors(amber_colors(), &AMBER_AUTHORS),
             Preset::Ice => Self::from_colors(ice_colors(), &ICE_AUTHORS),
             Preset::Paper => Self::from_colors(paper_colors(), &PAPER_AUTHORS),
+            Preset::Ember => Self::from_colors(ember_colors(), &EMBER_AUTHORS),
+            Preset::Ash => Self::from_colors(ash_colors(), &ASH_AUTHORS),
+            Preset::Void => Self::from_colors(void_colors(), &VOID_AUTHORS),
+            Preset::Moss => Self::from_colors(moss_colors(), &MOSS_AUTHORS),
         }
     }
 

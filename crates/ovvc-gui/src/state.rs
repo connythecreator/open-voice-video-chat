@@ -11,17 +11,105 @@ use std::path::PathBuf;
 use ovvc_control::{ControlSnapshot, PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView,
-    Diagnostic, DirectConversation, ErrorClass, EventId, EventKind, GuildId, GuildMeta,
-    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
-    MemberInfo, MemberProfile, NotificationSettings, QuietHours, SignedEvent, SyncCursor,
-    TimelineEntry, parse_mentions, timeline,
+    DEFAULT_EVERYONE, Diagnostic, DirectConversation, ErrorClass, EventId, EventKind, EventPage,
+    GuildId, GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
+    MAX_PROFILE_PRONOUNS_BYTES, MAX_ROLE_POSITION, MemberInfo, MemberProfile, NotificationSettings,
+    Permission, QuietHours, Rank, Role, RoleId, RoleOverride, SignedEvent, SyncCursor, ThreadView,
+    TimelineEntry, can_manage_definition, can_manage_role, effective_permissions, everyone_role_id,
+    highest_rank, parse_mentions, timeline,
 };
+use ovvc_frontend::ErrorCode;
 use ovvc_ipc::{
-    AudioDeviceDto, ConnectionState, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError,
-    NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit, VideoSourceKind,
-    VoiceAudioStats,
+    AudioDeviceDto, CAP_ROLE_WRITE, CAP_THREADS, ConnectionState, ConnectionStateDto, DaemonEvent,
+    DaemonStatusDto, FriendEntry, IpcError, NotificationReason, Op, PeerSnapshot, PolicyView,
+    Reply, SearchHit, SocialSettings, VideoOptions, VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_video::{DecoderPixelFormat, DecoderSettings, EncodedUnit, VideoDecoder};
+
+/// The stable refusal prefix for a channel this account may not view.
+///
+/// The text is the `denied::VIEW_CHANNEL` contract (`ovvc_core::roles`), so a
+/// frontend must not reword it. The store reports authorisation refusals as
+/// `CoreError::InvalidInput`, which arrives as `ErrorKind::InvalidInput`, so
+/// the class cannot be recovered from the error kind alone.
+const VIEW_CHANNEL_DENIED: &str = "permission denied: view channel";
+
+/// The stable refusal from the peer sync layer when a blob has no visible
+/// channel. The classed error travels verbatim through the daemon.
+const BLOB_NOT_VISIBLE: &str = "attachment is not visible in any channel";
+
+/// Whether an error message is a channel-visibility refusal rather than a
+/// missing or transient failure.
+///
+/// The daemon keeps these strings stable on purpose, so this is the one place
+/// the GUI recognises a refusal class that the IPC error kind cannot express.
+/// The check is a containment test because a store refusal arrives as
+/// `invalid input: permission denied: view channel (...)`.
+pub fn is_visibility_refusal(message: &str) -> bool {
+    message.contains(VIEW_CHANNEL_DENIED) || message.contains(BLOB_NOT_VISIBLE)
+}
+
+/// The registry context a refused request belongs to, when the request tag
+/// names one. It is only a hint: a class with no entry for the context falls
+/// back to the class sentence in `ovvc-frontend`.
+fn context_for_tag(tag: &RequestTag) -> Option<&'static str> {
+    match tag {
+        RequestTag::SetProfile | RequestTag::SetDisplayName => Some("profile"),
+        RequestTag::CreateInvite(_) => Some("invite"),
+        RequestTag::JoinGuild => Some("join"),
+        RequestTag::Connect(_) | RequestTag::Disconnect(_) | RequestTag::Connection(_) => {
+            Some("network")
+        }
+        RequestTag::AttachmentPreview { .. } => Some("attachment"),
+        RequestTag::RoleWrite(_) => Some("roles"),
+        RequestTag::VoiceJoin { .. }
+        | RequestTag::VoiceLeave { .. }
+        | RequestTag::SetVoiceState { .. }
+        | RequestTag::Video { .. } => Some("voice control"),
+        RequestTag::DmCall { .. }
+        | RequestTag::DmControl { .. }
+        | RequestTag::DmVoice { .. }
+        | RequestTag::DmVoiceAudio { .. }
+        | RequestTag::DmVoiceJoin { .. }
+        | RequestTag::DmVoiceLeave { .. }
+        | RequestTag::DmVoiceState { .. } => Some("dm call"),
+        RequestTag::AudioDevices => Some("audio devices"),
+        RequestTag::VideoOptions => Some("video"),
+        _ => None,
+    }
+}
+
+/// Why a downloaded attachment could not be fetched or written.
+///
+/// The bridge flattens an `IpcError` to its message on the download path; this
+/// keeps the kind and the local write failures apart so the window can say
+/// "not available to you" rather than "missing" for a visibility refusal.
+#[derive(Debug)]
+pub enum AttachmentSaveError {
+    /// The daemon refused the fetch, or the fetch failed.
+    Fetch(IpcError),
+    /// The daemon answered with no bytes. The peer may have them later.
+    Missing,
+    /// The bytes arrived but could not be written to the local cache.
+    Local(String),
+}
+
+/// The line the window shows when an attachment download fails.
+pub fn attachment_save_message(name: &str, error: &AttachmentSaveError) -> String {
+    match error {
+        AttachmentSaveError::Fetch(error) if is_visibility_refusal(&error.message) => {
+            format!("{name} is not available to you: {}", error.message)
+        }
+        AttachmentSaveError::Fetch(error) if error.kind == ovvc_ipc::ErrorKind::NotFound => {
+            format!("{name} is missing: {}", error.message)
+        }
+        AttachmentSaveError::Fetch(error) => format!("could not fetch {name}: {}", error.message),
+        AttachmentSaveError::Missing => {
+            format!("{name} is missing: the daemon does not have these bytes yet")
+        }
+        AttachmentSaveError::Local(error) => format!("could not save {name}: {error}"),
+    }
+}
 
 /// Which request a reply belongs to. The daemon allows several requests in
 /// flight, so the tag is how a reply finds the piece of state it updates.
@@ -33,6 +121,11 @@ pub enum RequestTag {
     ChannelTree(GuildId),
     CreateCategory(GuildId),
     Members(GuildId),
+    /// One page of the whole guild log, folded for roles and the audit view.
+    GuildEvents(GuildId),
+    /// One role or moderation write, answered with the signed event (or Unit
+    /// for an override clear). The fold itself is driven by the live stream.
+    RoleWrite(GuildId),
     HistoryBefore {
         guild_id: GuildId,
         channel_id: ChannelId,
@@ -46,6 +139,19 @@ pub enum RequestTag {
     },
     CreateGuild,
     CreateChannel(GuildId),
+    /// The daemon's answer to [`Op::CreateThread`]. The parent channel and
+    /// message travel with the tag because `Reply::Channel` is a bare
+    /// `ChannelMeta` and cannot name the message a thread was opened from.
+    CreateThread {
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: EventId,
+    },
+    /// Threads under one parent channel, from [`Op::ListThreads`].
+    ListThreads {
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+    },
     RenameChannel(GuildId),
     MoveChannel(GuildId),
     JoinGuild,
@@ -178,6 +284,27 @@ pub enum RequestTag {
     Policy(GuildId),
     /// The audio device list and the current capture and playback choice.
     AudioDevices,
+    /// The camera and screen capture tuning.
+    VideoOptions,
+    /// Leave a commune's roster.
+    LeaveGuild {
+        guild_id: GuildId,
+    },
+    /// Delete this device's local copy of a commune.
+    DeleteGuild {
+        guild_id: GuildId,
+    },
+    /// The local social settings, read.
+    SocialSettings,
+    /// Replace the local social settings.
+    SetSocialSettings,
+    /// The local relationship list.
+    Friends,
+    /// One friend request, answer or removal. The reply carries the event; the
+    /// refreshed list arrives as `FriendsChanged`.
+    FriendWrite,
+    /// One local block or unblock. The reply carries the refreshed list.
+    PeerBlock,
     Shutdown,
     Other,
 }
@@ -205,7 +332,7 @@ pub enum Message {
     /// not be fetched or written.
     AttachmentSaved {
         name: String,
-        result: Result<PathBuf, String>,
+        result: Result<PathBuf, AttachmentSaveError>,
     },
 }
 
@@ -223,6 +350,12 @@ pub enum Action {
     Refresh,
     SelectGuild(GuildId),
     SelectChannel {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// Re-ask for a channel whose last history load was refused. Used by the
+    /// denied state, so a role change can be picked up without a restart.
+    RetryChannelAccess {
         guild_id: GuildId,
         channel_id: ChannelId,
     },
@@ -289,6 +422,25 @@ pub enum Action {
     Reply {
         event_id: EventId,
     },
+    /// Open one thread's channel. The thread itself is resolved from the
+    /// daemon's thread list or its creation event, never guessed by the UI.
+    OpenThread {
+        guild_id: GuildId,
+        thread_id: ChannelId,
+    },
+    /// Ask for a name before opening a thread under one message.
+    BeginCreateThread {
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: EventId,
+    },
+    /// Create a thread once the reader has named it.
+    CreateThread {
+        guild_id: GuildId,
+        parent_channel: ChannelId,
+        parent_message: EventId,
+        name: String,
+    },
     DeleteMessage {
         guild_id: GuildId,
         target: EventId,
@@ -354,8 +506,43 @@ pub enum Action {
         capture_device: String,
         playback_device: String,
     },
+    /// Change camera/screen capture tuning.
+    SetVideoOptions(VideoOptions),
+    /// Replace the daemon's local social settings.
+    SetSocialSettings(SocialSettings),
+    /// Ask for the current social settings and relationship list again.
+    RefreshSocial,
+    /// Leave a commune's roster.
+    LeaveGuild {
+        guild_id: GuildId,
+    },
+    /// Delete this device's local copy of a commune.
+    DeleteGuild {
+        guild_id: GuildId,
+    },
+    /// Append one friend request to a shared commune.
+    SendFriendRequest {
+        guild_id: GuildId,
+        peer: AuthorId,
+    },
+    /// Accept, decline or remove a friendship from a shared commune.
+    RespondFriendRequest {
+        guild_id: GuildId,
+        peer: AuthorId,
+        accepted: bool,
+    },
+    /// Add or remove a local block.
+    SetPeerBlocked {
+        peer: AuthorId,
+        blocked: bool,
+    },
     /// Show one member's profile.
     OpenProfile {
+        guild_id: GuildId,
+        author: AuthorId,
+    },
+    /// Show one member's profile directly in edit mode.
+    EditProfile {
         guild_id: GuildId,
         author: AuthorId,
     },
@@ -471,6 +658,11 @@ pub enum Action {
     CancelSetup,
     /// Change the global detail level and persist it for both frontends.
     SetDetailLevel(DetailLevel),
+    SetReducedMotion(bool),
+    SetMotionLevel(ovvc_frontend::MotionLevel),
+    SetTextScale(ovvc_frontend::TextScale),
+    SetIncreasedContrast(bool),
+    SetDensity(ovvc_frontend::Density),
     JoinGuild {
         code: String,
     },
@@ -479,6 +671,61 @@ pub enum Action {
         guild_id: GuildId,
     },
     Disconnect {
+        guild_id: GuildId,
+    },
+    /// Create a role. The daemon allocates the role id and writes
+    /// `hoist: false`; `hoist` is not part of `RoleWrite::Create`.
+    CreateRole {
+        guild_id: GuildId,
+        name: String,
+        colour: u32,
+        position: u32,
+        permissions: u64,
+    },
+    /// Replace a role definition, including a rename, recolour or move.
+    ///
+    /// `hoist` is not part of `RoleWrite::Update`: it is rendering-only and
+    /// the daemon preserves the stored value on every update.
+    UpdateRole {
+        guild_id: GuildId,
+        role_id: RoleId,
+        name: String,
+        colour: u32,
+        position: u32,
+        permissions: u64,
+    },
+    /// Tombstone a role. Overrides naming it stay and are inert.
+    DeleteRole {
+        guild_id: GuildId,
+        role_id: RoleId,
+    },
+    AssignRole {
+        guild_id: GuildId,
+        role_id: RoleId,
+        target: AuthorId,
+    },
+    RevokeRole {
+        guild_id: GuildId,
+        role_id: RoleId,
+        target: AuthorId,
+    },
+    /// Set one role's allow/deny bits on one channel or category. A bit in
+    /// both is normalised to deny by the daemon.
+    SetRoleOverride {
+        guild_id: GuildId,
+        role_id: RoleId,
+        target: ChannelId,
+        allow: u64,
+        deny: u64,
+    },
+    ClearRoleOverride {
+        guild_id: GuildId,
+        role_id: RoleId,
+        target: ChannelId,
+    },
+    /// Re-read the selected commune's guild log, for a manual refresh after a
+    /// refused or stale role view.
+    RefreshRoles {
         guild_id: GuildId,
     },
     ShutdownDaemon,
@@ -528,11 +775,20 @@ pub enum Dialog {
     CreateGuild,
     CreateChannel,
     CreateCategory,
+    /// Name a thread opened from one message.
+    CreateThread,
     Join,
     Invite,
     ChannelSettings,
     /// A member's profile, with an edit mode when it is your own.
     Profile,
+    /// Confirm leaving a commune; its history stays on this device.
+    LeaveGuild,
+    /// Confirm deleting this device's local copy of a commune.
+    DeleteGuild,
+    /// The in-memory error list. The only place an error is shown as an error;
+    /// the status bar carries a count and the top strip carries notices only.
+    Errors,
 }
 
 /// Which full-page view owns the window. The app chrome belongs to chat only;
@@ -541,7 +797,12 @@ pub enum Dialog {
 pub enum ScreenView {
     #[default]
     Chat,
+    /// Personal settings: profile, privacy, notifications, appearance,
+    /// accessibility, voice, keybinds, language and advanced.
     Settings,
+    /// Commune administration: overview, roles and plugins. A separate surface
+    /// from personal settings; never mixed into the same window.
+    CommuneSettings,
     NetworkMap,
     Diagnostics,
 }
@@ -550,58 +811,147 @@ pub enum ScreenView {
 /// the shared configuration directory and owned by `ovvc-frontend`.
 pub use ovvc_frontend::DetailLevel;
 
+/// Who owns a settings tab. Personal preferences follow the user; commune
+/// preferences are shared with this commune.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsScope {
+    #[default]
+    User,
+    Commune,
+}
+
+impl SettingsScope {
+    pub const fn label(self) -> &'static str {
+        match self {
+            SettingsScope::User => "you",
+            SettingsScope::Commune => "commune",
+        }
+    }
+}
+
 /// The tab open in the full-page settings view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
+    /// Identity and profile. Personal, follows the user.
     #[default]
     User,
-    VoiceVideo,
-    Network,
+    /// Direct-message, request and presence privacy. Personal.
+    Privacy,
+    /// Desktop alerts, do not disturb and quiet hours. Personal.
+    Notifications,
+    /// Appearance: palette, motion and layout. Personal.
     Preferences,
+    /// Reading and motion accessibility. Personal.
+    Accessibility,
+    /// Input and output devices. Personal.
+    VoiceVideo,
+    /// Keys for voice and calls. Personal.
+    Keybinds,
+    /// Language, timezone and clock formats. Personal.
+    Language,
+    /// Diagnostics, the network map and developer tools. Personal.
+    Advanced,
+    /// Per-user network reachability and this device's transport addresses.
+    Network,
+    /// Commune lifecycle and administration. The commune surface's home.
+    Overview,
+    /// Role definitions, assignments and the audit view. Only offered when
+    /// the commune has roles or this member can manage them.
+    Roles,
     /// The design's plugin screens. There is no plugin host yet.
     #[cfg(feature = "unbacked-ui")]
     Plugins,
 }
 
 impl SettingsTab {
-    /// The backed tabs. The gated plugin tab is added by [`Self::tabs`].
-    pub const ALL: [SettingsTab; 4] = [
+    /// The backed tabs every commune has, `you` scope first then `commune`
+    /// scope. The gated plugin tab and the conditional roles tab are added by
+    /// [`Self::tabs`].
+    pub const ALL: [SettingsTab; 11] = [
         SettingsTab::User,
-        SettingsTab::VoiceVideo,
-        SettingsTab::Network,
+        SettingsTab::Privacy,
+        SettingsTab::Notifications,
         SettingsTab::Preferences,
+        SettingsTab::Accessibility,
+        SettingsTab::VoiceVideo,
+        SettingsTab::Keybinds,
+        SettingsTab::Language,
+        SettingsTab::Advanced,
+        SettingsTab::Network,
+        SettingsTab::Overview,
     ];
 
-    /// Every tab this build shows.
-    pub fn tabs() -> Vec<SettingsTab> {
+    /// Every tab this build and this commune show, in nav order: all `you`
+    /// tabs, then all `commune` tabs.
+    pub fn tabs(state: &AppState) -> Vec<SettingsTab> {
         #[allow(unused_mut)]
         let mut tabs = Self::ALL.to_vec();
+        // The language tab is only a set of planned rows, so a release build
+        // hides the section rather than showing an empty page.
+        #[cfg(not(feature = "unbacked-ui"))]
+        tabs.retain(|tab| *tab != SettingsTab::Language);
+        if state.roles_visible() {
+            tabs.push(SettingsTab::Roles);
+        }
         #[cfg(feature = "unbacked-ui")]
         tabs.push(SettingsTab::Plugins);
         tabs
     }
 
+    /// The tabs the given surface may show. Personal and commune settings are
+    /// separate windows: neither can list the other's sections.
+    pub fn tabs_for_scope(state: &AppState, scope: SettingsScope) -> Vec<SettingsTab> {
+        Self::tabs(state)
+            .into_iter()
+            .filter(|tab| tab.scope() == scope)
+            .collect()
+    }
+
+    pub const fn scope(self) -> SettingsScope {
+        match self {
+            SettingsTab::User
+            | SettingsTab::Privacy
+            | SettingsTab::Notifications
+            | SettingsTab::Preferences
+            | SettingsTab::Accessibility
+            | SettingsTab::VoiceVideo
+            | SettingsTab::Keybinds
+            | SettingsTab::Language
+            | SettingsTab::Advanced
+            | SettingsTab::Network => SettingsScope::User,
+            SettingsTab::Overview | SettingsTab::Roles => SettingsScope::Commune,
+            #[cfg(feature = "unbacked-ui")]
+            SettingsTab::Plugins => SettingsScope::Commune,
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
-            SettingsTab::User => "user",
-            SettingsTab::VoiceVideo => "v2",
+            SettingsTab::User => "profile",
+            SettingsTab::Privacy => "privacy",
+            SettingsTab::Notifications => "notifications",
+            SettingsTab::Preferences => "appearance",
+            SettingsTab::Accessibility => "accessibility",
+            SettingsTab::VoiceVideo => "voice",
+            SettingsTab::Keybinds => "keybinds",
+            SettingsTab::Language => "language",
+            SettingsTab::Advanced => "advanced",
             SettingsTab::Network => "network",
-            SettingsTab::Preferences => "preferences",
+            SettingsTab::Overview => "overview",
+            SettingsTab::Roles => "roles",
             #[cfg(feature = "unbacked-ui")]
             SettingsTab::Plugins => "plugins",
         }
     }
+}
 
-    pub const fn icon(self) -> &'static str {
-        match self {
-            SettingsTab::User => "[U]",
-            SettingsTab::VoiceVideo => "[V]",
-            SettingsTab::Network => "[N]",
-            SettingsTab::Preferences => "[P]",
-            #[cfg(feature = "unbacked-ui")]
-            SettingsTab::Plugins => "[X]",
-        }
-    }
+/// The settings row the contextual panel is describing. The tab is kept so a
+/// tab switch starts again at that tab's first row instead of carrying a key
+/// that is not on the new tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettingsFocus {
+    pub tab: SettingsTab,
+    pub key: &'static str,
 }
 
 /// One page of the full-page setup flow. Nothing is assumed: every field is
@@ -1034,7 +1384,10 @@ pub struct DmWindowState {
     pub call_voice: Option<VoiceSnapshot>,
     pub call_control: Option<ControlSnapshot>,
     pub call_audio: Option<VoiceAudioStats>,
-    pub call_error: Option<String>,
+    /// The registry id of the last refused direct call. The bar resolves it
+    /// back through `error_code_by_id` and shows the code and title, never the
+    /// raw daemon message.
+    pub call_code: Option<&'static str>,
     /// Ask the app for the call's control, voice and audio after a start.
     pub call_refresh: bool,
     /// The selected conversation's event window, so edits and reactions fold
@@ -1090,9 +1443,798 @@ impl DmWindowState {
         self.call_voice = None;
         self.call_control = None;
         self.call_audio = None;
-        self.call_error = None;
+        self.call_code = None;
         self.call_refresh = false;
     }
+}
+
+/// Why a role write cannot be offered when the daemon lacks
+/// `CAP_ROLE_WRITE`. Shared by the editor and the action dispatcher so the
+/// refusal and the disabled tooltip read the same.
+pub const ROLE_WRITE_MISSING: &str = "this build cannot save roles; the view is read-only";
+
+/// One role or moderation event, kept for the read-only audit view.
+///
+/// The name the event carried is stored at fold time: a role may be renamed or
+/// deleted later, and the audit line must name what the actor did then, not
+/// what the row says now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub at: u64,
+    pub actor: AuthorId,
+    pub kind: AuditKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuditKind {
+    RoleCreated {
+        role_id: RoleId,
+        name: String,
+        permissions: u64,
+    },
+    RoleUpdated {
+        role_id: RoleId,
+        name: String,
+    },
+    RoleDeleted {
+        role_id: RoleId,
+        name: String,
+    },
+    RoleAssigned {
+        role_id: RoleId,
+        role_name: String,
+        target: AuthorId,
+    },
+    RoleRevoked {
+        role_id: RoleId,
+        role_name: String,
+        target: AuthorId,
+    },
+    OverrideSet {
+        role_id: RoleId,
+        role_name: String,
+        channel: ChannelId,
+        allow: u64,
+        deny: u64,
+    },
+    OverrideCleared {
+        role_id: RoleId,
+        role_name: String,
+        channel: ChannelId,
+    },
+    MemberKicked {
+        target: AuthorId,
+        reason: String,
+    },
+    MemberBanned {
+        target: AuthorId,
+        until: Option<u64>,
+        reason: String,
+    },
+    MemberTimedOut {
+        target: AuthorId,
+        until: u64,
+        reason: String,
+    },
+    MessagesPurged {
+        target: EventId,
+        reason: String,
+    },
+    OwnershipTransferred {
+        target: AuthorId,
+    },
+}
+
+/// How many audit rows the view keeps. The log is append-only on the daemon;
+/// the GUI only needs a readable recent window.
+pub const ROLE_AUDIT_ROWS: usize = 200;
+
+/// The selected guild's role definitions, assignments, channel overrides and
+/// audit window, folded from the guild event log.
+///
+/// The GUI never invents role policy: [`Self::bits_for`] calls the same pure
+/// `ovvc_core::roles` function the daemon enforces, and every write is an
+/// [`Action`] the application turns into a daemon request. The store keeps the
+/// authoritative rows; this is the read model behind the editor.
+#[derive(Clone, Debug, Default)]
+pub struct RoleState {
+    /// Real roles from the log, in list order. `@everyone` is `everyone`.
+    pub roles: Vec<Role>,
+    /// The implicit role, materialised from `DEFAULT_EVERYONE` until a
+    /// `RoleUpdated` names its derived id.
+    pub everyone: Option<Role>,
+    /// Held roles per author, including the derived `@everyone` id.
+    pub assignments: HashMap<AuthorId, HashSet<RoleId>>,
+    /// Overrides per channel or category, keyed by their role.
+    pub overrides: HashMap<ChannelId, HashMap<RoleId, RoleOverride>>,
+    /// Newest last, capped at [`ROLE_AUDIT_ROWS`].
+    pub audit: Vec<AuditEntry>,
+    /// Where the next `EventsAfter` page starts, and whether one is wanted.
+    pub next_cursor: Option<SyncCursor>,
+    pub loading: bool,
+    pub loaded: bool,
+    /// The daemon refused or does not support the guild log read, so the view
+    /// is incomplete. The tab says so instead of pretending it is empty.
+    pub failed: bool,
+    /// Pages already folded, so a broken peer cannot make one guild walk an
+    /// unbounded log every frame.
+    pub pages: u32,
+    /// Definition clocks, assignment clocks and override clocks. A peer may
+    /// deliver an older event after a newer one, so the fold keeps
+    /// `(lamport, event_id)` and ignores anything not strictly newer.
+    role_clock: HashMap<RoleId, (u64, EventId)>,
+    assign_clock: HashMap<(RoleId, AuthorId), (u64, EventId)>,
+    override_clock: HashMap<(ChannelId, RoleId), (u64, EventId)>,
+    /// Audit event ids already folded, so the initial page and the live
+    /// stream cannot show one action twice.
+    audit_seen: HashSet<EventId>,
+    /// Editor selection and drafts. These are presentation-only and never
+    /// leave the window until an action is emitted.
+    pub selected_role: Option<RoleId>,
+    pub override_channel: Option<ChannelId>,
+    pub draft_name: String,
+    pub draft_colour: u32,
+    pub rename_to: String,
+    /// A delete that is waiting for its second click.
+    pub delete_confirm: Option<RoleId>,
+    /// One line explaining why the tab is not editable, when a read failed.
+    pub note: Option<String>,
+}
+
+impl RoleState {
+    /// The `@everyone` definition for `guild_id`.
+    pub fn everyone(&self, guild_id: GuildId) -> Role {
+        self.everyone.clone().unwrap_or(Role {
+            id: everyone_role_id(guild_id),
+            name: "@everyone".to_string(),
+            colour: 0,
+            position: 0,
+            permissions: DEFAULT_EVERYONE,
+            hoist: false,
+        })
+    }
+
+    /// Real roles, highest position first, with role-id ties broken the same
+    /// way `Rank` breaks them so the list and the hierarchy agree.
+    pub fn sorted(&self) -> Vec<Role> {
+        let mut roles = self.roles.clone();
+        roles.sort_by(|a, b| {
+            b.position
+                .cmp(&a.position)
+                .then_with(|| b.id.to_string().cmp(&a.id.to_string()))
+        });
+        roles
+    }
+
+    pub fn role(&self, role_id: RoleId) -> Option<&Role> {
+        self.roles.iter().find(|role| role.id == role_id)
+    }
+
+    pub fn role_name(&self, guild_id: GuildId, role_id: RoleId) -> String {
+        if role_id == everyone_role_id(guild_id) {
+            let everyone = self.everyone(guild_id);
+            if everyone.name.trim().is_empty() {
+                return "@everyone".to_string();
+            }
+            return everyone.name;
+        }
+        self.role(role_id)
+            .map(|role| role.name.clone())
+            .unwrap_or_else(|| short_id(&role_id.to_string()))
+    }
+
+    /// The roles `author` holds, including `@everyone` (§2.3).
+    pub fn held(&self, guild_id: GuildId, author: AuthorId) -> Vec<Role> {
+        let everyone = self.everyone(guild_id);
+        let everyone_id = everyone.id;
+        let mut roles = vec![everyone];
+        if let Some(held) = self.assignments.get(&author) {
+            for role_id in held {
+                if *role_id == everyone_id {
+                    continue;
+                }
+                if let Some(role) = self.role(*role_id)
+                    && !roles.iter().any(|held| held.id == role.id)
+                {
+                    roles.push(role.clone());
+                }
+            }
+        }
+        roles
+    }
+
+    /// The overrides that apply to `channel` and its parent category.
+    fn overrides_for(
+        &self,
+        channel: Option<ChannelId>,
+        category: Option<ChannelId>,
+    ) -> Vec<RoleOverride> {
+        let mut overrides = Vec::new();
+        if let Some(channel) = channel
+            && let Some(rows) = self.overrides.get(&channel)
+        {
+            overrides.extend(rows.values().cloned());
+        }
+        if let Some(category) = category
+            && let Some(rows) = self.overrides.get(&category)
+        {
+            overrides.extend(rows.values().cloned());
+        }
+        overrides
+    }
+
+    /// The bits `author` holds at guild level, or in one channel.
+    pub fn bits_for(
+        &self,
+        guild_id: GuildId,
+        founder: Option<AuthorId>,
+        author: AuthorId,
+        channel: Option<ChannelId>,
+        category: Option<ChannelId>,
+    ) -> u64 {
+        let held = self.held(guild_id, author);
+        let overrides = self.overrides_for(channel, category);
+        effective_permissions(
+            founder == Some(author),
+            &held,
+            &overrides,
+            channel,
+            category,
+        )
+    }
+
+    /// The highest real role `author` holds, or `None` (§2.6).
+    pub fn highest(&self, guild_id: GuildId, author: AuthorId) -> Option<Rank> {
+        let held = self.held(guild_id, author);
+        highest_rank(guild_id, &held)
+    }
+
+    /// The roles this author may assign or revoke.
+    pub fn assignable(
+        &self,
+        guild_id: GuildId,
+        founder: Option<AuthorId>,
+        actor: AuthorId,
+        bits: u64,
+        highest: Option<Rank>,
+    ) -> Vec<Role> {
+        let is_founder = founder == Some(actor);
+        self.sorted()
+            .into_iter()
+            .filter(|role| can_manage_role(is_founder, bits, highest, guild_id, role))
+            .collect()
+    }
+
+    /// Whether this actor may create a role carrying `position` and `bits`.
+    pub fn can_create(
+        &self,
+        guild_id: GuildId,
+        founder: Option<AuthorId>,
+        actor: AuthorId,
+        bits: u64,
+        position: u32,
+        permissions: u64,
+    ) -> bool {
+        let is_founder = founder == Some(actor);
+        let highest = self.highest(guild_id, actor);
+        // A fresh id only has to be distinguishable from `@everyone`; the
+        // daemon allocates the real one when it signs the event.
+        let placeholder = RoleId([0; 16]);
+        can_manage_definition(
+            is_founder,
+            guild_id,
+            bits,
+            highest,
+            placeholder,
+            position.min(MAX_ROLE_POSITION),
+            permissions,
+        )
+    }
+
+    /// The top role colour for an author, used as the member-name accent.
+    pub fn top_role_colour(&self, guild_id: GuildId, author: AuthorId) -> Option<u32> {
+        self.held(guild_id, author)
+            .into_iter()
+            .filter(|role| role.id != everyone_role_id(guild_id))
+            .filter(|role| role.colour != 0)
+            .max_by(|a, b| {
+                a.position
+                    .cmp(&b.position)
+                    .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
+            })
+            .map(|role| role.colour)
+    }
+
+    fn clock_accepts(
+        clock: &HashMap<RoleId, (u64, EventId)>,
+        key: RoleId,
+        lamport: u64,
+        event_id: EventId,
+    ) -> bool {
+        clock
+            .get(&key)
+            .is_none_or(|(seen, id)| (*seen, *id) < (lamport, event_id))
+    }
+
+    /// Fold one signed guild event. Returns `true` when it was a role or
+    /// moderation event this view understands.
+    pub fn apply_event(&mut self, guild_id: GuildId, event: &SignedEvent) -> bool {
+        let Ok(event_id) = event.id() else {
+            return false;
+        };
+        let lamport = event.body.lamport;
+        let actor = event.body.author;
+        let at = event.body.timestamp;
+        let everyone_id = everyone_role_id(guild_id);
+        let mut audit = None;
+
+        match &event.body.kind {
+            EventKind::RoleCreated {
+                role_id,
+                name,
+                colour,
+                position,
+                permissions,
+                hoist,
+            }
+            | EventKind::RoleUpdated {
+                role_id,
+                name,
+                colour,
+                position,
+                permissions,
+                hoist,
+            } => {
+                let created = matches!(event.body.kind, EventKind::RoleCreated { .. });
+                let role = Role {
+                    id: *role_id,
+                    name: name.clone(),
+                    colour: *colour,
+                    position: (*position).min(MAX_ROLE_POSITION),
+                    permissions: *permissions,
+                    hoist: *hoist,
+                };
+                if Self::clock_accepts(&self.role_clock, *role_id, lamport, event_id) {
+                    self.role_clock.insert(*role_id, (lamport, event_id));
+                    if *role_id == everyone_id {
+                        self.everyone = Some(role);
+                    } else {
+                        match self.roles.iter_mut().find(|held| held.id == *role_id) {
+                            Some(held) => *held = role,
+                            None => self.roles.push(role),
+                        }
+                    }
+                    audit = Some(if created {
+                        AuditKind::RoleCreated {
+                            role_id: *role_id,
+                            name: name.clone(),
+                            permissions: *permissions,
+                        }
+                    } else {
+                        AuditKind::RoleUpdated {
+                            role_id: *role_id,
+                            name: name.clone(),
+                        }
+                    });
+                }
+            }
+            EventKind::RoleDeleted { role_id } => {
+                if *role_id != everyone_id
+                    && Self::clock_accepts(&self.role_clock, *role_id, lamport, event_id)
+                {
+                    self.role_clock.insert(*role_id, (lamport, event_id));
+                    let name = self
+                        .role(*role_id)
+                        .map(|role| role.name.clone())
+                        .unwrap_or_else(|| short_id(&role_id.to_string()));
+                    self.roles.retain(|role| role.id != *role_id);
+                    // Assignments and overrides stay: a deleted role is inert
+                    // (§2.4 rule 3) and a re-created id inherits them.
+                    audit = Some(AuditKind::RoleDeleted {
+                        role_id: *role_id,
+                        name,
+                    });
+                }
+            }
+            EventKind::RoleAssigned { role_id, target } => {
+                let key = (*role_id, *target);
+                let accepts = self
+                    .assign_clock
+                    .get(&key)
+                    .is_none_or(|(seen, id)| (*seen, *id) < (lamport, event_id));
+                if accepts && *role_id != everyone_id {
+                    self.assign_clock.insert(key, (lamport, event_id));
+                    self.assignments
+                        .entry(*target)
+                        .or_default()
+                        .insert(*role_id);
+                    audit = Some(AuditKind::RoleAssigned {
+                        role_id: *role_id,
+                        role_name: self.role_name(guild_id, *role_id),
+                        target: *target,
+                    });
+                }
+            }
+            EventKind::RoleRevoked { role_id, target } => {
+                let key = (*role_id, *target);
+                let accepts = self
+                    .assign_clock
+                    .get(&key)
+                    .is_none_or(|(seen, id)| (*seen, *id) < (lamport, event_id));
+                if accepts {
+                    self.assign_clock.insert(key, (lamport, event_id));
+                    if let Some(held) = self.assignments.get_mut(target) {
+                        held.remove(role_id);
+                    }
+                    audit = Some(AuditKind::RoleRevoked {
+                        role_id: *role_id,
+                        role_name: self.role_name(guild_id, *role_id),
+                        target: *target,
+                    });
+                }
+            }
+            EventKind::ChannelOverrideSet {
+                role_id,
+                target,
+                allow,
+                deny,
+            } => {
+                let key = (*target, *role_id);
+                let accepts = self
+                    .override_clock
+                    .get(&key)
+                    .is_none_or(|(seen, id)| (*seen, *id) < (lamport, event_id));
+                if accepts {
+                    self.override_clock.insert(key, (lamport, event_id));
+                    // Canonicalise the same way the write path does: a bit in
+                    // both allow and deny is a deny.
+                    let deny = *deny;
+                    let allow = *allow & !deny;
+                    self.overrides.entry(*target).or_default().insert(
+                        *role_id,
+                        RoleOverride {
+                            role_id: *role_id,
+                            target: *target,
+                            allow,
+                            deny,
+                        },
+                    );
+                    audit = Some(AuditKind::OverrideSet {
+                        role_id: *role_id,
+                        role_name: self.role_name(guild_id, *role_id),
+                        channel: *target,
+                        allow,
+                        deny,
+                    });
+                }
+            }
+            EventKind::ChannelOverrideCleared { role_id, target } => {
+                let key = (*target, *role_id);
+                let accepts = self
+                    .override_clock
+                    .get(&key)
+                    .is_none_or(|(seen, id)| (*seen, *id) < (lamport, event_id));
+                if accepts {
+                    self.override_clock.insert(key, (lamport, event_id));
+                    if let Some(rows) = self.overrides.get_mut(target) {
+                        rows.remove(role_id);
+                    }
+                    audit = Some(AuditKind::OverrideCleared {
+                        role_id: *role_id,
+                        role_name: self.role_name(guild_id, *role_id),
+                        channel: *target,
+                    });
+                }
+            }
+            EventKind::MemberKicked { target, reason } => {
+                audit = Some(AuditKind::MemberKicked {
+                    target: *target,
+                    reason: reason.clone(),
+                });
+            }
+            EventKind::MemberBanned {
+                target,
+                until,
+                reason,
+            } => {
+                audit = Some(AuditKind::MemberBanned {
+                    target: *target,
+                    until: *until,
+                    reason: reason.clone(),
+                });
+            }
+            EventKind::MemberTimedOut {
+                target,
+                until,
+                reason,
+            } => {
+                audit = Some(AuditKind::MemberTimedOut {
+                    target: *target,
+                    until: *until,
+                    reason: reason.clone(),
+                });
+            }
+            EventKind::MessagePurged { target, reason } => {
+                audit = Some(AuditKind::MessagesPurged {
+                    target: *target,
+                    reason: reason.clone(),
+                });
+            }
+            EventKind::OwnershipTransferred { target } => {
+                audit = Some(AuditKind::OwnershipTransferred { target: *target });
+            }
+            _ => return false,
+        }
+
+        if let Some(kind) = audit
+            && self.audit_seen.insert(event_id)
+        {
+            self.audit.push(AuditEntry { at, actor, kind });
+            if self.audit.len() > ROLE_AUDIT_ROWS {
+                let excess = self.audit.len() - ROLE_AUDIT_ROWS;
+                self.audit.drain(0..excess);
+            }
+        }
+        true
+    }
+}
+
+/// Why an audit line has no useful reason text.
+fn reason_line(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        "no reason given".to_string()
+    } else if trimmed.chars().count() > 72 {
+        let mut out: String = trimmed.chars().take(69).collect();
+        out.push_str("...");
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// The permission groups the role editor draws, in reading order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionGroup {
+    Access,
+    Messages,
+    Members,
+    Commune,
+    Voice,
+    Administration,
+}
+
+impl PermissionGroup {
+    pub const ALL: [PermissionGroup; 6] = [
+        PermissionGroup::Access,
+        PermissionGroup::Messages,
+        PermissionGroup::Members,
+        PermissionGroup::Commune,
+        PermissionGroup::Voice,
+        PermissionGroup::Administration,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            PermissionGroup::Access => "access",
+            PermissionGroup::Messages => "messages",
+            PermissionGroup::Members => "members",
+            PermissionGroup::Commune => "commune",
+            PermissionGroup::Voice => "voice",
+            PermissionGroup::Administration => "administration",
+        }
+    }
+}
+
+/// One row of the frozen bit table (§4.1).
+#[derive(Clone, Copy, Debug)]
+pub struct PermissionRow {
+    pub bit: u64,
+    pub name: &'static str,
+    pub label: &'static str,
+    pub group: PermissionGroup,
+    /// The bit exists and round-trips, but no enforcement point reads it yet.
+    /// The editor disables it and says so in the tooltip (§4.1).
+    pub reserved: bool,
+}
+
+/// Every defined bit, in bit order. Bit 18 is deliberately absent.
+pub const PERMISSION_ROWS: [PermissionRow; 19] = [
+    PermissionRow {
+        bit: Permission::VIEW_CHANNEL,
+        name: "VIEW_CHANNEL",
+        label: "view channels",
+        group: PermissionGroup::Access,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::SEND_MESSAGES,
+        name: "SEND_MESSAGES",
+        label: "send messages",
+        group: PermissionGroup::Messages,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_MESSAGES,
+        name: "MANAGE_MESSAGES",
+        label: "manage messages",
+        group: PermissionGroup::Messages,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_CHANNELS,
+        name: "MANAGE_CHANNELS",
+        label: "manage channels",
+        group: PermissionGroup::Commune,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::KICK_MEMBERS,
+        name: "KICK_MEMBERS",
+        label: "kick members",
+        group: PermissionGroup::Members,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::BAN_MEMBERS,
+        name: "BAN_MEMBERS",
+        label: "ban members",
+        group: PermissionGroup::Members,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_ROLES,
+        name: "MANAGE_ROLES",
+        label: "manage roles",
+        group: PermissionGroup::Members,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::VOICE_CONNECT,
+        name: "VOICE_CONNECT",
+        label: "connect to voice",
+        group: PermissionGroup::Voice,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::VOICE_SPEAK,
+        name: "VOICE_SPEAK",
+        label: "speak in voice",
+        group: PermissionGroup::Voice,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::MENTION_EVERYONE,
+        name: "MENTION_EVERYONE",
+        label: "mention everyone",
+        group: PermissionGroup::Messages,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::ADMINISTRATOR,
+        name: "ADMINISTRATOR",
+        label: "administrator",
+        group: PermissionGroup::Administration,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_GUILD,
+        name: "MANAGE_GUILD",
+        label: "manage commune",
+        group: PermissionGroup::Commune,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::CREATE_INVITE,
+        name: "CREATE_INVITE",
+        label: "create invites",
+        group: PermissionGroup::Commune,
+        reserved: false,
+    },
+    PermissionRow {
+        bit: Permission::CREATE_THREADS,
+        name: "CREATE_THREADS",
+        label: "create threads",
+        group: PermissionGroup::Commune,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_EMOJI,
+        name: "MANAGE_EMOJI",
+        label: "manage emoji",
+        group: PermissionGroup::Commune,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_PLUGINS,
+        name: "MANAGE_PLUGINS",
+        label: "manage plugins",
+        group: PermissionGroup::Commune,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::ATTACH_FILES,
+        name: "ATTACH_FILES",
+        label: "attach files",
+        group: PermissionGroup::Messages,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::ADD_REACTIONS,
+        name: "ADD_REACTIONS",
+        label: "add reactions",
+        group: PermissionGroup::Messages,
+        reserved: true,
+    },
+    PermissionRow {
+        bit: Permission::MANAGE_PEERS,
+        name: "MANAGE_PEERS",
+        label: "manage peers",
+        group: PermissionGroup::Administration,
+        reserved: false,
+    },
+];
+
+/// A short human summary of a bit set for a role row.
+pub fn permission_summary(bits: u64) -> String {
+    if bits & Permission::ADMINISTRATOR != 0 {
+        return "administrator".to_string();
+    }
+    let names: Vec<&str> = PERMISSION_ROWS
+        .iter()
+        .filter(|row| bits & row.bit != 0)
+        .map(|row| row.label)
+        .collect();
+    match names.len() {
+        0 => "no permissions".to_string(),
+        1..=3 => names.join(", "),
+        count => format!("{}, +{} more", names[..3].join(", "), count - 3),
+    }
+}
+
+/// The reduced-motion value a real launch starts with: the environment
+/// overrides the persisted file.
+pub fn reduced_motion_startup() -> bool {
+    std::env::var("OVVC_REDUCED_MOTION")
+        .ok()
+        .and_then(|value| ovvc_frontend::ReducedMotion::parse(&value))
+        .map(ovvc_frontend::ReducedMotion::enabled)
+        .unwrap_or_else(|| ovvc_frontend::ReducedMotion::load().enabled())
+}
+
+/// Where an open thread came from, so its header can name the parent channel
+/// and the message it was opened from even after the parent transcript has
+/// been replaced by the thread's own history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadContext {
+    /// The thread channel this context belongs to.
+    pub thread: ChannelId,
+    pub parent_channel: ChannelId,
+    pub parent_message: EventId,
+    /// The parent message's author and body, when the parent was on screen
+    /// when the thread was opened.
+    pub author: Option<AuthorId>,
+    pub excerpt: Option<String>,
+}
+
+/// How many distinct errors the window keeps. A bounded list keeps a repeating
+/// operational condition from growing the process without limit; the count on
+/// each entry records how often it was seen.
+pub const MAX_ERROR_ENTRIES: usize = 50;
+
+/// One deduplicated entry in the in-memory error list.
+///
+/// Only the registry id is stored. The dialog resolves it back through
+/// `error_code_by_id`, so the raw daemon message (which can carry an author,
+/// a peer, a socket or a path) never enters the list or a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErrorEntry {
+    /// The stable `OVVC-E-NNNN` id, valid for the life of the process.
+    pub code: &'static str,
+    /// When the code was last seen, in Unix milliseconds.
+    pub at_ms: u64,
+    /// How many times the code has been seen since the list was cleared.
+    pub count: u32,
 }
 
 #[derive(Default)]
@@ -1109,9 +2251,26 @@ pub struct AppState {
     pub selected_guild: Option<GuildId>,
     pub categories: Vec<CategoryMeta>,
     pub channels: Vec<ChannelView>,
+    /// Threads resolved to their parent channel and message. Thread channels
+    /// stay in `channels` for lookup, but only this list says where a thread
+    /// belongs and which message it hangs from.
+    pub threads: Vec<ThreadView>,
+    /// The thread currently open, if any. Always one of `threads`.
+    pub open_thread: Option<ChannelId>,
+    /// The parent context of the open thread, captured when it was opened.
+    pub open_thread_context: Option<ThreadContext>,
+    /// Known message counts per thread, so a parent row can show `>>N`
+    /// without loading every thread's history. A thread with no known count
+    /// still contributes one to the marker because it exists.
+    pub thread_message_counts: HashMap<ChannelId, usize>,
+    /// A thread was created or announced, so the app should re-list the
+    /// selected parent channel's threads on its next request pass.
+    pub threads_stale: bool,
     pub selected_channel: Option<ChannelId>,
     pub members: Vec<MemberInfo>,
     pub members_stale: bool,
+    /// The selected commune's role read model and the editor's local drafts.
+    pub roles: RoleState,
 
     /// Raw events for the selected channel, newest last.
     events: Vec<SignedEvent>,
@@ -1126,6 +2285,18 @@ pub struct AppState {
     pub history_loading: bool,
     /// Position of the oldest loaded event, used as the next page cursor.
     pub history_oldest: Option<SyncCursor>,
+    /// The last history page was empty but the daemon said more events exist.
+    /// The transcript shows a filtered-page state instead of an empty one.
+    pub history_filtered: bool,
+    /// A history load failed for a reason other than a visibility refusal.
+    pub history_error: Option<String>,
+    /// A role change lifted a refusal on the selected channel, so the next
+    /// request pass must ask for its history again.
+    pub history_reload: bool,
+    /// Channels the daemon refused to show this account, with the classed
+    /// refusal text. Their content is not visible, so the transcript says so
+    /// instead of showing an empty channel.
+    pub denied_channels: HashMap<ChannelId, String>,
     /// The message that was first on screen before an older page was
     /// prepended. The transcript scrolls back to it so loading history does
     /// not yank the reader somewhere else.
@@ -1167,6 +2338,12 @@ pub struct AppState {
     pub voice: VoiceUi,
     /// The audio devices the daemon can open, for the settings pickers.
     pub audio_devices: Vec<AudioDeviceDto>,
+    /// Camera and screen capture tuning from the daemon, when it advertises
+    /// the `video-options` capability. `None` on an older daemon.
+    pub video_options: Option<VideoOptions>,
+    /// A video-options write was refused, so the next frame re-reads the
+    /// daemon's values instead of keeping the optimistic copy.
+    pub video_options_stale: bool,
     /// The capture and playback devices currently selected. Empty until the
     /// daemon answers, and the UI treats an empty name as `default`.
     pub capture_device: String,
@@ -1198,6 +2375,13 @@ pub struct AppState {
     /// wildcard and LAN listeners, not the router's public address, so the
     /// person enters the forwarded address here and it is put into invites.
     pub network_public: String,
+    /// Ask the router for a mapping on the next connect. This is a per-user
+    /// transport choice, applied to every commune this device opens.
+    pub network_upnp: bool,
+    /// Ask the router through NAT-PMP on the next connect.
+    pub network_natpmp: bool,
+    /// Comma- or space-separated STUN endpoints for NAT classification.
+    pub network_stun: String,
 
     pub composer: String,
     pub reply_to: Option<(EventId, AuthorId, String)>,
@@ -1208,11 +2392,29 @@ pub struct AppState {
     pub error_class: Option<ErrorClass>,
     /// The daemon log a bug-class error names.
     pub error_log: Option<String>,
+    /// The bounded, deduplicated error list the `errors` dialog reads. The raw
+    /// daemon message never enters it; each entry is a registry id.
+    pub error_entries: Vec<ErrorEntry>,
+    /// The registry id selected in the errors dialog.
+    pub error_selected: Option<String>,
     pub notice: Option<String>,
 
     pub show_members: bool,
+    /// Stop the loader and remove non-essential transitions. Loaded from
+    /// `reduced-motion` or `OVVC_REDUCED_MOTION`; the Preferences row changes it.
+    pub reduced_motion: bool,
+    /// How much animation to run when reduced motion is off.
+    pub motion_level: ovvc_frontend::MotionLevel,
+    /// Scale the whole window so type and controls grow together.
+    pub text_scale: ovvc_frontend::TextScale,
+    /// Raise `faint` and `border` for lower-vision readers.
+    pub increased_contrast: bool,
+    /// How tightly list and settings rows are packed.
+    pub density: ovvc_frontend::Density,
     pub dialog: Dialog,
     pub dialog_input: String,
+    /// The commune a leave/delete confirmation is naming.
+    pub commune_action: Option<GuildId>,
     pub invite_code: String,
     pub display_name: String,
     pub join_code: String,
@@ -1229,6 +2431,9 @@ pub struct AppState {
     /// Edit mode and the fields it owns. They are only sent after trimming and
     /// validation, so a half-typed link never leaves the window.
     pub profile_editing: bool,
+    /// Set by an explicit edit request; the profile reply then enters edit
+    /// mode instead of showing the read-only card.
+    pub profile_edit_on_load: bool,
     pub profile_saving: bool,
     pub profile_about: String,
     pub profile_pronouns: String,
@@ -1267,6 +2472,9 @@ pub struct AppState {
     /// Unread counts for direct conversations that are not selected, so their
     /// sidebar rows can be badged without loading each guild.
     pub dm_unread: HashMap<GuildId, usize>,
+    /// Unread totals for commune guilds, so an unselected guild tab can carry
+    /// its badge without loading that guild's channel tree.
+    pub unread_by_guild: HashMap<GuildId, usize>,
     /// A profile or direct-message list change arrived; ask again next frame.
     pub direct_messages_stale: bool,
 
@@ -1278,6 +2486,8 @@ pub struct AppState {
     pub channel_target: Option<ChannelId>,
     /// Text fields for the channel settings dialog.
     pub rename_input: String,
+    /// The message a create-thread dialog will open a thread under.
+    pub thread_parent: Option<(ChannelId, EventId)>,
 
     pub notification_settings: NotificationSettings,
     /// A settings save was refused, so the daemon holds a different picture
@@ -1288,6 +2498,21 @@ pub struct AppState {
     /// Zero means nothing has been sent since the session joined.
     pub presence_sent_at_ms: u64,
     pub settings_tab: SettingsTab,
+    /// The left nav's search filter. Typing filters sections by label; Escape
+    /// clears it before it closes the page.
+    pub settings_search: String,
+    /// The daemon's local social settings, replaced from every read and write
+    /// reply so this window never claims a value the daemon does not hold.
+    pub social: SocialSettings,
+    /// Every relationship the daemon's graph holds, including blocked rows.
+    pub friends: Vec<FriendEntry>,
+    /// A settings or friend write was refused, so the next frame reads again.
+    pub social_stale: bool,
+    pub friends_stale: bool,
+    /// The settings row the contextual rail is describing. It follows keyboard
+    /// focus and mouse hover and keeps its last value so the rail does not
+    /// flicker between rows.
+    pub settings_focus: Option<SettingsFocus>,
     /// Quiet-hours fields as `HH:MM` text so a half-typed value does not jump.
     pub quiet_start: String,
     pub quiet_end: String,
@@ -1304,6 +2529,8 @@ pub struct AppState {
     /// `Some` while the full-page setup flow is open.
     pub wizard_step: Option<WizardStep>,
     pub wizard_name: String,
+    /// Step 02's editable bio, published once a commune exists.
+    pub wizard_bio: String,
     /// Start a commune here or join the one a friend already invited us to.
     pub wizard_commune: WizardCommune,
     pub wizard_commune_name: String,
@@ -1318,12 +2545,67 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             show_members: true,
+            reduced_motion: false,
+            motion_level: ovvc_frontend::MotionLevel::default(),
+            text_scale: ovvc_frontend::TextScale::default(),
+            increased_contrast: false,
+            density: ovvc_frontend::Density::default(),
             // A fixed port makes the address in an invite reach the daemon
             // through a firewall rule, and both peers can also find each other
             // over mDNS. `/ip4/0.0.0.0/tcp/0` lets the OS pick a port instead.
             network_listen: "/ip4/0.0.0.0/tcp/41000".to_string(),
             ..Self::default()
         }
+    }
+
+    /// Record a registry code in the error list and show it in the errors
+    /// dialog. The raw message is deliberately not a parameter: the caller
+    /// keeps any safe local copy in [`Self::error`] for compatibility, and the
+    /// dialog only ever reads the database text.
+    pub fn push_error(&mut self, code: &'static ErrorCode) {
+        let at_ms = ovvc_control::now_ms();
+        if let Some(index) = self
+            .error_entries
+            .iter()
+            .position(|entry| entry.code == code.id)
+        {
+            let mut entry = self.error_entries.remove(index);
+            entry.count = entry.count.saturating_add(1);
+            entry.at_ms = at_ms;
+            self.error_entries.insert(0, entry);
+        } else {
+            self.error_entries.insert(
+                0,
+                ErrorEntry {
+                    code: code.id,
+                    at_ms,
+                    count: 1,
+                },
+            );
+            self.error_entries.truncate(MAX_ERROR_ENTRIES);
+        }
+    }
+
+    /// Record the registry code for a classified diagnostic.
+    pub fn push_diagnostic(&mut self, diagnostic: &Diagnostic) {
+        let code = ovvc_frontend::error_code_for(diagnostic.class, diagnostic.context.as_deref());
+        self.push_error(code);
+    }
+
+    /// Record a local frontend failure. `context` is the daemon's stable label
+    /// when the site has one; otherwise the class fallback code is used.
+    pub fn report(&mut self, class: ErrorClass, context: Option<&str>, message: impl Into<String>) {
+        let message = message.into();
+        // A daemon refusal that carries a stable token names a more specific
+        // code than the request tag can. This is what makes `PEER_BLOCKED` and
+        // an older daemon's `DM_FRIENDS_ONLY` reachable in the dialog.
+        let context = ["PEER_BLOCKED", "DM_FRIENDS_ONLY"]
+            .into_iter()
+            .find(|token| message.starts_with(token))
+            .or(context);
+        self.push_error(ovvc_frontend::error_code_for(class, context));
+        self.error_class = Some(class);
+        self.error = Some(message);
     }
 
     /// Whether the daemon reports `guild_id` as networked.
@@ -1478,6 +2760,36 @@ impl AppState {
             .find(|channel| channel.id == channel_id)
     }
 
+    /// Why this account may not see `channel_id`, when the daemon said so.
+    pub fn channel_denied(&self, channel_id: ChannelId) -> Option<&str> {
+        self.denied_channels.get(&channel_id).map(String::as_str)
+    }
+
+    /// The classed refusal for the channel on screen, if its load was refused.
+    pub fn selected_channel_denied(&self) -> Option<&str> {
+        self.selected_channel
+            .and_then(|channel_id| self.channel_denied(channel_id))
+    }
+
+    /// Whether this window can show `channel_id`.
+    ///
+    /// A refusal from the daemon is authoritative. Before the role fold has
+    /// finished the local bits are incomplete, so only the refusal hides a
+    /// channel; once the fold is loaded, a missing `VIEW_CHANNEL` keeps a
+    /// channel out of the sidebar even if the tree still carries its row.
+    pub fn can_view_channel(&self, channel_id: ChannelId) -> bool {
+        if self.denied_channels.contains_key(&channel_id) {
+            return false;
+        }
+        if !self.roles.loaded || self.identity.is_none() {
+            return true;
+        }
+        let Some(guild_id) = self.selected_guild else {
+            return true;
+        };
+        self.channel_role_bits(guild_id, channel_id) & Permission::VIEW_CHANNEL != 0
+    }
+
     /// The live call snapshot for the selected channel, from either a `Voice`
     /// event or the control snapshot's voice entries.
     pub fn selected_voice_call(&self) -> Option<&VoiceSnapshot> {
@@ -1508,6 +2820,124 @@ impl AppState {
         self.channel_view(channel_id)
             .map(|channel| channel.kind)
             .unwrap_or_default()
+    }
+
+    // --- threads ----------------------------------------------------------
+
+    /// The thread a channel id names, when it is one this window knows about.
+    pub fn thread_for(&self, channel_id: ChannelId) -> Option<&ThreadView> {
+        self.threads
+            .iter()
+            .find(|thread| thread.channel.id == channel_id)
+    }
+
+    /// Threads opened from one parent message.
+    pub fn threads_for_message(
+        &self,
+        parent_message: EventId,
+    ) -> impl Iterator<Item = &ThreadView> {
+        self.threads
+            .iter()
+            .filter(move |thread| thread.parent_message == parent_message)
+    }
+
+    /// The number a parent row's `>>N` marker shows.
+    ///
+    /// A thread with no known message count still counts as one, because the
+    /// reader can open it; a loaded count adds the replies already seen.
+    pub fn thread_indicator_count(&self, parent_message: EventId) -> usize {
+        self.threads_for_message(parent_message)
+            .filter(|thread| self.can_view_channel(thread.channel.id))
+            .map(|thread| {
+                self.thread_message_counts
+                    .get(&thread.channel.id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(1)
+            })
+            .sum()
+    }
+
+    /// Why the local author cannot open a thread on `channel_id`, if they
+    /// cannot. `None` means the create control is enabled.
+    pub fn create_thread_unavailable(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Option<String> {
+        if self.channel_kind(channel_id) == ChannelKind::Thread {
+            return Some("threads do not nest: this message is already in a thread".to_string());
+        }
+        if self.identity.is_none() {
+            return Some("you are not signed in to this commune".to_string());
+        }
+        if self.channel_role_bits(guild_id, channel_id) & Permission::CREATE_THREADS == 0 {
+            return Some("creating threads needs CREATE_THREADS".to_string());
+        }
+        if !self.supports_capability(CAP_THREADS) {
+            return Some("threads are not available in this build".to_string());
+        }
+        None
+    }
+
+    /// Open a known thread and remember the parent message for its header.
+    ///
+    /// The parent preview is captured before `select_channel` clears the
+    /// parent transcript; a thread opened from search has no preview and the
+    /// header falls back to the message id.
+    pub fn open_thread(&mut self, thread_id: ChannelId) {
+        let Some(thread) = self.thread_for(thread_id).cloned() else {
+            return;
+        };
+        let preview = self
+            .messages
+            .iter()
+            .find(|message| message.event_id == thread.parent_message)
+            .map(|message| (message.author, message.body.clone()));
+        self.select_channel(Some(thread_id));
+        self.open_thread = Some(thread_id);
+        self.open_thread_context = Some(ThreadContext {
+            thread: thread_id,
+            parent_channel: thread.parent_channel,
+            parent_message: thread.parent_message,
+            author: preview.as_ref().map(|(author, _)| *author),
+            excerpt: preview.map(|(_, body)| body),
+        });
+    }
+
+    /// Insert or update one thread and its channel row.
+    fn insert_thread(&mut self, thread: ThreadView) {
+        let channel = thread.channel.clone();
+        match self
+            .threads
+            .iter_mut()
+            .find(|existing| existing.channel.id == channel.id)
+        {
+            Some(existing) => *existing = thread,
+            None => self.threads.push(thread),
+        }
+        self.upsert_channel(channel);
+    }
+
+    /// Insert or update one channel row without changing its kind.
+    fn upsert_channel(&mut self, channel: ChannelView) {
+        match self
+            .channels
+            .iter_mut()
+            .find(|existing| existing.id == channel.id)
+        {
+            Some(existing) => *existing = channel,
+            None => self.channels.push(channel),
+        }
+        self.sort_sidebar();
+    }
+
+    /// The channel a loaded message belongs to, when it is in memory.
+    fn parent_channel_for_message(&self, message: EventId) -> Option<ChannelId> {
+        self.events
+            .iter()
+            .find(|event| event.id().ok() == Some(message))
+            .and_then(|event| event.body.channel_id)
     }
 
     /// Open the settings dialog for one channel, pre-filling its fields.
@@ -1557,11 +2987,281 @@ impl AppState {
     }
 
     pub fn unread_for(&self, channel: ChannelId) -> usize {
+        // A channel this account cannot view has no readable content, so it
+        // must not advertise a count that would leak its existence.
+        if !self.can_view_channel(channel) {
+            return 0;
+        }
         self.unread.get(&channel).copied().unwrap_or(0)
     }
 
     pub fn is_self(&self, author: AuthorId) -> bool {
         self.identity == Some(author)
+    }
+
+    // --- roles -------------------------------------------------------------
+
+    /// The founder of `guild_id`, when the guild metadata has arrived.
+    pub fn founder(&self, guild_id: GuildId) -> Option<AuthorId> {
+        self.guilds
+            .iter()
+            .find(|guild| guild.id == guild_id)
+            .map(|guild| guild.founder)
+    }
+
+    /// The local author's effective bits at guild level.
+    pub fn role_bits(&self, guild_id: GuildId) -> u64 {
+        let Some(author) = self.identity else {
+            return 0;
+        };
+        self.roles
+            .bits_for(guild_id, self.founder(guild_id), author, None, None)
+    }
+
+    /// The local author's effective bits in one channel, including its parent
+    /// category's overrides.
+    pub fn channel_role_bits(&self, guild_id: GuildId, channel_id: ChannelId) -> u64 {
+        let Some(author) = self.identity else {
+            return 0;
+        };
+        let category = self
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .and_then(|channel| channel.parent);
+        self.roles.bits_for(
+            guild_id,
+            self.founder(guild_id),
+            author,
+            Some(channel_id),
+            category,
+        )
+    }
+
+    /// Whether the local author can create, update or delete a role.
+    pub fn can_manage_role_id(&self, guild_id: GuildId, role: &Role) -> bool {
+        let Some(author) = self.identity else {
+            return false;
+        };
+        let bits = self.role_bits(guild_id);
+        let highest = self.roles.highest(guild_id, author);
+        can_manage_role(
+            self.founder(guild_id) == Some(author),
+            bits,
+            highest,
+            guild_id,
+            role,
+        )
+    }
+
+    /// Whether the local author holds `MANAGE_ROLES` at guild level.
+    pub fn can_manage_roles(&self, guild_id: GuildId) -> bool {
+        let Some(author) = self.identity else {
+            return false;
+        };
+        self.founder(guild_id) == Some(author)
+            || self.role_bits(guild_id) & Permission::MANAGE_ROLES != 0
+    }
+
+    /// Whether the daemon advertises the role-write capability.
+    ///
+    /// An older daemon has neither the op nor the capability, and sending it
+    /// would be an unknown-discriminant refusal. The editor is read-only
+    /// unless this is true, so no control can imply a write it cannot make.
+    pub fn can_write_roles(&self) -> bool {
+        self.capabilities.iter().any(|name| name == CAP_ROLE_WRITE)
+    }
+
+    /// Whether the settings page should offer the roles tab.
+    ///
+    /// A guild with no role events and a member who cannot manage roles would
+    /// otherwise grow a tab with nothing in it. The founder always can manage,
+    /// so the bootstrap case keeps the tab.
+    pub fn roles_visible(&self) -> bool {
+        let Some(guild_id) = self.selected_guild else {
+            return false;
+        };
+        !self.roles.roles.is_empty() || self.can_manage_roles(guild_id)
+    }
+
+    /// Roles the local author may assign or revoke.
+    pub fn assignable_roles(&self, guild_id: GuildId) -> Vec<Role> {
+        let Some(author) = self.identity else {
+            return Vec::new();
+        };
+        self.roles.assignable(
+            guild_id,
+            self.founder(guild_id),
+            author,
+            self.role_bits(guild_id),
+            self.roles.highest(guild_id, author),
+        )
+    }
+
+    /// The roles one member holds, highest first, without `@everyone`.
+    pub fn member_roles(&self, guild_id: GuildId, author: AuthorId) -> Vec<Role> {
+        let everyone_id = everyone_role_id(guild_id);
+        let mut roles: Vec<Role> = self
+            .roles
+            .held(guild_id, author)
+            .into_iter()
+            .filter(|role| role.id != everyone_id)
+            .collect();
+        roles.sort_by(|a, b| {
+            b.position
+                .cmp(&a.position)
+                .then_with(|| b.id.to_string().cmp(&a.id.to_string()))
+        });
+        roles
+    }
+
+    /// The top role colour as the member-name accent, when one is set.
+    pub fn member_role_colour(&self, guild_id: GuildId, author: AuthorId) -> Option<u32> {
+        self.roles.top_role_colour(guild_id, author)
+    }
+
+    /// The audit view's target and one-line summary, resolved against current
+    /// member, channel and role names.
+    pub fn audit_line(&self, guild_id: GuildId, entry: &AuditEntry) -> (String, String) {
+        let channel_name = |channel: ChannelId| {
+            self.channels
+                .iter()
+                .find(|known| known.id == channel)
+                .map(|known| format!("#{}", known.name))
+                .or_else(|| {
+                    self.categories
+                        .iter()
+                        .find(|known| known.id == channel)
+                        .map(|known| known.name.clone())
+                })
+                .unwrap_or_else(|| short_id(&channel.to_string()))
+        };
+        let resolved_role = |role_id: RoleId, fallback: &str| {
+            if fallback.is_empty() {
+                self.roles.role_name(guild_id, role_id)
+            } else {
+                fallback.to_string()
+            }
+        };
+        match &entry.kind {
+            AuditKind::RoleCreated {
+                role_id,
+                name,
+                permissions,
+            } => (
+                name.clone(),
+                format!(
+                    "created role · {} · {}",
+                    short_id(&role_id.to_string()),
+                    permission_summary(*permissions)
+                ),
+            ),
+            AuditKind::RoleUpdated { role_id, name } => (
+                name.clone(),
+                format!("updated role · {}", short_id(&role_id.to_string())),
+            ),
+            AuditKind::RoleDeleted { role_id, name } => (
+                name.clone(),
+                format!("deleted role · {}", short_id(&role_id.to_string())),
+            ),
+            AuditKind::RoleAssigned {
+                role_id,
+                role_name,
+                target,
+            } => (
+                self.display_name(*target),
+                format!(
+                    "assigned {} to {}",
+                    resolved_role(*role_id, role_name),
+                    self.display_name(*target)
+                ),
+            ),
+            AuditKind::RoleRevoked {
+                role_id,
+                role_name,
+                target,
+            } => (
+                self.display_name(*target),
+                format!(
+                    "revoked {} from {}",
+                    resolved_role(*role_id, role_name),
+                    self.display_name(*target)
+                ),
+            ),
+            AuditKind::OverrideSet {
+                role_id,
+                role_name,
+                channel,
+                allow,
+                deny,
+            } => (
+                channel_name(*channel),
+                format!(
+                    "override set for {} · {} allow, {} deny",
+                    resolved_role(*role_id, role_name),
+                    allow.count_ones(),
+                    deny.count_ones()
+                ),
+            ),
+            AuditKind::OverrideCleared {
+                role_id,
+                role_name,
+                channel,
+            } => (
+                channel_name(*channel),
+                format!(
+                    "override cleared for {}",
+                    resolved_role(*role_id, role_name)
+                ),
+            ),
+            AuditKind::MemberKicked { target, reason } => (
+                self.display_name(*target),
+                format!(
+                    "kicked {} · {}",
+                    self.display_name(*target),
+                    reason_line(reason)
+                ),
+            ),
+            AuditKind::MemberBanned {
+                target,
+                until,
+                reason,
+            } => (
+                self.display_name(*target),
+                format!(
+                    "banned {} · {}",
+                    self.display_name(*target),
+                    match until {
+                        Some(until) => format!("until {until} · {}", reason_line(reason)),
+                        None => format!("indefinitely · {}", reason_line(reason)),
+                    }
+                ),
+            ),
+            AuditKind::MemberTimedOut {
+                target,
+                until,
+                reason,
+            } => (
+                self.display_name(*target),
+                format!(
+                    "timed out {} until {until} · {}",
+                    self.display_name(*target),
+                    reason_line(reason)
+                ),
+            ),
+            AuditKind::MessagesPurged { target, reason } => (
+                short_id(&target.to_string()),
+                format!(
+                    "purged message {} · {}",
+                    short_id(&target.to_string()),
+                    reason_line(reason)
+                ),
+            ),
+            AuditKind::OwnershipTransferred { target } => (
+                self.display_name(*target),
+                format!("transferred ownership to {}", self.display_name(*target)),
+            ),
+        }
     }
 
     // --- profiles ----------------------------------------------------------
@@ -1577,6 +3277,7 @@ impl AppState {
         self.profile_loading = false;
         self.profile_stale = true;
         self.profile_editing = false;
+        self.profile_edit_on_load = false;
         self.profile_saving = false;
         self.profile_about.clear();
         self.profile_pronouns.clear();
@@ -1598,6 +3299,7 @@ impl AppState {
         self.profile_loading = false;
         self.profile_stale = false;
         self.profile_editing = false;
+        self.profile_edit_on_load = false;
         self.profile_saving = false;
         self.dm_opening = None;
         self.profile_about.clear();
@@ -1854,7 +3556,7 @@ impl AppState {
                 }
                 self.capabilities = state.capabilities;
             }
-            Message::BridgeError(error) => self.error = Some(error),
+            Message::BridgeError(error) => self.report(ErrorClass::Operational, None, error),
             // The application answers a resync by clearing its request flags,
             // not by folding it into the view state.
             Message::Resync => {}
@@ -1876,22 +3578,59 @@ impl AppState {
                     ));
                 }
                 Err(error) => {
-                    self.error = Some(format!("could not attach {}: {error}", path.display()));
+                    self.report(
+                        ErrorClass::User,
+                        Some("attachment"),
+                        format!("could not attach {}: {error}", path.display()),
+                    );
                 }
             },
             Message::AttachmentSaved { name, result } => match result {
                 Ok(path) => {
                     self.notice = Some(format!("saved {name} to {}", path.display()));
                     if let Err(error) = open_path(&path) {
-                        self.error = Some(format!(
-                            "saved {}, but could not open it: {error}",
-                            path.display()
-                        ));
+                        self.report(
+                            ErrorClass::Operational,
+                            Some("files"),
+                            format!("saved {}, but could not open it: {error}", path.display()),
+                        );
                     }
                 }
-                Err(error) => self.error = Some(format!("could not fetch {name}: {error}")),
+                Err(error) => self.report(
+                    ErrorClass::User,
+                    Some("attachment"),
+                    attachment_save_message(&name, &error),
+                ),
             },
         }
+    }
+
+    /// Return to chat after leaving a commune. Its history stays local, so the
+    /// guild row is not removed; the selection and the call state are.
+    fn finish_leave(&mut self, guild_id: GuildId) {
+        if self.selected_guild == Some(guild_id) {
+            self.selected_guild = None;
+            self.channels.clear();
+            self.members.clear();
+            self.selected_channel = None;
+            self.connection = None;
+            self.voice.clear_all();
+        }
+        self.screen = ScreenView::Chat;
+        self.dialog = Dialog::None;
+        self.commune_action = None;
+    }
+
+    /// Return to chat after deleting the local copy. Unlike leaving, the
+    /// commune row and any direct row for it must disappear.
+    fn finish_delete(&mut self, guild_id: GuildId) {
+        self.guilds.retain(|guild| guild.id != guild_id);
+        self.direct_messages
+            .retain(|conversation| conversation.guild.id != guild_id);
+        if self.dm.selected == Some(guild_id) {
+            self.dm.close_window();
+        }
+        self.finish_leave(guild_id);
     }
 
     pub fn apply_reply(&mut self, tag: RequestTag, result: Result<Reply, IpcError>) {
@@ -1910,6 +3649,19 @@ impl AppState {
                 // does not hold. Ask for the real settings on the next frame.
                 if matches!(tag, RequestTag::SetNotificationSettings) {
                     self.settings_stale = true;
+                }
+                if matches!(tag, RequestTag::VideoOptions) {
+                    self.video_options_stale = true;
+                }
+                if matches!(tag, RequestTag::SetSocialSettings) {
+                    self.social_stale = true;
+                }
+                if matches!(
+                    tag,
+                    RequestTag::SocialSettings | RequestTag::Friends | RequestTag::PeerBlock
+                ) {
+                    self.social_stale = true;
+                    self.friends_stale = true;
                 }
                 // A failed profile read must stop the loading marker without
                 // clearing `profile_stale`, so it does not become a retry loop;
@@ -1936,7 +3688,8 @@ impl AppState {
                         | RequestTag::DmVoiceLeave { .. }
                         | RequestTag::DmVoiceState { .. }
                 ) {
-                    self.dm.call_error = Some(error.message.clone());
+                    let code = ovvc_frontend::error_code_for(error.class(), Some("dm call"));
+                    self.dm.call_code = Some(code.id);
                     self.dm.call_refresh = false;
                 }
                 // A refused capture (no camera backend, a cancelled portal, a
@@ -1957,7 +3710,51 @@ impl AppState {
                     self.attachment_preview_fetching.remove(&hash);
                     self.attachment_preview_invalid.insert(hash);
                 }
-                self.error = Some(error.message);
+                // An older daemon has no forward-log op. Do not retry every
+                // frame; record that the role view is incomplete and let the
+                // tab say so.
+                if matches!(tag, RequestTag::GuildEvents(_)) {
+                    self.roles.loading = false;
+                    self.roles.failed = true;
+                    self.roles.note = Some(
+                        "this daemon did not return the commune log, so roles and the audit view are incomplete"
+                            .to_string(),
+                    );
+                }
+                // A refused history load is a state of its channel, not a
+                // banner. A visibility refusal clears the transcript and draws
+                // the denied state; any other failure draws "could not load"
+                // instead of letting the window look empty.
+                if let RequestTag::HistoryBefore {
+                    guild_id,
+                    channel_id,
+                    ..
+                } = &tag
+                {
+                    self.handle_history_error(*guild_id, *channel_id, &error);
+                    return;
+                }
+                // A failed DM history must stop its own spinner; the commune's
+                // `history_loading` was already cleared above.
+                if matches!(&tag, RequestTag::DmHistory { .. }) {
+                    self.dm.history_loading = false;
+                }
+                // A visibility refusal on a blob reads as "not available to
+                // you", never as a missing file or a retry prompt.
+                let class = error.class();
+                let message = if is_visibility_refusal(&error.message) {
+                    format!("not available to you: {}", error.message)
+                } else {
+                    error.message
+                };
+                // A stable refusal token names a more specific code than the
+                // request tag can. This is what makes `PEER_BLOCKED` (and an
+                // older daemon's `DM_FRIENDS_ONLY`) reachable in the dialog.
+                let context = ["PEER_BLOCKED", "DM_FRIENDS_ONLY"]
+                    .into_iter()
+                    .find(|token| message.starts_with(token))
+                    .or_else(|| context_for_tag(&tag));
+                self.report(class, context, message);
                 return;
             }
         };
@@ -1991,6 +3788,10 @@ impl AppState {
                     self.policy = None;
                     self.voice.clear_all();
                     self.channels.clear();
+                    self.threads.clear();
+                    self.thread_message_counts.clear();
+                    self.open_thread = None;
+                    self.open_thread_context = None;
                     self.members.clear();
                     self.selected_channel = None;
                     self.events.clear();
@@ -2058,11 +3859,74 @@ impl AppState {
                 self.capture_device = capture_device;
                 self.playback_device = playback_device;
             }
+            (RequestTag::VideoOptions, Reply::VideoOptions(options)) => {
+                self.video_options = Some(options);
+                self.video_options_stale = false;
+            }
+            (RequestTag::LeaveGuild { guild_id }, Reply::Unit) => {
+                self.finish_leave(guild_id);
+            }
+            (RequestTag::DeleteGuild { guild_id }, Reply::Unit) => {
+                self.finish_delete(guild_id);
+            }
+            (RequestTag::SocialSettings, Reply::SocialSettings(settings)) => {
+                self.social = settings;
+                self.social_stale = false;
+            }
+            (RequestTag::Friends, Reply::Friends(friends)) => {
+                self.friends = friends;
+                self.friends_stale = false;
+            }
+            (RequestTag::PeerBlock, Reply::Friends(friends)) => {
+                self.friends = friends;
+                self.friends_stale = false;
+            }
+            (RequestTag::FriendWrite, Reply::Event(_)) => {
+                // The signed event is applied to the graph and comes back as
+                // `FriendsChanged`; do not claim a row before then.
+                self.friends_stale = true;
+            }
             (RequestTag::Members(guild_id), Reply::Members(members)) => {
                 if self.selected_guild == Some(guild_id) {
                     self.members = members;
                     self.members_stale = false;
                 }
+            }
+            (RequestTag::GuildEvents(guild_id), Reply::HistoryPage(page)) => {
+                // The guild may have changed while the page was in flight; the
+                // new selection owns its own role state and its own request.
+                if self.selected_guild == Some(guild_id) {
+                    for event in &page.events {
+                        self.roles.apply_event(guild_id, event);
+                    }
+                    self.roles.pages = self.roles.pages.saturating_add(1);
+                    if page.more {
+                        // The page carries its own resume position (the last
+                        // event the daemon examined). An empty page with more
+                        // still advances; it never marks the fold loaded.
+                        let next = Self::next_page_cursor(&page.events, false, None);
+                        self.roles.next_cursor = next;
+                        self.roles.loading = next.is_some();
+                        if next.is_none() {
+                            self.roles.note = Some(
+                                "the commune log returned a page with no events; the rest of the log cannot be paged"
+                                    .to_string(),
+                            );
+                        }
+                    } else {
+                        self.roles.loading = false;
+                        self.roles.loaded = true;
+                        self.roles.next_cursor = None;
+                        self.reconcile_denied_channels();
+                    }
+                }
+            }
+            (RequestTag::GuildEvents(_), _) => {
+                // A daemon or fake that answers the forward-log op with
+                // something other than a page cannot supply the fold. Stop
+                // asking and say the view is incomplete.
+                self.roles.loading = false;
+                self.roles.failed = true;
             }
             (
                 RequestTag::HistoryBefore {
@@ -2072,28 +3936,20 @@ impl AppState {
                 },
                 Reply::HistoryPage(page),
             ) => {
-                if self.selected_guild == Some(guild_id)
-                    && self.selected_channel == Some(channel_id)
-                {
-                    let prepend = cursor.is_some();
-                    let anchor = if prepend {
-                        self.messages.first().map(|message| message.event_id)
-                    } else {
-                        None
-                    };
-                    self.load_page(page.events, prepend, page.more);
-                    self.loaded_channel = Some(channel_id);
-                    self.history_loading = false;
-                    if anchor.is_some() {
-                        self.anchor_to = anchor;
-                    }
-                }
+                // The bridge has no `Events::next` to pass, so a page that
+                // filtered every event stops at a filtered-page state instead
+                // of being folded as an empty channel.
+                self.apply_history_page(guild_id, channel_id, cursor, page, None);
             }
             (RequestTag::Unread(guild_id), Reply::Unread(counts)) => {
+                // Keep a per-guild total so the guild tabs can badge the
+                // communes that are not selected. The channel map itself only
+                // ever describes the selected guild.
+                let total = counts.values().sum();
+                self.unread_by_guild.insert(guild_id, total);
                 if self.selected_guild == Some(guild_id) {
                     self.unread = counts;
                     if self.is_direct_guild(guild_id) {
-                        let total = self.unread.values().sum();
                         self.dm_unread.insert(guild_id, total);
                     }
                 }
@@ -2129,7 +3985,7 @@ impl AppState {
                 if self.dm.selected == Some(guild_id) {
                     self.dm.call_channel = Some(channel_id);
                     self.dm.call_voice = Some(snapshot);
-                    self.dm.call_error = None;
+                    self.dm.call_code = None;
                     self.dm.call_refresh = true;
                 }
             }
@@ -2164,7 +4020,7 @@ impl AppState {
                 if self.dm.selected == Some(guild_id) {
                     self.dm.call_channel = Some(channel_id);
                     self.dm.call_voice = snapshot;
-                    self.dm.call_error = None;
+                    self.dm.call_code = None;
                 }
             }
             (
@@ -2230,6 +4086,61 @@ impl AppState {
                 self.dialog = Dialog::None;
                 self.dialog_input.clear();
             }
+            (
+                RequestTag::CreateThread {
+                    guild_id,
+                    parent_channel,
+                    parent_message,
+                },
+                Reply::Channel(channel),
+            ) => {
+                if self.selected_guild == Some(guild_id) {
+                    let thread = ThreadView {
+                        channel: ChannelView {
+                            id: channel.id,
+                            guild_id: channel.guild_id,
+                            name: channel.name,
+                            created_by: channel.created_by,
+                            created_at: channel.created_at,
+                            kind: ChannelKind::Thread,
+                            parent: None,
+                        },
+                        parent_channel,
+                        parent_message,
+                    };
+                    self.insert_thread(thread);
+                    self.thread_message_counts.entry(channel.id).or_insert(0);
+                    self.dialog = Dialog::None;
+                    self.dialog_input.clear();
+                    self.thread_parent = None;
+                    // Open the thread from the reply, not before the write:
+                    // a refused create leaves the reader where they were.
+                    self.open_thread(channel.id);
+                }
+            }
+            (
+                RequestTag::ListThreads {
+                    guild_id,
+                    parent_channel,
+                },
+                Reply::Threads(threads),
+            ) => {
+                if self.selected_guild == Some(guild_id) {
+                    self.threads
+                        .retain(|thread| thread.parent_channel != parent_channel);
+                    let known: HashSet<ChannelId> = threads
+                        .iter()
+                        .map(|thread| thread.channel.id)
+                        .chain(self.threads.iter().map(|thread| thread.channel.id))
+                        .collect();
+                    self.thread_message_counts
+                        .retain(|channel, _| known.contains(channel));
+                    for thread in threads {
+                        self.insert_thread(thread);
+                    }
+                    self.threads_stale = false;
+                }
+            }
             (RequestTag::RenameChannel(_), _) | (RequestTag::MoveChannel(_), _) => {
                 self.dialog = Dialog::None;
                 self.channel_target = None;
@@ -2248,8 +4159,11 @@ impl AppState {
                 self.join_code.clear();
             }
             (RequestTag::JoinGuild, Reply::Guild(None)) => {
-                self.error =
-                    Some("the invite named a commune the daemon could not load".to_string());
+                self.report(
+                    ErrorClass::User,
+                    Some("join"),
+                    "the invite named a commune the daemon could not load",
+                );
             }
             (RequestTag::Connection(guild_id), Reply::Connection(connection)) => {
                 if self.selected_guild == Some(guild_id) {
@@ -2283,9 +4197,7 @@ impl AppState {
                 // online once a connection snapshot or a Listening event says
                 // so, so the strip says what is actually being waited on.
                 self.connect_requested = Some(guild_id);
-                self.notice = Some(
-                    "connecting: waiting for the daemon to report a listen address".to_string(),
-                );
+                self.notice = Some("connecting: waiting for a listen address".to_string());
             }
             (RequestTag::Disconnect(guild_id), Reply::Unit) => {
                 self.connect_requested = None;
@@ -2294,7 +4206,9 @@ impl AppState {
             }
             (RequestTag::CreateInvite(_), Reply::Invite(invite)) => match invite.encode() {
                 Ok(code) => self.invite_code = code,
-                Err(error) => self.error = Some(error.to_string()),
+                Err(error) => {
+                    self.report(ErrorClass::User, Some("invite"), error.to_string());
+                }
             },
             (RequestTag::MemberProfile { guild_id, author }, Reply::Member(profile)) => {
                 // A reply for a closed or replaced dialog is dropped: the tag
@@ -2308,6 +4222,9 @@ impl AppState {
                     self.profile = Some(profile);
                     self.profile_loading = false;
                     self.profile_stale = false;
+                    if std::mem::take(&mut self.profile_edit_on_load) {
+                        self.begin_profile_edit();
+                    }
                 }
             }
             (RequestTag::AvatarProfile { guild_id, author }, Reply::Member(profile)) => {
@@ -2584,6 +4501,11 @@ impl AppState {
             (RequestTag::Video { on: true, .. }, Reply::Unit) => {
                 self.voice.error = None;
             }
+            (RequestTag::RoleWrite(_), _) => {
+                // A role write is folded from the live event stream. The reply
+                // only acknowledges it (an override clear answers `Unit`), so
+                // nothing is mutated here and a clear needs no event payload.
+            }
             _ => {}
         }
     }
@@ -2602,22 +4524,52 @@ impl AppState {
         let keep = self
             .selected_channel
             .filter(|id| channels.iter().any(|channel| channel.id == *id));
-        let chosen = keep
-            .or_else(|| {
-                channels
-                    .iter()
-                    .find(|channel| channel.name == "general")
-                    .map(|channel| channel.id)
-            })
-            .or_else(|| {
-                channels
-                    .iter()
-                    .find(|channel| channel.kind == ChannelKind::Text)
-                    .map(|channel| channel.id)
-            })
-            .or_else(|| channels.first().map(|channel| channel.id));
+        // Install the tree first so a category override can be resolved while
+        // choosing the default channel below.
         self.categories = categories;
         self.channels = channels;
+        // A thread's channel row is authoritative in the tree; keep the
+        // resolved thread pointed at the same name and kind.
+        for thread in &mut self.threads {
+            if let Some(channel) = self
+                .channels
+                .iter()
+                .find(|channel| channel.id == thread.channel.id)
+            {
+                thread.channel = channel.clone();
+            }
+        }
+        // A hidden channel is a reachable id only if something else names it,
+        // so the default selection must come from a channel this account can
+        // view. An already selected hidden channel is kept: its denied state
+        // is the honest answer for a reachable id.
+        let chosen = keep
+            .or_else(|| {
+                self.channels
+                    .iter()
+                    .find(|channel| {
+                        channel.name == "general"
+                            && channel.kind != ChannelKind::Thread
+                            && self.can_view_channel(channel.id)
+                    })
+                    .map(|channel| channel.id)
+            })
+            .or_else(|| {
+                self.channels
+                    .iter()
+                    .find(|channel| {
+                        channel.kind == ChannelKind::Text && self.can_view_channel(channel.id)
+                    })
+                    .map(|channel| channel.id)
+            })
+            .or_else(|| {
+                self.channels
+                    .iter()
+                    .find(|channel| {
+                        channel.kind != ChannelKind::Thread && self.can_view_channel(channel.id)
+                    })
+                    .map(|channel| channel.id)
+            });
         self.sort_sidebar();
         if chosen != self.selected_channel {
             self.select_channel(chosen);
@@ -2706,17 +4658,19 @@ impl AppState {
 
     // --- live events ------------------------------------------------------
 
-    /// Record a classified diagnostic for the alert strip.
+    /// Record a classified diagnostic for the errors dialog and diagnostics.
     ///
     /// The daemon names media failures with several prefixes: the start-up
     /// path says WebRTC, while the manager reports `peer <id> connection
     /// failed` and rejects candidates and invalid RTP. Keep one for the VOICE
-    /// panel, because the generic alert strip is dismissed too easily to
-    /// explain a call that connected the control session but no audio.
+    /// panel, because the errors dialog is not where a call's media path is
+    /// explained. The registry code, not the message, is what the error
+    /// surface shows.
     fn apply_diagnostic(&mut self, diagnostic: Diagnostic) {
         if is_voice_media_error(&diagnostic.message) && self.voice.channel.is_some() {
             self.voice.error = Some(diagnostic.message.clone());
         }
+        self.push_diagnostic(&diagnostic);
         self.error_class = Some(diagnostic.class);
         self.error_log = diagnostic.log_path;
         self.error = Some(diagnostic.message);
@@ -2977,6 +4931,10 @@ impl AppState {
                     );
                 }
             }
+            DaemonEvent::FriendsChanged { friends } => {
+                self.friends = friends;
+                self.friends_stale = false;
+            }
             DaemonEvent::Synced { .. }
             | DaemonEvent::HolePunch { .. }
             | DaemonEvent::Control { .. } => {}
@@ -3008,13 +4966,15 @@ impl AppState {
                     ));
                 }
             }
-            DaemonEvent::Error { guild_id, message }
+            DaemonEvent::Error { guild_id, .. }
                 if guild_id.is_none() || guild_id == self.selected_guild =>
             {
-                // A legacy daemon has no class. Treat its error as an
-                // operational warning rather than a bug and let the alert
-                // strip label it accordingly.
-                self.apply_diagnostic(Diagnostic::operational(message).with_guild(guild_id));
+                // A legacy daemon has no class. Push the operational fallback
+                // and never keep the wire message: it can name a peer id or a
+                // socket, and only the registry sentence may be rendered.
+                let code = ovvc_frontend::error_code_for(ErrorClass::Operational, None);
+                self.push_error(code);
+                self.error_class = Some(ErrorClass::Operational);
             }
             DaemonEvent::Diagnostic(diagnostic)
                 if diagnostic.guild_id.is_none() || diagnostic.guild_id == self.selected_guild =>
@@ -3061,6 +5021,17 @@ impl AppState {
             return;
         }
         let in_guild = self.selected_guild == Some(guild_id);
+        // Role and moderation events are guild-level, not channel messages, so
+        // they are folded before the message path and never enter a
+        // transcript. The audit view reads the same fold. Only the selected
+        // guild owns this state; a DM or another commune's event must not leak
+        // into it.
+        if in_guild {
+            self.roles.apply_event(guild_id, &event);
+            // A live role or override change may grant VIEW_CHANNEL to a
+            // channel that was refused a moment ago.
+            self.reconcile_denied_channels();
+        }
         // A profile event is an ordinary signed event, so the profile panel
         // refetches when one lands for the member it is showing.
         if matches!(&event.body.kind, EventKind::MemberProfileUpdated { .. })
@@ -3112,23 +5083,49 @@ impl AppState {
             }
             EventKind::ChannelCreatedV2 { name, kind, parent } => {
                 if in_guild && let Some(channel_id) = event.body.channel_id {
-                    match self.channels.iter_mut().find(|c| c.id == channel_id) {
-                        Some(channel) => {
-                            channel.name = name.clone();
-                            channel.kind = *kind;
-                            channel.parent = *parent;
-                        }
-                        None => self.channels.push(ChannelView {
-                            id: channel_id,
-                            guild_id,
-                            name: name.clone(),
-                            created_by: event.body.author,
-                            created_at: event.body.timestamp,
-                            kind: *kind,
-                            parent: *parent,
-                        }),
+                    self.upsert_channel(ChannelView {
+                        id: channel_id,
+                        guild_id,
+                        name: name.clone(),
+                        created_by: event.body.author,
+                        created_at: event.body.timestamp,
+                        kind: *kind,
+                        parent: *parent,
+                    });
+                }
+            }
+            EventKind::ChannelCreatedV3 {
+                name,
+                kind,
+                parent,
+                parent_message,
+            } => {
+                if in_guild && let Some(channel_id) = event.body.channel_id {
+                    let view = ChannelView {
+                        id: channel_id,
+                        guild_id,
+                        name: name.clone(),
+                        created_by: event.body.author,
+                        created_at: event.body.timestamp,
+                        kind: *kind,
+                        parent: *parent,
+                    };
+                    self.upsert_channel(view.clone());
+                    // The parent channel is resolved from the loaded parent
+                    // transcript. When it is not in memory yet, the app asks
+                    // `ListThreads` for the selected channel on its next pass.
+                    if *kind == ChannelKind::Thread
+                        && let Some(parent_message) = *parent_message
+                        && let Some(parent_channel) =
+                            self.parent_channel_for_message(parent_message)
+                    {
+                        self.insert_thread(ThreadView {
+                            channel: view,
+                            parent_channel,
+                            parent_message,
+                        });
                     }
-                    self.sort_sidebar();
+                    self.threads_stale = true;
                 }
             }
             EventKind::CategoryCreated { name } => {
@@ -3149,8 +5146,15 @@ impl AppState {
             EventKind::ChannelRenamed { target, name } if in_guild => {
                 if let Some(channel) = self.channels.iter_mut().find(|c| c.id == *target) {
                     channel.name = name.clone();
-                    self.sort_sidebar();
                 }
+                if let Some(thread) = self
+                    .threads
+                    .iter_mut()
+                    .find(|thread| thread.channel.id == *target)
+                {
+                    thread.channel.name = name.clone();
+                }
+                self.sort_sidebar();
             }
             EventKind::ChannelMoved { target, parent } if in_guild => {
                 if let Some(channel) = self.channels.iter_mut().find(|c| c.id == *target) {
@@ -3198,6 +5202,12 @@ impl AppState {
         let Some(channel_id) = event.body.channel_id else {
             return;
         };
+        let thread_channel = self
+            .threads
+            .iter()
+            .find(|thread| thread.channel.id == channel_id)
+            .map(|thread| thread.channel.id);
+        let is_thread_message = thread_channel.is_some() && kind.is_message();
         let same_channel = in_guild && self.selected_channel == Some(channel_id);
         if same_channel {
             self.push_event(event);
@@ -3207,6 +5217,21 @@ impl AppState {
             // another guild keeps its own badge count here.
             if self.is_direct_guild(guild_id) {
                 *self.dm_unread.entry(guild_id).or_insert(0) += 1;
+            }
+            // A commune that is not on screen keeps its guild-tab badge in the
+            // per-guild total until the next poll replaces it.
+            if self.selected_guild != Some(guild_id) {
+                *self.unread_by_guild.entry(guild_id).or_insert(0) += 1;
+            }
+        }
+        if let Some(thread) = thread_channel
+            && is_thread_message
+        {
+            if same_channel {
+                let count = self.messages.len();
+                self.thread_message_counts.insert(thread, count);
+            } else {
+                *self.thread_message_counts.entry(thread).or_insert(0) += 1;
             }
         }
     }
@@ -3264,13 +5289,21 @@ impl AppState {
         let marker = channel
             .map(|id| self.unread.get(&id).copied().unwrap_or(0))
             .filter(|count| *count > 0);
+        let is_thread = channel.is_some_and(|id| self.thread_for(id).is_some());
         self.selected_channel = channel;
+        self.open_thread = if is_thread { channel } else { None };
+        if !is_thread {
+            self.open_thread_context = None;
+        }
         self.events.clear();
         self.messages.clear();
         self.loaded_channel = None;
         self.history_more = false;
         self.history_loading = false;
         self.history_oldest = None;
+        self.history_filtered = false;
+        self.history_error = None;
+        self.history_reload = false;
         self.anchor_to = None;
         self.jump_to = None;
         self.unread_marker = marker;
@@ -3314,8 +5347,15 @@ impl AppState {
         self.close_profile();
         self.selected_guild = Some(guild_id);
         self.channels.clear();
+        self.threads.clear();
+        self.thread_message_counts.clear();
+        self.open_thread = None;
+        self.open_thread_context = None;
+        self.threads_stale = false;
         self.members.clear();
         self.members_stale = false;
+        self.roles = RoleState::default();
+        self.roles.loading = true;
         self.control = None;
         self.session_id = None;
         self.connection = None;
@@ -3329,6 +5369,151 @@ impl AppState {
         // before switching; this window stops claiming it immediately.
         self.voice.clear_all();
         self.select_channel(None);
+    }
+
+    /// The cursor a page hands back for the next request.
+    ///
+    /// A wire `Events` page carries `next` even when it filtered every event,
+    /// because the responder advances past content the requester may not see.
+    /// The IPC `EventPage` has no such field, so `next` is taken when a caller
+    /// can supply one and the page's own boundary event is the fallback: the
+    /// first event of a backwards page, the last of a forward one.
+    fn next_page_cursor(
+        events: &[SignedEvent],
+        backward: bool,
+        next: Option<SyncCursor>,
+    ) -> Option<SyncCursor> {
+        next.or_else(|| {
+            let boundary = if backward {
+                events.first()
+            } else {
+                events.last()
+            };
+            boundary.and_then(|event| SyncCursor::after(event).ok())
+        })
+    }
+
+    /// Fold a history reply without confusing a filtered page for an empty
+    /// channel.
+    ///
+    /// An empty page with `more` means the page boundary fell on content this
+    /// account may not see. It is neither loaded nor empty: the window keeps
+    /// the page's resume cursor (when it named one) and shows a filtered-page
+    /// state. `next` is explicit because the IPC reply does not carry
+    /// `Events::next`; the ordinary call passes `None`.
+    fn apply_history_page(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: Option<SyncCursor>,
+        page: EventPage,
+        next: Option<SyncCursor>,
+    ) {
+        if self.selected_guild != Some(guild_id) || self.selected_channel != Some(channel_id) {
+            return;
+        }
+        // A successful page is the proof the refusal was lifted.
+        self.denied_channels.remove(&channel_id);
+        self.history_error = None;
+        self.history_reload = false;
+        let prepend = cursor.is_some();
+        let next = Self::next_page_cursor(&page.events, prepend, next);
+        self.history_loading = false;
+        if page.events.is_empty() && page.more {
+            // Do not fold an empty window and do not mark the channel loaded.
+            self.history_filtered = true;
+            // A backwards page resumes from its `next`; a fresh forward page
+            // has no usable backwards position here.
+            self.history_oldest = if prepend { next } else { None };
+            self.history_more = next.is_some();
+            return;
+        }
+        let anchor = if prepend {
+            self.messages.first().map(|message| message.event_id)
+        } else {
+            None
+        };
+        self.load_page(page.events, prepend, page.more);
+        self.loaded_channel = Some(channel_id);
+        self.history_filtered = false;
+        if prepend {
+            if let Some(next) = next {
+                self.history_oldest = Some(next);
+            }
+            if anchor.is_some() {
+                self.anchor_to = anchor;
+            }
+        }
+        if self.thread_for(channel_id).is_some() {
+            let count = self.messages.len();
+            self.thread_message_counts.insert(channel_id, count);
+        }
+    }
+
+    /// Record a visibility refusal and clear the window if it is on screen.
+    fn deny_channel(&mut self, guild_id: GuildId, channel_id: ChannelId, message: &str) {
+        self.denied_channels.insert(channel_id, message.to_string());
+        self.unread.remove(&channel_id);
+        self.thread_message_counts.remove(&channel_id);
+        if self.selected_guild == Some(guild_id) && self.selected_channel == Some(channel_id) {
+            self.events.clear();
+            self.messages.clear();
+            self.loaded_channel = None;
+            self.history_more = false;
+            self.history_loading = false;
+            self.history_oldest = None;
+            self.history_filtered = false;
+            self.history_error = None;
+            self.anchor_to = None;
+            self.jump_to = None;
+            self.unread_marker = None;
+        }
+    }
+
+    /// Turn a failed history reply into either a denial or a load-failed state.
+    fn handle_history_error(&mut self, guild_id: GuildId, channel_id: ChannelId, error: &IpcError) {
+        if is_visibility_refusal(&error.message) {
+            self.deny_channel(guild_id, channel_id, &error.message);
+            return;
+        }
+        if self.selected_guild == Some(guild_id) && self.selected_channel == Some(channel_id) {
+            self.history_loading = false;
+            self.loaded_channel = None;
+            self.history_filtered = false;
+            self.history_error = Some(error.message.clone());
+        }
+    }
+
+    /// Mark a refused channel as being asked for again.
+    ///
+    /// The previous refusal stays on screen until a reply arrives: clearing it
+    /// here would show the channel as empty while the request is in flight.
+    pub fn retry_channel_access(&mut self, channel_id: ChannelId) {
+        if self.selected_channel == Some(channel_id) {
+            self.history_loading = true;
+        }
+    }
+
+    /// Drop refusals that the freshly folded role state now allows.
+    fn reconcile_denied_channels(&mut self) {
+        if !self.roles.loaded || self.identity.is_none() {
+            return;
+        }
+        let Some(guild_id) = self.selected_guild else {
+            return;
+        };
+        let denied: Vec<ChannelId> = self.denied_channels.keys().copied().collect();
+        for channel_id in denied {
+            if self.channel_role_bits(guild_id, channel_id) & Permission::VIEW_CHANNEL != 0 {
+                self.denied_channels.remove(&channel_id);
+                if self.selected_channel == Some(channel_id) {
+                    self.loaded_channel = None;
+                    self.history_filtered = false;
+                    self.history_error = None;
+                    self.history_reload = true;
+                }
+            }
+        }
     }
 
     /// Install a page of history. An older page is prepended and de-duplicated
@@ -3366,6 +5551,9 @@ impl AppState {
         self.history_more = false;
         self.history_loading = false;
         self.history_oldest = None;
+        self.history_filtered = false;
+        self.history_error = None;
+        self.history_reload = false;
         self.anchor_to = None;
         self.unread_marker = None;
     }
@@ -3601,7 +5789,7 @@ fn is_voice_media_error(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ovvc_control::PresenceStatus;
+    use ovvc_control::{PresenceStatus, ProfileSet, VoiceProfile};
     use ovvc_core::EventBody;
     use ovvc_core::EventKind;
     use ovvc_core::Identity;
@@ -3790,6 +5978,105 @@ mod tests {
         assert!(!state.history_more);
         assert!(!state.history_loading);
         assert_eq!(state.history_oldest, Some(SyncCursor::at(&older).unwrap()));
+    }
+
+    #[test]
+    fn an_empty_filtered_history_page_advances_and_is_not_loaded() {
+        let mut state = AppState::new();
+        let guild_id = GuildId([1; 32]);
+        let channel_id = ChannelId([2; 16]);
+        state.selected_guild = Some(guild_id);
+        state.selected_channel = Some(channel_id);
+        let requested = SyncCursor {
+            lamport: 7,
+            event_id: Some(EventId([3; 32])),
+        };
+        let next = SyncCursor {
+            lamport: 4,
+            event_id: Some(EventId([4; 32])),
+        };
+        state.apply_history_page(
+            guild_id,
+            channel_id,
+            Some(requested),
+            EventPage {
+                events: Vec::new(),
+                more: true,
+            },
+            Some(next),
+        );
+        assert_eq!(
+            state.history_oldest,
+            Some(next),
+            "the named next position becomes the resume cursor"
+        );
+        assert!(state.history_more, "the page can continue from next");
+        assert!(state.history_filtered);
+        assert!(
+            state.messages.is_empty(),
+            "nothing was folded from the filtered page"
+        );
+        assert_eq!(
+            state.loaded_channel, None,
+            "a filtered page must not mark the channel loaded"
+        );
+    }
+
+    #[test]
+    fn a_blob_refusal_reads_as_denied_and_not_found_reads_as_missing() {
+        let refused = AttachmentSaveError::Fetch(IpcError::invalid(
+            "attachment is not visible in any channel this author can view",
+        ));
+        let message = attachment_save_message("notes.pdf", &refused);
+        assert!(message.contains("not available to you"), "{message}");
+        assert!(!message.contains("missing"), "{message}");
+
+        let missing =
+            AttachmentSaveError::Fetch(IpcError::not_found("attachment is not in the store"));
+        let message = attachment_save_message("notes.pdf", &missing);
+        assert!(message.contains("missing"), "{message}");
+        assert!(!message.contains("not available to you"), "{message}");
+
+        let absent = AttachmentSaveError::Missing;
+        let message = attachment_save_message("notes.pdf", &absent);
+        assert!(message.contains("missing"), "{message}");
+
+        // The store wraps its refusals in `invalid input: ...`, so the class
+        // test must survive that prefix as well.
+        let wrapped = AttachmentSaveError::Fetch(IpcError::invalid(
+            "invalid input: permission denied: view channel (commune 1, channel 2)",
+        ));
+        let message = attachment_save_message("notes.pdf", &wrapped);
+        assert!(message.contains("not available to you"), "{message}");
+    }
+
+    #[test]
+    fn a_denied_history_reply_clears_the_transcript_and_keeps_the_channel_id() {
+        let mut state = AppState::new();
+        let guild_id = GuildId([1; 32]);
+        let channel_id = ChannelId([2; 16]);
+        state.selected_guild = Some(guild_id);
+        state.selected_channel = Some(channel_id);
+        state.history_loading = true;
+        state.apply_reply(
+            RequestTag::HistoryBefore {
+                guild_id,
+                channel_id,
+                cursor: None,
+            },
+            Err(IpcError::invalid(
+                "invalid input: permission denied: view channel (commune 1, channel 2)",
+            )),
+        );
+        assert_eq!(
+            state.selected_channel_denied(),
+            Some("invalid input: permission denied: view channel (commune 1, channel 2)")
+        );
+        assert!(!state.history_loading);
+        assert!(state.messages.is_empty());
+        assert_eq!(state.loaded_channel, None);
+        assert!(!state.can_view_channel(channel_id));
+        assert_eq!(state.unread_for(channel_id), 0);
     }
 
     #[test]
@@ -4713,6 +7000,27 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_profile_request_starts_in_edit_mode_when_the_reply_lands() {
+        let mut state = AppState::new();
+        let me = identity();
+        state.identity = Some(me.author_id());
+        state.open_profile(guild().id, me.author_id());
+        state.profile_edit_on_load = true;
+        state.apply_reply(
+            RequestTag::MemberProfile {
+                guild_id: guild().id,
+                author: me.author_id(),
+            },
+            Ok(Reply::Member(profile_for(me.author_id(), "Conleth"))),
+        );
+        assert!(
+            state.profile_editing,
+            "the explicit edit request did not open the editor"
+        );
+        assert_eq!(state.profile_about, "about text");
+    }
+
+    #[test]
     fn own_profile_edits_are_trimmed_before_saving() {
         let mut state = AppState::new();
         let me = identity();
@@ -4969,6 +7277,11 @@ mod tests {
             e2ee: true,
             epoch: 1,
             e2ee_errors: 0,
+            profile: VoiceProfile::Standard,
+            allowed_profiles: ProfileSet::STANDARD,
+            downlink_profile: None,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         }
     }
 
@@ -5185,15 +7498,17 @@ mod tests {
         assert_eq!(state.error.as_deref(), Some("an impossible state"));
         assert_eq!(state.error_class, Some(ErrorClass::Bug));
         assert_eq!(state.error_log.as_deref(), Some("/tmp/ovvc/daemon.log"));
+        assert_eq!(state.error_entries[0].code, "OVVC-E-0001");
 
-        // A peer going offline is operational: the strip still shows it, but
-        // with a warning class rather than the bug colour.
+        // A peer going offline is operational: the errors dialog shows a
+        // warning-class code, never the raw message.
         state.apply_event(DaemonEvent::Diagnostic(
             Diagnostic::operational("peer 3f2a went offline").with_guild(Some(guild_id)),
         ));
         assert_eq!(state.error_class, Some(ErrorClass::Operational));
         assert_eq!(state.error_log, None);
         assert_eq!(state.error.as_deref(), Some("peer 3f2a went offline"));
+        assert_eq!(state.error_entries[0].code, "OVVC-E-0100");
     }
 
     #[test]
@@ -5206,7 +7521,45 @@ mod tests {
             message: "peer 3f2a connection failed".to_string(),
         });
         assert_eq!(state.error_class, Some(ErrorClass::Operational));
-        assert_eq!(state.error.as_deref(), Some("peer 3f2a connection failed"));
+        assert_eq!(
+            state.error, None,
+            "the wire message must not be stored or rendered"
+        );
+        assert_eq!(state.error_entries[0].code, "OVVC-E-0100");
+    }
+
+    #[test]
+    fn push_error_dedupes_increments_and_caps_the_list() {
+        let mut state = AppState::new();
+        let network = ovvc_frontend::error_code_for(ErrorClass::Operational, Some("network"));
+        let profile = ovvc_frontend::error_code_for(ErrorClass::User, Some("profile"));
+
+        state.push_error(network);
+        state.push_error(profile);
+        state.push_error(network);
+
+        assert_eq!(state.error_entries.len(), 2, "codes must be deduplicated");
+        assert_eq!(state.error_entries[0].code, network.id);
+        assert_eq!(state.error_entries[0].count, 2, "the repeat increments");
+        assert_eq!(state.error_entries[1].code, profile.id);
+        assert_eq!(state.error_entries[1].count, 1);
+
+        // Fill the list to the cap with entries the new code does not match.
+        state.error_entries.clear();
+        for _ in 0..MAX_ERROR_ENTRIES {
+            state.error_entries.push(ErrorEntry {
+                code: "OVVC-E-9999",
+                at_ms: 0,
+                count: 1,
+            });
+        }
+        state.push_error(profile);
+        assert_eq!(
+            state.error_entries.len(),
+            MAX_ERROR_ENTRIES,
+            "the list must stay bounded"
+        );
+        assert_eq!(state.error_entries[0].code, profile.id);
     }
 
     #[test]
@@ -5216,41 +7569,37 @@ mod tests {
         let channel_id = ChannelId([3; 16]);
         state.selected_guild = Some(guild_id);
         state.selected_channel = Some(channel_id);
+        // The classified path is the one that carries the message for the
+        // voice panel. A legacy `Error` event is unclassified and only earns
+        // the operational code.
+        let media = |message: &str| {
+            DaemonEvent::Diagnostic(Diagnostic::operational(message).with_guild(Some(guild_id)))
+        };
 
-        // Not in a call: there is no panel to annotate, so only the generic
-        // alert strip carries the error.
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "could not connect WebRTC peer 3f2a: timed out".to_string(),
-        });
+        // Not in a call: there is no panel to annotate, so the error list is
+        // the only home for the failure.
+        state.apply_event(media("could not connect WebRTC peer 3f2a: timed out"));
         assert!(state.voice.error.is_none());
-        assert!(state.error.is_some());
+        assert!(!state.error_entries.is_empty());
 
         state.voice.guild = Some(guild_id);
         state.voice.channel = Some(channel_id);
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "could not connect WebRTC peer 3f2a: timed out".to_string(),
-        });
+        state.apply_event(media("could not connect WebRTC peer 3f2a: timed out"));
         assert_eq!(
             state.voice.error.as_deref(),
             Some("could not connect WebRTC peer 3f2a: timed out")
         );
 
         // Runtime manager failures do not carry the word WebRTC.
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "peer 3f2a connection failed".to_string(),
-        });
+        state.apply_event(media("peer 3f2a connection failed"));
         assert_eq!(
             state.voice.error.as_deref(),
             Some("peer 3f2a connection failed")
         );
 
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "candidate from 3f2a rejected: address is not permitted".to_string(),
-        });
+        state.apply_event(media(
+            "candidate from 3f2a rejected: address is not permitted",
+        ));
         assert_eq!(
             state.voice.error.as_deref(),
             Some("candidate from 3f2a rejected: address is not permitted")
@@ -5258,26 +7607,19 @@ mod tests {
 
         // A peer with no usable media key, and a frame that fails to decrypt,
         // both mean the call has no media even though the control session is up.
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "peer 3f2a has no usable media key at epoch 2; media not sent".to_string(),
-        });
+        state.apply_event(media(
+            "peer 3f2a has no usable media key at epoch 2; media not sent",
+        ));
         assert_eq!(
             state.voice.error.as_deref(),
             Some("peer 3f2a has no usable media key at epoch 2; media not sent")
         );
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "could not publish the media key: channel not found".to_string(),
-        });
+        state.apply_event(media("could not publish the media key: channel not found"));
         assert_eq!(
             state.voice.error.as_deref(),
             Some("could not publish the media key: channel not found")
         );
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "media frame from 3f2a failed to decrypt".to_string(),
-        });
+        state.apply_event(media("media frame from 3f2a failed to decrypt"));
         assert_eq!(
             state.voice.error.as_deref(),
             Some("media frame from 3f2a failed to decrypt")
@@ -5285,10 +7627,7 @@ mod tests {
 
         // An error from another subsystem is not a media-path failure.
         state.voice.error = None;
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "member not found".to_string(),
-        });
+        state.apply_event(media("member not found"));
         assert!(state.voice.error.is_none());
 
         state.voice.error = Some("could not start WebRTC media".to_string());
@@ -5462,7 +7801,31 @@ mod tests {
             state.dm.call_voice.as_ref().map(|voice| voice.channel_id),
             Some(channel)
         );
-        assert!(state.dm.call_error.is_none());
+        assert!(state.dm.call_code.is_none());
+    }
+
+    #[test]
+    fn a_refused_dm_call_records_the_registry_code_not_the_message() {
+        let dm_guild = GuildId([2; 32]);
+        let mut state = AppState::new();
+        state.dm.open_window();
+        state.dm.select(dm_guild);
+
+        state.apply_reply(
+            RequestTag::DmCall { guild_id: dm_guild },
+            Err(IpcError::not_found("peer 3f2a has no usable media key")),
+        );
+
+        let expected = ovvc_frontend::error_code_for(ErrorClass::User, Some("dm call"));
+        assert_eq!(state.dm.call_code, Some(expected.id));
+        assert_eq!(state.error_entries[0].code, expected.id);
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("3f2a")),
+            "the diagnostics copy still keeps the message"
+        );
     }
 
     #[test]
@@ -5840,5 +8203,96 @@ mod tests {
         assert_eq!(state.dm.messages[0].body, "hello from the dm window");
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].body, "commune");
+    }
+
+    #[test]
+    fn social_replies_and_friends_changed_replace_the_daemon_view() {
+        use ovvc_ipc::{FriendEntry, FriendState, PresencePolicy, RequestPolicy};
+
+        let mut state = AppState::new();
+        let settings = SocialSettings {
+            allow_non_friend_dms: false,
+            requests: RequestPolicy::Nobody,
+            presence: PresencePolicy::Everyone,
+        };
+        state.apply_reply(
+            RequestTag::SocialSettings,
+            Ok(Reply::SocialSettings(settings.clone())),
+        );
+        assert_eq!(state.social, settings);
+
+        let friend = FriendEntry {
+            author: AuthorId([7; 32]),
+            state: FriendState::Incoming,
+            last_event: None,
+            last_lamport: 0,
+        };
+        state.apply_reply(
+            RequestTag::Friends,
+            Ok(Reply::Friends(vec![friend.clone()])),
+        );
+        assert_eq!(state.friends, vec![friend]);
+        state.apply_event(DaemonEvent::FriendsChanged {
+            friends: Vec::new(),
+        });
+        assert!(state.friends.is_empty());
+    }
+
+    #[test]
+    fn a_refused_video_write_marks_the_options_stale() {
+        let mut state = AppState::new();
+        state.video_options_stale = false;
+        state.apply_reply(
+            RequestTag::VideoOptions,
+            Err(IpcError::invalid("the encoder refused the change")),
+        );
+        assert!(state.video_options_stale);
+    }
+
+    #[test]
+    fn leave_keeps_the_commune_and_delete_removes_it() {
+        let mut state = AppState::new();
+        let guild = ovvc_core::GuildId([42; 32]);
+        state.guilds.push(ovvc_core::GuildMeta {
+            id: guild,
+            name: "keep me".to_string(),
+            founder: AuthorId([1; 32]),
+            created_at: 1,
+        });
+        state.selected_guild = Some(guild);
+
+        state.apply_reply(RequestTag::LeaveGuild { guild_id: guild }, Ok(Reply::Unit));
+        assert_eq!(state.screen, ScreenView::Chat);
+        assert_eq!(state.selected_guild, None);
+        assert!(
+            state.guilds.iter().any(|item| item.id == guild),
+            "leaving keeps the local row"
+        );
+
+        state.selected_guild = Some(guild);
+        state.apply_reply(RequestTag::DeleteGuild { guild_id: guild }, Ok(Reply::Unit));
+        assert!(!state.guilds.iter().any(|item| item.id == guild));
+        assert_eq!(state.selected_guild, None);
+    }
+
+    #[test]
+    fn social_defaults_match_the_daemon_and_round_trip() {
+        use ovvc_ipc::{PresencePolicy, RequestPolicy};
+
+        let mut state = AppState::new();
+        assert!(state.social.allow_non_friend_dms);
+        assert_eq!(state.social.requests, RequestPolicy::Everyone);
+        assert_eq!(state.social.presence, PresencePolicy::Friends);
+        assert_eq!(state.social.requests.label(), "everyone");
+        assert_eq!(state.social.presence.label(), "friends");
+
+        state.social.allow_non_friend_dms = false;
+        state.social.requests = RequestPolicy::Nobody;
+        state.social.presence = PresencePolicy::Everyone;
+        assert!(!state.social.allow_non_friend_dms);
+        assert_eq!(state.social.requests, RequestPolicy::Nobody);
+        assert_eq!(state.social.presence, PresencePolicy::Everyone);
+        assert_eq!(state.social.requests.label(), "nobody");
+        assert_eq!(state.social.presence.label(), "everyone");
     }
 }

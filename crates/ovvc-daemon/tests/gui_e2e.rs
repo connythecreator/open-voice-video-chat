@@ -9,14 +9,17 @@
 //! Run with:
 //!
 //! ```text
-//! cargo test -p ovvc-daemon --test gui_e2e -- --test-threads=1
+//! cargo test -p ovvc-daemon --test gui_e2e
 //! ```
+//!
+//! Every test holds [`support::serial`] because the scenarios share the
+//! loopback interface and the host CPU, and the daemon spawns bind no fixed
+//! port. The guard also fails a test that leaves its daemon behind.
 
 #![cfg(unix)]
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use egui::{Context, RawInput, Rect, pos2, vec2};
@@ -43,12 +46,9 @@ fn attach_remote(socket: &Path, data_dir: &Path) -> ovvc_remote::RemoteClient {
 
 /// One daemon test at a time keeps mDNS and the loopback ports quiet, and the
 /// shared socket paths easier to reason about on failure.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Serialize this binary's daemons and fail the test if one is left running.
+fn serial() -> support::SerialGuard {
+    support::serial()
 }
 
 #[path = "support/mod.rs"]
@@ -728,7 +728,7 @@ fn gui_reconnects_after_the_daemon_is_killed_and_restarted() {
     );
 
     // Kill the daemon with no clean shutdown, the way a crash looks.
-    daemon.child.kill().expect("kill ovvc-daemon");
+    daemon.kill();
     let status = daemon
         .wait_exit_blocking(BUDGET)
         .expect("the daemon did not die");
@@ -1048,16 +1048,13 @@ fn a_remote_client_receives_the_listening_event() {
 
 impl DaemonProcess {
     fn start_at(dir: &TempDir, socket: &Path) -> Self {
-        let child = Command::new(BIN)
+        let mut command = Command::new(BIN);
+        command
             .arg("--data-dir")
             .arg(dir.path())
             .arg("--socket")
-            .arg(socket)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn ovvc-daemon");
+            .arg(socket);
+        let child = support::spawn(&mut command);
         DaemonProcess::new(
             child,
             // The caller owns the real directory; this empty one only owns

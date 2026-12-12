@@ -64,8 +64,8 @@ pub use election::{
 pub use error::{ControlError, Result};
 pub use frame::{
     CONTROL_VERSION, Capabilities, CodecDecision, ControlFrame, ControlKind, MAX_CANDIDATE_BYTES,
-    MAX_CONTROL_BYTES, MAX_RTC_MID_BYTES, MAX_SDP_BYTES, NonceSource, PresenceStatus, Role,
-    RosterMember, SessionId, now_ms,
+    MAX_CONTROL_BYTES, MAX_NAT_PREDICTED_PORTS, MAX_RTC_MID_BYTES, MAX_SDP_BYTES, NonceSource,
+    PresenceStatus, Role, RosterMember, SessionId, now_ms,
 };
 pub use replay::{RateLimiter, ReplayGuard};
 pub use session::{ControlSession, ControlSnapshot, SessionEffect, TypingState};
@@ -73,7 +73,7 @@ pub use session::{ControlSession, ControlSnapshot, SessionEffect, TypingState};
 // Downstream crates (daemon, IPC, GUI) should not need a direct ovvc-media
 // dependency just to read the voice state carried in control frames.
 pub use ovvc_media::{
-    CallTopology, MediaError, NegotiatedCodec, ProfileSet, VoiceAction, VoiceAudioStats,
-    VoiceChange, VoiceMember, VoiceMemberState, VoicePlane, VoiceProfile, VoiceSnapshot,
-    VoiceUpdate,
+    CallTopology, MediaError, MediaKeySchedule, NegotiatedCodec, ProfileSet, VoiceAction,
+    VoiceAudioStats, VoiceChange, VoiceMember, VoiceMemberState, VoicePlane, VoiceProfile,
+    VoiceSnapshot, VoiceUpdate,
 };

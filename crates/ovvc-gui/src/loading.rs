@@ -197,7 +197,12 @@ pub fn spinner_sized(ui: &mut egui::Ui, cell: f32) -> egui::Response {
     // Read the palette on every frame, not once when the widget is created:
     // a live preset change must restyle the grid without a restart.
     let palette = palette(ui.ctx());
-    let elapsed_ms = (ui.input(|input| input.time) * 1000.0) as u64;
+    let animated = crate::motion::enabled(ui.ctx());
+    let elapsed_ms = if animated {
+        (ui.input(|input| input.time) * 1000.0) as u64
+    } else {
+        0
+    };
     let colors = cell_colors(state_at_ms(elapsed_ms), &palette);
 
     let painter = ui.painter();
@@ -212,7 +217,7 @@ pub fn spinner_sized(ui: &mut egui::Ui, cell: f32) -> egui::Response {
 
     // A hidden widget costs nothing: only request the next frame while the
     // square can actually be seen. A visible one wakes at the next state.
-    if ui.is_rect_visible(rect) {
+    if animated && ui.is_rect_visible(rect) {
         let remaining = FRAME_MS - (elapsed_ms % FRAME_MS);
         ui.ctx()
             .request_repaint_after(Duration::from_millis(remaining.max(1)));

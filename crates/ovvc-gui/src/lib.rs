@@ -8,6 +8,7 @@
 //! * the `ui` feature adds the egui rendering, the theme and the async bridge.
 //! * the `desktop` feature (on by default) adds the eframe shell.
 
+pub mod brand_icons;
 pub mod markdown;
 pub mod startup;
 pub mod state;
@@ -16,6 +17,8 @@ pub mod state;
 pub mod app;
 #[cfg(feature = "ui")]
 pub mod bridge;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 #[cfg(feature = "ui")]
 pub mod dm_window;
 /// Deterministic interaction fuzzer for the window, compiled only for tests.
@@ -23,6 +26,12 @@ pub mod dm_window;
 mod fuzz;
 #[cfg(feature = "ui")]
 pub mod loading;
+#[cfg(feature = "ui")]
+pub mod metrics;
+#[cfg(feature = "ui")]
+pub mod motion;
+#[cfg(feature = "ui")]
+pub mod preferences;
 #[cfg(feature = "ui")]
 pub mod startup_ui;
 #[cfg(feature = "ui")]

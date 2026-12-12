@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ovvc_client::Attachment;
+use ovvc_core::Attachment;
 
 /// Split `/attach` arguments into a path and an optional caption.
 ///
@@ -43,7 +43,7 @@ pub fn attachment_for(path: &Path, bytes: &[u8]) -> Result<Attachment, String> {
 }
 
 /// Human readable size for a file chip, shared with the other frontends.
-pub use ovvc_client::human_size;
+pub use ovvc_core::human_size;
 
 #[cfg(test)]
 mod tests {

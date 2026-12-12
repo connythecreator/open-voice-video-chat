@@ -46,6 +46,7 @@ class PtyTui:
             stderr=slave,
             close_fds=True,
             start_new_session=True,
+            env=dict(os.environ, OVVC_NET_ALLOW_LOCAL="1"),
         )
         os.close(slave)
 

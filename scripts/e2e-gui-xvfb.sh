@@ -23,6 +23,7 @@
 #   export OVVC_XVFB=$PWD/xvfb-root/usr/bin/Xvfb
 
 set -euo pipefail
+export OVVC_NET_ALLOW_LOCAL=1
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
@@ -40,11 +41,11 @@ fi
     exit 1
 }
 
-if [[ ! -x "$BIN_DIR/ovvc-gui" || ! -x "$BIN_DIR/ovvc" || ! -x "$BIN_DIR/ovvc-daemon" ]]; then
+if [[ ! -x "$BIN_DIR/ovvc-gui" || ! -x "$BIN_DIR/ovvc-cli" || ! -x "$BIN_DIR/ovvc-daemon" ]]; then
     cargo build -p ovvc-gui -p ovvc-cli -p ovvc-daemon
 fi
 [[ -x "$BIN_DIR/ovvc-gui" ]] || { echo "e2e-gui-xvfb: ovvc-gui was not built" >&2; exit 1; }
-[[ -x "$BIN_DIR/ovvc" ]] || { echo "e2e-gui-xvfb: ovvc was not built" >&2; exit 1; }
+[[ -x "$BIN_DIR/ovvc-cli" ]] || { echo "e2e-gui-xvfb: ovvc-cli was not built" >&2; exit 1; }
 [[ -x "$BIN_DIR/ovvc-daemon" ]] || { echo "e2e-gui-xvfb: ovvc-daemon was not built" >&2; exit 1; }
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ovvc-gui-xvfb.XXXXXX")"
@@ -121,10 +122,10 @@ for _ in $(seq 1 200); do
 done
 [[ -S "$ONLINE/daemon.sock" ]] || { cat "$ONLINE/daemon.err" >&2; exit 1; }
 
-"$BIN_DIR/ovvc" --data-dir "$ONLINE" guild create "The Guild" >"$ONLINE/create.out" 2>"$ONLINE/create.err"
-"$BIN_DIR/ovvc" --data-dir "$ONLINE" send "The Guild" general "hello from the GUI screenshot" \
+"$BIN_DIR/ovvc-cli" --data-dir "$ONLINE" guild create "The Guild" >"$ONLINE/create.out" 2>"$ONLINE/create.err"
+"$BIN_DIR/ovvc-cli" --data-dir "$ONLINE" send "The Guild" general "hello from the GUI screenshot" \
     >"$ONLINE/send.out" 2>"$ONLINE/send.err"
-"$BIN_DIR/ovvc" --data-dir "$ONLINE" send "The Guild" general "second line for the transcript" \
+"$BIN_DIR/ovvc-cli" --data-dir "$ONLINE" send "The Guild" general "second line for the transcript" \
     >"$ONLINE/send2.out" 2>"$ONLINE/send2.err"
 
 screenshot "$ONLINE" "$ONLINE/shot.png" 2>"$ONLINE/err"

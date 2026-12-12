@@ -13,7 +13,7 @@
 #   A_IP     A's LAN address, required (for example 192.168.1.5)
 #   PORT     A's listen port, default 41000
 #   HOLD_SECS how long to keep the call up, default 20
-#   OVVC_BIN local release binary, default target/release/ovvc
+#   OVVC_BIN local release binary, default target/release/ovvc-cli
 #   B_BIN    remote binary path, default ~/ovvc-lan/ovvc
 #
 # `--stage` copies the local release binaries to B first. B needs no Rust
@@ -25,9 +25,10 @@
 # auto-spawns a daemon that would hold the store or the SSH channel.
 
 set -euo pipefail
+export OVVC_NET_ALLOW_LOCAL=1
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${OVVC_BIN:-$ROOT/target/release/ovvc}"
+BIN="${OVVC_BIN:-$ROOT/target/release/ovvc-cli}"
 DAEMON="$(dirname "$BIN")/ovvc-daemon"
 B_HOST="${B_HOST:?set B_HOST to the ssh destination for machine B}"
 B_BIN="${B_BIN:-~/ovvc-lan/ovvc}"

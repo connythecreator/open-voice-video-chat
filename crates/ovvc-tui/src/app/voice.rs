@@ -6,9 +6,10 @@
 
 use std::collections::HashMap;
 
-use ovvc_client::{AuthorId, ChannelId, ChannelKind, GuildId, VoiceAudioStats};
 use ovvc_control::{VoiceChange, VoiceMemberState, VoiceSnapshot};
+use ovvc_core::{AuthorId, ChannelId, ChannelKind, GuildId};
 use ovvc_frontend::{VOICE_CAPACITY, append_marker, member_markers};
+use ovvc_ipc::VoiceAudioStats;
 use ratatui::crossterm::event::KeyCode;
 
 use super::{App, Overlay};
@@ -324,6 +325,11 @@ fn e2ee_badge(audio: &VoiceAudioStats) -> String {
 /// loss are WebRTC-only counters, so the libp2p fallback shows them as
 /// unavailable instead of painting zeroes as a measurement.
 fn media_quality(audio: &VoiceAudioStats) -> String {
+    let profile = audio.profile.name();
+    let downlink = audio
+        .downlink_profile
+        .map(|profile| profile.name())
+        .unwrap_or("none");
     if audio.transport == "webrtc" {
         let link = if audio.relayed {
             "[relayed]"
@@ -331,13 +337,16 @@ fn media_quality(audio: &VoiceAudioStats) -> String {
             "[direct]"
         };
         format!(
-            "{} rtt={}ms lost={} {link}",
+            "{} rtt={}ms lost={} {link} profile={profile} downlink={downlink}",
             audio.transport, audio.rtt_ms, audio.packets_lost
         )
     } else {
         // The libp2p path never measures relay state, so it must not claim
         // the link is direct.
-        format!("{} rtt=- lost=- relay=unknown", audio.transport)
+        format!(
+            "{} rtt=- lost=- relay=unknown profile={profile} downlink={downlink}",
+            audio.transport
+        )
     }
 }
 
@@ -1009,11 +1018,17 @@ mod tests {
             e2ee: true,
             epoch: 1,
             e2ee_errors: 0,
+            profile: VoiceProfile::Standard,
+            allowed_profiles: ProfileSet::STANDARD,
+            downlink_profile: Some(VoiceProfile::Standard),
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         };
         assert_eq!(
             status_line(&negotiated, Some(&audio), "standup", true, false, false),
             "VOICE #standup 2/6 MUTED opus/64k E2EE e1 \
-             pipewire 2p 20ms x0 webrtc rtt=35ms lost=12 [relayed]"
+             pipewire 2p 20ms x0 webrtc rtt=35ms lost=12 [relayed] \
+             profile=voice-standard downlink=voice-standard"
         );
 
         // The interim path has no RTT or loss counter, so the line names the
@@ -1028,7 +1043,8 @@ mod tests {
         assert_eq!(
             status_line(&negotiated, Some(&fallback), "standup", false, false, false),
             "VOICE #standup 2/6 opus/64k E2EE e1 \
-             pipewire 2p 20ms x0 libp2p rtt=- lost=- relay=unknown"
+             pipewire 2p 20ms x0 libp2p rtt=- lost=- relay=unknown \
+             profile=voice-standard downlink=voice-standard"
         );
     }
 
@@ -1054,6 +1070,11 @@ mod tests {
             e2ee: false,
             epoch: 0,
             e2ee_errors: 0,
+            profile: VoiceProfile::Standard,
+            allowed_profiles: ProfileSet::STANDARD,
+            downlink_profile: None,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         };
         let line = status_line(
             &snapshot_with(None),
@@ -1106,6 +1127,11 @@ mod tests {
             e2ee: true,
             epoch: 4,
             e2ee_errors: 7,
+            profile: VoiceProfile::Standard,
+            allowed_profiles: ProfileSet::STANDARD,
+            downlink_profile: None,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         };
         let line = status_line(
             &snapshot_with(None),
@@ -1190,6 +1216,11 @@ mod tests {
             e2ee: true,
             epoch: 1,
             e2ee_errors,
+            profile: VoiceProfile::Standard,
+            allowed_profiles: ProfileSet::STANDARD,
+            downlink_profile: None,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         });
         (dir, client, app)
     }
@@ -1305,6 +1336,11 @@ mod tests {
             e2ee: true,
             epoch: 1,
             e2ee_errors: 0,
+            profile: VoiceProfile::Standard,
+            allowed_profiles: ProfileSet::STANDARD,
+            downlink_profile: None,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed: true,
         });
 
         // Wide enough for the status bar to carry the call, media quality and
@@ -1374,6 +1410,11 @@ mod tests {
                 e2ee: true,
                 epoch: 1,
                 e2ee_errors: 0,
+                profile: VoiceProfile::Standard,
+                allowed_profiles: ProfileSet::STANDARD,
+                downlink_profile: None,
+                media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+                key_confirmed: true,
             }),
             ..VoiceUi::default()
         };

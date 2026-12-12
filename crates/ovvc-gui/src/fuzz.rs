@@ -29,8 +29,8 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use ovvc_control::PresenceStatus;
 use ovvc_core::{
     Attachment, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView,
-    DirectConversation, EventBody, EventId, EventKind, EventPage, GuildId, GuildMeta, Identity,
-    Invite, MemberInfo, MemberProfile, NotificationSettings, SignedEvent,
+    Diagnostic, DirectConversation, EventBody, EventId, EventKind, EventPage, GuildId, GuildMeta,
+    Identity, Invite, MemberInfo, MemberProfile, NotificationSettings, SignedEvent,
 };
 use ovvc_ipc::{
     AudioDeviceDto, ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, Op,
@@ -39,8 +39,8 @@ use ovvc_ipc::{
 
 use crate::app::{App, Backend};
 use crate::state::{
-    AppState, DetailLevel, Dialog, Message, RequestTag, ScreenView, SettingsTab, StagedAttachment,
-    WizardCommune, WizardStep,
+    AppState, AttachmentSaveError, DetailLevel, Dialog, Message, RequestTag, ScreenView,
+    SettingsTab, StagedAttachment, WizardCommune, WizardStep,
 };
 
 const GUILD_A: GuildId = GuildId([1; 32]);
@@ -999,7 +999,7 @@ impl Fake {
         // test must not launch an external viewer.
         self.queue(Message::AttachmentSaved {
             name: attachment.name,
-            result: Err("the fake cache has no blob".to_string()),
+            result: Err(AttachmentSaveError::Missing),
         });
     }
 }
@@ -1087,10 +1087,17 @@ impl FuzzHarness {
     fn new(seed: u64) -> Self {
         let mut state = AppState::new();
         state.wizard_done = true;
-        Self::with_state(seed, state)
+        Self::with_state_sized(seed, state, SCREEN)
     }
 
     fn with_state(seed: u64, state: AppState) -> Self {
+        Self::with_state_sized(seed, state, SCREEN)
+    }
+
+    /// A harness at a chosen viewport. The settings list is longer than the
+    /// 760-point default once density and text scale exist, so a test that
+    /// needs a lower row uses a taller screen instead of pretending it fits.
+    fn with_state_sized(seed: u64, state: AppState, screen_size: [f32; 2]) -> Self {
         let fake = Rc::new(RefCell::new(Fake::new(seed)));
         let app = App::with_backend(
             state,
@@ -1098,7 +1105,7 @@ impl FuzzHarness {
                 inner: fake.clone(),
             }),
         );
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(SCREEN[0], SCREEN[1]));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(screen_size[0], screen_size[1]));
         let harness: Harness<'static, App> = Harness::builder()
             .with_size(screen.size())
             .with_context_setup(crate::theme::install)
@@ -1835,6 +1842,7 @@ fn escape_closes_every_dialog() {
         Dialog::Join,
         Dialog::Invite,
         Dialog::ChannelSettings,
+        Dialog::Errors,
     ];
     for dialog in dialogs {
         run.harness.state_mut().state.dialog = dialog;
@@ -1875,6 +1883,12 @@ fn profile_edit_rejects_an_invalid_link_and_saves_a_valid_one() {
     run.click_label_or_fail("[e] edit profile");
     assert!(run.state().profile_editing);
 
+    // The dialogue is centred, so give its async rows a few frames to settle
+    // before capturing a field rect.
+    for _ in 0..4 {
+        run.step();
+    }
+
     // The links field is the second multiline input in the profile window.
     let links = run
         .text_targets()
@@ -1905,7 +1919,15 @@ fn profile_edit_rejects_an_invalid_link_and_saves_a_valid_one() {
         state_summary(run.state())
     );
 
-    // Clear the bad line and save a valid one.
+    // Clear the bad line and save a valid one. The dialogue is centred, so its
+    // geometry settles after the role rows arrive; refetch the field instead of
+    // reusing the rect captured before the first save.
+    let links = run
+        .text_targets()
+        .into_iter()
+        .filter(|target| target.role == Role::MultilineTextInput)
+        .nth(1)
+        .expect("the profile links field");
     run.click_target(&links);
     run.step();
     run.select_all_and_delete();
@@ -2079,15 +2101,23 @@ fn the_window_close_button_drops_a_late_profile_reply() {
 
 #[test]
 fn reconnect_after_an_offline_settings_write_asks_for_settings_once() {
-    let mut run = FuzzHarness::new(47);
+    // Tall enough to reach the notifications rows; the settings list is longer
+    // than the default 760-point viewport once density and text scale exist.
+    let mut run = FuzzHarness::with_state_sized(
+        47,
+        {
+            let mut state = AppState::new();
+            state.wizard_done = true;
+            state
+        },
+        [1180.0, 1400.0],
+    );
     run.fake.borrow_mut().error_chance = 0;
-    run.click_label_or_fail("[T]");
+    run.click_label_or_fail("settings");
     assert_eq!(run.state().screen, ScreenView::Settings);
     assert_eq!(run.state().settings_tab, SettingsTab::Preferences);
-    run.click_label_or_fail("[U] user");
-    assert_eq!(run.state().settings_tab, SettingsTab::User);
-    // Notifications are an advanced row, so the harness asks for that level
-    // before it exercises the setting write.
+    // Notifications are their own tab now, so switch there before the write.
+    run.harness.state_mut().state.settings_tab = SettingsTab::Notifications;
     run.harness.state_mut().state.detail_level = DetailLevel::Advanced;
     run.step();
 
@@ -2136,7 +2166,6 @@ fn clicking_a_member_opens_their_profile_with_the_published_fields() {
     for needle in [
         "Ada",
         "builds small tools and reads logs",
-        "she/her",
         "https://example.com/ada",
         "https://example.com/notes",
     ] {
@@ -2145,6 +2174,13 @@ fn clicking_a_member_opens_their_profile_with_the_published_fields() {
             "the profile dialog did not show {needle:?}; text: {texts:?}"
         );
     }
+    // Pronouns are not a GUI field any more, so the card must not show them.
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("she/her") || text.eq_ignore_ascii_case("pronouns")),
+        "the profile dialog still shows pronouns: {texts:?}"
+    );
     assert!(
         !texts.iter().any(|text| text == "Ada (you)"),
         "another member was marked as you: {texts:?}"
@@ -2164,7 +2200,6 @@ fn your_own_profile_is_marked_you_and_shows_the_published_fields() {
     for needle in [
         "Conleth (you)",
         "writes small tools and reads logs",
-        "they/them",
         "https://example.com/conleth",
     ] {
         assert!(
@@ -2172,6 +2207,12 @@ fn your_own_profile_is_marked_you_and_shows_the_published_fields() {
             "your profile did not show {needle:?}; text: {texts:?}"
         );
     }
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("they/them") || text.eq_ignore_ascii_case("pronouns")),
+        "your profile still shows pronouns: {texts:?}"
+    );
     assert!(
         texts.iter().any(|text| text == "[e] edit profile"),
         "your profile did not offer the edit action: {texts:?}"
@@ -2323,18 +2364,32 @@ fn the_window_says_commune_and_never_says_guild() {
     run.assert_no_guild("the getting-started window");
     run.harness.state_mut().state.wizard_step = None;
 
-    // The one allowed hit is the daemon's wire-level protocol error. Prove the
-    // allowance only covers that exact line.
-    run.harness.state_mut().state.error = Some("guild mismatch".to_string());
+    // The raw daemon protocol text is never rendered. The errors dialog shows
+    // the registry code and sentence instead, and still says "commune". The
+    // DM page owns the window, so close it to get back to the chat chrome and
+    // its dialog layer.
+    {
+        let state = &mut run.harness.state_mut().state;
+        state.dm.open = false;
+        state.push_diagnostic(
+            &Diagnostic::operational("guild mismatch").with_context("control frame"),
+        );
+        state.dialog = Dialog::Errors;
+    }
+    run.step();
     run.step();
     let texts = run.visible_texts();
     assert!(
-        texts
+        !texts
             .iter()
             .any(|text| text.eq_ignore_ascii_case("guild mismatch")),
-        "the protocol error was not rendered: {texts:?}"
+        "the raw protocol error was rendered: {texts:?}"
     );
-    run.assert_no_guild("the protocol error strip");
+    assert!(
+        texts.iter().any(|text| text.contains("OVVC-E-0117")),
+        "the registry code was not rendered: {texts:?}"
+    );
+    run.assert_no_guild("the error dialog");
 }
 
 #[test]
@@ -2482,12 +2537,16 @@ fn the_voice_settings_pickers_show_the_current_devices() {
     run.step();
     let texts = run.visible_texts();
     assert!(
-        texts.iter().any(|text| text.contains("plughw:1,0")),
-        "the capture picker did not show the current device: {texts:?}"
+        texts.iter().any(|text| text.contains("USB microphone")),
+        "the capture picker did not show the friendly device name: {texts:?}"
     );
     assert!(
-        texts.iter().any(|text| text.contains("plughw:0,0")),
-        "the playback picker did not show the current device: {texts:?}"
+        texts.iter().any(|text| text.contains("Built-in speakers")),
+        "the playback picker did not show the friendly device name: {texts:?}"
+    );
+    assert!(
+        texts.iter().all(|text| !text.contains("plughw:")),
+        "the picker put a technical device name in the visible row: {texts:?}"
     );
 }
 

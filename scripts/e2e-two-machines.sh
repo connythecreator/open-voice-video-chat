@@ -19,11 +19,12 @@
 #    replacement for it.
 
 set -euo pipefail
+export OVVC_NET_ALLOW_LOCAL=1
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-BIN="${OVVC_BIN:-$ROOT/target/debug/ovvc}"
+BIN="${OVVC_BIN:-$ROOT/target/debug/ovvc-cli}"
 GUILD="e2e-smoke"
 A_IP="127.0.0.2"
 B_IP="127.0.0.3"

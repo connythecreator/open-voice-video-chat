@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ovvc_core::{AuthorId, ChannelId, GuildId, HubMode, MediaPolicy};
 use ovvc_media::{
-    MediaError, VoiceAction, VoiceChange, VoiceMemberState, VoicePlane, VoiceSnapshot, VoiceUpdate,
+    MediaError, MediaLimits, VoiceAction, VoiceChange, VoiceMemberState, VoicePlane, VoiceSnapshot,
+    VoiceUpdate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +110,25 @@ impl ControlSession {
         members: impl IntoIterator<Item = AuthorId>,
         media_policy: MediaPolicy,
     ) -> Self {
+        Self::with_policy_and_limits(
+            guild_id,
+            session_id,
+            config,
+            members,
+            media_policy,
+            MediaLimits::default(),
+        )
+    }
+
+    /// A session whose voice calls also apply local [`MediaLimits`].
+    pub fn with_policy_and_limits(
+        guild_id: GuildId,
+        session_id: SessionId,
+        config: ElectionConfig,
+        members: impl IntoIterator<Item = AuthorId>,
+        media_policy: MediaPolicy,
+        limits: MediaLimits,
+    ) -> Self {
         Self {
             guild_id,
             session_id,
@@ -116,12 +136,29 @@ impl ControlSession {
             election: Election::new(guild_id, session_id, config),
             members: members.into_iter().collect(),
             typing: HashMap::new(),
-            voice: VoicePlane::with_policy(media_policy.call_scope, media_policy.hub),
+            voice: VoicePlane::with_policy_limit_and_caps(
+                media_policy.call_scope,
+                media_policy.hub,
+                ovvc_media::MESH_LIMIT,
+                limits,
+            ),
             media_policy,
             voice_epochs: HashMap::new(),
             replay: ReplayGuard::new(),
             rate: RateLimiter::default(),
         }
+    }
+
+    /// Replace the media policy and caps, including on live calls.
+    pub fn set_media_policy(
+        &mut self,
+        media_policy: MediaPolicy,
+        limits: MediaLimits,
+        now_ms: u64,
+    ) {
+        self.voice.set_scope(media_policy.call_scope, now_ms);
+        self.voice.set_limits(limits, now_ms);
+        self.media_policy = media_policy;
     }
 
     /// The newest media key epoch seen for `channel_id`, zero when none has
@@ -280,7 +317,9 @@ impl ControlSession {
                 | ControlKind::RtcCandidate { .. }
                 | ControlKind::RtcBye { .. }
                 | ControlKind::NatCandidate { .. } => return Err(ControlError::RtcOutsideCall),
-                ControlKind::VoiceKey { .. } => {
+                ControlKind::VoiceKey { .. }
+                | ControlKind::VoiceKeyCiphertext { .. }
+                | ControlKind::VoiceKeyConfirm { .. } => {
                     return Err(ControlError::OutsideCall("voice key"));
                 }
                 _ => {}
@@ -294,6 +333,14 @@ impl ControlSession {
         {
             return Err(ControlError::Invalid(
                 "rtc target must be another guild member".to_string(),
+            ));
+        }
+        // The hybrid key handshake frames are addressed to one peer as well.
+        if let Some((_, target)) = frame.kind.voice_key_target()
+            && (target == frame.from || !self.members.contains(&target))
+        {
+            return Err(ControlError::Invalid(
+                "voice key target must be another guild member".to_string(),
             ));
         }
         self.rate.check(frame.from, now_ms)?;
@@ -469,7 +516,7 @@ impl ControlSession {
                     Err(error) => return Err(error.into()),
                 }
             }
-            ControlKind::VoiceHeartbeat { channel_id } => {
+            ControlKind::VoiceHeartbeat { channel_id, .. } => {
                 match self.voice.touch(*channel_id, frame.from, now_ms) {
                     Ok(()) | Err(MediaError::NotInCall) => {}
                     Err(error) => return Err(error.into()),
@@ -482,7 +529,9 @@ impl ControlSession {
             | ControlKind::RtcAnswer { .. }
             | ControlKind::RtcCandidate { .. }
             | ControlKind::RtcBye { .. }
-            | ControlKind::NatCandidate { .. } => {}
+            | ControlKind::NatCandidate { .. }
+            | ControlKind::VoiceKeyCiphertext { .. }
+            | ControlKind::VoiceKeyConfirm { .. } => {}
             // A media key is broadcast to the call, verified and passed on.
             // The media plane owns the keyring; the session records only the
             // newest announced epoch so every snapshot can show it. A rejoin
@@ -511,6 +560,9 @@ impl ControlSession {
             // the one whose local roster is missing the rest of the call, so
             // refusing it would preserve the divergence it exists to repair.
             ControlKind::VoiceSyncRequest { .. } => {}
+            // A quality report changes no session state. The daemon feeds it
+            // to the media plane after the control plane has verified it.
+            ControlKind::VoiceQuality { .. } => {}
         }
         // The election may have moved after a claim, heartbeat or membership
         // change. Move each call onto the new hub and tell frontends when the
@@ -706,6 +758,21 @@ impl ControlSession {
             effects.push(SessionEffect::Voice(update));
         }
         effects
+    }
+
+    /// True when the session holds nothing worth keeping: no live voice call,
+    /// no unexpired typing marker, and no online roster presence.
+    ///
+    /// Everything here is ephemeral and rebuilt from a fresh `Join` or
+    /// `VoiceJoin`, so the daemon can drop such a session instead of letting a
+    /// peer that guessed the guild id pin one per random session id forever.
+    pub fn is_idle(&self, now_ms: u64) -> bool {
+        self.voice.calls().next().is_none()
+            && !self.typing.values().any(|until| *until > now_ms)
+            && self
+                .roster
+                .values()
+                .all(|member| member.presence == PresenceStatus::Offline)
     }
 
     pub fn snapshot(&self, now_ms: u64) -> ControlSnapshot {
@@ -2001,7 +2068,7 @@ mod tests {
         ControlKind::VoiceKey {
             channel_id: channel,
             epoch,
-            public_key: [9; 32],
+            encapsulation_key: vec![9; crate::frame::ENCAPSULATION_KEY_BYTES],
         }
     }
 

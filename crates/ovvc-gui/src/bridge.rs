@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use ovvc_core::{
     Attachment, AuthorId, ChannelId, EventId, GuildId, MAX_ATTACHMENT_BYTES, attachment_for_file,
+    safe_file_name,
 };
-use ovvc_ipc::{DaemonClient, Endpoint, Op, Reply};
+use ovvc_ipc::{DaemonClient, DaemonEvent, Endpoint, Op, Reply};
 
-use crate::state::{Message, RequestTag, StagedAttachment};
+use crate::state::{AttachmentSaveError, Message, RequestTag, StagedAttachment};
 
 /// How many messages may wait for the UI. A stalled window applies
 /// backpressure to the daemon rather than growing a video-sized inbox without
@@ -76,7 +77,7 @@ impl Bridge {
                     Ok(runtime) => runtime,
                     Err(error) => {
                         let _ = message_tx.try_send(Message::BridgeError(format!(
-                            "could not start the daemon client runtime: {error}"
+                            "could not start the app runtime: {error}"
                         )));
                         ctx.request_repaint();
                         return;
@@ -142,6 +143,19 @@ impl Bridge {
             messages.push(message);
         }
         messages
+    }
+}
+
+/// Turn one daemon event into the message the UI thread should receive.
+///
+/// The daemon's `Resync` is a request to refetch from storage, not an event to
+/// fold into the incremental view, so it becomes [`Message::Resync`] and takes
+/// the same path as a lag the bridge sees on its own receiver.
+fn event_message(event: DaemonEvent) -> Message {
+    if matches!(event, DaemonEvent::Resync { .. }) {
+        Message::Resync
+    } else {
+        Message::Event(event)
     }
 }
 
@@ -223,7 +237,11 @@ async fn supervisor(
             event = events.recv() => {
                 match event {
                     Ok(event) => {
-                        let _ = messages.send(Message::Event(event)).await;
+                        // The daemon lost events between its ring and this
+                        // socket, which the local receiver cannot see. Reuse
+                        // the same refetch path as our own `Lagged` instead of
+                        // folding the signal into the incremental view.
+                        let _ = messages.send(event_message(event)).await;
                         ctx.request_repaint();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -308,13 +326,13 @@ async fn send_rich(
             Reply::BlobId(stored) if stored == staged.attachment.hash => {}
             Reply::BlobId(stored) => {
                 return Err(ovvc_ipc::IpcError::internal(format!(
-                    "the daemon stored the file as {stored}, expected {}",
+                    "the file was stored as {stored}, expected {}",
                     staged.attachment.hash
                 )));
             }
             _ => {
                 return Err(ovvc_ipc::IpcError::internal(
-                    "the daemon sent an unexpected reply to a blob upload".to_string(),
+                    "unexpected reply to a blob upload".to_string(),
                 ));
             }
         }
@@ -341,34 +359,39 @@ async fn save_attachment(
     cache_dir: &Path,
     guild_id: GuildId,
     attachment: Attachment,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, AttachmentSaveError> {
     let bytes = match client
         .call(Op::FetchBlob {
             guild_id,
             hash: attachment.hash,
         })
         .await
-        .map_err(|error| error.message)?
+        .map_err(AttachmentSaveError::Fetch)?
     {
         Reply::Blob(Some(bytes)) => bytes,
         Reply::Blob(None) => {
-            return Err("the daemon does not have these bytes yet".to_string());
+            return Err(AttachmentSaveError::Missing);
         }
-        _ => return Err("the daemon sent an unexpected reply to a blob fetch".to_string()),
+        _ => {
+            return Err(AttachmentSaveError::Local(
+                "unexpected reply to a blob fetch".to_string(),
+            ));
+        }
     };
     // The network layer already checks a fetched blob against its hash, but the
     // bytes cross the socket on the way here, so check once more before they
     // are written under a name that claims that hash.
     if ovvc_core::hash_bytes(&bytes) != attachment.hash {
-        return Err(format!(
-            "the daemon returned bytes that do not match {}",
+        return Err(AttachmentSaveError::Local(format!(
+            "returned bytes that do not match {}",
             attachment.hash
-        ));
+        )));
     }
     let directory = cache_dir.to_path_buf();
     tokio::task::spawn_blocking(move || write_cached(&directory, &attachment, &bytes))
         .await
-        .map_err(|error| format!("the download task failed: {error}"))?
+        .map_err(|error| AttachmentSaveError::Local(format!("the download task failed: {error}")))?
+        .map_err(AttachmentSaveError::Local)
 }
 
 /// Where downloaded attachments land.
@@ -414,28 +437,6 @@ fn write_cached(
     Ok(path)
 }
 
-/// Keep the characters a file manager will display without escaping anything.
-fn safe_file_name(name: &str) -> String {
-    let mut out: String = name
-        .chars()
-        .take(80)
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | ' ') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    while out.starts_with('.') {
-        out.remove(0);
-    }
-    if out.trim().is_empty() {
-        out = "attachment".to_string();
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,5 +450,20 @@ mod tests {
         assert_eq!(safe_file_name("a\u{1}b"), "a_b");
         assert_eq!(safe_file_name(&"x".repeat(200)).len(), 80);
         assert!(!safe_file_name(&format!("{}.txt", "..".repeat(50))).starts_with('.'));
+    }
+
+    #[test]
+    fn a_daemon_resync_uses_the_application_refetch_path() {
+        assert!(matches!(
+            event_message(DaemonEvent::Resync { skipped: 4 }),
+            Message::Resync
+        ));
+        assert!(matches!(
+            event_message(DaemonEvent::Connected {
+                daemon_version: "0.1.0".to_string(),
+                author_id: AuthorId([0; 32]),
+            }),
+            Message::Event(DaemonEvent::Connected { .. })
+        ));
     }
 }

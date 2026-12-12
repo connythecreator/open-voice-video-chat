@@ -10,8 +10,11 @@
 //! Run with:
 //!
 //! ```text
-//! cargo test -p ovvc-cli --test e2e -- --test-threads=1
+//! cargo test -p ovvc-cli --test e2e
 //! ```
+//!
+//! The default harness thread count is safe because every test holds
+//! [`serial`], which also fails a test that leaves an `ovvc-daemon` behind.
 
 #![cfg(unix)]
 #![allow(clippy::type_complexity)]
@@ -26,10 +29,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ovvc_client::{Client, direct_guild_id};
-use ovvc_ipc::default_socket_path;
+use ovvc_ipc::{daemon_log_path, default_socket_path};
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc");
+const BIN: &str = env!("CARGO_BIN_EXE_ovvc-cli");
 
 const IP_A: &str = "127.0.0.2";
 const IP_B: &str = "127.0.0.3";
@@ -45,13 +48,102 @@ const BULK: Duration = Duration::from_secs(30);
 /// Cargo runs integration tests in parallel by default. mDNS, DHT records and
 /// fixed loopback addresses all cross-test global state, so serialize every
 /// test in this file. The lock is poison-tolerant: a failed test must not stop
-/// the remaining scenarios from running.
+/// the remaining scenarios from running. The guard also fails a test that
+/// leaves an `ovvc-daemon` behind, so a leak is named instead of poisoning the
+/// next run.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
+/// Pids of daemons this test binary started and has not reaped.
+static LIVE_DAEMONS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn track_daemon(pid: u32) {
+    LIVE_DAEMONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(pid);
+}
+
+fn untrack_daemon(pid: u32) {
+    LIVE_DAEMONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|tracked| *tracked != pid);
+}
+
+/// Signal 0 reports whether a pid still exists (`EPERM` also means alive).
+fn process_alive(pid: u32) -> bool {
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Fail the test if it left an `ovvc-daemon` behind, and kill it so the next
+/// test cannot collide with it.
+#[track_caller]
+fn assert_no_live_daemons() {
+    let mut registry = LIVE_DAEMONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let leaked: Vec<u32> = registry
+        .iter()
+        .copied()
+        .filter(|pid| process_alive(*pid))
+        .collect();
+    registry.clear();
+    if leaked.is_empty() {
+        return;
+    }
+    for pid in &leaked {
+        unsafe {
+            libc::kill(*pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    panic!("test left ovvc-daemon process(es) running: {leaked:?}; they were killed");
+}
+
+/// Make the child die with the test process even when the harness is killed
+/// without unwinding. The per-child `Drop` teardown only covers panics.
+fn harden(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `prctl` and `getppid` are async-signal-safe, as required of
+        // a `pre_exec` hook.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() == 1 {
+                    return Err(std::io::Error::other(
+                        "the test process exited while spawning the daemon",
+                    ));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+    }
+}
+
+struct SerialGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Drop for SerialGuard {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_no_live_daemons();
+        }
+    }
+}
+
+fn serial() -> SerialGuard {
+    SerialGuard(
+        SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -88,19 +180,17 @@ impl CliOutput {
 static DAEMON_BINARY: OnceLock<PathBuf> = OnceLock::new();
 
 /// The daemon binary next to the CLI binary. `cargo test -p ovvc-cli` does not
-/// build sibling packages, so build it once if the workspace build has not
-/// already produced it.
+/// build sibling packages, so build it once even when a sibling exists: a
+/// daemon left by an earlier build can be stale, and a stale daemon refuses a
+/// handshake for a capability the freshly built client now advertises.
 fn daemon_binary() -> PathBuf {
     DAEMON_BINARY
         .get_or_init(|| {
             if let Some(path) = std::env::var_os("OVVC_DAEMON") {
                 return PathBuf::from(path);
             }
-            let cli = PathBuf::from(env!("CARGO_BIN_EXE_ovvc"));
+            let cli = PathBuf::from(env!("CARGO_BIN_EXE_ovvc-cli"));
             let sibling = cli.with_file_name("ovvc-daemon");
-            if sibling.is_file() {
-                return sibling;
-            }
             let status = Command::new(env!("CARGO"))
                 .args(["build", "-p", "ovvc-daemon"])
                 .status()
@@ -146,12 +236,17 @@ impl Machine {
     #[allow(clippy::zombie_processes)]
     fn start_daemon(&mut self) {
         let dir = self.dir.path().to_path_buf();
-        let mut child = Command::new(daemon_binary())
+        let stderr_path = dir.join("daemon.stderr");
+        let stderr = std::fs::File::create(&stderr_path).expect("create daemon stderr file");
+        let mut command = Command::new(daemon_binary());
+        command
             .arg("--data-dir")
             .arg(&dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(stderr));
+        harden(&mut command);
+        let mut child = command
             .spawn()
             .unwrap_or_else(|error| panic!("[{}] starting ovvc-daemon: {error}", self.label));
 
@@ -159,6 +254,7 @@ impl Machine {
         let deadline = Instant::now() + STARTUP;
         loop {
             if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+                track_daemon(child.id());
                 self.daemon = Some(child);
                 return;
             }
@@ -179,6 +275,7 @@ impl Machine {
         if let Some(mut child) = self.daemon.take() {
             let _ = child.kill();
             let _ = child.wait();
+            untrack_daemon(child.id());
         }
         let _ = std::fs::remove_file(self.dir.path().join("daemon.json"));
     }
@@ -186,6 +283,15 @@ impl Machine {
     fn restart_daemon(&mut self) {
         self.stop_daemon();
         self.start_daemon();
+    }
+
+    /// Daemon diagnostic log plus captured stderr, for failure messages.
+    fn diagnostics(&self) -> String {
+        let log = std::fs::read_to_string(daemon_log_path(self.dir.path()))
+            .unwrap_or_else(|error| format!("<no daemon log: {error}>"));
+        let stderr = std::fs::read_to_string(self.dir.path().join("daemon.stderr"))
+            .unwrap_or_else(|error| format!("<no daemon stderr: {error}>"));
+        format!("--- daemon log ---\n{log}\n--- daemon stderr ---\n{stderr}")
     }
 
     fn path(&self) -> &std::path::Path {
@@ -352,6 +458,7 @@ impl ChatProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        harden(&mut command);
 
         let mut child = command.spawn().unwrap_or_else(|error| {
             panic!(
@@ -562,6 +669,22 @@ fn sorted(mut values: Vec<String>) -> Vec<String> {
     values
 }
 
+/// The short event id printed by `ovvc history` for the line ending in `body`.
+fn event_short_for(history: &str, body: &str) -> String {
+    let line = history
+        .lines()
+        .find(|line| line.starts_with('[') && line.ends_with(body))
+        .unwrap_or_else(|| panic!("no history line ends with {body:?}:\n{history}"));
+    let rest = line
+        .split_once("] ")
+        .unwrap_or_else(|| panic!("unexpected history line: {line:?}"))
+        .1;
+    rest.split_once(' ')
+        .unwrap_or_else(|| panic!("unexpected history line: {line:?}"))
+        .0
+        .to_string()
+}
+
 /// Re-run a CLI command until its stdout contains `needle`.
 ///
 /// Profile and direct-message changes cross the network as ordinary events,
@@ -691,6 +814,68 @@ fn bidirectional_messages() {
 
     pair.b_chat.send_line("hello from B");
     pair.a_chat.wait_for("hello from B", NET);
+
+    pair.a_chat.quit_and_wait();
+    pair.b_chat.quit_and_wait();
+}
+
+#[test]
+fn threads_are_listed_and_kept_out_of_the_parent_history() {
+    let _guard = serial();
+    let mut pair = connect_pair("e2e-threads");
+
+    pair.a.send(&pair.guild, "general", "thread root");
+    // B needs the root before it can resolve the thread's parent.
+    wait_for_cli(
+        &pair.b,
+        &["history", &pair.guild, "general", "--limit", "20"],
+        NET,
+        "thread root",
+    );
+    let history = pair.a.history(&pair.guild, "general", 20);
+    let root = event_short_for(&history, "thread root");
+
+    pair.a
+        .ok(&[
+            "channel",
+            "create",
+            &pair.guild,
+            "topic",
+            "--thread-of",
+            &root,
+        ])
+        .require_success();
+    pair.a.send(&pair.guild, "topic", "thread reply from A");
+
+    // The thread and its message cross the network as ordinary events.
+    let list_args = ["thread", "list", &pair.guild, "general", &root];
+    wait_for_cli(&pair.b, &list_args, NET, "topic");
+    pair.b.send(&pair.guild, "topic", "thread reply from B");
+    wait_for_cli(
+        &pair.a,
+        &["history", &pair.guild, "topic", "--limit", "50"],
+        NET,
+        "thread reply from B",
+    );
+
+    // The parent history sees the root and neither thread reply; the thread
+    // history sees both replies and not the root.
+    let parent_history = pair.b.history(&pair.guild, "general", 50);
+    assert!(parent_history.contains("thread root"));
+    assert!(
+        !parent_history.contains("thread reply"),
+        "thread messages leaked into the parent history:\n{parent_history}"
+    );
+    let thread_history = pair.b.history(&pair.guild, "topic", 50);
+    assert!(
+        thread_history.contains("thread reply from A")
+            && thread_history.contains("thread reply from B"),
+        "thread history is missing a reply:\n{thread_history}"
+    );
+    assert!(
+        !thread_history.contains("thread root"),
+        "the parent root leaked into the thread history:\n{thread_history}"
+    );
 
     pair.a_chat.quit_and_wait();
     pair.b_chat.quit_and_wait();
@@ -827,9 +1012,12 @@ fn three_processes_propagate() {
         let join = machine.join_guild(&invite);
         assert!(
             join.status.success(),
-            "{} failed to join the guild:\n{}",
+            "{} failed to join the guild:\n{}\n--- A ---\n{}\n--- B ---\n{}\n--- C ---\n{}",
             machine.label,
-            join.describe()
+            join.describe(),
+            a.diagnostics(),
+            b.diagnostics(),
+            c.diagnostics()
         );
         assert!(
             join.stdout.contains(guild),
@@ -1394,6 +1582,125 @@ fn attachments_round_trip_through_the_cli() {
 }
 
 #[test]
+fn emoji_lifecycle_through_the_cli() {
+    let _guard = serial();
+    let machine = Machine::new("e2e-emoji", IP_A);
+    machine.create_guild("Expressions");
+
+    // A tiny real PNG-shaped file is enough: the blob layer hashes the bytes
+    // and never parses the image.
+    let png = b"\x89PNG\r\n\x1a\nemoji-e2e".to_vec();
+    let image = machine.path().join("party.png");
+    std::fs::write(&image, &png).expect("write the emoji image");
+    let image_arg = image.display().to_string();
+    let expected = ovvc_client::hash_bytes(&png);
+
+    let add = machine.ok(&[
+        "emoji",
+        "add",
+        "Expressions",
+        "party",
+        "--image",
+        image_arg.as_str(),
+        "--animated",
+    ]);
+    assert!(
+        add.stdout.contains("added emoji party"),
+        "add did not report the emoji:\n{}",
+        add.describe()
+    );
+
+    // `emoji list` resolves the name, kind, animation flag and the blob hash
+    // the signed event references.
+    let list = machine.ok(&["emoji", "list", "Expressions"]);
+    assert!(list.stdout.contains("party"), "{}", list.describe());
+    assert!(list.stdout.contains("emoji"), "{}", list.describe());
+    assert!(list.stdout.contains("animated"), "{}", list.describe());
+    assert!(
+        list.stdout.contains(&expected.to_hex()),
+        "list did not reference the uploaded blob:\n{}",
+        list.describe()
+    );
+
+    // A duplicate name is refused with a stable error.
+    let duplicate = machine.run(&[
+        "emoji",
+        "add",
+        "Expressions",
+        "party",
+        "--image",
+        image_arg.as_str(),
+    ]);
+    assert!(
+        !duplicate.status.success(),
+        "a duplicate emoji name must fail:\n{}",
+        duplicate.describe()
+    );
+    assert!(
+        duplicate.stderr.contains("emoji name already in use"),
+        "{}",
+        duplicate.describe()
+    );
+
+    // A name outside the lowercase rule is refused.
+    let bad = machine.run(&[
+        "emoji",
+        "add",
+        "Expressions",
+        "Party",
+        "--image",
+        image_arg.as_str(),
+    ]);
+    assert!(!bad.status.success(), "{}", bad.describe());
+    assert!(bad.stderr.contains("emoji name"), "{}", bad.describe());
+
+    // A missing image is refused before anything is signed.
+    let missing = machine.run(&[
+        "emoji",
+        "add",
+        "Expressions",
+        "ghost",
+        "--image",
+        "/nonexistent/ovvc-emoji.png",
+    ]);
+    assert!(!missing.status.success(), "{}", missing.describe());
+    assert!(
+        missing.stderr.contains("image file not found"),
+        "{}",
+        missing.describe()
+    );
+
+    // A sticker shares the same table but reports its kind.
+    machine.ok(&[
+        "emoji",
+        "add",
+        "Expressions",
+        "wave",
+        "--image",
+        image_arg.as_str(),
+        "--sticker",
+    ]);
+    let list = machine.ok(&["emoji", "list", "Expressions"]);
+    assert!(list.stdout.contains("wave"), "{}", list.describe());
+    assert!(list.stdout.contains("sticker"), "{}", list.describe());
+
+    // Remove the emoji; the tombstone removes it from the list.
+    machine.ok(&["emoji", "remove", "Expressions", "party"]);
+    let list = machine.ok(&["emoji", "list", "Expressions"]);
+    assert!(!list.stdout.contains("party"), "{}", list.describe());
+    assert!(list.stdout.contains("wave"), "{}", list.describe());
+
+    // Removing it again is a stable not-found.
+    let again = machine.run(&["emoji", "remove", "Expressions", "party"]);
+    assert!(!again.status.success(), "{}", again.describe());
+    assert!(
+        again.stderr.contains("emoji not found"),
+        "{}",
+        again.describe()
+    );
+}
+
+#[test]
 fn presence_sets_holds_and_clears_the_status() {
     let _guard = serial();
     let machine = Machine::new("e2e-presence", IP_A);
@@ -1574,6 +1881,52 @@ fn member_profiles_work_through_the_cli() {
         !unknown.status.success() && unknown.stderr.contains("no member matches"),
         "an unknown member must be an error:\n{}",
         unknown.describe()
+    );
+
+    pair.a_chat.quit_and_wait();
+    pair.b_chat.quit_and_wait();
+}
+
+#[test]
+fn guild_adopt_roster_freezes_the_roster_and_refuses_non_founders() {
+    let _guard = serial();
+    let mut pair = connect_pair("e2e-adopt-roster");
+
+    // Adoption freezes the roster as it is *now*, so make sure A has already
+    // learned about B before the founder runs it.
+    let b_short = pair.b.author_id()[..8].to_string();
+    wait_for_cli(&pair.a, &["guild", "show", &pair.guild], NET, &b_short);
+
+    let adopted = pair.a.ok(&["guild", "adopt-roster", &pair.guild]);
+    let marker = field(&adopted.stdout, "marker: ")
+        .unwrap_or_else(|| panic!("no marker line:\n{}", adopted.describe()))
+        .to_string();
+    assert_eq!(marker.len(), 64, "a marker is a full event id: {marker:?}");
+    assert!(
+        adopted.stdout.contains("admission is now enforced"),
+        "adoption must say admission is enforced:\n{}",
+        adopted.describe()
+    );
+
+    // Running it again against the same roster changes nothing.
+    let again = pair.a.ok(&["guild", "adopt-roster", &pair.guild]);
+    assert!(
+        again.stdout.contains("already adopted"),
+        "a second adoption must be idempotent:\n{}",
+        again.describe()
+    );
+
+    // B is a member but not the founder, so the store refuses it.
+    let refused = pair.b.run(&["guild", "adopt-roster", &pair.guild]);
+    assert!(
+        !refused.status.success(),
+        "a non-founder must not adopt the roster:\n{}",
+        refused.describe()
+    );
+    assert!(
+        refused.stderr.contains("only the founder"),
+        "unexpected error for a non-founder:\n{}",
+        refused.describe()
     );
 
     pair.a_chat.quit_and_wait();

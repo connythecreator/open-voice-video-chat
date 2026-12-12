@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use libp2p::connection_limits::{self, ConnectionLimits};
 use libp2p::kad::store::MemoryStore;
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::OutboundRequestId;
-use libp2p::request_response::{self, ProtocolSupport, cbor};
+use libp2p::request_response::{self, InboundRequestId, ProtocolSupport, ResponseChannel, cbor};
 use libp2p::swarm::DialError;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent};
@@ -18,10 +18,12 @@ use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, dcutr, identify, kad, mdns, noise,
     ping, relay, tcp, yamux,
 };
-use ovvc_control::{ControlFrame, ReplayGuard, now_ms};
+use ovvc_control::{ControlFrame, ControlKind, ReplayGuard, now_ms};
+use ovvc_core::roles::{Permission, PermissionDenied, denied};
 use ovvc_core::{
-    AttachmentId, AuthorId, BLOB_CHUNK_BYTES, ChannelId, EventId, GuildId, Identity,
-    MAX_ATTACHMENT_BYTES, SharedStorage, SignedEvent, SyncCursor, hash_bytes,
+    AdmissionProof, AttachmentId, AuthorId, BLOB_CHUNK_BYTES, ChannelId, CoalesceAction, Coalescer,
+    EventId, EventKind, GuildId, Identity, LowBandwidthTransport, MAX_ATTACHMENT_BYTES,
+    ROSTER_ADOPTED_KIND_TAG, SharedStorage, SignedEvent, SyncCursor, hash_bytes, now_unix,
 };
 use ovvc_media::{CallId, MediaPacket};
 use ovvc_nat::{MappingProtocols, TransportProtocol, map_port};
@@ -30,7 +32,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::announce::{Announcement, MAX_ANNOUNCED_ADDRESSES};
-use crate::peer_id_for_author;
+use crate::courier::CourierConfig;
+use crate::{author_for_peer, peer_id_for_author};
 
 /// Set `OVVC_NET_TRACE` (to any value) to print discovery and dial decisions
 /// to stderr. Off in normal runs; used to diagnose a peer that never appears
@@ -49,11 +52,22 @@ macro_rules! trace_net {
     };
 }
 
-/// Version 2 adds `WireResponse::GuildMismatch`. An older node cannot decode
-/// the variant, so the protocol name changes and the connection fails at
-/// negotiation instead of timing out on a response it cannot read. This node
-/// still understands the old `Error` text from a legacy peer.
-const PROTOCOL: &str = "/ovvc/2";
+/// The request/response protocol this build speaks.
+///
+/// Version 2 added `WireResponse::GuildMismatch`. Version 3 added the admission
+/// feature: `Hello` carries an optional `AdmissionProof`, and `Sync`,
+/// `Deliver`, `Control`, `Blob` and `Media` require the connection's author to
+/// be a roster member or to have been admitted by that proof. Version 4 makes
+/// sync channel-aware: `ChannelSync` asks for one channel's range, `Events`
+/// carries the cursor the responder examined, and `VIEW_CHANNEL` gates the
+/// channel-scoped `Sync`/`Deliver`/`Blob` paths. Version 5 adds
+/// `WireResponse::Compressed`, an optional DEFLATE wrapper a low-bandwidth peer
+/// may put around a response frame. The request and response shapes changed,
+/// so the protocol name changes and an older peer fails negotiation instead of
+/// reading a frame it cannot answer or decode.
+const PROTOCOL: &str = "/ovvc/5";
+/// The previous major, named in the refusal users see.
+const PROTOCOL_LEGACY: &str = "/ovvc/4";
 const SYNC_BATCH: u32 = 500;
 /// Keep one sync response comfortably below the request-response codec's
 /// response limit (10 MiB) and small enough that a slow page does not stall
@@ -63,6 +77,13 @@ const SYNC_MAX_BYTES: usize = 768 * 1024;
 /// the cursor reached so far; duplicate events are cheap because imports
 /// dedupe.
 const SYNC_MAX_PAGES: u32 = 200;
+/// How many guild pages one `Sync` request may scan while skipping content the
+/// requester may not view. The bounded scan keeps one request from reading the
+/// whole guild log; `Events::next` lets the requester resume after the last
+/// event examined even when the page carried no visible event.
+const SYNC_SCAN_PAGES: u32 = 20;
+/// Stable refusal for a blob that no visible channel or profile references.
+const BLOB_NOT_VISIBLE: &str = "attachment is not visible in any channel this author can view";
 const SYNC_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Delay before retrying a Hello that could not be sent safely, or that timed
 /// out. Kept separate from `SYNC_RETRY_DELAY` so the two concerns can diverge
@@ -152,14 +173,68 @@ const ANNOUNCE_REPUBLISH: Duration = Duration::from_secs(600);
 /// roster can do: one frame must never become an unbounded fan-out storm.
 pub const MAX_MEDIA_TARGETS: usize = 32;
 
+/// Inbound `Sync`/`Deliver` budget per peer. The burst absorbs a normal join
+/// and a quick page walk; the sustained rate stops a peer from turning the
+/// receiver into a store-read amplifier. The queue bounds the requests a
+/// single peer can hold while the global in-flight cap is full.
+const PEER_REQUEST_BURST: f64 = 32.0;
+const PEER_REQUEST_REFILL_PER_SEC: f64 = 16.0;
+const MAX_INFLIGHT_PER_PEER: u32 = 4;
+const MAX_INFLIGHT_GLOBAL: u32 = 16;
+const MAX_DEFERRED_REQUESTS: usize = 64;
+const MAX_DEFERRED_PER_PEER: usize = 8;
+/// A queued request older than the request-response timeout can no longer be
+/// answered; the channel will be closed, so drop it rather than hold a slot.
+const DEFERRED_REQUEST_MAX_AGE: Duration = Duration::from_secs(30);
+/// A libp2p peer id is free, so the per-peer bucket alone lets one host present
+/// many identities and drive a multiple of the intended rate. These two
+/// buckets sit in front of it: one for the whole process, sized for a 2-50
+/// peer guild at the per-peer sustained rate, and one per remote IP for the
+/// common case of several identities behind one address.
+const PROCESS_REQUEST_BURST: f64 = 512.0;
+const PROCESS_REQUEST_REFILL_PER_SEC: f64 = 800.0;
+const IP_REQUEST_BURST: f64 = 128.0;
+const IP_REQUEST_REFILL_PER_SEC: f64 = 64.0;
+/// The most forwarded `Deliver` requests one peer may have in flight. A page
+/// imported from a sync is not forwarded per event (see `import_and_announce`),
+/// so this only bounds local broadcasts and retries; anything skipped is
+/// repaired by the periodic resync.
+const MAX_INFLIGHT_DELIVERIES_PER_PEER: usize = 8;
+/// Recently served attachments kept in memory for the length of a chunked
+/// transfer. Without this every 256 KiB chunk of a 25 MiB attachment re-reads
+/// the whole file from the store. A store range API is the follow-up; this
+/// cache only removes the per-chunk amplification, it still reads the file once
+/// per transfer.
+const BLOB_CACHE_ENTRIES: usize = 2;
+/// A media frame that fails the guild or author check is dropped silently; this
+/// bounds how often the trace explains why for one peer.
+const MEDIA_MISMATCH_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum WireRequest {
     Hello {
         guild_id: GuildId,
         listen_addrs: Vec<String>,
+        /// The signed invite this connection redeems, when it is a joiner.
+        ///
+        /// A member reconnecting after its `MemberJoinedV2` is on the roster
+        /// sends `None`; the responder admits it from the roster instead.
+        admission: Option<AdmissionProof>,
     },
     Sync {
         guild_id: GuildId,
+        cursor: SyncCursor,
+        limit: u32,
+    },
+    /// The channel-scoped range: one channel's events after a cursor.
+    ///
+    /// Unlike `Sync` this is gated on the requester's `VIEW_CHANNEL` bit for
+    /// `channel_id`, and the cursor is interpreted inside that channel. A
+    /// cursor minted for another channel is refused rather than silently
+    /// treated as a guild position.
+    ChannelSync {
+        guild_id: GuildId,
+        channel_id: ChannelId,
         cursor: SyncCursor,
         limit: u32,
     },
@@ -196,7 +271,7 @@ enum WireRequest {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum WireResponse {
     Hello {
         guild_id: GuildId,
@@ -205,6 +280,13 @@ enum WireResponse {
     Events {
         events: Vec<SignedEvent>,
         more: bool,
+        /// The cursor after the last event the responder examined, including
+        /// events it filtered out because the requester may not view them.
+        ///
+        /// `None` means the responder examined nothing, so the caller must use
+        /// its own cursor. A requester that only advances on returned events
+        /// would otherwise stall on a page that carried no visible content.
+        next: Option<SyncCursor>,
     },
     Blob {
         hash: AttachmentId,
@@ -221,6 +303,17 @@ enum WireResponse {
     /// A typed refusal keeps the caller's quarantine and retry path off the
     /// error text: rewording an `Error` message used to disable it silently.
     GuildMismatch,
+    /// A DEFLATE-compressed inner response.
+    ///
+    /// This is a transport wrapper, not a signed body: the payload is the
+    /// postcard encoding of another `WireResponse` (never another `Compressed`),
+    /// and the receiver decodes and decompresses it before handling it. Only a
+    /// `/ovvc/5` peer that enabled the low-bandwidth profile sends one.
+    Compressed {
+        algorithm: u8,
+        original_len: u32,
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(NetworkBehaviour)]
@@ -235,6 +328,9 @@ struct Behaviour {
     limits: connection_limits::Behaviour,
 }
 
+// The media frame is the largest variant and travels through the node
+// channel; boxing it would ripple through every match for no measured win.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum NodeEvent {
     Listening(Multiaddr),
@@ -319,6 +415,13 @@ pub struct NodeConfig {
     /// STUN endpoints used to classify this machine's NAT when the node starts.
     /// Empty disables classification, so no traffic leaves the machine.
     pub stun_servers: Vec<String>,
+    /// The opt-in low-bandwidth transport profile. `None` (the default) keeps
+    /// every frame and ephemeral send exactly as before.
+    pub low_bandwidth: Option<ovvc_core::LowBandwidthTransport>,
+    /// The opt-in store-and-forward text path over a packet-radio link. Off by
+    /// default; when disabled this field is never consulted and the ordinary
+    /// request-response path is unchanged.
+    pub courier: CourierConfig,
 }
 
 impl NodeConfig {
@@ -338,6 +441,8 @@ impl NodeConfig {
             enable_upnp: false,
             enable_natpmp: false,
             stun_servers: Vec::new(),
+            low_bandwidth: None,
+            courier: CourierConfig::default(),
         }
     }
 }
@@ -441,12 +546,26 @@ pub struct NodeHandle {
     pub peer_id: PeerId,
     command_tx: mpsc::UnboundedSender<NodeCommand>,
     status: NodeStatus,
+    /// The founder this node is pinned to, if the store was joined through an
+    /// invite or already had a guild record. A caller that wants to start the
+    /// same guild with a different pin must restart the node rather than reuse
+    /// this one.
+    expected_founder: Option<AuthorId>,
+    /// The store-and-forward courier settings this node was started with. A
+    /// caller drives the courier path itself; the node never opens one on the
+    /// swarm.
+    courier: CourierConfig,
 }
 
 impl NodeHandle {
     /// The node's addresses and connections as of its last event-loop turn.
     pub fn status(&self) -> NodeStatusSnapshot {
         self.status.snapshot()
+    }
+
+    /// The founder this node refuses a competing `GuildCreated` from, if any.
+    pub fn expected_founder(&self) -> Option<AuthorId> {
+        self.expected_founder
     }
 
     /// The addresses a reconnect for this peer would dial. Stored in
@@ -463,6 +582,15 @@ impl NodeHandle {
     /// Whether the node loop is still running.
     pub fn is_alive(&self) -> bool {
         self.status.is_alive()
+    }
+
+    /// The store-and-forward courier configuration this node was started with.
+    ///
+    /// The node does not drive the courier path itself; this is the setting a
+    /// caller uses to decide whether to run a [`crate::courier::CourierBridge`]
+    /// over a simulated or real packet radio. The default is disabled.
+    pub fn courier_config(&self) -> CourierConfig {
+        self.courier
     }
 
     pub fn broadcast(&self, event: SignedEvent) {
@@ -546,6 +674,11 @@ fn build_swarm(identity_seed: [u8; 32]) -> Result<(Swarm<Behaviour>, PeerId)> {
             noise::Config::new,
             yamux::Config::default,
         )?
+        // Enable the DNS transport so a founder/user-chosen hostname in an
+        // invite can be dialled. Untrusted sources may not supply one:
+        // `address_allowed` refuses `/dns*` from peers because a name cannot be
+        // class-checked before it resolves.
+        .with_dns()?
         .with_relay_client(noise::Config::new, yamux::Config::default)?
         .with_behaviour(move |key, relay_client| {
             let mdns =
@@ -615,6 +748,35 @@ pub async fn start(
     config: NodeConfig,
     event_tx: mpsc::UnboundedSender<NodeEvent>,
 ) -> Result<NodeHandle> {
+    start_with_expected_founder(config, None, event_tx).await
+}
+
+/// Start a node with a founder pinned by the invite that admitted this store.
+///
+/// A fresh joining store passes the invite's founder here; the node refuses a
+/// `GuildCreated` authored by anyone else. Existing guilds and ordinary
+/// reconnects pass `None` through [`start`].
+pub async fn start_with_expected_founder(
+    config: NodeConfig,
+    expected_founder: Option<AuthorId>,
+    event_tx: mpsc::UnboundedSender<NodeEvent>,
+) -> Result<NodeHandle> {
+    start_with_expected_founder_and_admission(config, expected_founder, None, event_tx).await
+}
+
+/// Start a node that presents an admission proof in its first `Hello`.
+///
+/// This is the join path: `Client::join_guild` created the local store from an
+/// invite, so the node has to prove that invite before the responder serves
+/// history. A member reconnecting after its `MemberJoinedV2` was applied uses
+/// [`start_with_expected_founder`] without a proof and is admitted from the
+/// roster.
+pub async fn start_with_expected_founder_and_admission(
+    config: NodeConfig,
+    expected_founder: Option<AuthorId>,
+    admission: Option<AdmissionProof>,
+    event_tx: mpsc::UnboundedSender<NodeEvent>,
+) -> Result<NodeHandle> {
     // The author identity and the transport identity are derived from the same
     // ed25519 seed, which is what lets a peer id pin an author id.
     let author = Identity::from_seed(config.identity_seed);
@@ -625,7 +787,7 @@ pub async fn start(
         config.dial
     );
     trace_net!(
-        "[{}] guild {} online, peer {peer_id}",
+        "[{}] guild {} online, peer {peer_id}, founder pin {expected_founder:?}",
         config.guild_id.short(),
         config.guild_id
     );
@@ -638,6 +800,8 @@ pub async fn start(
         }
     }
 
+    // A configured relay is user/founder-authorised, so it may be any address
+    // class, including loopback for a same-host test relay.
     if let Some(relay) = &config.relay {
         let circuit = relay.clone().with(Protocol::P2pCircuit);
         if let Err(error) = swarm.listen_on(circuit) {
@@ -651,6 +815,9 @@ pub async fn start(
     // of its addresses. Dialing them one at a time satisfies libp2p's
     // `DisconnectedAndNotDialing` condition on the first address and silently
     // skips every other address in the invite.
+    // `config.dial` is invite-derived and user/founder-authorised, so it may be
+    // any address class, including loopback. No class policy is applied here:
+    // the entries are grouped by peer and dialled exactly as configured.
     let mut initial: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
     for address in &config.dial {
         // The address is not handed to Kademlia yet. A configured peer is only
@@ -695,12 +862,17 @@ pub async fn start(
         enable_upnp,
         enable_natpmp,
         status.clone(),
+        expected_founder,
+        admission,
+        config.low_bandwidth,
     ));
 
     Ok(NodeHandle {
         peer_id,
         command_tx,
         status,
+        expected_founder,
+        courier: config.courier,
     })
 }
 
@@ -719,15 +891,25 @@ async fn run(
     enable_upnp: bool,
     enable_natpmp: bool,
     status: NodeStatus,
+    expected_founder: Option<AuthorId>,
+    admission: Option<AdmissionProof>,
+    low_bandwidth: Option<LowBandwidthTransport>,
 ) {
     let local_peer = *swarm.local_peer_id();
     let mut state = NodeState {
         tag: guild_id.short(),
+        local_author: Some(author.author_id()),
+        expected_founder,
+        admission_proof: admission,
+        allow_local_addresses: allow_local_addresses_from_env(),
+        low_bandwidth,
+        ephemeral: EphemeralCoalescing::new(low_bandwidth.map_or(0, |profile| profile.coalesce_ms)),
         ..NodeState::default()
     };
     for (peer, addresses) in initial {
         state.wanted.insert(peer);
-        if let Some(error) = dial_peer_addrs(&mut swarm, &mut state, peer, addresses, false) {
+        state.invite_peers.insert(peer);
+        if let Some(error) = dial_peer_addrs(&mut swarm, &mut state, peer, addresses, false, true) {
             let _ = event_tx.send(NodeEvent::Error(error));
         }
     }
@@ -749,10 +931,48 @@ async fn run(
             command = command_rx.recv() => {
                 match command {
                     Some(NodeCommand::Broadcast(event)) => {
-                        forward_event(&mut swarm, &mut state, guild_id, &event, None);
+                        let key = if state.low_bandwidth.is_some() {
+                            event_coalesce_key(&event)
+                        } else {
+                            None
+                        };
+                        match key {
+                            Some((author, channel)) => {
+                                let now = now_ms();
+                                if let CoalesceAction::Send(event) =
+                                    state.ephemeral.event(author, channel).offer(now, event)
+                                {
+                                    forward_event(
+                                        &mut swarm, &mut state, &store, guild_id, &event, None,
+                                    );
+                                }
+                            }
+                            None => {
+                                forward_event(
+                                    &mut swarm, &mut state, &store, guild_id, &event, None,
+                                );
+                            }
+                        }
                     }
                     Some(NodeCommand::Control(frame)) => {
-                        forward_control(&mut swarm, &state, guild_id, &frame, None);
+                        let key = if state.low_bandwidth.is_some() {
+                            control_coalesce_key(&frame)
+                        } else {
+                            None
+                        };
+                        match key {
+                            Some((author, tag, channel)) => {
+                                let now = now_ms();
+                                if let CoalesceAction::Send(frame) =
+                                    state.ephemeral.control(author, tag, channel).offer(now, frame)
+                                {
+                                    forward_control(&mut swarm, &state, guild_id, &frame, None);
+                                }
+                            }
+                            None => {
+                                forward_control(&mut swarm, &state, guild_id, &frame, None);
+                            }
+                        }
                     }
                     Some(NodeCommand::ControlTo { target, frame }) => {
                         send_control_to(&mut swarm, target, frame);
@@ -806,6 +1026,18 @@ async fn run(
                     // on every connection.
                     let _ = swarm.behaviour_mut().kad.bootstrap();
                 }
+                // Token buckets refill over time, so a queue that was blocked
+                // by a burst gets another chance even when the peer sends
+                // nothing new.
+                drain_deferred_requests(
+                    &mut swarm,
+                    &store,
+                    &event_tx,
+                    guild_id,
+                    &listen_addrs,
+                    &mut state,
+                );
+                flush_coalesced(&mut swarm, &mut state, &store, guild_id);
                 // A Hello that proved a guild peer asks for one announcement,
                 // because the connection event that used to trigger it can no
                 // longer do so while the peer is unverified. The flag is only
@@ -1024,6 +1256,9 @@ async fn run(
                         if !proof_remains {
                             state.proven_connections.remove(&peer_id);
                         }
+                        // Admission is peer-wide: the peer already proved this
+                        // identity for this guild on some connection. It is
+                        // cleared when the last connection closes.
                         if peer_id == local_peer {
                             continue;
                         }
@@ -1067,6 +1302,8 @@ async fn run(
                         // entry still present is stale.
                         state.connections.remove(&peer_id);
                         state.proven_connections.remove(&peer_id);
+                        state.admitted_peers.remove(&peer_id);
+                        state.admission_announced.remove(&peer_id);
                         state.peer_guilds.remove(&peer_id);
                         state.synced.remove(&peer_id);
                         state.sync_retry.remove(&peer_id);
@@ -1075,6 +1312,9 @@ async fn run(
                         state.sync_heads.remove(&peer_id);
                         state.pending_sync.retain(|_, pending| pending.peer != peer_id);
                         state.hello_in_flight.retain(|_, hello_peer| *hello_peer != peer_id);
+                        state.requests.forget_peer(peer_id);
+                        end_blob_transfer(&mut state, peer_id);
+                        state.media_mismatch_logged.remove(&peer_id);
                         // Known addresses are deliberately kept: they are what
                         // the automatic redial uses.
                         if state.wanted.contains(&peer_id) {
@@ -1144,7 +1384,7 @@ async fn run(
                             // mDNS only proves the peer is on this link; it
                             // becomes a wanted guild peer once Hello agrees on
                             // the guild.
-                            let _ = dial_peer_addrs(&mut swarm, &mut state, peer, [address], false);
+                            let _ = dial_peer_addrs(&mut swarm, &mut state, peer, [address], false, false);
                         }
                     }
                     SwarmEvent::Behaviour(BehaviourEvent::Identify(
@@ -1161,6 +1401,7 @@ async fn run(
                                 &mut state,
                                 peer_id,
                                 info.listen_addrs,
+                                false,
                                 false,
                             );
                         }
@@ -1185,6 +1426,14 @@ async fn run(
                             &listen_addrs,
                             &mut state,
                             event,
+                        );
+                        drain_deferred_requests(
+                            &mut swarm,
+                            &store,
+                            &event_tx,
+                            guild_id,
+                            &listen_addrs,
+                            &mut state,
                         );
                     }
                     _ => {}
@@ -1239,6 +1488,278 @@ impl PeerConnections {
     }
 }
 
+/// A token bucket used by the process-wide and per-IP admission checks.
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+    burst: f64,
+    refill_per_sec: f64,
+}
+
+impl TokenBucket {
+    fn new(now: Instant, burst: f64, refill_per_sec: f64) -> Self {
+        Self {
+            tokens: burst,
+            last_refill: now,
+            burst,
+            refill_per_sec,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.burst);
+        self.last_refill = now;
+    }
+
+    fn has_token(&self) -> bool {
+        self.tokens >= 1.0
+    }
+
+    fn take(&mut self) {
+        self.tokens -= 1.0;
+    }
+}
+
+/// A token bucket and in-flight count for one peer's inbound `Sync`/`Deliver`
+/// requests.
+struct PeerBudget {
+    tokens: f64,
+    last_refill: Instant,
+    in_flight: u32,
+}
+
+impl PeerBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: PEER_REQUEST_BURST,
+            last_refill: now,
+            in_flight: 0,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.tokens = (self.tokens + elapsed * PEER_REQUEST_REFILL_PER_SEC).min(PEER_REQUEST_BURST);
+        self.last_refill = now;
+    }
+}
+
+/// One inbound request held while the global in-flight budget is full.
+struct DeferredRequest {
+    peer: PeerId,
+    /// Remote IP of the connection that carried the request, so a queued
+    /// request is charged to the same per-IP bucket it would have hit on
+    /// arrival.
+    remote_ip: Option<IpAddr>,
+    connection_id: ConnectionId,
+    request_id: InboundRequestId,
+    channel: ResponseChannel<WireResponse>,
+    request: WireRequest,
+    queued_at: Instant,
+}
+
+/// Per-peer, per-IP and process-wide admission and one global queue.
+///
+/// Store reads are the expensive operation a stranger can force with a guild
+/// id, so `Sync`, `Deliver`, `Blob` and `Media` pass through a token bucket per
+/// peer and a capped number of requests in flight. A per-IP and a process-wide
+/// bucket sit in front of it because peer ids are free. The queue is global and
+/// bounded: a peer that arrives while the budget is full waits there instead of
+/// forcing another store read, and a peer that cannot get a slot at all is told
+/// to retry rather than silently dropped.
+struct RequestGovernor {
+    peers: HashMap<PeerId, PeerBudget>,
+    inflight: HashMap<InboundRequestId, PeerId>,
+    deferred: VecDeque<DeferredRequest>,
+    /// Whole-process admission. A host can mint peer ids freely, so the
+    /// per-peer bucket alone cannot bound the aggregate read load.
+    global: TokenBucket,
+    /// Admission per remote IP. Several peer ids behind one address share it.
+    ips: HashMap<IpAddr, TokenBucket>,
+}
+
+impl Default for RequestGovernor {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            peers: HashMap::new(),
+            inflight: HashMap::new(),
+            deferred: VecDeque::new(),
+            global: TokenBucket::new(now, PROCESS_REQUEST_BURST, PROCESS_REQUEST_REFILL_PER_SEC),
+            ips: HashMap::new(),
+        }
+    }
+}
+
+impl RequestGovernor {
+    fn in_flight_global(&self) -> usize {
+        self.inflight.len()
+    }
+
+    /// Admit one request, charging the per-peer, per-IP and process-wide
+    /// buckets and recording the in-flight slot. Returns false when the
+    /// request must wait.
+    ///
+    /// Every bucket is checked before any of them is charged, so a refusal by
+    /// a later bucket does not silently spend a token from an earlier one.
+    fn try_begin(
+        &mut self,
+        peer: PeerId,
+        remote_ip: Option<IpAddr>,
+        request_id: InboundRequestId,
+        now: Instant,
+    ) -> bool {
+        // Request ids are unique per behaviour. A duplicate would mean the
+        // caller admitted the same request twice; the old code returned `true`
+        // without charging, which would bypass the limiter if the id source
+        // ever changed.
+        debug_assert!(!self.inflight.contains_key(&request_id));
+        if self.in_flight_global() >= MAX_INFLIGHT_GLOBAL as usize {
+            return false;
+        }
+        let budget = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| PeerBudget::new(now));
+        budget.refill(now);
+        if budget.in_flight >= MAX_INFLIGHT_PER_PEER || budget.tokens < 1.0 {
+            return false;
+        }
+        self.global.refill(now);
+        if !self.global.has_token() {
+            return false;
+        }
+        if let Some(ip) = remote_ip {
+            let bucket = self.ips.entry(ip).or_insert_with(|| {
+                TokenBucket::new(now, IP_REQUEST_BURST, IP_REQUEST_REFILL_PER_SEC)
+            });
+            bucket.refill(now);
+            if !bucket.has_token() {
+                return false;
+            }
+        }
+        budget.tokens -= 1.0;
+        budget.in_flight = budget.in_flight.saturating_add(1);
+        self.global.take();
+        if let Some(ip) = remote_ip
+            && let Some(bucket) = self.ips.get_mut(&ip)
+        {
+            bucket.take();
+        }
+        self.inflight.insert(request_id, peer);
+        true
+    }
+
+    /// Release an in-flight slot. Safe to call for a request that was never
+    /// admitted (an immediate send failure), because the map lookup is a no-op.
+    fn finish(&mut self, request_id: InboundRequestId) {
+        if let Some(peer) = self.inflight.remove(&request_id)
+            && let Some(budget) = self.peers.get_mut(&peer)
+        {
+            budget.in_flight = budget.in_flight.saturating_sub(1);
+        }
+    }
+
+    /// Queue one request, unless the queue or this peer's share of it is full.
+    /// On refusal the entry is handed back so the caller can answer it.
+    fn defer(
+        &mut self,
+        deferred: DeferredRequest,
+    ) -> std::result::Result<(), Box<DeferredRequest>> {
+        if self.deferred.len() >= MAX_DEFERRED_REQUESTS {
+            return Err(Box::new(deferred));
+        }
+        let peer_queued = self
+            .deferred
+            .iter()
+            .filter(|entry| entry.peer == deferred.peer)
+            .count();
+        if peer_queued >= MAX_DEFERRED_PER_PEER {
+            return Err(Box::new(deferred));
+        }
+        self.deferred.push_back(deferred);
+        Ok(())
+    }
+
+    /// Drop every trace of a peer that disconnected. Its queued responses can
+    /// no longer be delivered, and keeping its bucket would let a
+    /// reconnecting peer inherit stale counters.
+    fn forget_peer(&mut self, peer: PeerId) {
+        self.peers.remove(&peer);
+        self.inflight.retain(|_, queued_peer| *queued_peer != peer);
+        self.deferred.retain(|entry| entry.peer != peer);
+    }
+}
+
+/// Ephemeral sends held back by the low-bandwidth coalescer.
+///
+/// The key is what makes two sends redundant: one per author and channel for a
+/// read marker, one per author, kind and channel for typing/presence.
+#[derive(Debug, Default)]
+struct EphemeralCoalescing {
+    interval_ms: u64,
+    events: HashMap<(AuthorId, Option<ChannelId>), Coalescer<SignedEvent>>,
+    controls: HashMap<(AuthorId, u8, Option<ChannelId>), Coalescer<ControlFrame>>,
+}
+
+impl EphemeralCoalescing {
+    fn new(interval_ms: u64) -> Self {
+        Self {
+            interval_ms,
+            ..Self::default()
+        }
+    }
+
+    fn event(
+        &mut self,
+        author: AuthorId,
+        channel: Option<ChannelId>,
+    ) -> &mut Coalescer<SignedEvent> {
+        let interval = self.interval_ms;
+        self.events
+            .entry((author, channel))
+            .or_insert_with(|| Coalescer::new(interval))
+    }
+
+    fn control(
+        &mut self,
+        author: AuthorId,
+        tag: u8,
+        channel: Option<ChannelId>,
+    ) -> &mut Coalescer<ControlFrame> {
+        let interval = self.interval_ms;
+        self.controls
+            .entry((author, tag, channel))
+            .or_insert_with(|| Coalescer::new(interval))
+    }
+}
+
+/// The coalescing key for a durable event, if it is ephemeral enough to hold.
+fn event_coalesce_key(event: &SignedEvent) -> Option<(AuthorId, Option<ChannelId>)> {
+    match event.body.kind {
+        EventKind::ReadUpTo { .. } => Some((event.body.author, event.body.channel_id)),
+        _ => None,
+    }
+}
+
+/// The coalescing key for a control frame, if it is typing or presence.
+///
+/// Voice signalling, keys, roster snapshots and call state keep their own
+/// cadence and are never held: delaying them would change call correctness,
+/// not just the byte count.
+fn control_coalesce_key(frame: &ControlFrame) -> Option<(AuthorId, u8, Option<ChannelId>)> {
+    match &frame.kind {
+        ControlKind::Typing { channel_id, .. } => Some((frame.from, 1, Some(*channel_id))),
+        ControlKind::Presence { .. } => Some((frame.from, 2, None)),
+        _ => None,
+    }
+}
+
 /// Per-node transport state.
 ///
 /// Most of this is scoped to the current connection set: a disconnect drops
@@ -1254,6 +1775,16 @@ struct NodeState {
     /// guilds from one process, and without the tag the two nodes' traces are
     /// impossible to tell apart.
     tag: String,
+    /// This node's own author id. Used by the inbound `Deliver` gate to refuse
+    /// content in a channel the local identity may not view, even when a peer
+    /// sends it anyway. `None` only in a state built by a test helper.
+    local_author: Option<AuthorId>,
+    /// The low-bandwidth transport profile. `None` keeps the old behaviour:
+    /// no compression and no coalescing.
+    low_bandwidth: Option<LowBandwidthTransport>,
+    /// Pending typing/presence/read-marker sends, only used when
+    /// `low_bandwidth` is set.
+    ephemeral: EphemeralCoalescing,
     hello_in_flight: HashMap<OutboundRequestId, PeerId>,
     pending_sync: HashMap<OutboundRequestId, PendingSync>,
     sync_retry: HashMap<PeerId, SyncRetry>,
@@ -1329,6 +1860,32 @@ struct NodeState {
     /// and an unproven one at the same time, and when the proven one closes
     /// the remaining connection must not inherit its guild.
     proven_connections: HashMap<PeerId, HashSet<ConnectionId>>,
+    /// Peers a valid Hello admission proof admitted to this guild.
+    ///
+    /// Admission belongs to the peer's identity, not to the connection that
+    /// carried the Hello. Request-response may send a later request over any
+    /// established connection to the peer, and two peers that dial each other
+    /// at the same time hold one connection in each direction. Keying this by
+    /// connection refused a joiner's first `Sync` when it arrived over the
+    /// other connection, so `guild join` waited out its whole timeout.
+    admitted_peers: HashSet<PeerId>,
+    /// The proof this node presents in its outbound Hello, set only for the
+    /// join that created its store. A member reconnecting sends none and is
+    /// admitted from the roster.
+    admission_proof: Option<AdmissionProof>,
+    /// Peers this node has sent its admission proof to, by a Hello whose
+    /// response came back. A mutual dial can leave the joiner only answering
+    /// the founder's Hello instead of sending its own; the response carries no
+    /// admission proof, so the joiner introduces itself once it has heard from
+    /// the founder. A lost request is not marked, so the retry can resend it.
+    admission_announced: HashSet<PeerId>,
+    /// Peers taken from the configured dial addresses, which are the invite's
+    /// own peer addresses. Only they may receive a follow-up Hello carrying
+    /// the admission proof, so a peer that merely names this guild in a Hello
+    /// cannot make this node hand it the invite.
+    invite_peers: HashSet<PeerId>,
+    /// Whether this node has already printed the legacy-membership diagnostic.
+    legacy_membership_logged: bool,
     /// Connections that must be closed after the refusal they carry has been
     /// flushed. See `handle_request`'s Hello mismatch path and the
     /// `ResponseSent` arm.
@@ -1343,6 +1900,33 @@ struct NodeState {
     /// Ephemeral control frames are deduplicated here before they reach the
     /// daemon, which keeps its own per-session guard for membership rules.
     control_replay: ReplayGuard,
+    /// Per-peer `Sync`/`Deliver`/`Blob`/`Media` admission and the shared
+    /// deferred queue.
+    requests: RequestGovernor,
+    /// Recently served attachment bytes, keyed by hash, so a chunked `Blob`
+    /// transfer reads the store once instead of once per chunk. An entry is
+    /// dropped when no peer is still transferring it.
+    blob_cache: VecDeque<(AttachmentId, Arc<Vec<u8>>)>,
+    /// The attachment each peer is currently downloading from this node, so
+    /// its cache entry can be released when the last chunk has been served.
+    /// A new hash also re-runs the one-per-transfer attachment visibility
+    /// check.
+    blob_transfers: HashMap<PeerId, AttachmentId>,
+    /// How many whole-blob reads the store was asked for. Stays at one per
+    /// transfer while the cache holds; the trace prints both counters.
+    blob_store_reads: u64,
+    blob_cache_hits: u64,
+    /// The last time a dropped-media diagnostic was traced for a peer.
+    media_mismatch_logged: HashMap<PeerId, Instant>,
+    /// The founder a fresh store was pinned to by an invite. While set, a
+    /// `GuildCreated` from any other author is refused, so a peer that learns
+    /// the guild id cannot claim it before the real history arrives.
+    expected_founder: Option<AuthorId>,
+    /// Whether own-host dial targets are allowed from untrusted sources.
+    /// Private and link-local peers are always allowed; own-host targets are
+    /// denied unless this is set or the target was explicitly configured.
+    /// `OVVC_NET_ALLOW_LOCAL` turns it on for two daemons on one host.
+    allow_local_addresses: bool,
 }
 
 /// One in-progress blob download.
@@ -1526,6 +2110,92 @@ fn send_delivery(
     state.deliveries.insert(request_id, (peer, event, attempts));
 }
 
+/// How many forwarded deliveries this peer currently has outstanding.
+fn deliveries_in_flight(state: &NodeState, peer: PeerId) -> usize {
+    state
+        .deliveries
+        .values()
+        .filter(|(queued_peer, _, _)| *queued_peer == peer)
+        .count()
+}
+
+/// The IP address of a remote multiaddr, if it names one directly.
+///
+/// DNS addresses do not resolve here; a connection's remote address is always
+/// an IP, so this is used for the per-IP admission bucket only.
+fn remote_ip(address: &Multiaddr) -> Option<IpAddr> {
+    for protocol in address.iter() {
+        match protocol {
+            Protocol::Ip4(ip) => return Some(IpAddr::V4(ip)),
+            Protocol::Ip6(ip) => return Some(IpAddr::V6(ip)),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Return the cached bytes for `hash` and move the entry to the back (most
+/// recently used).
+fn take_cached_blob(state: &mut NodeState, hash: AttachmentId) -> Option<Arc<Vec<u8>>> {
+    let index = state
+        .blob_cache
+        .iter()
+        .position(|(cached, _)| *cached == hash)?;
+    let entry = state.blob_cache.remove(index)?;
+    let bytes = Arc::clone(&entry.1);
+    state.blob_cache.push_back(entry);
+    Some(bytes)
+}
+
+/// Cache bytes for `hash`, evicting the least recently used entry that is not
+/// part of an active transfer. If every entry is active, the oldest is evicted;
+/// that peer re-reads once instead of once per chunk.
+fn cache_blob(state: &mut NodeState, hash: AttachmentId, bytes: Arc<Vec<u8>>) {
+    if let Some(index) = state
+        .blob_cache
+        .iter()
+        .position(|(cached, _)| *cached == hash)
+    {
+        state.blob_cache.remove(index);
+    }
+    while state.blob_cache.len() >= BLOB_CACHE_ENTRIES {
+        let victim = state
+            .blob_cache
+            .iter()
+            .position(|(cached, _)| !state.blob_transfers.values().any(|active| active == cached))
+            .unwrap_or(0);
+        state.blob_cache.remove(victim);
+    }
+    state.blob_cache.push_back((hash, bytes));
+}
+
+/// Mark a peer's attachment transfer as over and release its cache entry if no
+/// other peer is still reading it.
+fn end_blob_transfer(state: &mut NodeState, peer: PeerId) {
+    let Some(hash) = state.blob_transfers.remove(&peer) else {
+        return;
+    };
+    if state.blob_transfers.values().any(|active| *active == hash) {
+        return;
+    }
+    state.blob_cache.retain(|(cached, _)| *cached != hash);
+}
+
+/// Trace a dropped media frame at most once per peer per interval.
+fn log_media_mismatch(state: &mut NodeState, peer: PeerId) {
+    let now = Instant::now();
+    if let Some(last) = state.media_mismatch_logged.get(&peer)
+        && now.saturating_duration_since(*last) < MEDIA_MISMATCH_LOG_INTERVAL
+    {
+        return;
+    }
+    state.media_mismatch_logged.insert(peer, now);
+    trace_net!(
+        "[{}] dropped media frame from {peer}: not a proven guild author",
+        state.tag
+    );
+}
+
 /// Exponential backoff shared by delivery, sync and reconnect retries.
 ///
 /// Doubles from `base` for each attempt, caps the shift so the multiply cannot
@@ -1668,6 +2338,18 @@ fn sync_in_flight(state: &NodeState, peer: &PeerId) -> bool {
         .any(|pending| pending.peer == *peer)
 }
 
+/// Whether `cursor` sorts strictly before `other`.
+///
+/// Used to accept the responder's `Events::next` only when it moves forward.
+/// A `None` event id means "before every event at this Lamport", so a Lamport
+/// comparison is enough.
+fn cursor_is_before(cursor: &SyncCursor, other: &SyncCursor) -> bool {
+    match other.event_id {
+        Some(event_id) => cursor.is_before(other.lamport, event_id),
+        None => cursor.lamport < other.lamport,
+    }
+}
+
 fn send_hello(
     swarm: &mut Swarm<Behaviour>,
     state: &mut NodeState,
@@ -1678,6 +2360,7 @@ fn send_hello(
     let request = WireRequest::Hello {
         guild_id,
         listen_addrs: hello_addrs(swarm, listen_addrs),
+        admission: state.admission_proof.clone(),
     };
     let request_id = swarm.behaviour_mut().rr.send_request(peer, request);
     state.hello_in_flight.insert(request_id, *peer);
@@ -1733,6 +2416,7 @@ fn schedule_sync_retry(state: &mut NodeState, peer: PeerId, cursor: SyncCursor, 
 fn forward_event(
     swarm: &mut Swarm<Behaviour>,
     state: &mut NodeState,
+    store: &SharedStorage,
     guild_id: GuildId,
     event: &SignedEvent,
     source: Option<PeerId>,
@@ -1743,10 +2427,80 @@ fn forward_event(
         .filter(|(peer, guild)| **guild == guild_id && Some(**peer) != source)
         .map(|(peer, _)| *peer)
         .collect();
+    // Content forwarding is channel-scoped: a peer whose author lacks
+    // `VIEW_CHANNEL` on the event's channel must not receive it, even though
+    // the peer is a guild member. Structural events (no channel) go to every
+    // peer. Visibility is resolved once per distinct author for this event.
+    let event_channel = event.body.channel_id;
+    let mut visible_authors: HashMap<AuthorId, bool> = HashMap::new();
     for peer in targets {
+        if let Some(channel_id) = event_channel {
+            let Some(author) = author_for_peer(peer) else {
+                continue;
+            };
+            let visible = *visible_authors.entry(author).or_insert_with(|| {
+                store
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .permissions_at(guild_id, author, Some(channel_id))
+                    .map(|bits| bits & Permission::VIEW_CHANNEL != 0)
+                    .unwrap_or(false)
+            });
+            if !visible {
+                continue;
+            }
+        }
+        // A peer already at its delivery cap must not be given more work. The
+        // event is not lost: the receiver's periodic resync starts from its
+        // last completed head and picks it up.
+        if deliveries_in_flight(state, peer) >= MAX_INFLIGHT_DELIVERIES_PER_PEER {
+            trace_net!(
+                "[{}] not forwarding {} to {peer}: {} deliveries in flight",
+                state.tag,
+                event.id().map(|id| id.short()).unwrap_or_default(),
+                MAX_INFLIGHT_DELIVERIES_PER_PEER
+            );
+            continue;
+        }
         // Tracked so a rejected or lost delivery is retried instead of
         // silently losing the message until the periodic sweep.
         send_delivery(swarm, state, peer, event.clone(), 0);
+    }
+}
+
+/// Send every coalesced value whose interval has passed.
+///
+/// This is the trailing edge of the coalescer: a suppressed read marker or
+/// presence update is not lost when no further action follows. The send path
+/// still runs through the ordinary forward functions, so visibility and
+/// delivery-cap rules apply unchanged.
+fn flush_coalesced(
+    swarm: &mut Swarm<Behaviour>,
+    state: &mut NodeState,
+    store: &SharedStorage,
+    guild_id: GuildId,
+) {
+    if state.low_bandwidth.is_none() {
+        return;
+    }
+    let now = now_ms();
+    let events: Vec<SignedEvent> = state
+        .ephemeral
+        .events
+        .values_mut()
+        .filter_map(|coalescer| coalescer.tick(now))
+        .collect();
+    for event in events {
+        forward_event(swarm, state, store, guild_id, &event, None);
+    }
+    let controls: Vec<ControlFrame> = state
+        .ephemeral
+        .controls
+        .values_mut()
+        .filter_map(|coalescer| coalescer.tick(now))
+        .collect();
+    for frame in controls {
+        forward_control(swarm, state, guild_id, &frame, None);
     }
 }
 
@@ -1878,6 +2632,7 @@ fn media_packet_is_for_call(channel_id: ChannelId, packet: &MediaPacket) -> bool
 /// Returns whether the event was new (`Ok(false)` for a duplicate). An event
 /// the store rejects is an error for the sender too: reporting it as an `Ack`
 /// would tell the sender the message arrived while it was thrown away.
+#[allow(clippy::too_many_arguments)]
 fn import_and_announce(
     swarm: &mut Swarm<Behaviour>,
     state: &mut NodeState,
@@ -1886,19 +2641,49 @@ fn import_and_announce(
     guild_id: GuildId,
     event: SignedEvent,
     source: Option<PeerId>,
+    forward: bool,
 ) -> std::result::Result<bool, String> {
-    match store
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .import_event(event.clone())
+    // A store that joined through an invite is pinned to that invite's
+    // founder. The first `GuildCreated` is what claims a guild id, so a
+    // different author here is a takeover attempt, not a history race.
+    if let Some(founder) = state.expected_founder
+        && matches!(&event.body.kind, EventKind::GuildCreated { .. })
+        && event.body.author != founder
     {
+        let message = "guild founder does not match the invite".to_string();
+        let _ = event_tx.send(NodeEvent::Error(format!("rejected event: {message}")));
+        return Err(message);
+    }
+    // A live delivery is not a page: it must be durable before it is
+    // acknowledged, so settle the store's open import batch in the same lock
+    // that imported the event. A sync page imports in bulk and settles once at
+    // the page boundary instead (see the `Events` response handler).
+    let outcome = {
+        let mut store = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let outcome = store.import_event(event.clone());
+        if outcome.is_ok() {
+            // Reading the clock is an ordinary store call, and the store
+            // commits an open import page before answering one.
+            let _ = store.guild_lamport(guild_id);
+        }
+        outcome
+    };
+    match outcome {
         Ok(imported) => {
             if imported {
                 // Every event kind reaches the frontend: messages render,
                 // member events update names and presence, channel events
                 // update panes.
                 let _ = event_tx.send(NodeEvent::Event(event.clone()));
-                forward_event(swarm, state, guild_id, &event, source);
+                // A page imported from a sync is not forwarded per event: the
+                // receiver's own periodic resync repairs every other peer, and
+                // one request per event per peer made a 500-event page to ten
+                // peers 4500 queued requests.
+                if forward {
+                    forward_event(swarm, state, store, guild_id, &event, source);
+                }
             }
             Ok(imported)
         }
@@ -1942,13 +2727,19 @@ fn run_maintenance(
         .collect();
     for peer in due_hellos {
         state.hello_retry.remove(&peer);
-        if !swarm.is_connected(&peer)
-            || state.peer_guilds.contains_key(&peer)
-            || hello_in_flight(state, &peer)
-        {
+        if !swarm.is_connected(&peer) || hello_in_flight(state, &peer) {
             continue;
         }
-        if hello_connection_is_safe(state, &peer) {
+        // A peer that proved this guild over a Hello already knows the guild
+        // id and our listen addresses, so introducing ourselves over any
+        // remaining connection leaks nothing. This is what lets a joiner
+        // deliver its admission proof after a mutual dial closed the
+        // connection the proof was first sent on.
+        let proof_pending = proof_needs_announcing(state, &peer, guild_id);
+        if state.peer_guilds.contains_key(&peer) && !proof_pending {
+            continue;
+        }
+        if proof_pending || hello_connection_is_safe(state, &peer) {
             send_hello(swarm, state, guild_id, listen_addrs, &peer);
         } else {
             // Both directions are connected, or only an inbound connection
@@ -1974,7 +2765,17 @@ fn run_maintenance(
     for retry in due_deliveries {
         if state.peer_guilds.get(&retry.peer) == Some(&guild_id) && swarm.is_connected(&retry.peer)
         {
-            send_delivery(swarm, state, retry.peer, retry.event, retry.attempts);
+            if deliveries_in_flight(state, retry.peer) >= MAX_INFLIGHT_DELIVERIES_PER_PEER {
+                // The peer is saturated. Keep the retry for the next tick
+                // instead of piling another request onto it; the queue cap
+                // still bounds this.
+                state.delivery_retries.push_back(PendingDelivery {
+                    at: now + DELIVERY_RETRY_BASE,
+                    ..retry
+                });
+            } else {
+                send_delivery(swarm, state, retry.peer, retry.event, retry.attempts);
+            }
         } else if state.wanted.contains(&retry.peer) {
             // The peer is temporarily away. Hold the retry until it is back
             // rather than dropping a message it has never seen.
@@ -2041,7 +2842,7 @@ fn run_maintenance(
         let Some(addresses) = state.known_addrs.get(&peer).cloned() else {
             continue;
         };
-        let _ = dial_peer_addrs(swarm, state, peer, addresses, false);
+        let _ = dial_peer_addrs(swarm, state, peer, addresses, false, false);
     }
 
     // Redial wanted guild peers that went away. Backoff doubles up to a
@@ -2066,7 +2867,7 @@ fn run_maintenance(
         if addresses.is_empty() {
             continue;
         }
-        let _ = dial_peer_addrs(swarm, state, peer, addresses, false);
+        let _ = dial_peer_addrs(swarm, state, peer, addresses, false, false);
     }
 }
 
@@ -2120,33 +2921,70 @@ fn handle_request_response(
             message,
         } => match message {
             request_response::Message::Request {
-                request, channel, ..
+                request_id,
+                request,
+                channel,
             } => {
-                let (response, close) = handle_request(
+                // `Blob` and `Media` are store/CPU work a peer can force as
+                // easily as a `Sync`, so they share the admission budget.
+                let limited = matches!(
+                    &request,
+                    WireRequest::Sync { .. }
+                        | WireRequest::ChannelSync { .. }
+                        | WireRequest::Deliver { .. }
+                        | WireRequest::Blob { .. }
+                        | WireRequest::Media { .. }
+                );
+                if limited {
+                    let now = Instant::now();
+                    let ip = state
+                        .connection_addrs
+                        .get(&connection_id)
+                        .and_then(remote_ip);
+                    if !state.requests.try_begin(peer, ip, request_id, now) {
+                        let deferred = DeferredRequest {
+                            peer,
+                            remote_ip: ip,
+                            connection_id,
+                            request_id,
+                            channel,
+                            request,
+                            queued_at: now,
+                        };
+                        match state.requests.defer(deferred) {
+                            Ok(()) => {}
+                            Err(deferred) => {
+                                let deferred = *deferred;
+                                // A full queue is expected under load, not a
+                                // user-actionable fault; keep it in the trace
+                                // instead of fanning an error to every
+                                // frontend.
+                                trace_net!("[{}] refusing {peer}: request queue full", state.tag);
+                                let _ = swarm.behaviour_mut().rr.send_response(
+                                    deferred.channel,
+                                    WireResponse::Error {
+                                        message: "request queue full".to_string(),
+                                    },
+                                );
+                            }
+                        }
+                        return;
+                    }
+                }
+                serve_request(
                     swarm,
                     store,
                     event_tx,
                     guild_id,
                     listen_addrs,
                     state,
-                    &peer,
+                    peer,
                     connection_id,
+                    request_id,
+                    channel,
                     request,
+                    limited,
                 );
-                let sent = swarm
-                    .behaviour_mut()
-                    .rr
-                    .send_response(channel, response)
-                    .is_ok();
-                if close && sent {
-                    // Close only the connection that was refused, and only
-                    // once the refusal has actually been flushed. Calling
-                    // `close_connection` here tears the connection down before
-                    // the queued response leaves, so the dialer sees a dropped
-                    // connection instead of "guild mismatch" and retries the
-                    // same address forever. `ResponseSent` marks the flush.
-                    state.pending_close.insert(connection_id);
-                }
             }
             request_response::Message::Response {
                 request_id,
@@ -2224,6 +3062,14 @@ fn handle_request_response(
                     // peer id, so a peer-level disconnect would also tear
                     // down the connection that serves this guild on another
                     // port.
+                    if state.wanted.contains(&peer) && !state.peer_guilds.contains_key(&peer) {
+                        // Only say this for a peer this node was asked to
+                        // reach: routine mDNS neighbours that do not speak
+                        // ovvc at all are not the user's problem.
+                        let _ = event_tx.send(NodeEvent::Error(format!(
+                            "peer {peer} does not speak {PROTOCOL}; older ovvc daemons speak {PROTOCOL_LEGACY}, so upgrade both ends instead of mixing versions"
+                        )));
+                    }
                     state.hello_retry.remove(&peer);
                     state.hello_attempts.remove(&peer);
                     let _ = swarm.close_connection(connection_id);
@@ -2257,7 +3103,13 @@ fn handle_request_response(
                 schedule_delivery_retry(state, peer, event, attempts);
             }
         }
-        request_response::Event::InboundFailure { peer, error, .. } => {
+        request_response::Event::InboundFailure {
+            peer,
+            request_id,
+            error,
+            ..
+        } => {
+            state.requests.finish(request_id);
             // A peer hanging up mid-request, or one that does not speak the
             // protocol, is normal churn in a swarm; neither is actionable.
             if !matches!(
@@ -2270,7 +3122,12 @@ fn handle_request_response(
                 )));
             }
         }
-        request_response::Event::ResponseSent { connection_id, .. } => {
+        request_response::Event::ResponseSent {
+            request_id,
+            connection_id,
+            ..
+        } => {
+            state.requests.finish(request_id);
             // The refusal is on the wire now, so the connection can go. Left
             // open, a peer that never closes would hold it until the 120 s idle
             // timeout; closed earlier, the refusal is lost and the peer retries.
@@ -2278,6 +3135,498 @@ fn handle_request_response(
                 let _ = swarm.close_connection(connection_id);
             }
         }
+    }
+}
+
+/// Serve queued `Sync`/`Deliver`/`Blob`/`Media` requests once the budget
+/// allows.
+///
+/// The queue is ordered globally, but a peer that is at its own in-flight cap
+/// (or out of tokens) is skipped and the next peer's request is served. The old
+/// strict-FIFO drain broke at the first blocked entry, so an attacker could hold
+/// the front of the queue and have its own entries re-admitted first.
+#[allow(clippy::too_many_arguments)]
+fn drain_deferred_requests(
+    swarm: &mut Swarm<Behaviour>,
+    store: &SharedStorage,
+    event_tx: &mpsc::UnboundedSender<NodeEvent>,
+    guild_id: GuildId,
+    listen_addrs: &HashSet<Multiaddr>,
+    state: &mut NodeState,
+) {
+    let now = Instant::now();
+    let mut index = 0;
+    while index < state.requests.deferred.len() {
+        let stale = {
+            let entry = &state.requests.deferred[index];
+            !entry.channel.is_open()
+                || now.saturating_duration_since(entry.queued_at) > DEFERRED_REQUEST_MAX_AGE
+        };
+        if stale {
+            state.requests.deferred.remove(index);
+            continue;
+        }
+        let (peer, request_id, ip) = {
+            let entry = &state.requests.deferred[index];
+            (entry.peer, entry.request_id, entry.remote_ip)
+        };
+        if !state.requests.try_begin(peer, ip, request_id, now) {
+            // This peer cannot be served right now. Leave its entry queued
+            // and try the next one, so one saturated peer cannot starve the
+            // rest of the guild.
+            index += 1;
+            continue;
+        }
+        let Some(deferred) = state.requests.deferred.remove(index) else {
+            state.requests.finish(request_id);
+            continue;
+        };
+        // Removing shifts the next entry into this slot, so do not advance.
+        serve_request(
+            swarm,
+            store,
+            event_tx,
+            guild_id,
+            listen_addrs,
+            state,
+            deferred.peer,
+            deferred.connection_id,
+            deferred.request_id,
+            deferred.channel,
+            deferred.request,
+            true,
+        );
+    }
+}
+
+/// Handle one admitted inbound request and send its response.
+///
+/// Both the immediate path and the deferred drain call this, so the slot
+/// release happens exactly once. The slot is freed as soon as the store work is
+/// done: waiting for `ResponseSent` let a peer that never reads its response
+/// hold the global cap indefinitely.
+#[allow(clippy::too_many_arguments)]
+fn serve_request(
+    swarm: &mut Swarm<Behaviour>,
+    store: &SharedStorage,
+    event_tx: &mpsc::UnboundedSender<NodeEvent>,
+    guild_id: GuildId,
+    listen_addrs: &HashSet<Multiaddr>,
+    state: &mut NodeState,
+    peer: PeerId,
+    connection_id: ConnectionId,
+    request_id: InboundRequestId,
+    channel: ResponseChannel<WireResponse>,
+    request: WireRequest,
+    limited: bool,
+) {
+    let (response, close) = handle_request(
+        swarm,
+        store,
+        event_tx,
+        guild_id,
+        listen_addrs,
+        state,
+        &peer,
+        connection_id,
+        request,
+    );
+    // The store read/import is complete; the slot no longer needs to guard it.
+    // Release it before the response is queued, because waiting for a peer to
+    // read it (`ResponseSent`) let non-reading peers hold the global cap.
+    // `ResponseSent` and `InboundFailure` still call `finish`, which is an
+    // idempotent no-op now.
+    state.requests.finish(request_id);
+    if limited {
+        trace_net!(
+            "[{}] served {peer}: released in-flight slot (global {}/{})",
+            state.tag,
+            state.requests.in_flight_global(),
+            MAX_INFLIGHT_GLOBAL
+        );
+    }
+    let response = wrap_response(response, state.low_bandwidth);
+    let sent = swarm
+        .behaviour_mut()
+        .rr
+        .send_response(channel, response)
+        .is_ok();
+    if close && sent {
+        // Close only the connection that was refused, and only once the
+        // refusal has actually been flushed. Calling `close_connection` here
+        // tears the connection down before the queued response leaves, so the
+        // dialer sees a dropped connection instead of "guild mismatch" and
+        // retries the same address forever. `ResponseSent` marks the flush.
+        state.pending_close.insert(connection_id);
+    }
+}
+
+/// Check the admission proof a peer presented in Hello.
+///
+/// The proof is bound to the transport key (through the author its peer id
+/// pins), to this guild, to the invitee when the code names one, and to the
+/// local clock for expiry. The extra check the structural proof cannot make is
+/// that the invite names *this* guild's founder: any keypair can sign a code
+/// for an arbitrary guild id, so without it a stranger could mint themselves an
+/// admission and present it here.
+fn verify_hello_admission(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    peer: PeerId,
+    proof: &AdmissionProof,
+) -> std::result::Result<AuthorId, String> {
+    let Some(author) = author_for_peer(peer) else {
+        return Err(format!(
+            "admission proof rejected: peer {peer} does not pin a recoverable author"
+        ));
+    };
+    proof
+        .verify_for(guild_id, author, now_unix())
+        .map_err(|error| format!("admission proof rejected: {error}"))?;
+    let guild = {
+        let store = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store
+            .get_guild(guild_id)
+            .map_err(|error| format!("admission proof rejected: {error}"))?
+    };
+    if let Some(guild) = guild
+        && proof.invite.body.founder != guild.founder
+    {
+        return Err(format!(
+            "admission proof rejected: invite names founder {} for commune {guild_id}, which belongs to {}",
+            proof.invite.body.founder, guild.founder
+        ));
+    }
+    Ok(author)
+}
+
+/// Refuse a request from a peer that has not been admitted to this guild.
+///
+/// Returns `None` when the peer's author is a current roster member or the
+/// peer presented a valid Hello admission proof, and `Some(stable message)`
+/// when it did not. A guild with no roster marker is legacy: it is allowed
+/// through after printing the one-time diagnostic, because refusing would lock
+/// out an upgraded guild before the founder adopts a roster.
+fn membership_gate(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    state: &mut NodeState,
+    peer: &PeerId,
+) -> Option<String> {
+    let Some(author) = author_for_peer(*peer) else {
+        let message = format!(
+            "membership required: cannot derive an author from peer {peer} for commune {guild_id}"
+        );
+        trace_net!("[{}] {peer} refused: {message}", state.tag);
+        return Some(message);
+    };
+    let (established, member) = {
+        let store = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match store.roster_established(guild_id) {
+            Err(error) => {
+                let message = format!(
+                    "membership required: cannot read the roster of commune {guild_id}: {error}"
+                );
+                trace_net!("[{}] {peer} refused: {message}", state.tag);
+                return Some(message);
+            }
+            Ok(false) => (false, false),
+            Ok(true) => match store.list_members(guild_id) {
+                Ok(members) => (true, members.iter().any(|member| member.author == author)),
+                Err(error) => {
+                    let message = format!(
+                        "membership required: cannot read the roster of commune {guild_id}: {error}"
+                    );
+                    trace_net!("[{}] {peer} refused: {message}", state.tag);
+                    return Some(message);
+                }
+            },
+        }
+    };
+    if !established {
+        if !state.legacy_membership_logged {
+            state.legacy_membership_logged = true;
+            eprintln!(
+                "ovvc-net: [{}] legacy membership mode: commune {guild_id} has no RosterAdopted marker and no MemberJoinedV2. Requests are NOT authenticated against a roster. Run `ovvc guild adopt-roster {guild_id}` as the founder to freeze the current roster and enforce admission.",
+                state.tag
+            );
+        }
+        return None;
+    }
+    if peer_is_admitted(state, peer, member) {
+        return None;
+    }
+    let message =
+        format!("membership required: author {author} is not on the roster of commune {guild_id}");
+    trace_net!("[{}] {peer} ({author}) refused: {message}", state.tag);
+    Some(message)
+}
+
+/// Whether a request from `peer` may proceed in this guild.
+///
+/// A peer is admitted either because its author is on the roster, or because
+/// it presented a valid Hello admission proof. The proof is identity-bound, so
+/// it admits the peer on every connection, not only the one that carried the
+/// Hello: libp2p request-response may route the next request over any
+/// established connection, and two peers that dial each other at the same time
+/// hold one connection in each direction.
+fn peer_is_admitted(state: &NodeState, peer: &PeerId, roster_member: bool) -> bool {
+    roster_member || state.admitted_peers.contains(peer)
+}
+
+/// Whether this node must still send its admission proof to `peer`.
+///
+/// A join presents the proof in its own `Hello`. A mutual dial can leave the
+/// joiner only answering the founder's `Hello`, whose response has no proof
+/// field, and a `Hello` written to a connection the other side closed is never
+/// seen. So the proof stays pending until a `Hello` response from that peer
+/// comes back. Only the invite's own peers may receive it: a peer that merely
+/// names this guild in a `Hello` must not make this node hand it the invite.
+fn proof_needs_announcing(state: &NodeState, peer: &PeerId, guild_id: GuildId) -> bool {
+    state.admission_proof.is_some()
+        && state.invite_peers.contains(peer)
+        && !state.admission_announced.contains(peer)
+        && state.peer_guilds.get(peer) == Some(&guild_id)
+}
+
+/// Refuse a voice frame whose author lacks `required` on `channel`.
+///
+/// This is the role half of the `Control` and `Media` gates (§5.3). The
+/// membership half runs first, in `membership_gate`, so a non-member is always
+/// refused with the membership error and never learns whether a role exists.
+/// The check is made at the head: a control frame has no log position.
+fn role_gate(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    author: AuthorId,
+    channel_id: ChannelId,
+    required: u64,
+    class: &'static str,
+) -> Option<String> {
+    let bits = {
+        let store = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match store.permissions_at(guild_id, author, Some(channel_id)) {
+            Ok(bits) => bits,
+            Err(error) => {
+                return Some(format!(
+                    "{}: the role state could not be read: {error}",
+                    PermissionDenied::new(class, guild_id, Some(channel_id))
+                ));
+            }
+        }
+    };
+    if bits & required != 0 {
+        return None;
+    }
+    Some(PermissionDenied::new(class, guild_id, Some(channel_id)).to_string())
+}
+
+/// The `VIEW_CHANNEL` half of the channel-scoped gates (§5.3, Q1b).
+///
+/// Membership runs first in the caller, so a non-member is refused with the
+/// membership error before this reveals whether a channel exists. The class is
+/// always [`denied::VIEW_CHANNEL`], so the stable refusal text is
+/// `permission denied: view channel (commune …, channel …)`.
+fn channel_view_gate(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    author: AuthorId,
+    channel_id: ChannelId,
+) -> Option<String> {
+    role_gate(
+        store,
+        guild_id,
+        author,
+        channel_id,
+        Permission::VIEW_CHANNEL,
+        denied::VIEW_CHANNEL,
+    )
+}
+
+/// Refuse a delivered content event whose author may not view its channel.
+///
+/// Structural events carry no channel and are not gated here. The event author,
+/// not the forwarding peer, is the subject: a peer may relay another member's
+/// event, and the author is the one who must hold `VIEW_CHANNEL`.
+fn deliver_channel_gate(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    event: &SignedEvent,
+) -> Option<String> {
+    let channel_id = event.body.channel_id?;
+    channel_view_gate(store, guild_id, event.body.author, channel_id)
+}
+
+/// Refuse to import content into a channel the *local* identity may not view.
+///
+/// An honest forwarding peer already filters recipients, but a malicious or
+/// buggy peer could still send a hidden channel's event. This keeps the local
+/// store from accepting it. Structural events are unaffected.
+fn receiver_channel_gate(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    local_author: AuthorId,
+    event: &SignedEvent,
+) -> Option<String> {
+    let channel_id = event.body.channel_id?;
+    channel_view_gate(store, guild_id, local_author, channel_id)
+}
+
+/// Refuse a channel cursor minted for another channel.
+///
+/// The wire cursor is `(lamport, event_id)` with no channel. If the id is a
+/// known event, its envelope names the channel, so a cursor from `#general`
+/// cannot be replayed against `#secret`. An unknown id is allowed: the event
+/// may simply not have reached this node yet, and refusing would break a peer
+/// that is legitimately ahead. The channel range itself still returns only the
+/// requested channel's events.
+fn channel_cursor_gate(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    cursor: SyncCursor,
+) -> Option<String> {
+    let event_id = cursor.event_id?;
+    let event = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_event(guild_id, event_id);
+    match event {
+        Ok(Some(event)) if event.body.channel_id != Some(channel_id) => Some(format!(
+            "sync cursor does not belong to channel {channel_id}"
+        )),
+        Ok(_) => None,
+        Err(error) => Some(format!("sync cursor could not be checked: {error}")),
+    }
+}
+
+/// The guild structure a `Sync` must always carry, whatever the requester may
+/// view: channels, members, roles and the guild's own metadata.
+///
+/// Content kinds (messages, edits, deletes, reactions, read markers, purges)
+/// are deliberately absent. They travel through the channel-scoped path, or
+/// through the visibility-filtered part of the guild page.
+fn is_guild_skeleton(kind: &EventKind) -> bool {
+    if let EventKind::Unknown { tag, .. } = kind
+        && *tag == ROSTER_ADOPTED_KIND_TAG
+    {
+        return true;
+    }
+    matches!(
+        kind,
+        EventKind::GuildCreated { .. }
+            | EventKind::ChannelCreated { .. }
+            | EventKind::ChannelCreatedV2 { .. }
+            | EventKind::ChannelCreatedV3 { .. }
+            | EventKind::ChannelRenamed { .. }
+            | EventKind::ChannelMoved { .. }
+            | EventKind::CategoryCreated { .. }
+            | EventKind::MemberJoined { .. }
+            | EventKind::MemberJoinedV2 { .. }
+            | EventKind::MemberLeft
+            | EventKind::MemberRenamed { .. }
+            | EventKind::MemberProfileUpdated { .. }
+            | EventKind::MemberProfileUpdatedV2 { .. }
+            | EventKind::MemberKicked { .. }
+            | EventKind::MemberBanned { .. }
+            | EventKind::MemberTimedOut { .. }
+            | EventKind::RoleCreated { .. }
+            | EventKind::RoleUpdated { .. }
+            | EventKind::RoleDeleted { .. }
+            | EventKind::RoleAssigned { .. }
+            | EventKind::RoleRevoked { .. }
+            | EventKind::ChannelOverrideSet { .. }
+            | EventKind::ChannelOverrideCleared { .. }
+            | EventKind::DirectMessageOpened { .. }
+            | EventKind::OwnershipTransferred { .. }
+    )
+}
+
+/// Build a bounded guild sync page for `requester`.
+///
+/// The page always carries the guild skeleton. A content event is included
+/// only when the requester holds `VIEW_CHANNEL` on its channel. The scan is
+/// bounded by [`SYNC_SCAN_PAGES`], and `next` names the cursor after the last
+/// event examined (returned or skipped), so a page full of hidden content still
+/// advances the caller instead of looping on an empty result.
+fn guild_sync_page(
+    store: &SharedStorage,
+    guild_id: GuildId,
+    requester: AuthorId,
+    cursor: SyncCursor,
+    limit: usize,
+) -> Result<(Vec<SignedEvent>, bool, Option<SyncCursor>)> {
+    let storage = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut from = cursor;
+    let mut next: Option<SyncCursor> = None;
+    let mut events = Vec::new();
+    let mut bytes = 0usize;
+    let mut more = false;
+    let mut visible_channels: HashMap<ChannelId, bool> = HashMap::new();
+
+    for _ in 0..SYNC_SCAN_PAGES {
+        let page = storage.events_after(guild_id, from, SYNC_BATCH as usize, SYNC_MAX_BYTES)?;
+        if page.events.is_empty() {
+            more = false;
+            break;
+        }
+        for event in &page.events {
+            let visible = is_guild_skeleton(&event.body.kind)
+                || match event.body.channel_id {
+                    None => true,
+                    Some(channel_id) => *visible_channels.entry(channel_id).or_insert_with(|| {
+                        storage
+                            .permissions_at(guild_id, requester, Some(channel_id))
+                            .map(|bits| bits & Permission::VIEW_CHANNEL != 0)
+                            .unwrap_or(false)
+                    }),
+                };
+            if visible {
+                let size = event.to_bytes().map(|encoded| encoded.len()).unwrap_or(0);
+                if events.len() >= limit || (!events.is_empty() && bytes + size > SYNC_MAX_BYTES) {
+                    more = true;
+                    return Ok((events, more, next));
+                }
+                events.push(event.clone());
+                bytes += size;
+            }
+            next = Some(SyncCursor::after(event)?);
+        }
+        if !page.more {
+            more = false;
+            break;
+        }
+        from = next.expect("a non-empty page advances the scan");
+        more = true;
+    }
+    Ok((events, more, next))
+}
+
+/// The permission a control frame needs, if this build gates it.
+///
+/// `VOICE_CONNECT` covers joining a call; `VOICE_SPEAK` covers the microphone
+/// state (mute, deafen, push-to-talk, speaking). RTC signalling and key
+/// exchange frames are not gated here: they only route inside a call whose
+/// membership already implies a successful join.
+fn control_permission(kind: &ControlKind) -> Option<(ChannelId, u64, &'static str)> {
+    match kind {
+        ControlKind::VoiceJoin { channel_id, .. } => Some((
+            *channel_id,
+            Permission::VOICE_CONNECT,
+            denied::VOICE_CONNECT,
+        )),
+        ControlKind::VoiceState { channel_id, .. } => {
+            Some((*channel_id, Permission::VOICE_SPEAK, denied::VOICE_SPEAK))
+        }
+        _ => None,
     }
 }
 
@@ -2297,6 +3646,7 @@ fn handle_request(
         WireRequest::Hello {
             guild_id: peer_guild,
             listen_addrs: peer_addrs,
+            admission,
         } => {
             if peer_guild != guild_id {
                 // Do not answer a guild probe with our own guild id. Two
@@ -2311,6 +3661,20 @@ fn handle_request(
                 );
                 mark_wrong_guild(state, *peer, parse_addrs(&peer_addrs));
                 return (WireResponse::GuildMismatch, true);
+            }
+            if let Some(proof) = &admission {
+                match verify_hello_admission(store, guild_id, *peer, proof) {
+                    Ok(_author) => {
+                        state.admitted_peers.insert(*peer);
+                    }
+                    Err(message) => {
+                        // A bad proof is not a guild mismatch: the address may
+                        // still serve this guild, and the caller has to fix the
+                        // invite rather than dial elsewhere.
+                        trace_net!("[{}] hello from {peer} refused: {message}", state.tag);
+                        return (WireResponse::Error { message }, false);
+                    }
+                }
             }
             trace_net!(
                 "[{}] hello from {peer} accepted for guild {guild_id}",
@@ -2348,6 +3712,22 @@ fn handle_request(
                 let _ = swarm.behaviour_mut().kad.bootstrap();
             }
             state.announce_pending = true;
+            // A joiner that lost the mutual-dial tie-break only answers the
+            // founder's Hello. The response has no admission proof, so the
+            // founder would see this peer as an unadmitted stranger and refuse
+            // its `Sync` until the join timed out. Introduce ourselves over
+            // the connection the founder dialled; it already named this guild,
+            // so this leaks nothing new.
+            if proof_needs_announcing(state, peer, guild_id) {
+                if !hello_in_flight(state, peer) {
+                    send_hello(swarm, state, guild_id, listen_addrs, peer);
+                } else {
+                    // A Hello is already on the wire. Wait for its response;
+                    // if the connection that carried it closes instead, the
+                    // retry below resends over whatever remains.
+                    schedule_hello_retry(state, *peer, Instant::now());
+                }
+            }
             if !sync_in_flight(state, peer) {
                 start_sync(swarm, state, guild_id, peer, SyncCursor::start(), 0);
             }
@@ -2367,19 +3747,86 @@ fn handle_request(
             if requested_guild != guild_id {
                 return (WireResponse::GuildMismatch, false);
             }
+            if let Some(message) = membership_gate(store, guild_id, state, peer) {
+                return (WireResponse::Error { message }, false);
+            }
+            let Some(author) = author_for_peer(*peer) else {
+                return (
+                    WireResponse::Error {
+                        message: format!(
+                            "membership required: cannot derive an author from peer {peer} for commune {guild_id}"
+                        ),
+                    },
+                    false,
+                );
+            };
+            // The guild page always carries channels, members and roles. A
+            // content event is included only when the requester holds
+            // `VIEW_CHANNEL` on its channel, so guild-wide sync cannot be used
+            // to read a hidden channel's history. `ChannelSync` is the explicit
+            // channel-scoped form of the same gate.
             let limit = (limit.max(1) as usize).min(SYNC_BATCH as usize);
-            match store
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .events_after(guild_id, cursor, limit, SYNC_MAX_BYTES)
-            {
-                Ok(page) => (
-                    WireResponse::Events {
-                        events: page.events,
-                        more: page.more,
+            match guild_sync_page(store, guild_id, author, cursor, limit) {
+                Ok((events, more, next)) => (WireResponse::Events { events, more, next }, false),
+                Err(error) => (
+                    WireResponse::Error {
+                        message: error.to_string(),
                     },
                     false,
                 ),
+            }
+        }
+        WireRequest::ChannelSync {
+            guild_id: requested_guild,
+            channel_id,
+            cursor,
+            limit,
+        } => {
+            if requested_guild != guild_id {
+                return (WireResponse::GuildMismatch, false);
+            }
+            if let Some(message) = membership_gate(store, guild_id, state, peer) {
+                return (WireResponse::Error { message }, false);
+            }
+            let Some(author) = author_for_peer(*peer) else {
+                return (
+                    WireResponse::Error {
+                        message: format!(
+                            "membership required: cannot derive an author from peer {peer} for commune {guild_id}"
+                        ),
+                    },
+                    false,
+                );
+            };
+            if let Some(message) = channel_view_gate(store, guild_id, author, channel_id) {
+                return (WireResponse::Error { message }, false);
+            }
+            if let Some(message) = channel_cursor_gate(store, guild_id, channel_id, cursor) {
+                return (WireResponse::Error { message }, false);
+            }
+            let limit = (limit.max(1) as usize).min(SYNC_BATCH as usize);
+            let page = store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .channel_events_after(guild_id, channel_id, cursor, limit, SYNC_MAX_BYTES);
+            match page {
+                Ok(page) => {
+                    let next = page
+                        .events
+                        .last()
+                        .map(SyncCursor::after)
+                        .transpose()
+                        .ok()
+                        .flatten();
+                    (
+                        WireResponse::Events {
+                            events: page.events,
+                            more: page.more,
+                            next,
+                        },
+                        false,
+                    )
+                }
                 Err(error) => (
                     WireResponse::Error {
                         message: error.to_string(),
@@ -2391,6 +3838,9 @@ fn handle_request(
         WireRequest::Control { frame } => {
             if frame.guild_id != guild_id {
                 return (WireResponse::GuildMismatch, false);
+            }
+            if let Some(message) = membership_gate(store, guild_id, state, peer) {
+                return (WireResponse::Error { message }, false);
             }
             let now = now_ms();
             if let Err(error) = frame.verify().and_then(|()| frame.check_freshness(now)) {
@@ -2409,6 +3859,14 @@ fn handle_request(
                     false,
                 );
             }
+            // The role half runs after membership (§5.3) and after the frame's
+            // signature, so the author named below is authenticated.
+            if let Some((channel_id, required, class)) = control_permission(&frame.kind)
+                && let Some(message) =
+                    role_gate(store, guild_id, frame.from, channel_id, required, class)
+            {
+                return (WireResponse::Error { message }, false);
+            }
             forward_control(swarm, state, guild_id, &frame, Some(*peer));
             let _ = event_tx.send(NodeEvent::Control(frame));
             (WireResponse::Ack, false)
@@ -2424,48 +3882,152 @@ fn handle_request(
                     false,
                 );
             }
-            match store
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get_blob(hash)
-            {
-                Ok(Some(bytes)) => {
-                    let total = bytes.len() as u64;
-                    if offset > total {
+            if let Some(message) = membership_gate(store, guild_id, state, peer) {
+                return (WireResponse::Error { message }, false);
+            }
+            // Attachments are content-addressed and carry no channel on the
+            // wire, so the scope is derived: serve a blob only when a message
+            // the peer may view (or a guild-level profile) references it. The
+            // lookup is conservative and scans the guild log, so it runs once
+            // per transfer rather than once per chunk. A blob reachable only
+            // from a hidden channel is refused; one also referenced from a
+            // visible channel stays fetchable.
+            if state.blob_transfers.get(peer) != Some(&hash) {
+                end_blob_transfer(state, *peer);
+                let Some(author) = author_for_peer(*peer) else {
+                    return (
+                        WireResponse::Error {
+                            message: format!(
+                                "membership required: cannot derive an author from peer {peer} for commune {guild_id}"
+                            ),
+                        },
+                        false,
+                    );
+                };
+                let visible = store
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .attachment_visible_to(guild_id, author, hash);
+                match visible {
+                    Ok(true) => {}
+                    Ok(false) => {
                         return (
                             WireResponse::Error {
-                                message: format!("blob offset {offset} past {total}"),
+                                message: BLOB_NOT_VISIBLE.to_string(),
                             },
                             false,
                         );
                     }
-                    let start = offset as usize;
-                    let end = start.saturating_add(BLOB_CHUNK_BYTES).min(bytes.len());
-                    (
-                        WireResponse::Blob {
-                            hash,
-                            offset,
-                            total,
-                            data: bytes[start..end].to_vec(),
-                        },
-                        false,
-                    )
+                    Err(error) => {
+                        return (
+                            WireResponse::Error {
+                                message: format!(
+                                    "attachment visibility could not be checked: {error}"
+                                ),
+                            },
+                            false,
+                        );
+                    }
                 }
-                Ok(None) => (
-                    WireResponse::Error {
-                        message: "blob not found".to_string(),
-                    },
-                    false,
-                ),
-                Err(error) => (
-                    WireResponse::Error {
-                        message: error.to_string(),
-                    },
-                    false,
-                ),
+                state.blob_transfers.insert(*peer, hash);
             }
+            // A peer that moved to a different attachment has finished its
+            // previous transfer; release that cache entry if nobody else is
+            // reading it.
+            let (bytes, hit) = match take_cached_blob(state, hash) {
+                Some(bytes) => {
+                    state.blob_cache_hits = state.blob_cache_hits.saturating_add(1);
+                    (bytes, true)
+                }
+                None => {
+                    let stored = match store
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get_blob(hash)
+                    {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => {
+                            end_blob_transfer(state, *peer);
+                            return (
+                                WireResponse::Error {
+                                    message: "blob not found".to_string(),
+                                },
+                                false,
+                            );
+                        }
+                        Err(error) => {
+                            end_blob_transfer(state, *peer);
+                            return (
+                                WireResponse::Error {
+                                    message: error.to_string(),
+                                },
+                                false,
+                            );
+                        }
+                    };
+                    let bytes = Arc::new(stored);
+                    state.blob_store_reads = state.blob_store_reads.saturating_add(1);
+                    cache_blob(state, hash, Arc::clone(&bytes));
+                    (bytes, false)
+                }
+            };
+            let total = bytes.len() as u64;
+            if offset > total {
+                end_blob_transfer(state, *peer);
+                return (
+                    WireResponse::Error {
+                        message: format!("blob offset {offset} past {total}"),
+                    },
+                    false,
+                );
+            }
+            let start = offset as usize;
+            let end = start.saturating_add(BLOB_CHUNK_BYTES).min(bytes.len());
+            let last = end as u64 >= total;
+            let data = bytes[start..end].to_vec();
+            trace_net!(
+                "[{}] blob {hash} for {peer} offset {offset}: {} bytes, {}, store reads {}, cache hits {}, in-flight {}/{}",
+                state.tag,
+                data.len(),
+                if hit { "cache hit" } else { "cache miss" },
+                state.blob_store_reads,
+                state.blob_cache_hits,
+                state.requests.in_flight_global(),
+                MAX_INFLIGHT_GLOBAL
+            );
+            if last {
+                end_blob_transfer(state, *peer);
+            }
+            (
+                WireResponse::Blob {
+                    hash,
+                    offset,
+                    total,
+                    data,
+                },
+                false,
+            )
         }
         WireRequest::Media { channel_id, packet } => {
+            // Media is only accepted from a peer that proved this guild, and
+            // only when the packet's claimed author is the key that peer id
+            // pins. Any other connection could otherwise inject frames and,
+            // through the old error path, fan a diagnostic into every
+            // frontend and the log.
+            if state.peer_guilds.get(peer) != Some(&guild_id)
+                || peer_id_for_author(packet.author) != Some(*peer)
+            {
+                log_media_mismatch(state, *peer);
+                return (
+                    WireResponse::Error {
+                        message: "media not accepted".to_string(),
+                    },
+                    false,
+                );
+            }
+            if let Some(message) = membership_gate(store, guild_id, state, peer) {
+                return (WireResponse::Error { message }, false);
+            }
             // The packet is not signed at this layer, but the call it claims
             // to belong to is checked against the channel the sender named.
             // A mismatch is a routing bug or a replay into the wrong call.
@@ -2476,6 +4038,20 @@ fn handle_request(
                     },
                     false,
                 );
+            }
+            // The role half runs after membership (§5.3): the packet's author
+            // must hold `VOICE_SPEAK` on the call's channel. The packet is not
+            // signed at this layer (D3), so this is as strong as the
+            // peer-to-author pin checked above.
+            if let Some(message) = role_gate(
+                store,
+                guild_id,
+                packet.author,
+                channel_id,
+                Permission::VOICE_SPEAK,
+                denied::VOICE_SPEAK,
+            ) {
+                return (WireResponse::Error { message }, false);
             }
             let _ = event_tx.send(NodeEvent::Media {
                 channel_id,
@@ -2488,7 +4064,32 @@ fn handle_request(
             if event.body.guild_id != guild_id {
                 return (WireResponse::GuildMismatch, false);
             }
-            match import_and_announce(swarm, state, store, event_tx, guild_id, event, Some(*peer)) {
+            if let Some(message) = membership_gate(store, guild_id, state, peer) {
+                return (WireResponse::Error { message }, false);
+            }
+            // Content delivery is channel-scoped (Q1b): the event's author must
+            // hold `VIEW_CHANNEL` on the channel they wrote into, and the local
+            // identity must be able to view it too. Structural events carry no
+            // channel and pass. The role half still runs again inside
+            // `validate_import`, where it is evaluated at the event's position.
+            if let Some(message) = deliver_channel_gate(store, guild_id, &event) {
+                return (WireResponse::Error { message }, false);
+            }
+            if let Some(local_author) = state.local_author
+                && let Some(message) = receiver_channel_gate(store, guild_id, local_author, &event)
+            {
+                return (WireResponse::Error { message }, false);
+            }
+            match import_and_announce(
+                swarm,
+                state,
+                store,
+                event_tx,
+                guild_id,
+                event,
+                Some(*peer),
+                true,
+            ) {
                 // Ok includes duplicates: delivery is idempotent.
                 Ok(_) => (WireResponse::Ack, false),
                 // Tell the sender the event was rejected so it can resync
@@ -2498,6 +4099,57 @@ fn handle_request(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Wrap a response in a compressed transport frame when the profile is on and
+/// the payload is worth compressing.
+///
+/// The wrapper is additive and only used by `/ovvc/5` peers, so a default
+/// node returns the response untouched.
+fn wrap_response(response: WireResponse, profile: Option<LowBandwidthTransport>) -> WireResponse {
+    if !profile.is_some_and(|profile| profile.compress) {
+        return response;
+    }
+    if matches!(response, WireResponse::Compressed { .. }) {
+        return response;
+    }
+    let Ok(bytes) = postcard::to_allocvec(&response) else {
+        return response;
+    };
+    let Some(frame) = crate::frame::compress(&bytes) else {
+        return response;
+    };
+    WireResponse::Compressed {
+        algorithm: frame.algorithm,
+        original_len: frame.original_len,
+        payload: frame.payload,
+    }
+}
+
+/// Unwrap one compressed response, refusing a corrupt frame instead of
+/// panicking or handing a partial value to the caller.
+fn unwrap_response(response: WireResponse) -> std::result::Result<WireResponse, String> {
+    let WireResponse::Compressed {
+        algorithm,
+        original_len,
+        payload,
+    } = response
+    else {
+        return Ok(response);
+    };
+    let frame = crate::frame::CompressedFrame {
+        algorithm,
+        original_len,
+        payload,
+    };
+    let bytes = crate::frame::decompress(&frame).map_err(|error| error.to_string())?;
+    let inner: WireResponse =
+        postcard::from_bytes(&bytes).map_err(|_| "compressed frame payload did not decode")?;
+    if matches!(inner, WireResponse::Compressed { .. }) {
+        return Err("compressed frame must not nest another compressed frame".to_string());
+    }
+    Ok(inner)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2516,6 +4168,26 @@ fn handle_response(
     let pending = state.pending_sync.remove(&request_id);
     let delivered = state.deliveries.remove(&request_id);
     let fetching = state.fetch_blobs.remove(&request_id);
+    let response = match unwrap_response(response) {
+        Ok(response) => response,
+        Err(message) => {
+            let _ = event_tx.send(NodeEvent::Error(format!(
+                "refused compressed response from {peer}: {message}"
+            )));
+            // The request is complete, so it will not time out and retry on
+            // its own. Release each in-flight entry and schedule the same
+            // retry path a transport failure uses, or one bad frame would
+            // block this peer's sync forever.
+            if let Some(pending) = pending {
+                schedule_sync_retry(state, peer, pending.cursor, pending.page);
+            } else if let Some((peer, event, attempts)) = delivered {
+                schedule_delivery_retry(state, peer, event, attempts);
+            } else if let Some(pending) = fetching {
+                retry_blob_or_fail(swarm, state, pending, message);
+            }
+            return;
+        }
+    };
 
     match response {
         WireResponse::Hello {
@@ -2560,6 +4232,14 @@ fn handle_response(
                 .entry(peer)
                 .or_default()
                 .insert(connection_id);
+            // The responder processed our Hello, and every Hello this node
+            // sends carries its admission proof when it has one. Mark the
+            // proof as delivered only now, not when the request is written: a
+            // request lost to a closed connection was never seen by the peer,
+            // and that peer would keep refusing our `Sync`.
+            if state.admission_proof.is_some() {
+                state.admission_announced.insert(peer);
+            }
             state.rejected.remove(&peer);
             state.mismatch_retry.remove(&peer);
             state.wanted.insert(peer);
@@ -2591,7 +4271,11 @@ fn handle_response(
                 start_sync(swarm, state, guild_id, &peer, SyncCursor::start(), 0);
             }
         }
-        WireResponse::Events { events, more } => {
+        WireResponse::Events {
+            events,
+            more,
+            next: server_next,
+        } => {
             let Some(pending) = pending else {
                 // A late page from a walk we already gave up on.
                 return;
@@ -2599,6 +4283,13 @@ fn handle_response(
             let mut cursor = pending.cursor;
             let mut usable = 0u32;
             let mut blocked = false;
+            // One lock for the whole page. The store batches a page's log
+            // fsync and its guild+meta transactions internally, so importing
+            // the page does not interleave a commit per event with the event
+            // loop. The lock is released after the page-boundary settle below.
+            let mut store = store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for event in events {
                 if event.body.guild_id != guild_id {
                     let _ = event_tx.send(NodeEvent::Error(format!(
@@ -2606,7 +4297,7 @@ fn handle_response(
                     )));
                     continue;
                 }
-                let next = match SyncCursor::after(&event) {
+                let event_next = match SyncCursor::after(&event) {
                     Ok(next) => next,
                     Err(error) => {
                         let _ = event_tx.send(NodeEvent::Error(format!(
@@ -2620,21 +4311,41 @@ fn handle_response(
                     // so this is unreachable in practice.
                     continue;
                 };
-                match import_and_announce(
-                    swarm,
-                    state,
-                    store,
-                    event_tx,
-                    guild_id,
-                    event,
-                    Some(peer),
-                ) {
+                // A store that joined through an invite is pinned to that
+                // invite's founder. The first `GuildCreated` is what claims a
+                // guild id, so a different author here is a takeover attempt.
+                let invited_founder_mismatch = state.expected_founder.is_some_and(|founder| {
+                    matches!(&event.body.kind, EventKind::GuildCreated { .. })
+                        && event.body.author != founder
+                });
+                let outcome = if invited_founder_mismatch {
+                    let _ = event_tx.send(NodeEvent::Error(
+                        "rejected event: guild founder does not match the invite".to_string(),
+                    ));
+                    Err(())
+                } else {
+                    match store.import_event(event.clone()) {
+                        Ok(imported) => {
+                            if imported {
+                                let _ = event_tx.send(NodeEvent::Event(event.clone()));
+                            }
+                            Ok(imported)
+                        }
+                        Err(error) => {
+                            let _ = event_tx.send(NodeEvent::Error(format!(
+                                "rejected event from {peer}: {error}"
+                            )));
+                            Err(())
+                        }
+                    }
+                };
+                match outcome {
                     Ok(_) => {
                         state.sync_rejects.remove(&event_id);
-                        cursor = next;
+                        cursor = event_next;
                         usable += 1;
                     }
-                    Err(_) => {
+                    Err(()) => {
                         let attempts = state.sync_rejects.entry(event_id).or_insert(0);
                         *attempts = attempts.saturating_add(1);
                         if *attempts >= SYNC_REJECT_MAX_ATTEMPTS {
@@ -2643,7 +4354,7 @@ fn handle_response(
                             // this peer, so skip it having reported each
                             // attempt. A later resync can still re-fetch it.
                             state.sync_rejects.remove(&event_id);
-                            cursor = next;
+                            cursor = event_next;
                             usable += 1;
                         } else {
                             // Do not advance past an event the store refused:
@@ -2655,6 +4366,33 @@ fn handle_response(
                     }
                 }
             }
+            // The page is a durability boundary. Settle any batch the store is
+            // still holding before the cursor moves past it; reading the clock
+            // is an ordinary store call and the store commits an open import
+            // page before answering one.
+            let _ = store.guild_lamport(guild_id);
+            drop(store);
+
+            // The responder may have examined events it did not return because
+            // the requester may not view their channel. `next` carries that
+            // progress so a page with no visible event cannot stall the walk.
+            // A blocked import keeps the local cursor: the refused event must
+            // be offered again, and jumping over it would lose it.
+            if !blocked
+                && let Some(server_next) = server_next
+                && cursor_is_before(&cursor, &server_next)
+            {
+                cursor = server_next;
+            }
+            let advanced = cursor != pending.cursor;
+
+            if usable > 0 {
+                trace_net!(
+                    "[{}] imported {usable} events from {peer} (page {}), forwarded none: resync covers other peers",
+                    state.tag,
+                    pending.page
+                );
+            }
 
             if usable > 0 && !blocked {
                 state.sync_attempts.remove(&peer);
@@ -2665,7 +4403,7 @@ fn handle_response(
                 // retried instead of being left behind the cursor.
                 schedule_sync_retry(state, peer, cursor, pending.page);
             } else if more {
-                if usable == 0 {
+                if usable == 0 && !advanced {
                     // The peer claims more but sent nothing we can advance
                     // past. Retry the same cursor later instead of spinning.
                     schedule_sync_retry(state, peer, pending.cursor, pending.page);
@@ -2749,6 +4487,9 @@ fn handle_response(
             show_guild_mismatch(state, event_tx, &peer, retried_blob);
             quarantine_guild_mismatch(swarm, state, connection_id, peer, pending, delivered);
         }
+        // `unwrap_response` refuses a nested wrapper and decodes the inner
+        // value before this match, so this arm is unreachable by construction.
+        WireResponse::Compressed { .. } => {}
         WireResponse::Error { message } => {
             let mut retried_blob = false;
             if let Some(mut pending) = fetching {
@@ -2907,7 +4648,7 @@ fn handle_kad_event(
                 return;
             };
             let addresses = parse_dialable(&announcement.body.addresses);
-            let _ = dial_peer_addrs(swarm, state, peer, addresses.iter().cloned(), false);
+            let _ = dial_peer_addrs(swarm, state, peer, addresses.iter().cloned(), false, false);
             let _ = event_tx.send(NodeEvent::PeerFound { author, addresses });
         }
         kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FinishedWithNoAdditionalRecord {
@@ -3035,6 +4776,8 @@ fn parse_addrs(values: &[String]) -> Vec<Multiaddr> {
 fn reject_peer(state: &mut NodeState, peer: PeerId) {
     state.peer_guilds.remove(&peer);
     state.proven_connections.remove(&peer);
+    state.admitted_peers.remove(&peer);
+    state.admission_announced.remove(&peer);
     state.mismatch_retry.remove(&peer);
     let until = Instant::now() + HELLO_FAILURE_COOLDOWN;
     state.rejected.insert(peer, until);
@@ -3149,6 +4892,13 @@ fn replace_known_addrs(
     announced: impl IntoIterator<Item = Multiaddr>,
     proving: Option<Multiaddr>,
 ) {
+    let allow_local = state.allow_local_addresses;
+    // The proving address is the remote address of a connection that actually
+    // completed, not a value taken from a Hello, mDNS or DHT record. A peer
+    // cannot choose it the way it chooses an announced multiaddr, so it is
+    // trusted for the class check like a configured dial: only a structurally
+    // dialable address is kept, without the own-host refusal. It is still
+    // stripped of `/p2p/<peer>`, deduped and kept outside the announced cap.
     let proving = proving
         .map(|address| without_peer(&address))
         .filter(|address| !address.is_empty() && is_dialable_addr(address));
@@ -3156,7 +4906,7 @@ fn replace_known_addrs(
     let mut fresh: Vec<Multiaddr> = announced
         .into_iter()
         .map(|address| without_peer(&address))
-        .filter(|address| !address.is_empty() && is_dialable_addr(address))
+        .filter(|address| !address.is_empty() && address_allowed(address, allow_local))
         .filter(|address| proving.as_ref() != Some(address))
         .filter(|address| seen.insert(address.clone()))
         .collect();
@@ -3196,12 +4946,18 @@ fn replace_known_addrs(
 /// existing connection) opened a new connection for every advertised address;
 /// each of those produced another Identify event, doubling the connection
 /// count each generation until the process ran out of file descriptors.
+///
+/// `trusted` marks invite-derived `config.dial` addresses: they are
+/// user/founder-authorised, so the address-class policy is not applied and a
+/// loopback target still works. Every discovery, DHT, Identify and mDNS source
+/// passes `false`, so it cannot make this node dial an own-host service.
 fn dial_peer_addrs(
     swarm: &mut Swarm<Behaviour>,
     state: &mut NodeState,
     peer: PeerId,
     addresses: impl IntoIterator<Item = Multiaddr>,
     wanted: bool,
+    trusted: bool,
 ) -> Option<String> {
     let now = Instant::now();
     if let Some(until) = state.rejected.get(&peer).copied() {
@@ -3237,16 +4993,33 @@ fn dial_peer_addrs(
         .chain(swarm.external_addresses())
         .cloned()
         .collect();
+    let allow_local = state.allow_local_addresses;
     let mut seen = HashSet::new();
     let mut candidates: Vec<Multiaddr> = Vec::new();
     let mut wrong_guild = 0usize;
     for address in addresses {
         let address = without_peer(&address);
-        if address.is_empty()
-            || !is_dialable_addr(&address)
-            || own.contains(&address)
-            || !seen.insert(address.clone())
-        {
+        if address.is_empty() {
+            continue;
+        }
+        if !trusted && !address_allowed(&address, allow_local) {
+            // An untrusted source announced this address. Private/link-local
+            // peers pass; a DNS name is always refused because it can resolve
+            // anywhere; an own-host target is refused unless
+            // OVVC_NET_ALLOW_LOCAL is set. Trace only, so a chatty discovery
+            // source cannot flood the log.
+            let reason = if is_dns_name(&address) {
+                "DNS name"
+            } else {
+                "own-host target"
+            };
+            trace_net!(
+                "[{}] dial {peer} at {address} refused: {reason} not allowed from an untrusted source",
+                state.tag
+            );
+            continue;
+        }
+        if own.contains(&address) || !seen.insert(address.clone()) {
             continue;
         }
         if wrong_guild_at(state, peer, &address) {
@@ -3354,9 +5127,127 @@ fn dial_peer_addrs(
     }
 }
 
-/// Addresses worth dialing: IP (or DNS name) + TCP. Loopback is allowed here
-/// so same-host use still works; `dial_peer_addrs` prefers routable addresses
-/// whenever the peer offers any.
+/// Whether an untrusted source's dial target passes the address-class policy.
+///
+/// Private and link-local peers are allowed: they are ordinary guild peers on a
+/// home or office LAN, and the product's serverless topology runs there. Only
+/// own-host targets are denied, so a remote peer cannot make this node dial a
+/// service on its own host (the SSRF/port-scan shape). `OVVC_NET_ALLOW_LOCAL`
+/// (or an explicitly configured target) admits own-host dialing too, for
+/// two-daemon testing on one machine.
+///
+/// DNS names are not resolved here, so an untrusted source may not supply one:
+/// a name is refused before any dial, because the class check cannot see which
+/// address it resolves to (an attacker domain can resolve to loopback or a LAN
+/// address, and can change between the check and the dial). Refusing is smaller
+/// than resolving first and has no TOCTOU window. Explicitly configured
+/// targets (`config.dial`, `config.relay`) never reach this function: they are
+/// user/founder-authorised and may be any class, including loopback and DNS.
+fn address_allowed(address: &Multiaddr, allow_local: bool) -> bool {
+    if !is_dialable_addr(address) {
+        return false;
+    }
+    // A peer-supplied name defeats a class check: it can resolve anywhere, and
+    // may resolve differently by the time the dial runs. Refuse it outright.
+    if is_dns_name(address) {
+        return false;
+    }
+    // Private and link-local peers are the normal LAN case: allow them without
+    // the escape hatch.
+    if is_private_target(address) {
+        return true;
+    }
+    allow_local || !is_own_host_target(address)
+}
+
+/// Whether the address names its host by DNS instead of an IP literal.
+fn is_dns_name(address: &Multiaddr) -> bool {
+    address.iter().any(|protocol| {
+        matches!(
+            protocol,
+            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)
+        )
+    })
+}
+
+/// Whether an address names this host itself: loopback, unspecified, their
+/// IPv4-mapped forms, or the obvious `localhost` DNS spellings.
+///
+/// These are the SSRF-shaped targets a remote peer must not be able to make
+/// this node dial. They are still dialable when explicitly configured or when
+/// `OVVC_NET_ALLOW_LOCAL` is set.
+fn is_own_host_target(address: &Multiaddr) -> bool {
+    for protocol in address.iter() {
+        match protocol {
+            Protocol::Ip4(ip) => {
+                if ip.is_loopback() || ip.is_unspecified() {
+                    return true;
+                }
+            }
+            Protocol::Ip6(ip) => {
+                if let Some(mapped) = ip.to_ipv4_mapped() {
+                    if mapped.is_loopback() || mapped.is_unspecified() {
+                        return true;
+                    }
+                } else if ip.is_loopback() || ip.is_unspecified() {
+                    return true;
+                }
+            }
+            Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name) => {
+                // A name that is not resolved here can still be an obvious
+                // local alias; refuse the well-known spelling outright.
+                if name.eq_ignore_ascii_case("localhost") || name.ends_with(".localhost") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether an address names a private or link-local peer: RFC1918, IPv6 ULA
+/// (`fc00::/7`), or link-local (`169.254/16`, `fe80::/10`).
+///
+/// These are legitimate guild peers on a LAN, not SSRF targets, so the
+/// untrusted-source policy allows them.
+fn is_private_target(address: &Multiaddr) -> bool {
+    for protocol in address.iter() {
+        match protocol {
+            Protocol::Ip4(ip) => {
+                if ip.is_private() || ip.is_link_local() {
+                    return true;
+                }
+            }
+            Protocol::Ip6(ip) => {
+                if let Some(mapped) = ip.to_ipv4_mapped() {
+                    if mapped.is_private() || mapped.is_link_local() {
+                        return true;
+                    }
+                } else if ip.is_unique_local() || ip.is_unicast_link_local() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn allow_local_addresses_from_env() -> bool {
+    std::env::var_os("OVVC_NET_ALLOW_LOCAL").is_some()
+}
+
+/// Addresses worth dialing: IP (or DNS name) + TCP.
+///
+/// Loopback and private addresses are allowed here so same-host and LAN use
+/// still work; this only rejects structurally unusable classes (wildcard,
+/// multicast, reserved). Link-local is also dropped: `fe80::/10` and
+/// `169.254/16` need an interface scope this transport cannot carry, so a dial
+/// would fail anyway. The source-aware class policy that actually decides a
+/// dial is `address_allowed`: private and link-local peers are allowed, and
+/// own-host targets are denied unless configured or `OVVC_NET_ALLOW_LOCAL` is
+/// set
 fn is_dialable_addr(address: &Multiaddr) -> bool {
     let mut saw_host = false;
     let mut saw_tcp = false;
@@ -4377,6 +6268,246 @@ mod address_tests {
 }
 
 #[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use ovvc_core::Invite;
+
+    #[test]
+    fn a_hello_proof_admits_a_peer_on_every_connection() {
+        let peer = PeerId::random();
+        let mut state = NodeState::default();
+        assert!(!peer_is_admitted(&state, &peer, false));
+
+        // A Hello carrying a valid proof records the peer once. The connection
+        // that carried it is deliberately not part of the decision: a mutual
+        // dial leaves one connection in each direction, and request-response
+        // may send the following `Sync` over either one.
+        state.admitted_peers.insert(peer);
+        assert!(peer_is_admitted(&state, &peer, false));
+
+        // A roster member never needs the proof, and an unrelated peer gains
+        // nothing from another peer's admission.
+        let member = PeerId::random();
+        assert!(peer_is_admitted(&state, &member, true));
+        let stranger = PeerId::random();
+        assert!(!peer_is_admitted(&state, &stranger, false));
+
+        // The last connection closing clears the peer's admission.
+        state.admitted_peers.remove(&peer);
+        assert!(!peer_is_admitted(&state, &peer, false));
+    }
+
+    #[test]
+    fn a_join_keeps_its_proof_pending_until_a_hello_response() {
+        let guild_id = GuildId([7u8; 32]);
+        let founder = Identity::from_seed([9u8; 32]);
+        let invite = Invite::new(
+            guild_id,
+            "join flake".to_string(),
+            &founder,
+            Vec::new(),
+            None,
+        )
+        .expect("mint admission invite");
+        let invite_peer = PeerId::random();
+        let other_peer = PeerId::random();
+        let mut state = NodeState {
+            admission_proof: Some(AdmissionProof::new(invite)),
+            ..NodeState::default()
+        };
+        state.invite_peers.insert(invite_peer);
+        state.peer_guilds.insert(invite_peer, guild_id);
+        state.peer_guilds.insert(other_peer, guild_id);
+
+        // The proof is pending for the peer in the invite until a Hello
+        // response proves the peer saw it. It is never offered to another peer
+        // that merely proved it knows this guild.
+        assert!(proof_needs_announcing(&state, &invite_peer, guild_id));
+        assert!(!proof_needs_announcing(&state, &other_peer, guild_id));
+        state.admission_announced.insert(invite_peer);
+        assert!(!proof_needs_announcing(&state, &invite_peer, guild_id));
+
+        // A peer that has not proved this guild is not a Hello target yet.
+        let unproven = PeerId::random();
+        state.invite_peers.insert(unproven);
+        assert!(!proof_needs_announcing(&state, &unproven, guild_id));
+    }
+}
+
+#[cfg(test)]
+mod role_gate_tests {
+    use super::*;
+    use ovvc_control::ControlKind;
+    use ovvc_core::{
+        DEFAULT_EVERYONE, EVENT_VERSION, EventBody, EventKind, Permission, Storage, SyncCursor,
+        now_unix, shared_storage,
+    };
+    use ovvc_store::Store;
+
+    fn control_join(channel_id: ChannelId) -> ControlKind {
+        ControlKind::VoiceJoin {
+            channel_id,
+            profiles: Default::default(),
+            muted: false,
+            deafened: false,
+            push_to_talk: false,
+            video: false,
+            screen_share: false,
+        }
+    }
+
+    fn control_state(channel_id: ChannelId) -> ControlKind {
+        ControlKind::VoiceState {
+            channel_id,
+            muted: true,
+            deafened: false,
+            push_to_talk: false,
+            speaking: false,
+            video: false,
+            screen_share: false,
+        }
+    }
+
+    /// Remove both voice bits from `@everyone`, so only a role (or the
+    /// founder) can pass the voice gates.
+    fn store_without_voice_bits() -> (
+        SharedStorage,
+        tempfile::TempDir,
+        GuildId,
+        ChannelId,
+        Identity,
+        Identity,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let alice = Identity::from_seed([71u8; 32]);
+        let bob = Identity::from_seed([72u8; 32]);
+        let created = store.create_guild("voice-roles", &alice).unwrap();
+        let guild = created.guild.id;
+        let channel = created.general.id;
+        store.append_member_joined(guild, "bob", &bob).unwrap();
+        store.adopt_roster(guild, &alice).unwrap();
+
+        let events = store
+            .events_after(guild, SyncCursor::start(), 1_000, usize::MAX)
+            .unwrap()
+            .events;
+        let last = events
+            .iter()
+            .rev()
+            .find(|event| event.body.author == alice.author_id())
+            .expect("the founder signed something");
+        let update = alice
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id: guild,
+                channel_id: None,
+                author: alice.author_id(),
+                seq: last.body.seq + 1,
+                lamport: store.guild_lamport(guild).unwrap() + 1,
+                timestamp: now_unix(),
+                prev: Some(last.id().unwrap()),
+                kind: EventKind::RoleUpdated {
+                    role_id: ovvc_core::everyone_role_id(guild),
+                    name: "@everyone".to_string(),
+                    colour: 0,
+                    position: 0,
+                    permissions: DEFAULT_EVERYONE
+                        & !(Permission::VOICE_CONNECT | Permission::VOICE_SPEAK),
+                    hoist: false,
+                },
+            })
+            .unwrap();
+        store.import_event(update).unwrap();
+        let shared = shared_storage(store);
+        (shared, dir, guild, channel, alice, bob)
+    }
+
+    /// The control mapping gates joining on `VOICE_CONNECT` and the microphone
+    /// state on `VOICE_SPEAK`; the founder bypasses both, a plain member passes
+    /// neither after `@everyone` loses the bits.
+    #[test]
+    fn control_join_and_state_use_the_voice_bits() {
+        let (store, _dir, guild, channel, alice, bob) = store_without_voice_bits();
+
+        let (join_channel, join_bit, join_class) =
+            control_permission(&control_join(channel)).expect("a join is gated");
+        assert_eq!(join_channel, channel);
+        assert_eq!(join_bit, Permission::VOICE_CONNECT);
+        assert_eq!(join_class, denied::VOICE_CONNECT);
+
+        let (state_channel, state_bit, state_class) =
+            control_permission(&control_state(channel)).expect("a state frame is gated");
+        assert_eq!(state_channel, channel);
+        assert_eq!(state_bit, Permission::VOICE_SPEAK);
+        assert_eq!(state_class, denied::VOICE_SPEAK);
+
+        assert!(control_permission(&ControlKind::Ping { nonce: 1 }).is_none());
+
+        let error = role_gate(
+            &store,
+            guild,
+            bob.author_id(),
+            channel,
+            Permission::VOICE_CONNECT,
+            denied::VOICE_CONNECT,
+        )
+        .expect("a member without the bit is refused");
+        assert!(
+            error.contains("permission denied: connect to voice"),
+            "{error}"
+        );
+        assert!(error.contains(&guild.to_string()), "{error}");
+        assert!(
+            role_gate(
+                &store,
+                guild,
+                alice.author_id(),
+                channel,
+                Permission::VOICE_CONNECT,
+                denied::VOICE_CONNECT,
+            )
+            .is_none(),
+            "the founder is never gated"
+        );
+    }
+
+    /// A media packet is refused for want of `VOICE_SPEAK` and accepted for
+    /// the founder, through the same helper `handle_request` calls.
+    #[test]
+    fn media_speaking_needs_voice_speak() {
+        let (store, _dir, guild, channel, alice, bob) = store_without_voice_bits();
+
+        let error = role_gate(
+            &store,
+            guild,
+            bob.author_id(),
+            channel,
+            Permission::VOICE_SPEAK,
+            denied::VOICE_SPEAK,
+        )
+        .expect("a member without the bit is refused");
+        assert!(
+            error.contains("permission denied: speak in voice"),
+            "{error}"
+        );
+
+        assert!(
+            role_gate(
+                &store,
+                guild,
+                alice.author_id(),
+                channel,
+                Permission::VOICE_SPEAK,
+                denied::VOICE_SPEAK,
+            )
+            .is_none(),
+            "the founder is never gated"
+        );
+    }
+}
+
+#[cfg(test)]
 mod control_routing_tests {
     use super::*;
     use ovvc_control::ControlKind;
@@ -4485,6 +6616,301 @@ mod control_routing_tests {
 }
 
 #[cfg(test)]
+mod channel_gate_tests {
+    use ovvc_core::roles::everyone_role_id;
+    use ovvc_core::{EVENT_VERSION, EventBody, RoleWrite, Storage, now_unix, shared_storage};
+    use ovvc_store::Store;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    struct Fixture {
+        store: SharedStorage,
+        guild_id: GuildId,
+        general: ChannelId,
+        secret: ChannelId,
+        alice: Identity,
+        bob: Identity,
+    }
+
+    /// Alice's guild with a visible #general and a hidden #secret, a member
+    /// Bob and a role. The #secret deny is on @everyone, so it applies to Bob
+    /// without needing a second role-level override.
+    fn fixture() -> Fixture {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let alice = Identity::from_seed([21u8; 32]);
+        let bob = Identity::from_seed([22u8; 32]);
+        let created = store.create_guild("channel gates", &alice).unwrap();
+        let guild_id = created.guild.id;
+        let general = created.general.id;
+        let (secret, _) = store
+            .create_channel_in(
+                guild_id,
+                "secret",
+                ovvc_core::ChannelKind::Text,
+                None,
+                &alice,
+            )
+            .unwrap();
+        let secret = secret.id;
+        store.append_member_joined(guild_id, "bob", &bob).unwrap();
+        store.adopt_roster(guild_id, &alice).unwrap();
+
+        let role_event = store
+            .append_role_write(
+                guild_id,
+                RoleWrite::Create {
+                    name: "member".to_string(),
+                    colour: 0,
+                    position: 1,
+                    permissions: Permission::VIEW_CHANNEL,
+                },
+                &alice,
+            )
+            .unwrap();
+        let role_id = match role_event.body.kind {
+            EventKind::RoleCreated { role_id, .. } => role_id,
+            other => panic!("expected RoleCreated, got {other:?}"),
+        };
+        store
+            .append_role_write(
+                guild_id,
+                RoleWrite::Assign {
+                    role_id,
+                    target: bob.author_id(),
+                },
+                &alice,
+            )
+            .unwrap();
+        store
+            .append_role_write(
+                guild_id,
+                RoleWrite::OverrideSet {
+                    role_id: everyone_role_id(guild_id),
+                    target_channel: secret,
+                    allow: 0,
+                    deny: Permission::VIEW_CHANNEL,
+                },
+                &alice,
+            )
+            .unwrap();
+
+        store
+            .post_message(guild_id, general, "hello general", &alice)
+            .unwrap();
+        store
+            .post_message(guild_id, secret, "hello secret", &alice)
+            .unwrap();
+        std::mem::forget(dir);
+        Fixture {
+            store: shared_storage(store),
+            guild_id,
+            general,
+            secret,
+            alice,
+            bob,
+        }
+    }
+
+    fn message_by(
+        identity: &Identity,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        body: &str,
+        seq: u64,
+        lamport: u64,
+    ) -> SignedEvent {
+        identity
+            .sign_body(EventBody {
+                version: EVENT_VERSION,
+                guild_id,
+                channel_id: Some(channel_id),
+                author: identity.author_id(),
+                seq,
+                lamport,
+                timestamp: now_unix(),
+                prev: None,
+                kind: EventKind::Message {
+                    body: body.to_string(),
+                },
+            })
+            .unwrap()
+    }
+
+    /// A member with `VIEW_CHANNEL` on #general but not #secret syncs #general
+    /// and is refused #secret with the stable refusal; the founder gets both.
+    #[test]
+    fn view_channel_gates_a_channel_sync() {
+        let fixture = fixture();
+        let Fixture {
+            store,
+            guild_id,
+            general,
+            secret,
+            alice,
+            bob,
+        } = &fixture;
+
+        assert!(
+            channel_view_gate(store, *guild_id, bob.author_id(), *general).is_none(),
+            "bob can view #general"
+        );
+        let refusal = channel_view_gate(store, *guild_id, bob.author_id(), *secret)
+            .expect("bob cannot view #secret");
+        assert!(
+            refusal.contains("permission denied: view channel"),
+            "{refusal}"
+        );
+        assert!(refusal.contains(&secret.to_string()), "{refusal}");
+
+        // The founder is at u64::MAX on every channel.
+        assert!(channel_view_gate(store, *guild_id, alice.author_id(), *general).is_none());
+        assert!(channel_view_gate(store, *guild_id, alice.author_id(), *secret).is_none());
+
+        // The gate is what refuses: the store range itself is correct for a
+        // caller that may see the channel.
+        let page = store
+            .lock()
+            .unwrap()
+            .channel_events_after(*guild_id, *general, SyncCursor::start(), 500, 8 << 20)
+            .unwrap();
+        assert!(
+            page.events
+                .iter()
+                .any(|event| event.body.kind.message_body() == Some("hello general"))
+        );
+    }
+
+    /// A cursor minted in #general cannot be replayed against #secret.
+    #[test]
+    fn a_channel_cursor_is_bound_to_its_channel() {
+        let fixture = fixture();
+        let Fixture {
+            store,
+            guild_id,
+            general,
+            secret,
+            ..
+        } = &fixture;
+        let event = store
+            .lock()
+            .unwrap()
+            .channel_events_after(*guild_id, *general, SyncCursor::start(), 500, 8 << 20)
+            .unwrap()
+            .events
+            .into_iter()
+            .find(|event| event.body.kind.message_body() == Some("hello general"))
+            .expect("general message");
+        let cursor = SyncCursor::after(&event).unwrap();
+
+        assert!(channel_cursor_gate(store, *guild_id, *general, cursor).is_none());
+        let refusal = channel_cursor_gate(store, *guild_id, *secret, cursor)
+            .expect("a #general cursor must not be accepted for #secret");
+        assert!(refusal.contains("does not belong to channel"), "{refusal}");
+
+        // A start cursor has no event id and is valid for any channel.
+        assert!(channel_cursor_gate(store, *guild_id, *secret, SyncCursor::start()).is_none());
+    }
+
+    /// `Deliver` refuses an event whose author cannot view the channel, and the
+    /// receiving node refuses a content event its own identity cannot view.
+    #[test]
+    fn deliver_is_channel_gated_on_both_ends() {
+        let fixture = fixture();
+        let Fixture {
+            store,
+            guild_id,
+            general,
+            secret,
+            alice,
+            bob,
+        } = &fixture;
+        let from_bob = message_by(bob, *guild_id, *secret, "bob in secret", 0, 10);
+        assert!(
+            deliver_channel_gate(store, *guild_id, &from_bob).is_some(),
+            "bob may not write into #secret"
+        );
+        let in_general = message_by(bob, *guild_id, *general, "bob in general", 0, 11);
+        assert!(deliver_channel_gate(store, *guild_id, &in_general).is_none());
+
+        // The founder's event in #secret is valid for its author, but the
+        // receiving member still cannot view the channel.
+        let from_alice = message_by(alice, *guild_id, *secret, "alice in secret", 0, 12);
+        assert!(deliver_channel_gate(store, *guild_id, &from_alice).is_none());
+        assert!(
+            receiver_channel_gate(store, *guild_id, bob.author_id(), &from_alice).is_some(),
+            "bob's local store must not accept #secret content"
+        );
+        assert!(receiver_channel_gate(store, *guild_id, alice.author_id(), &from_alice).is_none());
+    }
+
+    /// Guild-wide sync still carries channels, members and roles, keeps a
+    /// hidden channel's content out, and includes visible content.
+    #[test]
+    fn guild_sync_is_skeleton_plus_visible_content() {
+        let fixture = fixture();
+        let Fixture {
+            store,
+            guild_id,
+            general,
+            secret: _,
+            alice,
+            bob,
+        } = &fixture;
+
+        let (events, _more, _next) =
+            guild_sync_page(store, *guild_id, bob.author_id(), SyncCursor::start(), 500).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.body.kind, EventKind::ChannelCreated { .. })),
+            "a member still gets the channel structure"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.body.kind, EventKind::MemberJoined { .. })),
+            "a member still gets the roster"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.body.kind, EventKind::RoleCreated { .. })),
+            "a member still gets the roles"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.body.channel_id == Some(*general)
+                    && event.body.kind.message_body() == Some("hello general")),
+            "a visible channel's content is still delivered"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.body.kind.message_body() == Some("hello secret")),
+            "a hidden channel's content must not ride guild-wide sync"
+        );
+
+        // The founder sees both channels' content.
+        let (founder_events, _more, _next) = guild_sync_page(
+            store,
+            *guild_id,
+            alice.author_id(),
+            SyncCursor::start(),
+            500,
+        )
+        .unwrap();
+        assert!(
+            founder_events
+                .iter()
+                .any(|event| event.body.kind.message_body() == Some("hello secret"))
+        );
+    }
+}
+
+#[cfg(test)]
 mod media_tests {
     use futures::io::Cursor;
     use libp2p::request_response::Codec as _;
@@ -4572,5 +6998,118 @@ mod media_tests {
             assert!(seen.insert(*peer), "a duplicate target survived");
         }
         assert_eq!(unique, peers[..MAX_MEDIA_TARGETS].to_vec());
+    }
+}
+
+#[cfg(test)]
+mod low_bandwidth_tests {
+    use super::*;
+    use ovvc_core::EVENT_VERSION;
+
+    fn event(body_text: &str) -> SignedEvent {
+        let identity = Identity::from_seed([11u8; 32]);
+        identity
+            .sign_body(ovvc_core::EventBody {
+                version: EVENT_VERSION,
+                guild_id: GuildId([1u8; 32]),
+                channel_id: Some(ChannelId([2u8; 16])),
+                author: identity.author_id(),
+                seq: 0,
+                lamport: 0,
+                timestamp: 0,
+                prev: None,
+                kind: EventKind::Message {
+                    body: body_text.to_string(),
+                },
+            })
+            .expect("sign")
+    }
+
+    fn page() -> WireResponse {
+        WireResponse::Events {
+            events: vec![event(&"a compressible sync page ".repeat(200))],
+            more: false,
+            next: None,
+        }
+    }
+
+    #[test]
+    fn the_guild_protocol_is_five_and_names_four_as_legacy() {
+        assert_eq!(PROTOCOL, "/ovvc/5");
+        assert_eq!(PROTOCOL_LEGACY, "/ovvc/4");
+    }
+
+    #[test]
+    fn compression_round_trips_a_sync_page_identically() {
+        let original = page();
+        let wrapped = wrap_response(original.clone(), Some(LowBandwidthTransport::new()));
+        assert!(
+            matches!(wrapped, WireResponse::Compressed { .. }),
+            "a large page must compress"
+        );
+        let decoded = unwrap_response(wrapped).expect("decompress");
+        assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn default_settings_never_wrap_a_page() {
+        let original = page();
+        // `None` means the profile is off, which is the default node.
+        assert_eq!(wrap_response(original.clone(), None), original);
+    }
+
+    #[test]
+    fn a_small_response_is_not_wrapped() {
+        let response = WireResponse::Ack;
+        assert_eq!(
+            wrap_response(response.clone(), Some(LowBandwidthTransport::new())),
+            response
+        );
+    }
+
+    #[test]
+    fn a_corrupt_compressed_frame_is_refused_not_a_panic() {
+        let wrapped = wrap_response(page(), Some(LowBandwidthTransport::new()));
+        let WireResponse::Compressed {
+            algorithm,
+            original_len,
+            mut payload,
+        } = wrapped
+        else {
+            panic!("expected a compressed frame");
+        };
+        let middle = payload.len() / 2;
+        payload[middle] ^= 0xff;
+        let corrupt = WireResponse::Compressed {
+            algorithm,
+            original_len,
+            payload,
+        };
+        assert!(unwrap_response(corrupt).is_err());
+    }
+
+    #[test]
+    fn a_nested_compressed_frame_is_refused() {
+        let inner = page();
+        let bytes = postcard::to_allocvec(&inner).unwrap();
+        let frame = crate::frame::compress(&bytes).expect("compresses");
+        let inner_wrapped = WireResponse::Compressed {
+            algorithm: frame.algorithm,
+            original_len: frame.original_len,
+            payload: frame.payload,
+        };
+        let bytes = postcard::to_allocvec(&inner_wrapped).unwrap();
+        // Encode the outer frame directly: the inner payload is already
+        // compressed, so the size-aware helper would (correctly) decline to
+        // wrap it again. The receiver must still refuse it.
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut encoder, &bytes).unwrap();
+        let payload = encoder.finish().unwrap();
+        let outer = WireResponse::Compressed {
+            algorithm: crate::frame::ALGORITHM_DEFLATE,
+            original_len: bytes.len() as u32,
+            payload,
+        };
+        assert!(unwrap_response(outer).is_err());
     }
 }

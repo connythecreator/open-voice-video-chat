@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ovvc_core::model::decode_canonical;
 use ovvc_core::{AuthorId, ChannelId, GuildId, Identity};
+use ovvc_media::{PeerQuality, VoiceProfile};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ControlError, Result};
@@ -12,7 +14,15 @@ use crate::error::{ControlError, Result};
 /// the daemon feeds into the election. Version 8 removes the unused `State`
 /// kind, which shifts the postcard variant indices that follow it. Version 9
 /// appends `NatCandidate`, a signed UDP media endpoint for NAT traversal.
-pub const CONTROL_VERSION: u16 = 9;
+/// Version 10 appends `VoiceQuality`, a signed receiver loss report, and adds
+/// the source profile to `VoiceHeartbeat`.
+pub const CONTROL_VERSION: u16 = 11;
+
+/// Exact length of an X-Wing encapsulation key in a [`ControlKind::VoiceKey`].
+pub const ENCAPSULATION_KEY_BYTES: usize = 1216;
+
+/// Exact length of a KEM ciphertext in a [`ControlKind::VoiceKeyCiphertext`].
+pub const VOICE_KEY_CIPHERTEXT_BYTES: usize = 1120;
 /// Control frames carry a roster, a codec decision, a typing marker or an
 /// SDP/ICE signal, never media itself. A frame larger than this is a protocol
 /// error, not a big payload.
@@ -23,6 +33,17 @@ pub const MAX_SDP_BYTES: usize = 48 * 1024;
 /// An ICE candidate line (and any trailing attributes) is far smaller than an
 /// SDP body.
 pub const MAX_CANDIDATE_BYTES: usize = 2 * 1024;
+/// Most ports one NAT candidate may predict. The daemon predicts 32, so this
+/// leaves room for a peer with a slightly wider window without letting one
+/// frame start an unbounded UDP scan.
+pub const MAX_NAT_PREDICTED_PORTS: usize = 64;
+/// Most quality reports one frame may carry. A call has far fewer members.
+pub const MAX_VOICE_QUALITY_REPORTS: usize = 64;
+/// Shortest and longest loss window a quality report may describe.
+pub const MIN_QUALITY_WINDOW_MS: u16 = 1_000;
+pub const MAX_QUALITY_WINDOW_MS: u16 = 10_000;
+/// Largest packet span a loss window may describe.
+pub const MAX_QUALITY_EXPECTED: u32 = 4_096;
 /// The media stream identification tag from the SDP.
 pub const MAX_RTC_MID_BYTES: usize = 64;
 /// Frames older or newer than this window are refused. A correct clock is not
@@ -249,6 +270,8 @@ pub enum ControlKind {
     /// Presence within the call; the media plane times members out without one.
     VoiceHeartbeat {
         channel_id: ChannelId,
+        /// The sender's current source profile.
+        profile: VoiceProfile,
     },
     /// WebRTC signalling for the call on `channel_id`, addressed to one peer.
     ///
@@ -277,16 +300,17 @@ pub enum ControlKind {
         channel_id: ChannelId,
         to: AuthorId,
     },
-    /// A call member's ephemeral X25519 media public key for one key epoch.
+    /// A call member's X-Wing encapsulation key for one key epoch.
     ///
-    /// The control frame's signature is what binds the key to its author, so
-    /// peers can trust the key for as long as they trust the sender's identity.
-    /// The frame is broadcast to the members of the call; the control plane
-    /// verifies and routes it but never stores the key.
+    /// The key is 1216 bytes and combines X25519 with ML-KEM-768. The control
+    /// frame's signature binds the key to its author, so peers can trust it
+    /// for as long as they trust the sender's identity. The frame is
+    /// broadcast to the members of the call; the control plane verifies and
+    /// routes it but never stores the key.
     VoiceKey {
         channel_id: ChannelId,
         epoch: u32,
-        public_key: [u8; 32],
+        encapsulation_key: Vec<u8>,
     },
     /// Ask the other members of a live call to re-announce their membership and
     /// current epoch key.
@@ -315,6 +339,35 @@ pub enum ControlKind {
         /// key for packets from this member.
         ssrc: u32,
     },
+    /// A receiver's loss view of the senders it hears in one call.
+    VoiceQuality {
+        channel_id: ChannelId,
+        /// The window the samples describe, in milliseconds.
+        window_ms: u16,
+        /// One sample per sender, bounded by [`MAX_VOICE_QUALITY_REPORTS`].
+        reports: Vec<PeerQuality>,
+    },
+    /// A hybrid KEM ciphertext addressed to one call member.
+    ///
+    /// Exactly one side of each pair encapsulates, using the peer's
+    /// encapsulation key. The ciphertext is 1120 bytes and is the public KEM
+    /// message the receiver decapsulates.
+    VoiceKeyCiphertext {
+        channel_id: ChannelId,
+        epoch: u32,
+        to: AuthorId,
+        ciphertext: Vec<u8>,
+    },
+    /// A key-confirmation tag addressed to one call member.
+    ///
+    /// The sender direction is part of the tag, so a reflected confirmation
+    /// cannot satisfy the peer. Media is accepted only after this verifies.
+    VoiceKeyConfirm {
+        channel_id: ChannelId,
+        epoch: u32,
+        to: AuthorId,
+        tag: [u8; 32],
+    },
 }
 
 impl ControlKind {
@@ -327,14 +380,17 @@ impl ControlKind {
             ControlKind::VoiceJoin { channel_id, .. }
             | ControlKind::VoiceLeave { channel_id }
             | ControlKind::VoiceState { channel_id, .. }
-            | ControlKind::VoiceHeartbeat { channel_id }
+            | ControlKind::VoiceHeartbeat { channel_id, .. }
             | ControlKind::RtcOffer { channel_id, .. }
             | ControlKind::RtcAnswer { channel_id, .. }
             | ControlKind::RtcCandidate { channel_id, .. }
             | ControlKind::RtcBye { channel_id, .. }
             | ControlKind::VoiceKey { channel_id, .. }
+            | ControlKind::VoiceKeyCiphertext { channel_id, .. }
+            | ControlKind::VoiceKeyConfirm { channel_id, .. }
             | ControlKind::VoiceSyncRequest { channel_id }
-            | ControlKind::NatCandidate { channel_id, .. } => Some(*channel_id),
+            | ControlKind::NatCandidate { channel_id, .. }
+            | ControlKind::VoiceQuality { channel_id, .. } => Some(*channel_id),
             _ => None,
         }
     }
@@ -357,6 +413,15 @@ impl ControlKind {
     pub fn nat_target(&self) -> Option<(ChannelId, AuthorId)> {
         match self {
             ControlKind::NatCandidate { channel_id, to, .. } => Some((*channel_id, *to)),
+            _ => None,
+        }
+    }
+
+    /// The call and peer a hybrid key handshake frame is addressed to.
+    pub fn voice_key_target(&self) -> Option<(ChannelId, AuthorId)> {
+        match self {
+            ControlKind::VoiceKeyCiphertext { channel_id, to, .. }
+            | ControlKind::VoiceKeyConfirm { channel_id, to, .. } => Some((*channel_id, *to)),
             _ => None,
         }
     }
@@ -579,18 +644,108 @@ fn validate_kind(kind: &ControlKind) -> Result<()> {
             }
         }
         ControlKind::RtcBye { to, .. } => validate_rtc_target(to)?,
+        ControlKind::NatCandidate {
+            to,
+            endpoint,
+            predicted,
+            ..
+        } => {
+            validate_rtc_target(to)?;
+            if endpoint.parse::<std::net::SocketAddr>().is_err() {
+                return Err(ControlError::Invalid(
+                    "nat candidate endpoint must be an IP address and a port".to_string(),
+                ));
+            }
+            if predicted.len() > MAX_NAT_PREDICTED_PORTS {
+                return Err(ControlError::Invalid(format!(
+                    "nat candidate predicts too many ports: {} (at most {MAX_NAT_PREDICTED_PORTS})",
+                    predicted.len()
+                )));
+            }
+        }
         ControlKind::VoiceKey {
-            epoch, public_key, ..
+            epoch,
+            encapsulation_key,
+            ..
         } => {
             if *epoch == 0 {
                 return Err(ControlError::Invalid(
                     "media key epoch must be greater than zero".to_string(),
                 ));
             }
-            if public_key.iter().all(|byte| *byte == 0) {
+            if encapsulation_key.len() != ENCAPSULATION_KEY_BYTES {
+                return Err(ControlError::Invalid(format!(
+                    "voice key is {} bytes, expected {ENCAPSULATION_KEY_BYTES}",
+                    encapsulation_key.len()
+                )));
+            }
+        }
+        ControlKind::VoiceKeyCiphertext {
+            epoch, ciphertext, ..
+        } => {
+            if *epoch == 0 {
                 return Err(ControlError::Invalid(
-                    "media public key cannot be all zeros".to_string(),
+                    "media key epoch must be greater than zero".to_string(),
                 ));
+            }
+            if ciphertext.len() != VOICE_KEY_CIPHERTEXT_BYTES {
+                return Err(ControlError::Invalid(format!(
+                    "voice key ciphertext is {} bytes, expected \
+                     {VOICE_KEY_CIPHERTEXT_BYTES}",
+                    ciphertext.len()
+                )));
+            }
+        }
+        ControlKind::VoiceKeyConfirm { epoch, .. } => {
+            if *epoch == 0 {
+                return Err(ControlError::Invalid(
+                    "media key epoch must be greater than zero".to_string(),
+                ));
+            }
+        }
+        ControlKind::VoiceQuality {
+            window_ms, reports, ..
+        } => {
+            if !(MIN_QUALITY_WINDOW_MS..=MAX_QUALITY_WINDOW_MS).contains(window_ms) {
+                return Err(ControlError::Invalid(format!(
+                    "quality window {window_ms} ms is outside \
+                     {MIN_QUALITY_WINDOW_MS}..={MAX_QUALITY_WINDOW_MS}"
+                )));
+            }
+            if reports.len() > MAX_VOICE_QUALITY_REPORTS {
+                return Err(ControlError::Invalid(format!(
+                    "quality frame carries {} reports, at most \
+                     {MAX_VOICE_QUALITY_REPORTS} allowed",
+                    reports.len()
+                )));
+            }
+            let mut seen = BTreeSet::new();
+            for report in reports {
+                if report.loss_permille > 1_000 {
+                    return Err(ControlError::Invalid(
+                        "quality loss is above 1000 permille".to_string(),
+                    ));
+                }
+                if report.expected == 0 || report.received > report.expected {
+                    return Err(ControlError::Invalid(
+                        "quality received/expected counts are inconsistent".to_string(),
+                    ));
+                }
+                if report.expected > MAX_QUALITY_EXPECTED {
+                    return Err(ControlError::Invalid(format!(
+                        "quality window spans more than {MAX_QUALITY_EXPECTED} packets"
+                    )));
+                }
+                if report.sender.0.iter().all(|byte| *byte == 0) {
+                    return Err(ControlError::Invalid(
+                        "quality report names an empty sender".to_string(),
+                    ));
+                }
+                if !seen.insert(report.sender) {
+                    return Err(ControlError::Invalid(
+                        "quality report repeats a sender".to_string(),
+                    ));
+                }
             }
         }
         _ => {}
@@ -636,6 +791,7 @@ pub fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use ovvc_core::GuildId;
+    use ovvc_media::{PeerQuality, VoiceProfile};
 
     fn guild() -> GuildId {
         GuildId([7; 32])
@@ -844,7 +1000,7 @@ mod tests {
         let valid = ControlKind::VoiceKey {
             channel_id: ChannelId([2; 16]),
             epoch: 1,
-            public_key: [9; 32],
+            encapsulation_key: vec![9; ENCAPSULATION_KEY_BYTES],
         };
         let frame = sign(valid).unwrap();
         frame.verify().unwrap();
@@ -853,16 +1009,63 @@ mod tests {
         let zero_epoch = ControlKind::VoiceKey {
             channel_id: ChannelId([2; 16]),
             epoch: 0,
-            public_key: [9; 32],
+            encapsulation_key: vec![9; ENCAPSULATION_KEY_BYTES],
         };
         assert!(matches!(sign(zero_epoch), Err(ControlError::Invalid(_))));
 
-        let zero_key = ControlKind::VoiceKey {
+        let wrong_size = ControlKind::VoiceKey {
             channel_id: ChannelId([2; 16]),
             epoch: 1,
-            public_key: [0; 32],
+            encapsulation_key: vec![9; ENCAPSULATION_KEY_BYTES - 1],
         };
-        assert!(matches!(sign(zero_key), Err(ControlError::Invalid(_))));
+        assert!(matches!(sign(wrong_size), Err(ControlError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_voice_key_handshake_frame_routes_to_one_peer() {
+        let identity = Identity::generate();
+        let peer = AuthorId([3; 32]);
+        let channel = ChannelId([2; 16]);
+        let sign = |kind| {
+            ControlFrame::sign(
+                &identity,
+                guild(),
+                SessionId::for_guild(guild()),
+                0,
+                kind,
+                1,
+            )
+        };
+
+        let ciphertext = sign(ControlKind::VoiceKeyCiphertext {
+            channel_id: channel,
+            epoch: 1,
+            to: peer,
+            ciphertext: vec![4; VOICE_KEY_CIPHERTEXT_BYTES],
+        })
+        .expect("sign");
+        ciphertext.verify().expect("verify");
+        assert_eq!(ciphertext.kind.voice_channel(), Some(channel));
+        assert_eq!(ciphertext.kind.voice_key_target(), Some((channel, peer)));
+
+        let confirm = sign(ControlKind::VoiceKeyConfirm {
+            channel_id: channel,
+            epoch: 1,
+            to: peer,
+            tag: [5; 32],
+        })
+        .expect("sign");
+        confirm.verify().expect("verify");
+        assert_eq!(confirm.kind.voice_channel(), Some(channel));
+        assert_eq!(confirm.kind.voice_key_target(), Some((channel, peer)));
+
+        let short = sign(ControlKind::VoiceKeyCiphertext {
+            channel_id: channel,
+            epoch: 1,
+            to: peer,
+            ciphertext: vec![4; 10],
+        });
+        assert!(matches!(short, Err(ControlError::Invalid(_))));
     }
 
     #[test]
@@ -889,5 +1092,145 @@ mod tests {
         assert_eq!(frame.kind.voice_channel(), Some(channel));
         assert_eq!(frame.kind.nat_target(), Some((channel, peer)));
         assert_eq!(frame.kind.rtc_target(), None);
+    }
+
+    #[test]
+    fn a_nat_candidate_is_bounded_and_names_an_address() {
+        let identity = Identity::generate();
+        let too_many = ControlKind::NatCandidate {
+            channel_id: ChannelId([2; 16]),
+            to: AuthorId([3; 32]),
+            endpoint: "198.51.100.7:5000".to_string(),
+            predicted: vec![5001; MAX_NAT_PREDICTED_PORTS + 1],
+            ssrc: 1,
+        };
+        assert!(matches!(
+            ControlFrame::sign(
+                &identity,
+                guild(),
+                SessionId::for_guild(guild()),
+                0,
+                too_many,
+                1
+            ),
+            Err(ControlError::Invalid(_))
+        ));
+
+        let bad_endpoint = ControlKind::NatCandidate {
+            channel_id: ChannelId([2; 16]),
+            to: AuthorId([3; 32]),
+            endpoint: "not an address".to_string(),
+            predicted: vec![5001],
+            ssrc: 1,
+        };
+        assert!(matches!(
+            ControlFrame::sign(
+                &identity,
+                guild(),
+                SessionId::for_guild(guild()),
+                0,
+                bad_endpoint,
+                1
+            ),
+            Err(ControlError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_quality_frame_round_trips_and_names_its_channel() {
+        let identity = Identity::generate();
+        let channel = ChannelId([2; 16]);
+        let frame = ControlFrame::sign(
+            &identity,
+            guild(),
+            SessionId::for_voice_channel(guild(), channel),
+            0,
+            ControlKind::VoiceQuality {
+                channel_id: channel,
+                window_ms: 2_000,
+                reports: vec![PeerQuality {
+                    sender: AuthorId([3; 32]),
+                    loss_permille: 40,
+                    received: 48,
+                    expected: 50,
+                }],
+            },
+            1,
+        )
+        .expect("sign");
+        frame.verify().expect("verify");
+        assert_eq!(frame.kind.voice_channel(), Some(channel));
+        assert_eq!(CONTROL_VERSION, 11);
+    }
+
+    #[test]
+    fn a_quality_frame_refuses_bad_values() {
+        let channel = ChannelId([2; 16]);
+        for reports in [
+            vec![PeerQuality {
+                sender: AuthorId([3; 32]),
+                loss_permille: 1_001,
+                received: 1,
+                expected: 1,
+            }],
+            vec![PeerQuality {
+                sender: AuthorId([3; 32]),
+                loss_permille: 0,
+                received: 2,
+                expected: 1,
+            }],
+        ] {
+            let kind = ControlKind::VoiceQuality {
+                channel_id: channel,
+                window_ms: 2_000,
+                reports,
+            };
+            assert!(validate_kind(&kind).is_err());
+        }
+        assert!(
+            validate_kind(&ControlKind::VoiceQuality {
+                channel_id: channel,
+                window_ms: 10,
+                reports: vec![],
+            })
+            .is_err()
+        );
+        let repeated = vec![
+            PeerQuality {
+                sender: AuthorId([3; 32]),
+                loss_permille: 0,
+                received: 1,
+                expected: 1,
+            };
+            2
+        ];
+        assert!(
+            validate_kind(&ControlKind::VoiceQuality {
+                channel_id: channel,
+                window_ms: 2_000,
+                reports: repeated,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_carries_the_source_profile() {
+        let identity = Identity::generate();
+        let channel = ChannelId([2; 16]);
+        let frame = ControlFrame::sign(
+            &identity,
+            guild(),
+            SessionId::for_voice_channel(guild(), channel),
+            0,
+            ControlKind::VoiceHeartbeat {
+                channel_id: channel,
+                profile: VoiceProfile::Low,
+            },
+            1,
+        )
+        .expect("sign");
+        frame.verify().expect("verify");
+        assert_eq!(frame.kind.voice_channel(), Some(channel));
     }
 }

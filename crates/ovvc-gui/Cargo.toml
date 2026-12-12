@@ -50,6 +50,7 @@ tokio = { workspace = true }
 # needs DX12 explicitly or wgpu panics at startup with no implemented backend.
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { workspace = true, optional = true, features = ["x11", "wayland"] }
+libc.workspace = true
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"], optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
@@ -60,6 +61,9 @@ eframe = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The headless test support builds its own render state on top of the wgpu
+# renderer that egui_kittest would otherwise create once per test.
+egui-wgpu = "0.37.0"
 egui_kittest = { version = "0.37.0", features = ["wgpu"] }
 ovvc-media = { path = "../ovvc-media" }
 tempfile.workspace = true

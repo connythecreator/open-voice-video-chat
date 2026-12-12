@@ -6,6 +6,7 @@
 # live call needs two machines, or two independent sets of audio devices,
 # because two daemons on one machine share the default source and sink.
 set -euo pipefail
+export OVVC_NET_ALLOW_LOCAL=1
 
 cd "$(dirname "$0")/.."
 

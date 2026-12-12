@@ -15,6 +15,7 @@ base64.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+ml-dsa.workspace = true
 postcard.workspace = true
 rand.workspace = true
 serde.workspace = true

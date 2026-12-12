@@ -64,9 +64,9 @@ pub struct Priority {
     pub worst_rtt_ms: u32,
     /// Packet loss percentage to the call members.
     pub loss_pct: u8,
-    /// Call members this peer cannot reach. A non-zero value makes a
-    /// candidate ineligible, because a hub some leaves cannot reach cannot
-    /// serve the call.
+    /// Call members this peer cannot reach. Advertised for diagnosis. It is
+    /// not currently sampled, so it is neither an eligibility floor nor a
+    /// ranking field.
     pub unreachable_members: u8,
     /// How many members this peer measured. Advertised so another peer can
     /// see how stale the reachability numbers are.
@@ -120,11 +120,11 @@ impl Priority {
     ///
     /// Eligibility comes before ranking: a peer below an upload, download,
     /// CPU, latency or loss floor is not a candidate, however high its trust
-    /// tier. `unreachable_members != 0` is the hard reachability floor.
+    /// tier. Reachability is the measured `reachability` score, not the
+    /// unsampled `unreachable_members` count.
     pub fn is_eligible(&self, config: &ElectionConfig) -> bool {
         self.trust_tier >= config.min_trust_tier
             && self.reachability > 0
-            && self.unreachable_members == 0
             && self.upload_kbps >= config.min_upload_kbps
             && self.download_kbps >= config.min_download_kbps
             && self.cpu_load_pct <= config.max_cpu_load_pct
@@ -212,7 +212,6 @@ impl Ord for Priority {
         self.trust_tier
             .cmp(&other.trust_tier)
             .then(self.reachability.cmp(&other.reachability))
-            .then(other.unreachable_members.cmp(&self.unreachable_members))
             .then(
                 rank_bucket_u32(other.worst_rtt_ms, RTT_RANK_BUCKET_MS)
                     .cmp(&rank_bucket_u32(self.worst_rtt_ms, RTT_RANK_BUCKET_MS)),
@@ -260,7 +259,7 @@ impl Ord for Priority {
         // `member_count` is likewise not a ranking field. It says how many
         // members a candidate measured, so using it as an advantage would
         // reward whoever joined the call last and saw the fullest roster.
-        // Reachability is enforced by `unreachable_members`, which is a floor.
+        // `unreachable_members` is not sampled, so it is not ranked either.
     }
 }
 
@@ -1448,20 +1447,18 @@ mod tests {
             bob,
             "eligible candidates sort before ineligible ones"
         );
+    }
 
-        // A hub that cannot reach a member is ineligible even with capacity.
-        let carol = AuthorId([3; 32]);
-        election.claim(
-            carol,
-            Priority {
-                trust_tier: 9,
-                upload_kbps: 9_000,
-                unreachable_members: 1,
-                ..Priority::local()
-            },
-            0,
+    #[test]
+    fn an_unsampled_unreachable_count_is_not_an_eligibility_floor() {
+        let priority = Priority {
+            unreachable_members: 1,
+            ..Priority::local()
+        };
+        assert!(
+            priority.is_eligible(&ElectionConfig::default()),
+            "the field is advertised for diagnosis, not measured"
         );
-        assert_ne!(election.master().unwrap().author, carol);
     }
 
     #[test]

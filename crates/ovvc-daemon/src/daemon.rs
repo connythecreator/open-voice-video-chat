@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -15,25 +15,30 @@ use ovvc_audio::{
     AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
     BackendKind, EngineConfig, HubMixer, ListenerFrame, ListenerOutcome, SendOutcome,
 };
-use ovvc_client::{Client, ClientError, ClientEvent, Invite, NetworkOptions};
+use ovvc_client::{Client, ClientError, ClientEvent, Invite, MAX_PAGE, NetworkOptions};
 use ovvc_control::{
     ControlFrame, ControlKind, Priority, SessionId, VoiceChange, VoiceSnapshot, now_ms,
 };
 use ovvc_core::model::now_unix;
 use ovvc_core::{
-    AuthorId, ChannelId, ChannelKind, Diagnostic, ErrorClass, EventKind, GuildId, GuildPolicy,
-    SearchHit as CoreSearchHit, has_mention_syntax,
+    AuthorId, ChannelId, ChannelKind, Diagnostic, ErrorClass, EventKind, FriendEntry, GuildId,
+    GuildPolicy, RequestPolicy, SearchHit as CoreSearchHit, SocialGraph, SocialSettings,
+    SyncCursor, has_mention_syntax, toggle_id,
 };
 use ovvc_crypto::StreamSealer;
 use ovvc_crypto::{CryptoError, KeyTopology, MediaKeyring};
 use ovvc_ipc::{
     AudioDeviceDto, ChannelTreeDto, ConnectionStateDto, DAEMON_CAPABILITIES, DaemonCapabilities,
     DaemonEvent, DaemonStatusDto, Endpoint, IpcError, NatProfileDto, NetworkOptionsDto,
-    NotificationSettings, Op, PeerSnapshot, PolicyView, Reply, VideoSourceKind, VoiceAudioStats,
+    NotificationSettings, Op, PEER_BLOCKED, PeerSnapshot, PolicyView, Reply, VideoOptions,
+    VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_media::call::CallId;
 use ovvc_media::rtp::{FrameMeta, FrameSource};
-use ovvc_media::{CallTopology, MediaKind, MediaPacket, VideoReassembler};
+use ovvc_media::{
+    CallTopology, MediaKind, MediaLimits, MediaPacket, PeerQuality, ProfileSet, VideoReassembler,
+    VoiceProfile, common_profiles,
+};
 use ovvc_rtc::nat_punch::punch_nonce;
 use ovvc_rtc::udp_media::{
     DEFAULT_AUDIO_MTU, DEFAULT_VIDEO_MTU, OutgoingFrame, Punch, UdpMediaConfig, UdpMediaEvent,
@@ -56,6 +61,7 @@ use crate::control_hub::{ControlHub, HubOutcome};
 use crate::daemon_log::DaemonLog;
 use crate::network_state::{self, SavedNetwork};
 use crate::notifications::{NotificationFilter, notification_reason};
+use crate::plugins::{CommandRequest, PluginRuntime, parse_slash};
 use crate::settings;
 use crate::video::{VideoEventEnvelope, VideoServiceConfig, VideoServiceEvent};
 
@@ -194,6 +200,44 @@ fn push_unique(list: &mut Vec<String>, value: String) {
     }
 }
 
+/// Keep only the quality samples about the local sender.
+fn local_quality_reports(local: AuthorId, reports: &[PeerQuality]) -> Vec<PeerQuality> {
+    reports
+        .iter()
+        .filter(|report| report.sender == local)
+        .copied()
+        .collect()
+}
+
+/// The profiles a call may choose between: the roster's common set, capped by
+/// the configured ceiling, and limited to the codecs this build encodes.
+fn allowed_profiles(
+    members: impl IntoIterator<Item = ProfileSet>,
+    ceiling: VoiceProfile,
+) -> ProfileSet {
+    common_profiles(members)
+        .intersection(ProfileSet::at_or_below(ceiling))
+        .intersection(ProfileSet::OPUS)
+}
+
+/// Why a call whose roster leaves no encodable profile cannot start or
+/// continue.
+const NO_COMMON_PROFILE: &str = "no common voice profile: every call member \
+    must advertise Opus Standard or Low (Codec 2 is not implemented)";
+
+/// Reject an empty allowed set before it reaches an encoder.
+///
+/// The spec's anti-goal forbids a silent fallback that reports a profile the
+/// call cannot encode. A join is refused and a call that loses its last
+/// common profile has its audio stopped rather than left on the old encoder.
+fn require_profiles(allowed: ProfileSet) -> Result<ProfileSet, &'static str> {
+    if allowed == ProfileSet::NONE {
+        Err(NO_COMMON_PROFILE)
+    } else {
+        Ok(allowed)
+    }
+}
+
 /// One running audio service and the last counters it reported.
 struct AudioCall {
     handle: AudioHandle,
@@ -205,6 +249,14 @@ struct AudioCall {
     /// one.
     generation: u64,
     last_stats: Option<VoiceAudioStats>,
+    /// The newest receive-quality samples from this call's audio service.
+    quality: Vec<PeerQuality>,
+    /// When the daemon last broadcast a quality frame for this call.
+    last_quality_sent_ms: u64,
+    /// The profile the local encoder currently targets.
+    profile: VoiceProfile,
+    /// The profiles this call may choose between.
+    allowed: ProfileSet,
 }
 
 /// One running video capture service and the source it is running.
@@ -256,11 +308,11 @@ struct CallCrypto {
     hub: Option<AuthorId>,
     /// Peer public keys already installed, so a repeated `VoiceKey` frame does
     /// not rebuild a cipher and reset its send counter and replay window.
-    installed: HashMap<AuthorId, (u32, [u8; 32])>,
+    installed: HashMap<AuthorId, (u32, Vec<u8>)>,
     /// The epoch and public key last accepted by the hub, with the time it was
     /// published. `None` means the publish failed or was lost before it could
     /// be confirmed, so the reconcile tick must publish again.
-    published: Option<(u32, [u8; 32], u64)>,
+    published: Option<(u32, Vec<u8>, u64)>,
     /// Whether this keyring has ever converged with the call's epoch, either
     /// by installing a peer key or by adopting a peer's epoch. A fresh keyring
     /// may jump straight to the call's epoch once; after that the advance cap
@@ -384,19 +436,31 @@ fn plan_epoch_update(
 /// republished after [`KEY_REPUBLISH_INTERVAL_MS`], which recovers from a
 /// frame the network dropped.
 fn key_publication_due(
-    published: Option<(u32, [u8; 32], u64)>,
+    published: Option<(u32, Vec<u8>, u64)>,
     epoch: u32,
-    public_key: [u8; 32],
+    encapsulation_key: &[u8],
     now: u64,
 ) -> bool {
     match published {
         None => true,
         Some((published_epoch, published_key, published_at)) => {
             published_epoch != epoch
-                || published_key != public_key
+                || published_key.as_slice() != encapsulation_key
                 || now.saturating_sub(published_at) >= KEY_REPUBLISH_INTERVAL_MS
         }
     }
+}
+
+/// What a slash command resolved to.
+///
+/// The only action a plugin can request is the invoking user's reaction; there
+/// is no message-body variant, so a resolved command can never post.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommandAction {
+    /// Not a plugin command (or no plugin surface): post the body unchanged.
+    Pass(String),
+    /// Add this reaction as the invoking author through the reaction path.
+    React(String),
 }
 
 pub struct Daemon {
@@ -430,6 +494,9 @@ pub struct Daemon {
     rtc_generation: AtomicU64,
     /// Video capture services keyed by the call they serve.
     video: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), VideoCall>>,
+    /// Camera and screen capture settings for the next capture. Seeded from
+    /// the configuration and changed at runtime by [`Op::SetVideoOptions`].
+    video_options: Mutex<VideoOptions>,
     /// Next video service generation, matching the audio rule.
     video_generation: AtomicU64,
     /// Serialises start and stop, so two concurrent IPC requests cannot each
@@ -443,6 +510,9 @@ pub struct Daemon {
     /// Completed UDP frames, drained by the UDP pump.
     udp_frames: mpsc::Sender<UdpFrameEvent>,
     udp_frame_rx: tokio::sync::Mutex<Option<mpsc::Receiver<UdpFrameEvent>>>,
+    /// The configured STUN observers, resolved once so a call join does not
+    /// repeat DNS per media peer.
+    stun_observers: tokio::sync::OnceCell<Vec<std::net::SocketAddr>>,
     /// Incoming fragment reassembly per call.
     video_reassembly: Mutex<HashMap<(GuildId, ChannelId), VideoReassembler>>,
     /// Outgoing fragment ids and sequence numbers per call.
@@ -482,6 +552,13 @@ pub struct Daemon {
     /// Notification preferences, shared with the desktop notifier so a mute
     /// applies to both the in-app alert and the popup.
     settings: Arc<Mutex<NotificationSettings>>,
+    /// The locally configured plugin host. Inactive (and doing no work) unless
+    /// `plugins.dirs` names a directory and the policy allows third-party code.
+    plugins: PluginRuntime,
+    /// The local friend graph, folded from signed friend events.
+    social: Mutex<SocialGraph>,
+    /// Local-only social preferences: privacy settings and the block list.
+    social_store: Mutex<ovvc_config::SocialStore>,
     /// Which guilds were online when the daemon last stopped, so a restart
     /// rejoins the peer network instead of silently going offline.
     saved_network: Mutex<Vec<SavedNetwork>>,
@@ -489,12 +566,195 @@ pub struct Daemon {
     /// one of these back while it is still working through its list: the click
     /// wins over the saved intent, and the intent is kept for the next start.
     session_offline: Mutex<HashSet<GuildId>>,
+    /// Filesystem root the firewall check reads. Production is `/`; a unit test
+    /// swaps in a fixture directory so the check is deterministic without
+    /// touching the host.
+    firewall_root: PathBuf,
+    /// Ports already reported as firewall-blocked, so a repair retry does not
+    /// repeat the same warning every interval.
+    firewall_warned: Mutex<HashSet<u16>>,
     /// Last automatic voice resync per call, so a burst of diverging frames
     /// produces one announcement rather than one per frame.
     voice_resync_at: Mutex<HashMap<(GuildId, ChannelId), u64>>,
     /// The bounded diagnostic log beside the store.
     log: DaemonLog,
+    /// Whether the low-bandwidth transport/media profile is on. Start value
+    /// comes from the configuration; [`Op::SetLowBandwidth`] may toggle it.
+    low_bandwidth: AtomicBool,
     shutdown: watch::Sender<bool>,
+}
+
+/// Seed the runtime capture options from the layered configuration.
+fn video_options_from_config(video: &ovvc_config::VideoConfig) -> VideoOptions {
+    VideoOptions {
+        camera_index: video.camera_index,
+        screen_width: video.screen_width,
+        screen_height: video.screen_height,
+        screen_fps: video.screen_fps,
+        screen_cursor: video.screen_cursor,
+        screen_quality: video.screen_quality,
+    }
+}
+
+/// Whether a request policy accepts an incoming friend request.
+///
+/// `Nobody` ignores the request entirely, so it creates no relationship row.
+/// `FriendsOfFriends` needs an accepted edge on both sides of one shared
+/// friend; that is computed from signed edges only, never from a peer's claim.
+fn friend_request_allowed(
+    graph: &SocialGraph,
+    settings: &SocialSettings,
+    me: AuthorId,
+    requester: AuthorId,
+) -> bool {
+    if graph.is_blocked(requester) {
+        return false;
+    }
+    match settings.requests {
+        RequestPolicy::Everyone => true,
+        RequestPolicy::Nobody => false,
+        RequestPolicy::FriendsOfFriends => graph.mutual_friend(me, requester),
+    }
+}
+
+/// Fold one event into `graph`, dropping an inbound request the policy says to
+/// ignore.
+///
+/// An ignored request creates no relationship row; the signed event remains in
+/// the guild log and a later request that the policy accepts still works.
+fn apply_social_event(
+    graph: &mut SocialGraph,
+    settings: &SocialSettings,
+    me: AuthorId,
+    event: &ovvc_core::SignedEvent,
+) -> bool {
+    if let EventKind::FriendRequested { peer } = &event.body.kind
+        && event.body.author != me
+        && *peer == me
+        && !friend_request_allowed(graph, settings, me, event.body.author)
+    {
+        return false;
+    }
+    graph.apply(event, me)
+}
+
+/// Fold friend events from the known guilds into a fresh graph.
+///
+/// A full scan of every guild is bounded to [`SOCIAL_SCAN_PAGES`] pages of
+/// [`SOCIAL_SCAN_PAGE`] events per guild, which is far beyond the number of
+/// friend events a normal community records. A deployment with a larger log
+/// still converges for every event that arrives live; older relationship rows
+/// beyond the bound are simply not preloaded on startup. The client's store
+/// also indexes per guild, so an absent or unreadable guild is skipped rather
+/// than failing the daemon.
+fn build_social_graph(client: &Client, store: &ovvc_config::SocialStore) -> SocialGraph {
+    const SOCIAL_SCAN_PAGE: usize = 500;
+    const SOCIAL_SCAN_PAGES: usize = 64;
+
+    let me = client.author_id();
+    let settings = store.settings().clone();
+    let mut graph = SocialGraph::default();
+    // Seed blocks first: a blocked row is never replaced by an event, even
+    // while the historical log is being folded.
+    for author in store.blocked() {
+        graph.block(author);
+    }
+    let Ok(guilds) = client.list_guilds() else {
+        return graph;
+    };
+    for guild in guilds {
+        let mut cursor = SyncCursor::start();
+        for _ in 0..SOCIAL_SCAN_PAGES {
+            let Ok(page) = client.events_since(guild.id, Some(cursor), SOCIAL_SCAN_PAGE) else {
+                break;
+            };
+            for event in &page.events {
+                if let EventKind::FriendRequested { peer } = &event.body.kind
+                    && event.body.author != me
+                    && *peer == me
+                    && !friend_request_allowed(&graph, &settings, me, event.body.author)
+                {
+                    continue;
+                }
+                graph.apply(event, me);
+            }
+            let Some(last) = page.events.last() else {
+                break;
+            };
+            if !page.more {
+                break;
+            }
+            match SyncCursor::after(last) {
+                Ok(next) => cursor = next,
+                Err(_) => break,
+            }
+        }
+    }
+    graph
+}
+
+/// Build the capture thread's settings from the live options.
+///
+/// This is separate from [`Daemon::start_video`] so a unit test can prove the
+/// mapping without opening a real capture device.
+fn video_service_config(
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    source: VideoSourceKind,
+    generation: u64,
+    options: &VideoOptions,
+) -> VideoServiceConfig {
+    let screen = ScreenSettings {
+        width: options.screen_width,
+        height: options.screen_height,
+        frame_rate_num: options.screen_fps,
+        frame_rate_den: 1,
+        cursor: options.screen_cursor,
+        multiple: false,
+    };
+    let keyframe_interval = match source {
+        // One second of frames: the worst recovery after a dropped frame
+        // stays inside the latency budget without forcing a keyframe.
+        VideoSourceKind::Screen => u64::from(screen.frame_rate_num.max(1)),
+        VideoSourceKind::Camera => 60,
+    };
+    VideoServiceConfig {
+        guild_id,
+        channel_id,
+        source,
+        camera_index: options.camera_index as usize,
+        screen,
+        keyframe_interval,
+        encoder: FfmpegSettings {
+            crf: u32::from(options.screen_quality),
+            keyframe_interval,
+            ..FfmpegSettings::default()
+        },
+        generation,
+    }
+}
+
+/// Whether a running capture of `source` needs restarting for `new`.
+///
+/// A camera keeps its own native size and rate, so only its index and the
+/// shared encoder quality matter. A screen capture uses every screen field.
+fn video_options_affect_source(
+    source: VideoSourceKind,
+    old: &VideoOptions,
+    new: &VideoOptions,
+) -> bool {
+    match source {
+        VideoSourceKind::Camera => {
+            old.camera_index != new.camera_index || old.screen_quality != new.screen_quality
+        }
+        VideoSourceKind::Screen => {
+            old.screen_width != new.screen_width
+                || old.screen_height != new.screen_height
+                || old.screen_fps != new.screen_fps
+                || old.screen_cursor != new.screen_cursor
+                || old.screen_quality != new.screen_quality
+        }
+    }
 }
 
 impl Daemon {
@@ -512,13 +772,44 @@ impl Daemon {
         let (rtc_events, rtc_event_rx) = mpsc::channel(RTC_EVENT_CAPACITY);
         let (video_events, video_event_rx) = mpsc::channel(VIDEO_EVENT_CAPACITY);
         let (udp_frames, udp_frame_rx) = mpsc::channel(VIDEO_EVENT_CAPACITY);
-        let control =
-            ControlHub::with_media_policy(client.identity().clone(), config.policy.media.clone());
+        let low_bandwidth_enabled = config.low_bandwidth.enabled;
+        let media_limits = if low_bandwidth_enabled {
+            MediaLimits::low_bandwidth()
+        } else {
+            MediaLimits::default()
+        };
+        client.set_low_bandwidth(config.low_bandwidth_transport());
+        let control = ControlHub::with_media_policy_and_limits(
+            client.identity().clone(),
+            config.effective_media_policy(),
+            media_limits,
+        );
         let settings = Arc::new(Mutex::new(settings::load(&data_dir)));
         let saved_network = Mutex::new(network_state::load(&data_dir));
         let audio_devices = Mutex::new(audio_devices::load(&data_dir));
+        let video_options = Mutex::new(video_options_from_config(&config.video));
         let log = DaemonLog::new(&data_dir, env!("CARGO_PKG_VERSION"), std::process::id());
-        Self {
+        let (plugins, plugin_messages) = PluginRuntime::load(&config.plugins);
+        let social_store = ovvc_config::SocialStore::load_from(data_dir.join("social.json"));
+        // Ruling: the bounded startup scan is accepted. `build_social_graph`
+        // reads at most 32 x 500 events per guild and only folds the two small
+        // friend event kinds; it must be ready before the first inbound DM can
+        // be gated, and moving it behind the first `ListFriends` would let a
+        // frontend that never asks (TUI/CLI) miss a friend's DM while the
+        // setting is off. A later lazy pass can keep this same bound and merge
+        // with `is_newer`; until then the cost is bounded and measured at
+        // daemon start, not per frame.
+        let social = build_social_graph(&client, &social_store);
+        let allowed = social_store.settings().allow_non_friend_dms;
+        let friends: Vec<_> = social
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.state == ovvc_core::FriendState::Friends)
+            .map(|entry| entry.author)
+            .collect();
+        let blocked = social_store.blocked();
+        client.set_direct_policy(allowed, &friends, &blocked);
+        let daemon = Self {
             client,
             config,
             data_dir,
@@ -533,6 +824,7 @@ impl Daemon {
             rtc: tokio::sync::Mutex::new(HashMap::new()),
             rtc_generation: AtomicU64::new(0),
             video: tokio::sync::Mutex::new(HashMap::new()),
+            video_options,
             video_generation: AtomicU64::new(0),
             video_control: tokio::sync::Mutex::new(()),
             video_events,
@@ -540,6 +832,7 @@ impl Daemon {
             udp: tokio::sync::Mutex::new(HashMap::new()),
             udp_frames,
             udp_frame_rx: tokio::sync::Mutex::new(Some(udp_frame_rx)),
+            stun_observers: tokio::sync::OnceCell::new(),
             video_reassembly: Mutex::new(HashMap::new()),
             video_counters: Mutex::new(HashMap::new()),
             crypto: tokio::sync::Mutex::new(HashMap::new()),
@@ -556,12 +849,24 @@ impl Daemon {
             control: tokio::sync::Mutex::new(control),
             notifications: Mutex::new(NotificationFilter::new()),
             settings,
+            plugins,
+            social: Mutex::new(social),
+            social_store: Mutex::new(social_store),
             saved_network,
             session_offline: Mutex::new(HashSet::new()),
+            firewall_root: PathBuf::from("/"),
+            firewall_warned: Mutex::new(HashSet::new()),
             voice_resync_at: Mutex::new(HashMap::new()),
             log,
+            low_bandwidth: AtomicBool::new(low_bandwidth_enabled),
             shutdown,
+        };
+        // Plugin refusals and start failures are logged with their distinct
+        // error and never stop the daemon.
+        for message in plugin_messages {
+            daemon.log_only(ErrorClass::Operational, None, "plugin", message);
         }
+        daemon
     }
 
     /// The shared settings handle, for the desktop notifier.
@@ -574,6 +879,150 @@ impl Daemon {
             .lock()
             .expect("settings mutex poisoned")
             .clone()
+    }
+
+    /// The local privacy settings.
+    fn social_settings(&self) -> SocialSettings {
+        self.social_store
+            .lock()
+            .expect("social store mutex poisoned")
+            .settings()
+            .clone()
+    }
+
+    /// Every non-empty relationship row, sorted by author.
+    fn friend_entries(&self) -> Vec<FriendEntry> {
+        self.social
+            .lock()
+            .expect("social graph mutex poisoned")
+            .entries()
+    }
+
+    /// Fold one signed friend event into the live graph, honouring the local
+    /// request policy. Returns whether the local view changed.
+    fn apply_social_event(&self, event: &ovvc_core::SignedEvent) -> bool {
+        let me = self.client.author_id();
+        let settings = self.social_settings();
+        let changed = {
+            let mut graph = self.social.lock().expect("social graph mutex poisoned");
+            apply_social_event(&mut graph, &settings, me, event)
+        };
+        if changed {
+            self.refresh_direct_policy();
+        }
+        changed
+    }
+
+    /// Push the current settings, friends and blocks into the client's inbound
+    /// DM gate. Turning non-friend DMs on also resumes the announcements that
+    /// were stored while they were hidden.
+    fn refresh_direct_policy(&self) {
+        let (allowed, blocked) = {
+            let store = self
+                .social_store
+                .lock()
+                .expect("social store mutex poisoned");
+            (store.settings().allow_non_friend_dms, store.blocked())
+        };
+        let friends: Vec<_> = self
+            .friend_entries()
+            .into_iter()
+            .filter(|entry| entry.state == ovvc_core::FriendState::Friends)
+            .map(|entry| entry.author)
+            .collect();
+        self.client.set_direct_policy(allowed, &friends, &blocked);
+        if allowed {
+            let client = std::sync::Arc::clone(&self.client);
+            tokio::spawn(async move {
+                let _ = client.resume_direct_messages().await;
+            });
+        }
+    }
+
+    /// Tell frontends the friend list changed, if it did.
+    fn emit_friends_if_changed(&self, changed: bool) {
+        if changed {
+            self.emit(DaemonEvent::FriendsChanged {
+                friends: self.friend_entries(),
+            });
+        }
+    }
+
+    /// The local friend graph as a sorted list.
+    pub fn friends(&self) -> Vec<FriendEntry> {
+        self.social
+            .lock()
+            .expect("social graph mutex poisoned")
+            .entries()
+    }
+
+    /// Replace the persisted privacy settings.
+    fn set_social_settings(&self, settings: SocialSettings) -> Result<(), IpcError> {
+        self.social_store
+            .lock()
+            .expect("social store mutex poisoned")
+            .set_settings(settings)
+            .map_err(|error| IpcError::internal(format!("save social settings: {error}")))?;
+        self.refresh_direct_policy();
+        Ok(())
+    }
+
+    /// Apply a local block change to the store and the live graph, then tell
+    /// frontends the list moved.
+    fn set_peer_blocked(&self, peer: AuthorId, blocked: bool) -> Result<(), IpcError> {
+        {
+            let mut store = self
+                .social_store
+                .lock()
+                .expect("social store mutex poisoned");
+            if blocked {
+                store.block(peer)
+            } else {
+                store.unblock(peer)
+            }
+            .map_err(|error| IpcError::internal(format!("save social block: {error}")))?;
+        }
+        {
+            let mut graph = self.social.lock().expect("social graph mutex poisoned");
+            if blocked {
+                graph.block(peer);
+            } else {
+                graph.unblock(peer);
+            }
+        }
+        self.refresh_direct_policy();
+        self.emit(DaemonEvent::FriendsChanged {
+            friends: self.friends(),
+        });
+        Ok(())
+    }
+
+    /// Enforce the friendship and block rules for starting or opening a direct
+    /// message with `peer`.
+    ///
+    /// `context` is the shared guild an open names. The guild founder is
+    /// allowed even when the friendship rules would otherwise refuse, which is
+    /// the one trusted introduction a community already has. A direct call
+    /// passes `None`: it lives inside a conversation that was already allowed,
+    /// so only the local block can refuse it.
+    fn dm_privacy_check(&self, _context: Option<GuildId>, peer: AuthorId) -> Result<(), IpcError> {
+        if peer == self.client.author_id() {
+            return Ok(());
+        }
+        let blocked = self
+            .social_store
+            .lock()
+            .expect("social store mutex poisoned")
+            .is_blocked(peer);
+        if blocked {
+            return Err(IpcError::invalid(format!(
+                "{PEER_BLOCKED}: this person is blocked"
+            )));
+        }
+        // `allow_non_friend_dms` is inbound consent. An outbound message to a
+        // member of a shared commune is never refused here; the client gate
+        // decides whether an incoming unsolicited DM is shown.
+        Ok(())
     }
 
     /// Apply one preference change to the daemon's copy and persist it.
@@ -657,6 +1106,42 @@ impl Daemon {
 
     pub fn request_shutdown(&self) {
         let _ = self.shutdown.send(true);
+    }
+
+    /// Warn once when an active host firewall would block the inbound listen
+    /// port a node was started with.
+    ///
+    /// This never blocks startup and never changes a rule. It reads the files
+    /// a non-root user can read and reports `Blocked` or `Unknown` with the
+    /// exact command a person can run. A port already warned in this process
+    /// is skipped, so the repair tick cannot repeat the line.
+    fn warn_if_firewall_blocks(&self, guild_id: Option<GuildId>, listen: &[String]) {
+        for port in ovvc_net::firewall::concrete_tcp_ports(listen) {
+            let report = ovvc_net::firewall::check_in(&self.firewall_root, port);
+            if !report.verdict.needs_warning() {
+                continue;
+            }
+            let first = self
+                .firewall_warned
+                .lock()
+                .expect("firewall warning mutex poisoned")
+                .insert(port);
+            if !first {
+                continue;
+            }
+            let mut message = format!(
+                "host firewall may block inbound TCP {port}: {}",
+                report.summary_line()
+            );
+            if let ovvc_net::firewall::Verdict::Unknown(reason) = &report.verdict {
+                message.push_str(&format!(" ({reason})"));
+            }
+            let commands = report.commands_line();
+            if !commands.is_empty() {
+                message.push_str(&format!("; allow it with: {commands}"));
+            }
+            self.report(ErrorClass::Operational, guild_id, "firewall", message);
+        }
     }
 
     // --- peer-network intent ----------------------------------------------
@@ -811,6 +1296,7 @@ impl Daemon {
                     continue;
                 }
             };
+            let listen = intent.listen.clone();
             match self.client.connect(guild_id, options).await {
                 Ok(()) => {
                     // The connect itself takes time. A frontend may have sent
@@ -825,6 +1311,7 @@ impl Daemon {
                             .remove(guild_id);
                         continue;
                     }
+                    self.warn_if_firewall_blocks(Some(guild_id), &listen);
                     self.network
                         .lock()
                         .expect("network state mutex poisoned")
@@ -901,6 +1388,7 @@ impl Daemon {
                     continue;
                 }
             };
+            let listen = intent.listen.clone();
             match self.client.connect(guild_id, options).await {
                 Ok(()) => {
                     if self.is_session_offline(guild_id) {
@@ -910,6 +1398,7 @@ impl Daemon {
                             .expect("network state mutex poisoned")
                             .remove(guild_id);
                     } else {
+                        self.warn_if_firewall_blocks(Some(guild_id), &listen);
                         self.network
                             .lock()
                             .expect("network state mutex poisoned")
@@ -997,10 +1486,14 @@ fn nat_profile_dto(profile: ovvc_net::NatProfile) -> NatProfileDto {
     }
 }
 
-fn engine_config(config: &ovvc_config::Config) -> Result<EngineConfig, String> {
+fn engine_config(
+    config: &ovvc_config::Config,
+    allowed: ProfileSet,
+    profile_name: &str,
+) -> Result<EngineConfig, String> {
     let settings = &config.audio;
-    let profile = ovvc_media::VoiceProfile::from_name(&settings.profile)
-        .ok_or_else(|| format!("unknown voice profile {:?}", settings.profile))?;
+    let profile = ovvc_media::VoiceProfile::from_name(profile_name)
+        .ok_or_else(|| format!("unknown voice profile {profile_name:?}"))?;
     let pipelines = match &settings.pipeline {
         Some(path) => ovvc_audio::pipeline_config::load(path).map_err(|error| {
             format!(
@@ -1014,7 +1507,8 @@ fn engine_config(config: &ovvc_config::Config) -> Result<EngineConfig, String> {
         sample_rate: settings.sample_rate,
         frame_ms: settings.frame_ms,
         channels: 1,
-        bitrate_kbps: profile.bitrate_kbps(),
+        profile_ceiling: profile,
+        allowed_profiles: allowed,
         jitter_depth: DEFAULT_JITTER_DEPTH,
         capture_pipeline: pipelines.capture,
         playback_pipeline: pipelines.playback,
@@ -1128,6 +1622,14 @@ impl Daemon {
         push_to_talk: bool,
     ) -> Result<(), String> {
         let key = (guild_id, channel_id);
+        let allowed = match require_profiles(self.call_allowed_profiles(guild_id, channel_id).await)
+        {
+            Ok(allowed) => allowed,
+            Err(message) => {
+                self.report(ErrorClass::User, Some(guild_id), "voice profile", message);
+                return Err(message.to_string());
+            }
+        };
         // Hold the audio map lock across the check, the service spawn and the
         // insert. `spawn` is synchronous, so no await happens while the lock
         // is held, and two concurrent `VoiceJoin` requests cannot both spawn a
@@ -1137,7 +1639,8 @@ impl Daemon {
             return Ok(());
         }
 
-        let mut engine = match engine_config(&self.config) {
+        let mut engine = match engine_config(&self.config, allowed, self.effective_audio_profile())
+        {
             Ok(engine) => engine,
             Err(message) => {
                 self.report(
@@ -1162,6 +1665,7 @@ impl Daemon {
 
         let settings = &self.config.audio;
         let backend = BackendKind::parse(&settings.backend).unwrap_or_default();
+        let starting_profile = allowed.preferred().unwrap_or(engine.profile_ceiling);
         // An explicit backend this build cannot open must fail here rather
         // than start a service that immediately exits.
         if let Err(error) = ovvc_audio::validate_backend(backend) {
@@ -1213,6 +1717,10 @@ impl Daemon {
                 thread: Some(thread),
                 generation,
                 last_stats: None,
+                quality: Vec::new(),
+                last_quality_sent_ms: 0,
+                profile: starting_profile,
+                allowed,
             },
         );
         // Release the map before waiting on the service's first report, which
@@ -1324,24 +1832,8 @@ impl Daemon {
         }
         self.stop_video_locked(guild_id, channel_id).await;
         let generation = self.video_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let screen = ScreenSettings::default();
-        let keyframe_interval = match source {
-            VideoSourceKind::Screen => u64::from(screen.frame_rate_num.max(1)) * 2,
-            VideoSourceKind::Camera => 60,
-        };
-        let config = VideoServiceConfig {
-            guild_id,
-            channel_id,
-            source,
-            camera_index: 0,
-            screen,
-            keyframe_interval,
-            encoder: FfmpegSettings {
-                keyframe_interval,
-                ..FfmpegSettings::default()
-            },
-            generation,
-        };
+        let options = self.video_options();
+        let config = video_service_config(guild_id, channel_id, source, generation, &options);
         let (handle, thread) = crate::video::spawn(config, self.video_events.clone())?;
         self.video.lock().await.insert(
             (guild_id, channel_id),
@@ -1356,6 +1848,57 @@ impl Daemon {
         // (`Started`), not when the thread is spawned. A camera that is busy or
         // a portal the user cancels must not leave the call claiming video.
         Ok(())
+    }
+
+    /// The capture settings currently in force.
+    fn video_options(&self) -> VideoOptions {
+        self.video_options
+            .lock()
+            .expect("video options mutex poisoned")
+            .clone()
+    }
+
+    /// Apply new capture settings and restart any live capture they affect.
+    ///
+    /// Validation happens before the slot changes, so a refused write leaves
+    /// the old settings and every running capture untouched. A capture that
+    /// fails to restart is logged and left stopped: the roster flag is cleared
+    /// by the stop path, so the call never claims video it is no longer sending.
+    pub async fn set_video_options(&self, options: VideoOptions) -> Result<VideoOptions, String> {
+        options.validate()?;
+        let previous = {
+            let mut slot = self
+                .video_options
+                .lock()
+                .expect("video options mutex poisoned");
+            if *slot == options {
+                return Ok(options);
+            }
+            let previous = slot.clone();
+            *slot = options.clone();
+            previous
+        };
+        let running: Vec<(GuildId, ChannelId, VideoSourceKind)> = self
+            .video
+            .lock()
+            .await
+            .iter()
+            .map(|((guild_id, channel_id), call)| (*guild_id, *channel_id, call.source))
+            .collect();
+        for (guild_id, channel_id, source) in running {
+            if !video_options_affect_source(source, &previous, &options) {
+                continue;
+            }
+            if let Err(error) = self.start_video(guild_id, channel_id, source).await {
+                self.report(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "video options",
+                    format!("could not restart the capture with the new settings: {error}"),
+                );
+            }
+        }
+        Ok(options)
     }
 
     /// Stop the video capture for a call, if one is running.
@@ -1592,6 +2135,7 @@ impl Daemon {
             self.send_udp_video(
                 guild_id,
                 channel_id,
+                &call,
                 local,
                 source,
                 timestamp_ms,
@@ -1918,8 +2462,12 @@ impl Daemon {
             let mut keyring =
                 MediaKeyring::generate(self.client.author_id(), CallId::for_channel(channel_id));
             if force_rotate {
+                // Start above the epoch the call already announced, not at a
+                // fixed two: a rejoin into a mature call would otherwise
+                // publish a key every peer ignores as stale.
+                let next = announced_epoch.saturating_add(1).max(2);
                 keyring
-                    .adopt_hub(hub, 2)
+                    .adopt_hub(hub, next)
                     .map_err(|error| format!("could not rotate the call key: {error}"))?;
             }
             let keyring = Arc::new(RwLock::new(keyring));
@@ -1968,6 +2516,9 @@ impl Daemon {
             entry.installed.clear();
             entry.published = None;
             entry.advances_since_rotation = 0;
+            // A new roster term is a new transcript; errors counted against
+            // the key set that just retired must not follow the call.
+            entry.errors = 0;
         }
         Ok((Arc::clone(&entry.keyring), changed))
     }
@@ -1986,26 +2537,36 @@ impl Daemon {
         keyring: Arc<RwLock<MediaKeyring>>,
     ) -> bool {
         let published = match keyring.read() {
-            Ok(keys) => Some((keys.epoch(), keys.public_key())),
+            Ok(keys) => Some((keys.epoch(), keys.encapsulation_key().to_vec())),
             Err(_) => None,
         };
-        let Some((epoch, public_key)) = published else {
+        let Some((epoch, encapsulation_key)) = published else {
             return false;
         };
         let outcome = {
             let mut hub = self.control.lock().await;
-            hub.publish_voice_key(guild_id, channel_id, members, epoch, public_key, now_ms())
+            hub.publish_voice_key(
+                guild_id,
+                channel_id,
+                members,
+                epoch,
+                encapsulation_key.clone(),
+                now_ms(),
+            )
         };
         match outcome {
             Ok(outcome) => {
                 self.broadcast_outcome(outcome).await;
                 if let Some(entry) = self.crypto.lock().await.get_mut(&(guild_id, channel_id)) {
                     let still_current = match entry.keyring.read() {
-                        Ok(keys) => keys.epoch() == epoch && keys.public_key() == public_key,
+                        Ok(keys) => {
+                            keys.epoch() == epoch
+                                && keys.encapsulation_key() == encapsulation_key.as_slice()
+                        }
                         Err(_) => false,
                     };
                     if still_current {
-                        entry.published = Some((epoch, public_key, now_ms()));
+                        entry.published = Some((epoch, encapsulation_key, now_ms()));
                     }
                 }
                 true
@@ -2077,9 +2638,9 @@ impl Daemon {
             match crypto.get(&(guild_id, channel_id)) {
                 Some(entry) => match entry.keyring.read() {
                     Ok(keys) => key_publication_due(
-                        entry.published,
+                        entry.published.clone(),
                         keys.epoch(),
-                        keys.public_key(),
+                        keys.encapsulation_key(),
                         now_ms(),
                     ),
                     Err(_) => {
@@ -2108,12 +2669,13 @@ impl Daemon {
         let ControlKind::VoiceKey {
             channel_id,
             epoch,
-            public_key,
+            encapsulation_key,
         } = &frame.kind
         else {
             return;
         };
-        let (channel_id, epoch, public_key) = (*channel_id, *epoch, *public_key);
+        let (channel_id, epoch, encapsulation_key) =
+            (*channel_id, *epoch, encapsulation_key.clone());
         let members = self.members(guild_id);
         let snapshot = {
             let mut hub = self.control.lock().await;
@@ -2139,8 +2701,7 @@ impl Daemon {
         }
         let members: Vec<AuthorId> = call.members.iter().map(|member| member.author).collect();
         // Only a key peer for this member's side of the topology may install a
-        // cipher. In a star a leaf accepts the hub's key and nothing else, so
-        // a leaf-to-leaf key can never be created even if both leaves publish.
+        // handshake. In a star a leaf accepts the hub's key and nothing else.
         let key_topology = KeyTopology::for_call_with_hub(call.topology.hub(), call.hub_policy);
         if !key_topology.includes(local_author, frame.from, &members) {
             return;
@@ -2172,45 +2733,394 @@ impl Daemon {
             let Some(entry) = crypto.get_mut(&(guild_id, channel_id)) else {
                 return;
             };
-            if entry.installed.get(&frame.from) == Some(&(epoch, public_key)) {
+            let already =
+                entry
+                    .installed
+                    .get(&frame.from)
+                    .is_some_and(|(installed_epoch, installed_key)| {
+                        *installed_epoch == epoch && installed_key == &encapsulation_key
+                    });
+            if already {
+                false
+            } else {
+                let mut keys = match entry.keyring.write() {
+                    Ok(keys) => keys,
+                    Err(_) => return,
+                };
+                let mut advanced = false;
+                let was_aligned = entry.aligned;
+                if let EpochUpdate::Advance(target) = plan_epoch_update(
+                    keys.epoch(),
+                    epoch,
+                    entry.aligned,
+                    entry.advances_since_rotation,
+                ) && keys.adopt_hub(call.hub, target).is_ok()
+                {
+                    advanced = true;
+                    entry.aligned = true;
+                    // Initial alignment does not use up this roster term's
+                    // budget; each later advance does.
+                    if was_aligned {
+                        entry.advances_since_rotation =
+                            entry.advances_since_rotation.saturating_add(1);
+                    }
+                    entry.installed.clear();
+                }
+                if epoch == keys.epoch() {
+                    match keys.install_peer_key(frame.from, epoch, &encapsulation_key) {
+                        Ok(()) => {
+                            entry
+                                .installed
+                                .insert(frame.from, (epoch, encapsulation_key.clone()));
+                            entry.aligned = true;
+                        }
+                        Err(error) => {
+                            // A KeyConflict at the current epoch is the
+                            // restart window: the author is the same, so the
+                            // keyring refused to replace its old key. It is a
+                            // control-plane divergence we can repair by
+                            // rotating, not a media frame we dropped, so it
+                            // must not be surfaced as a user-visible error
+                            // when the rotation succeeds. Only a conflict we
+                            // cannot repair (budget exhausted or a refused
+                            // rotation) is recorded.
+                            let mut repaired = false;
+                            if matches!(error, CryptoError::KeyConflict)
+                                && entry.advances_since_rotation < MAX_EPOCH_ADVANCES_PER_ROTATION
+                            {
+                                let next = keys.epoch().max(epoch).saturating_add(1).max(1);
+                                if keys.adopt_hub(call.hub, next).is_ok() {
+                                    advanced = true;
+                                    entry.aligned = true;
+                                    entry.installed.clear();
+                                    entry.advances_since_rotation =
+                                        entry.advances_since_rotation.saturating_add(1);
+                                    entry.published = None;
+                                    entry.errors = 0;
+                                    repaired = true;
+                                }
+                            }
+                            if !repaired {
+                                entry.errors = entry.errors.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                advanced
+            }
+        };
+        if advanced || local_changed {
+            self.publish_call_key(guild_id, channel_id, &members, keyring.clone())
+                .await;
+        }
+        if advanced {
+            // The audio service may have been stopped by the failure that
+            // forced this rotation. `start_audio` is a no-op when it is live.
+            self.restart_call_audio(guild_id, channel_id).await;
+        }
+
+        // Exactly one side encapsulates for a pair. Author order is the only
+        // tie-break both peers agree on while a takeover is still converging;
+        // deciding from the hub or the local topology can make both sides
+        // encapsulate at the same epoch, which leaves two transcripts and a
+        // failed confirmation. A repeated VoiceKey resends the existing
+        // ciphertext, which recovers a lost frame without re-encapsulating.
+        let local_encapsulates = local_author.as_bytes() < frame.from.as_bytes();
+        if !local_encapsulates {
+            return;
+        }
+        let ciphertext = {
+            let mut keys = match keyring.write() {
+                Ok(keys) => keys,
+                Err(_) => return,
+            };
+            if keys.epoch() != epoch {
+                return;
+            }
+            match keys.encapsulate_for(frame.from, epoch) {
+                Ok(ciphertext) => ciphertext,
+                Err(_) => return,
+            }
+        };
+        self.publish_key_ciphertext(
+            guild_id, channel_id, &members, epoch, frame.from, ciphertext,
+        )
+        .await;
+        // The encapsulator confirms the same transcript in the other
+        // direction. The receiver's tag proves its copy of the key; this tag
+        // proves the encapsulator's, so both sides can decrypt. Sending it
+        // here also recovers a lost tag when a repeated VoiceKey resends the
+        // ciphertext.
+        let tag = match keyring.read() {
+            Ok(keys) => keys.confirmation_tag(frame.from, epoch).ok(),
+            Err(_) => None,
+        };
+        if let Some(tag) = tag {
+            self.publish_key_confirm(guild_id, channel_id, &members, epoch, frame.from, tag)
+                .await;
+        }
+    }
+
+    /// Decapsulate a KEM ciphertext addressed to the local member.
+    ///
+    /// A decapsulation failure is a security report and stops the call audio,
+    /// matching the empty-profile policy: the call must not continue on a key
+    /// the peer cannot share.
+    async fn handle_remote_voice_key_ciphertext(&self, guild_id: GuildId, frame: &ControlFrame) {
+        let ControlKind::VoiceKeyCiphertext {
+            channel_id,
+            epoch,
+            to,
+            ciphertext,
+        } = &frame.kind
+        else {
+            return;
+        };
+        let local_author = self.client.author_id();
+        if *to != local_author {
+            return;
+        }
+        let members = self.members(guild_id);
+        let snapshot = {
+            let mut hub = self.control.lock().await;
+            hub.voice_snapshot(guild_id, *channel_id, &members, now_ms())
+        };
+        let Some(call) = voice_call(&snapshot, *channel_id) else {
+            return;
+        };
+        if !call
+            .members
+            .iter()
+            .any(|member| member.author == local_author)
+            || !call
+                .members
+                .iter()
+                .any(|member| member.author == frame.from)
+        {
+            return;
+        }
+        let members: Vec<AuthorId> = call.members.iter().map(|member| member.author).collect();
+        let key_topology = KeyTopology::for_call_with_hub(call.topology.hub(), call.hub_policy);
+        if !key_topology.includes(local_author, frame.from, &members) {
+            return;
+        }
+        let Some(keyring) = self.call_keyring(guild_id, *channel_id).await else {
+            return;
+        };
+        let result = {
+            let mut keys = match keyring.write() {
+                Ok(keys) => keys,
+                Err(_) => return,
+            };
+            if keys.epoch() != *epoch {
+                return;
+            }
+            keys.install_ciphertext(frame.from, *epoch, ciphertext)
+        };
+        match result {
+            Ok(tag) => {
+                self.publish_key_confirm(guild_id, *channel_id, &members, *epoch, frame.from, tag)
+                    .await;
+            }
+            Err(CryptoError::InvalidKey) | Err(CryptoError::Confirmation) => {
+                // A restart can leave two peers holding different keys at the
+                // same epoch. Rotating is the repair; stopping the audio alone
+                // left the call silent after the keys later converged.
+                self.recover_call_keys(
+                    guild_id,
+                    *channel_id,
+                    "a ciphertext that did not decapsulate",
+                )
+                .await;
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Verify a peer's key-confirmation tag and allow media for that peer.
+    ///
+    /// A mismatch is a security report and stops the call audio. A tag that
+    /// arrives before the ciphertext is buffered by the keyring.
+    async fn handle_remote_voice_key_confirm(&self, guild_id: GuildId, frame: &ControlFrame) {
+        let ControlKind::VoiceKeyConfirm {
+            channel_id,
+            epoch,
+            to,
+            tag,
+        } = &frame.kind
+        else {
+            return;
+        };
+        if *to != self.client.author_id() {
+            return;
+        }
+        let Some(keyring) = self.call_keyring(guild_id, *channel_id).await else {
+            return;
+        };
+        let result = {
+            let mut keys = match keyring.write() {
+                Ok(keys) => keys,
+                Err(_) => return,
+            };
+            if keys.epoch() != *epoch {
+                return;
+            }
+            keys.verify_confirmation(frame.from, *epoch, *tag)
+        };
+        match result {
+            Ok(()) => {}
+            Err(CryptoError::Confirmation) => {
+                self.recover_call_keys(guild_id, *channel_id, "a confirmation that did not match")
+                    .await;
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Rotate a call past a key divergence and bring the local audio back.
+    ///
+    /// A restart can leave two peers with different keys at the same epoch, so
+    /// a ciphertext or confirmation from that window fails. Rotating is the
+    /// only repair; stopping the audio alone leaves the call silent after the
+    /// keys later converge. The advance budget bounds how often a peer can
+    /// provoke this.
+    async fn recover_call_keys(&self, guild_id: GuildId, channel_id: ChannelId, reason: &str) {
+        let members = self.members(guild_id);
+        let snapshot = {
+            let mut hub = self.control.lock().await;
+            hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
+        };
+        let Some(call) = voice_call(&snapshot, channel_id) else {
+            return;
+        };
+        let local = self.client.author_id();
+        if !call.members.iter().any(|member| member.author == local) {
+            return;
+        }
+        {
+            let mut crypto = self.crypto.lock().await;
+            let Some(entry) = crypto.get_mut(&(guild_id, channel_id)) else {
+                return;
+            };
+            if entry.advances_since_rotation >= MAX_EPOCH_ADVANCES_PER_ROTATION {
                 return;
             }
             let mut keys = match entry.keyring.write() {
                 Ok(keys) => keys,
                 Err(_) => return,
             };
-            let mut advanced = false;
-            let was_aligned = entry.aligned;
-            if let EpochUpdate::Advance(target) = plan_epoch_update(
-                keys.epoch(),
-                epoch,
-                entry.aligned,
-                entry.advances_since_rotation,
-            ) && keys.adopt_hub(call.hub, target).is_ok()
-            {
-                advanced = true;
-                entry.aligned = true;
-                // Initial alignment does not use up this roster term's
-                // budget; each later advance does.
-                if was_aligned {
-                    entry.advances_since_rotation = entry.advances_since_rotation.saturating_add(1);
-                }
-                entry.installed.clear();
+            let next = keys.epoch().max(call.key_epoch).saturating_add(1).max(1);
+            if keys.adopt_hub(call.hub, next).is_err() {
+                return;
             }
-            if epoch == keys.epoch() {
-                match keys.install_peer(frame.from, epoch, public_key) {
-                    Ok(()) => {
-                        entry.installed.insert(frame.from, (epoch, public_key));
-                        entry.aligned = true;
-                    }
-                    Err(_) => entry.errors = entry.errors.saturating_add(1),
-                }
-            }
-            advanced
-        };
-        if advanced || local_changed {
+            entry.installed.clear();
+            entry.published = None;
+            entry.aligned = true;
+            entry.advances_since_rotation = entry.advances_since_rotation.saturating_add(1);
+            // The rotation discards the divergent transcript, so the media
+            // drops that revealed it are repaired, not outstanding.
+            entry.errors = 0;
+        }
+        self.log_only(
+            ErrorClass::Operational,
+            Some(guild_id),
+            "media key",
+            format!("rotated the call key after {reason}"),
+        );
+        if let Some(keyring) = self.call_keyring(guild_id, channel_id).await {
             self.publish_call_key(guild_id, channel_id, &members, keyring)
                 .await;
+        }
+        self.restart_call_audio(guild_id, channel_id).await;
+    }
+
+    /// Start the local audio service for a call again if it is not running.
+    async fn restart_call_audio(&self, guild_id: GuildId, channel_id: ChannelId) {
+        let members = self.members(guild_id);
+        let snapshot = {
+            let mut hub = self.control.lock().await;
+            hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
+        };
+        let Some(call) = voice_call(&snapshot, channel_id) else {
+            return;
+        };
+        let local = self.client.author_id();
+        let Some(member) = call.members.iter().find(|member| member.author == local) else {
+            return;
+        };
+        let state = member.state;
+        if let Err(error) = self
+            .start_audio(
+                guild_id,
+                channel_id,
+                state.muted,
+                state.deafened,
+                state.push_to_talk,
+            )
+            .await
+        {
+            self.log_only(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "audio service",
+                format!("could not restart call audio: {error}"),
+            );
+        }
+    }
+
+    async fn publish_key_ciphertext(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        epoch: u32,
+        to: AuthorId,
+        ciphertext: Vec<u8>,
+    ) {
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            hub.publish_voice_key_ciphertext(
+                guild_id,
+                channel_id,
+                members,
+                epoch,
+                to,
+                ciphertext,
+                now_ms(),
+            )
+        };
+        match outcome {
+            Ok(outcome) => self.broadcast_outcome(outcome).await,
+            Err(error) => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "media key",
+                format!("could not publish the key ciphertext: {error}"),
+            ),
+        }
+    }
+
+    async fn publish_key_confirm(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        members: &[AuthorId],
+        epoch: u32,
+        to: AuthorId,
+        tag: [u8; 32],
+    ) {
+        let outcome = {
+            let mut hub = self.control.lock().await;
+            hub.publish_voice_key_confirm(guild_id, channel_id, members, epoch, to, tag, now_ms())
+        };
+        match outcome {
+            Ok(outcome) => self.broadcast_outcome(outcome).await,
+            Err(error) => self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "media key",
+                format!("could not publish the key confirmation: {error}"),
+            ),
         }
     }
 
@@ -2310,9 +3220,13 @@ impl Daemon {
         };
         let local = self.client.author_id();
         let peers = media_peers(&call, local);
-        for peer in peers {
-            self.ensure_udp_peer(guild_id, channel_id, peer).await;
-        }
+        // One socket per peer still observes separately, but the observations
+        // do not need to run one after another. A dead STUN server must not
+        // delay signalling for every other peer in the call.
+        let setups = peers
+            .into_iter()
+            .map(|peer| self.ensure_udp_peer(guild_id, channel_id, peer));
+        futures::future::join_all(setups).await;
     }
 
     /// Bind one peer's socket and publish this member's candidate for it.
@@ -2333,9 +3247,10 @@ impl Daemon {
             if let Some((has_handle, endpoint, ssrc, predicted, started_at)) = existing {
                 // A candidate can race the peer's VoiceJoin and be refused as
                 // outside the call. Both sides resend for a short window so a
-                // lost first frame is recovered, then stop once actors exist.
-                const RETRY: std::time::Duration = std::time::Duration::from_secs(10);
-                if has_handle && started_at.elapsed() >= RETRY {
+                // lost first frame is recovered. Once the peer's actor exists,
+                // its candidate already triggered this side's send, so no
+                // further retry can change anything.
+                if !candidate_retry_due(has_handle, started_at.elapsed()) {
                     return;
                 }
                 drop(udp);
@@ -2393,6 +3308,28 @@ impl Daemon {
             .await;
     }
 
+    /// The configured STUN servers, resolved once for the process.
+    ///
+    /// A call join used to resolve every server again for every media peer,
+    /// with DNS outside the observation timeout, so a slow resolver could
+    /// stall the control pump.
+    async fn stun_observers(&self) -> &[std::net::SocketAddr] {
+        self.stun_observers
+            .get_or_init(|| async {
+                let mut observers = Vec::new();
+                for server in &self.config.daemon.network.stun_servers {
+                    if let Ok(addresses) = tokio::net::lookup_host(server.as_str()).await
+                        && let Some(address) =
+                            addresses.into_iter().find(|address| address.is_ipv4())
+                    {
+                        observers.push(address);
+                    }
+                }
+                observers
+            })
+            .await
+    }
+
     /// The public endpoint and predicted ports of one media socket, observed
     /// through the configured STUN servers. Both are empty when none are
     /// configured or none answer.
@@ -2400,36 +3337,23 @@ impl Daemon {
         &self,
         socket: &tokio::net::UdpSocket,
     ) -> (Option<std::net::SocketAddr>, Vec<u16>) {
-        let servers = &self.config.daemon.network.stun_servers;
-        if servers.is_empty() {
+        if self.config.daemon.network.stun_servers.is_empty() {
             return (None, Vec::new());
         }
-        let mut observers = Vec::new();
-        for server in servers {
-            if let Ok(addresses) = tokio::net::lookup_host(server.as_str()).await
-                && let Some(address) = addresses.into_iter().find(|address| address.is_ipv4())
-            {
-                observers.push(address);
-            }
-        }
+        let observers = self.stun_observers().await;
         if observers.len() < 2 {
             return (None, Vec::new());
         }
         let Ok(Ok(observations)) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            ovvc_nat::observe(socket, &observers, std::time::Duration::from_secs(1)),
+            ovvc_nat::observe(socket, observers, std::time::Duration::from_secs(1)),
         )
         .await
         else {
             return (None, Vec::new());
         };
         let profile = ovvc_nat::classify(&observations);
-        let predicted = ovvc_nat::predict(
-            &profile,
-            &observations,
-            std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-            32,
-        );
+        let predicted = ovvc_nat::predict(&profile, &observations, 32);
         (
             observations.first().map(|observation| observation.external),
             predicted,
@@ -2479,6 +3403,17 @@ impl Daemon {
         if to != self.client.author_id() {
             return;
         }
+        // Only a current media neighbour may advertise an endpoint. Without
+        // this a stale mesh peer or a leaf in a star could open a direct path
+        // the topology does not allow, and could point the punch or scan at an
+        // address of its choosing.
+        let local = self.client.author_id();
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return;
+        };
+        if !media_peers(&call, local).contains(&frame.from) {
+            return;
+        }
         let ControlKind::NatCandidate {
             endpoint,
             ssrc,
@@ -2517,6 +3452,12 @@ impl Daemon {
         peer_ssrc: u32,
         predicted: Vec<u16>,
     ) {
+        // The control frame is already validated, but cap again here so a
+        // directly constructed call cannot hand the scan an unbounded list.
+        let predicted: Vec<u16> = predicted
+            .into_iter()
+            .take(ovvc_control::MAX_NAT_PREDICTED_PORTS)
+            .collect();
         self.ensure_udp_peer(guild_id, channel_id, from).await;
         let scan_targets: Vec<std::net::SocketAddr> = predicted
             .iter()
@@ -2622,6 +3563,7 @@ impl Daemon {
         &self,
         guild_id: GuildId,
         channel_id: ChannelId,
+        call: &VoiceSnapshot,
         local: AuthorId,
         source: VideoSourceKind,
         timestamp_ms: u64,
@@ -2642,13 +3584,16 @@ impl Daemon {
             width: width16,
             height: height16,
         };
+        let allowed: HashSet<AuthorId> = media_peers(call, local).into_iter().collect();
         let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
             let udp = self.udp.lock().await;
             udp.get(&(guild_id, channel_id))
-                .map(|call| {
-                    call.peers
-                        .values()
-                        .filter_map(|peer| peer.handle.clone())
+                .map(|udp_call| {
+                    udp_call
+                        .peers
+                        .iter()
+                        .filter(|(author, peer)| allowed.contains(author) && peer.handle.is_some())
+                        .filter_map(|(_, peer)| peer.handle.clone())
                         .collect()
                 })
                 .unwrap_or_default()
@@ -2657,10 +3602,10 @@ impl Daemon {
             timestamp_90k: (timestamp_ms.saturating_mul(90) & u64::from(u32::MAX)) as u32,
             keyframe,
             meta,
-            payload: payload.to_vec(),
+            payload: Arc::from(payload),
         };
         for handle in handles {
-            let _ = handle.send_frame(frame.clone()).await;
+            let _ = handle.try_send_frame(frame.clone());
         }
     }
 
@@ -2695,13 +3640,20 @@ impl Daemon {
                 };
                 let timestamp_ms = u64::from(frame.timestamp).saturating_mul(1_000) / 90_000;
                 if local_is_hub(&call, local) && frame.meta.author != local {
+                    let allowed: HashSet<AuthorId> =
+                        media_peers(&call, local).into_iter().collect();
                     let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
                         let udp = self.udp.lock().await;
                         udp.get(&(envelope.guild_id, envelope.channel_id))
-                            .map(|call| {
-                                call.peers
+                            .map(|udp_call| {
+                                udp_call
+                                    .peers
                                     .iter()
-                                    .filter(|(author, _)| **author != envelope.from)
+                                    .filter(|(author, peer)| {
+                                        **author != envelope.from
+                                            && allowed.contains(author)
+                                            && peer.handle.is_some()
+                                    })
                                     .filter_map(|(_, peer)| peer.handle.clone())
                                     .collect()
                             })
@@ -2711,10 +3663,10 @@ impl Daemon {
                         timestamp_90k: frame.timestamp,
                         keyframe: frame.keyframe,
                         meta: frame.meta,
-                        payload: frame.payload.clone(),
+                        payload: Arc::from(frame.payload.as_slice()),
                     };
                     for handle in handles {
-                        let _ = handle.send_frame(outgoing.clone()).await;
+                        let _ = handle.try_send_frame(outgoing.clone());
                     }
                 }
                 self.emit_video_frame(
@@ -2798,7 +3750,11 @@ impl Daemon {
         if rtc.contains_key(&(guild_id, channel_id)) {
             return true;
         }
-        let audio = match engine_config(&self.config) {
+        let audio = match engine_config(
+            &self.config,
+            ProfileSet::ALL,
+            self.effective_audio_profile(),
+        ) {
             Ok(audio) => audio,
             Err(message) => {
                 self.report(ErrorClass::User, Some(guild_id), "webrtc media", message);
@@ -2818,7 +3774,7 @@ impl Daemon {
             allow_loopback_candidates: self.config.media.allow_loopback_candidates,
             allow_lan_candidates: self.config.media.allow_lan_candidates,
             audio_frame_ms: audio.frame_ms,
-            audio_bitrate_kbps: audio.bitrate_kbps,
+            audio_bitrate_kbps: audio.profile_ceiling.bitrate_kbps(),
             negotiation_timeout_ms: 5_000,
         };
         let generation = self.rtc_generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2917,6 +3873,39 @@ impl Daemon {
         }
     }
 
+    /// Close UDP actors whose authors are no longer media neighbours.
+    ///
+    /// A call that grows from a mesh into a star, or elects a new hub, changes
+    /// the set every member may send to. The actors for the old set would
+    /// otherwise keep receiving this member's audio and video.
+    async fn reconcile_udp(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        allowed: &HashSet<AuthorId>,
+    ) {
+        if !self.udp_enabled() {
+            return;
+        }
+        let mut udp = self.udp.lock().await;
+        let Some(call) = udp.get_mut(&(guild_id, channel_id)) else {
+            return;
+        };
+        let stale: Vec<AuthorId> = call
+            .peers
+            .keys()
+            .copied()
+            .filter(|author| !allowed.contains(author))
+            .collect();
+        for author in stale {
+            if let Some(peer) = call.peers.remove(&author)
+                && let Some(handle) = peer.handle
+            {
+                handle.close();
+            }
+        }
+    }
+
     /// Align the call's peer connections with its current voice roster.
     ///
     /// The lower author offers, which [`RtcManager::ensure_peer`] handles. A
@@ -2934,9 +3923,6 @@ impl Daemon {
                 "media key",
                 format!("could not refresh the call key: {error}"),
             );
-            return;
-        }
-        if !self.rtc_enabled() {
             return;
         }
         let local_author = self.client.author_id();
@@ -2964,6 +3950,10 @@ impl Daemon {
         // other member. This is the media-peer half of the topology; the key
         // set is narrowed separately in `handle_remote_voice_key`.
         let remotes: HashSet<AuthorId> = media_peers(&call, local_author).into_iter().collect();
+        // The custom UDP transport keeps one actor per peer. Close the ones the
+        // current topology no longer names before the hub mixer and RTC pass
+        // look at the call.
+        self.reconcile_udp(guild_id, channel_id, &remotes).await;
         // Keep the hub mixer's listener set equal to the current leaves, and
         // drop the mixer entirely when this daemon is not the hub.
         self.reconcile_hub_mixer(guild_id, &call, local_author);
@@ -3137,6 +4127,10 @@ impl Daemon {
     /// Poll every live transport once and fold the snapshot into its call.
     pub async fn sample_rtc_stats(&self) {
         let mut samples = Vec::new();
+        // A dropped video sample leaves the next inter-frame undecodable. Ask
+        // the local capture for a keyframe as soon as any peer reports it,
+        // instead of waiting for the GOP interval.
+        let mut keyframes = Vec::new();
         {
             let rtc = self.rtc.lock().await;
             for ((guild_id, channel_id), call) in rtc.iter() {
@@ -3146,7 +4140,13 @@ impl Daemon {
                     call.generation,
                     call.manager.stats().await,
                 ));
+                if call.manager.take_keyframe_request() {
+                    keyframes.push((*guild_id, *channel_id));
+                }
             }
+        }
+        for (guild_id, channel_id) in keyframes {
+            self.request_video_keyframe(guild_id, channel_id).await;
         }
         for (guild_id, channel_id, generation, stats) in samples {
             self.handle_rtc_event(RtcEventEnvelope {
@@ -3175,6 +4175,18 @@ impl Daemon {
             .is_some_and(|call| call.generation == generation);
         if !current {
             return;
+        }
+        // A peer that lost a picture asks for a keyframe. Drain the request on
+        // the RTC event itself, not on the one-second stats tick, so recovery
+        // starts on the next frame instead of up to a second later.
+        let wants_keyframe = {
+            let mut rtc = self.rtc.lock().await;
+            rtc.get_mut(&(guild_id, channel_id)).is_some_and(|call| {
+                call.generation == generation && call.manager.take_keyframe_request()
+            })
+        };
+        if wants_keyframe {
+            self.request_video_keyframe(guild_id, channel_id).await;
         }
         match event {
             RtcEvent::Signal { to, signal } => {
@@ -3239,7 +4251,11 @@ impl Daemon {
             height,
             keyframe,
         };
-        let targets = media_peers(call, local);
+        let all = media_peers(call, local);
+        let targets = self
+            .confirmed_rtc_targets(guild_id, channel_id, all.clone())
+            .await
+            .unwrap_or(all);
         let rtc = self.rtc.lock().await;
         if let Some(rtc_call) = rtc.get(&(guild_id, channel_id)) {
             let _ = rtc_call
@@ -3285,10 +4301,14 @@ impl Daemon {
             // The hub re-seals each access unit for the other leaves. The
             // envelope keeps the original author, so forwarding does not
             // relabel the picture as the hub's.
-            let targets: Vec<AuthorId> = media_peers(&call, local)
+            let all: Vec<AuthorId> = media_peers(&call, local)
                 .into_iter()
                 .filter(|author| *author != from)
                 .collect();
+            let targets = self
+                .confirmed_rtc_targets(guild_id, channel_id, all.clone())
+                .await
+                .unwrap_or(all);
             let rtc = self.rtc.lock().await;
             if let Some(rtc_call) = rtc.get(&(guild_id, channel_id)) {
                 let _ = rtc_call
@@ -3315,20 +4335,59 @@ impl Daemon {
         );
     }
 
-    /// Write a captured Opus payload to every connected RTC peer.
+    /// Write a captured Opus payload to every confirmed RTC peer.
     async fn send_rtc_audio(
         &self,
         guild_id: GuildId,
         channel_id: ChannelId,
+        call: &VoiceSnapshot,
         packet: ovvc_media::MediaPacket,
     ) {
+        let local = self.client.author_id();
+        let candidates = media_peers(call, local);
+        let confirmed = self
+            .confirmed_rtc_targets(guild_id, channel_id, candidates.clone())
+            .await;
         let rtc = self.rtc.lock().await;
-        let Some(call) = rtc.get(&(guild_id, channel_id)) else {
+        let Some(rtc_call) = rtc.get(&(guild_id, channel_id)) else {
             return;
         };
-        // A rejected packet is an encoder bug and superseded by the next
-        // frame, so it is dropped rather than turned into a frontend event.
-        let _ = call.manager.send_audio(&packet).await;
+        match confirmed {
+            // A peer whose key is installed but not confirmed yet is
+            // mid-handshake after a join or restart. Real-time audio skips it
+            // for this frame rather than making the transport log a
+            // media-key error.
+            Some(targets) => {
+                let _ = rtc_call.manager.send_audio_to(&packet, &targets).await;
+            }
+            // No readable keyring is a genuine failure; let the transport
+            // report it through its own rate-limited path.
+            None => {
+                let _ = rtc_call.manager.send_audio(&packet).await;
+            }
+        }
+    }
+
+    /// The `targets` whose media key has confirmed.
+    ///
+    /// `None` means the call has no readable keyring, so the caller should let
+    /// the RTC transport report the genuine failure instead of silently
+    /// dropping the frame. A peer still waiting for its confirmation is
+    /// removed: that state is normal right after a join or restart.
+    async fn confirmed_rtc_targets(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        targets: impl IntoIterator<Item = AuthorId>,
+    ) -> Option<Vec<AuthorId>> {
+        let keyring = self.call_keyring(guild_id, channel_id).await?;
+        let keys = keyring.read().ok()?;
+        Some(
+            targets
+                .into_iter()
+                .filter(|author| keys.is_confirmed(*author))
+                .collect(),
+        )
     }
 
     /// Offer one media packet to the call's audio service.
@@ -3388,10 +4447,12 @@ impl Daemon {
         }
         match direction {
             MediaDirection::Outgoing if self.udp_enabled() => {
-                self.send_udp_audio(guild_id, channel_id, &packet).await;
+                self.send_udp_audio(guild_id, channel_id, call, &packet)
+                    .await;
             }
             MediaDirection::Outgoing if self.rtc_enabled() => {
-                self.send_rtc_audio(guild_id, channel_id, packet).await;
+                self.send_rtc_audio(guild_id, channel_id, call, packet)
+                    .await;
             }
             MediaDirection::Outgoing => {
                 self.forward_media(guild_id, channel_id, packet, call, None)
@@ -3708,6 +4769,13 @@ impl Daemon {
         match keyring.read() {
             Ok(keys) => {
                 for author in &authors {
+                    // A peer whose key is installed but not yet confirmed is
+                    // mid-handshake, which is normal after a join or restart.
+                    // Skip it for this frame instead of counting a crypto
+                    // error that the next confirmed frame does not have.
+                    if !keys.is_confirmed(*author) {
+                        continue;
+                    }
                     match keys.encrypt_for(*author, &packet.payload) {
                         Ok(ciphertext) => sealed.push((*author, ciphertext)),
                         Err(_) => failed += 1,
@@ -3837,6 +4905,23 @@ impl Daemon {
             self.rtc_metrics(guild_id, channel_id).await;
         let (e2ee, epoch, e2ee_errors) =
             self.e2ee_metrics(guild_id, channel_id, call.as_ref()).await;
+        let quality = stats.quality.clone();
+        let profile = stats.profile;
+        let key_confirmed = if let Some(call) = call.as_ref() {
+            let media = media_peers(call, local_author);
+            if let Some(keyring) = self.call_keyring(guild_id, channel_id).await {
+                match keyring.read() {
+                    Ok(keys) => {
+                        media.is_empty() || media.iter().all(|peer| keys.is_confirmed(*peer))
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let stats = VoiceAudioStats {
             backend: stats.backend,
             captured: stats.captured,
@@ -3857,6 +4942,11 @@ impl Daemon {
             e2ee,
             epoch,
             e2ee_errors,
+            profile: stats.profile,
+            allowed_profiles: stats.allowed_profiles,
+            downlink_profile: stats.downlink_profile,
+            media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+            key_confirmed,
         };
         {
             let mut audio = self.audio.lock().await;
@@ -3869,6 +4959,8 @@ impl Daemon {
                 return;
             }
             call.last_stats = Some(stats.clone());
+            call.quality = quality;
+            call.profile = profile;
         }
         self.emit(DaemonEvent::VoiceAudio {
             guild_id,
@@ -3922,6 +5014,18 @@ impl Daemon {
             hub.voice_snapshot(guild_id, channel_id, &members, now_ms())
         };
         voice_call(&snapshot, channel_id)
+    }
+
+    /// The profiles the local call may choose between right now.
+    async fn call_allowed_profiles(&self, guild_id: GuildId, channel_id: ChannelId) -> ProfileSet {
+        let ceiling =
+            VoiceProfile::from_name(&self.config.audio.profile).unwrap_or(VoiceProfile::Standard);
+        match self.call_snapshot(guild_id, channel_id).await {
+            Some(call) => {
+                allowed_profiles(call.members.iter().map(|member| member.profiles), ceiling)
+            }
+            None => allowed_profiles([ProfileSet::OPUS], ceiling),
+        }
     }
 
     /// Accept a media frame from the network and hand it to the local engine.
@@ -4031,9 +5135,23 @@ impl Daemon {
         }
         let members: HashSet<AuthorId> = call.members.iter().map(|member| member.author).collect();
         let listeners = media_peers(call, local);
+        let ceiling =
+            VoiceProfile::from_name(&self.config.audio.profile).unwrap_or(VoiceProfile::Standard);
+        let allowed = match require_profiles(allowed_profiles(
+            call.members.iter().map(|member| member.profiles),
+            ceiling,
+        )) {
+            Ok(allowed) => allowed,
+            Err(message) => {
+                self.report(ErrorClass::User, Some(guild_id), "voice profile", message);
+                self.hub_mixers().remove(&key);
+                return;
+            }
+        };
         let mut mixers = self.hub_mixers();
         if let std::collections::hash_map::Entry::Vacant(entry) = mixers.entry(key) {
-            let config = match engine_config(&self.config) {
+            let config = match engine_config(&self.config, allowed, self.effective_audio_profile())
+            {
                 Ok(config) => config,
                 Err(message) => {
                     self.log_only(
@@ -4066,6 +5184,14 @@ impl Daemon {
         let Some(state) = mixers.get_mut(&key) else {
             return;
         };
+        if let Err(error) = state.mixer.set_allowed_profiles(allowed, ceiling, now_ms()) {
+            self.log_only(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "hub mixer",
+                format!("could not apply the profile set: {error}"),
+            );
+        }
         for listener in &listeners {
             match state.mixer.add_listener(*listener) {
                 Ok(ListenerOutcome::Added) | Ok(ListenerOutcome::AlreadyPresent) => {
@@ -4234,34 +5360,32 @@ impl Daemon {
         }
     }
 
-    /// Send one encoded audio packet to every UDP media peer in a call.
+    /// Send one encoded audio packet to every current UDP media peer.
     async fn send_udp_audio(
         &self,
         guild_id: GuildId,
         channel_id: ChannelId,
+        call: &VoiceSnapshot,
         packet: &ovvc_media::MediaPacket,
     ) {
+        let local = self.client.author_id();
+        let allowed: HashSet<AuthorId> = media_peers(call, local).into_iter().collect();
         let handles: Vec<ovvc_rtc::udp_media::UdpMediaHandle> = {
             let udp = self.udp.lock().await;
             udp.get(&(guild_id, channel_id))
-                .map(|call| {
-                    call.peers
-                        .values()
-                        .filter_map(|peer| peer.handle.clone())
+                .map(|udp_call| {
+                    udp_call
+                        .peers
+                        .iter()
+                        .filter(|(author, peer)| allowed.contains(author) && peer.handle.is_some())
+                        .filter_map(|(_, peer)| peer.handle.clone())
                         .collect()
                 })
                 .unwrap_or_default()
         };
         let timestamp_48k = packet.timestamp_ms.saturating_mul(48) as u32;
-        eprintln!(
-            "udp audio: {} handles, {} bytes",
-            handles.len(),
-            packet.payload.len()
-        );
         for handle in handles {
-            let _ = handle
-                .send_audio(timestamp_48k, packet.payload.clone())
-                .await;
+            let _ = handle.try_send_audio(timestamp_48k, packet.payload.clone());
         }
     }
 
@@ -4281,9 +5405,7 @@ impl Daemon {
         };
         if let Some(handle) = handle {
             let timestamp_48k = packet.timestamp_ms.saturating_mul(48) as u32;
-            let _ = handle
-                .send_audio(timestamp_48k, packet.payload.clone())
-                .await;
+            let _ = handle.try_send_audio(timestamp_48k, packet.payload.clone());
         }
     }
 
@@ -4301,7 +5423,14 @@ impl Daemon {
             return;
         };
         let sealed = match keyring.read() {
-            Ok(keys) => keys.encrypt_for(target, &packet.payload),
+            Ok(keys) => {
+                // Waiting for the peer's confirmation is normal; skip this
+                // frame silently rather than counting a crypto error.
+                if !keys.is_confirmed(target) {
+                    return;
+                }
+                keys.encrypt_for(target, &packet.payload)
+            }
             Err(_) => Err(CryptoError::NoPeerKey),
         };
         let ciphertext = match sealed {
@@ -4345,11 +5474,22 @@ impl Daemon {
         packet: &ovvc_media::MediaPacket,
         target: AuthorId,
     ) {
+        let confirmed = self
+            .confirmed_rtc_targets(guild_id, channel_id, [target])
+            .await;
         let rtc = self.rtc.lock().await;
         let Some(call) = rtc.get(&(guild_id, channel_id)) else {
             return;
         };
-        if call.manager.send_audio_to(packet, &[target]).await.is_err() {
+        let targets = match confirmed {
+            Some(targets) => targets,
+            // No readable keyring: let the transport report the failure.
+            None => vec![target],
+        };
+        if targets.is_empty() {
+            return;
+        }
+        if call.manager.send_audio_to(packet, &targets).await.is_err() {
             self.media_failures.record();
         }
     }
@@ -4451,6 +5591,54 @@ impl Daemon {
     }
 
     // --- request dispatch ------------------------------------------------
+
+    /// Resolve a message body through the plugin command hook.
+    ///
+    /// A body that does not start with `/`, or a daemon with no plugin
+    /// directory configured, is returned unchanged as [`CommandAction::Pass`],
+    /// so a stock daemon behaves exactly as before. When the runtime is active
+    /// and the body is a slash command, a plugin may ask for a reaction; the
+    /// result is [`CommandAction::React`]. There is no variant that carries a
+    /// message body, so this path cannot post text.
+    ///
+    /// The blocking host call runs on `spawn_blocking`, so a sleeping plugin
+    /// cannot park a tokio worker. A timeout disables the plugin and the
+    /// command falls through to "unknown command".
+    async fn resolve_plugin_command(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        body: &str,
+    ) -> Result<CommandAction, IpcError> {
+        if !self.plugins.is_active() {
+            return Ok(CommandAction::Pass(body.to_string()));
+        }
+        let Some(command) = parse_slash(body) else {
+            return Ok(CommandAction::Pass(body.to_string()));
+        };
+        let request = CommandRequest {
+            author: self.client.author_id().to_string(),
+            channel: channel_id.to_string(),
+            name: command.name.clone(),
+            args: command.args,
+        };
+        let outcome = self.plugins.command(request).await;
+        if let Some(reaction) = outcome.reaction {
+            return Ok(CommandAction::React(reaction));
+        }
+        if let Some(reason) = outcome.reason {
+            self.log_only(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "plugin command",
+                reason,
+            );
+        }
+        Err(IpcError::invalid(format!(
+            "unknown command: /{}",
+            command.name
+        )))
+    }
 
     pub async fn dispatch(&self, op: Op) -> Result<Reply, IpcError> {
         match op {
@@ -4566,6 +5754,7 @@ impl Daemon {
                     .map_err(to_ipc)?,
             )),
             Op::OpenDirectMessage { context, peer } => {
+                self.dm_privacy_check(Some(context), peer)?;
                 let guild = self
                     .client
                     .open_direct_message(context, peer)
@@ -4591,6 +5780,20 @@ impl Daemon {
             Op::ListDirectMessages => Ok(Reply::DirectMessages(
                 self.client.list_direct_messages().map_err(to_ipc)?,
             )),
+            Op::DeleteGuild { guild_id } => {
+                self.stop_guild_calls(guild_id).await;
+                let result = self.client.delete_guild(guild_id);
+                // Cleanup is unconditional: a store failure after the log was
+                // removed must not leave a live node or saved online intent.
+                self.network
+                    .lock()
+                    .expect("network state mutex poisoned")
+                    .remove(guild_id);
+                self.forget_guild(guild_id);
+                self.mark_session_offline(guild_id);
+                result.map_err(to_ipc)?;
+                Ok(Reply::Unit)
+            }
             Op::LeaveGuild { guild_id } => {
                 self.stop_guild_calls(guild_id).await;
                 self.client.leave_guild(guild_id).map_err(to_ipc)?;
@@ -4606,13 +5809,143 @@ impl Daemon {
                 self.mark_session_offline(guild_id);
                 Ok(Reply::Unit)
             }
+            Op::AdoptRoster { guild_id } => {
+                // The store enforces founder-only and idempotency, so its
+                // error is the useful one: "only the founder ... may adopt" or
+                // "commune ... not found". Mapping it through `to_ipc` keeps
+                // both the text and the taxonomy class.
+                let event = self.client.adopt_roster(guild_id).map_err(to_ipc)?;
+                Ok(Reply::OptionalEvent(event))
+            }
+            Op::EventsAfter {
+                guild_id,
+                cursor,
+                limit,
+            } => Ok(Reply::HistoryPage(
+                self.client
+                    .events_since(guild_id, cursor, limit.min(MAX_PAGE))
+                    .map_err(to_ipc)?,
+            )),
+            Op::ChannelEventsAfter {
+                guild_id,
+                channel_id,
+                cursor,
+                limit,
+            } => Ok(Reply::HistoryPage(
+                self.client
+                    .channel_events_after(guild_id, channel_id, cursor, limit.min(MAX_PAGE))
+                    .map_err(to_ipc)?,
+            )),
+            Op::ReadCursor {
+                guild_id,
+                channel_id,
+            } => {
+                let author = self.client.author_id();
+                Ok(Reply::ReadCursor {
+                    cursor: self
+                        .client
+                        .read_cursor(guild_id, channel_id, author)
+                        .map_err(to_ipc)?,
+                })
+            }
+            Op::Permissions {
+                guild_id,
+                channel_id,
+            } => Ok(Reply::Permissions {
+                bits: self
+                    .client
+                    .permissions(guild_id, channel_id)
+                    .map_err(to_ipc)?,
+            }),
+            Op::CreateThread {
+                guild_id,
+                name,
+                parent_message,
+            } => Ok(Reply::Channel(
+                self.client
+                    .create_thread(guild_id, &name, parent_message)
+                    .map_err(to_ipc)?,
+            )),
+            Op::ListThreads {
+                guild_id,
+                parent_channel,
+                parent_message,
+            } => Ok(Reply::Threads(
+                self.client
+                    .list_threads(guild_id, parent_channel, parent_message)
+                    .map_err(to_ipc)?,
+            )),
+            Op::RoleWrite { guild_id, write } => {
+                // The client/store path signs as the local identity and runs
+                // the ordinary local gate, so a refusal is the gate's classed
+                // error and nothing is partially applied. A clear answers
+                // `Unit`; every other variant returns the event it wrote.
+                let clears = matches!(&write, ovvc_ipc::RoleWrite::OverrideClear { .. });
+                let event = self.client.role_write(guild_id, write).map_err(to_ipc)?;
+                match (clears, event) {
+                    (false, Some(event)) => Ok(Reply::Event(event)),
+                    _ => Ok(Reply::Unit),
+                }
+            }
+            Op::Moderation { guild_id, action } => Ok(Reply::Event(
+                self.client.moderation(guild_id, action).map_err(to_ipc)?,
+            )),
+            Op::ModerationState { guild_id } => Ok(Reply::ModerationState(
+                self.client.moderation_state(guild_id).map_err(to_ipc)?,
+            )),
+            Op::EmojiWrite { guild_id, write } => Ok(Reply::Event(
+                self.client.emoji_write(guild_id, write).map_err(to_ipc)?,
+            )),
+            Op::EmojiList { guild_id } => Ok(Reply::Emojis(
+                self.client.list_emojis(guild_id).map_err(to_ipc)?,
+            )),
+            Op::GetVideoOptions => Ok(Reply::VideoOptions(self.video_options())),
+            Op::SetVideoOptions { options } => self
+                .set_video_options(options)
+                .await
+                .map(Reply::VideoOptions)
+                .map_err(IpcError::invalid),
+            Op::ListFriends => Ok(Reply::Friends(self.friend_entries())),
+            Op::GetSocialSettings => Ok(Reply::SocialSettings(self.social_settings())),
+            Op::SetSocialSettings { settings } => {
+                self.set_social_settings(settings)?;
+                Ok(Reply::SocialSettings(self.social_settings()))
+            }
+            Op::SendFriendRequest { guild_id, peer } => {
+                let event = self
+                    .client
+                    .send_friend_request(guild_id, peer)
+                    .map_err(to_ipc)?;
+                self.emit_friends_if_changed(self.apply_social_event(&event));
+                Ok(Reply::Event(event))
+            }
+            Op::RespondFriendRequest {
+                guild_id,
+                peer,
+                accepted,
+            } => {
+                let event = self
+                    .client
+                    .respond_friend_request(guild_id, peer, accepted)
+                    .map_err(to_ipc)?;
+                self.emit_friends_if_changed(self.apply_social_event(&event));
+                Ok(Reply::Event(event))
+            }
+            Op::BlockPeer { peer } => {
+                self.set_peer_blocked(peer, true)?;
+                Ok(Reply::Friends(self.friend_entries()))
+            }
+            Op::UnblockPeer { peer } => {
+                self.set_peer_blocked(peer, false)?;
+                Ok(Reply::Friends(self.friend_entries()))
+            }
             Op::History {
                 guild_id,
                 channel_id,
                 limit,
             } => Ok(Reply::Events(
                 self.client
-                    .history(guild_id, channel_id, limit)
+                    .history(guild_id, channel_id, limit.min(MAX_PAGE))
                     .map_err(to_ipc)?,
             )),
             Op::HistoryBefore {
@@ -4622,7 +5955,7 @@ impl Daemon {
                 limit,
             } => Ok(Reply::HistoryPage(
                 self.client
-                    .history_before(guild_id, channel_id, cursor, limit)
+                    .history_before(guild_id, channel_id, cursor, limit.min(MAX_PAGE))
                     .map_err(to_ipc)?,
             )),
             Op::GetEvent { guild_id, event_id } => Ok(Reply::OptionalEvent(
@@ -4632,22 +5965,55 @@ impl Daemon {
                 guild_id,
                 channel_id,
                 body,
-            } => Ok(Reply::Event(
-                self.client
-                    .post_message(guild_id, channel_id, &body)
-                    .map_err(to_ipc)?,
-            )),
+            } => {
+                // A slash command is resolved by the plugin hook. A plugin can
+                // only ask for a reaction, and a plain post has no message to
+                // react to, so an active plugin command here is an error. It
+                // never posts text on a plugin's behalf.
+                match self
+                    .resolve_plugin_command(guild_id, channel_id, &body)
+                    .await?
+                {
+                    CommandAction::Pass(body) => Ok(Reply::Event(
+                        self.client
+                            .post_message(guild_id, channel_id, &body)
+                            .map_err(to_ipc)?,
+                    )),
+                    CommandAction::React(_) => Err(IpcError::invalid(
+                        "plugin commands can only react; reply to a message to let one react",
+                    )),
+                }
+            }
             Op::PostMessageFull {
                 guild_id,
                 channel_id,
                 body,
                 reply_to,
                 mentions,
-            } => Ok(Reply::Event(
-                self.client
-                    .post_message_full(guild_id, channel_id, &body, reply_to, &mentions)
-                    .map_err(to_ipc)?,
-            )),
+            } => match self
+                .resolve_plugin_command(guild_id, channel_id, &body)
+                .await?
+            {
+                CommandAction::Pass(body) => Ok(Reply::Event(
+                    self.client
+                        .post_message_full(guild_id, channel_id, &body, reply_to, &mentions)
+                        .map_err(to_ipc)?,
+                )),
+                CommandAction::React(emoji) => {
+                    let target = reply_to.ok_or_else(|| {
+                        IpcError::invalid(
+                            "plugin commands can only react; reply to a message to let one react",
+                        )
+                    })?;
+                    // The existing reaction path signs as the local identity,
+                    // which is the invoking user, and applies its own checks.
+                    Ok(Reply::Event(
+                        self.client
+                            .add_reaction(guild_id, target, &emoji)
+                            .map_err(to_ipc)?,
+                    ))
+                }
+            },
             Op::PostMessageRich {
                 guild_id,
                 channel_id,
@@ -4655,18 +6021,35 @@ impl Daemon {
                 reply_to,
                 mentions,
                 attachments,
-            } => Ok(Reply::Event(
-                self.client
-                    .post_message_rich(
-                        guild_id,
-                        channel_id,
-                        &body,
-                        reply_to,
-                        &mentions,
-                        &attachments,
-                    )
-                    .map_err(to_ipc)?,
-            )),
+            } => match self
+                .resolve_plugin_command(guild_id, channel_id, &body)
+                .await?
+            {
+                CommandAction::Pass(body) => Ok(Reply::Event(
+                    self.client
+                        .post_message_rich(
+                            guild_id,
+                            channel_id,
+                            &body,
+                            reply_to,
+                            &mentions,
+                            &attachments,
+                        )
+                        .map_err(to_ipc)?,
+                )),
+                CommandAction::React(emoji) => {
+                    let target = reply_to.ok_or_else(|| {
+                        IpcError::invalid(
+                            "plugin commands can only react; reply to a message to let one react",
+                        )
+                    })?;
+                    Ok(Reply::Event(
+                        self.client
+                            .add_reaction(guild_id, target, &emoji)
+                            .map_err(to_ipc)?,
+                    ))
+                }
+            },
             Op::PutBlob { bytes } => {
                 Ok(Reply::BlobId(self.client.put_blob(&bytes).map_err(to_ipc)?))
             }
@@ -4770,6 +6153,7 @@ impl Daemon {
                         intent.dial.push(address.clone());
                     }
                 }
+                let listen = options.listen.clone();
                 let options = network_options(options)?;
                 let guild = self
                     .client
@@ -4777,6 +6161,7 @@ impl Daemon {
                     .await
                     .map_err(to_ipc)?;
                 let guild_id = guild.id;
+                self.warn_if_firewall_blocks(Some(guild_id), &listen);
                 self.network
                     .lock()
                     .expect("network state mutex poisoned")
@@ -4787,11 +6172,13 @@ impl Daemon {
             }
             Op::Connect { guild_id, options } => {
                 let intent = SavedNetwork::new(guild_id, true, &options);
+                let listen = options.listen.clone();
                 let options = network_options(options)?;
                 self.client
                     .connect(guild_id, options)
                     .await
                     .map_err(to_ipc)?;
+                self.warn_if_firewall_blocks(Some(guild_id), &listen);
                 self.network
                     .lock()
                     .expect("network state mutex poisoned")
@@ -4909,6 +6296,9 @@ impl Daemon {
                 .await
                 .map(Reply::Voice),
             Op::StartDmCall { guild_id } => {
+                if let Some(peer) = self.client.direct_peer(guild_id).map_err(to_ipc)? {
+                    self.dm_privacy_check(None, peer)?;
+                }
                 let channel_id = self.ensure_dm_call_channel(guild_id)?;
                 let snapshot = self
                     .join_voice_call(guild_id, channel_id, false, false, false)
@@ -5035,6 +6425,10 @@ impl Daemon {
                 Ok(Reply::Unit)
             }
             Op::ShutdownDaemon => Ok(Reply::Unit),
+            Op::SetLowBandwidth { enabled } => {
+                self.set_low_bandwidth(enabled).await?;
+                Ok(Reply::Unit)
+            }
             Op::Capabilities => Ok(Reply::Capabilities(self.capabilities())),
             Op::ListAudioDevices => Ok(self.audio_devices_reply()),
             Op::SetAudioDevices {
@@ -5122,6 +6516,31 @@ impl Daemon {
         }
     }
 
+    /// The membership model this daemon actually enforces, for `doctor`.
+    ///
+    /// `roster-v3` means every local commune has a roster marker (an adopted
+    /// roster or a proof-backed join), so imported content and requests are
+    /// checked against the roster. `legacy` means at least one commune has no
+    /// marker and still accepts the old, unauthenticated model; saying so is
+    /// more useful than implying enforcement that is not there.
+    fn membership_auth_model(&self) -> &'static str {
+        let storage = self.client.storage();
+        let store = storage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(guilds) = store.list_guilds() else {
+            return "legacy";
+        };
+        if guilds.is_empty()
+            || !guilds
+                .iter()
+                .all(|guild| store.roster_established(guild.id).unwrap_or(false))
+        {
+            return "legacy";
+        }
+        "roster-v3"
+    }
+
     /// What this build actually compiled and selected.
     ///
     /// `auto` is reported as `auto` on a build that can try PipeWire, because
@@ -5130,6 +6549,56 @@ impl Daemon {
     /// and [`resolved_backend`](ovvc_audio::resolved_backend) only names
     /// `null` when the build has no live backend to try. Video reports the
     /// capture path as available and names the camera feature separately.
+    /// The voice profile the audio engine should run.
+    ///
+    /// The low-bandwidth profile caps at `voice-low` whether it came from the
+    /// configuration or the runtime toggle.
+    fn effective_audio_profile(&self) -> &str {
+        if self.low_bandwidth.load(Ordering::Acquire) {
+            "voice-low"
+        } else {
+            &self.config.audio.profile
+        }
+    }
+
+    /// Apply or clear the low-bandwidth profile at runtime.
+    ///
+    /// Transport coalescing/compression takes effect for the next guild
+    /// connect (or, for a node already running, its next start). Media caps are
+    /// applied to live sessions immediately. Event signatures are not touched:
+    /// the Ed25519-only choice is a startup configuration option.
+    async fn set_low_bandwidth(&self, enabled: bool) -> std::result::Result<(), IpcError> {
+        self.low_bandwidth.store(enabled, Ordering::Release);
+        self.client.set_low_bandwidth(if enabled {
+            Some(self.config.low_bandwidth_transport().unwrap_or_default())
+        } else {
+            None
+        });
+        let (media, limits) = if enabled {
+            (
+                ovvc_core::MediaPolicy::low_bandwidth(),
+                MediaLimits::low_bandwidth(),
+            )
+        } else {
+            (self.config.effective_media_policy(), MediaLimits::default())
+        };
+        self.control
+            .lock()
+            .await
+            .set_media_policy(media, limits, ovvc_control::now_ms());
+        if enabled {
+            self.report(
+                ErrorClass::Operational,
+                None,
+                "low bandwidth",
+                "low-bandwidth mode on: voice capped at voice-low, video and screen sharing \
+                 disabled, ephemeral sends coalesced and sync responses compressed"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn capabilities(&self) -> DaemonCapabilities {
         let requested = BackendKind::parse(&self.config.audio.backend).unwrap_or_default();
         let mut features = Vec::new();
@@ -5147,6 +6616,24 @@ impl Daemon {
             features.push("camera".to_string());
         }
         features.push("e2ee".to_string());
+        // Event signatures report the shape this daemon actually writes. The
+        // low-bandwidth profile's Ed25519 choice is visible here as
+        // `signatures: ed25519`, so a frontend can say the PQ claim is gone.
+        features.push(format!(
+            "signatures: {}",
+            self.client.identity().event_signatures().report_name()
+        ));
+        if self.low_bandwidth.load(Ordering::Acquire) {
+            features.push("low-bandwidth".to_string());
+        }
+        features.push(format!("membership-auth: {}", self.membership_auth_model()));
+        let firewall_port =
+            ovvc_net::firewall::concrete_tcp_ports(&self.config.daemon.network.listen)
+                .first()
+                .copied()
+                .unwrap_or(ovvc_net::firewall::DEFAULT_PORT);
+        let firewall =
+            ovvc_net::firewall::check_in(&self.firewall_root, firewall_port).summary_line();
         DaemonCapabilities {
             audio_backends_compiled: ovvc_audio::compiled_backends()
                 .into_iter()
@@ -5161,6 +6648,7 @@ impl Daemon {
             ],
             media_transport_selected: self.config.media.transport.clone(),
             features,
+            firewall,
             video_descriptor_only: false,
         }
     }
@@ -5361,6 +6849,23 @@ impl Daemon {
             .any(|view| view.id == channel_id && view.kind == ChannelKind::Voice))
     }
 
+    /// True when `session_id` is derived from a real voice channel in this
+    /// guild.
+    ///
+    /// Coordinator frames carry no channel id, so the only way to validate
+    /// their session is to recompute it for every voice channel.
+    fn is_known_voice_session(&self, guild_id: GuildId, session_id: SessionId) -> bool {
+        self.client
+            .list_channel_views(guild_id)
+            .map(|views| {
+                views.iter().any(|view| {
+                    view.kind == ChannelKind::Voice
+                        && SessionId::for_voice_channel(guild_id, view.id) == session_id
+                })
+            })
+            .unwrap_or(false)
+    }
+
     pub fn connection_state(&self, guild_id: GuildId) -> ConnectionStateDto {
         let members = self.client.list_members(guild_id).unwrap_or_default();
         // Read the node's own snapshot rather than the daemon's event-fed
@@ -5492,12 +6997,17 @@ impl Daemon {
                     ));
                 }
                 let local = event.body.author == self.client.author_id();
+                let friend_changed = matches!(
+                    &event.body.kind,
+                    EventKind::FriendRequested { .. } | EventKind::FriendResponded { .. }
+                ) && self.apply_social_event(&event);
                 self.emit(DaemonEvent::Event {
                     guild_id,
                     event: event.clone(),
                     local,
                 });
-                self.maybe_notify(guild_id, &event);
+                self.emit_friends_if_changed(friend_changed);
+                self.maybe_notify(guild_id, &event).await;
             }
             ClientEvent::Control { guild_id, frame } => {
                 self.apply_remote_control(guild_id, frame).await;
@@ -5538,10 +7048,39 @@ impl Daemon {
 
     /// Broadcast a notification when a newly imported message mentions the
     /// local author or replies to one of their messages.
-    fn maybe_notify(&self, guild_id: GuildId, event: &ovvc_core::SignedEvent) {
+    async fn maybe_notify(&self, guild_id: GuildId, event: &ovvc_core::SignedEvent) {
         let local_author = self.client.author_id();
         if event.body.author == local_author {
             return;
+        }
+        // An inbound DM that the local consent policy hides must not raise an
+        // alert either. Outbound conversations are always the local opener's
+        // and stay visible.
+        if let Some(peer) = self.client.direct_peer(guild_id).ok().flatten() {
+            let inbound = self
+                .client
+                .get_guild(guild_id)
+                .ok()
+                .flatten()
+                .is_some_and(|guild| guild.founder != local_author);
+            if inbound && !self.client.direct_allowed(peer) {
+                return;
+            }
+        }
+        // An inbound direct conversation that this identity has not consented
+        // to is invisible: no badge, no popup. The client also refuses to join
+        // its node; this covers a DM node that was already running when the
+        // setting was turned off.
+        if let Some(peer) = self.client.direct_peer(guild_id).ok().flatten() {
+            let inbound = self
+                .client
+                .get_guild(guild_id)
+                .ok()
+                .flatten()
+                .is_some_and(|guild| guild.founder != local_author);
+            if inbound && !self.client.direct_allowed(peer) {
+                return;
+            }
         }
         let Some(body) = event.body.kind.message_body() else {
             return;
@@ -5555,7 +7094,8 @@ impl Daemon {
 
         // A muted channel, a muted guild, do-not-disturb or quiet hours all
         // stop here: no frontend learns about it, so the in-app badge and the
-        // desktop popup stay silent together.
+        // desktop popup stay silent together. A plugin rule can neither
+        // override nor be consulted before this, which is the spec's rule.
         if settings::suppresses(
             &self.notification_settings(),
             guild_id,
@@ -5584,13 +7124,39 @@ impl Daemon {
                 .map(|target| target.body.author)
         });
 
-        let Some(reason) = notification_reason(
+        let reason = notification_reason(
             event,
             local_author,
             &local_display_name,
             &roster,
             reply_author,
-        ) else {
+        );
+
+        // Ask the notification rules. The plugin receives metadata only: the
+        // author, channel and mention ids, never the message body. The reply
+        // is a bool; it can suppress or allow the decision the daemon already
+        // made, and it can never alter the event. `true` cannot invent a reason
+        // the frontend does not have, so it only preserves the built-in one.
+        let plugin_event = format!(
+            "message from {} in channel {}",
+            event.body.author, channel_id
+        );
+        let mentions: Vec<String> = event
+            .body
+            .kind
+            .mentions()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let plugin_decision = self
+            .plugins
+            .notification_decision(&plugin_event, &channel_id.to_string(), &mentions)
+            .await;
+        let reason = match plugin_decision {
+            Some(false) => return,
+            Some(true) | None => reason,
+        };
+        let Some(reason) = reason else {
             return;
         };
 
@@ -5704,12 +7270,21 @@ impl Daemon {
             .members
             .iter()
             .any(|member| member.author == frame.from);
-        if !local_in_call || sender_in_call {
+        if !local_in_call {
             return None;
         }
+        // A `VoiceJoin` is answered with our own membership even when we still
+        // hold the sender in a stale roster. A daemon that restarts keeps the
+        // same author, so the peer that never left still "has" it; treating
+        // that as converged is what left the restarted side in a one-member
+        // call. Every other frame is answered only when it proves the sender
+        // is in a call we are missing.
         let action = if matches!(&frame.kind, ControlKind::VoiceJoin { .. }) {
             VoiceResync::Announce
         } else {
+            if sender_in_call {
+                return None;
+            }
             VoiceResync::Request
         };
         Some(VoiceResyncDue {
@@ -5726,12 +7301,27 @@ impl Daemon {
     /// taught it this daemon is in the call.
     async fn announce_call_membership(&self, guild_id: GuildId, channel_id: ChannelId) {
         let members = self.members(guild_id);
+        let local = self.client.author_id();
         let outcome = {
             let mut hub = self.control.lock().await;
             hub.reannounce_voice_join(guild_id, channel_id, &members, now_ms())
         };
-        match outcome {
-            Ok(Some(outcome)) => self.broadcast_outcome(outcome).await,
+        let state = match outcome {
+            Ok(Some(outcome)) => {
+                // The join frame carries no speaking flag, and a speaking
+                // transition is edge-triggered. A peer that joined after we
+                // started talking would never learn that we already are,
+                // because the detector has no new edge to publish. Send the
+                // current full state in the same exchange as the join.
+                let state = voice_call(&outcome.snapshot, channel_id).and_then(|call| {
+                    call.members
+                        .iter()
+                        .find(|member| member.author == local)
+                        .map(|member| member.state)
+                });
+                self.broadcast_outcome(outcome).await;
+                state
+            }
             Ok(None) => return,
             Err(error) => {
                 self.report(
@@ -5741,6 +7331,21 @@ impl Daemon {
                     format!("could not re-announce the call membership: {error}"),
                 );
                 return;
+            }
+        };
+        if let Some(state) = state {
+            let outcome = {
+                let mut hub = self.control.lock().await;
+                hub.set_voice_state(guild_id, channel_id, &members, state, now_ms())
+            };
+            match outcome {
+                Ok(outcome) => self.broadcast_outcome(outcome).await,
+                Err(error) => self.log_only(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "voice resync",
+                    format!("could not republish the local call state: {error}"),
+                ),
             }
         }
         if let Some(keyring) = self.call_keyring(guild_id, channel_id).await {
@@ -5792,6 +7397,24 @@ impl Daemon {
                 );
                 return;
             }
+        } else if frame.session_id != SessionId::for_guild(guild_id)
+            && !self.is_known_voice_session(guild_id, frame.session_id)
+        {
+            // Coordinator frames such as `Heartbeat` carry no channel id, but
+            // they still travel on a session derived from a real voice
+            // channel. Anything else is a peer-chosen id: rejecting it here
+            // stops `hub.on_remote` from inserting an empty session that
+            // membership will then refuse, forever.
+            self.report(
+                ErrorClass::Security,
+                Some(guild_id),
+                "control session",
+                format!(
+                    "rejected control frame on unknown session {}",
+                    frame.session_id
+                ),
+            );
+            return;
         }
         let members = self.members(guild_id);
         // A late guild joiner and the members already in the call hold two
@@ -5813,6 +7436,22 @@ impl Daemon {
                 // usable as soon as the peer connection is dialled.
                 if matches!(&frame.kind, ControlKind::VoiceKey { .. }) {
                     self.handle_remote_voice_key(guild_id, &frame).await;
+                }
+                if matches!(&frame.kind, ControlKind::VoiceKeyCiphertext { .. }) {
+                    self.handle_remote_voice_key_ciphertext(guild_id, &frame)
+                        .await;
+                }
+                if matches!(&frame.kind, ControlKind::VoiceKeyConfirm { .. }) {
+                    self.handle_remote_voice_key_confirm(guild_id, &frame).await;
+                }
+                if let ControlKind::VoiceQuality {
+                    channel_id,
+                    reports,
+                    ..
+                } = &frame.kind
+                {
+                    self.handle_voice_quality(guild_id, *channel_id, frame.from, reports, now_ms())
+                        .await;
                 }
                 if frame.kind.rtc_target().is_some() {
                     self.handle_rtc_control(guild_id, &frame).await;
@@ -5934,13 +7573,20 @@ impl Daemon {
         // Sample before the heartbeat so the frame carries the current real
         // capacity rather than the last sample or the constant placeholder.
         let priority = self.sample_capacity().await;
+        let profiles: HashMap<(GuildId, ChannelId), VoiceProfile> = {
+            let audio = self.audio.lock().await;
+            audio
+                .iter()
+                .map(|(key, call)| (*key, call.profile))
+                .collect()
+        };
         let mut hub = self.control.lock().await;
         hub.set_local_priority(priority);
         // Renew the local heartbeats first: the lease and the member
         // last-seen stamps must be current before the expiry pass considers
         // dropping anything. A call with no user input then stays up
         // indefinitely.
-        match hub.heartbeat(now) {
+        match hub.heartbeat(now, &profiles) {
             Ok(outgoing) => {
                 for frame in outgoing {
                     if let Err(error) = self.client.broadcast_control(&frame) {
@@ -5967,6 +7613,123 @@ impl Daemon {
     /// The cadence the election expects heartbeats at.
     pub async fn heartbeat_interval(&self) -> std::time::Duration {
         self.control.lock().await.heartbeat_interval()
+    }
+
+    /// Broadcast each live call's newest quality sample every two seconds.
+    pub async fn voice_quality_control(&self) {
+        let now = now_ms();
+        let keys: Vec<(GuildId, ChannelId)> = self.audio.lock().await.keys().copied().collect();
+        for key in keys {
+            let reports = {
+                let mut audio = self.audio.lock().await;
+                let Some(call) = audio.get_mut(&key) else {
+                    continue;
+                };
+                if call.quality.is_empty() || now.saturating_sub(call.last_quality_sent_ms) < 2_000
+                {
+                    continue;
+                }
+                call.last_quality_sent_ms = now;
+                call.quality.clone()
+            };
+            // A star hub's own engine hears no leaf packets, because the
+            // mixer decodes them. Use the mixer's window in that case.
+            let reports = if reports.is_empty() {
+                self.hub_mixers()
+                    .get(&key)
+                    .map(|state| state.mixer.quality_reports())
+                    .unwrap_or_default()
+            } else {
+                reports
+            };
+            if reports.is_empty() {
+                continue;
+            }
+            let members = self.members(key.0);
+            let frame = {
+                let mut hub = self.control.lock().await;
+                match hub.voice_quality(key.0, key.1, &members, reports) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        self.report(
+                            ErrorClass::Operational,
+                            Some(key.0),
+                            "voice quality",
+                            format!("could not sign a quality report: {error}"),
+                        );
+                        continue;
+                    }
+                }
+            };
+            if let Some(frame) = frame
+                && let Err(error) = self.client.broadcast_control(&frame)
+            {
+                self.log_only(
+                    ErrorClass::Operational,
+                    Some(key.0),
+                    "voice quality",
+                    format!("could not send a quality report: {error}"),
+                );
+            }
+        }
+    }
+
+    /// Apply one verified quality report to the engine or the hub mixer.
+    async fn handle_voice_quality(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        reporter: AuthorId,
+        reports: &[PeerQuality],
+        now: u64,
+    ) {
+        let local = self.client.author_id();
+        let reports = local_quality_reports(local, reports);
+        if reports.is_empty() {
+            return;
+        }
+        let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
+            return;
+        };
+        // The control session deliberately keeps `VoiceQuality` state-free, so
+        // this is the only gate. A guild member outside the call must not be
+        // able to drive another call's encoder, and a report naming a sender
+        // outside the call is equally meaningless.
+        if !call.members.iter().any(|member| member.author == reporter) {
+            return;
+        }
+        if local_is_hub(&call, local) {
+            let mut mixers = self.hub_mixers();
+            let Some(state) = mixers.get_mut(&(guild_id, channel_id)) else {
+                return;
+            };
+            for report in &reports {
+                if let Err(error) = state.mixer.observe_listener_quality(reporter, report, now) {
+                    self.log_only(
+                        ErrorClass::Operational,
+                        Some(guild_id),
+                        "hub mixer",
+                        format!("could not apply a quality report: {error}"),
+                    );
+                }
+            }
+        } else {
+            let mut audio = self.audio.lock().await;
+            let Some(call) = audio.get_mut(&(guild_id, channel_id)) else {
+                return;
+            };
+            if let Err(error) = call.handle.send(AudioCommand::Quality {
+                reports,
+                now_ms: now,
+            }) {
+                self.log_only(
+                    ErrorClass::Operational,
+                    Some(guild_id),
+                    "audio service",
+                    format!("could not deliver a quality report: {error}"),
+                );
+            }
+        }
     }
 
     pub async fn expire_control(&self) {
@@ -6001,7 +7764,8 @@ impl Daemon {
                 let mut hub = self.control.lock().await;
                 hub.voice_snapshot(guild_id, channel_id, &members, now)
             };
-            let still_in_call = voice_call(&snapshot, channel_id).is_some_and(|call| {
+            let call = voice_call(&snapshot, channel_id);
+            let still_in_call = call.as_ref().is_some_and(|call| {
                 call.members
                     .iter()
                     .any(|member| member.author == local_author)
@@ -6012,6 +7776,32 @@ impl Daemon {
                 // A member lease that expired changes the call's peer set even
                 // though no control frame was produced.
                 self.reconcile_rtc(guild_id, channel_id).await;
+                if let Some(call) = call {
+                    let ceiling = VoiceProfile::from_name(&self.config.audio.profile)
+                        .unwrap_or(VoiceProfile::Standard);
+                    let allowed = match require_profiles(allowed_profiles(
+                        call.members.iter().map(|member| member.profiles),
+                        ceiling,
+                    )) {
+                        Ok(allowed) => allowed,
+                        Err(message) => {
+                            self.report(ErrorClass::User, Some(guild_id), "voice profile", message);
+                            self.stop_audio(guild_id, channel_id).await;
+                            continue;
+                        }
+                    };
+                    let mut audio = self.audio.lock().await;
+                    if let Some(state) = audio.get_mut(&(guild_id, channel_id))
+                        && allowed != state.allowed
+                    {
+                        state.allowed = allowed;
+                        let _ = state.handle.send(AudioCommand::SetProfiles {
+                            allowed,
+                            ceiling,
+                            now_ms: now,
+                        });
+                    }
+                }
             }
         }
     }
@@ -6034,9 +7824,14 @@ impl Daemon {
             self.emit(event);
         }
         for frame in outcome.outgoing {
-            let result = match frame.kind.rtc_target().or_else(|| frame.kind.nat_target()) {
-                // SDP and ICE candidates are addressed to one author and
-                // carry private addresses, so they never go to the guild.
+            let result = match frame
+                .kind
+                .rtc_target()
+                .or_else(|| frame.kind.nat_target())
+                .or_else(|| frame.kind.voice_key_target())
+            {
+                // Addressed media frames carry private addresses or one peer's
+                // key material, so they never go to the whole guild.
                 Some((_, to)) => self.client.send_control_to(frame.guild_id, to, &frame),
                 None => self.client.broadcast_control(&frame),
             };
@@ -6090,6 +7885,14 @@ fn media_peers(call: &VoiceSnapshot, local: AuthorId) -> Vec<AuthorId> {
 /// Whether this author is the media hub of a star call.
 fn local_is_hub(call: &VoiceSnapshot, local: AuthorId) -> bool {
     call.topology.is_star() && call.hub == Some(local)
+}
+
+/// How long a candidate is retried while the peer has no media actor.
+const CANDIDATE_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether this daemon should resend its candidate for one peer.
+fn candidate_retry_due(has_handle: bool, elapsed: std::time::Duration) -> bool {
+    !has_handle && elapsed < CANDIDATE_RETRY
 }
 
 /// Whether a rejected voice frame is a stale local call view rather than a
@@ -6169,20 +7972,6 @@ fn author_for_peer(peer: &str, members: &[ovvc_core::MemberInfo]) -> Option<Auth
                 .unwrap_or(false)
         })
         .map(|member| member.author)
-}
-
-/// Add an id to a preference list, or remove it, without duplicating it.
-///
-/// A frontend that sends the op twice (a double click, or a retry after a
-/// dropped connection) must not leave two copies in the file.
-fn toggle_id<T: PartialEq>(list: &mut Vec<T>, id: T, present: bool) {
-    if present {
-        if !list.contains(&id) {
-            list.push(id);
-        }
-    } else if let Some(index) = list.iter().position(|item| *item == id) {
-        list.remove(index);
-    }
 }
 
 /// Axis names the client floor raised, in a stable display order.
@@ -6284,6 +8073,7 @@ fn classify_client_message(message: &str) -> ErrorClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ovvc_core::Storage;
     use tokio::sync::watch;
 
     #[test]
@@ -6312,6 +8102,27 @@ mod tests {
         Daemon::new(
             client,
             Arc::new(config),
+            dir.to_path_buf(),
+            Endpoint::Unix(dir.join("daemon.sock")),
+            shutdown,
+            None,
+        )
+    }
+
+    /// A daemon for another identity on an already-open shared store, so a
+    /// test can read with one member's permission bits after another writes.
+    fn test_daemon_for(
+        identity: ovvc_core::Identity,
+        storage: ovvc_client::SharedStorage,
+        dir: &std::path::Path,
+    ) -> Daemon {
+        let client = Arc::new(
+            Client::with_storage(identity, storage).expect("in-process client on shared store"),
+        );
+        let (shutdown, _) = watch::channel(false);
+        Daemon::new(
+            client,
+            Arc::new(ovvc_config::Config::default()),
             dir.to_path_buf(),
             Endpoint::Unix(dir.join("daemon.sock")),
             shutdown,
@@ -6635,6 +8446,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn video_options_are_seeded_from_config_and_edit_through_dispatch() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = ovvc_config::Config::default();
+        config.video.camera_index = 2;
+        config.video.screen_width = 1280;
+        config.video.screen_height = 720;
+        config.video.screen_fps = 30;
+        config.video.screen_cursor = false;
+        config.video.screen_quality = 28;
+        let daemon = test_daemon_with_config(dir.path(), config);
+
+        let expected = VideoOptions {
+            camera_index: 2,
+            screen_width: 1280,
+            screen_height: 720,
+            screen_fps: 30,
+            screen_cursor: false,
+            screen_quality: 28,
+        };
+        match daemon
+            .dispatch(Op::GetVideoOptions)
+            .await
+            .expect("read the options")
+        {
+            Reply::VideoOptions(options) => assert_eq!(options, expected),
+            other => panic!("unexpected video options reply: {other:?}"),
+        }
+
+        let changed = VideoOptions {
+            camera_index: 1,
+            screen_width: 960,
+            screen_height: 540,
+            screen_fps: 24,
+            screen_cursor: true,
+            screen_quality: 40,
+        };
+        match daemon
+            .dispatch(Op::SetVideoOptions {
+                options: changed.clone(),
+            })
+            .await
+            .expect("the options are accepted")
+        {
+            Reply::VideoOptions(options) => assert_eq!(options, changed),
+            other => panic!("unexpected video options reply: {other:?}"),
+        }
+        match daemon
+            .dispatch(Op::GetVideoOptions)
+            .await
+            .expect("read the updated options")
+        {
+            Reply::VideoOptions(options) => assert_eq!(options, changed),
+            other => panic!("unexpected video options reply: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_video_options_write_is_refused_and_keeps_the_previous_settings() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let before = daemon.video_options();
+
+        let mut invalid = before.clone();
+        invalid.screen_width = 1279;
+        let error = daemon
+            .dispatch(Op::SetVideoOptions { options: invalid })
+            .await
+            .expect_err("an odd width is invalid");
+        assert!(matches!(error.kind, ovvc_ipc::ErrorKind::InvalidInput));
+        assert_eq!(
+            daemon.video_options(),
+            before,
+            "a refused write changed the live options"
+        );
+    }
+
+    #[test]
+    fn video_service_config_maps_the_configured_options() {
+        let options = VideoOptions {
+            camera_index: 3,
+            screen_width: 1600,
+            screen_height: 900,
+            screen_fps: 25,
+            screen_cursor: false,
+            screen_quality: 31,
+        };
+        let guild_id = GuildId([1u8; 32]);
+        let channel_id = ChannelId([9u8; 16]);
+
+        let screen =
+            video_service_config(guild_id, channel_id, VideoSourceKind::Screen, 7, &options);
+        assert_eq!(screen.guild_id, guild_id);
+        assert_eq!(screen.channel_id, channel_id);
+        assert_eq!(screen.generation, 7);
+        assert_eq!(screen.screen.width, 1600);
+        assert_eq!(screen.screen.height, 900);
+        assert_eq!(screen.screen.frame_rate_num, 25);
+        assert_eq!(screen.screen.frame_rate_den, 1);
+        assert!(!screen.screen.cursor);
+        assert_eq!(screen.camera_index, 3);
+        assert_eq!(screen.encoder.crf, 31);
+        assert_eq!(screen.keyframe_interval, 25);
+        assert_eq!(screen.encoder.keyframe_interval, 25);
+
+        let camera =
+            video_service_config(guild_id, channel_id, VideoSourceKind::Camera, 8, &options);
+        assert_eq!(camera.camera_index, 3);
+        assert_eq!(camera.encoder.crf, 31);
+        assert_eq!(camera.keyframe_interval, 60);
+        assert_eq!(camera.encoder.keyframe_interval, 60);
+    }
+
+    #[tokio::test]
     async fn a_stale_stats_event_does_not_overwrite_the_new_service() {
         let dir = tempfile::tempdir().expect("temp dir");
         let daemon = test_daemon(dir.path());
@@ -6653,6 +8577,10 @@ mod tests {
             latency_ms: 20,
             peak: 0,
             rms: 0.0,
+            profile: ovvc_media::VoiceProfile::Standard,
+            allowed_profiles: ovvc_media::ProfileSet::OPUS,
+            downlink_profile: None,
+            quality: Vec::new(),
         };
         daemon
             .handle_audio_event(AudioEventEnvelope {
@@ -6693,23 +8621,19 @@ mod tests {
         let peer = AuthorId([9; 32]);
         let call_id = CallId::for_channel(channel_id);
 
-        // Two keyrings for the same call, each with the other's public key.
+        // Two keyrings for the same call, each with the other's key and a
+        // confirmed hybrid handshake.
         let mut peer_keys = MediaKeyring::generate(peer, call_id);
         let mut local_keys = MediaKeyring::generate(local, call_id);
-        local_keys
-            .install_peer(peer, local_keys.epoch(), peer_keys.public_key())
-            .expect("peer key installs");
-        peer_keys
-            .install_peer(local, peer_keys.epoch(), local_keys.public_key())
-            .expect("local key installs");
         let epoch = local_keys.epoch();
+        establish_keyrings(&mut local_keys, &mut peer_keys, local, peer, epoch);
         daemon.crypto.lock().await.insert(
             (guild_id, channel_id),
             CallCrypto {
                 keyring: Arc::new(RwLock::new(local_keys)),
                 roster: [local, peer].into_iter().collect(),
                 hub: None,
-                installed: HashMap::from([(peer, (epoch, peer_keys.public_key()))]),
+                installed: HashMap::from([(peer, (epoch, peer_keys.encapsulation_key().to_vec()))]),
                 published: None,
                 aligned: true,
                 advances_since_rotation: 0,
@@ -6797,11 +8721,36 @@ mod tests {
         assert_eq!(errors, 3, "each dropped frame must be counted once");
     }
 
+    /// Give two keyrings a confirmed hybrid handshake at `epoch`.
+    fn establish_keyrings(
+        a: &mut MediaKeyring,
+        b: &mut MediaKeyring,
+        a_author: AuthorId,
+        b_author: AuthorId,
+        epoch: u32,
+    ) {
+        let a_key = a.encapsulation_key().to_vec();
+        let b_key = b.encapsulation_key().to_vec();
+        a.install_peer_key(b_author, epoch, &b_key)
+            .expect("a peer key");
+        b.install_peer_key(a_author, epoch, &a_key)
+            .expect("b peer key");
+        let ciphertext = a.encapsulate_for(b_author, epoch).expect("a encapsulates");
+        let b_tag = b
+            .install_ciphertext(a_author, epoch, &ciphertext)
+            .expect("b decapsulates");
+        let a_tag = a.confirmation_tag(b_author, epoch).expect("a tag");
+        b.verify_confirmation(a_author, epoch, a_tag)
+            .expect("b confirms");
+        a.verify_confirmation(b_author, epoch, b_tag)
+            .expect("a confirms");
+    }
+
     async fn next_voice_key(
         events: &mut broadcast::Receiver<DaemonEvent>,
         guild_id: GuildId,
         channel_id: ChannelId,
-    ) -> (u32, [u8; 32]) {
+    ) -> (u32, Vec<u8>) {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 match events.recv().await.expect("event channel open") {
@@ -6813,11 +8762,11 @@ mod tests {
                         if let ControlKind::VoiceKey {
                             channel_id: event_channel,
                             epoch,
-                            public_key,
+                            encapsulation_key,
                         } = &frame.kind
                             && *event_channel == channel_id
                         {
-                            return (*epoch, *public_key);
+                            return (*epoch, encapsulation_key.clone());
                         }
                     }
                     _ => {}
@@ -6888,18 +8837,33 @@ mod tests {
             .adopt_hub(None, epoch)
             .expect("peer aligns to the epoch");
         peer_keys
-            .install_peer(local, epoch, daemon_public)
+            .install_peer_key(local, epoch, &daemon_public)
             .expect("peer installs the republished key");
         {
-            let mut crypto = daemon.crypto.lock().await;
-            crypto
-                .get_mut(&(guild_id, channel_id))
-                .expect("crypto entry")
-                .keyring
-                .write()
-                .expect("keyring")
-                .install_peer(peer, epoch, peer_keys.public_key())
+            let crypto = daemon.crypto.lock().await;
+            let keyring = Arc::clone(
+                &crypto
+                    .get(&(guild_id, channel_id))
+                    .expect("crypto entry")
+                    .keyring,
+            );
+            let mut daemon_keys = keyring.write().expect("keyring");
+            daemon_keys
+                .install_peer_key(peer, epoch, peer_keys.encapsulation_key())
                 .expect("daemon installs the peer key");
+            let ciphertext = peer_keys
+                .encapsulate_for(local, epoch)
+                .expect("peer encapsulates");
+            let daemon_tag = daemon_keys
+                .install_ciphertext(peer, epoch, &ciphertext)
+                .expect("daemon decapsulates");
+            let peer_tag = peer_keys.confirmation_tag(local, epoch).expect("peer tag");
+            daemon_keys
+                .verify_confirmation(peer, epoch, peer_tag)
+                .expect("daemon confirms");
+            peer_keys
+                .verify_confirmation(local, epoch, daemon_tag)
+                .expect("peer confirms");
         }
         let frame = daemon
             .call_keyring(guild_id, channel_id)
@@ -6957,17 +8921,27 @@ mod tests {
 
     #[test]
     fn a_publish_is_due_when_unconfirmed_changed_or_after_the_interval() {
-        let key = [3u8; 32];
-        assert!(key_publication_due(None, 4, key, 10));
-        assert!(!key_publication_due(Some((4, key, 10)), 4, key, 10));
-        assert!(key_publication_due(
-            Some((4, key, 10)),
+        let key = vec![3u8; 32];
+        assert!(key_publication_due(None, 4, &key, 10));
+        assert!(!key_publication_due(
+            Some((4, key.clone(), 10)),
             4,
-            key,
+            &key,
+            10
+        ));
+        assert!(key_publication_due(
+            Some((4, key.clone(), 10)),
+            4,
+            &key,
             10 + KEY_REPUBLISH_INTERVAL_MS
         ));
-        assert!(key_publication_due(Some((3, key, 10)), 4, key, 10));
-        assert!(key_publication_due(Some((4, [9u8; 32], 10)), 4, key, 10));
+        assert!(key_publication_due(Some((3, key.clone(), 10)), 4, &key, 10));
+        assert!(key_publication_due(
+            Some((4, vec![9u8; 32], 10)),
+            4,
+            &key,
+            10
+        ));
     }
 
     #[tokio::test]
@@ -7014,7 +8988,7 @@ mod tests {
                 .keyring
                 .write()
                 .expect("keyring")
-                .install_peer(peer, epoch, peer_keys.public_key())
+                .install_peer_key(peer, epoch, peer_keys.encapsulation_key())
                 .expect("peer key");
         }
         let (e2ee, _, _) = daemon.e2ee_metrics(guild_id, channel_id, None).await;
@@ -7050,7 +9024,10 @@ mod tests {
             guild_id,
             SessionId::for_voice_channel(guild_id, channel_id),
             0,
-            ControlKind::VoiceHeartbeat { channel_id },
+            ControlKind::VoiceHeartbeat {
+                channel_id,
+                profile: ovvc_media::VoiceProfile::Standard,
+            },
             1,
         )
         .expect("sign a stranger frame");
@@ -7097,7 +9074,10 @@ mod tests {
             guild_id,
             SessionId::for_voice_channel(guild_id, channel_id),
             0,
-            ControlKind::VoiceHeartbeat { channel_id },
+            ControlKind::VoiceHeartbeat {
+                channel_id,
+                profile: ovvc_media::VoiceProfile::Standard,
+            },
             1,
         )
         .expect("sign a late-joiner frame");
@@ -7143,6 +9123,214 @@ mod tests {
             daemon.audio.lock().await.len(),
             1,
             "a concurrent join spawned a second audio service"
+        );
+    }
+
+    /// Wait for a stats sample from the service that reports `want`.
+    async fn wait_stats_profile(
+        events: &mut broadcast::Receiver<AudioEventEnvelope>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        want: VoiceProfile,
+        budget: std::time::Duration,
+    ) -> Option<VoiceProfile> {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(envelope))
+                    if envelope.guild_id == guild_id && envelope.channel_id == channel_id =>
+                {
+                    if let AudioEvent::Stats(stats) = envelope.event
+                        && stats.profile == want
+                    {
+                        return Some(stats.profile);
+                    }
+                }
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(_)) | Err(_) => return None,
+            }
+        }
+    }
+
+    /// Every stats profile the service reports during `budget`.
+    async fn stats_profiles_for(
+        events: &mut broadcast::Receiver<AudioEventEnvelope>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        budget: std::time::Duration,
+    ) -> Vec<VoiceProfile> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut seen = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return seen;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(envelope))
+                    if envelope.guild_id == guild_id && envelope.channel_id == channel_id =>
+                {
+                    if let AudioEvent::Stats(stats) = envelope.event {
+                        seen.push(stats.profile);
+                    }
+                }
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(_)) | Err(_) => return seen,
+            }
+        }
+    }
+
+    async fn join_test_call(daemon: &Daemon) -> (GuildId, ChannelId, AuthorId) {
+        let (guild_id, channel_id) = voice_call(daemon);
+        let local = daemon.client.author_id();
+        daemon
+            .dispatch(Op::VoiceJoin {
+                guild_id,
+                channel_id,
+                muted: false,
+                deafened: false,
+                push_to_talk: false,
+            })
+            .await
+            .expect("voice join");
+        (guild_id, channel_id, local)
+    }
+
+    fn low_loss_report(sender: AuthorId) -> PeerQuality {
+        PeerQuality {
+            sender,
+            loss_permille: 80,
+            received: 9,
+            expected: 10,
+        }
+    }
+
+    /// A ceiling that leaves no encodable tier must refuse the audio service,
+    /// not fall back to a profile the roster no longer allows.
+    #[tokio::test]
+    async fn a_call_with_no_common_profile_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = ovvc_config::Config::default();
+        config.audio.profile = "voice-minimal".to_string();
+        let daemon = test_daemon_with_config(dir.path(), config);
+        let (guild_id, channel_id) = voice_call(&daemon);
+
+        let error = daemon
+            .start_audio(guild_id, channel_id, false, false, false)
+            .await
+            .expect_err("an empty allowed set must not start audio");
+        assert!(error.contains("Codec 2"), "{error}");
+        assert!(
+            daemon.audio.lock().await.is_empty(),
+            "an empty allowed set must not leave an encoder running"
+        );
+        assert!(require_profiles(ProfileSet::OPUS).is_ok());
+        assert!(require_profiles(ProfileSet::NONE).is_err());
+    }
+
+    /// A quality report from a call member moves the local encoder; one from a
+    /// guild member outside the call is ignored. This is a single-process
+    /// daemon test that calls the verified handler directly.
+    #[tokio::test]
+    async fn a_calls_quality_report_moves_the_encoder_and_a_stranger_does_not() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id, local) = join_test_call(&daemon).await;
+        let mut events = daemon.subscribe_audio();
+        let report = low_loss_report(local);
+
+        // A guild member that never joined the call must not move it. Watch
+        // more than one stats cadence, so a missing guard would show up as a
+        // Low sample here.
+        let stranger = AuthorId([9; 32]);
+        daemon
+            .handle_voice_quality(guild_id, channel_id, stranger, &[report], 0)
+            .await;
+        daemon
+            .handle_voice_quality(guild_id, channel_id, stranger, &[report], 4_000)
+            .await;
+        let stranger_profiles = stats_profiles_for(
+            &mut events,
+            guild_id,
+            channel_id,
+            std::time::Duration::from_millis(1_500),
+        )
+        .await;
+        assert!(
+            !stranger_profiles.is_empty(),
+            "the audio service must keep sampling"
+        );
+        assert!(
+            stranger_profiles
+                .iter()
+                .all(|profile| *profile == VoiceProfile::Standard),
+            "a non-member report must not move the encoder: {stranger_profiles:?}"
+        );
+
+        // A call member with sustained high loss moves Standard to Low.
+        daemon
+            .handle_voice_quality(guild_id, channel_id, local, &[report], 0)
+            .await;
+        daemon
+            .handle_voice_quality(guild_id, channel_id, local, &[report], 4_000)
+            .await;
+        assert_eq!(
+            wait_stats_profile(
+                &mut events,
+                guild_id,
+                channel_id,
+                VoiceProfile::Low,
+                std::time::Duration::from_secs(5),
+            )
+            .await,
+            Some(VoiceProfile::Low),
+            "a member's sustained high loss must move the encoder"
+        );
+    }
+
+    /// A signed `VoiceQuality` frame from the local call member passes
+    /// signature verification and the control session, then moves the
+    /// encoder. This is a single-process daemon test, not a two-process run.
+    #[tokio::test]
+    async fn a_signed_quality_frame_moves_the_encoder() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let (guild_id, channel_id, local) = join_test_call(&daemon).await;
+        let mut events = daemon.subscribe_audio();
+        let identity = daemon.client.identity().clone();
+        let session = SessionId::for_voice_channel(guild_id, channel_id);
+        let report = low_loss_report(local);
+
+        let quality = ControlKind::VoiceQuality {
+            channel_id,
+            window_ms: 2_000,
+            reports: vec![report],
+        };
+        let first = ControlFrame::sign(&identity, guild_id, session, 1, quality.clone(), 900_001)
+            .expect("sign the first quality frame");
+        // The handler stamps its own arrival time, so the two observations
+        // must straddle the three second down hold in real time.
+        daemon.apply_remote_control(guild_id, first).await;
+        tokio::time::sleep(std::time::Duration::from_millis(3_200)).await;
+        let second = ControlFrame::sign(&identity, guild_id, session, 1, quality, 900_002)
+            .expect("sign the second quality frame");
+        daemon.apply_remote_control(guild_id, second).await;
+
+        assert_eq!(
+            wait_stats_profile(
+                &mut events,
+                guild_id,
+                channel_id,
+                VoiceProfile::Low,
+                std::time::Duration::from_secs(5),
+            )
+            .await,
+            Some(VoiceProfile::Low),
+            "a verified quality frame must move the encoder"
         );
     }
 
@@ -7208,7 +9396,10 @@ mod tests {
             guild_id,
             session_id,
             0,
-            ControlKind::VoiceHeartbeat { channel_id },
+            ControlKind::VoiceHeartbeat {
+                channel_id,
+                profile: ovvc_media::VoiceProfile::Standard,
+            },
             1,
         )
         .expect("sign a member frame");
@@ -7239,7 +9430,10 @@ mod tests {
             guild_id,
             session_id,
             0,
-            ControlKind::VoiceHeartbeat { channel_id },
+            ControlKind::VoiceHeartbeat {
+                channel_id,
+                profile: ovvc_media::VoiceProfile::Standard,
+            },
             2,
         )
         .expect("sign a stranger frame");
@@ -7283,7 +9477,7 @@ mod tests {
                         video: false,
                         screen_share: false,
                     },
-                    profiles: ovvc_media::ProfileSet::ALL,
+                    profiles: ovvc_media::ProfileSet::OPUS,
                 })
                 .collect(),
             topology,
@@ -7343,6 +9537,63 @@ mod tests {
         assert_eq!(media_peers(&direct, a), vec![b]);
         assert_eq!(media_peers(&direct, b), vec![a]);
         assert!(!local_is_hub(&direct, a), "a direct pair is not a star");
+    }
+
+    #[tokio::test]
+    async fn a_udp_actor_is_removed_when_it_leaves_the_media_peers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = ovvc_config::Config::default();
+        config.media.transport = "udp".to_string();
+        let daemon = test_daemon_with_config(dir.path(), config);
+        let guild_id = GuildId([4; 32]);
+        let channel_id = ChannelId([10; 16]);
+        let (keep, stale) = (author(1), author(2));
+        let socket = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("socket"),
+        );
+        let peer = |ssrc| UdpPeer {
+            socket: Arc::clone(&socket),
+            endpoint: String::new(),
+            remote: None,
+            handle: None,
+            ssrc,
+            predicted: Vec::new(),
+        };
+        daemon.udp.lock().await.insert(
+            (guild_id, channel_id),
+            UdpCall {
+                peers: HashMap::from([(keep, peer(1)), (stale, peer(2))]),
+                started_at: std::time::Instant::now(),
+            },
+        );
+
+        let allowed: HashSet<AuthorId> = [keep].into_iter().collect();
+        daemon.reconcile_udp(guild_id, channel_id, &allowed).await;
+
+        let udp = daemon.udp.lock().await;
+        let peers = &udp
+            .get(&(guild_id, channel_id))
+            .expect("the call remains")
+            .peers;
+        assert!(peers.contains_key(&keep));
+        assert!(
+            !peers.contains_key(&stale),
+            "a peer outside the current topology must be closed"
+        );
+    }
+
+    #[test]
+    fn a_candidate_is_not_resent_once_the_peer_actor_exists() {
+        use std::time::Duration;
+        assert!(candidate_retry_due(false, Duration::ZERO));
+        assert!(candidate_retry_due(
+            false,
+            CANDIDATE_RETRY - Duration::from_millis(1)
+        ));
+        assert!(!candidate_retry_due(false, CANDIDATE_RETRY));
+        assert!(!candidate_retry_due(true, Duration::ZERO));
     }
 
     #[test]
@@ -7417,7 +9668,7 @@ mod tests {
         keyring
             .write()
             .expect("keyring")
-            .install_peer(old_hub, epoch_before, old_hub_keys.public_key())
+            .install_peer_key(old_hub, epoch_before, old_hub_keys.encapsulation_key())
             .expect("the old hub's key installs");
 
         // The control plane has moved the call to a new hub and announced the
@@ -7454,7 +9705,1517 @@ mod tests {
         keyring
             .write()
             .expect("keyring")
-            .install_peer(new_hub, new_epoch, new_hub_keys.public_key())
+            .install_peer_key(new_hub, new_epoch, new_hub_keys.encapsulation_key())
             .expect("the new hub's key installs at the new epoch");
+    }
+
+    #[test]
+    fn local_quality_reports_drop_foreign_senders() {
+        let local = AuthorId([1; 32]);
+        let reports = vec![
+            PeerQuality {
+                sender: local,
+                loss_permille: 40,
+                received: 48,
+                expected: 50,
+            },
+            PeerQuality {
+                sender: AuthorId([9; 32]),
+                loss_permille: 80,
+                received: 9,
+                expected: 10,
+            },
+        ];
+        let kept = local_quality_reports(local, &reports);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].sender, local);
+    }
+
+    #[test]
+    fn the_allowed_set_is_the_roster_intersection_with_the_ceiling() {
+        let allowed = allowed_profiles(
+            [ProfileSet::ALL, ProfileSet::from(VoiceProfile::Low)],
+            VoiceProfile::Standard,
+        );
+        assert_eq!(allowed, ProfileSet::from(VoiceProfile::Low));
+    }
+
+    #[test]
+    fn a_low_ceiling_removes_standard_from_the_allowed_set() {
+        let allowed = allowed_profiles([ProfileSet::ALL], VoiceProfile::Low);
+        assert!(!allowed.contains(VoiceProfile::Standard));
+        assert!(allowed.contains(VoiceProfile::Low));
+    }
+
+    #[test]
+    fn a_minimal_only_roster_has_no_allowed_profile() {
+        let allowed = allowed_profiles(
+            [ProfileSet::from(VoiceProfile::Minimal)],
+            VoiceProfile::Standard,
+        );
+        assert_eq!(allowed, ProfileSet::NONE);
+    }
+
+    fn signed_content(
+        identity: &ovvc_core::Identity,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        seq: u64,
+        lamport: u64,
+        prev: Option<ovvc_core::EventId>,
+        body: &str,
+    ) -> ovvc_core::SignedEvent {
+        identity
+            .sign_body(ovvc_core::EventBody {
+                version: ovvc_core::EVENT_VERSION,
+                guild_id,
+                channel_id: Some(channel_id),
+                author: identity.author_id(),
+                seq,
+                lamport,
+                timestamp: ovvc_core::now_unix(),
+                prev,
+                kind: EventKind::Message {
+                    body: body.to_string(),
+                },
+            })
+            .expect("sign content event")
+    }
+
+    #[test]
+    fn the_capability_report_names_hybrid_event_signatures() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        assert!(
+            daemon
+                .capabilities()
+                .features
+                .iter()
+                .any(|feature| feature == "signatures: hybrid-v1"),
+            "the report must name the event signature format"
+        );
+    }
+
+    #[test]
+    fn the_capability_report_names_ed25519_under_the_low_bandwidth_profile() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let identity = ovvc_core::Identity::from_seed([33u8; 32])
+            .with_event_signatures(ovvc_core::EventSignaturePolicy::Ed25519);
+        let client = Arc::new(
+            Client::open(ovvc_client::ClientConfig {
+                identity,
+                storage: ovvc_client::StorageConfig::Directory(dir.path().to_path_buf()),
+            })
+            .expect("in-process client"),
+        );
+        let (shutdown, _) = watch::channel(false);
+        let mut config = ovvc_config::Config::default();
+        config.low_bandwidth.enabled = true;
+        config.low_bandwidth.signatures = ovvc_core::EventSignaturePolicy::Ed25519;
+        let daemon = Daemon::new(
+            client,
+            Arc::new(config),
+            dir.path().to_path_buf(),
+            Endpoint::Unix(dir.path().join("daemon.sock")),
+            shutdown,
+            None,
+        );
+        let features = daemon.capabilities().features;
+        assert!(
+            features
+                .iter()
+                .any(|feature| feature == "signatures: ed25519"),
+            "{features:?}"
+        );
+        assert!(
+            features.iter().any(|feature| feature == "low-bandwidth"),
+            "{features:?}"
+        );
+    }
+
+    #[test]
+    fn a_blocked_firewall_warns_once_and_does_not_stop_the_daemon() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = tempfile::tempdir().expect("fixture root");
+        std::fs::create_dir_all(root.path().join("etc/ufw")).expect("ufw dir");
+        std::fs::write(root.path().join("etc/ufw/ufw.conf"), "ENABLED=yes\n").expect("ufw.conf");
+        std::fs::write(
+            root.path().join("etc/ufw/user.rules"),
+            "-A ufw-user-input -p tcp --dport 22 -j ACCEPT\n",
+        )
+        .expect("user.rules");
+
+        let mut daemon = test_daemon(dir.path());
+        daemon.firewall_root = root.path().to_path_buf();
+        let mut events = daemon.subscribe();
+        let listen = vec!["/ip4/0.0.0.0/tcp/41000".to_string()];
+
+        // The repair tick calls this on every retry; only one line may land.
+        daemon.warn_if_firewall_blocks(None, &listen);
+        daemon.warn_if_firewall_blocks(None, &listen);
+
+        let mut warnings = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let DaemonEvent::Diagnostic(diagnostic) = event {
+                warnings.push(diagnostic.message);
+            }
+        }
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("41000"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("sudo ufw allow 41000/tcp"),
+            "{warnings:?}"
+        );
+
+        // The daemon still answers after the warning, so startup was not
+        // blocked and the process is not in a failed state.
+        let firewall = daemon.capabilities().firewall;
+        assert!(
+            firewall.contains("ufw active, port 41000 blocked"),
+            "{firewall}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_firewall_warns_once_as_unknown() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = tempfile::tempdir().expect("fixture root");
+        std::fs::create_dir_all(root.path().join("etc/ufw")).expect("ufw dir");
+        std::fs::write(root.path().join("etc/ufw/ufw.conf"), "ENABLED=yes\n").expect("ufw.conf");
+
+        let mut daemon = test_daemon(dir.path());
+        daemon.firewall_root = root.path().to_path_buf();
+        let mut events = daemon.subscribe();
+        let listen = vec!["/ip4/0.0.0.0/tcp/41000".to_string()];
+
+        daemon.warn_if_firewall_blocks(None, &listen);
+        daemon.warn_if_firewall_blocks(None, &listen);
+
+        let mut warnings = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let DaemonEvent::Diagnostic(diagnostic) = event {
+                warnings.push(diagnostic.message);
+            }
+        }
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("need root"), "{warnings:?}");
+    }
+
+    fn membership_feature(daemon: &Daemon) -> String {
+        daemon
+            .capabilities()
+            .features
+            .into_iter()
+            .find(|feature| feature.starts_with("membership-auth: "))
+            .expect("the capability report names the membership model")
+    }
+
+    #[tokio::test]
+    async fn adopt_roster_writes_a_marker_and_is_idempotent() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+
+        let Reply::GuildCreated(guild) = daemon
+            .dispatch(Op::CreateGuild {
+                name: "legacy".to_string(),
+            })
+            .await
+            .expect("create guild")
+        else {
+            panic!("expected a created guild");
+        };
+        assert_eq!(membership_feature(&daemon), "membership-auth: legacy");
+
+        let Reply::OptionalEvent(Some(marker)) = daemon
+            .dispatch(Op::AdoptRoster { guild_id: guild.id })
+            .await
+            .expect("adopt roster")
+        else {
+            panic!("the first adoption must write a marker");
+        };
+        assert_eq!(marker.body.author, daemon.client.author_id());
+
+        {
+            let storage = daemon.client.storage();
+            let store = storage.lock().expect("store lock");
+            let adoption = store
+                .roster_adoption(guild.id)
+                .expect("read adoption")
+                .expect("the marker is recorded");
+            assert_eq!(adoption.event_id, marker.id().expect("marker id"));
+        }
+        assert_eq!(membership_feature(&daemon), "membership-auth: roster-v3");
+
+        // The same call against the same roster appends nothing.
+        let Reply::OptionalEvent(None) = daemon
+            .dispatch(Op::AdoptRoster { guild_id: guild.id })
+            .await
+            .expect("adopt roster again")
+        else {
+            panic!("the second adoption must be idempotent");
+        };
+        assert_eq!(membership_feature(&daemon), "membership-auth: roster-v3");
+    }
+
+    #[tokio::test]
+    async fn adopt_roster_refuses_a_non_founder() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let alice = ovvc_core::Identity::from_seed([51u8; 32]);
+        let mut store = ovvc_client::Store::open(dir.path()).expect("store");
+        let created = store
+            .create_guild("founder-only", &alice)
+            .expect("create guild");
+
+        // Bob shares the same store but is not the founder.
+        let bob = ovvc_core::Identity::from_seed([52u8; 32]);
+        let client = Arc::new(
+            Client::with_storage(bob, ovvc_client::shared_storage(store))
+                .expect("in-process client"),
+        );
+        let (shutdown, _) = watch::channel(false);
+        let daemon = Daemon::new(
+            client,
+            Arc::new(ovvc_config::Config::default()),
+            dir.path().to_path_buf(),
+            Endpoint::Unix(dir.path().join("daemon.sock")),
+            shutdown,
+            None,
+        );
+
+        let error = daemon
+            .dispatch(Op::AdoptRoster {
+                guild_id: created.guild.id,
+            })
+            .await
+            .expect_err("a non-founder must be refused");
+        assert_eq!(error.kind, ovvc_ipc::ErrorKind::InvalidInput);
+        assert!(
+            error.message.contains("only the founder"),
+            "unexpected error: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains(&created.guild.id.to_string()),
+            "the error must name the commune: {}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn adoption_turns_legacy_acceptance_into_roster_enforcement() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let Reply::GuildCreated(guild) = daemon
+            .dispatch(Op::CreateGuild {
+                name: "admission".to_string(),
+            })
+            .await
+            .expect("create guild")
+        else {
+            panic!("expected a created guild");
+        };
+        let channel = daemon
+            .client
+            .default_channel(guild.id)
+            .expect("default channel");
+        let storage = daemon.client.storage();
+
+        // Legacy mode accepts a content event from a stranger.
+        let stranger = ovvc_core::Identity::from_seed([61u8; 32]);
+        let lamport = {
+            let store = storage.lock().expect("store lock");
+            store.guild_lamport(guild.id).expect("lamport") + 1
+        };
+        let accepted = signed_content(
+            &stranger,
+            guild.id,
+            channel.id,
+            0,
+            lamport,
+            None,
+            "legacy peer",
+        );
+        let first_id = accepted.id().expect("event id");
+        assert!(
+            storage
+                .lock()
+                .expect("store lock")
+                .import_event(accepted)
+                .expect("legacy mode accepts a non-member")
+        );
+
+        // Adopt through the daemon handler, then the same author is refused.
+        let Reply::OptionalEvent(Some(_)) = daemon
+            .dispatch(Op::AdoptRoster { guild_id: guild.id })
+            .await
+            .expect("adopt roster")
+        else {
+            panic!("adoption must write a marker");
+        };
+        let lamport = {
+            let store = storage.lock().expect("store lock");
+            store.guild_lamport(guild.id).expect("lamport") + 1
+        };
+        let blocked = signed_content(
+            &stranger,
+            guild.id,
+            channel.id,
+            1,
+            lamport,
+            Some(first_id),
+            "after adoption",
+        );
+        let error = storage
+            .lock()
+            .expect("store lock")
+            .import_event(blocked)
+            .expect_err("a non-member must be refused after adoption")
+            .to_string();
+        assert!(
+            error.contains("author not on the roster"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// Sign an arbitrary event kind for a test store.
+    fn signed_kind(
+        identity: &ovvc_core::Identity,
+        guild_id: GuildId,
+        channel_id: Option<ChannelId>,
+        seq: u64,
+        lamport: u64,
+        prev: Option<ovvc_core::EventId>,
+        kind: EventKind,
+    ) -> ovvc_core::SignedEvent {
+        identity
+            .sign_body(ovvc_core::EventBody {
+                version: ovvc_core::EVENT_VERSION,
+                guild_id,
+                channel_id,
+                author: identity.author_id(),
+                seq,
+                lamport,
+                timestamp: ovvc_core::now_unix(),
+                prev,
+                kind,
+            })
+            .expect("sign event")
+    }
+
+    /// Append an event kind to `store` on `identity`'s author chain.
+    fn append_signed(
+        store: &mut dyn Storage,
+        identity: &ovvc_core::Identity,
+        guild_id: GuildId,
+        channel_id: Option<ChannelId>,
+        kind: EventKind,
+    ) -> ovvc_core::SignedEvent {
+        let last = last_author_event(store, guild_id, identity.author_id());
+        let lamport = store.guild_lamport(guild_id).expect("guild lamport") + 1;
+        let (seq, prev) = match last {
+            Some(event) => (
+                event.body.seq + 1,
+                Some(event.id().expect("previous event id")),
+            ),
+            None => (0, None),
+        };
+        let event = signed_kind(identity, guild_id, channel_id, seq, lamport, prev, kind);
+        assert!(
+            store.import_event(event.clone()).expect("import event"),
+            "the test event must be new"
+        );
+        event
+    }
+
+    /// The last event `author` wrote, needed to continue a signed chain.
+    fn last_author_event(
+        store: &dyn Storage,
+        guild_id: GuildId,
+        author: AuthorId,
+    ) -> Option<ovvc_core::SignedEvent> {
+        let mut from = ovvc_core::SyncCursor::start();
+        let mut last = None;
+        loop {
+            let page = store
+                .events_after(guild_id, from, 500, usize::MAX)
+                .expect("forward page");
+            if page.events.is_empty() {
+                break;
+            }
+            for event in &page.events {
+                if event.body.author == author {
+                    last = Some(event.clone());
+                }
+            }
+            from = ovvc_core::SyncCursor::after(page.events.last().expect("non-empty"))
+                .expect("cursor after the page");
+            if !page.more {
+                break;
+            }
+        }
+        last
+    }
+
+    #[tokio::test]
+    async fn forward_history_and_the_read_cursor_come_back_from_the_daemon() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let Reply::GuildCreated(guild) = daemon
+            .dispatch(Op::CreateGuild {
+                name: "forward".to_string(),
+            })
+            .await
+            .expect("create guild")
+        else {
+            panic!("expected a created guild");
+        };
+        let channel = daemon
+            .client
+            .default_channel(guild.id)
+            .expect("default channel");
+        for body in ["first", "second", "third"] {
+            daemon
+                .client
+                .post_message(guild.id, channel.id, body)
+                .expect("post message");
+        }
+
+        let Reply::Events(backwards) = daemon
+            .dispatch(Op::History {
+                guild_id: guild.id,
+                channel_id: channel.id,
+                limit: 50,
+            })
+            .await
+            .expect("newest-first history")
+        else {
+            panic!("expected events");
+        };
+        let Reply::HistoryPage(forward_channel) = daemon
+            .dispatch(Op::ChannelEventsAfter {
+                guild_id: guild.id,
+                channel_id: channel.id,
+                cursor: None,
+                limit: 50,
+            })
+            .await
+            .expect("channel forward page")
+        else {
+            panic!("expected a history page");
+        };
+        let forward_ids: Vec<_> = forward_channel
+            .events
+            .iter()
+            .map(|event| event.id().expect("event id"))
+            .collect();
+        let backward_ids: Vec<_> = backwards
+            .iter()
+            .map(|event| event.id().expect("event id"))
+            .collect();
+        assert_eq!(
+            forward_ids, backward_ids,
+            "the daemon's stored history and a forward page carry the same events in the same order"
+        );
+        assert!(!forward_channel.more);
+
+        let Reply::HistoryPage(forward_guild) = daemon
+            .dispatch(Op::EventsAfter {
+                guild_id: guild.id,
+                cursor: None,
+                limit: 100,
+            })
+            .await
+            .expect("guild forward page")
+        else {
+            panic!("expected a history page");
+        };
+        assert!(forward_guild.events.len() >= forward_channel.events.len());
+        assert!(!forward_guild.more);
+
+        // Nothing marked yet: the watermark is the start of the log.
+        let Reply::ReadCursor { cursor } = daemon
+            .dispatch(Op::ReadCursor {
+                guild_id: guild.id,
+                channel_id: channel.id,
+            })
+            .await
+            .expect("read cursor")
+        else {
+            panic!("expected a read cursor");
+        };
+        assert_eq!(cursor, ovvc_core::SyncCursor::start());
+
+        let third = forward_channel.events.last().expect("the newest event");
+        let third_id = third.id().expect("event id");
+        daemon
+            .client
+            .mark_read(guild.id, channel.id, third_id)
+            .expect("mark read");
+
+        let Reply::ReadCursor { cursor } = daemon
+            .dispatch(Op::ReadCursor {
+                guild_id: guild.id,
+                channel_id: channel.id,
+            })
+            .await
+            .expect("read cursor")
+        else {
+            panic!("expected a read cursor");
+        };
+        assert_eq!(
+            cursor.event_id,
+            Some(third_id),
+            "the stored watermark names the marked event"
+        );
+        assert!(cursor.lamport > 0);
+    }
+
+    #[tokio::test]
+    async fn role_writes_persist_and_are_visible_to_a_member() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let alice = ovvc_core::Identity::from_seed([81u8; 32]);
+        let bob = ovvc_core::Identity::from_seed([82u8; 32]);
+        let mut store = ovvc_client::Store::open(dir.path()).expect("store");
+        let created = store
+            .create_guild("role-writes", &alice)
+            .expect("create guild");
+        let guild = created.guild.id;
+        let general = created.general.id;
+        let everyone = ovvc_core::everyone_role_id(guild);
+        store
+            .append_member_joined(guild, "bob", &bob)
+            .expect("bob joins")
+            .expect("a new member");
+        let storage = ovvc_client::shared_storage(store);
+
+        let founder_daemon = test_daemon_for(alice, storage.clone(), dir.path());
+        let member_daemon = test_daemon_for(bob.clone(), storage, dir.path());
+
+        // Create.
+        let Reply::Event(created_event) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Create {
+                    name: "Moderate".to_string(),
+                    colour: 0x0011_2233,
+                    position: 3,
+                    permissions: ovvc_core::Permission::MANAGE_MESSAGES,
+                },
+            })
+            .await
+            .expect("create role")
+        else {
+            panic!("expected the created event");
+        };
+        let role_id = match &created_event.body.kind {
+            EventKind::RoleCreated { role_id, .. } => *role_id,
+            other => panic!("expected RoleCreated, got {other:?}"),
+        };
+        assert_eq!(created_event.body.author, founder_daemon.client.author_id());
+        assert_ne!(role_id, everyone, "the daemon never allocates @everyone");
+
+        // Update.
+        let Reply::Event(updated) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Update {
+                    role_id,
+                    name: "Moderators".to_string(),
+                    colour: 0,
+                    position: 4,
+                    permissions: ovvc_core::Permission::MANAGE_MESSAGES,
+                },
+            })
+            .await
+            .expect("update role")
+        else {
+            panic!("expected the updated event");
+        };
+        assert!(matches!(updated.body.kind, EventKind::RoleUpdated { .. }));
+
+        // Assign. The member's own daemon can read the effective bit.
+        let Reply::Event(assigned) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Assign {
+                    role_id,
+                    target: bob.author_id(),
+                },
+            })
+            .await
+            .expect("assign role")
+        else {
+            panic!("expected the assignment event");
+        };
+        assert!(matches!(assigned.body.kind, EventKind::RoleAssigned { .. }));
+        let Reply::Permissions { bits } = member_daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: general,
+            })
+            .await
+            .expect("member permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_ne!(
+            bits & ovvc_core::Permission::MANAGE_MESSAGES,
+            0,
+            "the assigned role grants its bit"
+        );
+
+        // Revoke removes it from the member's effective permissions.
+        let Reply::Event(revoked) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Revoke {
+                    role_id,
+                    target: bob.author_id(),
+                },
+            })
+            .await
+            .expect("revoke role")
+        else {
+            panic!("expected the revoke event");
+        };
+        assert!(matches!(revoked.body.kind, EventKind::RoleRevoked { .. }));
+        let Reply::Permissions { bits } = member_daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: general,
+            })
+            .await
+            .expect("member permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_eq!(bits & ovvc_core::Permission::MANAGE_MESSAGES, 0);
+
+        // Assign again, then set and clear an override.
+        founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Assign {
+                    role_id,
+                    target: bob.author_id(),
+                },
+            })
+            .await
+            .expect("assign again");
+        let Reply::Event(override_set) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::OverrideSet {
+                    role_id,
+                    target_channel: general,
+                    allow: 0,
+                    deny: ovvc_core::Permission::MANAGE_MESSAGES,
+                },
+            })
+            .await
+            .expect("set override")
+        else {
+            panic!("expected the override event");
+        };
+        assert!(matches!(
+            override_set.body.kind,
+            EventKind::ChannelOverrideSet { .. }
+        ));
+        let Reply::Permissions { bits } = member_daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: general,
+            })
+            .await
+            .expect("member permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_eq!(
+            bits & ovvc_core::Permission::MANAGE_MESSAGES,
+            0,
+            "the channel deny wins"
+        );
+
+        // A clear answers `Unit` but still writes the event, which the
+        // subscriber stream and the event page both see.
+        assert!(matches!(
+            founder_daemon
+                .dispatch(Op::RoleWrite {
+                    guild_id: guild,
+                    write: ovvc_core::RoleWrite::OverrideClear {
+                        role_id,
+                        target_channel: general,
+                    },
+                })
+                .await
+                .expect("clear override"),
+            Reply::Unit
+        ));
+        let Reply::Permissions { bits } = member_daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: general,
+            })
+            .await
+            .expect("member permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_ne!(
+            bits & ovvc_core::Permission::MANAGE_MESSAGES,
+            0,
+            "clearing the deny restores the role's bit"
+        );
+
+        // Delete tombstones the definition; the still-assigned role is inert.
+        let Reply::Event(deleted) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Delete { role_id },
+            })
+            .await
+            .expect("delete role")
+        else {
+            panic!("expected the delete event");
+        };
+        assert!(matches!(deleted.body.kind, EventKind::RoleDeleted { .. }));
+        let Reply::Permissions { bits } = member_daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: general,
+            })
+            .await
+            .expect("member permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_eq!(bits & ovvc_core::Permission::MANAGE_MESSAGES, 0);
+
+        // The whole write history is readable as ordinary events.
+        let Reply::HistoryPage(page) = member_daemon
+            .dispatch(Op::EventsAfter {
+                guild_id: guild,
+                cursor: None,
+                limit: 100,
+            })
+            .await
+            .expect("read the log")
+        else {
+            panic!("expected a history page");
+        };
+        let kinds = page
+            .events
+            .iter()
+            .map(|event| format!("{:?}", event.body.kind))
+            .collect::<Vec<_>>();
+        for expected in [
+            "RoleCreated",
+            "RoleUpdated",
+            "RoleAssigned",
+            "RoleRevoked",
+            "ChannelOverrideSet",
+            "ChannelOverrideCleared",
+            "RoleDeleted",
+        ] {
+            assert!(
+                kinds.iter().any(|kind| kind.starts_with(expected)),
+                "the log is missing {expected}: {kinds:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_with_manage_roles_cannot_escalate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let alice = ovvc_core::Identity::from_seed([83u8; 32]);
+        let bob = ovvc_core::Identity::from_seed([84u8; 32]);
+        let mut store = ovvc_client::Store::open(dir.path()).expect("store");
+        let created = store
+            .create_guild("escalation", &alice)
+            .expect("create guild");
+        let guild = created.guild.id;
+        store
+            .append_member_joined(guild, "bob", &bob)
+            .expect("bob joins")
+            .expect("a new member");
+        let everyone = ovvc_core::everyone_role_id(guild);
+
+        // The founder gives Bob a manager role at position 10. It holds
+        // MANAGE_ROLES but not BAN_MEMBERS, which is the bit Bob tries to mint.
+        let manager = store
+            .append_role_write(
+                guild,
+                ovvc_core::RoleWrite::Create {
+                    name: "Manager".to_string(),
+                    colour: 0,
+                    position: 10,
+                    permissions: ovvc_core::Permission::MANAGE_ROLES
+                        | ovvc_core::Permission::VIEW_CHANNEL
+                        | ovvc_core::Permission::SEND_MESSAGES,
+                },
+                &alice,
+            )
+            .expect("create manager role");
+        let manager_id = match &manager.body.kind {
+            EventKind::RoleCreated { role_id, .. } => *role_id,
+            other => panic!("expected RoleCreated, got {other:?}"),
+        };
+        store
+            .append_role_write(
+                guild,
+                ovvc_core::RoleWrite::Assign {
+                    role_id: manager_id,
+                    target: bob.author_id(),
+                },
+                &alice,
+            )
+            .expect("assign manager role");
+
+        let storage = ovvc_client::shared_storage(store);
+        let member_daemon = test_daemon_for(bob, storage.clone(), dir.path());
+
+        let refused = |error: ovvc_ipc::IpcError| {
+            assert_eq!(error.kind, ovvc_ipc::ErrorKind::InvalidInput);
+            assert!(
+                error.message.contains("permission denied: manage roles"),
+                "unexpected error: {}",
+                error.message
+            );
+        };
+
+        // Above Bob's rank.
+        refused(
+            member_daemon
+                .dispatch(Op::RoleWrite {
+                    guild_id: guild,
+                    write: ovvc_core::RoleWrite::Create {
+                        name: "Above".to_string(),
+                        colour: 0,
+                        position: 11,
+                        permissions: ovvc_core::Permission::VIEW_CHANNEL,
+                    },
+                })
+                .await
+                .expect_err("a role above the actor is refused"),
+        );
+
+        // A bit Bob does not hold.
+        refused(
+            member_daemon
+                .dispatch(Op::RoleWrite {
+                    guild_id: guild,
+                    write: ovvc_core::RoleWrite::Create {
+                        name: "Banner".to_string(),
+                        colour: 0,
+                        position: 9,
+                        permissions: ovvc_core::Permission::BAN_MEMBERS,
+                    },
+                })
+                .await
+                .expect_err("a bit the actor lacks is refused"),
+        );
+
+        // `@everyone` is founder-only.
+        refused(
+            member_daemon
+                .dispatch(Op::RoleWrite {
+                    guild_id: guild,
+                    write: ovvc_core::RoleWrite::Update {
+                        role_id: everyone,
+                        name: "@everyone".to_string(),
+                        colour: 0,
+                        position: 0,
+                        permissions: ovvc_core::DEFAULT_EVERYONE
+                            & !ovvc_core::Permission::SEND_MESSAGES,
+                    },
+                })
+                .await
+                .expect_err("a non-founder cannot edit @everyone"),
+        );
+
+        // A legitimate below-rank, subset write still succeeds.
+        assert!(matches!(
+            member_daemon
+                .dispatch(Op::RoleWrite {
+                    guild_id: guild,
+                    write: ovvc_core::RoleWrite::Create {
+                        name: "Helper".to_string(),
+                        colour: 0,
+                        position: 9,
+                        permissions: ovvc_core::Permission::VIEW_CHANNEL,
+                    },
+                })
+                .await
+                .expect("a below-rank subset role is allowed"),
+            Reply::Event(_)
+        ));
+
+        // The founder may edit `@everyone`.
+        assert!(matches!(
+            test_daemon_for(alice, storage, dir.path())
+                .dispatch(Op::RoleWrite {
+                    guild_id: guild,
+                    write: ovvc_core::RoleWrite::Update {
+                        role_id: everyone,
+                        name: "@everyone".to_string(),
+                        colour: 0,
+                        position: 0,
+                        permissions: ovvc_core::DEFAULT_EVERYONE
+                            & !ovvc_core::Permission::MANAGE_CHANNELS,
+                    },
+                })
+                .await
+                .expect("the founder edits @everyone"),
+            Reply::Event(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn moderation_ops_dispatch_every_action_and_report_state() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let alice = ovvc_core::Identity::from_seed([87u8; 32]);
+        let bob = ovvc_core::Identity::from_seed([88u8; 32]);
+        let carol = ovvc_core::Identity::from_seed([89u8; 32]);
+        let dave = ovvc_core::Identity::from_seed([90u8; 32]);
+        let mut store = ovvc_client::Store::open(dir.path()).expect("store");
+        let created = store
+            .create_guild("moderation-ops", &alice)
+            .expect("create guild");
+        let guild = created.guild.id;
+        let general = created.general.id;
+        store
+            .append_member_joined(guild, "bob", &bob)
+            .expect("bob joins");
+        store
+            .append_member_joined(guild, "carol", &carol)
+            .expect("carol joins");
+        store
+            .append_member_joined(guild, "dave", &dave)
+            .expect("dave joins");
+        let storage = ovvc_client::shared_storage(store);
+
+        let founder_daemon = test_daemon_for(alice.clone(), storage.clone(), dir.path());
+        let moderator_daemon = test_daemon_for(bob.clone(), storage.clone(), dir.path());
+        let carol_daemon = test_daemon_for(carol.clone(), storage.clone(), dir.path());
+        let dave_daemon = test_daemon_for(dave.clone(), storage, dir.path());
+
+        let Reply::Event(role_event) = founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Create {
+                    name: "Moderator".to_string(),
+                    colour: 0,
+                    position: 5,
+                    permissions: ovvc_core::Permission::KICK_MEMBERS
+                        | ovvc_core::Permission::BAN_MEMBERS
+                        | ovvc_core::Permission::MANAGE_MESSAGES,
+                },
+            })
+            .await
+            .expect("create moderator role")
+        else {
+            panic!("expected the created role event");
+        };
+        let EventKind::RoleCreated { role_id, .. } = role_event.body.kind else {
+            panic!("expected RoleCreated");
+        };
+        founder_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Assign {
+                    role_id,
+                    target: bob.author_id(),
+                },
+            })
+            .await
+            .expect("assign moderator role");
+
+        // The founder is protected from every moderation action.
+        let error = moderator_daemon
+            .dispatch(Op::Moderation {
+                guild_id: guild,
+                action: ovvc_core::ModerationAction::Kick {
+                    target: alice.author_id(),
+                    reason: "not allowed".to_string(),
+                },
+            })
+            .await
+            .expect_err("the founder cannot be kicked");
+        assert!(
+            error.message.contains("permission denied: kick members"),
+            "unexpected error: {}",
+            error.message
+        );
+
+        // Kick, ban, timeout and purge each return the event they wrote.
+        let Reply::Event(timeout) = moderator_daemon
+            .dispatch(Op::Moderation {
+                guild_id: guild,
+                action: ovvc_core::ModerationAction::Timeout {
+                    target: carol.author_id(),
+                    until: ovvc_core::now_unix() + 60,
+                    reason: "slow down".to_string(),
+                },
+            })
+            .await
+            .expect("timeout carol")
+        else {
+            panic!("expected the timed-out event");
+        };
+        assert!(matches!(
+            timeout.body.kind,
+            EventKind::MemberTimedOut { .. }
+        ));
+
+        let Reply::ModerationState(state) = carol_daemon
+            .dispatch(Op::ModerationState { guild_id: guild })
+            .await
+            .expect("carol's moderation state")
+        else {
+            panic!("expected moderation state");
+        };
+        assert!(state.timeout.is_some());
+        assert!(state.ban.is_none());
+
+        let Reply::Event(kick) = moderator_daemon
+            .dispatch(Op::Moderation {
+                guild_id: guild,
+                action: ovvc_core::ModerationAction::Kick {
+                    target: carol.author_id(),
+                    reason: "spam".to_string(),
+                },
+            })
+            .await
+            .expect("kick carol")
+        else {
+            panic!("expected the kicked event");
+        };
+        assert!(matches!(kick.body.kind, EventKind::MemberKicked { .. }));
+
+        let Reply::Event(ban) = moderator_daemon
+            .dispatch(Op::Moderation {
+                guild_id: guild,
+                action: ovvc_core::ModerationAction::Ban {
+                    target: dave.author_id(),
+                    until: None,
+                    reason: "raid".to_string(),
+                },
+            })
+            .await
+            .expect("ban dave")
+        else {
+            panic!("expected the banned event");
+        };
+        assert!(matches!(ban.body.kind, EventKind::MemberBanned { .. }));
+
+        let Reply::ModerationState(state) = dave_daemon
+            .dispatch(Op::ModerationState { guild_id: guild })
+            .await
+            .expect("dave's moderation state")
+        else {
+            panic!("expected moderation state");
+        };
+        assert!(
+            state.ban.is_some(),
+            "an indefinite ban is reported to its target"
+        );
+
+        let message = founder_daemon
+            .client
+            .post_message(guild, general, "off topic")
+            .expect("founder posts a target message");
+        let Reply::Event(purge) = moderator_daemon
+            .dispatch(Op::Moderation {
+                guild_id: guild,
+                action: ovvc_core::ModerationAction::Purge {
+                    target: message.id().expect("message id"),
+                    reason: "off topic".to_string(),
+                },
+            })
+            .await
+            .expect("purge the message")
+        else {
+            panic!("expected the purged event");
+        };
+        assert!(matches!(purge.body.kind, EventKind::MessagePurged { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_non_member_role_write_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let alice = ovvc_core::Identity::from_seed([85u8; 32]);
+        let charlie = ovvc_core::Identity::from_seed([86u8; 32]);
+        let mut store = ovvc_client::Store::open(dir.path()).expect("store");
+        let created = store
+            .create_guild("membership", &alice)
+            .expect("create guild");
+        let guild = created.guild.id;
+        let storage = ovvc_client::shared_storage(store);
+
+        let founder_daemon = test_daemon_for(alice, storage.clone(), dir.path());
+        // Adoption makes the membership gate authoritative for this guild.
+        founder_daemon
+            .dispatch(Op::AdoptRoster { guild_id: guild })
+            .await
+            .expect("adopt roster");
+        let before = {
+            let guard = storage.lock().expect("store lock");
+            guard
+                .events_after(guild, ovvc_core::SyncCursor::start(), 1000, usize::MAX)
+                .expect("events")
+                .events
+                .len()
+        };
+
+        let stranger_daemon = test_daemon_for(charlie, storage.clone(), dir.path());
+        let error = stranger_daemon
+            .dispatch(Op::RoleWrite {
+                guild_id: guild,
+                write: ovvc_core::RoleWrite::Create {
+                    name: "Takeover".to_string(),
+                    colour: 0,
+                    position: 1,
+                    permissions: 0,
+                },
+            })
+            .await
+            .expect_err("a non-member is refused");
+        assert_eq!(error.kind, ovvc_ipc::ErrorKind::InvalidInput);
+        assert!(
+            error.message.contains("author not on the roster"),
+            "unexpected error: {}",
+            error.message
+        );
+
+        let after = {
+            let guard = storage.lock().expect("store lock");
+            guard
+                .events_after(guild, ovvc_core::SyncCursor::start(), 1000, usize::MAX)
+                .expect("events")
+                .events
+                .len()
+        };
+        assert_eq!(before, after, "a refused write appends no event");
+    }
+
+    #[tokio::test]
+    async fn permissions_for_the_founder_are_the_full_set() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let Reply::GuildCreated(guild) = daemon
+            .dispatch(Op::CreateGuild {
+                name: "founder-permissions".to_string(),
+            })
+            .await
+            .expect("create guild")
+        else {
+            panic!("expected a created guild");
+        };
+        let channel = daemon
+            .client
+            .default_channel(guild.id)
+            .expect("default channel");
+
+        let Reply::Permissions { bits } = daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild.id,
+                channel_id: channel.id,
+            })
+            .await
+            .expect("permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_eq!(bits, u64::MAX, "the founder floor is every bit");
+    }
+
+    #[tokio::test]
+    async fn permissions_for_a_limited_member_reflect_the_removed_bit_without_leaking() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let alice = ovvc_core::Identity::from_seed([71u8; 32]);
+        let mut store = ovvc_client::Store::open(dir.path()).expect("store");
+        let created = store
+            .create_guild("limited-permissions", &alice)
+            .expect("create guild");
+        let guild = created.guild.id;
+        let general = created.general.id;
+        let hidden = store
+            .create_channel(guild, "hidden", &alice)
+            .expect("create hidden channel");
+        let everyone = ovvc_core::everyone_role_id(guild);
+
+        // @everyone keeps VIEW_CHANNEL but loses SEND_MESSAGES in `general`,
+        // and loses VIEW_CHANNEL in `hidden`.
+        append_signed(
+            &mut store,
+            &alice,
+            guild,
+            None,
+            EventKind::ChannelOverrideSet {
+                role_id: everyone,
+                target: general,
+                allow: 0,
+                deny: ovvc_core::Permission::SEND_MESSAGES,
+            },
+        );
+        append_signed(
+            &mut store,
+            &alice,
+            guild,
+            None,
+            EventKind::ChannelOverrideSet {
+                role_id: everyone,
+                target: hidden.id,
+                allow: 0,
+                deny: ovvc_core::Permission::VIEW_CHANNEL,
+            },
+        );
+
+        // Bob shares the store but is not the founder, so the role gate has to
+        // evaluate the overrides instead of returning the founder floor.
+        let bob = ovvc_core::Identity::from_seed([72u8; 32]);
+        let client = Arc::new(
+            Client::with_storage(bob, ovvc_client::shared_storage(store))
+                .expect("in-process client"),
+        );
+        let (shutdown, _) = watch::channel(false);
+        let daemon = Daemon::new(
+            client,
+            Arc::new(ovvc_config::Config::default()),
+            dir.path().to_path_buf(),
+            Endpoint::Unix(dir.path().join("daemon.sock")),
+            shutdown,
+            None,
+        );
+
+        let Reply::Permissions { bits } = daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: general,
+            })
+            .await
+            .expect("general permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_eq!(
+            bits & ovvc_core::Permission::SEND_MESSAGES,
+            0,
+            "the channel override removes the send bit"
+        );
+        assert_ne!(
+            bits & ovvc_core::Permission::VIEW_CHANNEL,
+            0,
+            "the same channel stays visible"
+        );
+
+        let Reply::Permissions { bits: hidden_bits } = daemon
+            .dispatch(Op::Permissions {
+                guild_id: guild,
+                channel_id: hidden.id,
+            })
+            .await
+            .expect("hidden permissions")
+        else {
+            panic!("expected permissions");
+        };
+        assert_eq!(
+            hidden_bits & ovvc_core::Permission::VIEW_CHANNEL,
+            0,
+            "a channel the author cannot see still answers, without the view bit"
+        );
+
+        // The reply is Bob's own bits. Alice, the founder, answers `u64::MAX`
+        // in the same channel, so a reply that matched her would be a leak.
+        let founder_bits = {
+            let storage = daemon.client.storage();
+            let store = storage.lock().expect("store lock");
+            store
+                .permissions_at(guild, alice.author_id(), Some(hidden.id))
+                .expect("founder permissions")
+        };
+        assert_eq!(founder_bits, u64::MAX);
+        assert_ne!(
+            hidden_bits, founder_bits,
+            "the handler must not answer with another member's bits"
+        );
+    }
+
+    /// Direct messages are outbound-open by default; the privacy setting is
+    /// inbound consent, and a local block still refuses the open.
+    #[tokio::test]
+    async fn deleting_a_commune_removes_it_from_this_device() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let guild = daemon.client.create_guild("delete me").expect("guild");
+        daemon
+            .dispatch(Op::DeleteGuild { guild_id: guild.id })
+            .await
+            .expect("delete commune");
+        assert!(daemon.client.list_guilds().unwrap().is_empty());
+        assert!(daemon.client.get_guild(guild.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn social_dm_privacy_refuses_non_friends_and_blocked_peers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let alice = daemon.client.identity().clone();
+        let bob = ovvc_core::Identity::from_seed([221u8; 32]);
+        let guild = daemon.client.create_guild("privacy").expect("guild");
+        let channel = daemon
+            .client
+            .default_channel(guild.id)
+            .expect("default channel");
+        {
+            let storage = daemon.client.storage();
+            let mut store = storage.lock().expect("store lock");
+            store
+                .append_member_joined(guild.id, "bob", &bob)
+                .expect("bob joins")
+                .expect("a new member");
+        }
+        daemon
+            .dm_privacy_check(Some(guild.id), bob.author_id())
+            .expect("a non-friend may open an outbound direct message");
+        daemon
+            .dispatch(Op::SetSocialSettings {
+                settings: SocialSettings {
+                    allow_non_friend_dms: false,
+                    ..SocialSettings::default()
+                },
+            })
+            .await
+            .expect("inbound-only privacy");
+        daemon
+            .dm_privacy_check(Some(guild.id), bob.author_id())
+            .expect("turning inbound consent off does not block outbound messages");
+
+        // Make the two friends in the signed log.
+        let request = {
+            let storage = daemon.client.storage();
+            let mut store = storage.lock().expect("store lock");
+            store
+                .append_friend_event(
+                    guild.id,
+                    channel.id,
+                    EventKind::FriendRequested {
+                        peer: bob.author_id(),
+                    },
+                    &alice,
+                )
+                .expect("request")
+        };
+        let response = {
+            let storage = daemon.client.storage();
+            let mut store = storage.lock().expect("store lock");
+            store
+                .append_friend_event(
+                    guild.id,
+                    channel.id,
+                    EventKind::FriendResponded {
+                        peer: alice.author_id(),
+                        accepted: true,
+                    },
+                    &bob,
+                )
+                .expect("response")
+        };
+        // The daemon's live hook folds them exactly as an event-loop delivery
+        // would.
+        daemon.apply_social_event(&request);
+        daemon.apply_social_event(&response);
+        daemon
+            .dm_privacy_check(Some(guild.id), bob.author_id())
+            .expect("a friend is allowed");
+
+        // A local block wins over the friendship.
+        daemon
+            .dispatch(Op::BlockPeer {
+                peer: bob.author_id(),
+            })
+            .await
+            .expect("block bob");
+        let blocked = daemon
+            .dm_privacy_check(Some(guild.id), bob.author_id())
+            .expect_err("a blocked peer is refused");
+        assert!(
+            blocked.message.contains("PEER_BLOCKED"),
+            "unexpected error: {}",
+            blocked.message
+        );
+        daemon
+            .dispatch(Op::UnblockPeer {
+                peer: bob.author_id(),
+            })
+            .await
+            .expect("unblock bob");
+        daemon
+            .dm_privacy_check(Some(guild.id), bob.author_id())
+            .expect("the friendship is visible again after unblock");
+
+        // Settings persist through the store handle and are echoed back.
+        let settings = SocialSettings {
+            allow_non_friend_dms: true,
+            requests: ovvc_core::RequestPolicy::FriendsOfFriends,
+            presence: ovvc_core::PresencePolicy::Nobody,
+        };
+        daemon
+            .dispatch(Op::SetSocialSettings {
+                settings: settings.clone(),
+            })
+            .await
+            .expect("set settings");
+        let Reply::SocialSettings(stored) = daemon
+            .dispatch(Op::GetSocialSettings)
+            .await
+            .expect("get settings")
+        else {
+            panic!("expected social settings");
+        };
+        assert_eq!(stored, settings);
+        assert!(daemon.social_settings().allow_non_friend_dms);
+        assert!(
+            daemon.data_dir.join("social.json").exists(),
+            "social settings persist in the daemon data dir"
+        );
+
+        // A `Nobody` policy ignores an incoming request entirely.
+        daemon
+            .dispatch(Op::SetSocialSettings {
+                settings: SocialSettings {
+                    requests: ovvc_core::RequestPolicy::Nobody,
+                    ..SocialSettings::default()
+                },
+            })
+            .await
+            .expect("nobody policy");
+        let carol = ovvc_core::Identity::from_seed([222u8; 32]);
+        let request = {
+            let storage = daemon.client.storage();
+            let mut store = storage.lock().expect("store lock");
+            store
+                .append_member_joined(guild.id, "carol", &carol)
+                .expect("carol joins");
+            store
+                .append_friend_event(
+                    guild.id,
+                    channel.id,
+                    EventKind::FriendRequested {
+                        peer: alice.author_id(),
+                    },
+                    &carol,
+                )
+                .expect("request")
+        };
+        assert!(!daemon.apply_social_event(&request));
+        assert!(
+            daemon
+                .friends()
+                .iter()
+                .all(|entry| entry.author != carol.author_id()),
+            "an ignored request leaves no relationship row"
+        );
     }
 }

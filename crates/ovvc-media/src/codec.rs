@@ -106,6 +106,8 @@ pub struct ProfileSet(pub u8);
 impl ProfileSet {
     pub const NONE: ProfileSet = ProfileSet(0);
     pub const STANDARD: ProfileSet = ProfileSet(VoiceProfile::Standard.bit());
+    /// The Opus tiers this build can encode.
+    pub const OPUS: ProfileSet = ProfileSet(VoiceProfile::Standard.bit() | VoiceProfile::Low.bit());
     pub const ALL: ProfileSet = ProfileSet(
         VoiceProfile::Minimal.bit() | VoiceProfile::Low.bit() | VoiceProfile::Standard.bit(),
     );
@@ -133,6 +135,16 @@ impl ProfileSet {
             .find(|profile| self.contains(*profile))
     }
 
+    /// Every profile at or below `ceiling`, so a ceiling caps without
+    /// removing the lower tiers.
+    pub fn at_or_below(ceiling: VoiceProfile) -> Self {
+        let bits = VoiceProfile::ALL
+            .into_iter()
+            .filter(|profile| *profile <= ceiling)
+            .fold(0, |bits, profile| bits | profile.bit());
+        ProfileSet(bits)
+    }
+
     /// Iterate the contained profiles, best first.
     pub fn profiles(self) -> impl Iterator<Item = VoiceProfile> {
         VoiceProfile::ALL
@@ -144,6 +156,57 @@ impl ProfileSet {
 impl From<VoiceProfile> for ProfileSet {
     fn from(profile: VoiceProfile) -> Self {
         ProfileSet(profile.bit())
+    }
+}
+
+/// The local media caps a call must not exceed.
+///
+/// A call intersects every member's advertised profiles and then applies this
+/// ceiling, so a Standard-capable member is still held to Low when the local
+/// profile says so. Video and screen sharing are refused rather than silently
+/// dropped, because a member asking for a camera needs to know it will not
+/// start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaLimits {
+    /// The best voice profile this call may negotiate.
+    pub ceiling: VoiceProfile,
+    /// Whether a member may start video.
+    pub allow_video: bool,
+    /// Whether a member may share a screen.
+    pub allow_screen_share: bool,
+}
+
+impl Default for MediaLimits {
+    fn default() -> Self {
+        Self {
+            ceiling: VoiceProfile::Standard,
+            allow_video: true,
+            allow_screen_share: true,
+        }
+    }
+}
+
+impl MediaLimits {
+    /// The low-bandwidth cap: narrowband Opus only and no camera or screen.
+    ///
+    /// Push-to-talk stays available; this does not force the PTT-only
+    /// `voice-minimal` tier.
+    pub const fn low_bandwidth() -> Self {
+        Self {
+            ceiling: VoiceProfile::Low,
+            allow_video: false,
+            allow_screen_share: false,
+        }
+    }
+
+    /// The profile set this ceiling admits.
+    pub fn profile_set(self) -> ProfileSet {
+        ProfileSet::at_or_below(self.ceiling)
+    }
+
+    /// Apply this ceiling to an already-intersected member set.
+    pub fn cap(self, common: ProfileSet) -> ProfileSet {
+        common.intersection(self.profile_set())
     }
 }
 
@@ -170,6 +233,21 @@ pub fn negotiate(
     profiles: impl IntoIterator<Item = ProfileSet>,
     video: bool,
 ) -> Result<NegotiatedCodec> {
+    negotiate_with_limits(profiles, video, MediaLimits::default())
+}
+
+/// Intersect every member's profile set, apply the local [`MediaLimits`]
+/// ceiling, then pick the highest-quality profile left.
+///
+/// The cap is applied after the intersection so a Standard-only member is
+/// still usable at Low; it is not an error that a member advertises more than
+/// the local link can carry. Video is offered only when a member asked for it
+/// *and* the limits allow it.
+pub fn negotiate_with_limits(
+    profiles: impl IntoIterator<Item = ProfileSet>,
+    video: bool,
+    limits: MediaLimits,
+) -> Result<NegotiatedCodec> {
     let mut common: Option<ProfileSet> = None;
     for set in profiles {
         common = Some(match common {
@@ -179,6 +257,7 @@ pub fn negotiate(
     }
 
     let profile = common
+        .map(|set| limits.cap(set))
         .and_then(ProfileSet::preferred)
         .ok_or(MediaError::NoCommonCodec)?;
 
@@ -189,8 +268,34 @@ pub fn negotiate(
         frame_ms: profile.frame_ms(),
         sample_rate: profile.sample_rate(),
         ptt_only: profile.ptt_only(),
-        video: if video { Some("vp8".to_string()) } else { None },
+        video: if video && limits.allow_video {
+            Some("vp8".to_string())
+        } else {
+            None
+        },
     })
+}
+
+/// Intersect every member's profile set, or `NONE` when there are no members.
+pub fn common_profiles(profiles: impl IntoIterator<Item = ProfileSet>) -> ProfileSet {
+    let mut profiles = profiles.into_iter();
+    let Some(first) = profiles.next() else {
+        return ProfileSet::NONE;
+    };
+    profiles.fold(first, |common, profiles| common.intersection(profiles))
+}
+
+/// Read the profile a received Opus packet was encoded at.
+///
+/// The TOC configuration names the audio bandwidth. Narrowband maps to
+/// [`VoiceProfile::Low`]. Every wider mode maps to [`VoiceProfile::Standard`],
+/// because the standard tier lets the encoder choose its own mode and it is
+/// not forced to fullband.
+pub fn profile_from_toc(toc: u8) -> VoiceProfile {
+    match toc >> 3 {
+        0..=3 | 16..=19 => VoiceProfile::Low,
+        _ => VoiceProfile::Standard,
+    }
 }
 
 #[cfg(test)]
@@ -306,5 +411,23 @@ mod tests {
         assert_eq!(codec.profile, VoiceProfile::Standard);
         assert_eq!(codec.video.as_deref(), Some("vp8"));
         assert!(!codec.ptt_only);
+    }
+
+    #[test]
+    fn common_profiles_intersects_every_member() {
+        let common = common_profiles([ProfileSet::ALL, ProfileSet::from(VoiceProfile::Low)]);
+        assert_eq!(common, ProfileSet::from(VoiceProfile::Low));
+        assert_eq!(
+            common_profiles([ProfileSet::STANDARD, ProfileSet::from(VoiceProfile::Low)]),
+            ProfileSet::NONE
+        );
+    }
+
+    #[test]
+    fn opus_toc_names_the_bandwidth() {
+        assert_eq!(profile_from_toc(0x00), VoiceProfile::Low);
+        assert_eq!(profile_from_toc(0x78), VoiceProfile::Standard);
+        assert_eq!(profile_from_toc(0xE0), VoiceProfile::Standard);
+        assert_eq!(profile_from_toc(0x40), VoiceProfile::Standard);
     }
 }

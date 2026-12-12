@@ -11,10 +11,10 @@
 #
 # Usage:
 #   scripts/e2e-two-machines-lan.sh            # use the current B binary
-#   scripts/e2e-two-machines-lan.sh --stage    # copy target/release/ovvc to B first
+#   scripts/e2e-two-machines-lan.sh --stage    # copy target/release/ovvc-cli to B first
 #
 # Environment overrides:
-#   OVVC_BIN   local binary            (default target/release/ovvc)
+#   OVVC_BIN   local binary            (default target/release/ovvc-cli)
 #   B_HOST     ssh destination         (required, for example user@host)
 #   B_BIN      remote binary path      (default ~/ovvc-lan/ovvc)
 #   B_DAEMON   remote daemon path      (default <B_BIN dir>/ovvc-daemon)
@@ -28,9 +28,10 @@
 # because the CLI spawns a sibling `ovvc-daemon` when no daemon is listening.
 
 set -euo pipefail
+export OVVC_NET_ALLOW_LOCAL=1
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${OVVC_BIN:-$ROOT/target/release/ovvc}"
+BIN="${OVVC_BIN:-$ROOT/target/release/ovvc-cli}"
 DAEMON_BIN="$(dirname "$BIN")/ovvc-daemon"
 B_HOST="${B_HOST:?set B_HOST to the ssh destination for machine B}"
 B_BIN="${B_BIN:-~/ovvc-lan/ovvc}"
@@ -130,6 +131,32 @@ dial_from_log() {
 
 [[ -x "$BIN" ]] || { echo "missing $BIN (run: cargo build --release)" >&2; exit 1; }
 [[ -x "$DAEMON_BIN" ]] || { echo "missing $DAEMON_BIN (run: cargo build --release)" >&2; exit 1; }
+
+# Fail before touching either machine if this host's firewall would drop B's
+# inbound connection to A. The check is best-effort: an older binary without
+# the subcommand exits 2 and the run continues. A Blocked verdict exits 1 and
+# prints the one command that fixes it. Do not open the port here: that is the
+# operator's decision.
+set +e
+FIREWALL_OUT=$("$BIN" firewall check --port "$PORT" 2>&1)
+FIREWALL_STATUS=$?
+set -e
+case "$FIREWALL_STATUS" in
+    0)
+        echo "== firewall =="
+        echo "$FIREWALL_OUT"
+        ;;
+    1)
+        echo "$FIREWALL_OUT" >&2
+        echo "A's firewall blocks inbound TCP $PORT; B cannot reach A until it is allowed." >&2
+        echo "Allow it yourself before the test, for example: sudo ufw allow $PORT/tcp" >&2
+        exit 1
+        ;;
+    *)
+        echo "== firewall check unavailable; continuing without it =="
+        ;;
+esac
+
 ssh_b "test -x $B_BIN" || { echo "B binary missing: $B_BIN (run with --stage)" >&2; exit 1; }
 
 if (( STAGE )); then

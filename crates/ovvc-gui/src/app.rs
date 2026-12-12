@@ -8,17 +8,20 @@ use std::time::{Duration, Instant};
 use ovvc_control::SessionId;
 #[cfg(test)]
 use ovvc_core::Attachment;
-use ovvc_core::{AttachmentId, AuthorId};
-use ovvc_core::{ChannelId, EventId, GuildId};
-use ovvc_ipc::{CAP_AUDIO_DEVICES, NetworkOptionsDto, Op, Reply};
+use ovvc_core::{AttachmentId, AuthorId, ErrorClass};
+use ovvc_core::{ChannelId, ChannelKind, EventId, GuildId};
+use ovvc_ipc::{
+    CAP_AUDIO_DEVICES, CAP_SOCIAL, CAP_THREADS, CAP_VIDEO_OPTIONS, NetworkOptionsDto, Op, Reply,
+    RoleWrite,
+};
 
 use crate::bridge::Bridge;
 use crate::startup::{Progress, Startup, StartupAction};
 #[cfg(test)]
 use crate::state::StagedAttachment;
 use crate::state::{
-    Action, AppState, Message, RequestTag, ScreenView, SettingsTab, WizardCommune, WizardStep,
-    address_problem, parse_addresses,
+    Action, AppState, Message, ROLE_WRITE_MISSING, RequestTag, ScreenView, SettingsTab,
+    WizardCommune, WizardStep, address_problem, parse_addresses,
 };
 use crate::theme;
 use crate::ui;
@@ -31,6 +34,13 @@ const TYPING_REFRESH: Duration = Duration::from_secs(2);
 /// Messages requested per history page, both for the initial load and for
 /// "load older" at the top of the transcript.
 const HISTORY_PAGE: usize = 200;
+
+/// Events per guild-log page while the role and audit view catches up.
+const ROLE_LOG_PAGE: usize = 500;
+/// The most pages one selection walks. A long-lived commune with more events
+/// than this keeps what it read and says the oldest role events are missing,
+/// rather than holding the request pass open forever.
+const ROLE_LOG_PAGE_LIMIT: u32 = 200;
 
 /// How long an informational strip stays on screen. Errors are sticky and are
 /// dismissed by hand, notices announce something that already happened.
@@ -55,9 +65,16 @@ pub struct App {
     requested_status: bool,
     loaded_guild: Option<GuildId>,
     requested_history: Option<(GuildId, ChannelId)>,
+    /// The parent channel whose threads this connection last listed.
+    requested_threads: Option<(GuildId, ChannelId)>,
     requested_control: Option<(GuildId, SessionId)>,
     /// The guild whose policy this connection last asked for.
     requested_policy: Option<GuildId>,
+    /// A guild-log page request is in flight, so the role fold does not ask
+    /// for the same cursor twice in one frame.
+    roles_in_flight: bool,
+    /// The guild the in-flight role page belongs to.
+    roles_guild: Option<GuildId>,
     marked_read: HashMap<ChannelId, EventId>,
     last_typing: Option<Instant>,
     typing_sent: bool,
@@ -65,6 +82,11 @@ pub struct App {
     requested_settings: bool,
     /// Whether this connection has asked for the audio device picker list.
     requested_audio_devices: bool,
+    requested_video_options: bool,
+    /// Whether this connection has asked for the social settings and list.
+    requested_social: bool,
+    /// Whether this connection has asked for the relationship list.
+    requested_friends: bool,
     /// Whether this connection has asked for the direct conversation list.
     requested_direct_messages: bool,
     /// Members whose avatar profile has been asked for on this guild.
@@ -75,6 +97,11 @@ pub struct App {
     avatar_uploading: bool,
     /// Direct conversations whose unread counts have been asked for once.
     dm_unread_polled: HashSet<GuildId>,
+    /// Commune guilds whose unread counts have been asked for once, so the
+    /// unselected guild tabs can carry their badge.
+    guild_unread_polled: HashSet<GuildId>,
+    /// A setup profile draft waiting until a guild and its self profile exist.
+    pending_profile: Option<(String, String)>,
     /// Last time a `ConnectionState` request was sent while the snapshot and
     /// the daemon disagreed, so the poll cannot run every frame.
     connection_polled_at: Option<Instant>,
@@ -103,9 +130,6 @@ pub struct App {
     /// Whether the viewport has already been resized from the load surface to
     /// the main window.
     startup_transitioned: bool,
-    /// Whether this process really opened the small load window. Test and
-    /// screenshot builds start already open and must not wait for a resize.
-    startup_window: bool,
     /// The load surface size last requested from the compositor, so a phase or
     /// details change resizes once rather than every frame.
     startup_size: [f32; 2],
@@ -239,6 +263,22 @@ impl App {
         // The level is shared with the terminal frontend, so both start in the
         // same one after a restart.
         state.detail_level = crate::state::DetailLevel::load();
+        // Motion is a client preference too, shared with the terminal
+        // frontend, so a restart keeps the chosen animation level.
+        state.motion_level = ovvc_frontend::MotionLevel::load();
+        state.reduced_motion = crate::state::reduced_motion_startup();
+        // Text scale, contrast and density are the rest of the persisted
+        // presentation preferences. Apply them before the first frame so the
+        // window opens at the chosen scale.
+        state.text_scale = ovvc_frontend::TextScale::load();
+        state.increased_contrast = ovvc_frontend::IncreasedContrast::load().enabled();
+        state.density = ovvc_frontend::Density::load();
+        crate::preferences::install(
+            &context.egui_ctx,
+            state.text_scale,
+            state.increased_contrast,
+            state.density,
+        );
         if !wizard_seen() {
             state.wizard_step = Some(WizardStep::Identity);
         } else {
@@ -252,7 +292,6 @@ impl App {
             Box::new(SilentBackend) as Box<dyn Backend>
         };
         let startup_transitioned = startup.can_open(Instant::now());
-        let startup_window = !startup.is_open();
         Self {
             state,
             bridge,
@@ -261,19 +300,27 @@ impl App {
             requested_status: false,
             loaded_guild: None,
             requested_history: None,
+            requested_threads: None,
             requested_control: None,
             requested_policy: None,
+            roles_in_flight: false,
+            roles_guild: None,
             marked_read: HashMap::new(),
             last_typing: None,
             typing_sent: false,
             was_connected: false,
             requested_settings: false,
             requested_audio_devices: false,
+            requested_video_options: false,
+            requested_social: false,
+            requested_friends: false,
             requested_direct_messages: false,
             avatar_profiles_requested: HashSet::new(),
             avatar_requested: HashSet::new(),
             avatar_uploading: false,
             dm_unread_polled: HashSet::new(),
+            guild_unread_polled: HashSet::new(),
+            pending_profile: None,
             connection_polled_at: None,
             connect_started_at: None,
             notice_seen: None,
@@ -285,7 +332,6 @@ impl App {
             ptt_held: false,
             startup,
             startup_transitioned,
-            startup_window,
             startup_size: [380.0, 244.0],
             startup_resize_pending: false,
             startup_resize_started: None,
@@ -308,19 +354,27 @@ impl App {
             requested_status: false,
             loaded_guild: None,
             requested_history: None,
+            requested_threads: None,
             requested_control: None,
             requested_policy: None,
+            roles_in_flight: false,
+            roles_guild: None,
             marked_read: HashMap::new(),
             last_typing: None,
             typing_sent: false,
             was_connected: false,
             requested_settings: false,
             requested_audio_devices: false,
+            requested_video_options: false,
+            requested_social: false,
+            requested_friends: false,
             requested_direct_messages: false,
             avatar_profiles_requested: HashSet::new(),
             avatar_requested: HashSet::new(),
             avatar_uploading: false,
             dm_unread_polled: HashSet::new(),
+            guild_unread_polled: HashSet::new(),
+            pending_profile: None,
             connection_polled_at: None,
             connect_started_at: None,
             notice_seen: None,
@@ -332,7 +386,6 @@ impl App {
             ptt_held: false,
             startup: Startup::disabled(),
             startup_transitioned: true,
-            startup_window: false,
             startup_size: [380.0, 244.0],
             startup_resize_pending: false,
             startup_resize_started: None,
@@ -393,7 +446,9 @@ impl App {
         }
         let viewport_id = egui::ViewportId::from_hash_of("ovvc-dm");
         let builder = egui::ViewportBuilder::default()
-            .with_title("ovvc // dms")
+            .with_title(format!("{} // dms", crate::desktop::APP_NAME))
+            .with_app_id(crate::desktop::APP_ID)
+            .with_icon(crate::desktop::window_icon())
             .with_inner_size([900.0, 600.0])
             .with_min_inner_size([320.0, 240.0]);
         let mut actions = Vec::new();
@@ -456,13 +511,28 @@ impl App {
                             );
                         }
                         Ok(_) => {
-                            self.state.error = Some(
-                                "the daemon returned an unexpected reply to the avatar upload"
-                                    .to_string(),
+                            self.state.report(
+                                ErrorClass::Bug,
+                                Some("reply"),
+                                "unexpected reply to the avatar upload",
                             );
                         }
-                        Err(error) => self.state.error = Some(error.message),
+                        Err(error) => {
+                            self.state
+                                .report(ErrorClass::User, Some("profile"), error.message);
+                        }
                     }
+                }
+                Message::Reply {
+                    tag: RequestTag::GuildEvents(guild_id),
+                    result,
+                } => {
+                    if self.roles_guild == Some(guild_id) {
+                        self.roles_in_flight = false;
+                        self.roles_guild = None;
+                    }
+                    self.state
+                        .apply_reply(RequestTag::GuildEvents(guild_id), result);
                 }
                 other => self.state.apply_message(other),
             }
@@ -509,27 +579,24 @@ impl App {
 
         if !self.startup_transitioned {
             self.startup_transitioned = true;
+            // The loader is a one-way door: once the main UI has been shown,
+            // a later resize must never bring it back.
             let ctx = root.ctx();
-            // Grow first, then raise the minimum. The compositor applies the
-            // commands after this frame, so keep the loader up until the new
-            // size actually arrives rather than drawing the main UI cramped.
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1180.0, 760.0)));
+            // Grow the small borderless load surface to a usable default, but
+            // only while it is still at the load size. Never override a size a
+            // user or the compositor chose: forcing 1180x760 here is what made
+            // tiling snap back.
+            let size = ctx
+                .input(|input| input.raw.screen_rect)
+                .map(|rect| rect.size());
+            let still_loader = size.is_none_or(|size| size.x < 480.0 || size.y < 320.0);
+            if still_loader {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1024.0, 640.0)));
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-                760.0, 480.0,
+                360.0, 240.0,
             )));
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
-        }
-        let resized = root.ctx().input(|input| {
-            input
-                .raw
-                .screen_rect
-                .is_some_and(|rect| rect.width() >= 760.0)
-        });
-        if self.startup_window && !resized {
-            self.draw_startup(root, now);
-            self.sync_requests();
-            root.ctx().request_repaint_after(Duration::from_millis(16));
-            return;
         }
 
         self.expire_notice();
@@ -624,6 +691,12 @@ impl App {
         self.requested_control = None;
         self.requested_policy = None;
         self.state.members_stale = true;
+        // A dropped event may have been a role or moderation event, so the
+        // fold is no longer trustworthy. Walk the guild log again.
+        self.state.roles = crate::state::RoleState::default();
+        self.state.roles.loading = true;
+        self.roles_in_flight = false;
+        self.roles_guild = None;
     }
 
     /// Send a push-to-talk hold transition when the key or the call state
@@ -746,15 +819,23 @@ impl App {
         self.requested_status = false;
         self.requested_settings = false;
         self.requested_audio_devices = false;
+        self.requested_video_options = false;
+        self.requested_social = false;
+        self.requested_friends = false;
+        self.requested_social = false;
+        self.requested_friends = false;
         self.requested_direct_messages = false;
         self.avatar_profiles_requested.clear();
         self.avatar_requested.clear();
         self.avatar_uploading = false;
         self.dm_unread_polled.clear();
+        self.guild_unread_polled.clear();
         self.loaded_guild = None;
         self.requested_history = None;
         self.requested_control = None;
         self.requested_policy = None;
+        self.roles_in_flight = false;
+        self.roles_guild = None;
         self.connection_polled_at = None;
     }
 
@@ -816,6 +897,51 @@ impl App {
             self.bridge
                 .send(Op::ListAudioDevices, RequestTag::AudioDevices);
         }
+        // The daemon holds the social settings and friend graph. Read both
+        // once a capable daemon is connected; a refused write marks them stale
+        // so the next frame asks again instead of keeping an optimistic value.
+        if self.state.supports_capability(ovvc_ipc::CAP_SOCIAL)
+            && (!self.requested_social || self.state.social_stale)
+        {
+            self.requested_social = true;
+            self.state.social_stale = false;
+            self.bridge
+                .send(Op::GetSocialSettings, RequestTag::SocialSettings);
+        }
+        if self.state.supports_capability(ovvc_ipc::CAP_SOCIAL)
+            && (!self.requested_friends || self.state.friends_stale)
+        {
+            self.requested_friends = true;
+            self.state.friends_stale = false;
+            self.bridge.send(Op::ListFriends, RequestTag::Friends);
+        }
+        // The video tunables share the same tab and the same capability gate.
+        if (!self.requested_video_options || self.state.video_options_stale)
+            && self.state.screen == ScreenView::Settings
+            && self.state.settings_tab == SettingsTab::VoiceVideo
+            && self.state.supports_capability(CAP_VIDEO_OPTIONS)
+        {
+            self.requested_video_options = true;
+            self.state.video_options_stale = false;
+            self.bridge
+                .send(Op::GetVideoOptions, RequestTag::VideoOptions);
+        }
+        // The social graph is small and drives the privacy tab and every
+        // friend row, so it is read once per connection and after any refused
+        // write. The capability keeps an older daemon out of the request.
+        if self.state.supports_capability(CAP_SOCIAL) {
+            if !self.requested_social || self.state.social_stale {
+                self.requested_social = true;
+                self.state.social_stale = false;
+                self.bridge
+                    .send(Op::GetSocialSettings, RequestTag::SocialSettings);
+            }
+            if !self.requested_friends || self.state.friends_stale {
+                self.requested_friends = true;
+                self.state.friends_stale = false;
+                self.bridge.send(Op::ListFriends, RequestTag::Friends);
+            }
+        }
 
         // Direct conversations are ordinary guilds in the store, but they get
         // their own sidebar section, so the window keeps a separate list. It is
@@ -827,6 +953,51 @@ impl App {
             self.bridge
                 .send(Op::ListDirectMessages, RequestTag::DirectMessages);
         }
+
+        // Roles and the audit view are folded from the guild log, not a
+        // separate read model: `EventsAfter` already exists and every role and
+        // moderation event travels through it. Pages are requested one at a
+        // time until the log ends.
+        if let Some(guild_id) = self.state.selected_guild
+            && self.state.roles.loading
+            && !self.roles_in_flight
+        {
+            if self.state.roles.pages >= ROLE_LOG_PAGE_LIMIT {
+                self.state.roles.loading = false;
+                self.state.roles.note = Some(format!(
+                    "the role log is longer than {ROLE_LOG_PAGE_LIMIT} pages, so the most recent role and audit events are not shown"
+                ));
+            } else {
+                self.roles_in_flight = true;
+                self.roles_guild = Some(guild_id);
+                self.bridge.send(
+                    Op::EventsAfter {
+                        guild_id,
+                        cursor: self.state.roles.next_cursor,
+                        limit: ROLE_LOG_PAGE,
+                    },
+                    RequestTag::GuildEvents(guild_id),
+                );
+            }
+        }
+        // Badge the commune tabs that are not selected. Like the DM poll below,
+        // each guild is asked once per connection; the selected guild already
+        // gets its counts from `enter_guild`.
+        let commune_guilds: Vec<GuildId> = self
+            .state
+            .guilds
+            .iter()
+            .map(|guild| guild.id)
+            .filter(|guild_id| !self.state.is_direct_guild(*guild_id))
+            .filter(|guild_id| Some(*guild_id) != self.state.selected_guild)
+            .collect();
+        for guild_id in commune_guilds {
+            if self.guild_unread_polled.insert(guild_id) {
+                self.bridge
+                    .send(Op::UnreadCounts { guild_id }, RequestTag::Unread(guild_id));
+            }
+        }
+
         let dm_guilds: Vec<GuildId> = self
             .state
             .direct_messages
@@ -978,6 +1149,26 @@ impl App {
                 RequestTag::SetDisplayName,
             );
         }
+        // A setup bio or pronouns draft waits for the guild and the self
+        // profile, so the write preserves the links and avatar already stored.
+        if self.state.self_profile.is_some()
+            && let Some((about, pronouns)) = self.pending_profile.take()
+        {
+            let profile = self.state.self_profile.clone();
+            self.bridge.send(
+                Op::SetProfile {
+                    guild_id,
+                    about,
+                    pronouns,
+                    links: profile
+                        .as_ref()
+                        .map(|profile| profile.links.clone())
+                        .unwrap_or_default(),
+                    avatar: profile.and_then(|profile| profile.avatar),
+                },
+                RequestTag::SetProfile,
+            );
+        }
         if self.loaded_guild != Some(guild_id) {
             self.enter_guild(guild_id);
         }
@@ -1106,8 +1297,10 @@ impl App {
                 if started.elapsed() >= CONNECT_DEADLINE {
                     self.state.connect_requested = None;
                     self.connect_started_at = None;
-                    self.state.error = Some(
-                        "the daemon did not report a listen address within ten seconds".to_string(),
+                    self.state.report(
+                        ErrorClass::Operational,
+                        Some("network"),
+                        "the daemon did not report a listen address within ten seconds",
                     );
                 }
             }
@@ -1148,6 +1341,39 @@ impl App {
         let Some(channel_id) = self.state.selected_channel else {
             return;
         };
+        if self.state.threads_stale
+            && self.state.supports_capability(CAP_THREADS)
+            && self.state.channel_kind(channel_id) != ChannelKind::Thread
+        {
+            self.requested_threads = None;
+            self.state.threads_stale = false;
+        }
+        if self.state.channel_kind(channel_id) != ChannelKind::Thread
+            && self.state.supports_capability(CAP_THREADS)
+            && self.requested_threads != Some((guild_id, channel_id))
+        {
+            self.requested_threads = Some((guild_id, channel_id));
+            self.bridge.send(
+                Op::ListThreads {
+                    guild_id,
+                    parent_channel: channel_id,
+                    parent_message: None,
+                },
+                RequestTag::ListThreads {
+                    guild_id,
+                    parent_channel: channel_id,
+                },
+            );
+        }
+        // A role change can lift a channel refusal. The state marks the
+        // selected channel for a reload; forget what was requested so the
+        // ordinary request below asks again.
+        if self.state.history_reload {
+            self.state.history_reload = false;
+            if self.requested_history == Some((guild_id, channel_id)) {
+                self.requested_history = None;
+            }
+        }
         if self.requested_history != Some((guild_id, channel_id)) {
             self.request_history(guild_id, channel_id);
         }
@@ -1187,11 +1413,17 @@ impl App {
         // A selection can change twice before this runs (a guild joined and
         // then switched back), so this also drops stale per-guild state.
         self.state.select_guild(guild_id);
+        // Re-poll this commune once it is unselected again, so its badge is
+        // fresh rather than the total from before it was opened.
+        self.guild_unread_polled.remove(&guild_id);
         self.loaded_guild = Some(guild_id);
         self.requested_history = None;
+        self.requested_threads = None;
         self.requested_control = None;
         self.requested_policy = None;
         self.state.members_stale = false;
+        self.roles_in_flight = false;
+        self.roles_guild = None;
 
         // Asking for the connection snapshot here counts as this frame's poll,
         // otherwise the poll block below asks for the same snapshot again in
@@ -1240,6 +1472,11 @@ impl App {
         let Some(channel_id) = self.state.selected_channel else {
             return;
         };
+        // A channel this account cannot see has no composer and must not
+        // announce typing into it.
+        if self.state.selected_channel_denied().is_some() {
+            return;
+        }
         let active = !self.state.composer.trim().is_empty() && self.state.editing.is_none();
         let refresh = self
             .last_typing
@@ -1280,9 +1517,17 @@ impl App {
                 let relay = self.state.network_relay.trim();
                 (!relay.is_empty()).then(|| relay.to_string())
             },
-            upnp: false,
-            natpmp: false,
-            stun_servers: Vec::new(),
+            upnp: self.state.network_upnp,
+            natpmp: self.state.network_natpmp,
+            stun_servers: self
+                .state
+                .network_stun
+                .split([',', ' ', '\n'])
+                .map(str::trim)
+                .filter(|server| !server.is_empty())
+                .take(8)
+                .map(str::to_string)
+                .collect(),
         }
     }
 
@@ -1364,6 +1609,24 @@ impl App {
         self.state.voice.clear_call();
     }
 
+    /// Send one confirmed role write. The capability is checked here as well
+    /// as in the editor, so a stale frame or a future caller cannot send an op
+    /// an older daemon would refuse as an unknown discriminant.
+    fn send_role_write(&mut self, guild_id: GuildId, write: RoleWrite) {
+        if !self.state.can_write_roles() {
+            self.state.report(
+                ErrorClass::User,
+                Some("permission"),
+                format!("could not write the role: {ROLE_WRITE_MISSING}. nothing was changed."),
+            );
+            return;
+        }
+        self.bridge.send(
+            Op::RoleWrite { guild_id, write },
+            RequestTag::RoleWrite(guild_id),
+        );
+    }
+
     fn handle_action(&mut self, action: Action) {
         match action {
             Action::Refresh => {
@@ -1372,12 +1635,22 @@ impl App {
                 self.requested_status = false;
                 self.requested_direct_messages = false;
                 self.dm_unread_polled.clear();
+                self.guild_unread_polled.clear();
                 self.state.control = None;
                 self.state.voice.clear_all();
                 self.state.connection = None;
                 self.state.connect_requested = None;
                 self.state.error = None;
                 self.state.notice = None;
+                self.state.roles = crate::state::RoleState::default();
+                self.state.roles.loading = true;
+                self.state.threads.clear();
+                self.state.thread_message_counts.clear();
+                self.state.open_thread = None;
+                self.state.open_thread_context = None;
+                self.roles_in_flight = false;
+                self.roles_guild = None;
+                self.requested_threads = None;
                 self.connection_polled_at = None;
             }
             Action::SelectGuild(guild_id) => {
@@ -1404,6 +1677,64 @@ impl App {
                     return;
                 }
                 self.state.select_channel(Some(channel_id));
+            }
+            Action::RetryChannelAccess {
+                guild_id,
+                channel_id,
+            } => {
+                // Ask again without clearing the refusal. It stays on screen
+                // until the reply says it was lifted, so the channel never
+                // flashes as empty while the request is in flight.
+                self.state.retry_channel_access(channel_id);
+                if self.state.selected_guild == Some(guild_id)
+                    && self.state.selected_channel == Some(channel_id)
+                    && self.requested_history == Some((guild_id, channel_id))
+                {
+                    self.requested_history = None;
+                }
+            }
+            Action::OpenThread {
+                guild_id,
+                thread_id,
+            } => {
+                if self.state.selected_guild != Some(guild_id) {
+                    self.enter_guild(guild_id);
+                }
+                self.state.open_thread(thread_id);
+            }
+            Action::BeginCreateThread {
+                guild_id,
+                parent_channel,
+                parent_message,
+            } => {
+                if self.state.selected_guild == Some(guild_id) {
+                    self.state.thread_parent = Some((parent_channel, parent_message));
+                    self.state.dialog_input.clear();
+                    self.state.dialog = crate::state::Dialog::CreateThread;
+                }
+            }
+            Action::CreateThread {
+                guild_id,
+                parent_channel,
+                parent_message,
+                name,
+            } => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                self.bridge.send(
+                    Op::CreateThread {
+                        guild_id,
+                        name,
+                        parent_message,
+                    },
+                    RequestTag::CreateThread {
+                        guild_id,
+                        parent_channel,
+                        parent_message,
+                    },
+                );
             }
             Action::OpenSearchHit {
                 guild_id,
@@ -1541,6 +1872,14 @@ impl App {
                     self.state.display_name = name.clone();
                     self.pending_display_name = Some(name);
                 }
+                // Step 02 collects a bio and pronouns; publish them once the
+                // first commune and the self profile exist.
+                let about = self.state.wizard_bio.trim().to_string();
+                if !about.is_empty() {
+                    // Pronouns are not offered in this window. A first-run
+                    // profile has none to preserve.
+                    self.pending_profile = Some((about, String::new()));
+                }
                 match self.state.wizard_commune {
                     WizardCommune::Create => {
                         let commune = self.state.wizard_commune_name.trim().to_string();
@@ -1560,7 +1899,8 @@ impl App {
                         let code = self.state.wizard_join_code.trim().to_string();
                         if !code.is_empty() {
                             if let Some(problem) = self.network_address_problem() {
-                                self.state.error = Some(problem);
+                                self.state
+                                    .report(ErrorClass::User, Some("connect"), problem);
                             } else {
                                 self.leave_voice_call();
                                 self.take_the_other_guild_offline(None);
@@ -1591,6 +1931,36 @@ impl App {
                 // changing for this session.
                 if let Err(error) = level.save() {
                     eprintln!("ovvc-gui: could not save the detail level: {error}");
+                }
+            }
+            Action::SetReducedMotion(on) => {
+                self.state.reduced_motion = on;
+                if let Err(error) = ovvc_frontend::ReducedMotion::from_bool(on).save() {
+                    eprintln!("ovvc-gui: could not save reduced motion: {error}");
+                }
+            }
+            Action::SetMotionLevel(level) => {
+                self.state.motion_level = level;
+                if let Err(error) = level.save() {
+                    eprintln!("ovvc-gui: could not save the animation level: {error}");
+                }
+            }
+            Action::SetTextScale(scale) => {
+                self.state.text_scale = scale;
+                if let Err(error) = scale.save() {
+                    eprintln!("ovvc-gui: could not save the text scale: {error}");
+                }
+            }
+            Action::SetIncreasedContrast(on) => {
+                self.state.increased_contrast = on;
+                if let Err(error) = ovvc_frontend::IncreasedContrast::from_bool(on).save() {
+                    eprintln!("ovvc-gui: could not save increased contrast: {error}");
+                }
+            }
+            Action::SetDensity(density) => {
+                self.state.density = density;
+                if let Err(error) = density.save() {
+                    eprintln!("ovvc-gui: could not save the row density: {error}");
                 }
             }
             Action::SendMessage {
@@ -1885,6 +2255,62 @@ impl App {
                     RequestTag::AudioDevices,
                 );
             }
+            Action::SetSocialSettings(settings) => {
+                self.state.social = settings.clone();
+                self.bridge.send(
+                    Op::SetSocialSettings { settings },
+                    RequestTag::SetSocialSettings,
+                );
+            }
+            Action::RefreshSocial => {
+                self.state.social_stale = true;
+                self.state.friends_stale = true;
+            }
+            Action::SendFriendRequest { guild_id, peer } => {
+                self.bridge.send(
+                    Op::SendFriendRequest { guild_id, peer },
+                    RequestTag::FriendWrite,
+                );
+            }
+            Action::RespondFriendRequest {
+                guild_id,
+                peer,
+                accepted,
+            } => {
+                self.bridge.send(
+                    Op::RespondFriendRequest {
+                        guild_id,
+                        peer,
+                        accepted,
+                    },
+                    RequestTag::FriendWrite,
+                );
+            }
+            Action::LeaveGuild { guild_id } => {
+                self.bridge.send(
+                    Op::LeaveGuild { guild_id },
+                    RequestTag::LeaveGuild { guild_id },
+                );
+            }
+            Action::DeleteGuild { guild_id } => {
+                self.bridge.send(
+                    Op::DeleteGuild { guild_id },
+                    RequestTag::DeleteGuild { guild_id },
+                );
+            }
+            Action::SetPeerBlocked { peer, blocked } => {
+                let op = if blocked {
+                    Op::BlockPeer { peer }
+                } else {
+                    Op::UnblockPeer { peer }
+                };
+                self.bridge.send(op, RequestTag::PeerBlock);
+            }
+            Action::SetVideoOptions(options) => {
+                self.state.video_options = Some(options.clone());
+                self.bridge
+                    .send(Op::SetVideoOptions { options }, RequestTag::VideoOptions);
+            }
             Action::SetDisplayName {
                 guild_id,
                 display_name,
@@ -1908,6 +2334,13 @@ impl App {
             }
             Action::OpenProfile { guild_id, author } => {
                 self.state.open_profile(guild_id, author);
+            }
+            Action::EditProfile { guild_id, author } => {
+                self.state.open_profile(guild_id, author);
+                // The request is sent from the next frame because the profile
+                // is stale; the reply then enters edit mode with the about
+                // field already focused by the dialog.
+                self.state.profile_edit_on_load = true;
             }
             Action::SaveProfile {
                 guild_id,
@@ -1950,24 +2383,39 @@ impl App {
                 let bytes = match std::fs::read(&path) {
                     Ok(bytes) => bytes,
                     Err(error) => {
-                        self.state.error = Some(format!("could not read the avatar: {error}"));
+                        self.state.report(
+                            ErrorClass::Operational,
+                            Some("attachment"),
+                            format!("could not read the avatar: {error}"),
+                        );
                         return;
                     }
                 };
                 if bytes.len() > 2 * 1024 * 1024 {
-                    self.state.error = Some("the avatar image must be at most 2 MiB".to_string());
+                    self.state.report(
+                        ErrorClass::User,
+                        Some("profile"),
+                        "the avatar image must be at most 2 MiB",
+                    );
                     return;
                 }
                 let image = match image::load_from_memory(&bytes) {
                     Ok(image) => image,
                     Err(_) => {
-                        self.state.error =
-                            Some("the avatar must be a PNG, JPEG or WebP image".to_string());
+                        self.state.report(
+                            ErrorClass::User,
+                            Some("profile"),
+                            "the avatar must be a PNG, JPEG or WebP image",
+                        );
                         return;
                     }
                 };
                 if image.width() > 2048 || image.height() > 2048 {
-                    self.state.error = Some("the avatar must be at most 2048 pixels".to_string());
+                    self.state.report(
+                        ErrorClass::User,
+                        Some("profile"),
+                        "the avatar must be at most 2048 pixels",
+                    );
                     return;
                 }
                 let hash = ovvc_core::hash_bytes(&bytes);
@@ -2122,7 +2570,7 @@ impl App {
                     );
                     self.state.voice.clear_call();
                 }
-                self.state.dm.call_error = None;
+                self.state.dm.call_code = None;
                 self.bridge.send(
                     Op::StartDmCall { guild_id },
                     RequestTag::DmCall { guild_id },
@@ -2218,8 +2666,11 @@ impl App {
                         RequestTag::DmOpen { peer },
                     ),
                     None => {
-                        self.state.error =
-                            Some("open a commune before starting a direct message".to_string());
+                        self.state.report(
+                            ErrorClass::User,
+                            Some("dm"),
+                            "open a commune before starting a direct message",
+                        );
                     }
                 }
             }
@@ -2245,9 +2696,10 @@ impl App {
                 if addresses.is_empty() {
                     // An invite with no peers decodes on the other machine and
                     // then fails to join, so it is better to say so here.
-                    self.state.error = Some(
-                        "no dialable address yet: take the commune online before creating an invite"
-                            .to_string(),
+                    self.state.report(
+                        ErrorClass::Operational,
+                        Some("invite"),
+                        "no dialable address yet: take the commune online before creating an invite",
                     );
                     return;
                 }
@@ -2266,7 +2718,8 @@ impl App {
                 // The daemon does not reconnect guilds at startup, so this is
                 // about the join itself, not about a later restart.
                 if let Some(problem) = self.network_address_problem() {
-                    self.state.error = Some(problem);
+                    self.state
+                        .report(ErrorClass::User, Some("connect"), problem);
                     return;
                 }
                 self.leave_voice_call();
@@ -2281,7 +2734,8 @@ impl App {
             }
             Action::Connect { guild_id } => {
                 if let Some(problem) = self.network_address_problem() {
-                    self.state.error = Some(problem);
+                    self.state
+                        .report(ErrorClass::User, Some("connect"), problem);
                     return;
                 }
                 // One guild at a time: two nodes on the same listen port use
@@ -2301,6 +2755,99 @@ impl App {
                 self.bridge.send(
                     Op::Disconnect { guild_id },
                     RequestTag::Disconnect(guild_id),
+                );
+            }
+            Action::RefreshRoles { guild_id } => {
+                if self.state.selected_guild == Some(guild_id) {
+                    self.state.roles = crate::state::RoleState::default();
+                    self.state.roles.loading = true;
+                    self.roles_in_flight = false;
+                    self.roles_guild = None;
+                }
+            }
+            Action::CreateRole {
+                guild_id,
+                name,
+                colour,
+                position,
+                permissions,
+            } => {
+                // `hoist` is not in `RoleWrite::Create`; the daemon writes
+                // `hoist: false` and `Update` preserves the stored value.
+                self.send_role_write(
+                    guild_id,
+                    RoleWrite::Create {
+                        name,
+                        colour,
+                        position,
+                        permissions,
+                    },
+                );
+            }
+            Action::UpdateRole {
+                guild_id,
+                role_id,
+                name,
+                colour,
+                position,
+                permissions,
+            } => {
+                self.send_role_write(
+                    guild_id,
+                    RoleWrite::Update {
+                        role_id,
+                        name,
+                        colour,
+                        position,
+                        permissions,
+                    },
+                );
+            }
+            Action::DeleteRole { guild_id, role_id } => {
+                self.send_role_write(guild_id, RoleWrite::Delete { role_id });
+            }
+            Action::AssignRole {
+                guild_id,
+                role_id,
+                target,
+            } => {
+                self.send_role_write(guild_id, RoleWrite::Assign { role_id, target });
+            }
+            Action::RevokeRole {
+                guild_id,
+                role_id,
+                target,
+            } => {
+                self.send_role_write(guild_id, RoleWrite::Revoke { role_id, target });
+            }
+            Action::SetRoleOverride {
+                guild_id,
+                role_id,
+                target,
+                allow,
+                deny,
+            } => {
+                self.send_role_write(
+                    guild_id,
+                    RoleWrite::OverrideSet {
+                        role_id,
+                        target_channel: target,
+                        allow,
+                        deny,
+                    },
+                );
+            }
+            Action::ClearRoleOverride {
+                guild_id,
+                role_id,
+                target,
+            } => {
+                self.send_role_write(
+                    guild_id,
+                    RoleWrite::OverrideClear {
+                        role_id,
+                        target_channel: target,
+                    },
                 );
             }
             Action::ShutdownDaemon => {
@@ -2370,4 +2917,278 @@ fn save_png(image: &egui::ColorImage, path: &std::path::Path) -> Result<(), Stri
     }
     image::save_buffer(path, &bytes, width, height, image::ColorType::Rgba8)
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod role_write_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    use ovvc_core::{
+        ChannelId, EventBody, EventKind, GuildMeta, Identity, Permission, RoleId, SignedEvent,
+    };
+    use ovvc_ipc::{CAP_ROLE_WRITE, DaemonEvent, IpcError};
+
+    /// A backend that records the ops the app sends and answers a role write
+    /// with one prepared reply. The live event is queued separately, the way
+    /// the daemon's broadcast reaches the window.
+    #[derive(Clone, Default)]
+    struct RecordingBackend {
+        ops: Rc<RefCell<Vec<Op>>>,
+        outbox: Rc<RefCell<VecDeque<Message>>>,
+        reply: Rc<RefCell<Option<Result<Reply, IpcError>>>>,
+    }
+
+    impl RecordingBackend {
+        fn replying(result: Result<Reply, IpcError>) -> Self {
+            let backend = Self::default();
+            *backend.reply.borrow_mut() = Some(result);
+            backend
+        }
+
+        fn queue_event(&self, guild_id: GuildId, event: SignedEvent) {
+            self.outbox
+                .borrow_mut()
+                .push_back(Message::Event(DaemonEvent::Event {
+                    guild_id,
+                    event,
+                    local: true,
+                }));
+        }
+
+        fn ops(&self) -> Vec<Op> {
+            self.ops.borrow().clone()
+        }
+
+        fn take_messages(&self) -> Vec<Message> {
+            self.outbox.borrow_mut().drain(..).collect()
+        }
+    }
+
+    impl Backend for RecordingBackend {
+        fn send(&self, op: Op, tag: RequestTag) {
+            self.ops.borrow_mut().push(op);
+            if matches!(tag, RequestTag::RoleWrite(_))
+                && let Some(result) = self.reply.borrow_mut().take()
+            {
+                self.outbox
+                    .borrow_mut()
+                    .push_back(Message::Reply { tag, result });
+            }
+        }
+
+        fn stage_attachment(&self, _path: PathBuf) {}
+        fn send_rich(
+            &self,
+            _guild_id: GuildId,
+            _channel_id: ChannelId,
+            _body: String,
+            _reply_to: Option<EventId>,
+            _mentions: Vec<AuthorId>,
+            _attachments: Vec<StagedAttachment>,
+            _send_id: u64,
+        ) {
+        }
+        fn save_attachment(&self, _guild_id: GuildId, _attachment: Attachment) {}
+        fn poll(&mut self) -> Vec<Message> {
+            self.take_messages()
+        }
+    }
+
+    fn identity() -> Identity {
+        Identity::from_seed([7u8; 32])
+    }
+
+    fn guild() -> GuildId {
+        GuildId([1; 32])
+    }
+
+    fn role_state() -> AppState {
+        let mut state = AppState::new();
+        let me = identity();
+        state.identity = Some(me.author_id());
+        state.selected_guild = Some(guild());
+        state.guilds.push(GuildMeta {
+            id: guild(),
+            name: "Test".to_string(),
+            founder: me.author_id(),
+            created_at: 1,
+        });
+        state.capabilities.push(CAP_ROLE_WRITE.to_string());
+        state
+    }
+
+    fn created_event(role_id: RoleId, name: &str) -> SignedEvent {
+        let me = identity();
+        me.sign_body(EventBody {
+            version: 2,
+            guild_id: guild(),
+            channel_id: None,
+            author: me.author_id(),
+            seq: 1,
+            lamport: 1,
+            timestamp: 1_700_000_000,
+            prev: None,
+            kind: EventKind::RoleCreated {
+                role_id,
+                name: name.to_string(),
+                colour: 0x00_11_22,
+                position: 3,
+                permissions: Permission::MANAGE_ROLES,
+                hoist: false,
+            },
+        })
+        .expect("sign role event")
+    }
+
+    /// The capability gate is enforced in the dispatcher too, not only in the
+    /// painted controls: no op is sent and the refusal is classed.
+    #[test]
+    fn the_dispatcher_refuses_a_role_write_without_the_capability() {
+        let backend = RecordingBackend::default();
+        let mut state = role_state();
+        state.capabilities.clear();
+        let mut app = App::with_backend(state, Box::new(backend.clone()));
+
+        app.handle_action(Action::CreateRole {
+            guild_id: guild(),
+            name: "moderator".to_string(),
+            colour: 0,
+            position: 1,
+            permissions: 0,
+        });
+        assert!(backend.ops().is_empty(), "no op may be sent");
+        assert!(
+            app.state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("cannot save roles")
+                    && error.contains("nothing was changed")),
+            "{:?}",
+            app.state.error
+        );
+        assert_eq!(app.state.error_class, Some(ErrorClass::User));
+    }
+
+    /// A successful write must reach `Op::RoleWrite`, leave the read model
+    /// untouched until the daemon answers, and fold the confirmed event from
+    /// the live stream (not optimistically at the action site).
+    #[test]
+    fn a_successful_role_write_folds_the_confirmed_event() {
+        let role_id = RoleId([9; 16]);
+        let event = created_event(role_id, "moderator");
+        let backend = RecordingBackend::replying(Ok(Reply::Event(event.clone())));
+        backend.queue_event(guild(), event);
+        let mut app = App::with_backend(role_state(), Box::new(backend.clone()));
+
+        app.handle_action(Action::CreateRole {
+            guild_id: guild(),
+            name: "moderator".to_string(),
+            colour: 0x00_11_22,
+            position: 3,
+            permissions: Permission::MANAGE_ROLES,
+        });
+
+        let ops = backend.ops();
+        assert!(
+            matches!(
+                ops.first(),
+                Some(Op::RoleWrite {
+                    write: RoleWrite::Create { name, .. },
+                    ..
+                }) if name == "moderator"
+            ),
+            "the create must use the real op: {ops:?}"
+        );
+        assert!(
+            app.state.roles.roles.is_empty(),
+            "the action must not mutate the role list before the daemon confirms"
+        );
+
+        for message in backend.take_messages() {
+            app.state.apply_message(message);
+        }
+        assert!(
+            app.state
+                .roles
+                .roles
+                .iter()
+                .any(|role| role.name == "moderator"),
+            "the confirmed event on the live stream must fold into the role list"
+        );
+        assert!(app.state.error.is_none(), "{:?}", app.state.error);
+    }
+
+    /// A daemon refusal keeps the existing alert strip and the old rows. It
+    /// must never look like a silent toggle.
+    #[test]
+    fn a_refused_role_write_surfaces_the_error_and_changes_nothing() {
+        let backend =
+            RecordingBackend::replying(Err(IpcError::invalid("permission denied: manage roles")));
+        let mut app = App::with_backend(role_state(), Box::new(backend.clone()));
+
+        app.handle_action(Action::UpdateRole {
+            guild_id: guild(),
+            role_id: RoleId([2; 16]),
+            name: "renamed".to_string(),
+            colour: 0,
+            position: 1,
+            permissions: 0,
+        });
+        for message in backend.take_messages() {
+            app.state.apply_message(message);
+        }
+        assert!(
+            app.state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("permission denied: manage roles")),
+            "the refusal must keep its classed text: {:?}",
+            app.state.error
+        );
+        assert!(
+            app.state.roles.roles.is_empty(),
+            "a refused write must not mutate the folded role state"
+        );
+    }
+
+    /// Clearing an override answers `Reply::Unit`; the app must consume it
+    /// without expecting an event in the reply and without inventing rows.
+    #[test]
+    fn an_override_clear_sends_the_clear_and_accepts_a_unit_reply() {
+        let backend = RecordingBackend::replying(Ok(Reply::Unit));
+        let mut app = App::with_backend(role_state(), Box::new(backend.clone()));
+
+        app.handle_action(Action::ClearRoleOverride {
+            guild_id: guild(),
+            role_id: RoleId([3; 16]),
+            target: ChannelId([4; 16]),
+        });
+        let ops = backend.ops();
+        assert!(
+            matches!(
+                ops.first(),
+                Some(Op::RoleWrite {
+                    write: RoleWrite::OverrideClear { role_id, target_channel },
+                    ..
+                }) if *role_id == RoleId([3; 16]) && *target_channel == ChannelId([4; 16])
+            ),
+            "the clear must use OverrideClear: {ops:?}"
+        );
+
+        for message in backend.take_messages() {
+            app.state.apply_message(message);
+        }
+        assert!(
+            app.state.error.is_none(),
+            "a Unit reply is the accepted acknowledgement: {:?}",
+            app.state.error
+        );
+        assert!(
+            app.state.roles.overrides.is_empty(),
+            "the reply must not fabricate an override row"
+        );
+    }
 }

@@ -22,7 +22,7 @@
 #   scripts/e2e-two-machines-profiles-dms.sh --stage   # copy release binaries to B
 #
 # Environment overrides:
-#   OVVC_BIN   local binary            (default target/release/ovvc)
+#   OVVC_BIN   local binary            (default target/release/ovvc-cli)
 #   B_HOST     ssh destination         (required, for example user@host)
 #   B_BIN      remote binary path      (default ~/ovvc-lan-pd/ovvc)
 #   B_DAEMON   remote daemon path      (default <B_BIN dir>/ovvc-daemon)
@@ -37,9 +37,10 @@
 # in A's temporary directory) are stopped.
 
 set -euo pipefail
+export OVVC_NET_ALLOW_LOCAL=1
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${OVVC_BIN:-$ROOT/target/release/ovvc}"
+BIN="${OVVC_BIN:-$ROOT/target/release/ovvc-cli}"
 DAEMON_BIN="$(dirname "$BIN")/ovvc-daemon"
 B_HOST="${B_HOST:?set B_HOST to the ssh destination for machine B}"
 B_BIN="${B_BIN:-~/ovvc-lan-pd/ovvc}"
@@ -255,7 +256,7 @@ dial_from_log() {
     sed -n 's/^dial: //p' "$1" | head -n 1
 }
 
-[[ -x "$BIN" ]] || { echo "missing $BIN (run: cargo build --release)" >&2; exit 1; }
+[[ -x "$BIN" ]] || { echo "missing $BIN (run: cargo build --release -p ovvc-cli -p ovvc-daemon)" >&2; exit 1; }
 [[ -x "$DAEMON_BIN" ]] || { echo "missing $DAEMON_BIN (run: cargo build --release)" >&2; exit 1; }
 
 if (( STAGE )); then

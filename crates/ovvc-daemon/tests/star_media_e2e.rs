@@ -13,13 +13,19 @@
 //! Run with:
 //!
 //! ```text
-//! cargo test -p ovvc-daemon --test star_media_e2e -- --test-threads=1 --nocapture
+//! cargo test -p ovvc-daemon --test star_media_e2e -- --nocapture
 //! ```
+//!
+//! The default harness thread count is safe: every test holds
+//! [`support::serial`], so only one three-daemon star is active at a time.
+//! They still have to be serial because they share the loopback interface,
+//! libp2p mDNS discovery and the host CPU, and the audio and takeover budgets
+//! assume a single star is running. The same guard fails the test if its
+//! daemons are still alive when it returns.
 
 #![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ovvc_control::{
@@ -71,12 +77,9 @@ allow_video_forwarding = true
 min_trust_tier = 0
 "#;
 
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Serialize this binary's daemons and fail the test if one is left running.
+fn serial() -> support::SerialGuard {
+    support::serial()
 }
 
 #[path = "support/mod.rs"]
@@ -1108,9 +1111,10 @@ async fn a_leaf_rejoin_rekeys_and_resumes_star_audio() {
     );
 
     let new_epoch = rejoined.0.key_epoch;
+    let hub_index = lab.index_of(new_hub);
     let resumed = wait_for(BUDGET, "star audio to resume after the rejoin", || async {
         let mut stats = Vec::new();
-        for client in &lab.clients {
+        for (index, client) in lab.clients.iter().enumerate() {
             let stats_at = audio_stats(client, lab.guild_id, lab.channel_id).await?;
             if stats_at.epoch != new_epoch
                 || !stats_at.e2ee
@@ -1119,12 +1123,17 @@ async fn a_leaf_rejoin_rekeys_and_resumes_star_audio() {
             {
                 return None;
             }
+            // The hub stream count can lag the audio stats by a tick under
+            // load; make it part of the condition so the assertion below
+            // cannot race the daemon's own bookkeeping.
+            if index == hub_index && stats_at.peers != 2 {
+                return None;
+            }
             stats.push(stats_at);
         }
         Some(stats)
     })
     .await;
-    let hub_index = lab.index_of(new_hub);
     assert_eq!(
         resumed[hub_index].peers, 2,
         "the hub did not return to two leaf streams: {:?}",

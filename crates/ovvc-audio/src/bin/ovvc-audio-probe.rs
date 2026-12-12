@@ -24,6 +24,7 @@ use ovvc_audio::engine::{AudioEngine, EngineStats};
 use ovvc_audio::error::{AudioError, Result};
 use ovvc_core::AuthorId;
 use ovvc_media::MediaError;
+use ovvc_media::VoiceProfile;
 use ovvc_media::call::CallId;
 use ovvc_media::loopback::{LoopbackHarness, PcmCodec};
 
@@ -138,7 +139,7 @@ fn run_pipewire(args: &Args) -> Result<bool> {
         sample_rate: 48_000,
         frame_ms: 20,
         channels: 1,
-        bitrate_kbps: 16,
+        profile_ceiling: VoiceProfile::Standard,
         jitter_depth: 3,
         ..EngineConfig::default()
     };
@@ -151,7 +152,7 @@ fn run_pipewire(args: &Args) -> Result<bool> {
         Some(OpusCodec::new(
             config.sample_rate,
             config.frame_ms,
-            config.bitrate_kbps,
+            config.profile_ceiling,
         )?)
     } else {
         None
@@ -250,7 +251,7 @@ fn run_alsa(args: &Args) -> Result<bool> {
         sample_rate: 48_000,
         frame_ms: 20,
         channels: 1,
-        bitrate_kbps: 16,
+        profile_ceiling: VoiceProfile::Standard,
         jitter_depth: 3,
         capture_device: args.capture_device.clone(),
         playback_device: args.playback_device.clone(),
@@ -265,7 +266,7 @@ fn run_alsa(args: &Args) -> Result<bool> {
         Some(ovvc_audio::OpusCodec::new(
             config.sample_rate,
             config.frame_ms,
-            config.bitrate_kbps,
+            config.profile_ceiling,
         )?)
     } else {
         None
@@ -343,7 +344,7 @@ fn run_opus(seconds: f64, tone_hz: f32) -> Result<bool> {
         sample_rate: 48_000,
         frame_ms: 20,
         channels: 1,
-        bitrate_kbps: 16,
+        profile_ceiling: VoiceProfile::Standard,
         jitter_depth: 1,
         ..EngineConfig::default()
     };
@@ -363,7 +364,7 @@ fn run_pcm(seconds: f64, tone_hz: f32) -> Result<bool> {
         sample_rate: 48_000,
         frame_ms: 10,
         channels: 1,
-        bitrate_kbps: 16,
+        profile_ceiling: VoiceProfile::Standard,
         jitter_depth: 1,
         ..EngineConfig::default()
     };
@@ -420,6 +421,7 @@ fn run_pcm(seconds: f64, tone_hz: f32) -> Result<bool> {
             (sum_squares / sample_count as f64).sqrt() as f32
         },
         backend_xruns: backend_stats.xruns,
+        ..EngineStats::default()
     };
 
     Ok(report("pcm", config.frame_ms, frames, &stats))

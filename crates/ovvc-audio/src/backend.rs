@@ -5,8 +5,9 @@
 //! so the whole engine can run in CI, and `PipeWireBackend` implements the
 //! same trait when the `pipewire` feature is compiled in.
 
-use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::MediaError;
+use ovvc_media::VoiceProfile;
+use ovvc_media::codec::ProfileSet;
 use ovvc_media::loopback::{AudioSink, AudioSource, NullSink, SyntheticSource};
 use ovvc_media::pipeline::{AudioNodeKind, AudioPipeline, PipelineRole};
 use serde::{Deserialize, Serialize};
@@ -25,8 +26,10 @@ pub struct EngineConfig {
     pub frame_ms: u16,
     /// Interleaved channels. Only mono is supported.
     pub channels: u8,
-    /// Encoder target in kilobits per second.
-    pub bitrate_kbps: u16,
+    /// The best voice profile this call may use. A lower tier is allowed.
+    pub profile_ceiling: VoiceProfile,
+    /// The profiles this call may choose between.
+    pub allowed_profiles: ProfileSet,
     /// Packets the jitter buffer collects before it starts playout.
     pub jitter_depth: usize,
     /// The microphone processing graph, ending at the encoder.
@@ -49,7 +52,8 @@ impl Default for EngineConfig {
             sample_rate: 48_000,
             frame_ms: 20,
             channels: 1,
-            bitrate_kbps: 16,
+            profile_ceiling: VoiceProfile::Standard,
+            allowed_profiles: ProfileSet::OPUS,
             jitter_depth: 3,
             capture_pipeline: pipelines.capture,
             playback_pipeline: pipelines.playback,
@@ -81,21 +85,20 @@ impl EngineConfig {
                 self.channels
             )));
         }
-        if self.bitrate_kbps == 0 {
+        if self.profile_ceiling == VoiceProfile::Minimal {
             return Err(AudioError::Config(
-                "bitrate must be greater than zero".to_string(),
+                "Codec 2 is not implemented in this build".to_string(),
             ));
         }
-        // A media packet holds at most 1200 bytes, which is 9600 bits. Since
-        // bitrate_kbps is bits per millisecond, the frame length must stay
-        // below that or Opus will produce packets the transport cannot carry.
-        let max_bitrate_kbps = (MAX_MEDIA_PLAINTEXT_BYTES * 8) / usize::from(self.frame_ms);
-        if usize::from(self.bitrate_kbps) > max_bitrate_kbps {
-            return Err(AudioError::Config(format!(
-                "{} kbps at {} ms can exceed the {MAX_MEDIA_PLAINTEXT_BYTES}-byte media payload \
-                 (at most {max_bitrate_kbps} kbps)",
-                self.bitrate_kbps, self.frame_ms
-            )));
+        if self
+            .allowed_profiles
+            .intersection(ProfileSet::at_or_below(self.profile_ceiling))
+            .preferred()
+            .is_none()
+        {
+            return Err(AudioError::Config(
+                "the allowed voice profiles are empty under the ceiling".to_string(),
+            ));
         }
         if !(1..=16).contains(&self.jitter_depth) {
             return Err(AudioError::Config(format!(
@@ -326,7 +329,11 @@ pub fn list_devices() -> Result<Vec<AudioDevice>> {
     {
         crate::alsa::list_devices()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        crate::wasapi::list_devices()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         Ok(Vec::new())
     }
@@ -340,11 +347,14 @@ pub fn list_devices() -> Result<Vec<AudioDevice>> {
 /// "the device is broken".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendKind {
-    /// Use PipeWire, then ALSA, then null, stopping at the first that starts.
+    /// Use the platform's native device, then null, stopping at the first that
+    /// starts.
     #[default]
     Auto,
     /// A hardware-free backend, silent in production and measured by tests.
     Null,
+    /// The native Windows WASAPI capture and playback device.
+    Wasapi,
     /// The native PipeWire capture and playback device.
     PipeWire,
     /// The portable ALSA device, loaded from `libasound.so.2` at runtime.
@@ -357,6 +367,7 @@ impl BackendKind {
         match value.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
             "null" => Some(Self::Null),
+            "wasapi" => Some(Self::Wasapi),
             "pipewire" => Some(Self::PipeWire),
             "alsa" => Some(Self::Alsa),
             _ => None,
@@ -368,10 +379,16 @@ impl BackendKind {
         match self {
             Self::Auto => "auto",
             Self::Null => "null",
+            Self::Wasapi => "wasapi",
             Self::PipeWire => "pipewire",
             Self::Alsa => "alsa",
         }
     }
+}
+
+/// Whether this build compiled the Windows WASAPI backend.
+pub fn wasapi_compiled() -> bool {
+    cfg!(windows)
 }
 
 /// Whether this build compiled the native PipeWire backend.
@@ -393,6 +410,9 @@ pub fn alsa_compiled() -> bool {
 /// no live device before a call rather than after a silent one.
 pub fn compiled_backends() -> Vec<&'static str> {
     let mut backends = vec!["null"];
+    if wasapi_compiled() {
+        backends.push("wasapi");
+    }
     if alsa_compiled() {
         backends.push("alsa");
     }
@@ -411,6 +431,9 @@ pub fn backend_candidates(kind: BackendKind) -> Vec<BackendKind> {
     match kind {
         BackendKind::Auto => {
             let mut candidates = Vec::new();
+            if wasapi_compiled() {
+                candidates.push(BackendKind::Wasapi);
+            }
             if pipewire_compiled() {
                 candidates.push(BackendKind::PipeWire);
             }
@@ -435,9 +458,10 @@ pub fn backend_candidates(kind: BackendKind) -> Vec<BackendKind> {
 pub fn resolved_backend(kind: BackendKind) -> &'static str {
     match kind {
         BackendKind::Null => "null",
+        BackendKind::Wasapi => "wasapi",
         BackendKind::PipeWire => "pipewire",
         BackendKind::Alsa => "alsa",
-        BackendKind::Auto if alsa_compiled() || pipewire_compiled() => "auto",
+        BackendKind::Auto if alsa_compiled() || pipewire_compiled() || wasapi_compiled() => "auto",
         BackendKind::Auto => "null",
     }
 }
@@ -450,6 +474,9 @@ pub fn resolved_backend(kind: BackendKind) -> &'static str {
 /// worse than refusing it at the daemon boundary.
 pub fn validate_backend(kind: BackendKind) -> Result<()> {
     match kind {
+        BackendKind::Wasapi if !wasapi_compiled() => Err(AudioError::Backend(
+            "the WASAPI backend is Windows only; use the null backend on this platform".to_string(),
+        )),
         BackendKind::PipeWire if !pipewire_compiled() => Err(AudioError::Backend(
             "built without the pipewire feature; rebuild with `--features pipewire` or set \
              [audio] backend = \"null\""
@@ -497,6 +524,7 @@ pub fn build_backend_with_tone(
 ) -> Result<(Box<dyn AudioBackend>, &'static str)> {
     match kind {
         BackendKind::Null => Ok((null_backend(config, tone_hz), "null")),
+        BackendKind::Wasapi => wasapi_backend(config, tone_hz),
         BackendKind::PipeWire => pipewire_backend(config, tone_hz),
         BackendKind::Alsa => alsa_backend(config, tone_hz),
         BackendKind::Auto => Ok(auto_backend(config, tone_hz)),
@@ -518,6 +546,24 @@ fn alsa_backend(
 ) -> Result<(Box<dyn AudioBackend>, &'static str)> {
     Err(AudioError::Backend(
         "the ALSA backend is Linux only".to_string(),
+    ))
+}
+
+#[cfg(windows)]
+fn wasapi_backend(
+    _config: &EngineConfig,
+    _tone_hz: Option<f32>,
+) -> Result<(Box<dyn AudioBackend>, &'static str)> {
+    Ok((Box::new(crate::wasapi::WasapiBackend::new()), "wasapi"))
+}
+
+#[cfg(not(windows))]
+fn wasapi_backend(
+    _config: &EngineConfig,
+    _tone_hz: Option<f32>,
+) -> Result<(Box<dyn AudioBackend>, &'static str)> {
+    Err(AudioError::Backend(
+        "the WASAPI backend is Windows only".to_string(),
     ))
 }
 
@@ -570,6 +616,8 @@ mod tests {
     fn the_alsa_backend_has_a_stable_name_and_parses() {
         assert_eq!(BackendKind::parse("alsa"), Some(BackendKind::Alsa));
         assert_eq!(BackendKind::Alsa.as_str(), "alsa");
+        assert_eq!(BackendKind::parse("wasapi"), Some(BackendKind::Wasapi));
+        assert_eq!(BackendKind::Wasapi.as_str(), "wasapi");
     }
 
     #[cfg(target_os = "linux")]
@@ -626,9 +674,32 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
-    fn auto_tries_pipewire_then_alsa_then_null() {
+    fn a_windows_build_always_offers_wasapi() {
+        assert!(compiled_backends().contains(&"wasapi"));
+        assert!(validate_backend(BackendKind::Wasapi).is_ok());
+        assert_eq!(resolved_backend(BackendKind::Wasapi), "wasapi");
+        assert_eq!(resolved_backend(BackendKind::Auto), "auto");
+        assert_eq!(
+            backend_candidates(BackendKind::Auto).first(),
+            Some(&BackendKind::Wasapi)
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_non_windows_build_refuses_an_explicit_wasapi_backend() {
+        assert!(validate_backend(BackendKind::Wasapi).is_err());
+        assert!(!compiled_backends().contains(&"wasapi"));
+    }
+
+    #[test]
+    fn auto_tries_the_platform_backend_then_null() {
         let mut expected = Vec::new();
+        if wasapi_compiled() {
+            expected.push(BackendKind::Wasapi);
+        }
         if pipewire_compiled() {
             expected.push(BackendKind::PipeWire);
         }
@@ -650,6 +721,10 @@ mod tests {
             vec![BackendKind::Alsa]
         );
         assert_eq!(
+            backend_candidates(BackendKind::Wasapi),
+            vec![BackendKind::Wasapi]
+        );
+        assert_eq!(
             backend_candidates(BackendKind::PipeWire),
             vec![BackendKind::PipeWire]
         );
@@ -661,7 +736,7 @@ mod tests {
         assert_eq!(config.sample_rate, 48_000);
         assert_eq!(config.frame_ms, 20);
         assert_eq!(config.channels, 1);
-        assert_eq!(config.bitrate_kbps, 16);
+        assert_eq!(config.profile_ceiling, VoiceProfile::Standard);
         assert_eq!(config.jitter_depth, 3);
         assert_eq!(config.frame_samples(), 960);
         config.validate().expect("the default config is valid");
@@ -695,28 +770,9 @@ mod tests {
     }
 
     #[test]
-    fn a_bitrate_that_would_overflow_the_media_payload_is_rejected() {
-        // 1200 bytes per frame is 9600 bits, so the cap is 9600 / frame_ms kbps.
+    fn a_codec2_ceiling_is_rejected() {
         let config = EngineConfig {
-            bitrate_kbps: 480,
-            frame_ms: 20,
-            ..EngineConfig::default()
-        };
-        config.validate().expect("480 kbps fits a 20 ms frame");
-
-        let config = EngineConfig {
-            bitrate_kbps: 510,
-            frame_ms: 20,
-            ..EngineConfig::default()
-        };
-        assert!(
-            matches!(config.validate(), Err(AudioError::Config(_))),
-            "510 kbps at 20 ms can emit packets above the 1200-byte limit"
-        );
-
-        let config = EngineConfig {
-            bitrate_kbps: 241,
-            frame_ms: 40,
+            profile_ceiling: VoiceProfile::Minimal,
             ..EngineConfig::default()
         };
         assert!(matches!(config.validate(), Err(AudioError::Config(_))));
@@ -808,10 +864,12 @@ mod tests {
         for (name, kind) in [
             ("auto", BackendKind::Auto),
             ("null", BackendKind::Null),
+            ("wasapi", BackendKind::Wasapi),
             ("pipewire", BackendKind::PipeWire),
             ("alsa", BackendKind::Alsa),
             ("  AUTO  ", BackendKind::Auto),
             (" Null ", BackendKind::Null),
+            ("WASAPI", BackendKind::Wasapi),
             ("PipeWire", BackendKind::PipeWire),
             (" ALSA ", BackendKind::Alsa),
         ] {
@@ -823,6 +881,7 @@ mod tests {
         for kind in [
             BackendKind::Auto,
             BackendKind::Null,
+            BackendKind::Wasapi,
             BackendKind::PipeWire,
             BackendKind::Alsa,
         ] {
@@ -877,7 +936,16 @@ mod tests {
             );
         }
 
-        let expected_auto = if alsa_compiled() || pipewire_compiled() {
+        if wasapi_compiled() {
+            assert!(backends.contains(&"wasapi"));
+            assert_eq!(resolved_backend(BackendKind::Wasapi), "wasapi");
+            assert!(validate_backend(BackendKind::Wasapi).is_ok());
+        } else {
+            assert!(!backends.contains(&"wasapi"));
+            assert!(validate_backend(BackendKind::Wasapi).is_err());
+        }
+
+        let expected_auto = if alsa_compiled() || pipewire_compiled() || wasapi_compiled() {
             "auto"
         } else {
             "null"

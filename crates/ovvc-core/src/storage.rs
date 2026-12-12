@@ -19,12 +19,14 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::attachment::{Attachment, AttachmentId};
+use crate::emoji::{CustomEmoji, EmojiWrite};
 use crate::error::{CoreError, Result};
 use crate::identity::Identity;
 use crate::model::{
-    AuthorId, ChannelId, ChannelMeta, EventId, GuildId, GuildMeta, MemberInfo, SearchHit,
-    SignedEvent,
+    AdmissionProof, AdmissionRecord, AuthorId, ChannelId, ChannelMeta, EventId, GuildId, GuildMeta,
+    MemberInfo, PrevConflict, RosterAdoption, SearchHit, SignedEvent,
 };
+use crate::roles::{ModerationAction, ModerationState, RoleWrite};
 use crate::timeline::{TimelineEntry, timeline};
 
 /// A guild created together with its default `#general` channel.
@@ -45,8 +47,8 @@ pub struct CreatedGuild {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct SyncCursor {
     pub lamport: u64,
-    /// `None` means "before every event"; otherwise only events strictly after
-    /// this `(lamport, event_id)` pair are returned.
+    /// `None` means "before every event at this Lamport"; otherwise only events
+    /// strictly after this `(lamport, event_id)` pair are returned.
     pub event_id: Option<EventId>,
 }
 
@@ -80,7 +82,13 @@ impl SyncCursor {
     /// True when `(lamport, event_id)` sorts strictly after this cursor.
     pub fn is_before(&self, lamport: u64, event_id: EventId) -> bool {
         match self.event_id {
-            None => true,
+            // A cursor with no event id sits before every event at its own
+            // Lamport. Returning `true` for every event, as this used to do,
+            // let a peer-supplied `{ lamport: N, event_id: None }` rewind a
+            // sync to the beginning of the guild. `start()` is still the
+            // position before the first event, because nothing sorts below
+            // Lamport zero.
+            None => lamport >= self.lamport,
             Some(cursor_id) => {
                 lamport > self.lamport || (lamport == self.lamport && event_id > cursor_id)
             }
@@ -105,6 +113,37 @@ pub struct EventPage {
     pub events: Vec<SignedEvent>,
     /// Whether at least one event exists after the last returned event.
     pub more: bool,
+}
+
+/// One bounded search result, plus whether the walk stopped early.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPage {
+    pub hits: Vec<SearchHit>,
+    /// True when the walk ended with older events still unexamined, either
+    /// because a backend scan bound was reached or because `limit` filled the
+    /// page. The caller may ask for a deeper scan or treat the result as
+    /// partial.
+    pub more: bool,
+}
+
+/// One `DirectMessageOpened` announcement as a backend indexed it.
+///
+/// The store keeps the announcement rather than the client's view of it:
+/// which conversation an identity sees depends on what it is asking for, so
+/// the client filters these rows. [`Storage::indexed_direct_announcements`]
+/// returns `None` when the backend has no index, which tells the caller to
+/// scan the event log instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedDirectAnnouncement {
+    /// The guild whose channel carried the announcement.
+    pub context: GuildId,
+    /// The deterministic direct-message guild the announcement names.
+    pub dm: GuildId,
+    /// The announcement's author.
+    pub author: AuthorId,
+    /// The other member of the pair, as the announcement recorded it.
+    pub peer: AuthorId,
+    pub timestamp: u64,
 }
 
 /// Storage shared between the frontend, the transport, and the client facade.
@@ -198,6 +237,37 @@ pub trait Storage: Send {
         Err(CoreError::InvalidInput(
             "this storage backend does not support channel kinds or categories".to_string(),
         ))
+    }
+
+    /// Open a thread under `parent_message` in one text channel.
+    ///
+    /// The backend must resolve `parent_message` to its channel and refuse a
+    /// missing, non-message, nested or voice/forum parent. Returns the thread
+    /// channel and the signed creation event when the backend records one, so
+    /// the facade can broadcast it to peers that are already online.
+    fn create_thread(
+        &mut self,
+        guild_id: GuildId,
+        name: &str,
+        parent_message: EventId,
+        identity: &Identity,
+    ) -> Result<(ChannelMeta, Option<SignedEvent>)> {
+        let _ = (guild_id, name, parent_message, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support threads".to_string(),
+        ))
+    }
+
+    /// Threads in a guild, optionally narrowed to one parent channel and one
+    /// parent message, in creation order.
+    fn list_threads(
+        &self,
+        guild_id: GuildId,
+        parent_channel: Option<ChannelId>,
+        parent_message: Option<EventId>,
+    ) -> Result<Vec<crate::model::ThreadView>> {
+        let _ = (guild_id, parent_channel, parent_message);
+        Ok(Vec::new())
     }
 
     /// Rename a channel. Returns the signed event when the backend records one.
@@ -420,10 +490,27 @@ pub trait Storage: Send {
     /// order and folds edits, deletes, and reactions with [`timeline`], so a
     /// backend that only implements `events_after` still gets correct search.
     /// A backend with a text index can override it.
+    ///
+    /// The result is [`Self::search_page`] without its truncation flag; a
+    /// caller that needs to know whether a bounded backend stopped early uses
+    /// that method directly.
     fn search(&self, guild_id: GuildId, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        Ok(self.search_page(guild_id, query, limit)?.hits)
+    }
+
+    /// One page of [`Self::search`], plus whether the walk stopped early.
+    ///
+    /// `more` is true when older events were left unexamined, so results may
+    /// be missing. The default implementation walks the whole guild and
+    /// therefore always reports `false`; a bounded backend overrides this
+    /// method.
+    fn search_page(&self, guild_id: GuildId, query: &str, limit: usize) -> Result<SearchPage> {
         let query = query.trim();
         if query.is_empty() || limit == 0 {
-            return Ok(Vec::new());
+            return Ok(SearchPage {
+                hits: Vec::new(),
+                more: false,
+            });
         }
         let needle = query.to_lowercase();
         let mut events = Vec::new();
@@ -455,7 +542,7 @@ pub trait Storage: Send {
                 });
             }
         }
-        Ok(hits)
+        Ok(SearchPage { hits, more: false })
     }
 
     /// Import a signed event received from a peer.
@@ -480,6 +567,29 @@ pub trait Storage: Send {
         limit: usize,
         max_bytes: usize,
     ) -> Result<EventPage>;
+
+    /// Return one channel's events strictly after `cursor`, in
+    /// `(lamport, event_id)` order.
+    ///
+    /// This is the channel-scoped sync range: only events whose envelope names
+    /// `channel_id` are returned, and the cursor is interpreted inside that
+    /// channel. `EventPage::more` is true only when another event of the same
+    /// channel exists after the page. Backends that cannot answer a channel
+    /// range refuse instead of silently filtering the guild stream, so a
+    /// channel sync can never widen into a guild-wide read.
+    fn channel_events_after(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        cursor: SyncCursor,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<EventPage> {
+        let _ = (guild_id, channel_id, cursor, limit, max_bytes);
+        Err(CoreError::Backend(
+            "this storage backend cannot read a channel range".to_string(),
+        ))
+    }
 
     fn history(
         &self,
@@ -538,6 +648,28 @@ pub trait Storage: Send {
         Ok(self.get_blob(id)?.is_some())
     }
 
+    /// Whether `viewer` may fetch `attachment` because it is referenced from a
+    /// place that viewer can see.
+    ///
+    /// Attachments carry no channel on the wire (the bytes are keyed only by
+    /// their content hash), so a backend has to derive the answer from the
+    /// messages that announce the hash. The rule is: true when at least one
+    /// message referencing this hash lives in a channel `viewer` can view, or
+    /// when a guild-level profile references it. False otherwise. Backends
+    /// that cannot scan references refuse rather than guessing, so a peer
+    /// cannot fetch a hidden channel's attachment by naming its hash.
+    fn attachment_visible_to(
+        &self,
+        guild_id: GuildId,
+        viewer: AuthorId,
+        attachment: AttachmentId,
+    ) -> Result<bool> {
+        let _ = (guild_id, viewer, attachment);
+        Err(CoreError::Backend(
+            "this storage backend cannot scope attachments by channel".to_string(),
+        ))
+    }
+
     fn guild_lamport(&self, guild_id: GuildId) -> Result<u64>;
 
     // --- members ---------------------------------------------------------
@@ -554,6 +686,190 @@ pub trait Storage: Send {
     fn has_departed(&self, guild_id: GuildId, author: AuthorId) -> Result<bool> {
         let _ = (guild_id, author);
         Ok(false)
+    }
+
+    /// The effective permission bits `author` holds in `channel`, or the
+    /// guild-level bits when `channel` is `None`.
+    ///
+    /// This is the read side of the shared role gate: the transport asks it
+    /// for `VOICE_CONNECT` and `VOICE_SPEAK` on `Control` and `Media`, which
+    /// have no event to authorize. The answer is evaluated at the head,
+    /// because those requests have no log position.
+    ///
+    /// The founder and an administrator answer `u64::MAX`, so a caller must
+    /// test `bits & BIT != 0` rather than compare against a mask. A backend
+    /// that cannot compute permissions refuses rather than guessing.
+    fn permissions_at(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        channel: Option<ChannelId>,
+    ) -> Result<u64> {
+        let _ = (guild_id, author, channel);
+        Err(CoreError::Backend(
+            "this storage backend cannot compute permissions".to_string(),
+        ))
+    }
+
+    /// Apply one role write as the local identity and return the signed event.
+    ///
+    /// The backend allocates the id for [`RoleWrite::Create`], validates the
+    /// definition structurally and appends the event through its ordinary
+    /// local write path, so the same authorization gate, rank rules,
+    /// `@everyone` restrictions and unknown-bit hygiene apply as for an
+    /// imported event. A refused write returns the gate's error and writes
+    /// nothing. Backends that cannot append role events refuse rather than
+    /// silently dropping the write.
+    fn append_role_write(
+        &mut self,
+        guild_id: GuildId,
+        write: RoleWrite,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        let _ = (guild_id, write, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support role writes".to_string(),
+        ))
+    }
+
+    /// Apply one custom-emoji write as the local identity and return the
+    /// signed event.
+    ///
+    /// The backend validates the name, refuses a live duplicate, and appends
+    /// the event through its ordinary local write path, so the same
+    /// `MANAGE_EXPRESSIONS` authorization gate applies as for an imported
+    /// event. The image must already be in the blob store (the caller uploads
+    /// it first); the blob itself is content-addressed and checked there.
+    fn append_emoji_write(
+        &mut self,
+        guild_id: GuildId,
+        write: EmojiWrite,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        let _ = (guild_id, write, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support emoji writes".to_string(),
+        ))
+    }
+
+    /// Every live custom emoji and sticker in one guild, in name order.
+    ///
+    /// A backend that does not model emoji returns an empty list rather than
+    /// failing, because an empty picker is a valid answer.
+    fn list_emojis(&self, guild_id: GuildId) -> Result<Vec<CustomEmoji>> {
+        let _ = guild_id;
+        Ok(Vec::new())
+    }
+
+    /// One live custom emoji by name, as message rendering will look it up.
+    fn get_emoji(&self, guild_id: GuildId, name: &str) -> Result<Option<CustomEmoji>> {
+        let _ = (guild_id, name);
+        Ok(None)
+    }
+
+    /// Apply one moderation action as the local identity and return the signed
+    /// event.
+    ///
+    /// The backend appends the event through its ordinary local write path, so
+    /// the same authorization gate, rank rules and moderation state checks
+    /// apply as for an imported event. A refused action returns the gate's
+    /// error and writes nothing. Backends that cannot append moderation events
+    /// refuse rather than silently dropping the write.
+    fn append_moderation(
+        &mut self,
+        guild_id: GuildId,
+        action: ModerationAction,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        let _ = (guild_id, action, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support moderation writes".to_string(),
+        ))
+    }
+
+    /// The caller-visible moderation state of `author` in `guild`.
+    ///
+    /// Only actions in force are returned: an expired ban or timeout is
+    /// filtered out, so a frontend can render "banned until X" without also
+    /// re-implementing the expiry rule. Backends that do not model moderation
+    /// return [`ModerationState::default`] rather than pretending the author is
+    /// restricted.
+    fn moderation_state(&self, guild_id: GuildId, author: AuthorId) -> Result<ModerationState> {
+        let _ = (guild_id, author);
+        Ok(ModerationState::default())
+    }
+
+    /// Whether `author` was on the guild's roster at `position`.
+    ///
+    /// `position` names an event in the guild's `(lamport, event_id)` order and
+    /// the answer is the roster strictly *before* it: the event at that
+    /// position has not been applied yet. A position therefore distinguishes
+    /// events that share a Lamport value, which a bare Lamport cannot. An
+    /// event at the author's own `MemberJoined` position reports `false`; the
+    /// next event reports `true`.
+    ///
+    /// Admission uses this instead of the current roster so a sync page that
+    /// splits between a join and a message cannot refuse the message. A
+    /// backend that cannot answer refuses the question rather than guessing.
+    fn author_was_member_at(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+        position: SyncCursor,
+    ) -> Result<bool> {
+        let _ = (guild_id, author, position);
+        Err(CoreError::Backend(
+            "this storage backend cannot answer roster history".to_string(),
+        ))
+    }
+
+    /// The roster marker a guild adopted when it moved to proof-backed
+    /// admission, if one was recorded.
+    ///
+    /// Backends that do not model admission return `None`.
+    fn roster_adoption(&self, guild_id: GuildId) -> Result<Option<RosterAdoption>> {
+        let _ = guild_id;
+        Ok(None)
+    }
+
+    /// Whether this guild enforces roster admission.
+    ///
+    /// True once the founder recorded a `RosterAdopted` marker or the log has
+    /// applied a proof-backed `MemberJoinedV2`. A false answer is a legacy
+    /// guild: it keeps working, but imported content is not authenticated
+    /// against a roster. Backends that do not model admission report `false`
+    /// rather than pretending to enforce.
+    fn roster_established(&self, guild_id: GuildId) -> Result<bool> {
+        let _ = guild_id;
+        Ok(false)
+    }
+
+    /// Adopt the current roster as the admitted set.
+    ///
+    /// Only the guild's founder may record the marker. It is a signed event, so
+    /// peers converge on the same admitted set; appending it twice is
+    /// idempotent and yields `None` the second time. Once the marker exists the
+    /// store enforces roster admission at each event's `(lamport, event_id)`
+    /// position; a guild without it runs the documented legacy mode.
+    fn adopt_roster(
+        &mut self,
+        guild_id: GuildId,
+        identity: &Identity,
+    ) -> Result<Option<SignedEvent>> {
+        let _ = (guild_id, identity);
+        Ok(None)
+    }
+
+    /// The last `prev`-link conflict the store refused to import from `author`.
+    ///
+    /// `None` means no equivocation has been observed for that author.
+    fn author_prev_conflict(
+        &self,
+        guild_id: GuildId,
+        author: AuthorId,
+    ) -> Result<Option<PrevConflict>> {
+        let _ = (guild_id, author);
+        Ok(None)
     }
 
     /// Record `identity`'s display name in a guild.
@@ -584,6 +900,40 @@ pub trait Storage: Send {
         Err(CoreError::InvalidInput(
             "this storage backend does not support event-backed membership".to_string(),
         ))
+    }
+
+    /// Append a signed `MemberJoinedV2` carrying an admission proof.
+    ///
+    /// This is the proof-backed join path. Returns the new event, or `None`
+    /// when the identity is already a member. The backend must check the proof
+    /// binds the guild and the author before signing; the roster admission
+    /// rule is a separate import policy.
+    fn append_member_joined_v2(
+        &mut self,
+        guild_id: GuildId,
+        display_name: &str,
+        admission: AdmissionProof,
+        identity: &Identity,
+    ) -> Result<Option<SignedEvent>> {
+        let _ = (guild_id, display_name, admission, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support admission proofs".to_string(),
+        ))
+    }
+
+    /// The admission a guild log recorded for `invite_id`, if any.
+    ///
+    /// A single-use or replay cache is `(guild_id, invite_id)` keyed, and it
+    /// can be rebuilt from the log, so this is a read over `MemberJoinedV2`
+    /// events rather than a new table. Backends that do not model admissions
+    /// return `None`.
+    fn admission_for_invite(
+        &self,
+        guild_id: GuildId,
+        invite_id: [u8; crate::invite::INVITE_ID_BYTES],
+    ) -> Result<Option<AdmissionRecord>> {
+        let _ = (guild_id, invite_id);
+        Ok(None)
     }
 
     /// Publish `identity`'s profile in a guild.
@@ -635,6 +985,39 @@ pub trait Storage: Send {
         ))
     }
 
+    /// Every stored `DirectMessageOpened` announcement, in context order.
+    ///
+    /// Rows are grouped by guild in [`Self::list_guilds`] order and, within a
+    /// guild, in `(lamport, event_id)` order, so a caller can reproduce the
+    /// log scan's "first announcement wins" rule without walking every event.
+    ///
+    /// `None` means this backend keeps no index; the caller must scan the
+    /// event log instead. The default is `None` so a custom backend that only
+    /// implements the event primitives keeps working unchanged.
+    fn indexed_direct_announcements(&self) -> Result<Option<Vec<IndexedDirectAnnouncement>>> {
+        Ok(None)
+    }
+
+    /// Append one signed friend event to a shared context guild.
+    ///
+    /// `kind` must be [`crate::EventKind::FriendRequested`] or
+    /// [`crate::EventKind::FriendResponded`], and `channel_id` must belong to
+    /// `guild_id`. The event is ordinary, signed and broadcast like any other
+    /// write; the daemon folds it into its relationship view. A backend that
+    /// does not model friends refuses rather than silently dropping the write.
+    fn append_friend_event(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        kind: crate::EventKind,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        let _ = (guild_id, channel_id, kind, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support friend events".to_string(),
+        ))
+    }
+
     /// Append a signed `MemberLeft` for `identity` in a guild.
     ///
     /// Returns the new event, or `None` when the identity is not currently a
@@ -645,6 +1028,18 @@ pub trait Storage: Send {
         guild_id: GuildId,
         identity: &Identity,
     ) -> Result<Option<SignedEvent>>;
+
+    /// Leave if still a member, then delete this device's copy of a guild:
+    /// its event log directory, index shard and metadata row.
+    ///
+    /// Other members keep their copies; this is not a signed delete-for-all.
+    /// Backends that cannot delete refuse rather than claiming success.
+    fn delete_guild(&mut self, guild_id: GuildId, identity: &Identity) -> Result<()> {
+        let _ = (guild_id, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support deleting a commune".to_string(),
+        ))
+    }
 
     // --- convenience lookups --------------------------------------------
     /// Resolve a guild by exact name, hex id, or hex id prefix.

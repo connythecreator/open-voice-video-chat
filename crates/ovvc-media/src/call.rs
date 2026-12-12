@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use ovvc_core::{AuthorId, CallScope, ChannelId, HubPolicy};
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{NegotiatedCodec, ProfileSet, negotiate};
+use crate::codec::{MediaLimits, NegotiatedCodec, ProfileSet, VoiceProfile, negotiate_with_limits};
 use crate::error::{MediaError, Result};
 
 pub use ovvc_core::CallId;
@@ -317,6 +317,25 @@ impl VoiceSnapshot {
     }
 }
 
+/// The media key agreement a call is using.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaKeySchedule {
+    /// The classical X25519 agreement used before schedule version 2.
+    X25519V1,
+    /// The X-Wing hybrid agreement with an explicit confirmation.
+    XWingV2,
+}
+
+impl MediaKeySchedule {
+    /// The schedule's short wire name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::X25519V1 => "x25519",
+            Self::XWingV2 => "x-wing",
+        }
+    }
+}
+
 /// Counters for the local member's audio engine in one call.
 ///
 /// The daemon samples these from its audio service once a second, so a
@@ -369,6 +388,18 @@ pub struct VoiceAudioStats {
     /// counter replayed or authentication failed. Also counts frames that
     /// could not be encrypted for a peer.
     pub e2ee_errors: u64,
+    /// The profile the local microphone encoder currently targets.
+    pub profile: VoiceProfile,
+    /// The profiles this call may choose between.
+    pub allowed_profiles: ProfileSet,
+    /// The lowest profile decoded on any peer stream since the previous
+    /// sample.
+    pub downlink_profile: Option<VoiceProfile>,
+    /// The media key agreement this call uses.
+    pub media_key_schedule: MediaKeySchedule,
+    /// Whether every media peer's key confirmation has verified. In a star, a
+    /// leaf is confirmed against the hub and the hub against each leaf.
+    pub key_confirmed: bool,
 }
 
 // The counters are an exact snapshot apart from `rms`, whose partial equality
@@ -418,6 +449,8 @@ pub struct VoiceCall {
     pub term: u64,
     /// The `Auto` mesh limit this call uses.
     mesh_limit: usize,
+    /// The local media caps this call may not exceed.
+    limits: MediaLimits,
 }
 
 impl VoiceCall {
@@ -427,6 +460,7 @@ impl VoiceCall {
         scope: CallScope,
         hub_policy: HubPolicy,
         mesh_limit: usize,
+        limits: MediaLimits,
     ) -> Self {
         Self {
             channel_id,
@@ -444,6 +478,7 @@ impl VoiceCall {
             backup: None,
             term: 0,
             mesh_limit,
+            limits,
         }
     }
 
@@ -483,9 +518,10 @@ impl VoiceCall {
         let (topology, hub) = derive_topology(&members, self.scope, self.hub, self.mesh_limit);
         self.topology = topology;
         self.hub = hub;
-        self.codec = negotiate(
+        self.codec = negotiate_with_limits(
             self.members.values().map(|member| member.profiles),
             self.members.values().any(|member| member.state.video),
+            self.limits,
         )
         .ok();
         self.updated_at_ms = now_ms;
@@ -517,6 +553,7 @@ pub struct VoicePlane {
     scope: CallScope,
     hub_policy: HubPolicy,
     mesh_limit: usize,
+    limits: MediaLimits,
 }
 
 impl Default for VoicePlane {
@@ -543,11 +580,23 @@ impl VoicePlane {
         hub_policy: HubPolicy,
         mesh_limit: usize,
     ) -> Self {
+        Self::with_policy_limit_and_caps(scope, hub_policy, mesh_limit, MediaLimits::default())
+    }
+
+    /// A plane that also applies local [`MediaLimits`] to every call it
+    /// creates. Existing calls keep the limits they started with.
+    pub fn with_policy_limit_and_caps(
+        scope: CallScope,
+        hub_policy: HubPolicy,
+        mesh_limit: usize,
+        limits: MediaLimits,
+    ) -> Self {
         Self {
             calls: BTreeMap::new(),
             scope,
             hub_policy,
             mesh_limit,
+            limits,
         }
     }
 
@@ -562,6 +611,33 @@ impl VoicePlane {
     /// The `Auto` mesh limit this plane applies to new calls.
     pub fn mesh_limit(&self) -> usize {
         self.mesh_limit
+    }
+
+    /// The media caps this plane applies to new calls.
+    pub fn limits(&self) -> MediaLimits {
+        self.limits
+    }
+
+    /// Replace the call scope, including on live calls.
+    pub fn set_scope(&mut self, scope: CallScope, now_ms: u64) {
+        self.scope = scope;
+        for call in self.calls.values_mut() {
+            call.scope = scope;
+            call.recompute(now_ms);
+        }
+    }
+
+    /// Replace the caps, including on live calls, and renegotiate their codec.
+    ///
+    /// A call that was Standard is held to the new ceiling immediately; a
+    /// member that already had video on keeps the flag but the call no longer
+    /// negotiates a video codec, and a later video start is refused.
+    pub fn set_limits(&mut self, limits: MediaLimits, now_ms: u64) {
+        self.limits = limits;
+        for call in self.calls.values_mut() {
+            call.limits = limits;
+            call.recompute(now_ms);
+        }
     }
 
     /// Set the elected hub on one call. Returns whether its topology changed.
@@ -593,16 +669,32 @@ impl VoicePlane {
                 if state.muted {
                     state.speaking = false;
                 }
+                let limits = self.limits;
+                if state.video && !limits.allow_video {
+                    return Err(MediaError::VideoDisabledByProfile);
+                }
+                if state.screen_share && !limits.allow_screen_share {
+                    return Err(MediaError::ScreenShareDisabledByProfile);
+                }
                 let scope = self.scope;
                 let hub_policy = self.hub_policy;
                 let mesh_limit = self.mesh_limit;
                 let call = self.calls.entry(channel_id).or_insert_with(|| {
-                    VoiceCall::new(channel_id, now_ms, scope, hub_policy, mesh_limit)
+                    VoiceCall::new(channel_id, now_ms, scope, hub_policy, mesh_limit, limits)
                 });
                 match call.members.get_mut(&author) {
                     Some(member) => {
                         member.last_seen_ms = now_ms;
+                        // A join frame carries no speaking flag. A duplicate
+                        // join is how a daemon re-announces itself after a
+                        // restart or a late-join repair, so keep the speaking
+                        // the media plane already knows rather than clearing
+                        // it until the next detector transition. Otherwise a
+                        // peer that was talking keeps its `[spk]` only on the
+                        // side that never re-announced.
+                        let speaking = member.state.speaking && !state.muted;
                         member.state = state;
+                        member.state.speaking = speaking;
                         member.profiles = profiles;
                     }
                     None => {
@@ -646,6 +738,12 @@ impl VoicePlane {
             VoiceAction::Update { mut state } => {
                 if state.muted {
                     state.speaking = false;
+                }
+                if state.video && !self.limits.allow_video {
+                    return Err(MediaError::VideoDisabledByProfile);
+                }
+                if state.screen_share && !self.limits.allow_screen_share {
+                    return Err(MediaError::ScreenShareDisabledByProfile);
                 }
                 let call = self
                     .calls
@@ -831,6 +929,39 @@ mod tests {
         let member = plane.member(channel(), author(1)).expect("member");
         assert_eq!(member.joined_at_ms, 100);
         assert_eq!(member.last_seen_ms, 500);
+    }
+
+    #[test]
+    fn a_duplicate_join_keeps_the_speaking_flag() {
+        let mut plane = VoicePlane::new();
+        plane
+            .apply(
+                channel(),
+                author(1),
+                VoiceAction::Join {
+                    profiles: ProfileSet::ALL,
+                    state: state(false, true),
+                },
+                100,
+            )
+            .expect("join");
+        // A re-announcement is a `VoiceJoin`, which carries no speaking flag.
+        plane
+            .apply(
+                channel(),
+                author(1),
+                VoiceAction::Join {
+                    profiles: ProfileSet::ALL,
+                    state: VoiceMemberState::default(),
+                },
+                500,
+            )
+            .expect("rejoin");
+        let member = plane.member(channel(), author(1)).expect("member");
+        assert!(
+            member.state.speaking,
+            "a duplicate join cleared the speaking flag"
+        );
     }
 
     #[test]
@@ -1216,6 +1347,88 @@ mod tests {
             .codec
             .expect("codec");
         assert_eq!(codec.video.as_deref(), Some("vp8"));
+    }
+
+    #[test]
+    fn low_bandwidth_caps_audio_and_refuses_video_with_a_stable_error() {
+        let mut plane = VoicePlane::with_policy_limit_and_caps(
+            CallScope::Auto,
+            HubPolicy::elected(),
+            MESH_LIMIT,
+            MediaLimits::low_bandwidth(),
+        );
+        // Everyone advertises the best tier; the local cap still forces Low.
+        plane
+            .apply(
+                channel(),
+                author(1),
+                VoiceAction::Join {
+                    profiles: ProfileSet::ALL,
+                    state: VoiceMemberState::default(),
+                },
+                0,
+            )
+            .expect("join");
+        let codec = plane
+            .snapshot(channel())
+            .expect("call")
+            .codec
+            .expect("codec");
+        assert_eq!(codec.profile, crate::codec::VoiceProfile::Low);
+        assert_eq!(codec.bitrate_kbps, 6);
+        assert_eq!(codec.video, None);
+
+        let video_error = plane
+            .apply(
+                channel(),
+                author(1),
+                VoiceAction::Update {
+                    state: VoiceMemberState {
+                        video: true,
+                        ..VoiceMemberState::default()
+                    },
+                },
+                1,
+            )
+            .expect_err("video must be refused");
+        assert!(matches!(video_error, MediaError::VideoDisabledByProfile));
+        assert_eq!(
+            video_error.to_string(),
+            "video is disabled by the low-bandwidth profile"
+        );
+
+        let screen_error = plane
+            .apply(
+                channel(),
+                author(1),
+                VoiceAction::Update {
+                    state: VoiceMemberState {
+                        screen_share: true,
+                        ..VoiceMemberState::default()
+                    },
+                },
+                2,
+            )
+            .expect_err("screen share must be refused");
+        assert!(matches!(
+            screen_error,
+            MediaError::ScreenShareDisabledByProfile
+        ));
+
+        // Push-to-talk is still available at this ceiling.
+        plane
+            .apply(
+                channel(),
+                author(1),
+                VoiceAction::Update {
+                    state: VoiceMemberState {
+                        push_to_talk: true,
+                        ..VoiceMemberState::default()
+                    },
+                },
+                3,
+            )
+            .expect("push-to-talk stays available");
     }
 
     #[test]

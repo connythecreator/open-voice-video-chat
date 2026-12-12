@@ -18,13 +18,15 @@
 pub mod config;
 pub mod error;
 pub mod load;
+pub mod social;
 
 pub use config::{
-    AudioConfig, CONFIG_VERSION, ClientConfig, Config, DEFAULT_PROFILE, DaemonConfig, MediaConfig,
-    NetworkDefaults, PluginsConfig, PolicyDefaults, VideoConfig,
+    AudioConfig, CONFIG_VERSION, ClientConfig, Config, DEFAULT_PROFILE, DaemonConfig,
+    LowBandwidthConfig, MediaConfig, NetworkDefaults, PluginsConfig, PolicyDefaults, VideoConfig,
 };
 pub use error::{ConfigError, Result};
 pub use load::{
     ConfigLayer, ConfigPaths, ConfigSource, LoadedConfig, Overrides, config_dir, init, load,
     program_data_config_path, system_config_path, system_dropin_files,
 };
+pub use social::SocialStore;
