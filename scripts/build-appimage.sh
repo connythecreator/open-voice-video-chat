@@ -23,7 +23,7 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-BIN_DIR="${OVVC_BIN_DIR:-/home/conleth/.cache/ovvc-manual-target/release}"
+BIN_DIR="${OVVC_BIN_DIR:-$ROOT/target/release}"
 OUT_DIR="${OVVC_APPIMAGE_OUT:-$ROOT/dist}"
 TOOL="${OVVC_APPIMAGETOOL:-${XDG_CACHE_HOME:-$HOME/.cache}/ovvc-tools/appimagetool}"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"

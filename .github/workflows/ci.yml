@@ -33,6 +33,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential \
             ca-certificates \
+            clang \
+            libclang-dev \
             pkg-config \
             libx11-dev \
             libxcursor-dev \
@@ -93,7 +95,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: OVVC_NET_ALLOW_LOCAL=1 cargo test --workspace --locked -- --test-threads=1
 
       # The diagnostic probe is not a shipped binary; its bin and tests are
       # behind the probe feature, so the default test run skips them. Keep the
@@ -116,6 +118,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential \
             ca-certificates \
+            clang \
+            libclang-dev \
             pkg-config \
             libx11-dev \
             libxcursor-dev \

@@ -1,0 +1,240 @@
+name: Release
+
+# Build the distributable artifacts only when a GitHub Release is published.
+# Pull requests and pushes are covered by ci.yml and never produce packages.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  linux:
+    name: Linux release binary
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            clang \
+            libclang-dev \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libvulkan-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the release binary
+        run: cargo build --release --locked -p ovvc
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ovvc-linux
+          path: target/release/ovvc
+          if-no-files-found: error
+
+  appimage:
+    name: AppImage
+    needs: linux
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Install AppImage tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            file \
+            squashfs-tools \
+            binutils \
+            patchelf \
+            zsync \
+            libfuse2 \
+            desktop-file-utils
+
+      - name: Download the release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ovvc-linux
+          path: target/release
+
+      - name: Make the binary executable
+        run: chmod +x target/release/ovvc
+
+      - name: Build the AppImage
+        run: OVVC_BIN_DIR="$PWD/target/release" scripts/build-appimage.sh
+
+      - name: Upload the AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+  packages:
+    name: deb, rpm and Arch packages
+    needs: linux
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Install nFPM
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Download the release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ovvc-linux
+          path: target/release
+
+      - name: Make the binary executable
+        run: chmod +x target/release/ovvc
+
+      - name: Build the packages
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          if [[ "$VERSION" == *-* ]]; then
+            BASE="${VERSION%%-*}"
+            PRE="${VERSION#*-}"
+            DEB_VERSION="${BASE}~${PRE}"
+            RPM_VERSION="${BASE}~${PRE}"
+            ARCH_VERSION="${BASE}.${PRE}"
+          else
+            DEB_VERSION="$VERSION"
+            RPM_VERSION="$VERSION"
+            ARCH_VERSION="$VERSION"
+          fi
+          mkdir -p dist
+          NFPM_VERSION="$DEB_VERSION" nfpm package -f packaging/nfpm-linux.yaml -p deb \
+            --target "dist/ovvc_${VERSION}_amd64.deb"
+          NFPM_VERSION="$RPM_VERSION" nfpm package -f packaging/nfpm-linux.yaml -p rpm \
+            --target "dist/ovvc-${VERSION}-1.x86_64.rpm"
+          NFPM_VERSION="$ARCH_VERSION" nfpm package -f packaging/nfpm-linux.yaml -p archlinux \
+            --target "dist/ovvc-${VERSION}-1-x86_64.pkg.tar.zst"
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
+          if-no-files-found: error
+
+  windows:
+    name: Windows MSI
+    runs-on: windows-latest
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the release binary
+        run: cargo build --release --locked -p ovvc
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Install nFPM
+        shell: pwsh
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+          Add-Content -Path $env:GITHUB_PATH -Value "$(go env GOPATH)\bin"
+
+      - name: Build the MSI
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          $env:NFPM_VERSION = $env:TAG.TrimStart('v')
+          New-Item -ItemType Directory -Force dist | Out-Null
+          nfpm package -f packaging/nfpm-msi.yaml -p msi \
+            --target "dist/ovvc-$env:NFPM_VERSION-x64.msi"
+
+      - name: Upload the MSI
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-msi
+          path: dist/*.msi
+          if-no-files-found: error
+
+  release:
+    name: Attach artifacts to the release
+    needs: [appimage, packages, windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Attach the artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          prerelease: ${{ contains(github.event.release.tag_name, '-') }}
