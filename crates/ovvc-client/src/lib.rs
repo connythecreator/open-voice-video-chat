@@ -69,9 +69,10 @@ pub use ovvc_core::{
     MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOJI_BYTES, MAX_MENTIONS,
     MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES,
     MemberInfo, MemberProfile, ModerationAction, ModerationState, NotificationSettings, QuietHours,
-    Reaction, ReplyRef, RoleWrite, SearchHit, SearchPage, SharedStorage, SignedEvent, Storage,
-    SyncCursor, ThreadView, TimelineEntry, direct_guild_id, has_mention_syntax, hash_bytes,
-    human_size, parse_mentions, shared_storage, timeline, toggle_id,
+    Reaction, ReplyRef, RoleWrite, SearchHit, SearchPage, SharedStorage, SignedEvent,
+    SocialSettings, Storage, SyncCursor, ThreadView, TimelineEntry, direct_guild_id,
+    has_mention_syntax, hash_bytes, human_size, parse_mentions, shared_storage, timeline,
+    toggle_id,
 };
 pub use ovvc_core::{Diagnostic, ErrorClass};
 pub use ovvc_media::VoiceAudioStats;
@@ -176,6 +177,23 @@ pub struct Client {
     settings: Mutex<NotificationSettings>,
 }
 
+#[derive(Debug, Clone)]
+struct DirectPolicy {
+    allow_non_friend_dms: bool,
+    friends: HashSet<AuthorId>,
+    blocked: HashSet<AuthorId>,
+}
+
+impl Default for DirectPolicy {
+    fn default() -> Self {
+        Self {
+            allow_non_friend_dms: true,
+            friends: HashSet::new(),
+            blocked: HashSet::new(),
+        }
+    }
+}
+
 struct Runtime {
     identity: Identity,
     storage: SharedStorage,
@@ -188,6 +206,11 @@ struct Runtime {
     /// The opt-in low-bandwidth transport profile for nodes this client
     /// starts. `None` is the default and keeps every byte unchanged.
     low_bandwidth: Mutex<Option<LowBandwidthTransport>>,
+    /// Inbound direct-message consent for the local identity. The daemon owns
+    /// the real copy from `SocialStore` and refreshes this before it forwards
+    /// events; a standalone client starts permissive so a caller that never
+    /// sets it keeps the old behaviour.
+    direct_policy: Mutex<DirectPolicy>,
 }
 
 /// A DM mapping recovered from a `DirectMessageOpened` event in some guild
@@ -205,6 +228,16 @@ struct DirectAnnouncement {
     opener: AuthorId,
     context: GuildId,
     announced_at: u64,
+}
+
+impl Runtime {
+    /// Whether an inbound direct message from `peer` may start a node, appear
+    /// in the list or raise a notification. A blocked peer is never allowed.
+    fn direct_allowed(&self, peer: AuthorId) -> bool {
+        let policy = lock_unpoisoned(&self.direct_policy);
+        !policy.blocked.contains(&peer)
+            && (policy.allow_non_friend_dms || policy.friends.contains(&peer))
+    }
 }
 
 impl Client {
@@ -227,6 +260,7 @@ impl Client {
                 nodes: Mutex::new(HashMap::new()),
                 connect_lock: tokio::sync::Mutex::new(()),
                 low_bandwidth: Mutex::new(None),
+                direct_policy: Mutex::new(DirectPolicy::default()),
             }),
             settings: Mutex::new(NotificationSettings::default()),
         })
@@ -587,6 +621,62 @@ impl Client {
         Ok(self.store().member_profile(guild_id, author)?)
     }
 
+    // --- friends ----------------------------------------------------------
+
+    /// Ask `peer` to become a friend from the shared guild `guild_id`.
+    ///
+    /// The request is a signed `FriendRequested` appended to the guild's
+    /// default channel and broadcast like any other write, so the peer and an
+    /// attached daemon learn about it through the ordinary event stream. Both
+    /// people must already be members of `guild_id`; the relationship itself
+    /// is not scoped to that guild.
+    pub fn send_friend_request(&self, guild_id: GuildId, peer: AuthorId) -> Result<SignedEvent> {
+        self.append_friend_event(guild_id, peer, EventKind::FriendRequested { peer })
+    }
+
+    /// Answer `peer`'s friend request (or remove an existing friendship) from
+    /// the shared guild `guild_id`.
+    pub fn respond_friend_request(
+        &self,
+        guild_id: GuildId,
+        peer: AuthorId,
+        accepted: bool,
+    ) -> Result<SignedEvent> {
+        self.append_friend_event(
+            guild_id,
+            peer,
+            EventKind::FriendResponded { peer, accepted },
+        )
+    }
+
+    fn append_friend_event(
+        &self,
+        guild_id: GuildId,
+        peer: AuthorId,
+        kind: EventKind,
+    ) -> Result<SignedEvent> {
+        let me = self.author_id();
+        if peer == me {
+            return Err(CoreError::InvalidInput(
+                "cannot record a friendship with yourself".to_string(),
+            )
+            .into());
+        }
+        if self
+            .list_members(guild_id)?
+            .iter()
+            .all(|member| member.author != peer)
+        {
+            return Err(CoreError::NotFound(format!("member {peer} in commune {guild_id}")).into());
+        }
+        let channel = self.default_channel(guild_id)?;
+        let event =
+            self.store()
+                .append_friend_event(guild_id, channel.id, kind, &self.runtime.identity)?;
+        self.publish(guild_id, event.clone());
+        Ok(event)
+    }
+
     // --- direct messages --------------------------------------------------
 
     /// The other author of `guild_id` when it is a direct conversation with
@@ -658,6 +748,12 @@ impl Client {
             if direct_guild_id(&me, &peer.author) != guild.id {
                 continue;
             }
+            // The founder opened the conversation. An inbound DM that this
+            // identity has not consented to stays out of the list; turning
+            // consent on brings it back without losing the stored log.
+            if guild.founder != me && !self.direct_allowed(peer.author) {
+                continue;
+            }
             seen.insert(guild.id);
             conversations.push(DirectConversation {
                 guild,
@@ -666,6 +762,9 @@ impl Client {
         }
         for announcement in self.direct_announcements()? {
             if !seen.insert(announcement.dm) {
+                continue;
+            }
+            if announcement.opener != me && !self.direct_allowed(announcement.peer) {
                 continue;
             }
             let guild = match self.get_guild(announcement.dm)? {
@@ -801,6 +900,9 @@ impl Client {
     /// and `history`/`send` can only ever report that it is still syncing.
     pub async fn resume_direct_messages(self: &Arc<Self>) -> Result<()> {
         for announcement in self.direct_announcements()? {
+            if announcement.opener != self.author_id() && !self.direct_allowed(announcement.peer) {
+                continue;
+            }
             if self.is_connected(announcement.dm) {
                 continue;
             }
@@ -1020,6 +1122,31 @@ impl Client {
     pub fn set_guild_muted(&self, guild_id: GuildId, muted: bool) {
         let mut settings = lock_unpoisoned(&self.settings);
         toggle_id(&mut settings.muted_guilds, guild_id, muted);
+    }
+
+    /// Replace the inbound direct-message policy the client applies before it
+    /// starts or joins a DM node. The daemon calls this from the social store
+    /// and graph; a standalone client that never calls it keeps the permissive
+    /// default.
+    pub fn set_direct_policy(
+        &self,
+        allow_non_friend_dms: bool,
+        friends: &[AuthorId],
+        blocked: &[AuthorId],
+    ) {
+        let mut policy = lock_unpoisoned(&self.runtime.direct_policy);
+        policy.allow_non_friend_dms = allow_non_friend_dms;
+        policy.friends = friends.iter().copied().collect();
+        policy.blocked = blocked.iter().copied().collect();
+    }
+
+    /// Whether an inbound direct message from `peer` may start a node, appear
+    /// in the list or raise a notification. A blocked peer is never allowed,
+    /// even when non-friend messages are.
+    pub fn direct_allowed(&self, peer: AuthorId) -> bool {
+        let policy = lock_unpoisoned(&self.runtime.direct_policy);
+        !policy.blocked.contains(&peer)
+            && (policy.allow_non_friend_dms || policy.friends.contains(&peer))
     }
 
     pub fn history(
@@ -2011,9 +2138,15 @@ impl Runtime {
                 // rather than awaited so one guild's node loop never waits on
                 // another node starting, and so the announcement reaches
                 // frontends immediately.
+                let sender = event.body.author;
+                if !self.direct_allowed(sender) {
+                    // The event is stored by the import path. It becomes
+                    // visible when the person enables non-friend DMs and the
+                    // daemon calls `resume_direct_messages`.
+                    return;
+                }
                 let runtime = Arc::clone(self);
                 let dm = *dm;
-                let sender = event.body.author;
                 tokio::spawn(async move {
                     if let Err(error) = runtime.ensure_direct_connected(dm, sender, guild_id).await
                     {
@@ -2045,6 +2178,9 @@ impl Runtime {
     fn maybe_join_direct_guild(&self, guild_id: GuildId, peer: AuthorId) {
         let me = self.identity.author_id();
         if direct_guild_id(&me, &peer) != guild_id {
+            return;
+        }
+        if !self.direct_allowed(peer) {
             return;
         }
         // Resolve a display name before taking the store lock; the lookup
@@ -2252,6 +2388,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_inbound_dm_policy_hides_a_stranger_and_honours_blocks() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let client = Client::open_local(dir.path()).expect("client");
+        let stranger = AuthorId([91; 32]);
+
+        // Permissive until the daemon supplies the real policy.
+        assert!(client.direct_allowed(stranger));
+        client.set_direct_policy(false, &[], &[]);
+        assert!(!client.direct_allowed(stranger));
+        client.set_direct_policy(false, &[stranger], &[]);
+        assert!(client.direct_allowed(stranger));
+        client.set_direct_policy(true, &[stranger], &[stranger]);
+        assert!(
+            !client.direct_allowed(stranger),
+            "a block wins over both consent and friendship"
+        );
+    }
+
     /// The daemon passes the whole call roster; the client is responsible for
     /// turning it into the peers that should receive one frame. No swarm is
     /// needed for this: the live path is covered by the daemon's e2e tests.
@@ -2402,5 +2557,66 @@ mod tests {
             }
             other => panic!("expected the frame to be rejected, got {other:?}"),
         }
+    }
+
+    /// A friend request and its accepted response are ordinary writes: the
+    /// peer's client shares the store, sees the request, answers it, and both
+    /// signed events are visible in the guild log.
+    #[test]
+    fn friend_requests_and_responses_are_shared_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = Client::open_local(dir.path()).unwrap();
+        let bob_identity = Identity::from_seed([241u8; 32]);
+        let guild = alice.create_guild("friends").unwrap();
+
+        {
+            let storage = alice.storage();
+            let mut store = storage.lock().unwrap();
+            store
+                .append_member_joined(guild.id, "bob", &bob_identity)
+                .expect("bob joins")
+                .expect("a new member");
+        }
+        let bob = Client::with_storage(bob_identity, alice.storage()).unwrap();
+
+        let request = alice
+            .send_friend_request(guild.id, bob.author_id())
+            .expect("alice asks bob");
+        assert!(matches!(
+            request.body.kind,
+            EventKind::FriendRequested { peer } if peer == bob.author_id()
+        ));
+
+        // Bob sees the request in the same context log and accepts it.
+        let page = bob.events_since(guild.id, None, 100).unwrap();
+        assert!(
+            page.events.iter().any(|event| matches!(
+                event.body.kind,
+                EventKind::FriendRequested { peer } if peer == bob.author_id()
+            )),
+            "bob must see the request"
+        );
+        let response = bob
+            .respond_friend_request(guild.id, alice.author_id(), true)
+            .expect("bob accepts");
+        assert!(matches!(
+            response.body.kind,
+            EventKind::FriendResponded {
+                peer,
+                accepted: true
+            } if peer == alice.author_id()
+        ));
+
+        // The request must name a member of the context guild.
+        assert!(
+            alice
+                .send_friend_request(guild.id, AuthorId([242u8; 32]))
+                .is_err()
+        );
+        assert!(
+            alice
+                .send_friend_request(guild.id, alice.author_id())
+                .is_err()
+        );
     }
 }

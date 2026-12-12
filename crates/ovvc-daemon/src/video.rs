@@ -9,6 +9,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use ovvc_core::{ChannelId, GuildId};
 use ovvc_ipc::VideoSourceKind;
@@ -16,6 +17,20 @@ use ovvc_video::{
     AutoEncoder, FfmpegSettings, ScreenSettings, ScreenStopper, VideoEncoder, VideoPipeline,
     VideoSource, open_screen_with_stopper,
 };
+
+/// How many encoded units this service will let wait for the daemon pump.
+///
+/// The event channel is deeper than this so control events are never lost, but
+/// video must not fill it: a deep FIFO turns a slow consumer into seconds of
+/// stale pictures (at 15 fps, 64 units is more than four seconds). When this
+/// many are already queued the capture thread idles, which stops feeding the
+/// encoder so its own small input queue drops *capture* frames. Dropping before
+/// the encoder keeps VP9 inter-frame references intact; dropping encoded units
+/// downstream would not.
+const MAX_QUEUED_VIDEO_UNITS: usize = 2;
+
+/// How long to idle while the pump is behind before rechecking.
+const QUEUE_BACKOFF: Duration = Duration::from_millis(2);
 
 /// Everything the capture thread needs.
 #[derive(Debug, Clone)]
@@ -157,6 +172,16 @@ fn run(
         }
         if keyframe.swap(false, Ordering::Relaxed) {
             pipeline.force_keyframe();
+        }
+        // Never let the transport's backlog grow into stale pictures. Idling
+        // here backpressures the encoder's small input queue instead.
+        if events.is_closed() {
+            break;
+        }
+        let queued = events.max_capacity().saturating_sub(events.capacity());
+        if queued >= MAX_QUEUED_VIDEO_UNITS {
+            thread::sleep(QUEUE_BACKOFF);
+            continue;
         }
         match pipeline.next_packet() {
             Ok(Some(packet)) => {

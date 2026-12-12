@@ -523,6 +523,34 @@ pub enum EventKind {
     CustomEmojiDeleted {
         name: String,
     },
+    // --- friends and direct-message privacy (tags 48-49) -----------------
+    //
+    // Appended after the custom-emoji block (46-47), so no shipped tag moves.
+    // A peer that predates these kinds stores them as `Unknown` and forwards
+    // them untouched, which is the same compatibility rule every newer kind
+    // follows. Both events are appended to a shared context guild and carry
+    // the relationship peer in the payload, so the log is the relationship
+    // record and no server-side friend table is needed.
+    /// Asks `peer` to become a friend.
+    ///
+    /// The event author is the requester and the payload names the other
+    /// person. A local fold shows the author's view as outgoing and the peer's
+    /// view as incoming. Accepting or declining is a separate
+    /// [`EventKind::FriendResponded`] so either side's log tells the whole
+    /// story without a mutable server row.
+    FriendRequested {
+        peer: AuthorId,
+    },
+    /// Answers a friend request from `peer`.
+    ///
+    /// `accepted = true` makes both sides friends; `false` clears an existing
+    /// request or friendship (a removal). The event is folded by
+    /// `(lamport, event_id)`, so a replayed log converges, and a local block is
+    /// never overwritten.
+    FriendResponded {
+        peer: AuthorId,
+        accepted: bool,
+    },
 }
 
 /// Evidence that a [`EventKind::MemberJoinedV2`] redeemed a signed invite.
@@ -1187,6 +1215,8 @@ event_kind_table! {
         kind: EmojiKind
     } = 46,
     CustomEmojiDeleted { name: String } = 47,
+    FriendRequested { peer: AuthorId } = 48,
+    FriendResponded { peer: AuthorId, accepted: bool } = 49,
 }
 
 impl EventBody {
@@ -1790,6 +1820,14 @@ mod tests {
                 "CustomEmojiDeleted",
                 EventKind::CustomEmojiDeleted {
                     name: "party".to_string(),
+                },
+            ),
+            ("FriendRequested", EventKind::FriendRequested { peer }),
+            (
+                "FriendResponded",
+                EventKind::FriendResponded {
+                    peer,
+                    accepted: true,
                 },
             ),
         ]

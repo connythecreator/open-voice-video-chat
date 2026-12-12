@@ -63,6 +63,83 @@ pub fn rule(ui: &mut Ui, t: &Palette) {
         .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
 }
 
+/// One selectable option in a settings row (theme presets, animation levels,
+/// text scales, densities, presence).
+///
+/// The visible label is the terminal `[ label ]`; the accessible name is the
+/// caller's `accessible` string ("theme: phosphor") so a screen reader and the
+/// tests can tell otherwise-identical `[ on ]` controls apart. The control has
+/// a fixed minimum height, consistent horizontal padding and never jumps when
+/// the selected label changes width. Selection is the only thing that paints
+/// with `select_bg`/`select_fg`; hover uses `hover`, and the focus ring is
+/// independent of both.
+pub fn option_button(
+    ui: &mut Ui,
+    label: &str,
+    accessible: &str,
+    selected: bool,
+    t: &Palette,
+) -> Response {
+    option_button_sized(ui, label, accessible, selected, 0.0, t)
+}
+
+/// [`option_button`] with a minimum width, used by the settings tab bar so a
+/// tab does not jump when its label length changes.
+pub fn option_button_sized(
+    ui: &mut Ui,
+    label: &str,
+    accessible: &str,
+    selected: bool,
+    min_width: f32,
+    t: &Palette,
+) -> Response {
+    let text = format!("[ {label} ]");
+    let font = FontId::monospace(m::TYPE_SMALL);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.clone(), font, Color32::PLACEHOLDER);
+    let padding = vec2(7.0, 3.0);
+    let size = vec2(
+        (galley.size().x + 2.0 * padding.x).max(min_width),
+        m::INTERACT_H.max(galley.size().y + 2.0 * padding.y),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        node.set_label(accessible);
+        node.set_description(label);
+    });
+    if ui.is_rect_visible(rect) {
+        let hover = ui.ctx().animate_bool_with_time(
+            response.id.with("hover"),
+            response.hovered(),
+            crate::motion::state_time(ui.ctx()),
+        );
+        let (fill, foreground) = if selected {
+            (t.select_bg, t.select_fg)
+        } else if response.is_pointer_button_down_on() {
+            (t.accent_dim, t.bright)
+        } else {
+            (
+                crate::motion::blend(Color32::TRANSPARENT, t.hover, hover),
+                crate::motion::blend(t.muted, t.bright, hover),
+            )
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        painter.galley(rect.min + padding, galley, foreground);
+        // A hovered unselected option gets an underline, never the selected
+        // fill, so bright green keeps meaning "selected".
+        if !selected && (hover > 0.01 || response.has_focus()) {
+            let underline_y = rect.bottom() - 1.0;
+            let color = crate::motion::blend(t.border, t.bright, hover.max(0.4));
+            painter.hline(rect.x_range(), underline_y, Stroke::new(1.0, color));
+        }
+    }
+    focus_ring(ui, &response, t);
+    response
+}
+
 /// A plain `[ label ]` text action.
 ///
 /// The background stays transparent until hover, when it fills with `t.hover`;
@@ -101,57 +178,440 @@ pub fn bracket_button(ui: &mut Ui, label: &str, t: &Palette) -> Response {
     response
 }
 
-/// A terminal icon button: a 24 by 24 bordered cell with an ASCII glyph.
-///
-/// The glyph is a short token (`+`, `x`, `>`, `M`, `c`) rather than a drawn
-/// pictogram, so it keeps the Hack terminal look. The tooltip is the
-/// accessible name.
-pub fn icon_button(ui: &mut Ui, icon: &str, tooltip_text: &str, t: &Palette) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+/// A flat, painted mini icon. The glyphs are drawn with painter primitives
+/// rather than font characters, so they do not depend on font coverage and stay
+/// square and 1px thick at every scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Profile,
+    Appearance,
+    Notifications,
+    Voice,
+    Network,
+    Roles,
+    Plugins,
+    Close,
+    Add,
+    Invite,
+    Diagnostics,
+    Members,
+    Settings,
+    Retry,
+    Copy,
+    Online,
+    Offline,
+    Edit,
+    Delete,
+    React,
+    Leave,
+    Search,
+    Shield,
+    Puzzle,
+    Channel,
+    Category,
+    Join,
+    Reply,
+    Thread,
+    Send,
+    Next,
+    Back,
+    Up,
+    Down,
+    Warning,
+    Save,
+    /// A list of problems, used for the status-bar error control and the
+    /// errors dialog's clear action.
+    Errors,
+}
+
+/// Paint `icon` inside `rect` with 1px square strokes in `color`.
+pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
+    let stroke = Stroke::new(1.0, color);
+    let p = |x: f32, y: f32| rect.min + vec2(x, y);
+    let line = |a: (f32, f32), b: (f32, f32)| {
+        painter.line_segment([p(a.0, a.1), p(b.0, b.1)], stroke);
+    };
+    let rect_at = |a: (f32, f32), b: (f32, f32)| egui::Rect::from_min_max(p(a.0, a.1), p(b.0, b.1));
+    let boxit = |a: (f32, f32), b: (f32, f32)| {
+        painter.rect_stroke(
+            rect_at(a, b),
+            egui::CornerRadius::ZERO,
+            stroke,
+            StrokeKind::Inside,
+        );
+    };
+    let dot = |x: f32, y: f32, r: f32| {
+        painter.circle_stroke(p(x, y), r, stroke);
+    };
+    let fill_dot = |x: f32, y: f32, r: f32| {
+        painter.circle_filled(p(x, y), r, color);
+    };
+    // Arc helpers keep the retry/online marks as square line segments.
+    let arc = |cx: f32, cy: f32, r: f32, start: f32, end: f32| {
+        let steps = 10;
+        let mut previous = None;
+        for step in 0..=steps {
+            let t = start + (end - start) * step as f32 / steps as f32;
+            let point = p(cx + r * t.cos(), cy + r * t.sin());
+            if let Some(previous) = previous {
+                painter.line_segment([previous, point], stroke);
+            }
+            previous = Some(point);
+        }
+    };
+
+    match icon {
+        Icon::Profile => {
+            dot(7.0, 4.5, 2.4);
+            line((2.8, 12.0), (4.4, 8.4));
+            line((4.4, 8.4), (9.6, 8.4));
+            line((9.6, 8.4), (11.2, 12.0));
+        }
+        Icon::Appearance => {
+            dot(7.0, 7.0, 4.2);
+            line((7.0, 1.0), (7.0, 2.4));
+            line((7.0, 11.6), (7.0, 13.0));
+            line((1.0, 7.0), (2.4, 7.0));
+            line((11.6, 7.0), (13.0, 7.0));
+        }
+        Icon::Notifications => {
+            line((4.0, 10.0), (4.0, 5.0));
+            line((4.0, 5.0), (10.0, 5.0));
+            line((10.0, 5.0), (10.0, 10.0));
+            line((3.0, 10.0), (11.0, 10.0));
+            line((7.0, 2.4), (7.0, 4.0));
+            fill_dot(7.0, 12.0, 1.0);
+        }
+        Icon::Voice => {
+            boxit((5.0, 2.0), (9.0, 8.0));
+            line((7.0, 8.0), (7.0, 11.0));
+            line((4.0, 11.0), (10.0, 11.0));
+            line((4.5, 5.0), (4.5, 7.0));
+            line((9.5, 5.0), (9.5, 7.0));
+        }
+        Icon::Network => {
+            dot(2.6, 4.0, 1.8);
+            dot(11.4, 4.0, 1.8);
+            dot(7.0, 11.4, 1.8);
+            line((4.2, 4.6), (9.8, 4.6));
+            line((3.6, 5.4), (6.2, 10.0));
+            line((10.4, 5.4), (7.8, 10.0));
+        }
+        Icon::Roles => {
+            dot(4.0, 7.0, 2.4);
+            line((6.4, 7.0), (12.0, 7.0));
+            line((10.0, 7.0), (10.0, 9.2));
+            line((12.0, 7.0), (12.0, 9.2));
+        }
+        Icon::Plugins | Icon::Puzzle => {
+            boxit((2.0, 2.0), (10.0, 10.0));
+            boxit((10.0, 4.0), (12.0, 8.0));
+        }
+        Icon::Close => {
+            line((3.0, 3.0), (11.0, 11.0));
+            line((11.0, 3.0), (3.0, 11.0));
+        }
+        Icon::Add => {
+            line((7.0, 3.0), (7.0, 11.0));
+            line((3.0, 7.0), (11.0, 7.0));
+        }
+        Icon::Invite => {
+            boxit((2.0, 4.0), (12.0, 11.0));
+            line((2.0, 4.0), (7.0, 7.5));
+            line((12.0, 4.0), (7.0, 7.5));
+        }
+        Icon::Diagnostics | Icon::Warning => {
+            line((7.0, 2.0), (12.0, 12.0));
+            line((12.0, 12.0), (2.0, 12.0));
+            line((2.0, 12.0), (7.0, 2.0));
+            line((7.0, 6.0), (7.0, 9.0));
+            fill_dot(7.0, 10.8, 0.8);
+        }
+        Icon::Members => {
+            dot(5.0, 4.4, 2.0);
+            dot(10.0, 5.2, 1.5);
+            line((2.0, 12.0), (3.4, 8.4));
+            line((3.4, 8.4), (6.6, 8.4));
+            line((6.6, 8.4), (8.0, 12.0));
+            line((8.0, 12.0), (9.0, 9.0));
+            line((9.0, 9.0), (11.0, 9.0));
+            line((11.0, 9.0), (12.0, 12.0));
+        }
+        Icon::Settings => {
+            dot(7.0, 7.0, 3.4);
+            line((7.0, 1.0), (7.0, 3.2));
+            line((7.0, 10.8), (7.0, 13.0));
+            line((1.0, 7.0), (3.2, 7.0));
+            line((10.8, 7.0), (13.0, 7.0));
+        }
+        Icon::Retry => {
+            arc(
+                7.0,
+                7.0,
+                4.4,
+                -0.55 * std::f32::consts::PI,
+                1.05 * std::f32::consts::PI,
+            );
+            line((10.8, 2.4), (11.6, 4.4));
+            line((11.6, 4.4), (9.6, 5.0));
+        }
+        Icon::Copy => {
+            boxit((2.0, 2.0), (8.0, 8.0));
+            boxit((5.0, 5.0), (11.0, 11.0));
+        }
+        Icon::Online => {
+            fill_dot(7.0, 7.0, 2.2);
+            dot(7.0, 7.0, 4.6);
+        }
+        Icon::Offline => {
+            dot(7.0, 7.0, 4.4);
+            line((3.8, 3.8), (10.2, 10.2));
+        }
+        Icon::Edit => {
+            line((3.0, 11.0), (11.0, 3.0));
+            line((3.0, 11.0), (2.0, 12.0));
+            line((11.0, 3.0), (12.0, 2.0));
+        }
+        Icon::Delete => {
+            line((3.0, 4.0), (11.0, 4.0));
+            line((5.0, 4.0), (5.0, 2.0));
+            line((5.0, 2.0), (9.0, 2.0));
+            line((9.0, 2.0), (9.0, 4.0));
+            boxit((4.0, 4.0), (10.0, 12.0));
+            line((6.0, 6.0), (6.0, 10.0));
+            line((8.0, 6.0), (8.0, 10.0));
+        }
+        Icon::React => {
+            dot(7.0, 7.0, 4.6);
+            fill_dot(5.0, 5.6, 0.8);
+            fill_dot(9.0, 5.6, 0.8);
+            line((4.6, 8.6), (7.0, 10.2));
+            line((7.0, 10.2), (9.4, 8.6));
+        }
+        Icon::Leave => {
+            boxit((2.0, 3.0), (8.0, 11.0));
+            line((5.0, 7.0), (12.0, 7.0));
+            line((9.0, 4.5), (11.5, 7.0));
+            line((11.5, 7.0), (9.0, 9.5));
+        }
+        Icon::Search => {
+            dot(6.0, 6.0, 3.4);
+            line((8.4, 8.4), (12.0, 12.0));
+        }
+        Icon::Shield => {
+            line((7.0, 2.0), (12.0, 4.0));
+            line((12.0, 4.0), (11.0, 9.0));
+            line((11.0, 9.0), (7.0, 12.0));
+            line((7.0, 12.0), (3.0, 9.0));
+            line((3.0, 9.0), (2.0, 4.0));
+            line((2.0, 4.0), (7.0, 2.0));
+        }
+        Icon::Channel => {
+            line((5.0, 2.0), (4.0, 12.0));
+            line((9.0, 2.0), (8.0, 12.0));
+            line((2.0, 5.0), (12.0, 5.0));
+            line((2.0, 9.0), (12.0, 9.0));
+        }
+        Icon::Category => {
+            line((2.0, 4.0), (6.0, 4.0));
+            line((6.0, 4.0), (7.0, 5.0));
+            line((7.0, 5.0), (12.0, 5.0));
+            line((12.0, 5.0), (12.0, 11.0));
+            line((12.0, 11.0), (2.0, 11.0));
+            line((2.0, 11.0), (2.0, 4.0));
+        }
+        Icon::Join => {
+            boxit((2.0, 3.0), (8.0, 11.0));
+            line((5.0, 7.0), (12.0, 7.0));
+            line((9.0, 4.5), (11.5, 7.0));
+            line((11.5, 7.0), (9.0, 9.5));
+        }
+        Icon::Reply => {
+            line((3.0, 7.0), (11.0, 7.0));
+            line((6.0, 3.5), (2.5, 7.0));
+            line((2.5, 7.0), (6.0, 10.5));
+        }
+        Icon::Thread => {
+            line((3.0, 4.0), (11.0, 4.0));
+            line((3.0, 7.0), (9.0, 7.0));
+            line((3.0, 10.0), (11.0, 10.0));
+            line((9.0, 7.0), (12.0, 7.0));
+        }
+        Icon::Send => {
+            line((2.0, 7.0), (12.0, 7.0));
+            line((8.0, 3.0), (12.0, 7.0));
+            line((12.0, 7.0), (8.0, 11.0));
+        }
+        Icon::Next => {
+            line((5.0, 3.0), (9.0, 7.0));
+            line((9.0, 7.0), (5.0, 11.0));
+        }
+        Icon::Back => {
+            line((9.0, 3.0), (5.0, 7.0));
+            line((5.0, 7.0), (9.0, 11.0));
+        }
+        Icon::Up => {
+            line((3.0, 9.0), (7.0, 5.0));
+            line((7.0, 5.0), (11.0, 9.0));
+        }
+        Icon::Down => {
+            line((3.0, 5.0), (7.0, 9.0));
+            line((7.0, 9.0), (11.0, 5.0));
+        }
+        Icon::Save => {
+            boxit((2.0, 2.0), (12.0, 12.0));
+            boxit((5.0, 2.0), (9.0, 6.0));
+            boxit((4.0, 8.0), (10.0, 12.0));
+        }
+        Icon::Errors => {
+            // Three short rules with square bullets: a list of conditions,
+            // drawn with the same 1px strokes as the rest of the set.
+            boxit((2.0, 2.6), (3.6, 4.2));
+            line((5.5, 3.4), (12.0, 3.4));
+            boxit((2.0, 6.2), (3.6, 7.8));
+            line((5.5, 7.0), (12.0, 7.0));
+            boxit((2.0, 9.8), (3.6, 11.4));
+            line((5.5, 10.6), (12.0, 10.6));
+        }
+    }
+}
+
+fn icon_label_width(ui: &Ui, label: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            label.to_string(),
+            FontId::monospace(m::TYPE_SMALL),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x
+}
+
+/// A terminal action with a painted mini icon and, when there is room, a text
+/// label. Compact widths keep the icon alone; the accessible name is always the
+/// action, and the tooltip repeats it.
+pub fn icon_button(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    tooltip_text: &str,
+    t: &Palette,
+) -> Response {
+    icon_button_enabled(ui, icon, label, tooltip_text, true, t)
+}
+
+/// [`icon_button`] whose icon and label use `color` instead of the muted
+/// foreground. Used by the status-bar error control to carry the worst open
+/// class's colour without a second widget style.
+pub fn icon_button_colored(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    tooltip_text: &str,
+    color: Color32,
+    t: &Palette,
+) -> Response {
+    icon_button_inner(ui, icon, label, tooltip_text, true, Some(color), t)
+}
+
+/// [`icon_button`] that can be refused before it is sent. A disabled button is
+/// not clickable, carries the reason in its AccessKit description and never
+/// pretends the action is available.
+pub fn icon_button_enabled(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    tooltip_text: &str,
+    enabled: bool,
+    t: &Palette,
+) -> Response {
+    icon_button_inner(ui, icon, label, tooltip_text, enabled, None, t)
+}
+
+fn icon_button_inner(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    tooltip_text: &str,
+    enabled: bool,
+    tint: Option<Color32>,
+    t: &Palette,
+) -> Response {
+    let icon_size = 14.0;
+    let gap = 5.0;
+    let padding = vec2(5.0, 3.0);
+    let label_width = icon_label_width(ui, label);
+    let full_width = padding.x * 2.0 + icon_size + gap + label_width;
+    let compact = ui.available_width() < full_width + 2.0;
+    let size = vec2(
+        if compact {
+            padding.x * 2.0 + icon_size
+        } else {
+            full_width
+        },
+        m::INTERACT_H.max(icon_size + padding.y * 2.0),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::Button);
-        node.set_label(format!("[{icon}]"));
+        node.set_label(label);
         node.set_description(tooltip_text);
+        if !enabled {
+            node.set_disabled();
+        }
     });
     if ui.is_rect_visible(rect) {
         let hover = ui.ctx().animate_bool_with_time(
             response.id.with("hover"),
-            response.hovered(),
+            enabled && response.hovered(),
             crate::motion::state_time(ui.ctx()),
         );
-        let (fill, border, foreground) = if response.is_pointer_button_down_on() {
-            (t.select_bg, t.select_bg, t.select_fg)
+        let fill = if !enabled {
+            Color32::TRANSPARENT
+        } else if response.is_pointer_button_down_on() {
+            t.select_bg
         } else {
-            (
-                crate::motion::blend(t.input, t.hover, hover),
-                crate::motion::blend(t.border, t.accent, hover),
-                t.bright,
-            )
+            crate::motion::blend(Color32::TRANSPARENT, t.hover, hover)
+        };
+        let color = if !enabled {
+            t.muted
+        } else if response.is_pointer_button_down_on() {
+            t.select_fg
+        } else {
+            crate::motion::blend(tint.unwrap_or(t.muted), t.bright, hover)
         };
         let painter = ui.painter();
         painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
-        painter.rect_stroke(
-            rect,
-            egui::CornerRadius::ZERO,
-            Stroke::new(1.0, border),
-            StrokeKind::Inside,
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + padding.x + icon_size / 2.0, rect.center().y),
+            vec2(icon_size, icon_size),
         );
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            format!("[{icon}]"),
-            FontId::monospace(m::TYPE_SMALL),
-            foreground,
-        );
+        paint_icon(painter, icon_rect, icon, color);
+        if !compact {
+            painter.text(
+                egui::pos2(rect.left() + padding.x + icon_size + gap, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::monospace(m::TYPE_SMALL),
+                color,
+            );
+        }
     }
-    focus_ring(ui, &response, t);
+    if enabled {
+        focus_ring(ui, &response, t);
+    }
     tooltip(response, tooltip_text, t)
 }
 
-/// A bracketed action with a leading ASCII icon, for example `[c] copy`.
+/// A terminal icon button: a 24 by 24 bordered cell with an ASCII glyph.
 ///
-/// This is the labelled companion to [`icon_button`], so a control can keep a
-/// word where there is room while still reading as an icon button.
+/// The glyph is a short token (`+`, `x`, `>`, `M`, `c`) rather than a drawn
+/// pictogram, so it keeps the Hack terminal look. The tooltip is the
 pub fn icon_text_button(
     ui: &mut Ui,
     icon: &str,
@@ -465,18 +925,18 @@ mod tests {
     use crate::theme::install_with;
 
     #[test]
-    fn icon_buttons_have_a_24_px_target() {
+    fn icon_buttons_meet_the_interaction_floor() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let palette = crate::theme::palette(&ctx);
         let mut rect = None;
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            rect = Some(icon_button(ui, "+", "add", &palette).rect);
+            rect = Some(icon_button(ui, Icon::Add, "add", "add", &palette).rect);
         });
         output.textures_delta.clear();
-        assert_eq!(
-            rect.expect("the icon button rect").size(),
-            egui::vec2(24.0, 24.0)
+        assert!(
+            rect.expect("the icon button rect").height() >= crate::metrics::INTERACT_H,
+            "the icon button must meet the 24px floor"
         );
     }
 
@@ -510,7 +970,9 @@ mod tests {
             let _ = bracket_button(ui, "send", &t);
         });
         draw(|ui| {
-            let _ = icon_button(ui, "+", "Create a commune", &t);
+            let _ = icon_button(ui, Icon::Add, "create commune", "Create a commune", &t);
+            let _ = icon_button(ui, Icon::Close, "close", "Close this panel", &t);
+            let _ = icon_button_colored(ui, Icon::Errors, "3 open", "Errors", t.red, &t);
             let _ = icon_text_button(ui, "c", "copy", "Copy the invite code", &t);
         });
         for tone in [

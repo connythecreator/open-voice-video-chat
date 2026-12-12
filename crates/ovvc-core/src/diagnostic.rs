@@ -56,6 +56,28 @@ impl ErrorClass {
         matches!(self, ErrorClass::Bug)
     }
 
+    /// What may legitimately cause a condition in this class.
+    ///
+    /// The product target is that every surfaced error is caused by the user
+    /// or by something outside the app (the network, a device or the operating
+    /// system). `Bug` is the only class that names an internal defect, so its
+    /// count is the defect rate, not normal operation.
+    ///
+    /// This is the expected cause, not proof. A bug can surface as an
+    /// `Operational` error: a retry loop, a race, a counter or a state machine
+    /// can look like a network or device condition. An operational code that
+    /// recurs without a matching external event must be triaged as a defect,
+    /// not written off.
+    pub fn expected_cause(self) -> &'static str {
+        match self {
+            ErrorClass::Bug => "internal defect (target zero)",
+            ErrorClass::Operational => "network, device or operating system",
+            ErrorClass::User => "user input",
+            ErrorClass::Security => "protocol or trust boundary",
+            ErrorClass::Policy => "commune policy",
+        }
+    }
+
     /// Classify a core error.
     ///
     /// Not found and invalid input are user conditions; signature, decoding
@@ -92,9 +114,12 @@ impl ErrorClass {
 
 /// Classify an I/O error by the condition it names.
 ///
-/// A peer dropping a connection, a timeout or a non-blocking retry is part of
-/// normal operation. A permission, path or data error is not, and stays a bug
-/// so it is reported with context instead of being retried silently.
+/// A dropped connection, a timeout or a non-blocking retry is normal operation.
+/// A missing path, a permission denial, a full or read-only disk and a busy
+/// device are the environment, not a defect: they are `Operational` and the
+/// caller can retry or explain them. Corrupt bytes are a trust-boundary
+/// rejection, not a bug. Only an unknown I/O condition stays `Bug`, because it
+/// has no expected external cause and needs investigation.
 fn io_class(kind: std::io::ErrorKind) -> ErrorClass {
     use std::io::ErrorKind;
     match kind {
@@ -108,7 +133,32 @@ fn io_class(kind: std::io::ErrorKind) -> ErrorClass {
         | ErrorKind::Interrupted
         | ErrorKind::UnexpectedEof
         | ErrorKind::AddrInUse
-        | ErrorKind::AddrNotAvailable => ErrorClass::Operational,
+        | ErrorKind::AddrNotAvailable
+        | ErrorKind::NotFound
+        | ErrorKind::PermissionDenied
+        | ErrorKind::AlreadyExists
+        | ErrorKind::NotADirectory
+        | ErrorKind::IsADirectory
+        | ErrorKind::DirectoryNotEmpty
+        | ErrorKind::FileTooLarge
+        | ErrorKind::ResourceBusy
+        | ErrorKind::ExecutableFileBusy
+        | ErrorKind::Deadlock
+        | ErrorKind::CrossesDevices
+        | ErrorKind::TooManyLinks
+        | ErrorKind::ArgumentListTooLong
+        | ErrorKind::Unsupported
+        | ErrorKind::OutOfMemory
+        | ErrorKind::ReadOnlyFilesystem
+        | ErrorKind::StorageFull
+        | ErrorKind::QuotaExceeded
+        | ErrorKind::InvalidFilename
+        | ErrorKind::InvalidInput => ErrorClass::Operational,
+        // Bytes that do not decode are refused at the trust boundary. They are
+        // external corruption or tampering, not an internal defect.
+        ErrorKind::InvalidData => ErrorClass::Security,
+        // A catch-all condition has no expected external cause yet; surface it
+        // so it can be triaged instead of hidden as routine operation.
         _ => ErrorClass::Bug,
     }
 }
@@ -271,8 +321,22 @@ mod tests {
             (std::io::ErrorKind::TimedOut, ErrorClass::Operational),
             (std::io::ErrorKind::ConnectionReset, ErrorClass::Operational),
             (std::io::ErrorKind::UnexpectedEof, ErrorClass::Operational),
-            (std::io::ErrorKind::PermissionDenied, ErrorClass::Bug),
-            (std::io::ErrorKind::InvalidData, ErrorClass::Bug),
+            // The environment is not a defect.
+            (std::io::ErrorKind::NotFound, ErrorClass::Operational),
+            (
+                std::io::ErrorKind::PermissionDenied,
+                ErrorClass::Operational,
+            ),
+            (std::io::ErrorKind::StorageFull, ErrorClass::Operational),
+            (
+                std::io::ErrorKind::ReadOnlyFilesystem,
+                ErrorClass::Operational,
+            ),
+            (std::io::ErrorKind::FileTooLarge, ErrorClass::Operational),
+            (std::io::ErrorKind::ResourceBusy, ErrorClass::Operational),
+            // Corrupt bytes are refused at the trust boundary.
+            (std::io::ErrorKind::InvalidData, ErrorClass::Security),
+            // An unknown condition has no expected external cause.
             (std::io::ErrorKind::Other, ErrorClass::Bug),
         ] {
             let io: CoreError = std::io::Error::new(kind, "io").into();
@@ -282,6 +346,24 @@ mod tests {
                 "io kind {kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn every_class_names_its_expected_cause() {
+        assert_eq!(
+            ErrorClass::Bug.expected_cause(),
+            "internal defect (target zero)"
+        );
+        assert_eq!(
+            ErrorClass::Operational.expected_cause(),
+            "network, device or operating system"
+        );
+        assert_eq!(ErrorClass::User.expected_cause(), "user input");
+        assert_eq!(
+            ErrorClass::Security.expected_cause(),
+            "protocol or trust boundary"
+        );
+        assert_eq!(ErrorClass::Policy.expected_cause(), "commune policy");
     }
 
     #[test]

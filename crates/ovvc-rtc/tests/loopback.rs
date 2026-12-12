@@ -33,6 +33,27 @@ fn manager(
     RtcManager::new(author, call_id, config, keys, tx).expect("manager")
 }
 
+/// Install both encapsulation keys but stop before the confirmation handshake.
+///
+/// This is the state right after a join or restart: a key exists for the peer
+/// but `MediaKeyring::is_confirmed` is still false, so media must wait.
+fn install_unconfirmed_keys(
+    a_keys: &Arc<RwLock<MediaKeyring>>,
+    b_keys: &Arc<RwLock<MediaKeyring>>,
+    a_id: AuthorId,
+    b_id: AuthorId,
+) {
+    let mut a = a_keys.write().expect("a keyring");
+    let mut b = b_keys.write().expect("b keyring");
+    let a_key = a.encapsulation_key().to_vec();
+    let b_key = b.encapsulation_key().to_vec();
+    let epoch = a.epoch();
+    a.install_peer_key(b_id, epoch, &b_key)
+        .expect("install b in a");
+    b.install_peer_key(a_id, epoch, &a_key)
+        .expect("install a in b");
+}
+
 fn install_matching_keys(
     a_keys: &Arc<RwLock<MediaKeyring>>,
     b_keys: &Arc<RwLock<MediaKeyring>>,
@@ -701,6 +722,71 @@ async fn send_audio_to_only_targets_the_listed_peers() {
     assert_eq!(c_media, 0, "the unlisted peer must receive nothing");
 }
 
+/// A peer with an installed but unconfirmed key is not a failure.
+///
+/// The post-restart window has this state for a moment: the keyrings have
+/// exchanged encapsulation keys but the confirmation tag is still in flight.
+/// The send path must drop those frames silently, not report a media-key
+/// error, and must resume once the confirmation verifies.
+#[tokio::test]
+async fn sending_to_an_unconfirmed_peer_is_a_silent_skip() {
+    let a_id = author(1);
+    let b_id = author(2);
+    let call_id = CallId::for_channel(ChannelId([23; 16]));
+    let (a_tx, mut a_rx) = mpsc::channel(64);
+    let (b_tx, mut b_rx) = mpsc::channel(64);
+    let mut a = manager(a_id, call_id, test_config(), a_tx);
+    let mut b = manager(b_id, call_id, test_config(), b_tx);
+    install_unconfirmed_keys(&a.keyring(), &b.keyring(), a_id, b_id);
+
+    a.ensure_peer(b_id).await.expect("a to b");
+    b.ensure_peer(a_id).await.expect("b to a");
+    connect_managers(&mut a, &mut b, a_id, b_id, &mut a_rx, &mut b_rx).await;
+
+    let packet = MediaPacket::new(
+        MediaKind::Audio,
+        call_id,
+        a_id,
+        1,
+        1_000,
+        b"before confirmation".to_vec(),
+    )
+    .expect("packet");
+    a.send_audio_to(&packet, &[b_id])
+        .await
+        .expect("an unconfirmed peer is skipped, not failed");
+
+    // No send-side error may be emitted, and nothing may reach the peer.
+    while let Ok(event) = a_rx.try_recv() {
+        if let RtcEvent::Error(message) = event {
+            panic!("an unconfirmed key was reported as an error: {message}");
+        }
+    }
+    assert!(
+        wait_for_media(&mut b_rx).await.is_none(),
+        "media must not be sent before the handshake confirms"
+    );
+
+    // Complete the confirmation; the next frame crosses.
+    install_matching_keys(&a.keyring(), &b.keyring(), a_id, b_id);
+    let next = MediaPacket::new(
+        MediaKind::Audio,
+        call_id,
+        a_id,
+        2,
+        1_100,
+        b"after confirmation".to_vec(),
+    )
+    .expect("packet");
+    a.send_audio_to(&next, &[b_id])
+        .await
+        .expect("a confirmed send");
+    assert_eq!(
+        wait_for_media(&mut b_rx).await.as_deref(),
+        Some(&b"after confirmation"[..])
+    );
+}
+
 #[tokio::test]
 async fn stats_reports_connected_peers_and_bytes() {
     let low = author(1);
@@ -1129,4 +1215,110 @@ async fn media_crosses_the_two_peer_path_only_after_the_key_is_confirmed() {
         }
     }
     assert_eq!(media.expect("media event").payload, b"after confirm");
+}
+
+/// How long the real str0m peer path adds to a 15 fps video stream.
+///
+/// This is the transport half of the screen-share latency: seal, write, send,
+/// receive and open, with no encoder and no artificial congestion. If the peer
+/// transport were adding seconds, this would show it. Ignored because it runs
+/// in real time:
+///
+/// ```text
+/// cargo test -p ovvc-rtc --test loopback rtc_video_round_trip_latency -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "measurement harness; paces frames in real time"]
+async fn rtc_video_round_trip_latency() {
+    let low = author(1);
+    let high = author(2);
+    let call_id = CallId::for_channel(ChannelId([31; 16]));
+    let (low_tx, mut low_rx) = mpsc::channel(1024);
+    let (high_tx, mut high_rx) = mpsc::channel(1024);
+    let mut low_manager = manager(low, call_id, test_config(), low_tx);
+    let mut high_manager = manager(high, call_id, test_config(), high_tx);
+    install_matching_keys(&low_manager.keyring(), &high_manager.keyring(), low, high);
+
+    low_manager.ensure_peer(high).await.expect("low ensure");
+    high_manager.ensure_peer(low).await.expect("high ensure");
+    connect_managers(
+        &mut low_manager,
+        &mut high_manager,
+        low,
+        high,
+        &mut low_rx,
+        &mut high_rx,
+    )
+    .await;
+
+    // Record each frame's send instant, then let a receiver task stamp it the
+    // moment it arrives, so the interval between sends is not counted.
+    let sent: Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let latencies: Arc<std::sync::Mutex<Vec<Duration>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recv_sent = Arc::clone(&sent);
+    let recv_latencies = Arc::clone(&latencies);
+    let receiver = tokio::spawn(async move {
+        while let Some(event) = high_rx.recv().await {
+            if let RtcEvent::Video { meta, .. } = event {
+                let started = recv_sent
+                    .lock()
+                    .expect("sent map")
+                    .remove(&meta.timestamp_ms);
+                if let Some(started) = started {
+                    recv_latencies
+                        .lock()
+                        .expect("latencies")
+                        .push(started.elapsed());
+                }
+            }
+        }
+    });
+
+    // A 50 KiB access unit is a typical 1080p VP9 inter-frame at crf 35.
+    let payload = vec![0x41u8; 50 * 1024];
+    let interval = Duration::from_millis(66);
+    for i in 0..45u64 {
+        let meta = ovvc_rtc::video_e2ee::VideoFrameMeta {
+            author: low,
+            source: ovvc_rtc::video_e2ee::VideoSource::Screen,
+            timestamp_ms: i * 66,
+            width: 1920,
+            height: 1080,
+            keyframe: i == 0,
+        };
+        sent.lock()
+            .expect("sent map")
+            .insert(meta.timestamp_ms, std::time::Instant::now());
+        low_manager
+            .send_video_to(&meta, &payload, i * 6_000, &[high])
+            .await
+            .expect("send video");
+        tokio::time::sleep(interval).await;
+    }
+    // Let the last frames arrive.
+    let deadline = std::time::Instant::now() + Duration::from_millis(2_000);
+    while !sent.lock().expect("sent map").is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    receiver.abort();
+
+    let mut latencies = std::mem::take(&mut *latencies.lock().expect("latencies"));
+    assert!(
+        !latencies.is_empty(),
+        "the peer path delivered no video frames"
+    );
+    latencies.sort();
+    let at = |q: f64| {
+        let index = ((latencies.len() - 1) as f64 * q).round() as usize;
+        latencies[index].as_secs_f64() * 1_000.0
+    };
+    println!(
+        "rtc video round trip over loopback: n={} p50={:.1}ms p95={:.1}ms max={:.1}ms",
+        latencies.len(),
+        at(0.50),
+        at(0.95),
+        latencies[latencies.len() - 1].as_secs_f64() * 1_000.0
+    );
 }

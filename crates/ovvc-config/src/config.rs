@@ -484,6 +484,18 @@ pub struct VideoConfig {
     pub codecs: Vec<String>,
     pub hardware_accel: bool,
     pub screen_share_codec: String,
+    /// V4L2 camera index used for camera capture.
+    pub camera_index: u32,
+    /// Screen capture output width in pixels; must be even and non-zero.
+    pub screen_width: u32,
+    /// Screen capture output height in pixels; must be even and non-zero.
+    pub screen_height: u32,
+    /// Screen capture frame rate; must be non-zero.
+    pub screen_fps: u32,
+    /// Draw the mouse pointer into the screen stream.
+    pub screen_cursor: bool,
+    /// Encoder constant quality (CRF), from 20 (best) to 45 (smallest).
+    pub screen_quality: u8,
 }
 
 impl Default for VideoConfig {
@@ -498,6 +510,12 @@ impl Default for VideoConfig {
             ],
             hardware_accel: true,
             screen_share_codec: "h264".to_string(),
+            camera_index: 0,
+            screen_width: 1920,
+            screen_height: 1080,
+            screen_fps: 15,
+            screen_cursor: true,
+            screen_quality: 35,
         }
     }
 }
@@ -533,6 +551,29 @@ impl VideoConfig {
             return Err(ConfigError::Invalid(format!(
                 "video.screen_share_codec: {:?} must be 1 to 24 lowercase ascii, digit or '-' bytes",
                 self.screen_share_codec
+            )));
+        }
+        for (field, value) in [("width", self.screen_width), ("height", self.screen_height)] {
+            if value == 0 {
+                return Err(ConfigError::Invalid(format!(
+                    "video.screen_{field}: must be non-zero"
+                )));
+            }
+            if !value.is_multiple_of(2) {
+                return Err(ConfigError::Invalid(format!(
+                    "video.screen_{field}: must be even, got {value}"
+                )));
+            }
+        }
+        if self.screen_fps == 0 {
+            return Err(ConfigError::Invalid(
+                "video.screen_fps: must be non-zero".to_string(),
+            ));
+        }
+        if !(20..=45).contains(&self.screen_quality) {
+            return Err(ConfigError::Invalid(format!(
+                "video.screen_quality: must be between 20 and 45, got {}",
+                self.screen_quality
             )));
         }
         Ok(())
@@ -1123,6 +1164,59 @@ mod tests {
 
         config.video.codecs = vec!["vp9".to_string()];
         config.video.screen_share_codec = "h264".to_string();
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn video_capture_defaults_match_the_shipped_behavior() {
+        let video = VideoConfig::default();
+        assert_eq!(video.camera_index, 0);
+        assert_eq!(video.screen_width, 1920);
+        assert_eq!(video.screen_height, 1080);
+        assert_eq!(video.screen_fps, 15);
+        assert!(video.screen_cursor);
+        assert_eq!(video.screen_quality, 35);
+    }
+
+    #[test]
+    fn an_older_video_section_gets_the_capture_defaults() {
+        let video: VideoConfig = toml::from_str(
+            r#"
+            engine = "webrtc"
+            codecs = ["vp9"]
+            hardware_accel = true
+            screen_share_codec = "h264"
+            "#,
+        )
+        .expect("an older video section still parses");
+        assert_eq!(video.camera_index, 0);
+        assert_eq!(video.screen_width, 1920);
+        assert_eq!(video.screen_height, 1080);
+        assert_eq!(video.screen_fps, 15);
+        assert!(video.screen_cursor);
+        assert_eq!(video.screen_quality, 35);
+    }
+
+    #[test]
+    fn video_capture_values_are_validated() {
+        let mut config = Config::default();
+        config.video.screen_width = 1281;
+        assert!(config.validate().is_err(), "an odd width was accepted");
+        config.video.screen_width = 1280;
+        config.video.screen_height = 721;
+        assert!(config.validate().is_err(), "an odd height was accepted");
+        config.video.screen_height = 720;
+        config.video.screen_width = 0;
+        assert!(config.validate().is_err(), "a zero width was accepted");
+        config.video.screen_width = 1280;
+        config.video.screen_fps = 0;
+        assert!(config.validate().is_err(), "a zero frame rate was accepted");
+        config.video.screen_fps = 30;
+        config.video.screen_quality = 19;
+        assert!(config.validate().is_err(), "a low CRF was accepted");
+        config.video.screen_quality = 46;
+        assert!(config.validate().is_err(), "a high CRF was accepted");
+        config.video.screen_quality = 45;
         assert!(config.validate().is_ok());
     }
 

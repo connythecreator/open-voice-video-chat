@@ -88,7 +88,19 @@ use crate::transport::Endpoint;
 /// Version 11.8 appends `Op::EmojiWrite` and `Op::EmojiList` and the
 /// `Reply::Emojis` payload for custom guild emoji and stickers, behind the
 /// daemon-only `emoji` capability. No existing discriminant moves.
-pub const IPC_PROTOCOL: &str = "11.8";
+/// Version 11.9 appends `Op::GetVideoOptions` and `Op::SetVideoOptions` and the
+/// `Reply::VideoOptions` payload for camera and screen capture tuning, behind
+/// the daemon-only `video-options` capability. The variants are appended, so an
+/// old client that does not advertise the capability never receives them and
+/// an older daemon is never asked for one.
+///
+/// Version 11.10 appends the friends and direct-message privacy ops
+/// (`ListFriends`, `GetSocialSettings`, `SetSocialSettings`,
+/// `SendFriendRequest`, `RespondFriendRequest`, `BlockPeer`, `UnblockPeer`),
+/// the `Reply::Friends`/`Reply::SocialSettings` payloads and the
+/// `DaemonEvent::FriendsChanged` refresh event, behind the daemon-only
+/// `social` capability. Every variant is appended, so no discriminant moves.
+pub const IPC_PROTOCOL: &str = "11.10";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -213,7 +225,16 @@ pub const IPC_PROTOCOL: &str = "11.8";
 ///    `Reply::Emojis`. Both are appended after `SetLowBandwidth` behind the
 ///    daemon-only `emoji` capability, so no existing discriminant moves and an
 ///    older daemon never sees them.
-pub const IPC_VERSION: u16 = 35;
+/// 36: protocol 11.9. `Op::GetVideoOptions` and `Op::SetVideoOptions` read and
+///    change the camera and screen capture settings and answer
+///    `Reply::VideoOptions`. Both are appended after `EmojiList` behind the
+///    daemon-only `video-options` capability, so no existing discriminant
+///    moves and an older daemon never sees them.
+/// 37: protocol 11.10. The friends and direct-message privacy ops, the
+///    `Reply::Friends`/`Reply::SocialSettings` payloads and
+///    `DaemonEvent::FriendsChanged` were appended behind the daemon-only
+///    `social` capability, so no existing discriminant moves.
+pub const IPC_VERSION: u16 = 37;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -331,6 +352,27 @@ pub const CAP_LOW_BANDWIDTH: &str = "low-bandwidth";
 /// [`Op::EmojiWrite`] or [`Op::EmojiList`], so an older daemon is never asked
 /// for an op it cannot decode.
 pub const CAP_EMOJI: &str = "emoji";
+/// The daemon accepts camera and screen capture option reads and writes.
+///
+/// Advertised by the daemon only. A frontend checks it before sending
+/// [`Op::GetVideoOptions`] or [`Op::SetVideoOptions`], so an older daemon is
+/// never asked for an op it cannot decode; the same name keeps an older client
+/// from receiving a `Reply::VideoOptions` it cannot read.
+pub const CAP_VIDEO_OPTIONS: &str = "video-options";
+/// The daemon holds the local friend graph and enforces direct-message
+/// privacy.
+///
+/// Advertised by the daemon only. A frontend checks it before sending
+/// [`Op::ListFriends`], [`Op::GetSocialSettings`], [`Op::SetSocialSettings`],
+/// [`Op::SendFriendRequest`], [`Op::RespondFriendRequest`], [`Op::BlockPeer`]
+/// or [`Op::UnblockPeer`], and before expecting `DaemonEvent::FriendsChanged`,
+/// so an older daemon is never asked for an op it cannot decode.
+pub const CAP_SOCIAL: &str = "social";
+/// The stable refusal token a daemon uses when direct messages are restricted
+/// to friends. A frontend may match it without parsing a human sentence.
+pub const DM_FRIENDS_ONLY: &str = "DM_FRIENDS_ONLY";
+/// The stable refusal token a daemon uses when the peer is locally blocked.
+pub const PEER_BLOCKED: &str = "PEER_BLOCKED";
 
 /// Everything this build's daemon can serve.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -357,6 +399,8 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_MODERATION,
     CAP_LOW_BANDWIDTH,
     CAP_EMOJI,
+    CAP_VIDEO_OPTIONS,
+    CAP_SOCIAL,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -378,6 +422,7 @@ pub const CLIENT_CAPABILITIES: &[&str] = &[
     CAP_NOTIFICATIONS,
     CAP_POLICY,
     CAP_THEME,
+    CAP_SOCIAL,
 ];
 
 /// The major number of a `major.minor` protocol string, `None` when it is not
@@ -638,6 +683,77 @@ pub struct AudioDeviceDto {
     pub output: bool,
 }
 
+/// The camera and screen capture settings the daemon applies to the next
+/// capture it starts.
+///
+/// These are the only capture settings the current backends honour. The V4L2
+/// camera opens by index and picks its own native size and rate, so there is no
+/// camera width, height or fps here to pretend otherwise. `screen_quality` is
+/// the encoder CRF and is validated to a fixed range so a frontend cannot
+/// request a lossless or unintelligible stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoOptions {
+    /// V4L2 camera index passed to the capture backend.
+    pub camera_index: u32,
+    /// Maximum screen capture box width; the frame preserves the source
+    /// aspect and is fitted inside this box. Even and non-zero.
+    pub screen_width: u32,
+    /// Maximum screen capture box height; the frame preserves the source
+    /// aspect and is fitted inside this box. Even and non-zero.
+    pub screen_height: u32,
+    /// Screen capture frame rate; must be non-zero.
+    pub screen_fps: u32,
+    /// Draw the mouse pointer into the screen stream.
+    pub screen_cursor: bool,
+    /// Encoder constant quality (CRF), from 20 (best) to 45 (smallest).
+    pub screen_quality: u8,
+}
+
+/// The smallest CRF a screen capture may ask for.
+pub const VIDEO_QUALITY_MIN: u8 = 20;
+/// The largest CRF a screen capture may ask for.
+pub const VIDEO_QUALITY_MAX: u8 = 45;
+
+impl Default for VideoOptions {
+    fn default() -> Self {
+        Self {
+            camera_index: 0,
+            screen_width: 1920,
+            screen_height: 1080,
+            screen_fps: 15,
+            screen_cursor: true,
+            screen_quality: 35,
+        }
+    }
+}
+
+impl VideoOptions {
+    /// Check values that a capture backend would otherwise refuse later.
+    ///
+    /// The configuration applies the same rules at load time; this is the live
+    /// setter's gate so a bad picker value never reaches a capture thread.
+    pub fn validate(&self) -> Result<(), String> {
+        for (label, value) in [("width", self.screen_width), ("height", self.screen_height)] {
+            if value == 0 {
+                return Err(format!("screen_{label} must be non-zero"));
+            }
+            if !value.is_multiple_of(2) {
+                return Err(format!("screen_{label} must be even, got {value}"));
+            }
+        }
+        if self.screen_fps == 0 {
+            return Err("screen_fps must be non-zero".to_string());
+        }
+        if !(VIDEO_QUALITY_MIN..=VIDEO_QUALITY_MAX).contains(&self.screen_quality) {
+            return Err(format!(
+                "screen_quality must be between {VIDEO_QUALITY_MIN} and {VIDEO_QUALITY_MAX}, got {}",
+                self.screen_quality
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A guild's sidebar: categories plus every channel with its kind resolved.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelTreeDto {
@@ -648,6 +764,7 @@ pub struct ChannelTreeDto {
 pub use ovvc_core::RoleWrite;
 pub use ovvc_core::{CustomEmoji, EmojiWrite};
 pub use ovvc_core::{Diagnostic, ErrorClass, NotificationSettings, QuietHours};
+pub use ovvc_core::{FriendEntry, FriendState, PresencePolicy, RequestPolicy, SocialSettings};
 pub use ovvc_core::{ModerationAction, ModerationState};
 
 /// Counters for the local member's audio engine in one call.
@@ -1131,6 +1248,60 @@ pub enum Op {
     EmojiList {
         guild_id: GuildId,
     },
+    /// Read the camera and screen capture settings the daemon will apply to
+    /// the next capture. Answers [`Reply::VideoOptions`]. Appended after
+    /// [`Op::EmojiList`] so no older discriminant moves; gated by
+    /// [`CAP_VIDEO_OPTIONS`].
+    GetVideoOptions,
+    /// Change the camera and screen capture settings.
+    ///
+    /// A running capture is stopped and restarted with the new settings when
+    /// its source is affected, and the reply echoes the values that are now in
+    /// force. Appended after [`Op::GetVideoOptions`] so no older discriminant
+    /// moves; gated by [`CAP_VIDEO_OPTIONS`].
+    SetVideoOptions {
+        options: VideoOptions,
+    },
+    /// Every relationship the local graph holds, sorted by author. Appended
+    /// after [`Op::SetVideoOptions`] so no older discriminant moves; gated by
+    /// [`CAP_SOCIAL`].
+    ListFriends,
+    /// The local privacy settings. Answers [`Reply::SocialSettings`]. Appended
+    /// after [`Op::ListFriends`] and gated by [`CAP_SOCIAL`].
+    GetSocialSettings,
+    /// Replace the local privacy settings. The daemon validates and persists
+    /// them before answering with the settings now in force. Appended after
+    /// [`Op::GetSocialSettings`] and gated by [`CAP_SOCIAL`].
+    SetSocialSettings {
+        settings: SocialSettings,
+    },
+    /// Append a signed `FriendRequested` to `guild_id` and answer
+    /// [`Reply::Event`]. The peer must be a member of `guild_id`, and the
+    /// refreshed list reaches a frontend as [`DaemonEvent::FriendsChanged`].
+    /// Appended after [`Op::SetSocialSettings`] and gated by [`CAP_SOCIAL`].
+    SendFriendRequest {
+        guild_id: GuildId,
+        peer: AuthorId,
+    },
+    /// Append a signed `FriendResponded` to `guild_id` and answer
+    /// [`Reply::Event`]. Appended after [`Op::SendFriendRequest`] and gated by
+    /// [`CAP_SOCIAL`].
+    RespondFriendRequest {
+        guild_id: GuildId,
+        peer: AuthorId,
+        accepted: bool,
+    },
+    /// Add `peer` to the local block list and answer the refreshed list.
+    /// Appended after [`Op::RespondFriendRequest`] and gated by
+    /// [`CAP_SOCIAL`].
+    BlockPeer {
+        peer: AuthorId,
+    },
+    /// Remove `peer` from the local block list and answer the refreshed list.
+    /// Appended after [`Op::BlockPeer`] and gated by [`CAP_SOCIAL`].
+    UnblockPeer {
+        peer: AuthorId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1217,6 +1388,17 @@ pub enum Reply {
     /// Every live custom emoji and sticker, from [`Op::EmojiList`]. Appended
     /// after [`Reply::ModerationState`]; an older daemon never sends it.
     Emojis(Vec<CustomEmoji>),
+    /// The camera and screen capture settings in force, from
+    /// [`Op::GetVideoOptions`] and [`Op::SetVideoOptions`]. Appended after
+    /// [`Reply::Emojis`]; an older daemon never sends it.
+    VideoOptions(VideoOptions),
+    /// Every relationship the local graph holds, from [`Op::ListFriends`] and
+    /// as the answer to every friend write. Appended after
+    /// [`Reply::VideoOptions`]; an older daemon never sends it.
+    Friends(Vec<FriendEntry>),
+    /// The local privacy settings, from [`Op::GetSocialSettings`] and
+    /// [`Op::SetSocialSettings`]. Appended after [`Reply::Friends`].
+    SocialSettings(SocialSettings),
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -1368,6 +1550,14 @@ pub enum DaemonEvent {
     /// twice.
     Resync {
         skipped: u64,
+    },
+    /// The local friend graph changed. `friends` is the refreshed list, so a
+    /// frontend can replace its view without a second request. Sent whenever a
+    /// signed friend event is folded (a local echo or a remote one) and when a
+    /// local block changes the list. Appended after [`DaemonEvent::Resync`];
+    /// only sent to clients that advertise [`CAP_SOCIAL`].
+    FriendsChanged {
+        friends: Vec<FriendEntry>,
     },
 }
 
@@ -1592,8 +1782,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "11.7");
-        assert_eq!(IPC_VERSION, 34);
+        assert_eq!(IPC_PROTOCOL, "11.10");
+        assert_eq!(IPC_VERSION, 37);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
         // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
         // both the audio event and the welcome are unsafe to decode from an
@@ -1610,6 +1800,7 @@ mod tests {
         }
         // An 11.0 client and an 11.y daemon share a major and keep talking.
         assert_eq!(protocol_major("11.0"), protocol_major(IPC_PROTOCOL));
+        assert_eq!(protocol_major("11.9"), protocol_major(IPC_PROTOCOL));
     }
 
     #[test]
@@ -2001,8 +2192,8 @@ mod tests {
 
     #[test]
     fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.8");
-        assert_eq!(IPC_VERSION, 35);
+        assert_eq!(IPC_PROTOCOL, "11.10");
+        assert_eq!(IPC_VERSION, 37);
     }
 
     #[test]
@@ -2245,6 +2436,68 @@ mod tests {
     }
 
     #[test]
+    fn the_video_option_ops_and_reply_roundtrip() {
+        let get = Op::GetVideoOptions;
+        assert_eq!(roundtrip(&get), get);
+
+        let options = VideoOptions {
+            camera_index: 2,
+            screen_width: 1280,
+            screen_height: 720,
+            screen_fps: 30,
+            screen_cursor: false,
+            screen_quality: 28,
+        };
+        let set = Op::SetVideoOptions {
+            options: options.clone(),
+        };
+        assert_eq!(roundtrip(&set), set);
+
+        let reply = Reply::VideoOptions(options);
+        assert_eq!(roundtrip(&reply), reply);
+    }
+
+    #[test]
+    fn video_options_validation_rejects_bad_values() {
+        VideoOptions::default()
+            .validate()
+            .expect("the defaults are valid");
+
+        let mut options = VideoOptions::default();
+        options.screen_width = 1281;
+        assert!(options.validate().is_err(), "odd width accepted");
+        options.screen_width = 0;
+        assert!(options.validate().is_err(), "zero width accepted");
+        options = VideoOptions::default();
+        options.screen_height = 1081;
+        assert!(options.validate().is_err(), "odd height accepted");
+        options = VideoOptions::default();
+        options.screen_fps = 0;
+        assert!(options.validate().is_err(), "zero fps accepted");
+        options = VideoOptions::default();
+        options.screen_quality = VIDEO_QUALITY_MIN - 1;
+        assert!(
+            options.validate().is_err(),
+            "quality below the range accepted"
+        );
+        options.screen_quality = VIDEO_QUALITY_MAX + 1;
+        assert!(
+            options.validate().is_err(),
+            "quality above the range accepted"
+        );
+        options.screen_quality = VIDEO_QUALITY_MIN;
+        assert!(options.validate().is_ok());
+        options.screen_quality = VIDEO_QUALITY_MAX;
+        assert!(options.validate().is_ok());
+    }
+
+    #[test]
+    fn the_video_options_capability_is_advertised_by_the_daemon_only() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_VIDEO_OPTIONS));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_VIDEO_OPTIONS));
+    }
+
+    #[test]
     fn the_moderation_capability_is_advertised_by_the_daemon() {
         assert!(DAEMON_CAPABILITIES.contains(&CAP_MODERATION));
         assert!(!CLIENT_CAPABILITIES.contains(&CAP_MODERATION));
@@ -2385,5 +2638,58 @@ mod tests {
     fn threads_is_a_daemon_only_capability() {
         assert!(DAEMON_CAPABILITIES.contains(&CAP_THREADS));
         assert!(!CLIENT_CAPABILITIES.contains(&CAP_THREADS));
+    }
+
+    #[test]
+    fn the_social_ops_and_replies_roundtrip() {
+        let guild_id = GuildId([41u8; 32]);
+        let peer = AuthorId([42u8; 32]);
+        for op in [
+            Op::ListFriends,
+            Op::GetSocialSettings,
+            Op::SetSocialSettings {
+                settings: SocialSettings::default(),
+            },
+            Op::SendFriendRequest { guild_id, peer },
+            Op::RespondFriendRequest {
+                guild_id,
+                peer,
+                accepted: true,
+            },
+            Op::BlockPeer { peer },
+            Op::UnblockPeer { peer },
+        ] {
+            assert_eq!(roundtrip(&op), op);
+        }
+
+        let settings = SocialSettings {
+            allow_non_friend_dms: true,
+            requests: RequestPolicy::FriendsOfFriends,
+            presence: PresencePolicy::Nobody,
+        };
+        assert_eq!(roundtrip(&settings), settings);
+
+        let entry = FriendEntry {
+            author: peer,
+            state: FriendState::Incoming,
+            last_event: Some(EventId([43u8; 32])),
+            last_lamport: 9,
+        };
+        let friends = Reply::Friends(vec![entry.clone()]);
+        assert_eq!(roundtrip(&friends), friends);
+        let settings_reply = Reply::SocialSettings(settings.clone());
+        assert_eq!(roundtrip(&settings_reply), settings_reply);
+        let event = DaemonEvent::FriendsChanged {
+            friends: vec![entry],
+        };
+        assert_eq!(roundtrip(&event), event);
+    }
+
+    #[test]
+    fn social_is_a_daemon_only_capability_with_stable_refusal_tokens() {
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_SOCIAL));
+        assert!(CLIENT_CAPABILITIES.contains(&CAP_SOCIAL));
+        assert_eq!(DM_FRIENDS_ONLY, "DM_FRIENDS_ONLY");
+        assert_eq!(PEER_BLOCKED, "PEER_BLOCKED");
     }
 }

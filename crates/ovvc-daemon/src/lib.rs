@@ -31,11 +31,11 @@ use clap::Parser;
 use ovvc_client::Client;
 use ovvc_config::{ConfigPaths, LoadedConfig, Overrides, load};
 use ovvc_ipc::{
-    CAP_VIDEO, CAP_VOICE, CAP_VOICE_AUDIO, CLIENT_CAPABILITIES, DaemonEvent, DaemonInfo, Endpoint,
-    Frame, IPC_PROTOCOL, Listener, MAX_HANDSHAKE_BYTES, Op, Stream, Welcome, capabilities_ok,
-    default_data_dir, default_endpoint, protocol_major, read_frame, read_frame_limited,
-    remove_daemon_info, remove_endpoint, require_supported, unknown_capabilities,
-    write_daemon_info, write_frame, write_frame_limited,
+    CAP_SOCIAL, CAP_VIDEO, CAP_VOICE, CAP_VOICE_AUDIO, CLIENT_CAPABILITIES, DaemonEvent,
+    DaemonInfo, Endpoint, Frame, IPC_PROTOCOL, Listener, MAX_HANDSHAKE_BYTES, Op, Stream, Welcome,
+    capabilities_ok, default_data_dir, default_endpoint, protocol_major, read_frame,
+    read_frame_limited, remove_daemon_info, remove_endpoint, require_supported,
+    unknown_capabilities, write_daemon_info, write_frame, write_frame_limited,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
@@ -887,6 +887,7 @@ fn event_allowed(event: &DaemonEvent, capabilities: &[String]) -> bool {
         DaemonEvent::Voice { .. } => capabilities_ok(capabilities, &[CAP_VOICE]),
         DaemonEvent::VoiceAudio { .. } => capabilities_ok(capabilities, &[CAP_VOICE_AUDIO]),
         DaemonEvent::VideoFrame { .. } => capabilities_ok(capabilities, &[CAP_VIDEO]),
+        DaemonEvent::FriendsChanged { .. } => capabilities_ok(capabilities, &[CAP_SOCIAL]),
         _ => true,
     }
 }
@@ -917,6 +918,18 @@ fn make_welcome(daemon: &Daemon) -> Welcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn friends_changed_requires_the_social_capability() {
+        let event = DaemonEvent::FriendsChanged {
+            friends: Vec::new(),
+        };
+        assert!(
+            !event_allowed(&event, &[]),
+            "an older frontend must not receive a frame shape it cannot decode"
+        );
+        assert!(event_allowed(&event, &[CAP_SOCIAL.to_string()]));
+    }
 
     #[test]
     fn the_config_default_starts_the_tray_without_a_flag() {

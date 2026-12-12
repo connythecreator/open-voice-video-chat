@@ -29,8 +29,8 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use ovvc_control::PresenceStatus;
 use ovvc_core::{
     Attachment, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView,
-    DirectConversation, EventBody, EventId, EventKind, EventPage, GuildId, GuildMeta, Identity,
-    Invite, MemberInfo, MemberProfile, NotificationSettings, SignedEvent,
+    Diagnostic, DirectConversation, EventBody, EventId, EventKind, EventPage, GuildId, GuildMeta,
+    Identity, Invite, MemberInfo, MemberProfile, NotificationSettings, SignedEvent,
 };
 use ovvc_ipc::{
     AudioDeviceDto, ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, Op,
@@ -1842,6 +1842,7 @@ fn escape_closes_every_dialog() {
         Dialog::Join,
         Dialog::Invite,
         Dialog::ChannelSettings,
+        Dialog::Errors,
     ];
     for dialog in dialogs {
         run.harness.state_mut().state.dialog = dialog;
@@ -2115,8 +2116,8 @@ fn reconnect_after_an_offline_settings_write_asks_for_settings_once() {
     run.click_label_or_fail("[T]");
     assert_eq!(run.state().screen, ScreenView::Settings);
     assert_eq!(run.state().settings_tab, SettingsTab::Preferences);
-    // Notifications are an advanced row and sit near the top of Preferences, so
-    // the write stays reachable without scrolling the list.
+    // Notifications are their own tab now, so switch there before the write.
+    run.harness.state_mut().state.settings_tab = SettingsTab::Notifications;
     run.harness.state_mut().state.detail_level = DetailLevel::Advanced;
     run.step();
 
@@ -2352,18 +2353,32 @@ fn the_window_says_commune_and_never_says_guild() {
     run.assert_no_guild("the getting-started window");
     run.harness.state_mut().state.wizard_step = None;
 
-    // The one allowed hit is the daemon's wire-level protocol error. Prove the
-    // allowance only covers that exact line.
-    run.harness.state_mut().state.error = Some("guild mismatch".to_string());
+    // The raw daemon protocol text is never rendered. The errors dialog shows
+    // the registry code and sentence instead, and still says "commune". The
+    // DM page owns the window, so close it to get back to the chat chrome and
+    // its dialog layer.
+    {
+        let state = &mut run.harness.state_mut().state;
+        state.dm.open = false;
+        state.push_diagnostic(
+            &Diagnostic::operational("guild mismatch").with_context("control frame"),
+        );
+        state.dialog = Dialog::Errors;
+    }
+    run.step();
     run.step();
     let texts = run.visible_texts();
     assert!(
-        texts
+        !texts
             .iter()
             .any(|text| text.eq_ignore_ascii_case("guild mismatch")),
-        "the protocol error was not rendered: {texts:?}"
+        "the raw protocol error was rendered: {texts:?}"
     );
-    run.assert_no_guild("the protocol error strip");
+    assert!(
+        texts.iter().any(|text| text.contains("OVVC-E-0117")),
+        "the registry code was not rendered: {texts:?}"
+    );
+    run.assert_no_guild("the error dialog");
 }
 
 #[test]

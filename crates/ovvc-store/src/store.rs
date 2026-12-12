@@ -2541,6 +2541,18 @@ impl Store {
                     self.validate_channel(body.guild_id, channel_id)?;
                 }
             }
+            EventKind::FriendRequested { peer } | EventKind::FriendResponded { peer, .. } => {
+                if *peer == body.author {
+                    return Err(CoreError::InvalidInput(
+                        "a friend event cannot name its own author".to_string(),
+                    )
+                    .into());
+                }
+                let channel_id = body.channel_id.ok_or_else(|| {
+                    CoreError::InvalidInput("a friend event carries no channel".to_string())
+                })?;
+                self.validate_channel(body.guild_id, channel_id)?;
+            }
         }
 
         Ok(())
@@ -4375,6 +4387,36 @@ impl Store {
             EventKind::DirectMessageOpened { peer, dm },
             identity,
         )
+    }
+
+    fn append_friend_event_inner(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        kind: EventKind,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        self.validate_channel(guild_id, channel_id)?;
+        let peer = match &kind {
+            EventKind::FriendRequested { peer } => *peer,
+            EventKind::FriendResponded { peer, .. } => *peer,
+            _ => {
+                return Err(CoreError::InvalidInput(
+                    "friend writes only append FriendRequested or FriendResponded".to_string(),
+                )
+                .into());
+            }
+        };
+        if peer == identity.author_id() {
+            return Err(CoreError::InvalidInput(
+                "cannot record a friendship with yourself".to_string(),
+            )
+            .into());
+        }
+        self.append_new_event(guild_id, Some(channel_id), kind, identity)
     }
 
     fn leave_guild_inner(
@@ -6590,6 +6632,9 @@ fn insert_guild_event_indexes(
                 }
             }
         }
+        // Friend events are folded by the daemon's social graph from the log
+        // itself; they add no store-side index row.
+        EventKind::FriendRequested { .. } | EventKind::FriendResponded { .. } => {}
     }
 
     update_derived_indexes(txn, body, event_id)?;
@@ -7485,6 +7530,17 @@ impl Storage for Store {
     ) -> CoreResult<SignedEvent> {
         self.flush_import_batch()?;
         core_result(self.announce_direct_message_inner(guild_id, channel_id, peer, dm, identity))
+    }
+
+    fn append_friend_event(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        kind: EventKind,
+        identity: &Identity,
+    ) -> CoreResult<SignedEvent> {
+        self.flush_import_batch()?;
+        core_result(self.append_friend_event_inner(guild_id, channel_id, kind, identity))
     }
 
     fn set_display_name(
@@ -9344,5 +9400,98 @@ mod tests {
         );
         assert!(text.contains(&guild.to_string()), "{text}");
         assert!(store.list_emojis(guild).unwrap().is_empty());
+    }
+
+    /// A friend request and its accepted response are ordinary signed events:
+    /// the peer's event is visible in the same log and the two kinds round-trip
+    /// through storage.
+    #[test]
+    fn friend_events_round_trip_between_two_authors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let alice = identity(230);
+        let bob = identity(231);
+        let created = store.create_guild("friends", &alice).unwrap();
+        let guild = created.guild.id;
+        let channel = created.general.id;
+        store
+            .append_member_joined(guild, "bob", &bob)
+            .unwrap()
+            .expect("bob joins");
+
+        let request = store
+            .append_friend_event(
+                guild,
+                channel,
+                EventKind::FriendRequested {
+                    peer: bob.author_id(),
+                },
+                &alice,
+            )
+            .expect("request");
+        assert!(matches!(
+            request.body.kind,
+            EventKind::FriendRequested { peer } if peer == bob.author_id()
+        ));
+
+        // The peer answers from the same context guild.
+        let response = store
+            .append_friend_event(
+                guild,
+                channel,
+                EventKind::FriendResponded {
+                    peer: alice.author_id(),
+                    accepted: true,
+                },
+                &bob,
+            )
+            .expect("response");
+        assert!(matches!(
+            response.body.kind,
+            EventKind::FriendResponded {
+                peer,
+                accepted: true
+            } if peer == alice.author_id()
+        ));
+
+        let page = store
+            .events_after(guild, SyncCursor::start(), 100, usize::MAX)
+            .unwrap();
+        let kinds = page
+            .events
+            .iter()
+            .map(|event| event.body.kind.clone())
+            .collect::<Vec<_>>();
+        assert!(kinds.iter().any(|kind| matches!(
+            kind,
+            EventKind::FriendRequested { peer } if *peer == bob.author_id()
+        )));
+        assert!(kinds.iter().any(|kind| matches!(
+            kind,
+            EventKind::FriendResponded {
+                peer,
+                accepted: true
+            } if *peer == alice.author_id()
+        )));
+
+        // An unrelated kind is refused rather than signed as a friend event.
+        assert!(
+            store
+                .append_friend_event(guild, channel, EventKind::MemberLeft, &alice)
+                .is_err()
+        );
+        // A self relationship is refused.
+        assert!(
+            store
+                .append_friend_event(
+                    guild,
+                    channel,
+                    EventKind::FriendRequested {
+                        peer: alice.author_id(),
+                    },
+                    &alice,
+                )
+                .is_err()
+        );
     }
 }

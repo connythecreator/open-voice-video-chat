@@ -51,13 +51,29 @@ pub const INTERACT_H: f32 = 24.0;
 pub const SETTINGS_PAD_X: i8 = 24;
 pub const SETTINGS_PAD_TOP: i8 = 24;
 pub const SETTINGS_PAD_BOTTOM: i8 = 32;
-pub const SETTINGS_CONTENT_MAX: f32 = 720.0;
-pub const SETTINGS_RAIL_MIN: f32 = 340.0;
-pub const SETTINGS_RAIL_MAX: f32 = 360.0;
+pub const SETTINGS_CONTENT_MAX: f32 = 1160.0;
+pub const SETTINGS_RAIL_MIN: f32 = 240.0;
+pub const SETTINGS_RAIL_MAX: f32 = 300.0;
+/// The left settings nav. It keeps the design's 210-240px band at normal
+/// window sizes and narrows on small windows instead of eating the changer.
+pub const SETTINGS_NAV_MIN: f32 = 96.0;
+pub const SETTINGS_NAV_MAX: f32 = 240.0;
+/// The gutter between setting columns. Whole section groups move between
+/// columns; a label never separates from its control.
+pub const SETTINGS_COLUMN_GAP: f32 = 22.0;
+/// A second column appears at this workspace width, a third at the higher one.
+pub const SETTINGS_COLUMNS_2: f32 = 1050.0;
+pub const SETTINGS_COLUMNS_3: f32 = 1500.0;
 /// The 12px row gap is split 6 before the hairline and 6 after it.
 pub const SETTINGS_ROW_GAP_HALF: f32 = 6.0;
 pub const SETTINGS_NAME_DESC_GAP: f32 = 4.0;
 pub const SETTINGS_HEADING_GAP: f32 = 8.0;
+/// The vertical rule between the list and the contextual rail. It is derived
+/// from `border` at this factor so it separates without becoming a focal
+/// point.
+pub const SETTINGS_DIVIDER_DIM: f32 = 0.45;
+/// The narrowest labelled option button, before the label is measured.
+pub const SETTINGS_OPTION_MIN_W: f32 = 28.0;
 
 // The closed type scale (gate 3.1), one token per step. Every literal size in
 // the GUI reads one of these or a role below, so the acceptance grep stays
@@ -112,9 +128,19 @@ mod tests {
         assert_eq!(SETTINGS_NAME, 14.5);
         assert_eq!(SETTINGS_DESC, 12.0);
         assert!(
-            SETTINGS_RAIL_MIN >= 340.0 && SETTINGS_RAIL_MAX <= 360.0,
-            "the settings rail stays in 340..=360"
+            SETTINGS_RAIL_MIN >= 240.0 && SETTINGS_RAIL_MAX <= 300.0,
+            "the settings rail stays in 240..=300"
         );
+        assert!(
+            SETTINGS_CONTENT_MAX >= 1160.0,
+            "the settings content keeps the expansive left-biased width"
+        );
+        assert!(
+            SETTINGS_NAV_MIN >= 96.0 && SETTINGS_NAV_MAX <= 240.0,
+            "the settings nav narrows on small windows and caps at 240"
+        );
+        assert!(SETTINGS_COLUMN_GAP >= 20.0 && SETTINGS_COLUMN_GAP <= 24.0);
+        assert!(SETTINGS_COLUMNS_2 < SETTINGS_COLUMNS_3);
         assert_eq!(MEMBER_CARD_W, 176.0);
         assert_eq!(SEARCH_W, 280.0);
         assert_eq!(

@@ -13,6 +13,7 @@ pub mod policy;
 pub mod roles;
 pub mod settings;
 pub mod signature;
+pub mod social;
 pub mod storage;
 pub mod timeline;
 
@@ -66,6 +67,9 @@ pub use signature::{
     ML_DSA65_PUBLIC_KEY_BYTES, ML_DSA65_SIGNATURE_BYTES, SIGNATURE_ENVELOPE_VERSION,
     SignatureError, SignaturePart, SignatureResult, SignatureScheme, available_schemes,
     scheme_available, sign_hybrid, verify_hybrid, verify_ml_dsa65_encoded,
+};
+pub use social::{
+    FriendEntry, FriendState, PresencePolicy, RequestPolicy, SocialGraph, SocialSettings,
 };
 pub use storage::{
     CreatedGuild, EventPage, IndexedDirectAnnouncement, SearchPage, SharedStorage, Storage,

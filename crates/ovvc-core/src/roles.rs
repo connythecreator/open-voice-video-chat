@@ -107,10 +107,13 @@ impl Permission {
     pub const ATTACH_FILES: u64 = 1 << 16;
     /// Reserved: reactions are allowed today.
     pub const ADD_REACTIONS: u64 = 1 << 17;
+    /// Manage the commune's peer map: storage trust and manual election
+    /// priority. Granted to the founder and to an administrator automatically;
+    /// a custom role can grant it on its own.
+    pub const MANAGE_PEERS: u64 = 1 << 18;
 
-    /// Every bit this release defines. Bit 18 is deliberately absent (Discord
-    /// parity only) and bits 19-63 are future.
-    pub const KNOWN_MASK: u64 = (1 << 18) - 1;
+    /// Every bit this release defines. Bits 19-63 are future.
+    pub const KNOWN_MASK: u64 = (1 << 19) - 1;
 
     /// Whether `bits` names a bit this release does not define.
     ///
@@ -687,6 +690,12 @@ pub fn authorize(
         | EventKind::MemberProfileUpdated { .. }
         | EventKind::MemberProfileUpdatedV2 { .. }
         | EventKind::DirectMessageOpened { .. }
+        // A friend event is a self statement about the author's own
+        // relationship, like a profile edit. It carries no channel content and
+        // must not be role-gated, or a guild with a restrictive `@everyone`
+        // could not let its members form relationships.
+        | EventKind::FriendRequested { .. }
+        | EventKind::FriendResponded { .. }
         | EventKind::Unknown { .. } => Ok(()),
 
         // Posting, replying, attaching: the send bit (§4.1 bit 1).
@@ -1162,7 +1171,8 @@ mod tests {
     #[test]
     fn unknown_permission_bits_are_rejected_on_write() {
         assert!(!Permission::has_unknown_bits(Permission::KNOWN_MASK));
-        assert!(Permission::has_unknown_bits(1 << 18));
+        assert!(!Permission::has_unknown_bits(Permission::MANAGE_PEERS));
+        assert!(Permission::has_unknown_bits(1 << 19));
         assert!(Permission::has_unknown_bits(u64::MAX));
     }
 
@@ -1205,6 +1215,40 @@ mod tests {
     fn message() -> EventKind {
         EventKind::Message {
             body: "hello".to_string(),
+        }
+    }
+
+    /// A friend event is a self statement, not a channel action: it is allowed
+    /// even when the guild grants no bits at all.
+    #[test]
+    fn friend_events_are_not_role_gated() {
+        let guild = sample_guild();
+        let founder = AuthorId([1u8; 32]);
+        let author = AuthorId([2u8; 32]);
+        let peer = AuthorId([3u8; 32]);
+        let overrides: [RoleOverride; 0] = [];
+        for kind in [
+            EventKind::FriendRequested { peer },
+            EventKind::FriendResponded {
+                peer,
+                accepted: true,
+            },
+        ] {
+            assert!(
+                authorize(
+                    &kind,
+                    guild,
+                    founder,
+                    author,
+                    &[],
+                    &overrides,
+                    None,
+                    None,
+                    &AuthorizeFacts::default(),
+                )
+                .is_ok(),
+                "{kind:?} must not need a permission bit"
+            );
         }
     }
 

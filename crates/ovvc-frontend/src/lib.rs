@@ -7,6 +7,7 @@
 //! the frontends.
 
 pub mod detail;
+pub mod errors;
 pub mod format;
 pub mod motion;
 pub mod policy;
@@ -16,6 +17,7 @@ pub mod setup;
 pub mod voice;
 
 pub use detail::DetailLevel;
+pub use errors::{ERROR_CODES, ErrorCode, by_id as error_code_by_id, lookup as error_code_for};
 pub use format::{elide, format_date, format_minute, human_size, parse_minute, reaction_label};
 pub use motion::{MotionLevel, ReducedMotion};
 pub use policy::{PolicyAxisRow, policy_axis_rows};

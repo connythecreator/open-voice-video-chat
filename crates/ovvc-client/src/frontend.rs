@@ -336,6 +336,19 @@ impl Frontend for Client {
         }
     }
 
+    fn send_friend_request(&self, guild_id: GuildId, peer: AuthorId) -> ClientResult<SignedEvent> {
+        Client::send_friend_request(self, guild_id, peer)
+    }
+
+    fn respond_friend_request(
+        &self,
+        guild_id: GuildId,
+        peer: AuthorId,
+        accepted: bool,
+    ) -> ClientResult<SignedEvent> {
+        Client::respond_friend_request(self, guild_id, peer, accepted)
+    }
+
     fn history(
         &self,
         guild_id: GuildId,

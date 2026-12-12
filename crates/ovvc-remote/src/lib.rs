@@ -25,8 +25,8 @@ use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
     ChannelView, CoreError, CustomEmoji, DirectConversation, EmojiWrite, EventId, EventPage,
-    GuildId, GuildMeta, Invite, MemberInfo, MemberProfile, ModerationAction, ModerationState,
-    QuietHours, RoleWrite, SignedEvent, SyncCursor, ThreadView,
+    FriendEntry, GuildId, GuildMeta, Invite, MemberInfo, MemberProfile, ModerationAction,
+    ModerationState, QuietHours, RoleWrite, SignedEvent, SocialSettings, SyncCursor, ThreadView,
 };
 use ovvc_ipc::{
     CAP_AUDIO_DEVICES, CAP_CAPABILITIES, CAP_CHANNEL_EVENTS_AFTER, CAP_EMOJI, CAP_EVENTS_AFTER,
@@ -284,6 +284,39 @@ impl Frontend for RemoteClient {
 
     fn open_direct_message(&self, context: GuildId, peer: AuthorId) -> ClientResult<GuildMeta> {
         RemoteClient::open_direct_message(self, context, peer)
+    }
+
+    fn list_friends(&self) -> ClientResult<Vec<FriendEntry>> {
+        RemoteClient::list_friends(self)
+    }
+
+    fn social_settings(&self) -> ClientResult<SocialSettings> {
+        RemoteClient::social_settings(self)
+    }
+
+    fn set_social_settings(&self, settings: SocialSettings) -> ClientResult<SocialSettings> {
+        RemoteClient::set_social_settings(self, settings)
+    }
+
+    fn send_friend_request(&self, guild_id: GuildId, peer: AuthorId) -> ClientResult<SignedEvent> {
+        RemoteClient::send_friend_request(self, guild_id, peer)
+    }
+
+    fn respond_friend_request(
+        &self,
+        guild_id: GuildId,
+        peer: AuthorId,
+        accepted: bool,
+    ) -> ClientResult<SignedEvent> {
+        RemoteClient::respond_friend_request(self, guild_id, peer, accepted)
+    }
+
+    fn block_peer(&self, peer: AuthorId) -> ClientResult<Vec<FriendEntry>> {
+        RemoteClient::block_peer(self, peer)
+    }
+
+    fn unblock_peer(&self, peer: AuthorId) -> ClientResult<Vec<FriendEntry>> {
+        RemoteClient::unblock_peer(self, peer)
     }
 
     fn history(
@@ -1262,6 +1295,68 @@ impl RemoteClient {
     pub fn open_direct_message(&self, context: GuildId, peer: AuthorId) -> ClientResult<GuildMeta> {
         match self.call(Op::OpenDirectMessage { context, peer })? {
             Reply::GuildCreated(guild) => Ok(guild),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn list_friends(&self) -> ClientResult<Vec<FriendEntry>> {
+        match self.call(Op::ListFriends)? {
+            Reply::Friends(friends) => Ok(friends),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn social_settings(&self) -> ClientResult<SocialSettings> {
+        match self.call(Op::GetSocialSettings)? {
+            Reply::SocialSettings(settings) => Ok(settings),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn set_social_settings(&self, settings: SocialSettings) -> ClientResult<SocialSettings> {
+        match self.call(Op::SetSocialSettings { settings })? {
+            Reply::SocialSettings(settings) => Ok(settings),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn send_friend_request(
+        &self,
+        guild_id: GuildId,
+        peer: AuthorId,
+    ) -> ClientResult<SignedEvent> {
+        match self.call(Op::SendFriendRequest { guild_id, peer })? {
+            Reply::Event(event) => Ok(event),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn respond_friend_request(
+        &self,
+        guild_id: GuildId,
+        peer: AuthorId,
+        accepted: bool,
+    ) -> ClientResult<SignedEvent> {
+        match self.call(Op::RespondFriendRequest {
+            guild_id,
+            peer,
+            accepted,
+        })? {
+            Reply::Event(event) => Ok(event),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn block_peer(&self, peer: AuthorId) -> ClientResult<Vec<FriendEntry>> {
+        match self.call(Op::BlockPeer { peer })? {
+            Reply::Friends(friends) => Ok(friends),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn unblock_peer(&self, peer: AuthorId) -> ClientResult<Vec<FriendEntry>> {
+        match self.call(Op::UnblockPeer { peer })? {
+            Reply::Friends(friends) => Ok(friends),
             other => Err(unexpected(other)),
         }
     }

@@ -7,6 +7,11 @@
 //!
 //! The argument test always runs. The process tests skip cleanly when `bwrap`
 //! is unavailable, and every process test runs inside a hard timeout.
+//!
+//! The fixtures write executable `/bin/sh` scripts and call `set_mode`, so the
+//! target is Unix-only. The profile builder itself still builds on Windows.
+
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

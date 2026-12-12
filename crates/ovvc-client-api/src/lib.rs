@@ -13,8 +13,8 @@ use ovvc_control::{PresenceStatus, SessionId, VoiceMemberState, VoiceSnapshot};
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta,
     ChannelView, CoreError, Diagnostic, DirectConversation, ErrorClass, EventId, EventPage,
-    GuildId, GuildMeta, Invite, MemberInfo, MemberProfile, NotificationSettings, QuietHours,
-    SignedEvent, SyncCursor,
+    FriendEntry, GuildId, GuildMeta, Invite, MemberInfo, MemberProfile, NotificationSettings,
+    QuietHours, SignedEvent, SocialSettings, SyncCursor,
 };
 use ovvc_ipc::{AudioDeviceDto, DaemonStatusDto, PolicyView};
 use ovvc_media::VoiceAudioStats;
@@ -435,6 +435,58 @@ pub trait Frontend: Send + Sync + 'static {
     fn list_direct_messages(&self) -> ClientResult<Vec<DirectConversation>>;
     /// Open or reopen the direct conversation with `peer` from `context`.
     fn open_direct_message(&self, context: GuildId, peer: AuthorId) -> ClientResult<GuildMeta>;
+    /// Every friendship the daemon's local graph holds, sorted by author.
+    fn list_friends(&self) -> ClientResult<Vec<FriendEntry>> {
+        Err(ClientError::Network(anyhow::anyhow!(
+            "this client has no friendship view; use a daemon-backed client"
+        )))
+    }
+    /// The local privacy settings.
+    fn social_settings(&self) -> ClientResult<SocialSettings> {
+        Err(ClientError::Network(anyhow::anyhow!(
+            "this client has no social settings; use a daemon-backed client"
+        )))
+    }
+    /// Replace the local privacy settings.
+    fn set_social_settings(&self, settings: SocialSettings) -> ClientResult<SocialSettings> {
+        let _ = settings;
+        Err(ClientError::Network(anyhow::anyhow!(
+            "this client has no social settings; use a daemon-backed client"
+        )))
+    }
+    /// Ask `peer` to become a friend from the shared guild `guild_id`.
+    fn send_friend_request(&self, guild_id: GuildId, peer: AuthorId) -> ClientResult<SignedEvent> {
+        let _ = (guild_id, peer);
+        Err(ClientError::Network(anyhow::anyhow!(
+            "this client has no friendship write; use a daemon-backed client"
+        )))
+    }
+    /// Answer `peer`'s friend request from the shared guild `guild_id`.
+    fn respond_friend_request(
+        &self,
+        guild_id: GuildId,
+        peer: AuthorId,
+        accepted: bool,
+    ) -> ClientResult<SignedEvent> {
+        let _ = (guild_id, peer, accepted);
+        Err(ClientError::Network(anyhow::anyhow!(
+            "this client has no friendship write; use a daemon-backed client"
+        )))
+    }
+    /// Locally block `peer` and return the refreshed list.
+    fn block_peer(&self, peer: AuthorId) -> ClientResult<Vec<FriendEntry>> {
+        let _ = peer;
+        Err(ClientError::Network(anyhow::anyhow!(
+            "this client has no block list; use a daemon-backed client"
+        )))
+    }
+    /// Remove a local block and return the refreshed list.
+    fn unblock_peer(&self, peer: AuthorId) -> ClientResult<Vec<FriendEntry>> {
+        let _ = peer;
+        Err(ClientError::Network(anyhow::anyhow!(
+            "this client has no block list; use a daemon-backed client"
+        )))
+    }
     fn history(
         &self,
         guild_id: GuildId,

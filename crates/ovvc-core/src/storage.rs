@@ -998,6 +998,26 @@ pub trait Storage: Send {
         Ok(None)
     }
 
+    /// Append one signed friend event to a shared context guild.
+    ///
+    /// `kind` must be [`crate::EventKind::FriendRequested`] or
+    /// [`crate::EventKind::FriendResponded`], and `channel_id` must belong to
+    /// `guild_id`. The event is ordinary, signed and broadcast like any other
+    /// write; the daemon folds it into its relationship view. A backend that
+    /// does not model friends refuses rather than silently dropping the write.
+    fn append_friend_event(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        kind: crate::EventKind,
+        identity: &Identity,
+    ) -> Result<SignedEvent> {
+        let _ = (guild_id, channel_id, kind, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support friend events".to_string(),
+        ))
+    }
+
     /// Append a signed `MemberLeft` for `identity` in a guild.
     ///
     /// Returns the new event, or `None` when the identity is not currently a

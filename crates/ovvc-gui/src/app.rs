@@ -10,7 +10,10 @@ use ovvc_control::SessionId;
 use ovvc_core::Attachment;
 use ovvc_core::{AttachmentId, AuthorId, ErrorClass};
 use ovvc_core::{ChannelId, ChannelKind, EventId, GuildId};
-use ovvc_ipc::{CAP_AUDIO_DEVICES, CAP_THREADS, NetworkOptionsDto, Op, Reply, RoleWrite};
+use ovvc_ipc::{
+    CAP_AUDIO_DEVICES, CAP_SOCIAL, CAP_THREADS, CAP_VIDEO_OPTIONS, NetworkOptionsDto, Op, Reply,
+    RoleWrite,
+};
 
 use crate::bridge::Bridge;
 use crate::startup::{Progress, Startup, StartupAction};
@@ -79,6 +82,11 @@ pub struct App {
     requested_settings: bool,
     /// Whether this connection has asked for the audio device picker list.
     requested_audio_devices: bool,
+    requested_video_options: bool,
+    /// Whether this connection has asked for the social settings and list.
+    requested_social: bool,
+    /// Whether this connection has asked for the relationship list.
+    requested_friends: bool,
     /// Whether this connection has asked for the direct conversation list.
     requested_direct_messages: bool,
     /// Members whose avatar profile has been asked for on this guild.
@@ -303,6 +311,9 @@ impl App {
             was_connected: false,
             requested_settings: false,
             requested_audio_devices: false,
+            requested_video_options: false,
+            requested_social: false,
+            requested_friends: false,
             requested_direct_messages: false,
             avatar_profiles_requested: HashSet::new(),
             avatar_requested: HashSet::new(),
@@ -354,6 +365,9 @@ impl App {
             was_connected: false,
             requested_settings: false,
             requested_audio_devices: false,
+            requested_video_options: false,
+            requested_social: false,
+            requested_friends: false,
             requested_direct_messages: false,
             avatar_profiles_requested: HashSet::new(),
             avatar_requested: HashSet::new(),
@@ -495,12 +509,16 @@ impl App {
                             );
                         }
                         Ok(_) => {
-                            self.state.error = Some(
-                                "the daemon returned an unexpected reply to the avatar upload"
-                                    .to_string(),
+                            self.state.report(
+                                ErrorClass::Bug,
+                                Some("reply"),
+                                "the daemon returned an unexpected reply to the avatar upload",
                             );
                         }
-                        Err(error) => self.state.error = Some(error.message),
+                        Err(error) => {
+                            self.state
+                                .report(ErrorClass::User, Some("profile"), error.message);
+                        }
                     }
                 }
                 Message::Reply {
@@ -799,6 +817,11 @@ impl App {
         self.requested_status = false;
         self.requested_settings = false;
         self.requested_audio_devices = false;
+        self.requested_video_options = false;
+        self.requested_social = false;
+        self.requested_friends = false;
+        self.requested_social = false;
+        self.requested_friends = false;
         self.requested_direct_messages = false;
         self.avatar_profiles_requested.clear();
         self.avatar_requested.clear();
@@ -871,6 +894,51 @@ impl App {
             self.requested_audio_devices = true;
             self.bridge
                 .send(Op::ListAudioDevices, RequestTag::AudioDevices);
+        }
+        // The daemon holds the social settings and friend graph. Read both
+        // once a capable daemon is connected; a refused write marks them stale
+        // so the next frame asks again instead of keeping an optimistic value.
+        if self.state.supports_capability(ovvc_ipc::CAP_SOCIAL)
+            && (!self.requested_social || self.state.social_stale)
+        {
+            self.requested_social = true;
+            self.state.social_stale = false;
+            self.bridge
+                .send(Op::GetSocialSettings, RequestTag::SocialSettings);
+        }
+        if self.state.supports_capability(ovvc_ipc::CAP_SOCIAL)
+            && (!self.requested_friends || self.state.friends_stale)
+        {
+            self.requested_friends = true;
+            self.state.friends_stale = false;
+            self.bridge.send(Op::ListFriends, RequestTag::Friends);
+        }
+        // The video tunables share the same tab and the same capability gate.
+        if (!self.requested_video_options || self.state.video_options_stale)
+            && self.state.screen == ScreenView::Settings
+            && self.state.settings_tab == SettingsTab::VoiceVideo
+            && self.state.supports_capability(CAP_VIDEO_OPTIONS)
+        {
+            self.requested_video_options = true;
+            self.state.video_options_stale = false;
+            self.bridge
+                .send(Op::GetVideoOptions, RequestTag::VideoOptions);
+        }
+        // The social graph is small and drives the privacy tab and every
+        // friend row, so it is read once per connection and after any refused
+        // write. The capability keeps an older daemon out of the request.
+        if self.state.supports_capability(CAP_SOCIAL) {
+            if !self.requested_social || self.state.social_stale {
+                self.requested_social = true;
+                self.state.social_stale = false;
+                self.bridge
+                    .send(Op::GetSocialSettings, RequestTag::SocialSettings);
+            }
+            if !self.requested_friends || self.state.friends_stale {
+                self.requested_friends = true;
+                self.state.friends_stale = false;
+                self.bridge.send(Op::ListFriends, RequestTag::Friends);
+            }
         }
 
         // Direct conversations are ordinary guilds in the store, but they get
@@ -1227,8 +1295,10 @@ impl App {
                 if started.elapsed() >= CONNECT_DEADLINE {
                     self.state.connect_requested = None;
                     self.connect_started_at = None;
-                    self.state.error = Some(
-                        "the daemon did not report a listen address within ten seconds".to_string(),
+                    self.state.report(
+                        ErrorClass::Operational,
+                        Some("network"),
+                        "the daemon did not report a listen address within ten seconds",
                     );
                 }
             }
@@ -1534,10 +1604,11 @@ impl App {
     /// an older daemon would refuse as an unknown discriminant.
     fn send_role_write(&mut self, guild_id: GuildId, write: RoleWrite) {
         if !self.state.can_write_roles() {
-            self.state.error = Some(format!(
-                "could not write the role: {ROLE_WRITE_MISSING}. nothing was changed."
-            ));
-            self.state.error_class = Some(ErrorClass::User);
+            self.state.report(
+                ErrorClass::User,
+                Some("permission"),
+                format!("could not write the role: {ROLE_WRITE_MISSING}. nothing was changed."),
+            );
             return;
         }
         self.bridge.send(
@@ -1817,7 +1888,8 @@ impl App {
                         let code = self.state.wizard_join_code.trim().to_string();
                         if !code.is_empty() {
                             if let Some(problem) = self.network_address_problem() {
-                                self.state.error = Some(problem);
+                                self.state
+                                    .report(ErrorClass::User, Some("connect"), problem);
                             } else {
                                 self.leave_voice_call();
                                 self.take_the_other_guild_offline(None);
@@ -2172,6 +2244,50 @@ impl App {
                     RequestTag::AudioDevices,
                 );
             }
+            Action::SetSocialSettings(settings) => {
+                self.state.social = settings.clone();
+                self.bridge.send(
+                    Op::SetSocialSettings { settings },
+                    RequestTag::SetSocialSettings,
+                );
+            }
+            Action::RefreshSocial => {
+                self.state.social_stale = true;
+                self.state.friends_stale = true;
+            }
+            Action::SendFriendRequest { guild_id, peer } => {
+                self.bridge.send(
+                    Op::SendFriendRequest { guild_id, peer },
+                    RequestTag::FriendWrite,
+                );
+            }
+            Action::RespondFriendRequest {
+                guild_id,
+                peer,
+                accepted,
+            } => {
+                self.bridge.send(
+                    Op::RespondFriendRequest {
+                        guild_id,
+                        peer,
+                        accepted,
+                    },
+                    RequestTag::FriendWrite,
+                );
+            }
+            Action::SetPeerBlocked { peer, blocked } => {
+                let op = if blocked {
+                    Op::BlockPeer { peer }
+                } else {
+                    Op::UnblockPeer { peer }
+                };
+                self.bridge.send(op, RequestTag::PeerBlock);
+            }
+            Action::SetVideoOptions(options) => {
+                self.state.video_options = Some(options.clone());
+                self.bridge
+                    .send(Op::SetVideoOptions { options }, RequestTag::VideoOptions);
+            }
             Action::SetDisplayName {
                 guild_id,
                 display_name,
@@ -2237,24 +2353,39 @@ impl App {
                 let bytes = match std::fs::read(&path) {
                     Ok(bytes) => bytes,
                     Err(error) => {
-                        self.state.error = Some(format!("could not read the avatar: {error}"));
+                        self.state.report(
+                            ErrorClass::Operational,
+                            Some("attachment"),
+                            format!("could not read the avatar: {error}"),
+                        );
                         return;
                     }
                 };
                 if bytes.len() > 2 * 1024 * 1024 {
-                    self.state.error = Some("the avatar image must be at most 2 MiB".to_string());
+                    self.state.report(
+                        ErrorClass::User,
+                        Some("profile"),
+                        "the avatar image must be at most 2 MiB",
+                    );
                     return;
                 }
                 let image = match image::load_from_memory(&bytes) {
                     Ok(image) => image,
                     Err(_) => {
-                        self.state.error =
-                            Some("the avatar must be a PNG, JPEG or WebP image".to_string());
+                        self.state.report(
+                            ErrorClass::User,
+                            Some("profile"),
+                            "the avatar must be a PNG, JPEG or WebP image",
+                        );
                         return;
                     }
                 };
                 if image.width() > 2048 || image.height() > 2048 {
-                    self.state.error = Some("the avatar must be at most 2048 pixels".to_string());
+                    self.state.report(
+                        ErrorClass::User,
+                        Some("profile"),
+                        "the avatar must be at most 2048 pixels",
+                    );
                     return;
                 }
                 let hash = ovvc_core::hash_bytes(&bytes);
@@ -2409,7 +2540,7 @@ impl App {
                     );
                     self.state.voice.clear_call();
                 }
-                self.state.dm.call_error = None;
+                self.state.dm.call_code = None;
                 self.bridge.send(
                     Op::StartDmCall { guild_id },
                     RequestTag::DmCall { guild_id },
@@ -2505,8 +2636,11 @@ impl App {
                         RequestTag::DmOpen { peer },
                     ),
                     None => {
-                        self.state.error =
-                            Some("open a commune before starting a direct message".to_string());
+                        self.state.report(
+                            ErrorClass::User,
+                            Some("dm"),
+                            "open a commune before starting a direct message",
+                        );
                     }
                 }
             }
@@ -2532,9 +2666,10 @@ impl App {
                 if addresses.is_empty() {
                     // An invite with no peers decodes on the other machine and
                     // then fails to join, so it is better to say so here.
-                    self.state.error = Some(
-                        "no dialable address yet: take the commune online before creating an invite"
-                            .to_string(),
+                    self.state.report(
+                        ErrorClass::Operational,
+                        Some("invite"),
+                        "no dialable address yet: take the commune online before creating an invite",
                     );
                     return;
                 }
@@ -2553,7 +2688,8 @@ impl App {
                 // The daemon does not reconnect guilds at startup, so this is
                 // about the join itself, not about a later restart.
                 if let Some(problem) = self.network_address_problem() {
-                    self.state.error = Some(problem);
+                    self.state
+                        .report(ErrorClass::User, Some("connect"), problem);
                     return;
                 }
                 self.leave_voice_call();
@@ -2568,7 +2704,8 @@ impl App {
             }
             Action::Connect { guild_id } => {
                 if let Some(problem) = self.network_address_problem() {
-                    self.state.error = Some(problem);
+                    self.state
+                        .report(ErrorClass::User, Some("connect"), problem);
                     return;
                 }
                 // One guild at a time: two nodes on the same listen port use
