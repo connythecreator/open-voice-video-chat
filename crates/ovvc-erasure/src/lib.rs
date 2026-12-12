@@ -15,11 +15,14 @@
 //!
 //! # Layout
 //!
-//! The input is split into `k` equal shards of `ceil(total_bytes / k)` bytes;
-//! the last shard is zero-padded. The remaining `n - k` shards are parity from
-//! `reed-solomon-erasure` (GF(256)). `total_bytes` records the original length,
-//! so reconstruction truncates the padding. `k == n` is allowed and means
-//! "no parity": every shard is a data shard and all of them are needed.
+//! The input is masked with a deterministic per-batch keystream, then split
+//! into `k` equal shards of `ceil(total_bytes / k)` bytes; the last shard is
+//! zero-padded. The mask is derived from the guild and batch, so the same
+//! plaintext under a different batch produces different shards. The remaining
+//! `n - k` shards are parity from `reed-solomon-erasure` (GF(256)).
+//! `total_bytes` records the original length, so reconstruction unmasks and
+//! truncates the padding. `k == n` is allowed and means "no parity": every
+//! shard is a data shard and all of them are needed.
 //!
 //! Empty input is a special case: there is no parity to compute, every shard
 //! is empty, and reconstruction returns an empty buffer as soon as `k` valid
@@ -37,9 +40,11 @@
 //!
 //! Binding the batch identity and index means a shard copied from another
 //! batch, or stored under the wrong index, cannot be passed off as a member of
-//! this one even when its bytes happen to be identical. [`ShardManifest::verify_shard`]
-//! exposes the check. A shard that fails it is treated as *missing* by
-//! [`reconstruct`], never as a reason to discard the other shards.
+//! this one: the per-batch mask already made the shard bytes different, and
+//! the hash frame commits to the batch and index as well.
+//! [`ShardManifest::verify_shard`] exposes the check. A shard that fails it is
+//! treated as *missing* by [`reconstruct`], never as a reason to discard the
+//! other shards.
 //!
 //! # Merkle root
 //!
@@ -82,8 +87,38 @@ pub const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 pub const HASH_BYTES: usize = 32;
 
 const SHARD_DOMAIN: &[u8] = b"ovvc-erasure/shard/v1";
+const BATCH_MASK_DOMAIN: &[u8] = b"ovvc-erasure/batch-mask/v1";
 const LEAF_DOMAIN: u8 = 0x00;
 const NODE_DOMAIN: u8 = 0x01;
+
+/// The deterministic per-batch mask XORed over the input before coding.
+///
+/// Binding the mask to the guild and batch makes the coded shards themselves
+/// differ between batches, so a shard copied from another batch cannot match
+/// this manifest even when the plaintext is identical.
+fn batch_mask(guild_id: &[u8; HASH_BYTES], batch_id: u64, len: usize) -> Vec<u8> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(BATCH_MASK_DOMAIN);
+    hasher.update(guild_id);
+    hasher.update(&batch_id.to_le_bytes());
+    let mut mask = vec![0u8; len];
+    if len > 0 {
+        hasher.finalize_xof().fill(&mut mask);
+    }
+    mask
+}
+
+fn apply_mask(bytes: &[u8], guild_id: &[u8; HASH_BYTES], batch_id: u64) -> Vec<u8> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mask = batch_mask(guild_id, batch_id, bytes.len());
+    bytes
+        .iter()
+        .zip(mask)
+        .map(|(byte, mask)| byte ^ mask)
+        .collect()
+}
 
 /// The commitment a batch's shards hang off.
 ///
@@ -214,20 +249,21 @@ pub fn encode(
 ) -> Result<(ShardManifest, Vec<Shard>), EncodeError> {
     validate_params(bytes.len(), k, n)?;
 
-    let total_bytes = bytes.len() as u64;
-    let chunk_size = if bytes.is_empty() {
+    let masked = apply_mask(bytes, &guild_id, batch_id);
+    let total_bytes = masked.len() as u64;
+    let chunk_size = if masked.is_empty() {
         0
     } else {
-        bytes.len().div_ceil(k)
+        masked.len().div_ceil(k)
     };
 
     let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(n);
     for index in 0..k {
         let start = index * chunk_size;
-        let end = (start + chunk_size).min(bytes.len());
+        let end = (start + chunk_size).min(masked.len());
         let mut shard = vec![0u8; chunk_size];
-        if start < bytes.len() {
-            shard[..end - start].copy_from_slice(&bytes[start..end]);
+        if start < masked.len() {
+            shard[..end - start].copy_from_slice(&masked[start..end]);
         }
         buffers.push(shard);
     }
@@ -380,7 +416,7 @@ pub fn reconstruct(
         });
     }
     out.truncate(manifest.total_bytes as usize);
-    Ok(out)
+    Ok(apply_mask(&out, &manifest.guild_id, manifest.batch_id))
 }
 
 fn validate_params(len: usize, k: usize, n: usize) -> Result<(), EncodeError> {

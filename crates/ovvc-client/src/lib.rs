@@ -568,6 +568,25 @@ impl Client {
         Ok(())
     }
 
+    /// Leave if still a member, then delete this device's copy of a commune.
+    ///
+    /// The `MemberLeft` event is published before the local log is removed
+    /// when the guild node is connected, so online peers learn the membership
+    /// change. An offline delete removes the only local copy of that event;
+    /// other members keep their own copies either way.
+    pub fn delete_guild(&self, guild_id: GuildId) -> Result<()> {
+        let result = (|| {
+            self.leave_guild(guild_id)?;
+            self.store()
+                .delete_guild(guild_id, &self.runtime.identity)?;
+            Ok(())
+        })();
+        // The node must not keep running even when the store reported a
+        // failure after removing its directory.
+        self.disconnect(guild_id);
+        result
+    }
+
     /// Freeze the current roster as the admitted set for an existing guild.
     ///
     /// Only the founder may do this; the store refuses anyone else. The marker
@@ -2014,14 +2033,11 @@ impl Runtime {
         };
         {
             let mut nodes = self.nodes();
-            if let Some(node) = nodes.get(&guild_id) {
-                if node.is_alive() {
-                    if node.expected_founder() == expected_founder {
-                        return Ok(());
-                    }
-                    // A live node with a different pin cannot enforce the one
-                    // this connect needs. Restart it rather than reuse it.
-                }
+            if let Some(node) = nodes.get(&guild_id)
+                && node.is_alive()
+                && node.expected_founder() == expected_founder
+            {
+                return Ok(());
             }
             // A node whose loop has exited, or whose pin is wrong, is no longer
             // the node this call needs, so drop it (its Drop shuts it down)

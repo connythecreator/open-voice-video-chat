@@ -26,6 +26,17 @@ libc.workspace = true
 ashpd = { version = "0.14", features = ["screencast"] }
 tokio.workspace = true
 
+# Media Foundation is the native Windows webcam API. The bindings are pure
+# Rust; the Windows build never compiles the Linux V4L2 path.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [features]
 default = ["av1", "ffmpeg"]
 av1 = ["dep:rav1e"]

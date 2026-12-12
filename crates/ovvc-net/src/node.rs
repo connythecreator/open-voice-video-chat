@@ -328,6 +328,9 @@ struct Behaviour {
     limits: connection_limits::Behaviour,
 }
 
+// The media frame is the largest variant and travels through the node
+// channel; boxing it would ripple through every match for no measured win.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum NodeEvent {
     Listening(Multiaddr),
@@ -2629,6 +2632,7 @@ fn media_packet_is_for_call(channel_id: ChannelId, packet: &MediaPacket) -> bool
 /// Returns whether the event was new (`Ok(false)` for a duplicate). An event
 /// the store rejects is an error for the sender too: reporting it as an `Ack`
 /// would tell the sender the message arrived while it was thrown away.
+#[allow(clippy::too_many_arguments)]
 fn import_and_announce(
     swarm: &mut Swarm<Behaviour>,
     state: &mut NodeState,
@@ -4148,6 +4152,7 @@ fn unwrap_response(response: WireResponse) -> std::result::Result<WireResponse, 
     Ok(inner)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_response(
     swarm: &mut Swarm<Behaviour>,
     store: &SharedStorage,
@@ -4373,12 +4378,11 @@ fn handle_response(
             // progress so a page with no visible event cannot stall the walk.
             // A blocked import keeps the local cursor: the refused event must
             // be offered again, and jumping over it would lose it.
-            if !blocked {
-                if let Some(server_next) = server_next
-                    && cursor_is_before(&cursor, &server_next)
-                {
-                    cursor = server_next;
-                }
+            if !blocked
+                && let Some(server_next) = server_next
+                && cursor_is_before(&cursor, &server_next)
+            {
+                cursor = server_next;
             }
             let advanced = cursor != pending.cursor;
 

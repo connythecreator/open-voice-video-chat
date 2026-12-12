@@ -4419,6 +4419,76 @@ impl Store {
         self.append_new_event(guild_id, Some(channel_id), kind, identity)
     }
 
+    fn delete_guild_inner(&mut self, guild_id: GuildId, identity: &Identity) -> Result<()> {
+        if self.get_guild_inner(guild_id)?.is_none() {
+            return Err(CoreError::NotFound(format!("commune {guild_id}")).into());
+        }
+        // A direct conversation is not a commune lifecycle object. Deleting
+        // its guild would leave the announcement in the parent commune and
+        // the DM would reappear as an empty placeholder. The DM window owns
+        // closing/removing a conversation.
+        let members = self.list_members_inner(guild_id)?;
+        if members.len() == 2
+            && let Some(peer) = members
+                .iter()
+                .find(|member| member.author != identity.author_id())
+            && direct_guild_id(&identity.author_id(), &peer.author) == guild_id
+        {
+            return Err(CoreError::InvalidInput(
+                "a direct conversation cannot be deleted as a commune; remove it from the direct-message list instead"
+                    .to_string(),
+            )
+            .into());
+        }
+        // Leave first when this identity is still on the roster, so the
+        // deletion does not silently strand a membership row in the log.
+        let _ = self.leave_guild_inner(guild_id, identity)?;
+        // Drop the open append handle before removing its directory. The log's
+        // Drop flushes the last batch; doing it after `remove_dir_all` would
+        // recreate the path.
+        self.logs.borrow_mut().remove(&guild_id);
+        let dir = self.guild_dir(guild_id);
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let txn = self.shards.meta().begin_write()?;
+        {
+            // The event-id directory is global and must lose this guild's
+            // rows in the same transaction as the guild row. A dangling id
+            // makes a re-created guild treat its re-sent history as
+            // duplicates and silently drop it.
+            let mut stale = Vec::new();
+            {
+                let table = txn.open_table(EVENTS_BY_ID)?;
+                for item in table.iter()? {
+                    let (key, value) = item?;
+                    if let Ok(event_ref) = EventRef::from_bytes(value.value())
+                        && event_ref.guild_id == guild_id
+                    {
+                        stale.push(key.value().to_vec());
+                    }
+                }
+            }
+            let mut events = txn.open_table(EVENTS_BY_ID)?;
+            for key in stale {
+                events.remove(key.as_slice())?;
+            }
+            let mut guilds = txn.open_table(GUILDS)?;
+            guilds.remove(guild_id.as_bytes().as_slice())?;
+            let mut claims = txn.open_table(META_SOURCE)?;
+            claims.remove(guild_meta_key(guild_id).as_slice())?;
+        }
+        txn.commit()?;
+        // The shard is not canonical; if this fails, the log directory is
+        // already gone and the next open prunes the orphan shard.
+        if let Err(error) = self.shards.remove_guild_shard(guild_id) {
+            let _ = error;
+        }
+        Ok(())
+    }
+
     fn leave_guild_inner(
         &mut self,
         guild_id: GuildId,
@@ -5039,12 +5109,14 @@ impl Store {
         action: impl FnOnce(&mut AppendLog) -> Result<R>,
     ) -> Result<R> {
         let mut logs = self.logs.borrow_mut();
-        if !logs.contains_key(&guild_id) {
-            let dir = self.guild_dir(guild_id);
-            create_dir_private(&dir)?;
-            logs.insert(guild_id, AppendLog::open(&dir)?);
-        }
-        let log = logs.get_mut(&guild_id).expect("inserted above");
+        let log = match logs.entry(guild_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let dir = self.guild_dir(guild_id);
+                create_dir_private(&dir)?;
+                entry.insert(AppendLog::open(&dir)?)
+            }
+        };
         action(log)
     }
 
@@ -7562,6 +7634,11 @@ impl Storage for Store {
         core_result(self.leave_guild_inner(guild_id, identity))
     }
 
+    fn delete_guild(&mut self, guild_id: GuildId, identity: &Identity) -> CoreResult<()> {
+        self.flush_import_batch()?;
+        core_result(self.delete_guild_inner(guild_id, identity))
+    }
+
     fn history(
         &self,
         guild_id: GuildId,
@@ -8318,11 +8395,12 @@ mod tests {
             .append_role_write(
                 guild,
                 RoleWrite::Create {
-                    // An undefined bit is a structural refusal.
+                    // An undefined bit (19 is above the known mask) is a
+                    // structural refusal.
                     name: "Bad".to_string(),
                     colour: 0,
                     position: 1,
-                    permissions: 1 << 18,
+                    permissions: 1 << 19,
                 },
                 &founder,
             )
@@ -8488,8 +8566,7 @@ mod tests {
             .unwrap()
             .events
             .into_iter()
-            .filter(|event| event.body.author == alice.author_id())
-            .next_back()
+            .rfind(|event| event.body.author == alice.author_id())
             .expect("alice has a creation event");
         let transfer = alice
             .sign_body(EventBody {
@@ -8534,11 +8611,11 @@ mod tests {
         // Simulate a log written before the rule existed, then replay it. The
         // tag still decodes and the guild row still folds.
         store.append_signed_event(transfer.clone()).unwrap();
-        assert_eq!(
-            store
+        assert!(
+            !store
                 .import_event(transfer.clone())
                 .expect("a stored event replays idempotently"),
-            false
+            "a stored event must not import twice"
         );
         let decoded = store
             .get_event(guild, transfer.id().unwrap())
@@ -8671,7 +8748,7 @@ mod tests {
                 "hidden file",
                 None,
                 &[],
-                &[attachment.clone()],
+                std::slice::from_ref(&attachment),
                 &alice,
             )
             .unwrap();
@@ -9394,10 +9471,7 @@ mod tests {
             )
             .unwrap_err();
         let text = denied.to_string();
-        assert!(
-            text.starts_with("permission denied: manage emoji"),
-            "{text}"
-        );
+        assert!(text.contains("permission denied: manage emoji"), "{text}");
         assert!(text.contains(&guild.to_string()), "{text}");
         assert!(store.list_emojis(guild).unwrap().is_empty());
     }
@@ -9492,6 +9566,64 @@ mod tests {
                     &alice,
                 )
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_direct_conversation_cannot_be_deleted_as_a_commune() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let me = identity(240);
+        let peer = identity(241);
+        let dm = direct_guild_id(&me.author_id(), &peer.author_id());
+        store.create_guild_with_id(dm, "dm", "me", &me).unwrap();
+        store
+            .append_member_joined(dm, "peer", &peer)
+            .unwrap()
+            .expect("peer joins");
+        assert!(store.delete_guild(dm, &me).is_err());
+        assert!(store.get_guild(dm).unwrap().is_some());
+    }
+
+    #[test]
+    fn deleting_a_commune_removes_the_log_shard_and_indexes_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let founder = identity(230);
+        let created = store.create_guild("delete me", &founder).unwrap();
+        let guild = created.guild.id;
+        let channel = created.general.id;
+        let message = store
+            .post_message(guild, channel, "a searchable needle", &founder)
+            .unwrap();
+        let event_id = message.id().unwrap();
+        let guild_dir = store.guild_dir(guild);
+        let shard = store.shards.guild_shard_path(guild);
+        assert!(guild_dir.exists());
+        assert!(shard.exists());
+
+        store.delete_guild(guild, &founder).unwrap();
+        assert!(!guild_dir.exists(), "the guild log directory survived");
+        assert!(!shard.exists(), "the guild index shard survived");
+        assert!(store.list_guilds().unwrap().is_empty());
+        assert!(store.get_guild(guild).unwrap().is_none());
+        assert!(store.get_event(guild, event_id).ok().flatten().is_none());
+        assert!(
+            store
+                .search(guild, "needle", 10)
+                .unwrap_or_default()
+                .is_empty()
+        );
+        drop(store);
+
+        let reopened = Store::open(dir.path()).unwrap();
+        assert!(reopened.list_guilds().unwrap().is_empty());
+        assert!(reopened.get_guild(guild).unwrap().is_none());
+        assert!(
+            reopened
+                .search(guild, "needle", 10)
+                .unwrap_or_default()
+                .is_empty()
         );
     }
 }

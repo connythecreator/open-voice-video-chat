@@ -274,6 +274,10 @@ enum Command {
     Dms,
     /// Leave a commune's roster; local history stays on disk.
     Leave { guild: String },
+    /// Leave if needed, then delete this device's copy and history. Other
+    /// members keep their copies.
+    #[command(name = "delete-commune", visible_alias = "forget")]
+    DeleteCommune { guild: String },
     /// Show recent messages in a channel.
     History {
         guild: String,
@@ -871,6 +875,16 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
             let guild = client.find_guild(&guild)?;
             client.leave_guild(guild.id)?;
             outln!("left commune {}", guild.id.short());
+            Ok(())
+        }
+        Command::DeleteCommune { guild } => {
+            let client = session.open()?;
+            let guild = client.find_guild(&guild)?;
+            client.delete_guild(guild.id)?;
+            outln!(
+                "deleted commune {} from this device; other members keep their copies",
+                guild.id.short()
+            );
             Ok(())
         }
         Command::History {

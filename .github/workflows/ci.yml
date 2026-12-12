@@ -36,6 +36,8 @@ jobs:
             clang \
             libclang-dev \
             pkg-config \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
             libx11-dev \
             libxcursor-dev \
             libxi-dev \
@@ -90,6 +92,11 @@ jobs:
 
       - name: Check
         run: cargo check --workspace --all-targets --locked
+
+      # PipeWire is opt-in; keep the feature building even though the default
+      # Linux daemon uses the runtime-loaded ALSA backend.
+      - name: Check the opt-in PipeWire backend
+        run: cargo check -p ovvc-audio --features pipewire --locked
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

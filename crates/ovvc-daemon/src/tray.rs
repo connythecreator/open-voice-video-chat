@@ -106,7 +106,7 @@ mod enabled {
         }
 
         fn title(&self) -> String {
-            format!("ovvc-daemon {}", env!("CARGO_PKG_VERSION"))
+            "OVVC".to_string()
         }
 
         fn icon_name(&self) -> String {
@@ -301,10 +301,7 @@ mod enabled {
         fn the_tray_advertises_the_daemon_identity() {
             let tray = tray(0);
             assert_eq!(ksni::Tray::id(&tray), "ovvc-daemon");
-            assert_eq!(
-                ksni::Tray::title(&tray),
-                format!("ovvc-daemon {}", env!("CARGO_PKG_VERSION"))
-            );
+            assert_eq!(ksni::Tray::title(&tray), "OVVC");
             assert_eq!(ksni::Tray::icon_name(&tray), "ovvc");
         }
 
@@ -325,7 +322,9 @@ mod enabled {
                 assert_eq!(&icon.data[0..4], &[0xff, 0x08, 0x0c, 0x09]);
                 let accent = icon
                     .data
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|pixel| pixel[1] == 0x5c && pixel[2] == 0xff && pixel[3] == 0x8a);
                 assert!(accent, "{}px mark has no accent pixels", icon.width);
             }

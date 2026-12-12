@@ -5,12 +5,50 @@ All notable changes to ovvc are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). The project is pre-1.0, so a minor
 version may change a wire format and refuse an older peer at the boundary.
 
-## [0.1.0] - Unreleased
+## [0.5.0-alpha.1] - Unreleased
 
-The first coherent release line. No tag or published artifact exists yet.
+The first tester drop for the v0.1 feature line. No tag or published artifact
+exists yet. This is an alpha: design-review controls and planned-only settings
+sections are compiled out of a default build, and the interface copy is
+user-facing rather than developer-facing. Linux is the supported platform;
+Windows now compiles a native WASAPI audio backend but its runtime is still
+unproven end to end. The unproven paths below still apply.
 
 ### Added
 
+* **Platform-native media backends.** A plain `cargo build` now compiles the
+  backend the running target needs, without a feature flag: V4L2 camera capture
+  and the runtime-loaded ALSA audio backend on Linux, and WASAPI capture and
+  playback on Windows. PipeWire audio stays opt-in with `--features pipewire`,
+  so a default Linux build needs no PipeWire development headers and a binary
+  starts on a machine without PipeWire installed.
+* **Windows WASAPI audio backend.** `ovvc-audio` compiles a WASAPI capture and
+  playback backend through `cpal` on Windows. It opens the system default
+  endpoints unless a device is configured, requests 48 kHz mono 16-bit audio,
+  enumerates devices with friendly endpoint names, and falls back to the null
+  backend when no device or no 48 kHz format is available. The audio pickers
+  show the friendly name and keep the stable device id as the stored key and a
+  tooltip.
+* **Windows Media Foundation camera backend.** `ovvc-video` compiles a Media
+  Foundation webcam source on Windows. A capture thread owns the source reader,
+  requests packed RGB32 at 640x480/30 with a native-geometry fallback, converts
+  BGRX rows (including bottom-up strides) to the crate's RGBA layout, and feeds
+  the same video pipeline as the Linux V4L2 source. No feature flag is needed:
+  the backend is part of every Windows build.
+* **Native Windows screen capture.** The Windows screen source now uses GDI
+  `BitBlt` on the virtual desktop instead of requiring an `ffmpeg.exe`. It
+  preserves the source aspect with a box-filter downscale, honors the frame
+  rate and the bounded drop policy, and exposes the same `ScreenStopper` as the
+  other sources. `OVVC_SCREEN_CAPTURE=ffmpeg` keeps the FFmpeg `gdigrab` path.
+  The VP9 encoder still prefers FFmpeg; the pure-Rust AV1 encoder remains the
+  fallback.
+* **Local commune delete** (`Op::DeleteGuild`, IPC 11.11/38). A member can
+  leave and remove this device's copy of a commune, including its event log,
+  index shard, metadata and event-id directory entries. Other members keep
+  their copies; this is not a signed delete-for-everyone. The GUI control is
+  gated by the daemon-only `commune-delete` capability, and `ovvc
+  delete-commune <guild>` (alias `forget`) is the explicit CLI path. Direct
+  conversations are refused; the DM list owns those.
 * **One multi-call binary** (`ovvc`). The window, terminal client, daemon, CLI
   and IRC gateway now live in one executable that picks a component from
   `argv[0]` or its first word. `cargo run` at the root still opens the window,
@@ -29,12 +67,13 @@ The first coherent release line. No tag or published artifact exists yet.
   program never opens a firewall, never asks for root and never changes a rule.
   See `docs/FIREWALLS.md`.
 * **Erasure-coding library** (`be3e2f9`, merged `5e56fc4`). The new
-  `ovvc-erasure` crate implements Reed-Solomon k-of-n shard coding, BLAKE3
-  per-shard hashes bound to the batch identity and index, and a Merkle shard
-  manifest with a 16 MiB batch cap and deterministic output. It is a standalone
-  library: it does **not** assign shards, sign the manifest, store shards or
-  touch the network, and it is **not wired into the store**. No erasure-coded
-  storage ships.
+  `ovvc-erasure` crate implements Reed-Solomon k-of-n shard coding, a
+  deterministic per-batch mask over the input (so a shard from another batch
+  has different bytes and is refused), BLAKE3 per-shard hashes bound to the
+  batch identity and index, and a Merkle shard manifest with a 16 MiB batch cap
+  and deterministic output. It is a standalone library: it does **not** assign
+  shards, sign the manifest, store shards or touch the network, and it is
+  **not wired into the store**. No erasure-coded storage ships.
 * **Five fuzz targets** (`2e148b3`, merged `021a09a`). `event`, `invite`,
   `irc_line`, `courier_fragment` and `frame` each have a checked-in seed corpus
   under `fuzz/corpus/`, with `fuzz/.gitignore` un-ignoring that corpus. The

@@ -36,6 +36,10 @@ pub mod service;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod pipewire;
 
+/// The Windows WASAPI device, compiled into every Windows build.
+#[cfg(windows)]
+pub mod wasapi;
+
 /// The portable ALSA device, loaded from `libasound.so.2` at runtime.
 #[cfg(target_os = "linux")]
 pub mod alsa;
@@ -44,6 +48,7 @@ pub use backend::{
     AudioBackend, AudioDevice, BackendKind, BackendStats, DeviceDirection, EngineConfig,
     NullBackend, alsa_compiled, backend_candidates, build_backend, build_backend_with_tone,
     compiled_backends, list_devices, pipewire_compiled, resolved_backend, validate_backend,
+    wasapi_compiled,
 };
 pub use codec::{OpusCodec, OpusDecoder, OpusEncoder};
 pub use engine::{AudioEngine, EngineStats};
@@ -59,3 +64,5 @@ pub use service::{
     AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
     SendOutcome, spawn,
 };
+#[cfg(windows)]
+pub use wasapi::WasapiBackend;

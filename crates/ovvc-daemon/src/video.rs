@@ -231,12 +231,22 @@ fn open_camera(
     Ok((Box::new(camera), None))
 }
 
-#[cfg(not(all(target_os = "linux", feature = "v4l2")))]
+#[cfg(windows)]
+fn open_camera(
+    config: &VideoServiceConfig,
+) -> Result<(Box<dyn VideoSource>, Option<ScreenStopper>), String> {
+    let camera = ovvc_video::MediaFoundationCamera::open(config.camera_index)
+        .map_err(|error| error.to_string())?;
+    Ok((Box::new(camera), None))
+}
+
+#[cfg(not(any(all(target_os = "linux", feature = "v4l2"), windows)))]
 fn open_camera(
     config: &VideoServiceConfig,
 ) -> Result<(Box<dyn VideoSource>, Option<ScreenStopper>), String> {
     Err(format!(
-        "this daemon build has no camera backend for camera {}; rebuild with --features v4l2",
+        "this daemon build has no camera backend for camera {}; rebuild with the \
+         platform camera feature",
         config.camera_index
     ))
 }

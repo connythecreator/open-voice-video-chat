@@ -77,6 +77,11 @@ fn main() -> ExitCode {
         // Clap prints the invoked name in usage and error text. Name the
         // component, so `ovvc daemon --help` reads like `ovvc-daemon --help`.
         args[0] = OsString::from(component.bin_name());
+    } else if component == Component::Gui {
+        // X11 derives WM_CLASS from argv[0]. A bare `ovvc` (the debug entry
+        // point) must present the desktop file's window class, or the dock
+        // cannot find `StartupWMClass=ovvc-gui`.
+        args[0] = OsString::from(component.bin_name());
     }
     if !component.compiled() {
         eprintln!(
@@ -101,7 +106,7 @@ fn main() -> ExitCode {
 /// is what a person types. Anything that is not one of the five names is the
 /// command line, so every existing `ovvc send …` keeps working.
 fn choose(argv: &[OsString]) -> (Component, bool) {
-    if let Some(name) = argv.first().and_then(|arg| file_stem(arg)) {
+    if let Some(name) = argv.first().and_then(file_stem) {
         match name.as_str() {
             "ovvc-gui" => return (Component::Gui, false),
             "ovvc-daemon" => return (Component::Daemon, false),

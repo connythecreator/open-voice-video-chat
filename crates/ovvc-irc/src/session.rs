@@ -1345,10 +1345,10 @@ impl Session {
             if self.caps.contains("server-time") {
                 message.set_tag("time", Some(server_time(timestamp)));
             }
-            if self.caps.contains("draft/reply") {
-                if let Some(reply) = reply {
-                    message.set_tag("+draft/reply", Some(reply.to_hex()));
-                }
+            if self.caps.contains("draft/reply")
+                && let Some(reply) = reply
+            {
+                message.set_tag("+draft/reply", Some(reply.to_hex()));
             }
             if let Some(edit) = edit {
                 message.set_tag("+draft/edit", Some(edit.to_hex()));
@@ -1470,6 +1470,7 @@ impl Session {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_live_reaction(
         &self,
         channel: &ChannelRef,
@@ -1700,10 +1701,10 @@ impl Session {
             .nicks
             .get_mut(&guild_id)
             .and_then(|map| map.remove(&author));
-        if let Some(old) = &old {
-            if let Some(reverse) = self.reverse_nicks.get_mut(&guild_id) {
-                reverse.remove(&old.to_ascii_lowercase());
-            }
+        if let Some(old) = &old
+            && let Some(reverse) = self.reverse_nicks.get_mut(&guild_id)
+        {
+            reverse.remove(&old.to_ascii_lowercase());
         }
         let base = sanitize_nick(display_name);
         let mut nick = base.clone();

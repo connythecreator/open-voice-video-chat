@@ -783,23 +783,32 @@ pub fn log_row(
     tag_color: Color32,
     message_color: Color32,
     t: &Palette,
-) {
+) -> Response {
     const TIME_WIDTH: f32 = 48.0;
     const TAG_WIDTH: f32 = 56.0;
 
     let font = FontId::monospace(m::TYPE_MICRO);
-    let row_height = ui
+    let one_line = ui
         .painter()
         .layout_no_wrap("X".to_string(), font.clone(), Color32::PLACEHOLDER)
         .size()
         .y;
-    let (rect, _) =
+    // The message wraps inside the fixed time/tag columns. A long daemon
+    // sentence must grow the row, never paint past the pane.
+    let message_width = (ui.available_width() - TIME_WIDTH - TAG_WIDTH).max(40.0);
+    let message_galley = ui.painter().layout(
+        message.to_string(),
+        font.clone(),
+        message_color,
+        message_width,
+    );
+    let row_height = message_galley.size().y.max(one_line);
+    let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height), Sense::hover());
 
     let painter = ui.painter();
     let time_galley = painter.layout_no_wrap(time.to_string(), font.clone(), t.faint);
-    let tag_galley = painter.layout_no_wrap(tag.to_string(), font.clone(), tag_color);
-    let message_galley = painter.layout_no_wrap(message.to_string(), font, message_color);
+    let tag_galley = painter.layout_no_wrap(tag.to_string(), font, tag_color);
     painter.galley(rect.min, time_galley, t.faint);
     painter.galley(
         egui::pos2(rect.min.x + TIME_WIDTH, rect.min.y),
@@ -811,6 +820,7 @@ pub fn log_row(
         message_galley,
         message_color,
     );
+    response
 }
 
 /// The state of one row in a startup or connection stage list.
@@ -960,6 +970,41 @@ mod tests {
         let mut output = ctx.run_ui(input, |ui| add(ui));
         // There is no painter backend to consume the font atlas here.
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_long_log_line_wraps_inside_the_pane() {
+        let ctx = context();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(240.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut seen = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            let t = Palette::default();
+            seen = Some(log_row(
+                ui,
+                "12:00",
+                "commune",
+                "daemon rejected the handshake for protocol 11.9: unknown client capabilities: social social social social social",
+                t.red,
+                t.text,
+                &t,
+            ));
+        });
+        output.textures_delta.clear();
+        let rect = seen.expect("log row").rect;
+        assert!(
+            rect.width() <= 240.5,
+            "the log row painted past the pane: {rect:?}"
+        );
+        assert!(
+            rect.height() > 12.0,
+            "the long log line did not grow to wrap: {rect:?}"
+        );
     }
 
     #[test]

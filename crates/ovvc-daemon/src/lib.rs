@@ -148,12 +148,34 @@ pub fn run() -> Result<()> {
     run_from(std::env::args_os())
 }
 
+/// Name this process the way a task manager or resource pane should list it.
+///
+/// `/proc/<pid>/comm` is what those panes read. The executable name stays
+/// `ovvc-daemon`, so a debug run is distinguishable from the window without
+/// looking like a generic build artifact.
+#[cfg(target_os = "linux")]
+fn set_process_name(name: &str) {
+    use std::ffi::CString;
+    let Ok(name) = CString::new(name) else {
+        return;
+    };
+    // Safety: `prctl(PR_SET_NAME, ...)` reads a NUL-terminated string and
+    // copies it into the kernel task name; it has no other precondition.
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, name.as_ptr() as libc::c_ulong, 0, 0, 0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_process_name(_name: &str) {}
+
 /// Run the daemon with explicit arguments; the first item is `argv[0]`.
 pub fn run_from<I, T>(args: I) -> Result<()>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    set_process_name("ovvc-daemon");
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

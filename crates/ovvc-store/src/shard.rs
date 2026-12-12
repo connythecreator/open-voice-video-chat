@@ -411,15 +411,17 @@ fn migrate_legacy_blobs(legacy_path: &Path, root: &Path) -> Result<()> {
             .into());
         }
         let bucket = id.as_bytes()[0] >> 4;
-        if !shards.contains_key(&bucket) {
-            let path = root.join("blobs").join(format!("{bucket:02x}.redb"));
-            let (shard, created) = open_or_create(&path)?;
-            if created || !table_exists(&shard, BLOBS)? {
-                initialize_blobs(&shard)?;
+        let shard = match shards.entry(bucket) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let path = root.join("blobs").join(format!("{bucket:02x}.redb"));
+                let (shard, created) = open_or_create(&path)?;
+                if created || !table_exists(&shard, BLOBS)? {
+                    initialize_blobs(&shard)?;
+                }
+                entry.insert(shard)
             }
-            shards.insert(bucket, shard);
-        }
-        let shard = shards.get(&bucket).expect("inserted above");
+        };
         let write = shard.begin_write()?;
         {
             let mut table = write.open_table(BLOBS)?;

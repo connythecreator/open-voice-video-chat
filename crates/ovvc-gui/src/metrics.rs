@@ -108,6 +108,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn the_layout_metrics_match_the_gate() {
         assert_eq!(TOP_BAR_H, 36.0);
         assert_eq!(SEARCH_H, 28.0);

@@ -100,7 +100,10 @@ use crate::transport::Endpoint;
 /// the `Reply::Friends`/`Reply::SocialSettings` payloads and the
 /// `DaemonEvent::FriendsChanged` refresh event, behind the daemon-only
 /// `social` capability. Every variant is appended, so no discriminant moves.
-pub const IPC_PROTOCOL: &str = "11.10";
+///
+/// Version 11.11 appends `Op::DeleteGuild` for deleting this device's local
+/// copy after leaving, behind the daemon-only `commune-delete` capability.
+pub const IPC_PROTOCOL: &str = "11.11";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -234,7 +237,9 @@ pub const IPC_PROTOCOL: &str = "11.10";
 ///    `Reply::Friends`/`Reply::SocialSettings` payloads and
 ///    `DaemonEvent::FriendsChanged` were appended behind the daemon-only
 ///    `social` capability, so no existing discriminant moves.
-pub const IPC_VERSION: u16 = 37;
+/// 38: protocol 11.11. `Op::DeleteGuild` was appended behind the daemon-only
+///    `commune-delete` capability.
+pub const IPC_VERSION: u16 = 38;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -368,6 +373,11 @@ pub const CAP_VIDEO_OPTIONS: &str = "video-options";
 /// or [`Op::UnblockPeer`], and before expecting `DaemonEvent::FriendsChanged`,
 /// so an older daemon is never asked for an op it cannot decode.
 pub const CAP_SOCIAL: &str = "social";
+/// The daemon can delete a commune's local copy (`Op::DeleteGuild`). The
+/// control is hidden when an older daemon does not advertise it; the name is
+/// deliberately absent from [`CLIENT_CAPABILITIES`], so a new window still
+/// handshakes with an older daemon.
+pub const CAP_COMMUNE_DELETE: &str = "commune-delete";
 /// The stable refusal token a daemon uses when direct messages are restricted
 /// to friends. A frontend may match it without parsing a human sentence.
 pub const DM_FRIENDS_ONLY: &str = "DM_FRIENDS_ONLY";
@@ -401,6 +411,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_EMOJI,
     CAP_VIDEO_OPTIONS,
     CAP_SOCIAL,
+    CAP_COMMUNE_DELETE,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -1302,6 +1313,13 @@ pub enum Op {
     UnblockPeer {
         peer: AuthorId,
     },
+    /// Leave a commune if still a member, then delete its local event log,
+    /// index shard and metadata on this device. Other members keep their
+    /// copies. Appended after [`Op::UnblockPeer`] and gated by
+    /// [`CAP_COMMUNE_DELETE`].
+    DeleteGuild {
+        guild_id: GuildId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1782,8 +1800,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "11.10");
-        assert_eq!(IPC_VERSION, 37);
+        assert_eq!(IPC_PROTOCOL, "11.11");
+        assert_eq!(IPC_VERSION, 38);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
         // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
         // both the audio event and the welcome are unsafe to decode from an
@@ -2192,8 +2210,8 @@ mod tests {
 
     #[test]
     fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.10");
-        assert_eq!(IPC_VERSION, 37);
+        assert_eq!(IPC_PROTOCOL, "11.11");
+        assert_eq!(IPC_VERSION, 38);
     }
 
     #[test]
@@ -2463,19 +2481,27 @@ mod tests {
             .validate()
             .expect("the defaults are valid");
 
-        let mut options = VideoOptions::default();
-        options.screen_width = 1281;
+        let mut options = VideoOptions {
+            screen_width: 1281,
+            ..VideoOptions::default()
+        };
         assert!(options.validate().is_err(), "odd width accepted");
         options.screen_width = 0;
         assert!(options.validate().is_err(), "zero width accepted");
-        options = VideoOptions::default();
-        options.screen_height = 1081;
+        options = VideoOptions {
+            screen_height: 1081,
+            ..VideoOptions::default()
+        };
         assert!(options.validate().is_err(), "odd height accepted");
-        options = VideoOptions::default();
-        options.screen_fps = 0;
+        options = VideoOptions {
+            screen_fps: 0,
+            ..VideoOptions::default()
+        };
         assert!(options.validate().is_err(), "zero fps accepted");
-        options = VideoOptions::default();
-        options.screen_quality = VIDEO_QUALITY_MIN - 1;
+        options = VideoOptions {
+            screen_quality: VIDEO_QUALITY_MIN - 1,
+            ..VideoOptions::default()
+        };
         assert!(
             options.validate().is_err(),
             "quality below the range accepted"
@@ -2689,6 +2715,8 @@ mod tests {
     fn social_is_a_daemon_only_capability_with_stable_refusal_tokens() {
         assert!(DAEMON_CAPABILITIES.contains(&CAP_SOCIAL));
         assert!(CLIENT_CAPABILITIES.contains(&CAP_SOCIAL));
+        assert!(DAEMON_CAPABILITIES.contains(&CAP_COMMUNE_DELETE));
+        assert!(!CLIENT_CAPABILITIES.contains(&CAP_COMMUNE_DELETE));
         assert_eq!(DM_FRIENDS_ONLY, "DM_FRIENDS_ONLY");
         assert_eq!(PEER_BLOCKED, "PEER_BLOCKED");
     }

@@ -13,9 +13,42 @@ use anyhow::Result;
 use clap::Parser;
 use eframe::egui;
 
+/// The stable desktop identity. It must match `packaging/ovvc.desktop`: the
+/// Wayland app id and the X11 `WM_CLASS` are what the shell uses to find the
+/// entry, its icon and its display name.
+pub(crate) const APP_ID: &str = "ovvc";
+/// The X11 `WM_CLASS` class. X11 takes it from `argv[0]`, so the front door
+/// presents this name when it opens the window; the standalone binary has it
+/// already. It must match `StartupWMClass` in `packaging/ovvc.desktop`.
+#[cfg(test)]
+pub(crate) const STARTUP_WM_CLASS: &str = "ovvc-gui";
+/// The name a task manager, dock or resource pane shows.
+pub(crate) const APP_NAME: &str = "OVVC";
+
+/// Name this process the way the desktop identity expects.
+///
+/// `/proc/<pid>/comm` is what process and resource panes list. The executable
+/// is still `ovvc` or `ovvc-gui`; only the visible name changes, so a debug
+/// run does not look like a stray build artifact.
+#[cfg(target_os = "linux")]
+fn set_process_name(name: &str) {
+    use std::ffi::CString;
+    let Ok(name) = CString::new(name) else {
+        return;
+    };
+    // Safety: `prctl(PR_SET_NAME, ...)` reads a NUL-terminated string and
+    // copies it into the kernel task name; it has no other precondition.
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, name.as_ptr() as libc::c_ulong, 0, 0, 0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_process_name(_name: &str) {}
+
 /// The window icon is the same brand asset family as the tray mark, so the
 /// title bar and the tray cannot drift apart.
-fn window_icon() -> std::sync::Arc<egui::IconData> {
+pub(crate) fn window_icon() -> std::sync::Arc<egui::IconData> {
     let icons = crate::brand_icons::WINDOW_ICONS;
     let icon = icons
         .iter()
@@ -92,6 +125,7 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    set_process_name(APP_ID);
     let args = Args::parse_from(args);
     let loaded = ovvc_frontend::setup::load_config(
         args.config.clone(),
@@ -141,7 +175,8 @@ where
     let loading_window = screenshot.is_none() || startup_screenshot.is_some();
     let viewport = if loading_window {
         egui::ViewportBuilder::default()
-            .with_title("ovvc")
+            .with_title(APP_NAME)
+            .with_app_id(APP_ID)
             .with_inner_size([380.0, 244.0])
             .with_min_inner_size([380.0, 244.0])
             .with_resizable(true)
@@ -149,7 +184,8 @@ where
             .with_icon(window_icon())
     } else {
         egui::ViewportBuilder::default()
-            .with_title("ovvc")
+            .with_title(APP_NAME)
+            .with_app_id(APP_ID)
             .with_inner_size([1180.0, 760.0])
             // The design's 760x480 is a comfortable target, not a floor
             // for tiling: a tiled half or quarter must still draw.
@@ -168,7 +204,7 @@ where
         Startup::new(plugin_policy, Instant::now())
     };
     eframe::run_native(
-        "ovvc",
+        APP_NAME,
         options,
         Box::new(move |context| {
             let mut app = App::new(context, endpoint_for_app, client_config, startup);
@@ -192,20 +228,7 @@ fn spawn_daemon(
     config: Option<&Path>,
     profile: Option<&str>,
 ) {
-    let sibling = std::env::current_exe().ok().and_then(|exe| {
-        exe.parent()
-            .map(|parent| parent.join(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX)))
-    });
-    let (binary, via_front_door) = match sibling.filter(|path| path.is_file()) {
-        Some(path) => (path, false),
-        None => match std::env::current_exe() {
-            Ok(exe) if is_front_door(&exe) => (exe, true),
-            _ => (
-                PathBuf::from(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX)),
-                false,
-            ),
-        },
-    };
+    let (binary, via_front_door) = daemon_launch_target(std::env::current_exe().ok().as_deref());
     let mut command = std::process::Command::new(&binary);
     // A one-file install re-enters the same binary with the daemon word; a
     // dedicated daemon binary must not receive it.
@@ -256,9 +279,92 @@ fn spawn_daemon(
     }
 }
 
+/// Which executable should own the daemon for this window.
+///
+/// The multi-call front door re-enters itself with the `daemon` word, so the
+/// daemon can never be an older build than the window. A dedicated
+/// `ovvc-gui` binary uses its sibling `ovvc-daemon` when it exists, then a
+/// sibling `ovvc` front door. It must never re-exec itself with a `daemon`
+/// word: `ovvc-gui` has no such component, so a debug run with no built
+/// daemon would exit on an unknown argument and leave no tray.
+fn daemon_launch_target(current: Option<&Path>) -> (PathBuf, bool) {
+    let daemon = format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX);
+    let Some(exe) = current else {
+        return (PathBuf::from(daemon), false);
+    };
+    let sibling = exe
+        .parent()
+        .map(|parent| parent.join(&daemon))
+        .filter(|path| path.is_file());
+    let front = exe
+        .parent()
+        .map(|parent| parent.join(format!("ovvc{}", std::env::consts::EXE_SUFFIX)))
+        .filter(|path| path.is_file());
+    choose_daemon_target(exe, sibling, front)
+}
+
+/// The pure part of [`daemon_launch_target`], so the debug fallback is testable.
+fn choose_daemon_target(
+    current: &Path,
+    sibling: Option<PathBuf>,
+    front: Option<PathBuf>,
+) -> (PathBuf, bool) {
+    if is_front_door(current) {
+        return (current.to_path_buf(), true);
+    }
+    if let Some(sibling) = sibling {
+        return (sibling, false);
+    }
+    if let Some(front) = front {
+        return (front, true);
+    }
+    (
+        PathBuf::from(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX)),
+        false,
+    )
+}
+
 /// Whether this executable is the multi-call `ovvc` front door.
 fn is_front_door(exe: &Path) -> bool {
     exe.file_stem()
         .and_then(|stem| stem.to_str())
         .is_some_and(|stem| stem.eq_ignore_ascii_case("ovvc"))
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn the_desktop_entry_matches_the_window_identity() {
+        let desktop = include_str!("../../../packaging/ovvc.desktop");
+        assert!(desktop.contains(&format!("Name={APP_NAME}")));
+        assert!(desktop.contains(&format!("StartupWMClass={STARTUP_WM_CLASS}")));
+        assert!(desktop.contains("Icon=ovvc"));
+    }
+
+    #[test]
+    fn a_standalone_gui_never_reexecs_itself_as_a_daemon() {
+        let gui = Path::new("/tmp/ovvc-gui");
+        let (binary, via_front_door) = choose_daemon_target(gui, None, None);
+        assert_eq!(
+            binary,
+            PathBuf::from(format!("ovvc-daemon{}", std::env::consts::EXE_SUFFIX))
+        );
+        assert!(!via_front_door);
+        assert_ne!(binary.as_path(), gui);
+
+        let (binary, via_front_door) =
+            choose_daemon_target(gui, None, Some(PathBuf::from("/tmp/ovvc")));
+        assert_eq!(binary, PathBuf::from("/tmp/ovvc"));
+        assert!(via_front_door);
+    }
+
+    #[test]
+    fn the_front_door_reenters_itself() {
+        let front = Path::new("/tmp/ovvc");
+        let (binary, via_front_door) = choose_daemon_target(front, None, None);
+        assert_eq!(binary, front);
+        assert!(via_front_door);
+    }
 }

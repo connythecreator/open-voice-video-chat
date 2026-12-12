@@ -1029,6 +1029,18 @@ pub trait Storage: Send {
         identity: &Identity,
     ) -> Result<Option<SignedEvent>>;
 
+    /// Leave if still a member, then delete this device's copy of a guild:
+    /// its event log directory, index shard and metadata row.
+    ///
+    /// Other members keep their copies; this is not a signed delete-for-all.
+    /// Backends that cannot delete refuse rather than claiming success.
+    fn delete_guild(&mut self, guild_id: GuildId, identity: &Identity) -> Result<()> {
+        let _ = (guild_id, identity);
+        Err(CoreError::InvalidInput(
+            "this storage backend does not support deleting a commune".to_string(),
+        ))
+    }
+
     // --- convenience lookups --------------------------------------------
     /// Resolve a guild by exact name, hex id, or hex id prefix.
     fn find_guild(&self, needle: &str) -> Result<GuildMeta> {

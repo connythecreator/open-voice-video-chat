@@ -22,8 +22,8 @@ use ovvc_core::{
 };
 use ovvc_frontend::{Presence, format_date, reaction_label};
 use ovvc_ipc::{
-    AudioDeviceDto, FriendState, PolicyView, PresencePolicy, RequestPolicy, SearchHit,
-    VoiceAudioStats,
+    AudioDeviceDto, CAP_COMMUNE_DELETE, FriendState, PolicyView, PresencePolicy, RequestPolicy,
+    SearchHit, VoiceAudioStats,
 };
 
 use crate::markdown;
@@ -45,7 +45,6 @@ enum DetailItem {
     Avatar,
     Bio,
     Presence,
-    Pronouns,
     Connection,
     Theme,
     Notifications,
@@ -88,11 +87,6 @@ const DETAIL_ROWS: &[DetailRow] = &[
         item: DetailItem::Presence,
         min: DetailLevel::Simple,
         label: "presence",
-    },
-    DetailRow {
-        item: DetailItem::Pronouns,
-        min: DetailLevel::Advanced,
-        label: "pronouns",
     },
     DetailRow {
         item: DetailItem::Connection,
@@ -195,13 +189,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         draw_setup_page(ui, state, actions, &t);
         return;
     }
-    if state.screen != ScreenView::Chat {
+    if state.screen != ScreenView::Chat
+        && !matches!(
+            state.screen,
+            ScreenView::Settings | ScreenView::CommuneSettings
+        )
+    {
         close_underlying_dialogs(state);
     }
     match state.screen {
         ScreenView::Chat => {}
-        ScreenView::Settings => {
+        ScreenView::Settings | ScreenView::CommuneSettings => {
             draw_settings_page(ui, state, actions, &t);
+            // Settings can open a leave/delete confirmation. The dialog layer
+            // belongs to the whole window, not only to chat.
+            draw_dialogs(ui.ctx(), state, actions, &t);
             return;
         }
         ScreenView::NetworkMap => {
@@ -285,7 +287,7 @@ fn draw_top_bar(
                 ui.add_space(6.0);
 
                 // `[members]` and `[config]` have moved into the member rail:
-                // `[M]` in its header and `[T]` in the current-user card.
+                // `[M]` in its header and the painted settings icon in the user card.
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     // The design order reads `[dms] find: field` left to right.
                     // A right-to-left layout adds the rightmost widget first, so
@@ -502,7 +504,7 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) 
                 }
                 if !state.connected || state.daemon_error.is_some() {
                     separator(ui, t);
-                    ui.label(RichText::new("! daemon").size(m::TYPE_SMALL).color(t.red));
+                    ui.label(RichText::new("! offline").size(m::TYPE_SMALL).color(t.red));
                 }
                 if facts.online {
                     separator(ui, t);
@@ -647,6 +649,15 @@ fn draw_channel_sidebar(
             // Invite and join no longer sit under the commune name. The guild
             // tabs keep them, and a direct conversation has no membership row.
             ui.add_space(2.0);
+            // Commune administration belongs with the commune, above the text
+            // and voice channels. Personal settings are a separate window and
+            // never appear in this nav.
+            if !direct && state.selected_guild.is_some() && commune_settings_row(ui, t).clicked() {
+                state.settings_tab = SettingsTab::Overview;
+                state.settings_search.clear();
+                state.screen = ScreenView::CommuneSettings;
+            }
+            ui.add_space(2.0);
 
             // A channel this account may not view stays out of the sidebar,
             // even when the tree still carries its row. Its unread count is
@@ -735,6 +746,42 @@ fn draw_channel_sidebar(
                     }
                 });
         });
+}
+
+/// The commune settings entry above the channel tree. It is a real icon and a
+/// full-width row, not a bracketed pseudo-accelerator.
+fn commune_settings_row(ui: &mut egui::Ui, t: &theme::Palette) -> egui::Response {
+    let row_height = m::INTERACT_H.max(preferences::row_height(ui.ctx()));
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height), Sense::click());
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        node.set_label("commune settings");
+    });
+    if ui.is_rect_visible(rect) {
+        let hover = ui.ctx().animate_bool_with_time(
+            response.id.with("hover"),
+            response.hovered(),
+            motion::select_time(ui.ctx()),
+        );
+        let fill = motion::blend(Color32::TRANSPARENT, t.hover, hover);
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        let icon = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 12.0, rect.center().y),
+            egui::vec2(14.0, 14.0),
+        );
+        crate::widgets::paint_icon(ui.painter(), icon, Icon::Settings, t.muted);
+        ui.painter().text(
+            egui::pos2(rect.left() + 26.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            "commune settings",
+            FontId::monospace(m::TYPE_SMALL),
+            t.text,
+        );
+    }
+    focus_ring(ui, &response, t);
+    tooltip(response, "Commune settings: overview, roles and plugins", t)
 }
 
 fn channel_row(
@@ -1105,7 +1152,7 @@ fn current_user_card(
     } else {
         text_ui.label(
             RichText::new(format!(
-                "{} {}  ! daemon",
+                "{} {}  ! offline",
                 Presence::from(PresenceStatus::Offline).glyph(),
                 Presence::from(PresenceStatus::Offline).name()
             ))
@@ -1114,23 +1161,23 @@ fn current_user_card(
         );
     }
 
-    let theme_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.right() - 28.0, rect.top() + 3.0),
-        egui::vec2(24.0, 16.0),
+    let settings_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 30.0, rect.top() + 5.0),
+        egui::vec2(24.0, 24.0),
     );
-    let mut theme_ui = ui.new_child(
+    let mut settings_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(theme_rect)
+            .max_rect(settings_rect)
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
-    if theme_ui
-        .add(
-            egui::Button::new(RichText::new("[T]").size(m::TYPE_SMALL).color(t.accent))
-                .frame(false),
-        )
-        .on_hover_text("open theme settings")
-        .on_hover_text("open theme settings")
-        .clicked()
+    if icon_button(
+        &mut settings_ui,
+        Icon::Appearance,
+        "settings",
+        "Open your settings",
+        t,
+    )
+    .clicked()
     {
         state.settings_tab = SettingsTab::Preferences;
         state.screen = ScreenView::Settings;
@@ -1323,7 +1370,7 @@ fn draw_central(
                             );
                             ui.label(
                                 RichText::new(
-                                    "the daemon has more events here than this account can see",
+                                    "there is more history here than this account can see",
                                 )
                                 .size(t.small)
                                 .color(t.faint),
@@ -1458,8 +1505,7 @@ fn draw_channel_denied(
                 .color(t.faint),
         );
         ui.add_space(8.0);
-        if icon_text_button(ui, "r", "retry", "Ask the daemon for this channel again", t).clicked()
-        {
+        if icon_text_button(ui, "r", "retry", "Reload this channel", t).clicked() {
             actions.push(Action::RetryChannelAccess {
                 guild_id,
                 channel_id,
@@ -1467,7 +1513,7 @@ fn draw_channel_denied(
         }
         if retrying {
             ui.label(
-                RichText::new("-- asking the daemon again --")
+                RichText::new("-- reloading this channel --")
                     .size(t.small)
                     .color(t.muted),
             );
@@ -1495,8 +1541,7 @@ fn draw_channel_history_failed(
         ui.add_space(4.0);
         ui.add(egui::Label::new(RichText::new(error).size(t.small).color(t.muted)).wrap());
         ui.add_space(8.0);
-        if icon_text_button(ui, "r", "retry", "Ask the daemon for this channel again", t).clicked()
-        {
+        if icon_text_button(ui, "r", "retry", "Reload this channel", t).clicked() {
             actions.push(Action::RetryChannelAccess {
                 guild_id,
                 channel_id,
@@ -1504,7 +1549,7 @@ fn draw_channel_history_failed(
         }
         if retrying {
             ui.label(
-                RichText::new("-- asking the daemon again --")
+                RichText::new("-- reloading this channel --")
                     .size(t.small)
                     .color(t.muted),
             );
@@ -1546,7 +1591,7 @@ fn onboarding(
                 ui.add(egui::Label::new(RichText::new(error).color(t.red).size(m::TYPE_SMALL)).wrap());
             }
             ui.add_space(10.0);
-            if icon_text_button(ui, "r", "retry", "Ask the daemon again", t).clicked() {
+            if icon_text_button(ui, "r", "retry", "Retry", t).clicked() {
                 actions.push(Action::Refresh);
             }
         } else if state.guilds.is_empty() {
@@ -1579,13 +1624,13 @@ fn onboarding(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "the daemon may still be creating it; retry, or pick another commune",
+                    "it may still be starting; retry, or pick another commune",
                 )
                 .size(m::TYPE_LABEL)
                 .color(t.muted),
             );
             ui.add_space(10.0);
-            if icon_text_button(ui, "r", "retry", "Ask the daemon again", t).clicked() {
+            if icon_text_button(ui, "r", "retry", "Retry", t).clicked() {
                 actions.push(Action::Refresh);
             }
         } else {
@@ -2743,6 +2788,7 @@ fn thread_marker(
 /// `hover` fill only — no border — as the approved focused-row frame shows.
 /// Reply, react and more share one micro-text row; the menu buttons use a flat
 /// `Button` so no submenu arrow changes the band's geometry.
+#[allow(clippy::too_many_arguments)]
 fn message_control_band(
     ui: &mut egui::Ui,
     state: &AppState,
@@ -2801,10 +2847,9 @@ fn message_control_band(
     }
 
     if !message.deleted
-        && channel_id.is_some()
-        && (!state.dm.open || channel_id != state.dm.channel)
+        && let Some(channel) = channel_id
+        && (!state.dm.open || Some(channel) != state.dm.channel)
     {
-        let channel = channel_id.expect("checked above");
         let unavailable = state.create_thread_unavailable(guild_id, channel);
         let reason = unavailable
             .clone()
@@ -3337,6 +3382,8 @@ fn draw_dialogs(
         Dialog::Join => "join commune",
         Dialog::Invite => "invite",
         Dialog::Profile => "profile",
+        Dialog::LeaveGuild => "leave commune",
+        Dialog::DeleteGuild => "delete commune from this device",
         Dialog::Errors => "errors",
         Dialog::None => return,
     };
@@ -3353,6 +3400,11 @@ fn draw_dialogs(
             Dialog::Profile => 460.0,
             Dialog::Errors => 560.0,
             _ => 420.0,
+        })
+        .max_width(match state.dialog {
+            Dialog::Profile => 460.0,
+            Dialog::Errors => 560.0,
+            _ => 520.0,
         })
         .show(ctx, |ui| {
             match state.dialog {
@@ -3596,7 +3648,7 @@ fn draw_dialogs(
                         } else if addresses.is_empty() {
                             ui.label(
                                 RichText::new(
-                                    "no shareable address yet: wait a moment for the daemon to report a listener, or set the public invite address in settings > network.",
+                                    "no shareable address yet: wait a moment for a listener, or set the public invite address in settings > network.",
                                 )
                                 .size(m::TYPE_MICRO)
                                 .color(t.yellow),
@@ -3682,6 +3734,74 @@ fn draw_dialogs(
                     });
                 }
                 Dialog::Profile => profile_panel(ui, state, actions, t),
+                Dialog::LeaveGuild => {
+                    let name = state
+                        .commune_action
+                        .and_then(|guild_id| {
+                            state
+                                .guilds
+                                .iter()
+                                .find(|guild| guild.id == guild_id)
+                        })
+                        .map(|guild| guild.name.clone())
+                        .unwrap_or_else(|| "this commune".to_string());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Leave {name}? The history stays on this device; rejoin with an invite."
+                            ))
+                            .size(m::TYPE_SMALL)
+                            .color(t.text),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "[ leave commune ]", t).clicked() {
+                            if let Some(guild_id) = state.commune_action {
+                                actions.push(Action::LeaveGuild { guild_id });
+                            }
+                            state.dialog = Dialog::None;
+                        }
+                        if option_button(ui, "cancel", "Keep the commune", false, t).clicked() {
+                            state.dialog = Dialog::None;
+                        }
+                    });
+                }
+                Dialog::DeleteGuild => {
+                    let name = state
+                        .commune_action
+                        .and_then(|guild_id| {
+                            state
+                                .guilds
+                                .iter()
+                                .find(|guild| guild.id == guild_id)
+                        })
+                        .map(|guild| guild.name.clone())
+                        .unwrap_or_else(|| "this commune".to_string());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Delete {name} from this device? This removes the local copy and its history. Other members keep their copy; this cannot be undone."
+                            ))
+                            .size(m::TYPE_SMALL)
+                            .color(t.text),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "[ delete from this device ]", t).clicked() {
+                            if let Some(guild_id) = state.commune_action {
+                                actions.push(Action::DeleteGuild { guild_id });
+                            }
+                            state.dialog = Dialog::None;
+                        }
+                        if option_button(ui, "cancel", "Keep the local copy", false, t).clicked() {
+                            state.dialog = Dialog::None;
+                        }
+                    });
+                }
                 Dialog::Errors => errors_panel(ui, state, t),
                 Dialog::None => {}
             }
@@ -3730,13 +3850,19 @@ fn errors_panel(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
                         continue;
                     };
                     let selected = state.error_selected.as_deref() == Some(entry.code);
-                    let row = format!(
-                        "{}  {}  [{}]  ×{}  {}",
-                        code.id,
-                        code.title,
-                        code.class.label(),
-                        entry.count,
-                        error_time(entry.at_ms)
+                    // The dialog is bounded, so a long registry title or a
+                    // large repeat count must not widen it. The full title and
+                    // detail stay in the pane below.
+                    let row = ovvc_frontend::elide(
+                        &format!(
+                            "{}  {}  [{}]  ×{}  {}",
+                            code.id,
+                            code.title,
+                            code.class.label(),
+                            entry.count,
+                            error_time(entry.at_ms)
+                        ),
+                        72,
                     );
                     if ui
                         .selectable_label(
@@ -3762,21 +3888,32 @@ fn errors_panel(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
         .and_then(ovvc_frontend::error_code_by_id);
     if let Some(code) = selected {
         let (kind, colour) = alert_style(Some(code.class), t);
-        ui.label(
-            RichText::new(format!("{kind}  {}  {}", code.id, code.title))
-                .size(m::TYPE_LABEL)
-                .color(colour),
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{kind}  {}  {}", code.id, code.title))
+                    .size(m::TYPE_LABEL)
+                    .color(colour),
+            )
+            .wrap(),
         );
-        ui.label(RichText::new(code.detail).size(m::TYPE_SMALL).color(t.text));
-        ui.label(
-            RichText::new(format!("do: {}", code.action))
-                .size(m::TYPE_SMALL)
-                .color(t.muted),
+        ui.add(
+            egui::Label::new(RichText::new(code.detail).size(m::TYPE_SMALL).color(t.text)).wrap(),
         );
-        ui.label(
-            RichText::new(format!("expected cause: {}", code.class.expected_cause()))
-                .size(m::TYPE_MICRO)
-                .color(t.faint),
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("do: {}", code.action))
+                    .size(m::TYPE_SMALL)
+                    .color(t.muted),
+            )
+            .wrap(),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("expected cause: {}", code.class.expected_cause()))
+                    .size(m::TYPE_MICRO)
+                    .color(t.faint),
+            )
+            .wrap(),
         );
     }
 
@@ -3863,11 +4000,6 @@ fn current_audio_device(name: &str) -> &str {
     if name.is_empty() { "default" } else { name }
 }
 
-/// One capture or playback picker, returning the device the person clicked.
-///
-/// `default` is always offered because it follows the desktop sound server and
-/// is valid even when enumeration returns nothing.
-
 /// Apply a change to the daemon's video options and echo it locally before
 /// the reply arrives. The UI only offers values the backend accepts.
 fn update_video_options(
@@ -3935,6 +4067,10 @@ fn video_preview(ui: &mut egui::Ui, texture: &egui::TextureHandle, t: &theme::Pa
     );
 }
 
+/// One capture or playback picker, returning the device the person clicked.
+///
+/// `default` is always offered because it follows the desktop sound server and
+/// is valid even when enumeration returns nothing.
 fn audio_device_picker(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -3945,9 +4081,19 @@ fn audio_device_picker(
 ) -> Option<String> {
     let mut chosen = None;
     let selected_text = if current == "default" {
-        "default (system)"
+        "default (system)".to_string()
     } else {
-        current
+        devices
+            .iter()
+            .find(|device| device.name == current)
+            .map(|device| {
+                if device.description.is_empty() {
+                    device.name.clone()
+                } else {
+                    device.description.clone()
+                }
+            })
+            .unwrap_or_else(|| current.to_string())
     };
     let response = egui::ComboBox::from_id_salt(id_salt)
         .selected_text(RichText::new(selected_text).size(m::TYPE_SMALL))
@@ -3964,12 +4110,22 @@ fn audio_device_picker(
                 .filter(|device| if input { device.input } else { device.output })
             {
                 let selected = current == device.name;
-                let text = if device.description.is_empty() {
+                let label = if device.description.is_empty() {
                     device.name.clone()
                 } else {
-                    format!("{}  {}", device.name, device.description)
+                    device.description.clone()
                 };
-                if ui.selectable_label(selected, text).clicked() {
+                let response = ui.selectable_label(selected, label);
+                // The stable name is what the backend opens; the friendly
+                // description is what the person reads. Keep the name available
+                // as a tooltip instead of putting a device path in the row.
+                let response = if device.description.is_empty() || device.name == device.description
+                {
+                    response
+                } else {
+                    response.on_hover_text(format!("device: {}", device.name))
+                };
+                if response.clicked() {
                     chosen = Some(device.name.clone());
                 }
             }
@@ -4026,7 +4182,7 @@ fn theme_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
 /// The member profile window, including its edit mode for your own profile.
 ///
 /// The read-only section shows the server-resolved fields; editing only turns
-/// about, pronouns and links into drafts. Nothing is sent until `[ save ]`
+/// about and links into drafts. Nothing is sent until `[ save ]`
 /// validates and trims them, so a half-typed link stays local.
 fn profile_panel(
     ui: &mut egui::Ui,
@@ -4231,16 +4387,6 @@ fn profile_panel(
                 .hint_text("a short introduction"),
         );
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("pronouns").size(m::TYPE_LABEL).color(t.muted));
-            ui.add(
-                egui::TextEdit::singleline(&mut state.profile_pronouns)
-                    .frame(field_frame(t))
-                    .desired_width(180.0)
-                    .hint_text("they/them"),
-            );
-        });
-        ui.add_space(4.0);
         ui.label(
             RichText::new("links (one http(s) link per line)")
                 .size(m::TYPE_LABEL)
@@ -4312,18 +4458,6 @@ fn profile_panel(
             );
         }
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("pronouns").size(m::TYPE_SMALL).color(t.muted));
-            ui.label(
-                RichText::new(if profile.pronouns.trim().is_empty() {
-                    "(none)".to_string()
-                } else {
-                    profile.pronouns.clone()
-                })
-                .size(m::TYPE_SMALL)
-                .color(t.bright),
-            );
-        });
         section_header(ui, "links", t);
         if profile.links.is_empty() {
             ui.label(RichText::new("(none)").size(m::TYPE_SMALL).color(t.faint));
@@ -4735,6 +4869,7 @@ fn settings_tab_icon(tab: SettingsTab) -> Icon {
         SettingsTab::Language => Icon::Category,
         SettingsTab::Advanced => Icon::Diagnostics,
         SettingsTab::Network => Icon::Network,
+        SettingsTab::Overview => Icon::Settings,
         SettingsTab::Roles => Icon::Roles,
         #[cfg(feature = "unbacked-ui")]
         SettingsTab::Plugins => Icon::Plugins,
@@ -4754,6 +4889,7 @@ fn first_setting_key(tab: SettingsTab) -> &'static str {
         SettingsTab::Language => "language",
         SettingsTab::Advanced => "diagnostics",
         SettingsTab::Network => "state",
+        SettingsTab::Overview => "leave or delete",
         SettingsTab::Roles => "roles",
         #[cfg(feature = "unbacked-ui")]
         SettingsTab::Plugins => "installed",
@@ -4762,9 +4898,9 @@ fn first_setting_key(tab: SettingsTab) -> &'static str {
 
 /// The tabs the left nav currently shows. The filter is a case-insensitive
 /// label match; an empty filter shows every tab this build and commune offer.
-fn settings_filtered_tabs(state: &AppState) -> Vec<SettingsTab> {
+fn settings_filtered_tabs(state: &AppState, scope: SettingsScope) -> Vec<SettingsTab> {
     let query = state.settings_search.trim().to_lowercase();
-    let tabs = SettingsTab::tabs(state);
+    let tabs = SettingsTab::tabs_for_scope(state, scope);
     if query.is_empty() {
         tabs
     } else {
@@ -4840,6 +4976,7 @@ fn settings_nav(
     _actions: &mut Vec<Action>,
     t: &theme::Palette,
     width: f32,
+    scope: SettingsScope,
 ) {
     ui.vertical(|ui| {
         ui.set_min_width(width);
@@ -4847,7 +4984,10 @@ fn settings_nav(
         let search = ui.add(
             egui::TextEdit::singleline(&mut state.settings_search)
                 .frame(field_frame(t))
-                .desired_width(width)
+                // The frame adds horizontal padding; asking for the full nav
+                // width would push the rail past the window and clip the
+                // slider's right edge.
+                .desired_width((width - 12.0).max(40.0))
                 .hint_text("search settings"),
         );
         search.widget_info(|| {
@@ -4855,10 +4995,10 @@ fn settings_nav(
         });
         ui.add_space(8.0);
 
-        let tabs = settings_filtered_tabs(state);
+        let tabs = settings_filtered_tabs(state, scope);
         egui::ScrollArea::vertical()
             .id_salt("settings-nav")
-            .auto_shrink([false, false])
+            .auto_shrink([true, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let mut previous_scope: Option<SettingsScope> = None;
@@ -4891,12 +5031,18 @@ fn settings_nav(
 }
 
 /// A read-only row for a setting this build does not back yet. It never paints
-/// a toggle, so it cannot imply a write that does not exist.
+/// a toggle, so it cannot imply a write that does not exist. The row is a
+/// design-review aid: a release build hides it together with the rest of the
+/// unbacked surface.
+#[cfg(feature = "unbacked-ui")]
 fn planned_row(ui: &mut egui::Ui, label: &'static str, reason: &str, t: &theme::Palette) {
     settings_label(ui, label, Some("planned"), t);
     ui.label(RichText::new(reason).size(m::TYPE_SMALL).color(t.muted));
     row_divider(ui, t);
 }
+
+#[cfg(not(feature = "unbacked-ui"))]
+fn planned_row(_ui: &mut egui::Ui, _label: &'static str, _reason: &str, _t: &theme::Palette) {}
 
 /// How many setting columns the changer uses at this workspace width. This is
 /// the whole central width, not the post-nav content box, so a 1180px window
@@ -4948,8 +5094,8 @@ fn partition_groups(groups: &[SettingsGroup], columns: usize) -> Vec<Vec<usize>>
     // in c columns; cut[c][i] remembers the start of the last bucket.
     let mut dp = vec![vec![usize::MAX; n + 1]; k + 1];
     let mut cut = vec![vec![0usize; n + 1]; k + 1];
-    for i in 1..=n {
-        dp[1][i] = weight(0, i);
+    for (i, cell) in dp[1].iter_mut().enumerate().skip(1) {
+        *cell = weight(0, i);
     }
     for c in 2..=k {
         for i in c..=n {
@@ -4987,7 +5133,7 @@ fn setting_description(key: &str, level: DetailLevel) -> &'static str {
         "allow non-friend dms" => (
             "Let people who are not friends start a direct message.",
             "Controls whether a message from a stranger can open a direct-message chat.",
-            "off by default; this window holds the choice until the daemon stores it.",
+            "off by default; this window holds the choice until it is saved.",
         ),
         "friend requests" => (
             "Choose who may send you a friend request.",
@@ -5001,8 +5147,8 @@ fn setting_description(key: &str, level: DetailLevel) -> &'static str {
         ),
         "blocked users" => (
             "People you have blocked.",
-            "Shows the blocked count; managing the list is planned.",
-            "the list is not stored by this build yet.",
+            "Shows who is blocked; unblock them in the list below.",
+            "a blocked member cannot open a direct message or send a friend request.",
         ),
         "push-to-talk key" => (
             "The key that opens the microphone while held.",
@@ -5022,7 +5168,7 @@ fn setting_description(key: &str, level: DetailLevel) -> &'static str {
         "proxy" => (
             "Route the commune through a proxy.",
             "A proxy address would be used for outbound connections.",
-            "planned; the daemon has no proxy setting yet.",
+            "planned; no proxy setting yet.",
         ),
         "screen-reader hints" => (
             "Add extra spoken hints around controls.",
@@ -5079,11 +5225,6 @@ fn setting_description(key: &str, level: DetailLevel) -> &'static str {
             "Publishes a display name for this commune.",
             "stored as a profile event; a blank name is refused before it is sent.",
         ),
-        "pronouns" => (
-            "How others should refer to you.",
-            "Shows the pronouns published in your commune profile.",
-            "free text in the profile; empty means not set.",
-        ),
         "bio" => (
             "A short description of you.",
             "Shows the about text from your commune profile.",
@@ -5096,13 +5237,13 @@ fn setting_description(key: &str, level: DetailLevel) -> &'static str {
         ),
         "input device" => (
             "Pick the microphone this window uses.",
-            "Selects the capture device reported by the daemon.",
-            "device name from the daemon's audio list; default follows the system.",
+            "Selects the capture device reported by the app.",
+            "device name from the audio list; default follows the system.",
         ),
         "output device" => (
             "Pick the speakers this window uses.",
-            "Selects the playback device reported by the daemon.",
-            "device name from the daemon's audio list; default follows the system.",
+            "Selects the playback device reported by the app.",
+            "device name from the audio list; default follows the system.",
         ),
         "push-to-talk" => (
             "Hold a key to speak instead of an open microphone.",
@@ -5111,7 +5252,7 @@ fn setting_description(key: &str, level: DetailLevel) -> &'static str {
         ),
         "state" => (
             "Whether this commune is reachable right now.",
-            "Shows the daemon's online state and the action to change it.",
+            "Shows this commune's online state and the action to change it.",
             "net:online / net:offline from the connection snapshot.",
         ),
         "invite a friend" => (
@@ -5127,7 +5268,7 @@ fn setting_description(key: &str, level: DetailLevel) -> &'static str {
         "public invite address" => (
             "The address friends on other networks dial.",
             "Overrides the address placed first in an invite.",
-            "/ip4/<ip>/tcp/<port> or /dns4/<name>/tcp/<port>; no UPnP is used.",
+            "/ip4/<ip>/tcp/<port> or /dns4/<name>/tcp/<port>; UPnP/NAT-PMP can fill it when ticked.",
         ),
         "dial address" => (
             "A peer address to connect to directly.",
@@ -5141,38 +5282,38 @@ fn setting_description(key: &str, level: DetailLevel) -> &'static str {
         ),
         "peers" => (
             "How many other machines are connected.",
-            "Shows the peer count from the daemon.",
+            "Shows the connected peer count.",
             "0 means waiting; the count comes from the connection snapshot.",
         ),
-        "policy (read-only)" => (
+        "policy" => (
             "The commune's rules, shown but not editable here.",
             "Displays guild axes, floors and the effective policy.",
-            "read-only rows; raised values are marked with *.",
+            "view-only rows; raised values are marked with *.",
         ),
         "desktop notifications" => (
             "Show desktop popups for new messages.",
-            "Toggles desktop notifications from the daemon.",
+            "Toggles desktop notifications.",
             "notification_settings.desktop true/false.",
         ),
         "do not disturb" => (
             "Silence alerts while you focus.",
             "Suppresses in-app and desktop alerts.",
-            "notification_settings.dnd true/false; quiet hours add a UTC window.",
+            "silences alerts; quiet hours add a daily window.",
         ),
         "quiet hours" => (
             "A daily window when alerts stay quiet.",
-            "Sets the start and end time in UTC.",
-            "HH:MM start to HH:MM end, stored by the daemon as UTC.",
+            "Sets the start and end time.",
+            "HH:MM start to HH:MM end, repeated daily.",
         ),
         "microphone level" => (
             "See how loud your microphone is while a call is open.",
             "A live level meter from the call's capture.",
-            "linear RMS, updated with the daemon's audio stats; no meter outside a call.",
+            "input level, updated during a call; no meter outside a call.",
         ),
         "camera device" => (
             "Pick which camera this window opens.",
-            "The daemon opens the camera by index; the source reports its own size and rate.",
-            "V4L2 index 0-3; native resolution and frame rate.",
+            "The camera is chosen by index; it reports its own size and rate.",
+            "camera 0-3; native resolution and frame rate.",
         ),
         "screen resolution" => (
             "Choose how large your shared screen is.",
@@ -5276,7 +5417,7 @@ fn preview_reduced_motion(ui: &mut egui::Ui, state: &AppState, t: &theme::Palett
         },
         t,
     );
-    let width = ui.available_width().min(220.0).max(60.0);
+    let width = ui.available_width().clamp(60.0, 220.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::hover());
     ui.painter().rect_stroke(
         rect,
@@ -5589,7 +5730,7 @@ fn notifications_rows(
         }
     });
     ui.label(
-        RichText::new("quiet hours are UTC; the daemon has no timezone database")
+        RichText::new("the window repeats daily")
             .size(m::TYPE_SMALL)
             .color(t.muted),
     );
@@ -5987,11 +6128,9 @@ fn roles_tab(
     let writable = state.can_write_roles();
     if !writable {
         ui.label(
-            RichText::new(
-                "read-only: this daemon does not advertise role-write, so role changes cannot be saved from here",
-            )
-            .size(m::TYPE_SMALL)
-            .color(t.yellow),
+            RichText::new("read-only: this build cannot save role changes here")
+                .size(m::TYPE_SMALL)
+                .color(t.yellow),
         );
         ui.add_space(4.0);
     }
@@ -6822,9 +6961,7 @@ fn settings_list(
 fn settings_description(tab: SettingsTab) -> &'static str {
     match tab {
         SettingsTab::User => "identity and profile: who you are in this commune",
-        SettingsTab::Privacy => {
-            "who can reach you, and what a friend sees; the daemon stores these locally"
-        }
+        SettingsTab::Privacy => "who can reach you, and what a friend sees; saved locally",
         SettingsTab::Notifications => "desktop alerts, do not disturb and quiet hours",
         SettingsTab::Preferences => "appearance: how this window looks and moves",
         SettingsTab::Accessibility => "accessibility: make the window easier to read and operate",
@@ -6834,7 +6971,8 @@ fn settings_description(tab: SettingsTab) -> &'static str {
         SettingsTab::Keybinds => "keys for voice and calls; push-to-talk is fixed to F8 here",
         SettingsTab::Language => "language, time and date formats; these are planned",
         SettingsTab::Advanced => "diagnostics, the network map and developer tools",
-        SettingsTab::Network => "listen and dial addresses, peers, mDNS and the online state",
+        SettingsTab::Network => "this device's addresses, peers and online state",
+        SettingsTab::Overview => "this commune's lifecycle and administration",
         SettingsTab::Roles => "roles, permission bits, channel overrides and the role audit trail",
         #[cfg(feature = "unbacked-ui")]
         SettingsTab::Plugins => {
@@ -6858,38 +6996,57 @@ fn settings_groups(tab: SettingsTab) -> Vec<SettingsGroup> {
         ],
         SettingsTab::Notifications => vec![
             group(3, notifications_rows),
+            #[cfg(feature = "unbacked-ui")]
             group(5, notifications_planned_group),
         ],
         SettingsTab::Preferences => vec![
             group(2, appearance_look_group),
             group(2, appearance_layout_group),
+            #[cfg(feature = "unbacked-ui")]
             group(3, appearance_messages_group),
+            #[cfg(feature = "unbacked-ui")]
             group(3, appearance_content_group),
         ],
         SettingsTab::Accessibility => vec![
             group(4, accessibility_live_group),
+            #[cfg(feature = "unbacked-ui")]
             group(3, accessibility_planned_group),
         ],
         SettingsTab::VoiceVideo => vec![
             group(5, voice_audio_group),
             group(3, voice_camera_group),
             group(7, voice_screen_group),
+            #[cfg(feature = "unbacked-ui")]
             group(12, voice_processing_group),
         ],
         SettingsTab::Keybinds => vec![
             group(2, keybinds_live_group),
+            #[cfg(feature = "unbacked-ui")]
             group(7, keybinds_planned_group),
         ],
-        SettingsTab::Language => vec![group(4, language_group)],
+        SettingsTab::Language => {
+            #[cfg(feature = "unbacked-ui")]
+            {
+                vec![group(4, language_group)]
+            }
+            #[cfg(not(feature = "unbacked-ui"))]
+            {
+                Vec::new()
+            }
+        }
         SettingsTab::Advanced => vec![
             group(2, advanced_links_group),
+            #[cfg(feature = "unbacked-ui")]
             group(2, advanced_network_group),
+            #[cfg(feature = "unbacked-ui")]
             group(3, advanced_developer_group),
         ],
         SettingsTab::Network => vec![
             group(5, network_state_group),
             group(8, network_address_group),
+            group(3, network_transport_group),
         ],
+        SettingsTab::Overview => vec![group(4, commune_lifecycle_group)],
         SettingsTab::Roles => vec![group(20, roles_tab)],
         #[cfg(feature = "unbacked-ui")]
         SettingsTab::Plugins => vec![group(6, plugins_group)],
@@ -6976,25 +7133,6 @@ fn profile_identity_group(
     );
     row_divider(ui, t);
 
-    if visible(DetailItem::Pronouns, state.detail_level) {
-        settings_label(ui, "pronouns", Some(detail_tag(DetailItem::Pronouns)), t);
-        let pronouns = state
-            .profile
-            .as_ref()
-            .map(|profile| profile.pronouns.clone())
-            .unwrap_or_default();
-        settings_value(
-            ui,
-            if pronouns.trim().is_empty() {
-                "(not set; edit your profile)"
-            } else {
-                &pronouns
-            },
-            t,
-        );
-        row_divider(ui, t);
-    }
-
     settings_label(ui, "bio", Some(detail_tag(DetailItem::Bio)), t);
     let bio = state
         .profile
@@ -7004,7 +7142,7 @@ fn profile_identity_group(
     ui.add(
         egui::Label::new(
             RichText::new(if bio.trim().is_empty() {
-                "(no about set; edit your profile)".to_string()
+                "(no about set)".to_string()
             } else {
                 bio
             })
@@ -7013,6 +7151,14 @@ fn profile_identity_group(
         )
         .wrap(),
     );
+    if let (Some(guild_id), Some(me)) = (state.selected_guild, state.identity)
+        && option_button(ui, "edit profile", "Edit your bio and links", false, t).clicked()
+    {
+        actions.push(Action::EditProfile {
+            guild_id,
+            author: me,
+        });
+    }
     ui.label(
         RichText::new(format!(
             "{MAX_PROFILE_ABOUT_BYTES} bytes, up to {MAX_PROFILE_LINKS} links of {MAX_PROFILE_LINK_BYTES} bytes"
@@ -7085,7 +7231,7 @@ fn privacy_messages_group(
     planned_row(
         ui,
         "read receipts",
-        "not shown yet; the daemon does not report read state",
+        "not shown yet; read state is not reported",
         t,
     );
 }
@@ -7259,13 +7405,12 @@ fn privacy_data_group(
                             "select a commune you both belong to first"
                         })
                         .clicked()
+                        && let Some(context) = selected
                     {
-                        if let Some(context) = selected {
-                            actions.push(Action::OpenDirectMessage {
-                                context,
-                                peer: entry.author,
-                            });
-                        }
+                        actions.push(Action::OpenDirectMessage {
+                            context,
+                            peer: entry.author,
+                        });
                     }
                     if option_button(ui, "remove", "remove this friend", can_event, t)
                         .on_hover_text(reason)
@@ -7350,13 +7495,67 @@ fn privacy_data_group(
     planned_row(
         ui,
         "export or delete local data",
-        "not available yet; this build has no export or delete command",
+        "export and whole-device delete are not available yet; a single commune can be deleted from its Overview",
         t,
     );
 }
 
+/// Destructive commune lifecycle controls. "Delete" is local-only and hidden
+/// when the daemon does not advertise the capability.
+fn commune_lifecycle_group(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    _actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let Some(guild_id) = state.selected_guild else {
+        return;
+    };
+    if state.selected_dm().is_some() {
+        return;
+    }
+    let name = state
+        .selected_guild_meta()
+        .map(|guild| guild.name.clone())
+        .unwrap_or_else(|| "this commune".to_string());
+    settings_label(ui, "leave or delete", Some("simple"), t);
+    if option_button(ui, "leave commune", "Leave this commune", false, t).clicked() {
+        state.commune_action = Some(guild_id);
+        state.dialog = Dialog::LeaveGuild;
+    }
+    ui.label(
+        RichText::new("leaving keeps the local history; rejoin with an invite")
+            .size(m::TYPE_SMALL)
+            .color(t.muted),
+    );
+    row_divider(ui, t);
+
+    if state.supports_capability(CAP_COMMUNE_DELETE) {
+        if option_button(
+            ui,
+            "delete from this device",
+            "Delete the local copy of this commune",
+            false,
+            t,
+        )
+        .clicked()
+        {
+            state.commune_action = Some(guild_id);
+            state.dialog = Dialog::DeleteGuild;
+        }
+        ui.label(
+            RichText::new(format!(
+                "removes this device's copy of {name} and its history; other members keep theirs"
+            ))
+            .size(m::TYPE_SMALL)
+            .color(t.muted),
+        );
+    }
+}
+
 // --- notifications ---------------------------------------------------------
 
+#[cfg(feature = "unbacked-ui")]
 fn notifications_planned_group(
     ui: &mut egui::Ui,
     _state: &mut AppState,
@@ -7457,6 +7656,7 @@ fn appearance_layout_group(
     }
 }
 
+#[cfg(feature = "unbacked-ui")]
 fn appearance_messages_group(
     ui: &mut egui::Ui,
     _state: &mut AppState,
@@ -7478,6 +7678,7 @@ fn appearance_messages_group(
     planned_row(ui, "role colours", "tinting names by role is planned", t);
 }
 
+#[cfg(feature = "unbacked-ui")]
 fn appearance_content_group(
     ui: &mut egui::Ui,
     _state: &mut AppState,
@@ -7596,6 +7797,7 @@ fn accessibility_live_group(
     row_divider(ui, t);
 }
 
+#[cfg(feature = "unbacked-ui")]
 fn accessibility_planned_group(
     ui: &mut egui::Ui,
     _state: &mut AppState,
@@ -7778,7 +7980,7 @@ fn voice_camera_group(
         row_divider(ui, t);
     } else {
         ui.label(
-            RichText::new("this daemon does not expose camera settings")
+            RichText::new("this build does not expose camera settings")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
         );
@@ -7918,7 +8120,7 @@ fn voice_screen_group(
         );
     } else {
         ui.label(
-            RichText::new("this daemon does not expose screen-share settings")
+            RichText::new("this build does not expose screen-share settings")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
         );
@@ -7928,13 +8130,14 @@ fn voice_screen_group(
     ui.add_space(4.0);
     ui.label(
         RichText::new(
-            "video choices are kept by the daemon for this session and apply to the next capture; a live capture restarts when one changes.",
+            "video choices apply to the next capture for this session; a live capture restarts when one changes.",
         )
         .size(m::TYPE_SMALL)
         .color(t.muted),
     );
 }
 
+#[cfg(feature = "unbacked-ui")]
 fn voice_processing_group(
     ui: &mut egui::Ui,
     _state: &mut AppState,
@@ -7948,12 +8151,7 @@ fn voice_processing_group(
         "the open microphone and push-to-talk are the only modes today",
         t,
     );
-    planned_row(
-        ui,
-        "input sensitivity",
-        "no input gain is exposed by the daemon yet",
-        t,
-    );
+    planned_row(ui, "input sensitivity", "no input gain is exposed yet", t);
     planned_row(
         ui,
         "microphone test",
@@ -8027,6 +8225,7 @@ fn keybinds_live_group(
     row_divider(ui, t);
 }
 
+#[cfg(feature = "unbacked-ui")]
 fn keybinds_planned_group(
     ui: &mut egui::Ui,
     _state: &mut AppState,
@@ -8048,6 +8247,7 @@ fn keybinds_planned_group(
 
 // --- language --------------------------------------------------------------
 
+#[cfg(feature = "unbacked-ui")]
 fn language_group(
     ui: &mut egui::Ui,
     _state: &mut AppState,
@@ -8060,12 +8260,7 @@ fn language_group(
         "the interface is English-only in this build",
         t,
     );
-    planned_row(
-        ui,
-        "timezone",
-        "the daemon stores quiet hours in UTC and has no timezone database",
-        t,
-    );
+    planned_row(ui, "timezone", "quiet hours use a fixed daily window", t);
     planned_row(
         ui,
         "24-hour clock",
@@ -8120,6 +8315,7 @@ fn advanced_links_group(
     row_divider(ui, t);
 }
 
+#[cfg(feature = "unbacked-ui")]
 fn advanced_network_group(
     ui: &mut egui::Ui,
     _state: &mut AppState,
@@ -8130,6 +8326,7 @@ fn advanced_network_group(
     planned_row(ui, "QoS", "packet priority markings are planned", t);
 }
 
+#[cfg(feature = "unbacked-ui")]
 fn advanced_developer_group(
     ui: &mut egui::Ui,
     _state: &mut AppState,
@@ -8240,6 +8437,48 @@ fn network_state_group(
     );
 }
 
+/// Per-user transport choices. They are applied to the next connect; a live
+/// call is never silently restarted to change a mapping.
+fn network_transport_group(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    _actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    settings_label(ui, "router mapping", Some("simple"), t);
+    ui.checkbox(&mut state.network_upnp, "UPnP");
+    ui.checkbox(&mut state.network_natpmp, "NAT-PMP");
+    ui.label(
+        RichText::new(
+            "asks this router for an inbound mapping on the next connect; a router refusal is reported, not hidden",
+        )
+        .size(m::TYPE_SMALL)
+        .color(t.muted),
+    );
+    row_divider(ui, t);
+
+    settings_label(ui, "STUN servers", Some("advanced"), t);
+    ui.add(
+        egui::TextEdit::singleline(&mut state.network_stun)
+            .desired_width(ui.available_width().min(320.0))
+            .frame(field_frame(t))
+            .hint_text("stun.example.org:3478, ..."),
+    );
+    ui.label(
+        RichText::new(
+            "host:port endpoints used only to classify this NAT; empty sends no classification traffic",
+        )
+        .size(m::TYPE_SMALL)
+        .color(t.muted),
+    );
+    ui.label(
+        RichText::new("these transport choices apply on the next connect or reconnect")
+            .size(m::TYPE_MICRO)
+            .color(t.faint),
+    );
+    row_divider(ui, t);
+}
+
 fn network_address_group(
     ui: &mut egui::Ui,
     state: &mut AppState,
@@ -8284,7 +8523,7 @@ fn network_address_group(
         .labelled_by(label.id);
         ui.label(
             RichText::new(
-                "used first in the invite. the daemon cannot discover the router's public address, and this window does not enable UPnP or NAT-PMP, so enter it yourself.",
+                "used first in the invite. tick UPnP or NAT-PMP below to request a mapping, or enter the address yourself.",
             )
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -8321,7 +8560,7 @@ fn network_address_group(
         .labelled_by(label.id);
         ui.label(
             RichText::new(
-                "the daemon supports a relay circuit. ovvc runs no relay service, so leave this empty unless you have a relay to point at.",
+                "a relay can carry the connection when peers cannot connect directly; ovvc runs no relay service, so leave this empty unless you have one.",
             )
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -8358,18 +8597,13 @@ fn network_address_group(
     }
 
     if visible(DetailItem::Policy, state.detail_level) {
-        settings_label(
-            ui,
-            "policy (read-only)",
-            Some(detail_tag(DetailItem::Policy)),
-            t,
-        );
+        settings_label(ui, "policy", Some(detail_tag(DetailItem::Policy)), t);
         match &state.policy {
             None => settings_value(ui, "not loaded yet", t),
             Some(view) => {
                 ui.label(
                     RichText::new(format!(
-                        "guild {} / {}",
+                        "commune {} / {}",
                         view.guild.profile.name(),
                         view.guild.topology.name()
                     ))
@@ -8379,7 +8613,7 @@ fn network_address_group(
                 for row in ovvc_frontend::policy_axis_rows(view) {
                     ui.label(
                         RichText::new(format!(
-                            "{:<16} guild {:<14} floor {:<14} effective {}{}",
+                            "{:<16} commune {:<14} floor {:<14} effective {}{}",
                             row.axis,
                             row.guild,
                             row.client_floor,
@@ -8405,7 +8639,7 @@ fn network_address_group(
                         .color(t.faint),
                 );
                 ui.label(
-                    RichText::new("this is a read-only view")
+                    RichText::new("view only")
                         .size(m::TYPE_MICRO)
                         .color(t.faint),
                 );
@@ -8435,7 +8669,7 @@ fn plugins_group(
     row_divider(ui, t);
 
     settings_label(ui, "plugin directory", Some("expert"), t);
-    settings_value(ui, "configured by the daemon", t);
+    settings_value(ui, "configured by the app", t);
     row_divider(ui, t);
 
     settings_label(ui, "sandbox", Some("expert"), t);
@@ -8458,16 +8692,24 @@ fn draw_settings_page(
             return;
         }
     }
-    let all_tabs = SettingsTab::tabs(state);
+    let scope = if state.screen == ScreenView::CommuneSettings {
+        SettingsScope::Commune
+    } else {
+        SettingsScope::User
+    };
+    let all_tabs = SettingsTab::tabs_for_scope(state, scope);
     if !all_tabs.contains(&state.settings_tab) {
-        // The roles tab is conditional. A guild switch or a lost role must not
-        // leave the page pointing at a section the nav no longer offers.
-        state.settings_tab = SettingsTab::User;
+        // The roles tab is conditional, and a user page must never fall back
+        // to a commune section. Choose the first section that belongs to this
+        // surface.
+        if let Some(first) = all_tabs.first() {
+            state.settings_tab = *first;
+        }
     }
     // Up/Down and Left/Right change sections only when no text field has
     // focus, so editing the search field or a name does not jump sections.
     if !ui.ctx().text_edit_focused() {
-        let filtered = settings_filtered_tabs(state);
+        let filtered = settings_filtered_tabs(state, scope);
         let nav_tabs: &[SettingsTab] = if filtered.is_empty() {
             &all_tabs
         } else {
@@ -8495,7 +8737,11 @@ fn draw_settings_page(
         }
     }
 
-    if page_header(ui, "settings-header", "settings", t) {
+    let title = match scope {
+        SettingsScope::User => "settings",
+        SettingsScope::Commune => "commune settings",
+    };
+    if page_header(ui, "settings-header", title, t) {
         state.screen = ScreenView::Chat;
         return;
     }
@@ -8519,13 +8765,29 @@ fn draw_settings_page(
             if width >= 900.0 {
                 let rail = (width * 0.215).clamp(m::SETTINGS_RAIL_MIN, m::SETTINGS_RAIL_MAX);
                 let content = (width - nav - rail - 20.0 - 12.0 - 1.0 - 12.0)
-                    .min(m::SETTINGS_CONTENT_MAX)
-                    .max(220.0);
-                let content_rect = ui.available_rect_before_wrap();
-                ui.horizontal_top(|ui| {
-                    settings_nav(ui, state, actions, t, nav);
-                    ui.add_space(20.0);
-                    ui.scope(|ui| {
+                    .clamp(220.0, m::SETTINGS_CONTENT_MAX);
+                let full = ui.available_rect_before_wrap();
+                let nav_rect = egui::Rect::from_min_size(full.min, egui::vec2(nav, full.height()));
+                let content_rect = egui::Rect::from_min_size(
+                    egui::pos2(full.left() + nav + 20.0, full.top()),
+                    egui::vec2(content, full.height()),
+                );
+                let divider_x = content_rect.right() + 12.0;
+                let rail_rect = egui::Rect::from_min_size(
+                    egui::pos2(divider_x + 12.0, full.top()),
+                    egui::vec2(rail, full.height()),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(nav_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                    |ui| settings_nav(ui, state, actions, t, nav, scope),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(content_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                    |ui| {
                         // A bright default scrollbar reads as a second divider.
                         ui.spacing_mut().scroll.bar_width = 1.0;
                         ui.spacing_mut().scroll.bar_inner_margin = 0.0;
@@ -8538,24 +8800,33 @@ fn draw_settings_page(
                             .show(ui, |ui| {
                                 settings_list(ui, state, actions, t, content, columns);
                             });
-                    });
-                    ui.add_space(12.0);
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 0.0), Sense::hover());
-                    ui.painter().vline(
-                        rect.center().x,
-                        content_rect.top()..=content_rect.bottom(),
-                        Stroke::new(1.0, t.border.gamma_multiply(m::SETTINGS_DIVIDER_DIM)),
-                    );
-                    ui.add_space(12.0);
-                    level_rail(ui, state, actions, t, rail);
-                });
+                    },
+                );
+                // The separator spans the content region, from the first row
+                // to the bottom of the panel. It is dimmer than the structural
+                // border so it separates without competing.
+                ui.painter().vline(
+                    divider_x,
+                    full.y_range(),
+                    Stroke::new(1.0, t.border.gamma_multiply(m::SETTINGS_DIVIDER_DIM)),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(rail_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                    |ui| level_rail(ui, state, actions, t, rail),
+                );
+                // The children were placed absolutely; advance the parent past
+                // the region so the panel's cursor is correct.
+                ui.advance_cursor_after_rect(full);
             } else {
                 let nav = nav
                     .min(width * 0.35)
                     .max(m::SETTINGS_NAV_MIN.min(width * 0.35));
                 let content = (width - nav - 16.0).max(120.0);
                 ui.horizontal_top(|ui| {
-                    settings_nav(ui, state, actions, t, nav);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    settings_nav(ui, state, actions, t, nav, scope);
                     ui.add_space(16.0);
                     ui.scope(|ui| {
                         ui.spacing_mut().scroll.bar_width = 1.0;
@@ -8609,16 +8880,6 @@ fn setup_step_content(
                     .desired_width(320.0)
                     .hint_text("enter a display name"),
             );
-            row_divider(ui, t);
-
-            let pronouns_label = settings_label(ui, "pronouns", Some("optional"), t);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.wizard_pronouns)
-                    .frame(field_frame(t))
-                    .desired_width(320.0)
-                    .hint_text("for example: they/them"),
-            )
-            .labelled_by(pronouns_label.id);
             row_divider(ui, t);
 
             settings_label(ui, "identity key", Some("read only"), t);
@@ -8827,11 +9088,11 @@ fn setup_step_content(
             row_divider(ui, t);
         }
         WizardStep::VoiceVideo => {
-            settings_label(ui, "input device", Some("daemon default"), t);
+            settings_label(ui, "input device", Some("system default"), t);
             settings_value(ui, "default microphone", t);
             row_divider(ui, t);
 
-            settings_label(ui, "output device", Some("daemon default"), t);
+            settings_label(ui, "output device", Some("system default"), t);
             settings_value(ui, "default speakers", t);
             row_divider(ui, t);
 
@@ -8854,7 +9115,7 @@ fn setup_step_content(
                 row_divider(ui, t);
             }
             ui.label(
-                RichText::new("the daemon opens the default audio device; the call panel owns the live voice controls.")
+                RichText::new("the app opens the default audio device; the call panel owns the live voice controls.")
                     .size(m::TYPE_SMALL)
                     .color(t.faint),
             );
@@ -8885,7 +9146,7 @@ fn setup_step_content(
             );
             ui.label(
                 RichText::new(
-                    "a friend outside your network dials this. forward the listen port on the router and put the public IP or DNS name here. this window does not enable UPnP or NAT-PMP, so the forward is manual.",
+                    "a friend outside your network dials this. tick UPnP or NAT-PMP below to request a mapping, or forward the listen port manually and put the public IP or DNS name here.",
                 )
                 .size(m::TYPE_SMALL)
                 .color(t.faint),
@@ -8910,7 +9171,7 @@ fn setup_step_content(
             );
             ui.label(
                 RichText::new(
-                    "the daemon can reserve a circuit on a relay. ovvc does not run a relay service, so leave this empty unless you have one.",
+                    "a relay can reserve a circuit for this connection; ovvc does not run a relay service, so leave this empty unless you have one.",
                 )
                 .size(m::TYPE_SMALL)
                 .color(t.faint),
@@ -9508,7 +9769,7 @@ fn draw_diagnostics_page(
                     );
                     ui.label(
                         RichText::new(
-                            "the error list keeps the codes and this screen keeps the log path. the raw daemon message is never shown.",
+                            "the error list keeps the codes and this screen keeps the log path. raw internal messages are never shown.",
                         )
                         .size(m::TYPE_SMALL)
                         .color(t.faint),
@@ -9516,7 +9777,7 @@ fn draw_diagnostics_page(
                     ui.add_space(6.0);
                     section_header(ui, "error classes", t);
                     for (label, colour, text) in [
-                        ("! bug", t.red, "a failure that names the daemon log"),
+                        ("! bug", t.red, "a failure that names the log file"),
                         ("! warning", t.yellow, "an operational condition, not a failure banner"),
                         ("! security", t.magenta, "a security event"),
                         ("! policy", t.cyan, "a policy view or refusal"),
@@ -9579,7 +9840,7 @@ fn draw_diagnostics_page(
                         },
                     }
                     ui.add_space(6.0);
-                    section_header(ui, "daemon", t);
+                    section_header(ui, "service", t);
                     ui.label(
                         RichText::new(format!(
                             "version   {}",
@@ -9627,7 +9888,7 @@ fn draw_diagnostics_page(
                     }
                     if visible(DetailItem::Policy, state.detail_level) {
                         ui.add_space(6.0);
-                        section_header(ui, "policy (read-only)", t);
+                        section_header(ui, "policy", t);
                         match &state.policy {
                             None => {
                                 ui.label(
@@ -9639,7 +9900,7 @@ fn draw_diagnostics_page(
                             Some(view) => {
                                 ui.label(
                                     RichText::new(format!(
-                                        "guild {} / {}",
+                                        "commune {} / {}",
                                         view.guild.profile.name(),
                                         view.guild.topology.name()
                                     ))
@@ -9649,7 +9910,7 @@ fn draw_diagnostics_page(
                                 for row in ovvc_frontend::policy_axis_rows(view) {
                                     ui.label(
                                         RichText::new(format!(
-                                            "{:<16} guild {:<14} floor {:<14} effective {}{}",
+                                            "{:<16} commune {:<14} floor {:<14} effective {}{}",
                                             row.axis,
                                             row.guild,
                                             row.client_floor,
@@ -9661,7 +9922,7 @@ fn draw_diagnostics_page(
                                     );
                                 }
                                 ui.label(
-                                    RichText::new("this is a read-only view")
+                                    RichText::new("view only")
                                         .size(m::TYPE_MICRO)
                                         .color(t.faint),
                                 );
@@ -9672,7 +9933,7 @@ fn draw_diagnostics_page(
                     section_header(ui, "actions", t);
                     ui.horizontal_wrapped(|ui| {
                         if let Some(log) = &state.error_log
-                            && icon_text_button(ui, "c", "copy log path", "Copy the daemon log path", t).clicked()
+                            && icon_text_button(ui, "c", "copy log path", "Copy the log path", t).clicked()
                         {
                             ui.ctx().copy_text(log.clone());
                             state.notice = Some("log path copied".to_string());
@@ -9681,20 +9942,20 @@ fn draw_diagnostics_page(
                             actions.push(Action::Refresh);
                         }
                         if state.diagnostics_confirm_shutdown {
-                            if icon_text_button(ui, "!", "confirm shutdown", "Confirm stopping the daemon", t).clicked() {
+                            if icon_text_button(ui, "!", "confirm shutdown", "Confirm stopping the service", t).clicked() {
                                 state.diagnostics_confirm_shutdown = false;
                                 actions.push(Action::ShutdownDaemon);
                             }
                             if icon_text_button(ui, "x", "cancel", "Cancel and close", t).clicked() {
                                 state.diagnostics_confirm_shutdown = false;
                             }
-                        } else if icon_text_button(ui, "!", "shutdown daemon", "Stop the daemon after confirming", t).clicked() {
+                        } else if icon_text_button(ui, "!", "stop service", "Stop the service after confirming", t).clicked() {
                             state.diagnostics_confirm_shutdown = true;
                         }
                     });
                     ui.label(
                         RichText::new(
-                            "diagnostics is the only place for the log path and the policy read-model note. the main chat stays clean.",
+                            "diagnostics is the only place for the log path and policy notes; the main chat stays clean.",
                         )
                         .size(m::TYPE_SMALL)
                         .color(t.faint),
@@ -9806,8 +10067,6 @@ mod tests {
 
     #[test]
     fn the_visibility_table_pins_the_level_boundaries() {
-        assert!(!visible(DetailItem::Pronouns, DetailLevel::Simple));
-        assert!(visible(DetailItem::Pronouns, DetailLevel::Advanced));
         assert!(!visible(DetailItem::Diagnostics, DetailLevel::Advanced));
         assert!(visible(DetailItem::Diagnostics, DetailLevel::Expert));
         assert!(!visible(DetailItem::Policy, DetailLevel::Advanced));
@@ -9818,7 +10077,7 @@ mod tests {
             detail_prose(DetailLevel::Simple),
             "identity, avatar, bio, presence"
         );
-        assert!(detail_prose(DetailLevel::Advanced).contains("pronouns"));
+        assert!(!detail_prose(DetailLevel::Advanced).contains("pronouns"));
         assert!(detail_prose(DetailLevel::Advanced).contains("quiet hours"));
         assert!(!detail_prose(DetailLevel::Expert).contains("media keys"));
         assert!(!detail_prose(DetailLevel::Expert).contains("trust"));

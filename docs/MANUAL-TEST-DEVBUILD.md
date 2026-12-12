@@ -33,6 +33,29 @@ tail -f /tmp/ovvc-dev/pair/b/chat.log
 `OVVC_NET_ALLOW_LOCAL=1` is set by the script because loopback dialing is
 refused by default.
 
+## Desktop icon, name and tray (debug builds)
+
+A debug window has the icon compiled in, but Wayland ignores `_NET_WM_ICON` and
+looks the app up in the installed desktop entries. Install the entry and the
+hicolor icons once per binary path:
+
+```sh
+scripts/install-desktop.sh                      # target/debug/ovvc
+scripts/install-desktop.sh target/debug/ovvc-gui
+scripts/install-desktop.sh --uninstall
+```
+
+The window sets app id `ovvc`; `packaging/ovvc.desktop` declares
+`StartupWMClass=ovvc-gui`, so the dock, task manager and icon lookup match on
+both Wayland (app id `ovvc` finds `ovvc.desktop`) and X11 (the window class is
+`ovvc-gui`). The same file is what the AppImage ships.
+
+The process names are `ovvc` for the window and `ovvc-daemon` for the daemon
+(`/proc/<pid>/comm`), so a task manager or resource pane lists the app rather
+than a build path. The tray is the daemon's StatusNotifierItem; it needs a
+StatusNotifier host. GNOME's stock shell needs
+`gnome-shell-extension-appindicator` for it to display.
+
 ## What to test, in order
 
 ### 1. Basic chat and history

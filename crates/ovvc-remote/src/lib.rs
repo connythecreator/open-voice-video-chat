@@ -29,11 +29,11 @@ use ovvc_core::{
     ModerationState, QuietHours, RoleWrite, SignedEvent, SocialSettings, SyncCursor, ThreadView,
 };
 use ovvc_ipc::{
-    CAP_AUDIO_DEVICES, CAP_CAPABILITIES, CAP_CHANNEL_EVENTS_AFTER, CAP_EMOJI, CAP_EVENTS_AFTER,
-    CAP_LOW_BANDWIDTH, CAP_MODERATION, CAP_PERMISSIONS, CAP_READ_CURSOR, CAP_ROLE_WRITE,
-    DaemonCapabilities, DaemonClient, DaemonEvent, DaemonStatusDto, Endpoint, ErrorKind,
-    IPC_PROTOCOL, NotificationReason, NotificationSettings, Op, PolicyView, Reply, VoiceAudioStats,
-    endpoint_ready, protocol_major,
+    CAP_AUDIO_DEVICES, CAP_CAPABILITIES, CAP_CHANNEL_EVENTS_AFTER, CAP_COMMUNE_DELETE, CAP_EMOJI,
+    CAP_EVENTS_AFTER, CAP_LOW_BANDWIDTH, CAP_MODERATION, CAP_PERMISSIONS, CAP_READ_CURSOR,
+    CAP_ROLE_WRITE, DaemonCapabilities, DaemonClient, DaemonEvent, DaemonStatusDto, Endpoint,
+    ErrorKind, IPC_PROTOCOL, NotificationReason, NotificationSettings, Op, PolicyView, Reply,
+    VoiceAudioStats, endpoint_ready, protocol_major,
 };
 #[cfg(unix)]
 use ovvc_ipc::{default_socket_path, read_daemon_info};
@@ -1231,6 +1231,16 @@ impl RemoteClient {
 
     pub fn leave_guild(&self, guild_id: GuildId) -> ClientResult<()> {
         self.expect_unit(Op::LeaveGuild { guild_id })
+    }
+
+    /// Leave if needed, then delete this device's copy of a commune.
+    pub fn delete_guild(&self, guild_id: GuildId) -> ClientResult<()> {
+        if !self.supports(CAP_COMMUNE_DELETE) {
+            return Err(ClientError::Network(anyhow!(
+                "this daemon does not advertise the commune-delete capability"
+            )));
+        }
+        self.expect_unit(Op::DeleteGuild { guild_id })
     }
 
     /// Freeze the current roster as the admitted set for an existing guild.

@@ -5780,6 +5780,20 @@ impl Daemon {
             Op::ListDirectMessages => Ok(Reply::DirectMessages(
                 self.client.list_direct_messages().map_err(to_ipc)?,
             )),
+            Op::DeleteGuild { guild_id } => {
+                self.stop_guild_calls(guild_id).await;
+                let result = self.client.delete_guild(guild_id);
+                // Cleanup is unconditional: a store failure after the log was
+                // removed must not leave a live node or saved online intent.
+                self.network
+                    .lock()
+                    .expect("network state mutex poisoned")
+                    .remove(guild_id);
+                self.forget_guild(guild_id);
+                self.mark_session_offline(guild_id);
+                result.map_err(to_ipc)?;
+                Ok(Reply::Unit)
+            }
             Op::LeaveGuild { guild_id } => {
                 self.stop_guild_calls(guild_id).await;
                 self.client.leave_guild(guild_id).map_err(to_ipc)?;
@@ -8533,8 +8547,8 @@ mod tests {
         assert!(!screen.screen.cursor);
         assert_eq!(screen.camera_index, 3);
         assert_eq!(screen.encoder.crf, 31);
-        assert_eq!(screen.keyframe_interval, 50);
-        assert_eq!(screen.encoder.keyframe_interval, 50);
+        assert_eq!(screen.keyframe_interval, 25);
+        assert_eq!(screen.encoder.keyframe_interval, 25);
 
         let camera =
             video_service_config(guild_id, channel_id, VideoSourceKind::Camera, 8, &options);
@@ -11030,6 +11044,19 @@ mod tests {
 
     /// Direct messages are outbound-open by default; the privacy setting is
     /// inbound consent, and a local block still refuses the open.
+    #[tokio::test]
+    async fn deleting_a_commune_removes_it_from_this_device() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let daemon = test_daemon(dir.path());
+        let guild = daemon.client.create_guild("delete me").expect("guild");
+        daemon
+            .dispatch(Op::DeleteGuild { guild_id: guild.id })
+            .await
+            .expect("delete commune");
+        assert!(daemon.client.list_guilds().unwrap().is_empty());
+        assert!(daemon.client.get_guild(guild.id).unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn social_dm_privacy_refuses_non_friends_and_blocked_peers() {
         let dir = tempfile::tempdir().expect("temp dir");

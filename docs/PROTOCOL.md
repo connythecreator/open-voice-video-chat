@@ -21,7 +21,7 @@ refused at the boundary instead of being misread.
 | Invite | `1.0.0` (release-aligned string), with u8 versions 1–3 decodable | `INVITE_VERSION` |
 | Guild sync protocol | `/ovvc/5`, with `/ovvc/4` refused at the handshake | `PROTOCOL` |
 | Control plane | 11 | `CONTROL_VERSION` |
-| Local IPC | 11.7, flat counter 34 | `IPC_PROTOCOL`, `IPC_VERSION` |
+| Local IPC | 11.11, flat counter 38 | `IPC_PROTOCOL`, `IPC_VERSION` |
 | Guild policy | 2 | `POLICY_VERSION` |
 | Configuration file | 2 | `CONFIG_VERSION` |
 | Media packet | 1 | `MEDIA_VERSION` |
@@ -434,8 +434,8 @@ another user on the same host cannot attach.
   After the handshake the limit is `MAX_ATTACHMENT_BYTES` plus 1 MiB, because
   `PutBlob` carries a whole attachment in one frame, so neither end needs a
   chunked upload protocol.
-* **Compatibility.** `IPC_PROTOCOL` is 11.7 and the flat `IPC_VERSION` counter
-  is 34. Compatibility is decided on the major number alone, so an 11.x client
+* **Compatibility.** `IPC_PROTOCOL` is 11.11 and the flat `IPC_VERSION` counter
+  is 38. Compatibility is decided on the major number alone, so an 11.x client
   and an 11.y daemon keep talking when only additive frames changed. A
   postcard-incompatible shape change bumps the major number. Version 10.0
   added the adaptive voice-profile fields to `VoiceAudioStats`; version 11.0

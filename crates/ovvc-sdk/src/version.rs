@@ -10,7 +10,7 @@ use ovvc_ipc::{DaemonCapabilities, IPC_PROTOCOL, protocol_major};
 use crate::error::{Error, Result};
 
 /// The version of this crate. Pinned in `docs/VERSIONS.md`.
-pub const SDK_VERSION: &str = "0.1.0";
+pub const SDK_VERSION: &str = "0.5.0-alpha.1";
 
 /// The lowest wire major this build speaks.
 pub const MIN_IPC_MAJOR: u32 = 11;

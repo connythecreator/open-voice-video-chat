@@ -585,10 +585,10 @@ fn mentions_port(line: &str, port: u16) -> bool {
     line.split(|character: char| !character.is_ascii_digit() && character != ':')
         .filter(|token| !token.is_empty())
         .any(|token| {
-            if let Some((start, end)) = token.split_once(':') {
-                if let (Ok(start), Ok(end)) = (start.parse::<u16>(), end.parse::<u16>()) {
-                    return (start..=end).contains(&port);
-                }
+            if let Some((start, end)) = token.split_once(':')
+                && let (Ok(start), Ok(end)) = (start.parse::<u16>(), end.parse::<u16>())
+            {
+                return (start..=end).contains(&port);
             }
             token == needle
         })

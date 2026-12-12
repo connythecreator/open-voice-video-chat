@@ -446,7 +446,9 @@ impl App {
         }
         let viewport_id = egui::ViewportId::from_hash_of("ovvc-dm");
         let builder = egui::ViewportBuilder::default()
-            .with_title("ovvc // dms")
+            .with_title(format!("{} // dms", crate::desktop::APP_NAME))
+            .with_app_id(crate::desktop::APP_ID)
+            .with_icon(crate::desktop::window_icon())
             .with_inner_size([900.0, 600.0])
             .with_min_inner_size([320.0, 240.0]);
         let mut actions = Vec::new();
@@ -512,7 +514,7 @@ impl App {
                             self.state.report(
                                 ErrorClass::Bug,
                                 Some("reply"),
-                                "the daemon returned an unexpected reply to the avatar upload",
+                                "unexpected reply to the avatar upload",
                             );
                         }
                         Err(error) => {
@@ -1515,9 +1517,17 @@ impl App {
                 let relay = self.state.network_relay.trim();
                 (!relay.is_empty()).then(|| relay.to_string())
             },
-            upnp: false,
-            natpmp: false,
-            stun_servers: Vec::new(),
+            upnp: self.state.network_upnp,
+            natpmp: self.state.network_natpmp,
+            stun_servers: self
+                .state
+                .network_stun
+                .split([',', ' ', '\n'])
+                .map(str::trim)
+                .filter(|server| !server.is_empty())
+                .take(8)
+                .map(str::to_string)
+                .collect(),
         }
     }
 
@@ -1865,9 +1875,10 @@ impl App {
                 // Step 02 collects a bio and pronouns; publish them once the
                 // first commune and the self profile exist.
                 let about = self.state.wizard_bio.trim().to_string();
-                let pronouns = self.state.wizard_pronouns.trim().to_string();
-                if !about.is_empty() || !pronouns.is_empty() {
-                    self.pending_profile = Some((about, pronouns));
+                if !about.is_empty() {
+                    // Pronouns are not offered in this window. A first-run
+                    // profile has none to preserve.
+                    self.pending_profile = Some((about, String::new()));
                 }
                 match self.state.wizard_commune {
                     WizardCommune::Create => {
@@ -2275,6 +2286,18 @@ impl App {
                     RequestTag::FriendWrite,
                 );
             }
+            Action::LeaveGuild { guild_id } => {
+                self.bridge.send(
+                    Op::LeaveGuild { guild_id },
+                    RequestTag::LeaveGuild { guild_id },
+                );
+            }
+            Action::DeleteGuild { guild_id } => {
+                self.bridge.send(
+                    Op::DeleteGuild { guild_id },
+                    RequestTag::DeleteGuild { guild_id },
+                );
+            }
             Action::SetPeerBlocked { peer, blocked } => {
                 let op = if blocked {
                     Op::BlockPeer { peer }
@@ -2311,6 +2334,13 @@ impl App {
             }
             Action::OpenProfile { guild_id, author } => {
                 self.state.open_profile(guild_id, author);
+            }
+            Action::EditProfile { guild_id, author } => {
+                self.state.open_profile(guild_id, author);
+                // The request is sent from the next frame because the profile
+                // is stale; the reply then enters edit mode with the about
+                // field already focused by the dialog.
+                self.state.profile_edit_on_load = true;
             }
             Action::SaveProfile {
                 guild_id,
@@ -3031,9 +3061,11 @@ mod role_write_tests {
         });
         assert!(backend.ops().is_empty(), "no op may be sent");
         assert!(
-            app.state.error.as_deref().is_some_and(
-                |error| error.contains("role-write") && error.contains("nothing was changed")
-            ),
+            app.state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("cannot save roles")
+                    && error.contains("nothing was changed")),
             "{:?}",
             app.state.error
         );

@@ -173,17 +173,14 @@ impl CourierLink {
     pub fn poll(&mut self, now_ms: u64) -> Vec<CourierFragment> {
         // Transmit everything whose send instant has passed. A retry is
         // queued for a later window, so this loop consumes each item once.
-        loop {
-            let Some(position) = self
-                .scheduled
-                .iter()
-                .enumerate()
-                .filter(|(_, scheduled)| scheduled.at_ms <= now_ms)
-                .min_by_key(|(_, scheduled)| (scheduled.at_ms, scheduled.order))
-                .map(|(position, _)| position)
-            else {
-                break;
-            };
+        while let Some(position) = self
+            .scheduled
+            .iter()
+            .enumerate()
+            .filter(|(_, scheduled)| scheduled.at_ms <= now_ms)
+            .min_by_key(|(_, scheduled)| (scheduled.at_ms, scheduled.order))
+            .map(|(position, _)| position)
+        {
             let scheduled = self.scheduled.remove(position);
             self.transmit(scheduled.fragment, scheduled.at_ms);
         }

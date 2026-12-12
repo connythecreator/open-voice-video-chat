@@ -30,7 +30,8 @@ use ovvc_core::{
     SignedEvent,
 };
 use ovvc_gui::state::{
-    Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardStep,
+    Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsScope, SettingsTab,
+    WizardStep,
 };
 use ovvc_ipc::{
     CAP_ROLE_WRITE, ConnectionStateDto, DaemonEvent, IpcError, PeerSnapshot, Reply, SearchHit,
@@ -606,7 +607,11 @@ fn every_settings_tab_renders() {
     for tab in SettingsTab::ALL {
         for level in DetailLevel::ALL {
             let mut state = populated_state();
-            state.screen = ScreenView::Settings;
+            state.screen = if tab.scope() == SettingsScope::Commune {
+                ScreenView::CommuneSettings
+            } else {
+                ScreenView::Settings
+            };
             state.settings_tab = tab;
             state.detail_level = level;
             render(&ctx, &mut state, [1180.0, 760.0]);
@@ -625,7 +630,7 @@ fn roles_tab_is_hidden_without_roles_or_a_manage_right() {
     let ctx = context();
     let mut plain = populated_state();
     plain.identity = Some(third().author_id());
-    plain.screen = ScreenView::Settings;
+    plain.screen = ScreenView::CommuneSettings;
     assert!(!SettingsTab::tabs(&plain).contains(&SettingsTab::Roles));
     render(&ctx, &mut plain, [1180.0, 760.0]);
     render(&ctx, &mut plain, [760.0, 480.0]);
@@ -639,7 +644,7 @@ fn roles_tab_is_hidden_without_roles_or_a_manage_right() {
     // The founder can always bootstrap the first role, so the tab exists even
     // with no role events: it is the create form, not a dead page.
     let mut founder = populated_state();
-    founder.screen = ScreenView::Settings;
+    founder.screen = ScreenView::CommuneSettings;
     assert!(SettingsTab::tabs(&founder).contains(&SettingsTab::Roles));
     render(&ctx, &mut founder, [1180.0, 760.0]);
     render(&ctx, &mut founder, [760.0, 480.0]);
@@ -689,7 +694,7 @@ fn roles_tab_is_read_only_without_the_write_capability() {
         toggle
             .accesskit_node()
             .description()
-            .is_some_and(|text| text.contains("role-write")),
+            .is_some_and(|text| text.contains("cannot save roles")),
         "the disabled row must name the missing capability"
     );
 }
@@ -1080,7 +1085,10 @@ fn the_current_user_card_owns_identity_and_the_members_toggle() {
     harness.run();
 
     // The card is at the top of the member rail, and `[M]` collapses it.
-    assert!(harness.query_by_label("[T]").is_some(), "no theme control");
+    assert!(
+        harness.query_by_label("settings").is_some(),
+        "no settings control"
+    );
     assert!(harness.query_by_label("[M]").is_some(), "no members toggle");
     harness.query_by_label("[M]").expect("[M]").click();
     harness.run();
@@ -1092,8 +1100,12 @@ fn the_current_user_card_owns_identity_and_the_members_toggle() {
     harness.run();
     assert!(harness.state().show_members);
 
-    // `[T]` replaces the old `[config]` and opens Preferences > theme.
-    harness.query_by_label("[T]").expect("[T]").click();
+    // The painted settings icon replaces the old `[T]` text and opens the
+    // personal settings window on Preferences > theme.
+    harness
+        .query_by_label("settings")
+        .expect("settings icon")
+        .click();
     harness.run();
     assert_eq!(harness.state().screen, ScreenView::Settings);
     assert_eq!(harness.state().settings_tab, SettingsTab::Preferences);
@@ -1312,7 +1324,7 @@ fn network_settings_expose_the_listen_port_public_address_and_relay() {
     state.screen = ScreenView::Settings;
     state.settings_tab = SettingsTab::Network;
     state.detail_level = DetailLevel::Advanced;
-    let mut harness = harness_with(state, [1180.0, 760.0]);
+    let mut harness = harness_with(state, [1180.0, 1600.0]);
     harness.run();
 
     for label in [
@@ -1335,6 +1347,26 @@ fn network_settings_expose_the_listen_port_public_address_and_relay() {
         texts.iter().any(|text| text.contains("UPnP")),
         "the router limitation should be explained: {texts:?}"
     );
+    assert!(
+        harness.query_by_label("UPnP").is_some(),
+        "UPnP must be a tickable control"
+    );
+    assert!(
+        harness.query_by_label("NAT-PMP").is_some(),
+        "NAT-PMP must be a tickable control"
+    );
+    harness
+        .query_by_label("UPnP")
+        .expect("UPnP checkbox")
+        .click();
+    harness.run();
+    assert!(harness.state().network_upnp);
+    harness
+        .query_by_label("NAT-PMP")
+        .expect("NAT-PMP checkbox")
+        .click();
+    harness.run();
+    assert!(harness.state().network_natpmp);
     #[cfg(not(feature = "unbacked-ui"))]
     {
         for hidden in ["relay only", "hide my IP", "sandbox"] {
@@ -1734,6 +1766,33 @@ fn profile_dialogs_render_for_another_member_and_self_editing() {
 }
 
 #[test]
+fn settings_edit_profile_opens_the_editor() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut state = populated_state();
+    state.screen = ScreenView::Settings;
+    state.settings_tab = SettingsTab::User;
+    state.identity = Some(me().author_id());
+    state.selected_guild = Some(GUILD);
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("Edit your bio and links")
+        .expect("the bio row needs an edit control")
+        .click();
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::EditProfile { guild_id, author }
+                if *guild_id == GUILD && *author == me().author_id()
+        )),
+        "the edit control did not ask for the profile editor: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
 fn the_direct_message_state_and_window_render() {
     let ctx = context();
     let dm = GuildMeta {
@@ -2114,15 +2173,15 @@ fn the_invite_dialog_is_centred_and_has_a_close_control() {
 }
 
 #[test]
-fn setup_collects_pronouns_and_a_bio() {
+fn setup_collects_a_bio_without_a_pronouns_option() {
     use egui_kittest::kittest::Queryable;
 
     for size in [[1180.0, 760.0], [760.0, 480.0]] {
         let mut identity = harness_with(wizard_state(WizardStep::Identity), size);
         identity.run();
         assert!(
-            identity.query_all_by_label("pronouns").next().is_some(),
-            "step 01 is missing the pronouns row at {size:?}"
+            identity.query_all_by_label("pronouns").next().is_none(),
+            "step 01 still offers pronouns at {size:?}"
         );
 
         let mut profile = harness_with(wizard_state(WizardStep::Profile), size);
@@ -2529,7 +2588,7 @@ fn parity_states() -> Vec<(&'static str, AppState)> {
         ("settings-voice-video", voice_settings_state()),
         (
             "settings-network",
-            settings_state(SettingsTab::Network, DetailLevel::Simple),
+            settings_state(SettingsTab::Overview, DetailLevel::Simple),
         ),
         (
             "settings-preferences",
@@ -2580,7 +2639,11 @@ fn expert_state() -> AppState {
 
 fn settings_state(tab: SettingsTab, level: DetailLevel) -> AppState {
     let mut state = populated_state();
-    state.screen = ScreenView::Settings;
+    state.screen = if tab.scope() == SettingsScope::Commune {
+        ScreenView::CommuneSettings
+    } else {
+        ScreenView::Settings
+    };
     state.settings_tab = tab;
     state.detail_level = level;
     state
@@ -2680,7 +2743,7 @@ fn roles_state() -> AppState {
         local: false,
     });
     state.identity = Some(other().author_id());
-    state.screen = ScreenView::Settings;
+    state.screen = ScreenView::CommuneSettings;
     state.settings_tab = SettingsTab::Roles;
     state.roles.override_channel = Some(GENERAL);
     state.roles.selected_role = Some(member_role);
@@ -3085,7 +3148,9 @@ fn the_settings_tabs_match_the_design() {
         );
     }
 
-    // The nav is two groups, you first then commune, each a row list.
+    // Personal and commune settings are separate windows with separate
+    // section lists. The personal nav must not offer a commune section, and
+    // the commune nav must not offer a personal one.
     let bar = settings_state(SettingsTab::User, DetailLevel::Simple);
     let texts = parity_visible_texts(bar);
     let position = |needle: &str| {
@@ -3102,10 +3167,11 @@ fn the_settings_tabs_match_the_design() {
     let accessibility = position("accessibility");
     let voice = position("voice");
     let keybinds = position("keybinds");
-    let language = position("language");
     let advanced = position("advanced");
-    let commune = position("commune");
-    let network = position("network");
+    // `language` is a planned-only section, so a release build does not list
+    // it. Keep the order check for the tabs this build actually shows.
+    #[cfg(feature = "unbacked-ui")]
+    let language = position("language");
     assert!(
         you < profile
             && profile < privacy
@@ -3114,11 +3180,46 @@ fn the_settings_tabs_match_the_design() {
             && appearance < accessibility
             && accessibility < voice
             && voice < keybinds
-            && keybinds < language
-            && language < advanced
-            && advanced < commune
-            && commune < network,
-        "the nav groups are out of order: {texts:?}"
+            && {
+                #[cfg(feature = "unbacked-ui")]
+                {
+                    keybinds < language && language < advanced
+                }
+                #[cfg(not(feature = "unbacked-ui"))]
+                {
+                    keybinds < advanced
+                }
+            }
+            && advanced < position("network"),
+        "the personal nav is out of order: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text == "overview" || text == "roles"),
+        "the personal settings window still lists commune sections: {texts:?}"
+    );
+
+    let commune_texts =
+        parity_visible_texts(settings_state(SettingsTab::Overview, DetailLevel::Simple));
+    let commune_pos = |needle: &str| {
+        commune_texts
+            .iter()
+            .position(|text| text == needle)
+            .unwrap_or_else(|| panic!("the commune nav is missing {needle:?}: {commune_texts:?}"))
+    };
+    let commune = commune_pos("commune");
+    let overview = commune_pos("overview");
+    let roles = commune_pos("roles");
+    assert!(
+        commune < overview && overview < roles,
+        "the commune nav is out of order: {commune_texts:?}"
+    );
+    assert!(
+        !commune_texts
+            .iter()
+            .any(|text| text == "profile" || text == "privacy" || text == "appearance"),
+        "the commune settings window still lists personal sections: {commune_texts:?}"
     );
 
     let voice_texts =
@@ -3137,7 +3238,7 @@ fn the_settings_tabs_match_the_design() {
 
     let network = parity_visible_texts(settings_state(SettingsTab::Network, DetailLevel::Simple));
     for expected in [
-        "listen and dial addresses, peers, mDNS and the online state",
+        "this device's addresses, peers and online state",
         "state",
         "peers",
     ] {
@@ -3181,7 +3282,7 @@ fn the_settings_tabs_match_the_design() {
 
     let privacy = parity_visible_texts(settings_state(SettingsTab::Privacy, DetailLevel::Simple));
     for expected in [
-        "who can reach you, and what a friend sees; the daemon stores these locally",
+        "who can reach you, and what a friend sees; saved locally",
         "allow non-friend dms",
         "friend requests",
         "presence visibility",
@@ -3205,36 +3306,43 @@ fn the_settings_tabs_match_the_design() {
     }
 
     let keybinds = parity_visible_texts(settings_state(SettingsTab::Keybinds, DetailLevel::Simple));
-    for expected in [
+    #[allow(unused_mut)]
+    let mut keybind_rows = vec![
         "keys for voice and calls; push-to-talk is fixed to F8 here",
         "push-to-talk key",
-        "configurable bindings",
-    ] {
+    ];
+    #[cfg(feature = "unbacked-ui")]
+    keybind_rows.push("configurable bindings");
+    for expected in keybind_rows {
         assert!(
             keybinds.iter().any(|text| text.contains(expected)),
             "the keybinds tab is missing {expected:?}: {keybinds:?}"
         );
     }
 
-    let language = parity_visible_texts(settings_state(SettingsTab::Language, DetailLevel::Simple));
-    for expected in [
-        "language, time and date formats; these are planned",
-        "timezone",
-        "24-hour clock",
-        "date format",
-    ] {
-        assert!(
-            language.iter().any(|text| text.contains(expected)),
-            "the language tab is missing {expected:?}: {language:?}"
-        );
+    #[cfg(feature = "unbacked-ui")]
+    {
+        let language =
+            parity_visible_texts(settings_state(SettingsTab::Language, DetailLevel::Simple));
+        for expected in [
+            "language, time and date formats; these are planned",
+            "timezone",
+            "24-hour clock",
+            "date format",
+        ] {
+            assert!(
+                language.iter().any(|text| text.contains(expected)),
+                "the language tab is missing {expected:?}: {language:?}"
+            );
+        }
     }
 
     let advanced = parity_visible_texts(settings_state(SettingsTab::Advanced, DetailLevel::Simple));
-    for expected in [
-        "diagnostics, the network map and developer tools",
-        "proxy",
-        "reset settings",
-    ] {
+    #[allow(unused_mut)]
+    let mut advanced_rows = vec!["diagnostics, the network map and developer tools"];
+    #[cfg(feature = "unbacked-ui")]
+    advanced_rows.extend(["proxy", "reset settings"]);
+    for expected in advanced_rows {
         assert!(
             advanced.iter().any(|text| text.contains(expected)),
             "the advanced tab is missing {expected:?}: {advanced:?}"
@@ -3250,23 +3358,24 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
     use egui_kittest::kittest::Queryable;
 
     let mut two = harness_with(
-        settings_state(SettingsTab::Preferences, DetailLevel::Expert),
+        settings_state(SettingsTab::Privacy, DetailLevel::Expert),
         [1180.0, 760.0],
     );
     two.run();
     let left = |harness: &egui_kittest::Harness<'_, AppState>, label: &str| {
         harness
-            .query_by_label(label)
+            .query_all_by_label(label)
+            .next()
             .unwrap_or_else(|| panic!("missing {label:?}"))
             .rect()
     };
-    let theme = left(&two, "theme");
-    let message = left(&two, "message display");
+    let first = left(&two, "allow non-friend dms");
+    let last = left(&two, "blocked users");
     assert!(
-        message.left() > theme.left() + 60.0,
-        "1180x760 must show two columns: theme {theme:?}, message {message:?}"
+        last.left() > first.left() + 60.0,
+        "1180x760 must show two columns: first {first:?}, last {last:?}"
     );
-    for rect in [theme, message, left(&two, "timestamps")] {
+    for rect in [first, last, left(&two, "friend requests")] {
         assert!(
             rect.right() <= 1180.0,
             "a settings row overflowed the 1180 window: {rect:?}"
@@ -3274,18 +3383,18 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
     }
 
     let mut three = harness_with(
-        settings_state(SettingsTab::Preferences, DetailLevel::Expert),
+        settings_state(SettingsTab::Privacy, DetailLevel::Expert),
         [1920.0, 1080.0],
     );
     three.run();
-    let theme = left(&three, "theme");
-    let message = left(&three, "message display");
-    let timestamps = left(&three, "timestamps");
+    let first = left(&three, "allow non-friend dms");
+    let middle = left(&three, "friend requests");
+    let last = left(&three, "blocked users");
     assert!(
-        theme.left() < message.left() && message.left() < timestamps.left(),
-        "1920x1080 must show three columns: {theme:?}, {message:?}, {timestamps:?}"
+        first.left() < middle.left() && middle.left() < last.left(),
+        "1920x1080 must show three columns: {first:?}, {middle:?}, {last:?}"
     );
-    for rect in [theme, message, timestamps] {
+    for rect in [first, middle, last] {
         assert!(
             rect.right() <= 1920.0,
             "a settings row overflowed the 1920 window: {rect:?}"
@@ -3298,7 +3407,8 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
 #[test]
 fn every_settings_row_has_one_home() {
     let tabs = SettingsTab::ALL;
-    let unique = [
+    #[allow(unused_mut)]
+    let mut unique = vec![
         "theme",
         "animations",
         "connection",
@@ -3311,23 +3421,28 @@ fn every_settings_row_has_one_home() {
         "allow non-friend dms",
         "friend requests",
         "presence visibility",
-        "message display",
-        "proxy",
         "input device",
         "push-to-talk key",
     ];
+    // Planned rows only exist in a design-review build.
+    #[cfg(feature = "unbacked-ui")]
+    unique.extend(["message display", "proxy"]);
     for tab in tabs {
         let texts = parity_visible_texts(settings_state(tab, DetailLevel::Expert));
-        for label in unique {
+        for label in &unique {
             let present = texts.iter().any(|text| text == label);
-            let expected = match label {
-                "theme" | "animations" | "message display" => tab == SettingsTab::Preferences,
+            let expected = match *label {
+                "theme" | "animations" => tab == SettingsTab::Preferences,
+                #[cfg(feature = "unbacked-ui")]
+                "message display" => tab == SettingsTab::Preferences,
                 "density" | "reduced motion" | "text scale" => tab == SettingsTab::Accessibility,
                 "desktop notifications" | "quiet hours" => tab == SettingsTab::Notifications,
                 "allow non-friend dms" | "friend requests" | "presence visibility" => {
                     tab == SettingsTab::Privacy
                 }
-                "diagnostics" | "proxy" => tab == SettingsTab::Advanced,
+                "diagnostics" => tab == SettingsTab::Advanced,
+                #[cfg(feature = "unbacked-ui")]
+                "proxy" => tab == SettingsTab::Advanced,
                 "input device" => tab == SettingsTab::VoiceVideo,
                 "push-to-talk key" => tab == SettingsTab::Keybinds,
                 "connection" => false,
@@ -3341,25 +3456,168 @@ fn every_settings_row_has_one_home() {
     }
 }
 
+#[test]
+fn commune_leave_and_delete_controls_confirm_and_emit_actions() {
+    use egui_kittest::kittest::Queryable;
+
+    // The controls exist at both supported sizes; the Network content scrolls,
+    // so the action path uses a tall viewport that reaches them without a
+    // synthetic scroll.
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut state = settings_state(SettingsTab::Overview, DetailLevel::Simple);
+        state
+            .capabilities
+            .push(ovvc_ipc::CAP_COMMUNE_DELETE.to_string());
+        let mut harness = harness_with(state, size);
+        harness.run();
+        assert!(
+            harness.query_by_label("Leave this commune").is_some(),
+            "leave control missing at {size:?}"
+        );
+        assert!(
+            harness
+                .query_by_label("Delete the local copy of this commune")
+                .is_some(),
+            "delete control missing at {size:?}"
+        );
+    }
+
+    // An older daemon does not advertise the delete op, so the control is
+    // absent rather than disabled.
+    let mut old = settings_state(SettingsTab::Overview, DetailLevel::Simple);
+    old.capabilities
+        .retain(|name| name != ovvc_ipc::CAP_COMMUNE_DELETE);
+    let mut old_harness = harness_with(old, [1180.0, 1600.0]);
+    old_harness.run();
+    assert!(
+        old_harness
+            .query_by_label("Delete the local copy of this commune")
+            .is_none(),
+        "delete must be hidden without the capability"
+    );
+
+    let size = [1180.0, 1600.0];
+    let mut state = settings_state(SettingsTab::Overview, DetailLevel::Simple);
+    state
+        .capabilities
+        .push(ovvc_ipc::CAP_COMMUNE_DELETE.to_string());
+    let guild = state.selected_guild.expect("a selected commune");
+    let (mut harness, actions) = harness_collecting(state, size);
+    harness.run();
+    harness
+        .query_by_label("Leave this commune")
+        .expect("leave control")
+        .click();
+    harness.run();
+    assert_eq!(harness.state().dialog, Dialog::LeaveGuild);
+    harness
+        .query_by_label("[ leave commune ]")
+        .expect("leave confirmation")
+        .click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::LeaveGuild { guild_id } if *guild_id == guild)),
+        "leave did not emit its action: {:?}",
+        actions.borrow()
+    );
+
+    let mut state = settings_state(SettingsTab::Overview, DetailLevel::Simple);
+    state
+        .capabilities
+        .push(ovvc_ipc::CAP_COMMUNE_DELETE.to_string());
+    let (mut harness, actions) = harness_collecting(state, size);
+    harness.run();
+    harness
+        .query_by_label("Delete the local copy of this commune")
+        .expect("delete control")
+        .click();
+    harness.run();
+    assert_eq!(harness.state().dialog, Dialog::DeleteGuild);
+    harness
+        .query_by_label("[ delete from this device ]")
+        .expect("delete confirmation")
+        .click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::DeleteGuild { guild_id } if *guild_id == guild)),
+        "delete did not emit its action: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
+fn commune_settings_live_above_channels_and_keep_personal_settings_separate() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut harness = harness_with(populated_state(), [1180.0, 760.0]);
+    harness.run();
+    let entry = harness
+        .query_by_label("commune settings")
+        .expect("a commune settings row above the channels");
+    let entry_y = entry.rect().top();
+    let channel_y = harness
+        .query_all_by_label("general")
+        .next()
+        .map(|node| node.rect().top())
+        .unwrap_or(f32::MAX);
+    assert!(
+        entry_y <= channel_y,
+        "commune settings must sit above the channel list"
+    );
+
+    entry.click();
+    harness.run();
+    assert_eq!(harness.state().screen, ScreenView::CommuneSettings);
+    assert_eq!(harness.state().settings_tab, SettingsTab::Overview);
+    assert!(
+        harness.query_by_label("appearance").is_none(),
+        "personal settings must not be listed in the commune window"
+    );
+    assert!(
+        harness.query_all_by_label("overview").next().is_some(),
+        "the commune window lists its overview"
+    );
+}
+
 /// The tab bar names every tab for AT-SPI, including when the bar is compact
 /// and only the painted icons are visible.
 #[test]
 fn the_settings_tabs_keep_their_accessible_names_in_compact_mode() {
     use egui_kittest::kittest::Queryable;
 
+    #[allow(unused_mut)]
+    let mut user_tabs = vec![
+        "profile",
+        "privacy",
+        "notifications",
+        "appearance",
+        "accessibility",
+        "voice",
+        "keybinds",
+    ];
+    #[cfg(feature = "unbacked-ui")]
+    user_tabs.push("language");
+    user_tabs.extend(["advanced", "network"]);
     for size in [[1180.0, 760.0], [760.0, 480.0], [320.0, 240.0]] {
-        let state = settings_state(SettingsTab::User, DetailLevel::Simple);
-        let names: Vec<&'static str> = SettingsTab::tabs(&state)
-            .into_iter()
-            .map(SettingsTab::label)
-            .collect();
-        let mut harness = harness_with(state, size);
-        harness.run();
-        for name in names {
-            assert!(
-                harness.query_all_by_label(name).next().is_some(),
-                "the {name:?} nav row has no accessible name at {size:?}"
-            );
+        for (tab, tabs) in [
+            (SettingsTab::User, user_tabs.clone()),
+            (SettingsTab::Overview, vec!["overview", "roles"]),
+        ] {
+            let state = settings_state(tab, DetailLevel::Simple);
+            let mut harness = harness_with(state, size);
+            harness.run();
+            for name in tabs {
+                assert!(
+                    harness.query_all_by_label(name).next().is_some(),
+                    "the {name:?} nav row has no accessible name at {size:?}"
+                );
+            }
         }
     }
 }
@@ -3491,7 +3749,15 @@ fn the_settings_rail_does_not_repeat_the_level_table_or_keyboard_block() {
 #[cfg(not(feature = "unbacked-ui"))]
 #[test]
 fn the_plugins_tab_and_unbacked_rows_are_absent_by_default() {
+    let state = settings_state(SettingsTab::User, DetailLevel::Simple);
+    assert!(
+        !SettingsTab::tabs(&state).contains(&SettingsTab::Language),
+        "a planned-only section must not appear in the release nav"
+    );
     for tab in SettingsTab::ALL {
+        if tab == SettingsTab::Language {
+            continue;
+        }
         for level in [DetailLevel::Advanced, DetailLevel::Expert] {
             let texts = parity_visible_texts(settings_state(tab, level));
             for banned in [
@@ -3501,6 +3767,21 @@ fn the_plugins_tab_and_unbacked_rows_are_absent_by_default() {
                 "hide my IP",
                 "copy level",
                 "plugin permissions",
+                "planned",
+                "read receipts",
+                "message display",
+                "timestamps",
+                "configurable bindings",
+                "timezone",
+                "24-hour clock",
+                "screen-reader hints",
+                "experimental flags",
+                "developer mode",
+                "reset settings",
+                "input mode",
+                "input sensitivity",
+                "echo cancellation",
+                "noise suppression",
             ] {
                 assert!(
                     !texts.iter().any(|text| text.contains(banned)),

@@ -1111,9 +1111,10 @@ async fn a_leaf_rejoin_rekeys_and_resumes_star_audio() {
     );
 
     let new_epoch = rejoined.0.key_epoch;
+    let hub_index = lab.index_of(new_hub);
     let resumed = wait_for(BUDGET, "star audio to resume after the rejoin", || async {
         let mut stats = Vec::new();
-        for client in &lab.clients {
+        for (index, client) in lab.clients.iter().enumerate() {
             let stats_at = audio_stats(client, lab.guild_id, lab.channel_id).await?;
             if stats_at.epoch != new_epoch
                 || !stats_at.e2ee
@@ -1122,12 +1123,17 @@ async fn a_leaf_rejoin_rekeys_and_resumes_star_audio() {
             {
                 return None;
             }
+            // The hub stream count can lag the audio stats by a tick under
+            // load; make it part of the condition so the assertion below
+            // cannot race the daemon's own bookkeeping.
+            if index == hub_index && stats_at.peers != 2 {
+                return None;
+            }
             stats.push(stats_at);
         }
         Some(stats)
     })
     .await;
-    let hub_index = lab.index_of(new_hub);
     assert_eq!(
         resumed[hub_index].peers, 2,
         "the hub did not return to two leaf streams: {:?}",

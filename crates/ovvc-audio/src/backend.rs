@@ -329,7 +329,11 @@ pub fn list_devices() -> Result<Vec<AudioDevice>> {
     {
         crate::alsa::list_devices()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        crate::wasapi::list_devices()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         Ok(Vec::new())
     }
@@ -343,11 +347,14 @@ pub fn list_devices() -> Result<Vec<AudioDevice>> {
 /// "the device is broken".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendKind {
-    /// Use PipeWire, then ALSA, then null, stopping at the first that starts.
+    /// Use the platform's native device, then null, stopping at the first that
+    /// starts.
     #[default]
     Auto,
     /// A hardware-free backend, silent in production and measured by tests.
     Null,
+    /// The native Windows WASAPI capture and playback device.
+    Wasapi,
     /// The native PipeWire capture and playback device.
     PipeWire,
     /// The portable ALSA device, loaded from `libasound.so.2` at runtime.
@@ -360,6 +367,7 @@ impl BackendKind {
         match value.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
             "null" => Some(Self::Null),
+            "wasapi" => Some(Self::Wasapi),
             "pipewire" => Some(Self::PipeWire),
             "alsa" => Some(Self::Alsa),
             _ => None,
@@ -371,10 +379,16 @@ impl BackendKind {
         match self {
             Self::Auto => "auto",
             Self::Null => "null",
+            Self::Wasapi => "wasapi",
             Self::PipeWire => "pipewire",
             Self::Alsa => "alsa",
         }
     }
+}
+
+/// Whether this build compiled the Windows WASAPI backend.
+pub fn wasapi_compiled() -> bool {
+    cfg!(windows)
 }
 
 /// Whether this build compiled the native PipeWire backend.
@@ -396,6 +410,9 @@ pub fn alsa_compiled() -> bool {
 /// no live device before a call rather than after a silent one.
 pub fn compiled_backends() -> Vec<&'static str> {
     let mut backends = vec!["null"];
+    if wasapi_compiled() {
+        backends.push("wasapi");
+    }
     if alsa_compiled() {
         backends.push("alsa");
     }
@@ -414,6 +431,9 @@ pub fn backend_candidates(kind: BackendKind) -> Vec<BackendKind> {
     match kind {
         BackendKind::Auto => {
             let mut candidates = Vec::new();
+            if wasapi_compiled() {
+                candidates.push(BackendKind::Wasapi);
+            }
             if pipewire_compiled() {
                 candidates.push(BackendKind::PipeWire);
             }
@@ -438,9 +458,10 @@ pub fn backend_candidates(kind: BackendKind) -> Vec<BackendKind> {
 pub fn resolved_backend(kind: BackendKind) -> &'static str {
     match kind {
         BackendKind::Null => "null",
+        BackendKind::Wasapi => "wasapi",
         BackendKind::PipeWire => "pipewire",
         BackendKind::Alsa => "alsa",
-        BackendKind::Auto if alsa_compiled() || pipewire_compiled() => "auto",
+        BackendKind::Auto if alsa_compiled() || pipewire_compiled() || wasapi_compiled() => "auto",
         BackendKind::Auto => "null",
     }
 }
@@ -453,6 +474,9 @@ pub fn resolved_backend(kind: BackendKind) -> &'static str {
 /// worse than refusing it at the daemon boundary.
 pub fn validate_backend(kind: BackendKind) -> Result<()> {
     match kind {
+        BackendKind::Wasapi if !wasapi_compiled() => Err(AudioError::Backend(
+            "the WASAPI backend is Windows only; use the null backend on this platform".to_string(),
+        )),
         BackendKind::PipeWire if !pipewire_compiled() => Err(AudioError::Backend(
             "built without the pipewire feature; rebuild with `--features pipewire` or set \
              [audio] backend = \"null\""
@@ -500,6 +524,7 @@ pub fn build_backend_with_tone(
 ) -> Result<(Box<dyn AudioBackend>, &'static str)> {
     match kind {
         BackendKind::Null => Ok((null_backend(config, tone_hz), "null")),
+        BackendKind::Wasapi => wasapi_backend(config, tone_hz),
         BackendKind::PipeWire => pipewire_backend(config, tone_hz),
         BackendKind::Alsa => alsa_backend(config, tone_hz),
         BackendKind::Auto => Ok(auto_backend(config, tone_hz)),
@@ -521,6 +546,24 @@ fn alsa_backend(
 ) -> Result<(Box<dyn AudioBackend>, &'static str)> {
     Err(AudioError::Backend(
         "the ALSA backend is Linux only".to_string(),
+    ))
+}
+
+#[cfg(windows)]
+fn wasapi_backend(
+    _config: &EngineConfig,
+    _tone_hz: Option<f32>,
+) -> Result<(Box<dyn AudioBackend>, &'static str)> {
+    Ok((Box::new(crate::wasapi::WasapiBackend::new()), "wasapi"))
+}
+
+#[cfg(not(windows))]
+fn wasapi_backend(
+    _config: &EngineConfig,
+    _tone_hz: Option<f32>,
+) -> Result<(Box<dyn AudioBackend>, &'static str)> {
+    Err(AudioError::Backend(
+        "the WASAPI backend is Windows only".to_string(),
     ))
 }
 
@@ -573,6 +616,8 @@ mod tests {
     fn the_alsa_backend_has_a_stable_name_and_parses() {
         assert_eq!(BackendKind::parse("alsa"), Some(BackendKind::Alsa));
         assert_eq!(BackendKind::Alsa.as_str(), "alsa");
+        assert_eq!(BackendKind::parse("wasapi"), Some(BackendKind::Wasapi));
+        assert_eq!(BackendKind::Wasapi.as_str(), "wasapi");
     }
 
     #[cfg(target_os = "linux")]
@@ -629,9 +674,32 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
-    fn auto_tries_pipewire_then_alsa_then_null() {
+    fn a_windows_build_always_offers_wasapi() {
+        assert!(compiled_backends().contains(&"wasapi"));
+        assert!(validate_backend(BackendKind::Wasapi).is_ok());
+        assert_eq!(resolved_backend(BackendKind::Wasapi), "wasapi");
+        assert_eq!(resolved_backend(BackendKind::Auto), "auto");
+        assert_eq!(
+            backend_candidates(BackendKind::Auto).first(),
+            Some(&BackendKind::Wasapi)
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_non_windows_build_refuses_an_explicit_wasapi_backend() {
+        assert!(validate_backend(BackendKind::Wasapi).is_err());
+        assert!(!compiled_backends().contains(&"wasapi"));
+    }
+
+    #[test]
+    fn auto_tries_the_platform_backend_then_null() {
         let mut expected = Vec::new();
+        if wasapi_compiled() {
+            expected.push(BackendKind::Wasapi);
+        }
         if pipewire_compiled() {
             expected.push(BackendKind::PipeWire);
         }
@@ -651,6 +719,10 @@ mod tests {
         assert_eq!(
             backend_candidates(BackendKind::Alsa),
             vec![BackendKind::Alsa]
+        );
+        assert_eq!(
+            backend_candidates(BackendKind::Wasapi),
+            vec![BackendKind::Wasapi]
         );
         assert_eq!(
             backend_candidates(BackendKind::PipeWire),
@@ -792,10 +864,12 @@ mod tests {
         for (name, kind) in [
             ("auto", BackendKind::Auto),
             ("null", BackendKind::Null),
+            ("wasapi", BackendKind::Wasapi),
             ("pipewire", BackendKind::PipeWire),
             ("alsa", BackendKind::Alsa),
             ("  AUTO  ", BackendKind::Auto),
             (" Null ", BackendKind::Null),
+            ("WASAPI", BackendKind::Wasapi),
             ("PipeWire", BackendKind::PipeWire),
             (" ALSA ", BackendKind::Alsa),
         ] {
@@ -807,6 +881,7 @@ mod tests {
         for kind in [
             BackendKind::Auto,
             BackendKind::Null,
+            BackendKind::Wasapi,
             BackendKind::PipeWire,
             BackendKind::Alsa,
         ] {
@@ -861,7 +936,16 @@ mod tests {
             );
         }
 
-        let expected_auto = if alsa_compiled() || pipewire_compiled() {
+        if wasapi_compiled() {
+            assert!(backends.contains(&"wasapi"));
+            assert_eq!(resolved_backend(BackendKind::Wasapi), "wasapi");
+            assert!(validate_backend(BackendKind::Wasapi).is_ok());
+        } else {
+            assert!(!backends.contains(&"wasapi"));
+            assert!(validate_backend(BackendKind::Wasapi).is_err());
+        }
+
+        let expected_auto = if alsa_compiled() || pipewire_compiled() || wasapi_compiled() {
             "auto"
         } else {
             "null"

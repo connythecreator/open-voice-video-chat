@@ -5,8 +5,8 @@ Linux. It is distribution-agnostic: the artifacts are plain binaries, a
 systemd user unit and a freedesktop desktop entry. No distribution package
 format is produced in this tree.
 
-The workspace version is `0.1.0`. Do not bump it to `1.0.0` until the release
-gate passes; see `ovvc-local/notes/V1.0-RELEASE-GATE.local.md`.
+The workspace version is `0.5.0-alpha.1`. Do not bump it to `1.0.0` until the
+release gate passes; see `ovvc-local/notes/V1.0-RELEASE-GATE.local.md`.
 
 ## Binaries
 
@@ -39,10 +39,11 @@ cargo build --release --locked -p ovvc --no-default-features \
 The default build compiles the V4L2 camera (`v4l2`), which needs `clang`,
 `libclang` and the kernel headers. Drop it with
 `--no-default-features --features all` on a build host that has no libclang.
-Screen capture does not need it. Native PipeWire audio is a separate opt-in
-(`--features pipewire`): it links `libpipewire` at build and run time, while
-the ALSA backend is compiled on Linux by default and loaded from `libasound` at
-run time.
+Screen capture does not need it. The default Linux daemon carries the
+runtime-loaded ALSA backend; the Windows daemon carries WASAPI. Native PipeWire
+audio is a separate opt-in (`--features pipewire`): it links `libpipewire` at
+build and run time, while the ALSA backend is compiled on Linux by default and
+loaded from `libasound` at run time.
 
 `CARGO_TARGET_DIR` is respected by the build scripts and by Cargo itself.
 

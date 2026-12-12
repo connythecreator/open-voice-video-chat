@@ -2113,7 +2113,7 @@ fn reconnect_after_an_offline_settings_write_asks_for_settings_once() {
         [1180.0, 1400.0],
     );
     run.fake.borrow_mut().error_chance = 0;
-    run.click_label_or_fail("[T]");
+    run.click_label_or_fail("settings");
     assert_eq!(run.state().screen, ScreenView::Settings);
     assert_eq!(run.state().settings_tab, SettingsTab::Preferences);
     // Notifications are their own tab now, so switch there before the write.
@@ -2166,7 +2166,6 @@ fn clicking_a_member_opens_their_profile_with_the_published_fields() {
     for needle in [
         "Ada",
         "builds small tools and reads logs",
-        "she/her",
         "https://example.com/ada",
         "https://example.com/notes",
     ] {
@@ -2175,6 +2174,13 @@ fn clicking_a_member_opens_their_profile_with_the_published_fields() {
             "the profile dialog did not show {needle:?}; text: {texts:?}"
         );
     }
+    // Pronouns are not a GUI field any more, so the card must not show them.
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("she/her") || text.eq_ignore_ascii_case("pronouns")),
+        "the profile dialog still shows pronouns: {texts:?}"
+    );
     assert!(
         !texts.iter().any(|text| text == "Ada (you)"),
         "another member was marked as you: {texts:?}"
@@ -2194,7 +2200,6 @@ fn your_own_profile_is_marked_you_and_shows_the_published_fields() {
     for needle in [
         "Conleth (you)",
         "writes small tools and reads logs",
-        "they/them",
         "https://example.com/conleth",
     ] {
         assert!(
@@ -2202,6 +2207,12 @@ fn your_own_profile_is_marked_you_and_shows_the_published_fields() {
             "your profile did not show {needle:?}; text: {texts:?}"
         );
     }
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("they/them") || text.eq_ignore_ascii_case("pronouns")),
+        "your profile still shows pronouns: {texts:?}"
+    );
     assert!(
         texts.iter().any(|text| text == "[e] edit profile"),
         "your profile did not offer the edit action: {texts:?}"
@@ -2526,12 +2537,16 @@ fn the_voice_settings_pickers_show_the_current_devices() {
     run.step();
     let texts = run.visible_texts();
     assert!(
-        texts.iter().any(|text| text.contains("plughw:1,0")),
-        "the capture picker did not show the current device: {texts:?}"
+        texts.iter().any(|text| text.contains("USB microphone")),
+        "the capture picker did not show the friendly device name: {texts:?}"
     );
     assert!(
-        texts.iter().any(|text| text.contains("plughw:0,0")),
-        "the playback picker did not show the current device: {texts:?}"
+        texts.iter().any(|text| text.contains("Built-in speakers")),
+        "the playback picker did not show the friendly device name: {texts:?}"
+    );
+    assert!(
+        texts.iter().all(|text| !text.contains("plughw:")),
+        "the picker put a technical device name in the visible row: {texts:?}"
     );
 }
 

@@ -2963,8 +2963,7 @@ fn profile_tie_break_converges_regardless_of_arrival_order() {
     // "second" leads.
     let head = creation
         .iter()
-        .filter(|event| event.body.author == alice.author_id())
-        .next_back()
+        .rfind(|event| event.body.author == alice.author_id())
         .unwrap()
         .id()
         .unwrap();

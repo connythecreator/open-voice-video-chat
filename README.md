@@ -11,11 +11,13 @@ other members over libp2p. Voice calls are end-to-end encrypted, use a direct
 pair for two people, a full mesh for small calls, and a flat star with an
 elected hub and per-listener mixing for larger calls.
 
-This tree is the v0.1 development line. Nothing is tagged or published yet.
+This tree is the v0.5 alpha development line. Nothing is tagged or published
+yet. A default build compiles out the unbacked design-review controls and the
+planned-only settings sections, so a tester sees only rows the daemon backs.
 
-## What v0.1 implements
+## What this alpha implements
 
-The v0.1 surface is text communes and direct messages, presence, attachments,
+The alpha surface is text communes and direct messages, presence, attachments,
 search, reactions, replies, threads, roles and moderation, edit and delete,
 themes, settings, the setup flow, the network map, star voice, video, avatars
 and an optional IRCv3 gateway.
@@ -82,9 +84,10 @@ and an optional IRCv3 gateway.
   encoder, and the access units travel over the same encrypted media
   transports as voice. The GUI exposes `[camera]` and `[screen]` controls in a
   call, a late joiner asks the capture service for a fresh keyframe, and the
-  star hub forwards the origin author's frame to the other leaves. Camera
-  capture on Linux needs the daemon built with the `v4l2` feature, and screen
-  capture uses the desktop portal or FFmpeg.
+  star hub forwards the origin author's frame to the other leaves. A Linux
+  build carries the V4L2 camera backend by default; screen capture uses the
+  desktop portal or FFmpeg on Linux, and native GDI `BitBlt` on Windows (with
+  `OVVC_SCREEN_CAPTURE=ffmpeg` selecting the FFmpeg path).
 * **Three media transports.** WebRTC through `str0m` (audio and video), a
   custom sealed UDP path that carries audio and video over one socket per peer
   with per-packet encryption, signed NAT candidate exchange, punching and a
@@ -108,7 +111,7 @@ and an optional IRCv3 gateway.
 * **A null audio backend.** The whole audio path runs without a sound card,
   which is what the CI and the multi-daemon tests use.
 
-## What v0.1 does not implement
+## What this alpha does not implement
 
 The TUI does not expose video, camera or screen-share controls yet, and both
 frontends hide relay-only, hide-my-IP, plugin, sandbox and channel-deletion
@@ -150,10 +153,11 @@ controls. The policy view is read-only.
 * **Windows and WSL parity.** The daemon and the CLI, TUI and GUI cross-check
   for `x86_64-pc-windows-msvc` and attach over a per-user named pipe, with a
   DACL and SID check that is compile-checked and a named-pipe end-to-end test
-  that is `#![cfg(windows)]`. The Windows runtime is unproven in this release
-  line: WASAPI audio, WGC capture, a Windows tray, packaging and a two-machine
-  Windows test are still open, so Linux remains the supported platform for
-  v0.1.
+  that is `#![cfg(windows)]`. WASAPI audio and a Media Foundation camera source
+  are in the tree and compile for the Windows target. The Windows runtime is
+  still unproven in this release line: WGC screen capture, a Windows tray,
+  packaging, a two-machine Windows test and real-hardware capture are still
+  open, so Linux remains the supported platform for this alpha.
 * **Mobile and web frontends.**
 
 ## Prerequisites
@@ -163,7 +167,7 @@ controls. The policy view is read-only.
   [rustup](https://rustup.rs/).
 * **No C compiler or CMake is needed for the default build.** The Opus, Noise,
   WebRTC and DTLS certificate paths are pure Rust. pkg-config is required by the
-  GUI build and the live audio backend.
+  GUI build, and libclang by the default V4L2 camera bindings on Linux.
 * **Linux GUI development libraries** for the desktop client. On Debian or
   Ubuntu:
 
@@ -179,7 +183,9 @@ controls. The policy view is read-only.
   sudo apt-get install mesa-vulkan-drivers
   ```
 
-* **PipeWire development headers** only if you want the live audio backend.
+* **PipeWire development headers** only when you opt into the PipeWire audio
+  backend (`cargo build -p ovvc-daemon --features pipewire`). The default Linux
+  build uses the runtime-loaded ALSA backend and needs no PipeWire headers.
   `scripts/audio-dev-env.sh` stages them under `target/` without root, or
   install `libpipewire-0.3-dev` and `libspa-0.2-dev` with your package
   manager.
@@ -219,10 +225,11 @@ cargo build --release -p ovvc --no-default-features \
 The default product build also compiles the V4L2 camera, so the camera control
 works without a second build. That needs `libclang` and the kernel headers;
 `--no-default-features --features all` is the same binary without the camera.
-Native PipeWire audio is opt-in with `--features pipewire` (it links
-`libpipewire` at build and run time); the default Linux daemon already carries
-the ALSA backend, which is loaded from `libasound` at run time and needs no
-build-time headers.
+The default daemon carries the runtime-loaded ALSA backend on Linux and the
+WASAPI backend on Windows; neither needs a second build or a feature flag.
+Native PipeWire audio stays opt-in with `--features pipewire` (it links
+`libpipewire` at build and run time). The ALSA backend is loaded from
+`libasound` at run time and needs no build-time headers.
 
 For the musl build scripts, installation, the systemd user unit, the desktop
 entry and the signed-release skeleton, see
@@ -242,8 +249,10 @@ python3 -m venv /tmp/opencode/svgvenv
 OVVC_SVG_PYTHON=/tmp/opencode/svgvenv/bin/python scripts/gen-brand-icons.sh
 ```
 
-The default build uses the silent null audio backend. Build the daemon with
-the live PipeWire backend when the headers are staged:
+A default Linux daemon uses the ALSA backend through the system sound server,
+and a default Windows daemon uses WASAPI; the null backend remains the fallback
+when no device is available. Build the daemon with the opt-in PipeWire backend
+when the headers are staged:
 
 ```sh
 source scripts/audio-dev-env.sh

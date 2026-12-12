@@ -286,6 +286,14 @@ pub enum RequestTag {
     AudioDevices,
     /// The camera and screen capture tuning.
     VideoOptions,
+    /// Leave a commune's roster.
+    LeaveGuild {
+        guild_id: GuildId,
+    },
+    /// Delete this device's local copy of a commune.
+    DeleteGuild {
+        guild_id: GuildId,
+    },
     /// The local social settings, read.
     SocialSettings,
     /// Replace the local social settings.
@@ -504,6 +512,14 @@ pub enum Action {
     SetSocialSettings(SocialSettings),
     /// Ask for the current social settings and relationship list again.
     RefreshSocial,
+    /// Leave a commune's roster.
+    LeaveGuild {
+        guild_id: GuildId,
+    },
+    /// Delete this device's local copy of a commune.
+    DeleteGuild {
+        guild_id: GuildId,
+    },
     /// Append one friend request to a shared commune.
     SendFriendRequest {
         guild_id: GuildId,
@@ -522,6 +538,11 @@ pub enum Action {
     },
     /// Show one member's profile.
     OpenProfile {
+        guild_id: GuildId,
+        author: AuthorId,
+    },
+    /// Show one member's profile directly in edit mode.
+    EditProfile {
         guild_id: GuildId,
         author: AuthorId,
     },
@@ -761,6 +782,10 @@ pub enum Dialog {
     ChannelSettings,
     /// A member's profile, with an edit mode when it is your own.
     Profile,
+    /// Confirm leaving a commune; its history stays on this device.
+    LeaveGuild,
+    /// Confirm deleting this device's local copy of a commune.
+    DeleteGuild,
     /// The in-memory error list. The only place an error is shown as an error;
     /// the status bar carries a count and the top strip carries notices only.
     Errors,
@@ -772,7 +797,12 @@ pub enum Dialog {
 pub enum ScreenView {
     #[default]
     Chat,
+    /// Personal settings: profile, privacy, notifications, appearance,
+    /// accessibility, voice, keybinds, language and advanced.
     Settings,
+    /// Commune administration: overview, roles and plugins. A separate surface
+    /// from personal settings; never mixed into the same window.
+    CommuneSettings,
     NetworkMap,
     Diagnostics,
 }
@@ -821,8 +851,10 @@ pub enum SettingsTab {
     Language,
     /// Diagnostics, the network map and developer tools. Personal.
     Advanced,
-    /// Online state, addresses, peers and policy. Shared with the commune.
+    /// Per-user network reachability and this device's transport addresses.
     Network,
+    /// Commune lifecycle and administration. The commune surface's home.
+    Overview,
     /// Role definitions, assignments and the audit view. Only offered when
     /// the commune has roles or this member can manage them.
     Roles,
@@ -835,7 +867,7 @@ impl SettingsTab {
     /// The backed tabs every commune has, `you` scope first then `commune`
     /// scope. The gated plugin tab and the conditional roles tab are added by
     /// [`Self::tabs`].
-    pub const ALL: [SettingsTab; 10] = [
+    pub const ALL: [SettingsTab; 11] = [
         SettingsTab::User,
         SettingsTab::Privacy,
         SettingsTab::Notifications,
@@ -846,6 +878,7 @@ impl SettingsTab {
         SettingsTab::Language,
         SettingsTab::Advanced,
         SettingsTab::Network,
+        SettingsTab::Overview,
     ];
 
     /// Every tab this build and this commune show, in nav order: all `you`
@@ -853,12 +886,25 @@ impl SettingsTab {
     pub fn tabs(state: &AppState) -> Vec<SettingsTab> {
         #[allow(unused_mut)]
         let mut tabs = Self::ALL.to_vec();
+        // The language tab is only a set of planned rows, so a release build
+        // hides the section rather than showing an empty page.
+        #[cfg(not(feature = "unbacked-ui"))]
+        tabs.retain(|tab| *tab != SettingsTab::Language);
         if state.roles_visible() {
             tabs.push(SettingsTab::Roles);
         }
         #[cfg(feature = "unbacked-ui")]
         tabs.push(SettingsTab::Plugins);
         tabs
+    }
+
+    /// The tabs the given surface may show. Personal and commune settings are
+    /// separate windows: neither can list the other's sections.
+    pub fn tabs_for_scope(state: &AppState, scope: SettingsScope) -> Vec<SettingsTab> {
+        Self::tabs(state)
+            .into_iter()
+            .filter(|tab| tab.scope() == scope)
+            .collect()
     }
 
     pub const fn scope(self) -> SettingsScope {
@@ -871,8 +917,9 @@ impl SettingsTab {
             | SettingsTab::VoiceVideo
             | SettingsTab::Keybinds
             | SettingsTab::Language
-            | SettingsTab::Advanced => SettingsScope::User,
-            SettingsTab::Network | SettingsTab::Roles => SettingsScope::Commune,
+            | SettingsTab::Advanced
+            | SettingsTab::Network => SettingsScope::User,
+            SettingsTab::Overview | SettingsTab::Roles => SettingsScope::Commune,
             #[cfg(feature = "unbacked-ui")]
             SettingsTab::Plugins => SettingsScope::Commune,
         }
@@ -890,6 +937,7 @@ impl SettingsTab {
             SettingsTab::Language => "language",
             SettingsTab::Advanced => "advanced",
             SettingsTab::Network => "network",
+            SettingsTab::Overview => "overview",
             SettingsTab::Roles => "roles",
             #[cfg(feature = "unbacked-ui")]
             SettingsTab::Plugins => "plugins",
@@ -1403,8 +1451,7 @@ impl DmWindowState {
 /// Why a role write cannot be offered when the daemon lacks
 /// `CAP_ROLE_WRITE`. Shared by the editor and the action dispatcher so the
 /// refusal and the disabled tooltip read the same.
-pub const ROLE_WRITE_MISSING: &str =
-    "this daemon does not advertise role-write; the view is read-only";
+pub const ROLE_WRITE_MISSING: &str = "this build cannot save roles; the view is read-only";
 
 /// One role or moderation event, kept for the read-only audit view.
 ///
@@ -2328,6 +2375,13 @@ pub struct AppState {
     /// wildcard and LAN listeners, not the router's public address, so the
     /// person enters the forwarded address here and it is put into invites.
     pub network_public: String,
+    /// Ask the router for a mapping on the next connect. This is a per-user
+    /// transport choice, applied to every commune this device opens.
+    pub network_upnp: bool,
+    /// Ask the router through NAT-PMP on the next connect.
+    pub network_natpmp: bool,
+    /// Comma- or space-separated STUN endpoints for NAT classification.
+    pub network_stun: String,
 
     pub composer: String,
     pub reply_to: Option<(EventId, AuthorId, String)>,
@@ -2359,6 +2413,8 @@ pub struct AppState {
     pub density: ovvc_frontend::Density,
     pub dialog: Dialog,
     pub dialog_input: String,
+    /// The commune a leave/delete confirmation is naming.
+    pub commune_action: Option<GuildId>,
     pub invite_code: String,
     pub display_name: String,
     pub join_code: String,
@@ -2375,6 +2431,9 @@ pub struct AppState {
     /// Edit mode and the fields it owns. They are only sent after trimming and
     /// validation, so a half-typed link never leaves the window.
     pub profile_editing: bool,
+    /// Set by an explicit edit request; the profile reply then enters edit
+    /// mode instead of showing the read-only card.
+    pub profile_edit_on_load: bool,
     pub profile_saving: bool,
     pub profile_about: String,
     pub profile_pronouns: String,
@@ -2470,8 +2529,6 @@ pub struct AppState {
     /// `Some` while the full-page setup flow is open.
     pub wizard_step: Option<WizardStep>,
     pub wizard_name: String,
-    /// Step 01's optional pronouns row.
-    pub wizard_pronouns: String,
     /// Step 02's editable bio, published once a commune exists.
     pub wizard_bio: String,
     /// Start a commune here or join the one a friend already invited us to.
@@ -2818,7 +2875,7 @@ impl AppState {
             return Some("creating threads needs CREATE_THREADS".to_string());
         }
         if !self.supports_capability(CAP_THREADS) {
-            return Some("this daemon does not advertise threads".to_string());
+            return Some("threads are not available in this build".to_string());
         }
         None
     }
@@ -3220,6 +3277,7 @@ impl AppState {
         self.profile_loading = false;
         self.profile_stale = true;
         self.profile_editing = false;
+        self.profile_edit_on_load = false;
         self.profile_saving = false;
         self.profile_about.clear();
         self.profile_pronouns.clear();
@@ -3241,6 +3299,7 @@ impl AppState {
         self.profile_loading = false;
         self.profile_stale = false;
         self.profile_editing = false;
+        self.profile_edit_on_load = false;
         self.profile_saving = false;
         self.dm_opening = None;
         self.profile_about.clear();
@@ -3546,6 +3605,34 @@ impl AppState {
         }
     }
 
+    /// Return to chat after leaving a commune. Its history stays local, so the
+    /// guild row is not removed; the selection and the call state are.
+    fn finish_leave(&mut self, guild_id: GuildId) {
+        if self.selected_guild == Some(guild_id) {
+            self.selected_guild = None;
+            self.channels.clear();
+            self.members.clear();
+            self.selected_channel = None;
+            self.connection = None;
+            self.voice.clear_all();
+        }
+        self.screen = ScreenView::Chat;
+        self.dialog = Dialog::None;
+        self.commune_action = None;
+    }
+
+    /// Return to chat after deleting the local copy. Unlike leaving, the
+    /// commune row and any direct row for it must disappear.
+    fn finish_delete(&mut self, guild_id: GuildId) {
+        self.guilds.retain(|guild| guild.id != guild_id);
+        self.direct_messages
+            .retain(|conversation| conversation.guild.id != guild_id);
+        if self.dm.selected == Some(guild_id) {
+            self.dm.close_window();
+        }
+        self.finish_leave(guild_id);
+    }
+
     pub fn apply_reply(&mut self, tag: RequestTag, result: Result<Reply, IpcError>) {
         let reply = match result {
             Ok(reply) => reply,
@@ -3775,6 +3862,12 @@ impl AppState {
             (RequestTag::VideoOptions, Reply::VideoOptions(options)) => {
                 self.video_options = Some(options);
                 self.video_options_stale = false;
+            }
+            (RequestTag::LeaveGuild { guild_id }, Reply::Unit) => {
+                self.finish_leave(guild_id);
+            }
+            (RequestTag::DeleteGuild { guild_id }, Reply::Unit) => {
+                self.finish_delete(guild_id);
             }
             (RequestTag::SocialSettings, Reply::SocialSettings(settings)) => {
                 self.social = settings;
@@ -4104,9 +4197,7 @@ impl AppState {
                 // online once a connection snapshot or a Listening event says
                 // so, so the strip says what is actually being waited on.
                 self.connect_requested = Some(guild_id);
-                self.notice = Some(
-                    "connecting: waiting for the daemon to report a listen address".to_string(),
-                );
+                self.notice = Some("connecting: waiting for a listen address".to_string());
             }
             (RequestTag::Disconnect(guild_id), Reply::Unit) => {
                 self.connect_requested = None;
@@ -4131,6 +4222,9 @@ impl AppState {
                     self.profile = Some(profile);
                     self.profile_loading = false;
                     self.profile_stale = false;
+                    if std::mem::take(&mut self.profile_edit_on_load) {
+                        self.begin_profile_edit();
+                    }
                 }
             }
             (RequestTag::AvatarProfile { guild_id, author }, Reply::Member(profile)) => {
@@ -6906,6 +7000,27 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_profile_request_starts_in_edit_mode_when_the_reply_lands() {
+        let mut state = AppState::new();
+        let me = identity();
+        state.identity = Some(me.author_id());
+        state.open_profile(guild().id, me.author_id());
+        state.profile_edit_on_load = true;
+        state.apply_reply(
+            RequestTag::MemberProfile {
+                guild_id: guild().id,
+                author: me.author_id(),
+            },
+            Ok(Reply::Member(profile_for(me.author_id(), "Conleth"))),
+        );
+        assert!(
+            state.profile_editing,
+            "the explicit edit request did not open the editor"
+        );
+        assert_eq!(state.profile_about, "about text");
+    }
+
+    #[test]
     fn own_profile_edits_are_trimmed_before_saving() {
         let mut state = AppState::new();
         let me = identity();
@@ -8132,6 +8247,32 @@ mod tests {
             Err(IpcError::invalid("the encoder refused the change")),
         );
         assert!(state.video_options_stale);
+    }
+
+    #[test]
+    fn leave_keeps_the_commune_and_delete_removes_it() {
+        let mut state = AppState::new();
+        let guild = ovvc_core::GuildId([42; 32]);
+        state.guilds.push(ovvc_core::GuildMeta {
+            id: guild,
+            name: "keep me".to_string(),
+            founder: AuthorId([1; 32]),
+            created_at: 1,
+        });
+        state.selected_guild = Some(guild);
+
+        state.apply_reply(RequestTag::LeaveGuild { guild_id: guild }, Ok(Reply::Unit));
+        assert_eq!(state.screen, ScreenView::Chat);
+        assert_eq!(state.selected_guild, None);
+        assert!(
+            state.guilds.iter().any(|item| item.id == guild),
+            "leaving keeps the local row"
+        );
+
+        state.selected_guild = Some(guild);
+        state.apply_reply(RequestTag::DeleteGuild { guild_id: guild }, Ok(Reply::Unit));
+        assert!(!state.guilds.iter().any(|item| item.id == guild));
+        assert_eq!(state.selected_guild, None);
     }
 
     #[test]

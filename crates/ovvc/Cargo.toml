@@ -18,6 +18,8 @@ path = "src/main.rs"
 # A normal build carries every component and the camera, so one compile gives
 # the product a person expects. `--no-default-features --features all` is the
 # same without the V4L2 camera bindings, for a machine without libclang.
+# PipeWire audio is opt-in with `--features pipewire`; the default Linux build
+# uses the runtime-loaded ALSA backend and needs no PipeWire headers.
 default = ["full"]
 full = ["all", "v4l2"]
 all = ["cli", "daemon", "tui", "irc", "gui", "notify", "tray"]
