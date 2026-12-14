@@ -6,6 +6,17 @@ land in a minor release. Every release is a concrete, dated feature set: the
 `CHANGELOG.md` section is the authoritative list, the `docs/RELEASES.md` row is
 the one-line index, and the GitHub Release carries the same notes.
 
+## Repository and tooling flow
+
+Code is developed and tested in the `ovvc` checkout. When the gate is green,
+the tested code moves to the `open-voice-video-chat` release checkout; only
+that public checkout is tagged, packaged and released. Release automation is
+maintainer-local and deliberately untracked: `release-check.sh` and
+`release-bump.sh` live outside the repository (for example in the local
+archive), and the release workflow repeats their checks inline so the pipeline
+does not depend on a tracked script. Run the local tools from the release
+checkout, or set `OVVC_REPO` to its path.
+
 ## Version form
 
 ```text
@@ -30,16 +41,16 @@ The full three-part version is mandatory even when a part is zero (`0.5.0`,
 `0.5.0-alpha.1` and `0.5.0-beta.1` both lead to `0.5.0`. A patch release of a
 stable line is `0.5.1`; the next feature milestone is `0.6.0-alpha.1`.
 
-The bump commands are:
+The bump commands are (the scripts are maintainer-local and not tracked):
 
 ```sh
-scripts/release-bump.sh patch            # 0.5.0 -> 0.5.1
-scripts/release-bump.sh minor            # 0.5.1 -> 0.6.0
-scripts/release-bump.sh major            # 0.6.0 -> 1.0.0
-scripts/release-bump.sh stable           # 0.6.0-rc.1 -> 0.6.0
-scripts/release-bump.sh 0.6.0-alpha.1    # explicit pre-release
-scripts/release-bump.sh 0.6.0-beta.1
-scripts/release-bump.sh 0.6.0-rc.1
+release-bump.sh patch            # 0.5.0 -> 0.5.1
+release-bump.sh minor            # 0.5.1 -> 0.6.0
+release-bump.sh major            # 0.6.0 -> 1.0.0
+release-bump.sh stable           # 0.6.0-rc.1 -> 0.6.0
+release-bump.sh 0.6.0-alpha.1    # explicit pre-release
+release-bump.sh 0.6.0-beta.1
+release-bump.sh 0.6.0-rc.1
 ```
 
 `major`, `minor` and `patch` produce a stable version. Start the next
@@ -86,7 +97,7 @@ A version is not releasable until all of these exist and agree:
 2. A row in `docs/RELEASES.md` with the version, date, channel, a one-line
    feature summary and the artifacts. `TODO` in the row is refused.
 3. A GitHub Release whose body is that changelog section (use
-   `scripts/release-check.sh --notes FILE v<version>`).
+   `release-check.sh --notes FILE v<version>`).
 
 During development, add entries under `## [Unreleased]`. At the release
 commit, rename that heading to the version and date and add a fresh
@@ -105,13 +116,13 @@ The freeze rules are concrete:
 * Tags are annotated and named `v<version>` (for example
   `v0.5.0-alpha.1`). A tag is immutable: never move or delete one after
   publication.
-* `scripts/release-check.sh v<version>` must pass before the tag is pushed. It
-  checks the tag/version match, the pre-release shape, `SDK_VERSION`, the dated
+* `release-check.sh v<version>` must pass before the tag is pushed. It checks
+  the tag/version match, the pre-release shape, `SDK_VERSION`, the dated
   changelog section and its bullets, the release-table row and channel, the
   version pins, the lockfile, and a clean tree.
 * `.github/workflows/release.yml` runs only when a GitHub Release is
-  **published**. It repeats the check, builds one Linux binary and one Windows
-  binary from the tag, then produces:
+  **published**. Its verify job repeats the checks inline, then builds one
+  Linux binary and one Windows binary from the tag and produces:
   * `ovvc-<version>-x86_64.AppImage`
   * `ovvc_<version>_amd64.deb`
   * `ovvc-<version>-1.x86_64.rpm`
@@ -128,21 +139,21 @@ The freeze rules are concrete:
 
 1. Finish the feature set and add every user-visible change under
    `[Unreleased]` in `CHANGELOG.md`.
-2. Bump the workspace version in `Cargo.toml`. Refresh `Cargo.lock` with
-   `cargo metadata --format-version 1 >/dev/null`. Update
-   `crates/ovvc-sdk/src/version.rs` (`SDK_VERSION`) and the matching
-   `docs/VERSIONS.md` pin. The release check refuses a mismatch.
-3. Rename `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>` and add a fresh
-   empty `## [Unreleased]`.
-4. Add the row to `docs/RELEASES.md` and fill in the feature summary.
-5. Run the gate (`scripts/test-workspace.sh`) and
-   `scripts/release-check.sh --notes /tmp/ovvc-<version>.md v<version>`.
-6. Commit the release. Create the annotated tag:
+2. Run `release-bump.sh --summary "<one-line feature summary>" <version>`.
+   Use `major`, `minor`, `patch`, `stable`, or an explicit pre-release version
+   such as `0.6.0-alpha.1`. It bumps `Cargo.toml` and `Cargo.lock`, updates
+   `SDK_VERSION` and the `docs/VERSIONS.md` pin, moves `[Unreleased]` to the
+   dated version, starts a fresh `[Unreleased]`, and appends the release row.
+3. Review the new `CHANGELOG.md` section and the `docs/RELEASES.md` row; replace
+   a `TODO` summary.
+4. Run the gate (`scripts/test-workspace.sh`) and
+   `release-check.sh --notes /tmp/ovvc-<version>.md v<version>`.
+5. Commit the release. Create the annotated tag:
    `git tag -a v<version> -m "OVVC <version>"`.
-7. Create the GitHub Release as a draft, paste the notes file, mark it
+6. Create the GitHub Release as a draft, paste the notes file, mark it
    pre-release for alpha/beta/rc, and publish it. Publishing triggers the
    artifact pipeline, which verifies and attaches the packages.
-8. Only a stable release is marked `latest`; keep `alpha`, `beta` and `rc`
+7. Only a stable release is marked `latest`; keep `alpha`, `beta` and `rc`
    pre-releases out of the update channel.
 
 ## Version pin checks

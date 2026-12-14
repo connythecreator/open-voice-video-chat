@@ -33,7 +33,43 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Verify the release
-        run: scripts/release-check.sh "${{ github.event.release.tag_name }}"
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          fail() { echo "release check failed: $*" >&2; exit 1; }
+          [[ "$TAG" == v* ]] || fail "tag must start with v: $TAG"
+          VERSION="${TAG#v}"
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[0-9]+)?$ ]] \
+            || fail "invalid version: $VERSION"
+          CHANNEL=stable
+          case "$VERSION" in
+            *-alpha.*) CHANNEL=alpha ;;
+            *-beta.*) CHANNEL=beta ;;
+            *-rc.*) CHANNEL=rc ;;
+          esac
+          CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [[ "$CARGO_VERSION" == "$VERSION" ]] || fail "Cargo.toml $CARGO_VERSION != $VERSION"
+          SDK_VERSION="$(sed -n 's/.*pub const SDK_VERSION: &str = "\(.*\)";/\1/p' crates/ovvc-sdk/src/version.rs | head -1)"
+          [[ "$SDK_VERSION" == "$VERSION" ]] || fail "SDK_VERSION $SDK_VERSION != $VERSION"
+          VERSION_RE="${VERSION//./\\.}"
+          grep -qE "^## \[$VERSION_RE\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md \
+            || fail "no dated CHANGELOG section for $VERSION"
+          SECTION="$(awk -v ver="$VERSION" 'index($0, "## [" ver "]") == 1 { found=1; next } found && index($0, "## [") == 1 { exit } found { print }' CHANGELOG.md)"
+          grep -qE '^[[:space:]]*[-*] ' <<<"$SECTION" || fail "empty changelog section"
+          ROW="$(grep -F "| $VERSION |" docs/RELEASES.md | head -1 || true)"
+          [[ -n "$ROW" ]] || fail "no docs/RELEASES.md row"
+          [[ "$ROW" != *TODO* ]] || fail "docs/RELEASES.md row has TODO"
+          case "$CHANNEL" in
+            stable) [[ "$ROW" == *"| stable |"* ]] || fail "row is not stable" ;;
+            *) [[ "$ROW" == *"| $CHANNEL |"* ]] || fail "row is not $CHANNEL" ;;
+          esac
+          bash scripts/check-version-pins.sh >/dev/null || fail "version pins"
+          cargo metadata --locked --format-version 1 >/dev/null || fail "stale Cargo.lock"
+          [[ -z "$(git status --porcelain)" ]] || fail "dirty working tree"
+          TAG_TYPE="$(git cat-file -t "$TAG" 2>/dev/null || true)"
+          [[ "$TAG_TYPE" != "commit" ]] || fail "$TAG is a lightweight tag; use an annotated tag"
+          echo "release check passed: $TAG ($CHANNEL)"
 
   linux:
     name: Linux release binary
