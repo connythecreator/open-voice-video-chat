@@ -22,8 +22,9 @@ directories.workspace = true
 ovvc-core = { path = "../ovvc-core" }
 ovvc-remote = { path = "../ovvc-remote" }
 # rustls 0.23 with the ring provider matches the version already in Cargo.lock.
-# Defaults would pull in aws-lc-rs; keep the existing ring tree.
-rustls-pemfile = "2"
+# Defaults would pull in aws-lc-rs; keep the existing ring tree. The PEM
+# loader comes from rustls-pki-types, which rustls already depends on, so the
+# unmaintained rustls-pemfile wrapper is not needed.
 serde.workspace = true
 subtle.workspace = true
 time.workspace = true

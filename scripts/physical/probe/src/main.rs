@@ -45,10 +45,7 @@ fn parse_args() -> Result<Args, String> {
     let mut join_invite_file = None;
     let mut listen = None;
     while let Some(arg) = args.next() {
-        let mut value = |name: &str| {
-            args.next()
-                .ok_or_else(|| format!("{name} needs a value"))
-        };
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
             "--socket" => socket = Some(value("--socket")?),
             "--guild" => guild = Some(value("--guild")?),
@@ -167,40 +164,47 @@ impl Sample {
             && self.e2ee_errors == Some(0)
             && self.epoch.is_some_and(|epoch| epoch >= 1)
             && self.played.is_some_and(|played| played > 0)
-            && self
-                .rms
-                .is_some_and(|rms| f64::from(rms) > min_rms)
+            && self.rms.is_some_and(|rms| f64::from(rms) > min_rms)
     }
 
     fn print(&self, args: &Args, ok: bool) {
         let text = |value: &Option<String>| value.clone().unwrap_or_else(|| "none".to_string());
-        let number = |value: Option<u64>| value.map_or_else(|| "none".to_string(), |v| v.to_string());
+        let number =
+            |value: Option<u64>| value.map_or_else(|| "none".to_string(), |v| v.to_string());
         println!("side={}", args.side);
         println!("members={}", self.members);
         println!("transport={}", text(&self.transport));
         println!(
             "e2ee={}",
-            self.e2ee.map_or_else(|| "none".to_string(), |v| v.to_string())
+            self.e2ee
+                .map_or_else(|| "none".to_string(), |v| v.to_string())
         );
         println!(
             "key_confirmed={}",
             self.key_confirmed
                 .map_or_else(|| "none".to_string(), |v| v.to_string())
         );
-        println!("epoch={}", self.epoch.map_or_else(|| "none".to_string(), |v| v.to_string()));
+        println!(
+            "epoch={}",
+            self.epoch
+                .map_or_else(|| "none".to_string(), |v| v.to_string())
+        );
         println!("e2ee_errors={}", number(self.e2ee_errors));
         println!(
             "peers={}",
-            self.peers.map_or_else(|| "none".to_string(), |v| v.to_string())
+            self.peers
+                .map_or_else(|| "none".to_string(), |v| v.to_string())
         );
         println!("played={}", number(self.played));
         println!(
             "peak={}",
-            self.peak.map_or_else(|| "none".to_string(), |v| v.to_string())
+            self.peak
+                .map_or_else(|| "none".to_string(), |v| v.to_string())
         );
         println!(
             "rms={}",
-            self.rms.map_or_else(|| "none".to_string(), |v| format!("{v:.3}"))
+            self.rms
+                .map_or_else(|| "none".to_string(), |v| format!("{v:.3}"))
         );
         println!("backend={}", text(&self.backend));
         println!("ok={ok}");

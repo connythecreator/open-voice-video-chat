@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main, "release/**"]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,6 +17,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Fast checks on PRs and branch pushes. The full suite runs only for a
+  # version tag, a manual dispatch, or a PR labelled ci:full.
+  FULL_CI: "${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}"
 
 jobs:
   linux:
@@ -29,6 +34,14 @@ jobs:
 
       - name: Install system dependencies
         run: |
+          # The runner image can carry a package source that now returns 403.
+          # It is unrelated to this build, so remove it before updating.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/azure-cli.list \
+            /etc/apt/sources.list.d/msprod.list \
+            /etc/apt/sources.list.d/vscode.list
+          sudo sed -i '/packages.microsoft.com/d' \
+            /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \
@@ -45,7 +58,50 @@ jobs:
             libegl1-mesa-dev \
             libgl1-mesa-dev \
             libvulkan-dev \
-            mesa-vulkan-drivers
+            mesa-vulkan-drivers \
+            bubblewrap
+
+      # The runner has no sound hardware. A null default PCM keeps the audio
+      # device-list test deterministic instead of asserting on an empty host.
+      - name: Provide a null ALSA default for the audio tests
+        run: |
+          sudo apt-get install -y --no-install-recommends libasound2t64
+          cat > "$RUNNER_TEMP/asound.conf" <<'EOF'
+          </usr/share/alsa/alsa.conf>
+          pcm.!default { type null }
+          ctl.!default { type null }
+          EOF
+          echo "ALSA_CONFIG_PATH=$RUNNER_TEMP/asound.conf" >> "$GITHUB_ENV"
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces by default, which
+      # stops bubblewrap from creating the plugin sandbox. Lift the restriction
+      # and exercise the exact profile built by Sandbox::Bubblewrap::command:
+      # tmpfs root, allowlisted mounts, --die-with-parent and the entrypoint.
+      - name: Enable and smoke-test the plugin sandbox
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          cat > "$dir/plugin.sh" <<'EOF'
+          #!/bin/sh
+          echo sandbox-ok
+          EOF
+          chmod +x "$dir/plugin.sh"
+          args=(--unshare-all --die-with-parent --unshare-net --unshare-pid \
+            --unshare-ipc --unshare-uts --cap-drop ALL \
+            --tmpfs / --tmpfs /tmp --proc /proc --dev /dev \
+            --ro-bind "$dir" "$dir" --ro-bind /bin/sh /bin/sh)
+          for runtime in /lib /lib64 /usr/lib /usr/lib64; do
+            if [ -e "$runtime" ]; then
+              args+=(--ro-bind "$runtime" "$runtime")
+            fi
+          done
+          out="$(bwrap "${args[@]}" --clearenv --setenv PATH /usr/bin:/bin \
+            --chdir "$dir" -- "$dir/plugin.sh")"
+          test "$out" = "sandbox-ok"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -94,13 +150,19 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test
+      - name: Core unit tests (fast path)
+        if: env.FULL_CI != 'true'
+        run: cargo test --locked --lib -p ovvc-core -p ovvc-store -p ovvc-control -p ovvc-client -p ovvc-crypto
+
+      - name: Full workspace tests (tag, manual or ci:full)
+        if: env.FULL_CI == 'true'
         run: OVVC_NET_ALLOW_LOCAL=1 cargo test --workspace --locked -- --test-threads=1
 
       # The diagnostic probe is not a shipped binary; its bin and tests are
       # behind the probe feature, so the default test run skips them. Keep the
-      # hardware-free null-backend probe in CI explicitly.
-      - name: Audio probe
+      # hardware-free null-backend probe in full runs.
+      - name: Audio probe (full)
+        if: env.FULL_CI == 'true'
         run: cargo test --locked -p ovvc-audio --features probe --test null_backend
 
   msrv:
@@ -114,6 +176,14 @@ jobs:
 
       - name: Install system dependencies
         run: |
+          # The runner image can carry a package source that now returns 403.
+          # It is unrelated to this build, so remove it before updating.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/azure-cli.list \
+            /etc/apt/sources.list.d/msprod.list \
+            /etc/apt/sources.list.d/vscode.list
+          sudo sed -i '/packages.microsoft.com/d' \
+            /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \

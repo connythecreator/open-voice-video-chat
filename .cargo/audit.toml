@@ -1,0 +1,38 @@
+# Accepted security advisories for the alpha line.
+#
+# cargo-audit reads this file from the repository root. Warnings such as an
+# unmaintained or unsound crate are still printed, but only an unignored
+# vulnerability makes the audit job fail. Every entry below is a vulnerability
+# in a dependency that cannot move yet, with the reason and the condition for
+# removing it. Do not add an entry without that condition.
+
+[advisories]
+ignore = [
+    # libp2p 0.56 pins ed25519-dalek 2, which pins curve25519-dalek 4. The
+    # affected backend is AVX-512; stable builds use the serial or AVX2
+    # backend and the workspace never sets the nightly backend cfg. Remove
+    # when libp2p moves to ed25519-dalek 3 / curve25519-dalek 5.
+    "RUSTSEC-2026-0620",
+
+    # libp2p-mdns pins hickory 0.25. Every fix below is in 0.26, where the
+    # DNSSEC code moved to hickory-net. The mDNS resolver does not enable
+    # DNSSEC validation, so these paths are not reachable here. Remove the
+    # block when libp2p moves to hickory 0.26.
+    "RUSTSEC-2026-0118",
+    "RUSTSEC-2026-0119",
+    "RUSTSEC-2026-0487",
+    "RUSTSEC-2026-0489",
+    "RUSTSEC-2026-0490",
+    "RUSTSEC-2026-0491",
+    "RUSTSEC-2026-0504",
+    "RUSTSEC-2026-0505",
+    "RUSTSEC-2026-0511",
+    "RUSTSEC-2026-0512",
+    "RUSTSEC-2026-0514",
+    "RUSTSEC-2026-0530",
+    "RUSTSEC-2026-0531",
+    "RUSTSEC-2026-0532",
+    "RUSTSEC-2026-0549",
+    "RUSTSEC-2026-0550",
+    "RUSTSEC-2026-0551",
+]
