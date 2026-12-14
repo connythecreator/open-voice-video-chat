@@ -117,7 +117,7 @@ base64 = "0.22"
 # planes are pure Rust, so BLAKE3 is the last place a host compiler could be
 # pulled in.
 blake3 = { version = "1", features = ["pure"] }
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
