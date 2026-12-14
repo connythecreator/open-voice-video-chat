@@ -18,6 +18,9 @@ pub struct Environment {
     pub rustc_version: String,
     pub cpu_model: String,
     pub logical_cpus: usize,
+    /// One-minute load average where the host exposes it. This is context for
+    /// a wall-clock number on a shared machine, not part of the measurement.
+    pub load_average_1m: Option<f64>,
     pub os: String,
     pub arch: String,
 }
@@ -50,6 +53,7 @@ pub fn capture() -> Environment {
         logical_cpus: std::thread::available_parallelism()
             .map(|count| count.get())
             .unwrap_or(1),
+        load_average_1m: load_average_1m(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
     }
@@ -76,6 +80,18 @@ fn command_stdout(command: &str, args: &[&str]) -> Option<String> {
     }
     let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
     if value.is_empty() { None } else { Some(value) }
+}
+
+fn load_average_1m() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let loadavg = std::fs::read_to_string("/proc/loadavg").ok()?;
+        loadavg.split_whitespace().next()?.parse().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 fn cpu_model() -> Option<String> {

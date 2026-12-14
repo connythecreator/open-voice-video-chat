@@ -154,6 +154,14 @@ impl BenchReport {
         let _ = writeln!(out, "| Logical CPUs | {} |", self.environment.logical_cpus);
         let _ = writeln!(
             out,
+            "| Load average (1 min) | {} |",
+            self.environment
+                .load_average_1m
+                .map(|load| format!("{load:.2}"))
+                .unwrap_or_else(|| "unknown".to_string())
+        );
+        let _ = writeln!(
+            out,
             "| OS / arch | {} / {} |",
             self.environment.os, self.environment.arch
         );
