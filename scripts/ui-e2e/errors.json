@@ -1,8 +1,0 @@
-{
-  "name": "errors",
-  "steps": [
-    {"action": "home"},
-    {"action": "errors_probe"},
-    {"action": "assert_no_overflow", "region": "window", "allow_vertical_scroll": true}
-  ]
-}

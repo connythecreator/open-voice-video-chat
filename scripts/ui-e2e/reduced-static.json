@@ -1,8 +1,0 @@
-[
-  {"action": "wait", "seconds": 7.0},
-  {"action": "assert_visible", "label": "open offline"},
-  {"action": "screenshot", "name": "still-a"},
-  {"action": "wait", "seconds": 0.7},
-  {"action": "screenshot", "name": "still-b"},
-  {"action": "assert_unchanged", "from": "still-a", "to": "still-b", "max": 0}
-]

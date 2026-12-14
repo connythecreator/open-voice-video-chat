@@ -1,0 +1,23 @@
+[package]
+name = "ovvc-bench"
+description = "Reproducible capacity benchmark harness for ovvc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ovvc-core = { path = "../ovvc-core" }
+ovvc-store = { path = "../ovvc-store" }
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

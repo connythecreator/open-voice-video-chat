@@ -4,11 +4,20 @@ on:
   push:
     paths:
       - Cargo.lock
+      - fuzz/Cargo.lock
+      - fuzz/Cargo.toml
+      - .cargo/audit.toml
+      - .github/workflows/audit.yml
   pull_request:
     paths:
       - Cargo.lock
+      - fuzz/Cargo.lock
+      - fuzz/Cargo.toml
+      - .cargo/audit.toml
+      - .github/workflows/audit.yml
   schedule:
     - cron: "17 3 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,9 +26,35 @@ permissions:
 
 jobs:
   audit:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      # Vulnerabilities that we have triaged and cannot fix upstream yet live
+      # in .cargo/audit.toml, with the reason and the condition for removing
+      # them.
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  # The root audit only reads ./Cargo.lock. fuzz is a separate workspace with
+  # its own lockfile, so audit it here. It stays advisory in this change
+  # because the fuzz graph still carries the accepted hickory advisories until
+  # the libp2p 0.57 upgrade lands; the dependency-upgrade PR makes that graph
+  # clean and removes the ignores.
+  audit-graphs:
+    name: Audit ${{ matrix.directory }}
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        directory:
+          - fuzz
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit ${{ matrix.directory }}/Cargo.lock
+        if: hashFiles(format('{0}/Cargo.lock', matrix.directory)) != ''
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: ${{ matrix.directory }}

@@ -238,7 +238,8 @@ fn run_pipewire(args: &Args) -> Result<bool> {
 fn run_pipewire(_args: &Args) -> Result<bool> {
     Err(AudioError::Config(
         "this build does not include the PipeWire backend; rebuild with \
-         `--features pipewire` on a Linux target after `source scripts/audio-dev-env.sh`"
+         `--features pipewire` on a Linux target after installing the PipeWire \
+         development headers"
             .to_string(),
     ))
 }

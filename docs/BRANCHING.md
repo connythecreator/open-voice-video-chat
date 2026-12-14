@@ -28,8 +28,8 @@ delete them when the pull request merges.
 1. Branch from `main` (or `release/<major.minor>` for a patch on an older
    stable line).
 2. Open the pull request using the template. The title must use the semantic
-   types configured for the title check (`feat`, `fix`, `docs`, `chore`, `ci`,
-   `release`, `security`, `refactor`, `test`).
+   types configured for the title check (`feat`, `fix`, `build`, `docs`,
+   `chore`, `ci`, `perf`, `refactor`, `release`, `security`, `style`, `test`).
 3. CI, CodeQL, dependency review and the audit workflows run on the pull
    request. The required checks are the Linux job and the MSRV job; the other
    checks are advisory until they are stable enough to require.
@@ -71,6 +71,19 @@ live in the tree:
 * Dependabot alerts and security updates, secret scanning, push protection and
   private vulnerability reporting;
 * Discussions for questions and the security advisory link for reports.
+
+## Dependency and security upkeep
+
+Dependabot groups minor and patch Cargo updates, keeps the egui release set
+together, groups the Actions updates, and ignores the `dtolnay/rust-toolchain`
+ref because that ref names the Rust version used by the MSRV job rather than an
+action version. The open-PR limit keeps a weekly sweep reviewable.
+
+The RustSec audit runs when `Cargo.lock` changes, on the weekly schedule and on
+demand. A vulnerability that is accepted for the alpha line is listed in
+[`.cargo/audit.toml`](../.cargo/audit.toml) with the reason and the upgrade that removes it;
+an unlisted advisory still fails the job. Re-review the file whenever libp2p,
+hickory or the egui stack moves, and delete the entries that no longer apply.
 
 ## GitHub features in use
 

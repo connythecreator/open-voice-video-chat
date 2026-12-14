@@ -1,0 +1,13 @@
+# Accepted security advisories for the alpha line.
+#
+# cargo-audit reads this file from the repository root. Warnings such as an
+# unmaintained or unsound crate are still printed, but only an unignored
+# vulnerability makes the audit job fail.
+#
+# The curve25519-dalek 4.1.3 and hickory 0.25 ignores were removed when libp2p
+# moved to 0.57.1 (ed25519-dalek 3 / curve25519-dalek 5, hickory 0.26). There
+# are no accepted advisories at present. Add an entry only with the reason and
+# the condition for removing it.
+
+[advisories]
+ignore = []

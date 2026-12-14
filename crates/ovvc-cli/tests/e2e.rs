@@ -41,7 +41,9 @@ const IP_C: &str = "127.0.0.4";
 /// Startup output has to appear before anything else can happen.
 const STARTUP: Duration = Duration::from_secs(15);
 /// Network propagation (sync, message delivery, reconnection).
-const NET: Duration = Duration::from_secs(20);
+// Network propagation across two real daemons. Twenty seconds is tight on a
+// shared CI runner, where the gossip round trip can queue behind a cold build.
+const NET: Duration = Duration::from_secs(60);
 /// Posting + echoing a few hundred messages through the local chat process.
 const BULK: Duration = Duration::from_secs(30);
 

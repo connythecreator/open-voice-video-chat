@@ -5,8 +5,6 @@
 //! non-loopback bind without both files and a token file, so cleartext is never
 //! served on a public interface by accident.
 
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,6 +13,7 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
 use crate::gateway::Gateway;
 use crate::session::Session;
@@ -82,9 +81,8 @@ pub async fn serve(gateway: Arc<Gateway>) -> Result<()> {
 /// The ring provider matches the rustls tree already locked in the workspace;
 /// the defaults would pull in aws-lc-rs instead.
 fn load_tls(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig>> {
-    let cert_file = File::open(cert_path)
-        .with_context(|| format!("opening TLS certificate {}", cert_path.display()))?;
-    let certs = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+    let certs = CertificateDer::pem_file_iter(cert_path)
+        .with_context(|| format!("opening TLS certificate {}", cert_path.display()))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .with_context(|| format!("parsing TLS certificate {}", cert_path.display()))?;
     if certs.is_empty() {
@@ -94,11 +92,8 @@ fn load_tls(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig>> {
         );
     }
 
-    let key_file =
-        File::open(key_path).with_context(|| format!("opening TLS key {}", key_path.display()))?;
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
-        .with_context(|| format!("parsing TLS key {}", key_path.display()))?
-        .with_context(|| format!("TLS key {} contains no private key", key_path.display()))?;
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .with_context(|| format!("parsing TLS key {}", key_path.display()))?;
 
     // The locked rustls tree is ring-only, so name that provider directly
     // instead of relying on feature unification to pick it globally.

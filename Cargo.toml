@@ -6,6 +6,7 @@ members = [
     "crates/ovvc-config",
     "crates/ovvc-erasure",
     "crates/ovvc-store",
+    "crates/ovvc-bench",
     "crates/ovvc-net",
     "crates/ovvc-client-api",
     "crates/ovvc-client",
@@ -40,7 +41,7 @@ default-members = ["crates/ovvc"]
 [workspace.package]
 version = "0.5.0-alpha.1"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-only"
 # The locked egui 0.37 and eframe 0.37 stack requires rustc 1.95, so that is
 # the real floor for the workspace, not the 1.85 floor of edition 2024.
 rust-version = "1.95"
@@ -119,7 +120,7 @@ blake3 = { version = "1", features = ["pure"] }
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 # Raw DEFLATE for the optional low-bandwidth sync-frame compression. It is
 # already in the dependency graph (image/deflate), pure Rust through
 # miniz_oxide, and small; no new native codec is introduced.
@@ -130,7 +131,7 @@ hex = "0.4"
 # features are off so `pkcs8` is not compiled; `zeroize` erases the seed and
 # expanded key on drop.
 ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
-postcard = { version = "1", features = ["alloc"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 rand = "0.8"
 redb = "4.4"
 # Reed-Solomon over GF(2^8) for the Phase 4.2 parity shards. The version is
@@ -166,10 +167,15 @@ egui = "0.37"
 # the Windows backend explicit instead of relying on that default.
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12"] }
 
-# libp2p-noise 0.46.1 selects snow's ring resolver on native targets, which
+# libp2p-noise 0.47.0 selects snow's ring resolver on native targets, which
 # pulls ring into the control plane. The vendored copy uses snow's pure-Rust
-# default resolver. str0m-rust-crypto is vendored so the DTLS provider does not
-# pull in dimpl's rcgen feature and its aws-lc-sys CMake build.
+# default resolver for SHA-256, ChaCha20-Poly1305, and its X25519 primitive
+# (curve25519-dalek 5). str0m-rust-crypto is vendored so the DTLS provider does
+# not pull in dimpl's rcgen feature and its aws-lc-sys CMake build.
+# libp2p-swarm is vendored only to relax its wasm-only wasm-bindgen-futures
+# pin, which otherwise conflicts with eframe's js-sys requirement before any
+# target is built.
 [patch.crates-io]
 libp2p-noise = { path = "vendor/libp2p-noise" }
+libp2p-swarm = { path = "vendor/libp2p-swarm" }
 str0m-rust-crypto = { path = "vendor/str0m-rust-crypto" }

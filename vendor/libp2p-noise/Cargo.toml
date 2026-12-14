@@ -10,10 +10,10 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
-rust-version = "1.83.0"
+edition = "2024"
+rust-version = "1.88.0"
 name = "libp2p-noise"
-version = "0.46.1"
+version = "0.47.0"
 authors = ["Parity Technologies <admin@parity.io>"]
 build = false
 autolib = false
@@ -25,6 +25,7 @@ description = "Cryptographic handshake protocol using the noise framework."
 readme = false
 license = "MIT"
 repository = "https://github.com/libp2p/rust-libp2p"
+resolver = "2"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -42,32 +43,32 @@ name = "webtransport_certhashes"
 path = "tests/webtransport_certhashes.rs"
 
 [dependencies.asynchronous-codec]
-version = "0.7.0"
+version = "0.7"
 
 [dependencies.bytes]
-version = "1"
+version = "1.12"
 
 [dependencies.futures]
-version = "0.3.30"
+version = "0.3"
 
 [dependencies.libp2p-core]
-version = "0.43.1"
+version = "0.44.0"
 
 [dependencies.libp2p-identity]
-version = "0.2.12"
+version = "0.3.0"
 features = ["ed25519"]
 
 [dependencies.multiaddr]
-version = "0.18.1"
+version = "0.19"
 
 [dependencies.multihash]
-version = "0.19.1"
+version = "0.19"
 
-[dependencies.quick-protobuf]
-version = "0.8"
+[dependencies.prost]
+version = "0.14"
 
 [dependencies.rand]
-version = "0.8.3"
+version = "0.10"
 
 [dependencies.static_assertions]
 version = "1"
@@ -76,33 +77,45 @@ version = "1"
 version = "2"
 
 [dependencies.tracing]
-version = "0.1.41"
+version = "0.1"
 
 [dependencies.x25519-dalek]
-version = "2"
+version = "3"
 
 [dependencies.zeroize]
 version = "1"
 
 [dev-dependencies.futures_ringbuf]
-version = "0.4.0"
+version = "0.4"
 
 [dev-dependencies.libp2p-identity]
-version = "0.2.12"
+version = "0.3.0"
 features = ["rand"]
 
 [dev-dependencies.tracing-subscriber]
-version = "0.3.19"
+version = "0.3"
 features = ["env-filter"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.snow]
-version = "0.9.6"
-features = ["default-resolver"]
+version = "0.10"
+features = [
+    "default-resolver",
+    "use-chacha20poly1305",
+    "use-curve25519",
+    "use-sha2",
+]
 default-features = false
 
+[target.'cfg(target_arch = "wasm32")'.dependencies.getrandom]
+version = "0.3"
+features = ["wasm_js"]
+
 [target.'cfg(target_arch = "wasm32")'.dependencies.snow]
-version = "0.9.5"
-features = ["default-resolver"]
+version = "0.10"
+features = [
+    "default-resolver",
+    "default-resolver-crypto",
+]
 default-features = false
 
 [lints.clippy]

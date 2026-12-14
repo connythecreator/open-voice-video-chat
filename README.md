@@ -11,92 +11,33 @@ other members over libp2p. Voice calls are end-to-end encrypted, use a direct
 pair for two people, a full mesh for small calls, and a flat star with an
 elected hub and per-listener mixing for larger calls.
 
-This tree is the v0.1 development line. Nothing is tagged or published yet.
-
-## What v0.1 implements
-
-The v0.1 surface is text communes and direct messages, presence, attachments,
-search, reactions, replies, edit and delete, themes, settings, the setup flow,
-the network map and star voice.
-
-* **Signed, replicated history.** Guilds, channels, categories, messages,
-  replies, mentions, edits, deletes, reactions, reads, member profiles and
-  direct messages are Ed25519-signed events in an append-only log. A peer
-  verifies and validates an event before it enters the local store.
-* **Local-first operation.** A commune with no reachable peer still works from
-  the local store, and the next sync fills the gaps.
-* **Peer-to-peer networking.** libp2p over TCP with Noise and Yamux, a
-  request-response sync protocol, mDNS, Kademlia discovery, relay and DCUtR
-  hole punching, and explicit port mapping over UPnP, PCP and NAT-PMP.
-* **Text and direct messages.** Communes, categories, text channels, messages,
-  replies, mentions, edits, deletes, search, reactions, read markers,
-  content-addressed attachments up to 25 MiB, member profiles and one-to-one
-  conversations.
-* **Presence and setup.** Display names, about text, pronouns and links,
-  presence, typing indicators, the first-run setup flow and the network map.
-* **Star voice.** 48 kHz mono Opus, end-to-end encryption with per-call X25519
-  key agreement and ChaCha20-Poly1305, a direct pair for two members, a mesh up
-  to six members, and a flat star above that with an elected hub that decodes
-  each leaf once, mixes per listener and re-encrypts a separate downlink. The
-  frontends report the real `media star` path and the `keys leaf->hub` key
-  rule.
-* **Three media transports.** WebRTC through `str0m` (audio and video), a
-  custom sealed UDP path that carries audio and video over one socket per peer
-  with per-packet encryption, signed NAT candidate exchange, punching and a
-  predicted-port scan, and a libp2p media fallback. All three carry the same
-  encrypted packet.
-* **One daemon, several frontends.** The daemon owns the store, the identity
-  and every network node, and the CLI, TUI and GUI attach over a local Unix
-  socket. The GUI starts a daemon when none is running.
-* **Themes and settings.** Built-in defaults, a system file, system drop-ins, a
-  user file, a named profile, environment variables and flags, in that order.
-  Themes load from `theme.toml` or a named preset.
-* **A supporting relay server.** `ovvc-server` provides a libp2p relay for
-  peers that cannot connect directly. It is never required by a commune, and
-  there is no relay-only mode.
-* **A null audio backend.** The whole audio path runs without a sound card,
-  which is what the CI and the multi-daemon tests use.
-
-## What v0.1 does not implement
-
-The GUI and TUI do not expose video, camera, screen share, relay-only,
-hide-my-IP, plugin, sandbox, avatar-picking or channel-deletion controls, and
-the policy view is read-only.
-
-* **Video and screen sharing.** Video is a descriptor and a negotiated codec
-  name only. There is no camera capture, screen-share operation, video track or
-  live video codec path.
-* **Plugins.** There is no plugin loader, sandbox or directory browser.
-* **Policy enforcement.** Guild policy is a signed, versioned read model. The
-  settings and policy views are read-only, and enforcement, signed policy
-  events and policy-driven media keys are not in v0.1.
-* **Server-authoritative communes and sharding.** The storage trait and the
-  event model leave room for both, but the shipped v0.1 replicates the full
-  history and does not shard it.
-* **Relay-only mode, hiding your IP, avatars and channel deletion.**
-* **Windows and WSL parity.** The daemon and every frontend cross-check for
-  `x86_64-pc-windows-msvc` and attach over a per-user named pipe on the
-  `windows-parity` branch. WASAPI audio, WGC capture, a Windows tray,
-  packaging and a two-machine Windows test are still open, so Linux remains
-  the supported platform for v0.1.
-* **Mobile and web frontends.**
+The current release line is **0.5.0-alpha.1**. It is an alpha: build it from
+source, expect the wire and on-disk formats to move, and do not treat it as
+production-hardened.
 
 ## Prerequisites
 
-* **Rust 1.95 or newer.** That is the real workspace floor because the locked
-  egui 0.37 and eframe 0.37 stack requires it. Install with
-  [rustup](https://rustup.rs/).
-* **No C compiler or CMake is needed for the default build.** The Opus, Noise,
-  WebRTC and DTLS certificate paths are pure Rust. pkg-config is required by the
-  GUI build and the live audio backend.
+* **Rust 1.95 or newer.** That is the workspace floor because the locked egui
+  and eframe stack requires it. Install with [rustup](https://rustup.rs/).
+* **pkg-config, clang and libclang.** The default V4L2 camera build generates
+  bindings with bindgen. A build host without libclang can leave the camera out
+  and keep screen capture:
+
+  ```sh
+  cargo build --release --no-default-features --features all
+  ```
+
 * **Linux GUI development libraries** for the desktop client. On Debian or
   Ubuntu:
 
   ```sh
-  sudo apt-get install pkg-config \
+  sudo apt-get install build-essential pkg-config clang libclang-dev \
     libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev \
     libwayland-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev
   ```
+
+  No CMake is needed. The media stack links no C codec library: ALSA is loaded
+  at runtime and the default build has no C audio dependency.
 
 * **A Vulkan driver** for the GUI tests. The software rasteriser is enough:
 
@@ -104,144 +45,121 @@ the policy view is read-only.
   sudo apt-get install mesa-vulkan-drivers
   ```
 
-* **PipeWire development headers** only if you want the live audio backend.
-  `scripts/audio-dev-env.sh` stages them under `target/` without root, or
-  install `libpipewire-0.3-dev` and `libspa-0.2-dev` with your package
-  manager.
+* **PipeWire development headers** only if you want the live PipeWire backend
+  instead of the runtime-loaded ALSA backend:
 
-## Build
+  ```sh
+  sudo apt-get install libpipewire-0.3-dev libspa-0.2-dev
+  cargo build --release --features pipewire
+  ```
+
+## Quick start
+
+With the prerequisites installed:
 
 ```sh
+git clone https://github.com/connythecreator/open-voice-video-chat.git
+cd open-voice-video-chat
 cargo build --release
+./target/release/ovvc
 ```
 
-The binaries land in `target/release`:
+`cargo run` opens the same window. The first window walks through identity and
+profile setup and starts a private daemon. `ovvc` is one multi-call binary:
+`ovvc gui`, `ovvc daemon`, `ovvc tui`, `ovvc cli` and `ovvc irc` select a
+component. The Linux packages also install the short names (`ovvc-gui`,
+`ovvc-tui`, …) as symlinks to it; the Windows installer exposes only
+`ovvc.exe`, so use the subcommands there.
 
-| Binary | Purpose |
-| --- | --- |
-| `ovvc` | Headless CLI |
-| `ovvc-tui` | Terminal client |
-| `ovvc-gui` | egui desktop client |
-| `ovvc-daemon` | Local store, IPC server and network node |
-| `ovvc-server` | Optional libp2p relay |
-
-The default build uses the silent null audio backend. Build the daemon with
-the live PipeWire backend when the headers are staged:
+Useful first commands:
 
 ```sh
-source scripts/audio-dev-env.sh
-cargo build --release -p ovvc-daemon --features pipewire
+./target/release/ovvc doctor
+./target/release/ovvc guild create "My commune"
+./target/release/ovvc guild list
+./target/release/ovvc send <guild> general "hello"
 ```
 
-## Run
-
-The desktop client starts its own daemon, so this is the shortest path:
+A normal build includes the window, terminal client, daemon, CLI, IRC gateway
+and the V4L2 camera source. A headless build drops the graphics stack:
 
 ```sh
-cargo run -p ovvc-gui
+cargo build --release --no-default-features --features cli,daemon,tui,irc
 ```
 
-The terminal client attaches to the same daemon:
+## Supported platforms
 
-```sh
-cargo run -p ovvc-tui
-```
+* **Linux** is the supported platform. The CI job builds and tests on Linux
+  with X11, Wayland and the software Vulkan driver.
+* **Windows** compiles, with WASAPI audio, Media Foundation camera capture, GDI
+  screen capture and a named-pipe local transport. The runtime is not yet
+  verified end to end, so Windows is experimental in this alpha.
+* **macOS** is not supported yet.
 
-A headless first run looks like this:
+## What is in this alpha
 
-```sh
-cargo run -p ovvc-cli -- init
-cargo run -p ovvc-cli -- guild create "my commune"
-cargo run -p ovvc-cli -- channel create "my commune" general
-cargo run -p ovvc-cli -- send "my commune" general "hello"
-cargo run -p ovvc-cli -- chat "my commune" general
-```
+* A signed, append-only commune log with Ed25519 identity and hybrid
+  Ed25519 + ML-DSA-65 event signatures, canonical encoding, verify-before-index
+  storage and a `(lamport, event_id)` sync cursor.
+* Communes, categories, text and voice channels, threads, messages, replies,
+  mentions, edits, deletes, reactions, read markers, search and
+  content-addressed attachments up to 25 MiB.
+* Member profiles and avatars, presence, typing indicators, direct messages,
+  roles, permissions and moderation actions.
+* End-to-end encrypted voice with per-call X-Wing key agreement
+  (X25519 + ML-KEM-768), explicit key confirmation, Opus, adaptive voice
+  profiles, mute/deafen/push-to-talk and a low-bandwidth profile.
+* A direct pair for two members, a mesh for small calls, and a flat star with
+  an elected hub and per-listener mixing for larger calls.
+* VP9 video and screen sharing over WebRTC and a sealed UDP media path, with
+  per-packet encryption for the custom path.
+* libp2p networking with TCP, Noise, Yamux, request-response sync, mDNS,
+  Kademlia, relay/DCUtR and UPnP/PCP/NAT-PMP, plus a read-only host firewall
+  check.
+* GUI, TUI, CLI and optional IRC gateway over one daemon, layered
+  configuration, named profiles, themes, a first-run setup flow and a network
+  map.
+* Fuzz targets for the event, invite, IRC line, courier fragment and frame
+  parsers.
 
-To invite a second machine, give the commune a dialable address and mint a
-signed invite:
+## Alpha limitations
 
-```sh
-cargo run -p ovvc-cli -- guild invite "my commune" \
-  --peer /ip4/203.0.113.10/tcp/41000
-```
-
-The other machine joins with the printed code:
-
-```sh
-cargo run -p ovvc-cli -- guild join '<invite code>'
-```
-
-`ovvc doctor` prints local health checks, `ovvc config show` prints the
-resolved configuration, and `ovvc --help` lists the rest. Data lives in the
-platform data directory, or wherever `OVVC_DATA_DIR` or the configuration
-points.
-
-Voice channels are created from the GUI or TUI, then joined with
-`ovvc voice "my commune" join <channel>` or the matching frontend command.
-
-## Test
-
-The unit and integration suite runs with:
-
-```sh
-cargo test --workspace
-```
-
-Several daemon tests start real processes and real libp2p links. They are
-slower than the library tests, and a few are clearer with one test thread:
-
-```sh
-cargo test -p ovvc-daemon -- --test-threads=1
-```
-
-Focused media verification:
-
-```sh
-scripts/star-media-verify.sh          # star key rule and three-daemon star media
-scripts/star-media-verify.sh --direct # two-person libp2p and WebRTC calls
-scripts/star-media-verify.sh --all    # the above plus takeover and jitter
-scripts/manual-udp-call.sh            # two isolated GUI clients on the custom UDP path
-```
-
-Infrastructure tests that need a display, DBus, a pseudo terminal or a Vulkan
-rasteriser:
-
-```sh
-scripts/test-all-infra.sh
-```
-
-Fuzzing uses `cargo-fuzz` and the nightly toolchain:
-
-```sh
-cargo install cargo-fuzz
-cargo +nightly fuzz run fuzz_event
-```
+* The wire, IPC, configuration and on-disk formats can still change between
+  alpha releases. A peer that speaks an older protocol is refused at the
+  boundary rather than misread.
+* No signed release has been published yet; this alpha is built from source.
+* Every member still replicates the full event history. There is no sharded
+  history or erasure-coded store, and the standalone erasure-coding crate is not
+  wired into storage.
+* Guild policy is a signed read model, not a fully enforced rule set. Some
+  planned controls, including relay-only mode, hide-my-IP, channel deletion and
+  the plugin browser, are hidden or compiled out of a default build.
+* Media keys rotate per epoch, not per message, and there is no per-message
+  ratchet.
+* Real-hardware audio and video capture, a physical three-machine star call and
+  the Windows runtime are unverified in this alpha.
+* There has been no independent security audit. See the
+  [security policy](SECURITY.md).
 
 ## Documentation
 
-Development happens in this checkout, which has no git remote. The published
-tree is a separate `open-voice-video-chat` checkout, and
-[CONTRIBUTING.md](CONTRIBUTING.md#repositories) describes how changes move
-between them.
-
+* [Documentation index](docs/README.md)
 * [Architecture](docs/ARCHITECTURE.md)
 * [Protocol](docs/PROTOCOL.md)
+* [Protocol and format versions](docs/VERSIONS.md)
 * [Media](docs/MEDIA.md)
 * [Roadmap](docs/ROADMAP.md)
+* [Manual testing](docs/MANUAL-TESTING.md)
 * [Contributing](CONTRIBUTING.md)
 * [Security policy](SECURITY.md)
 * [Changelog](CHANGELOG.md)
 
 ## License
 
-Licensed under either of
+ovvc is licensed under **GPL-3.0-only**. The full text is in [LICENSE](LICENSE).
 
-* Apache License, Version 2.0, see [LICENSE-APACHE](LICENSE-APACHE)
-* MIT license, see [LICENSE-MIT](LICENSE-MIT)
-
-at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally
-submitted for inclusion in this project by you, as defined in the Apache-2.0
-license, shall be dual licensed as above, without any additional terms or
-conditions.
+Releases up to and including `0.5.0-alpha.1` were published under the MIT or
+Apache-2.0 terms. Those releases remain available under them, and the old texts
+are kept in [LICENSES/](LICENSES/README.md). This relicensing is retrospective:
+it applies from this commit forward and does not change the terms of an earlier
+tag or artifact.
