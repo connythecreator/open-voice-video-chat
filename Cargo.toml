@@ -165,7 +165,7 @@ egui = "0.37"
 # eframe 0.37 has no `dx12` feature of its own; its `wgpu` feature reaches
 # wgpu through egui-wgpu/default. Naming `dx12` on the wgpu dependency makes
 # the Windows backend explicit instead of relying on that default.
-wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12"] }
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "dx12"] }
 
 # libp2p-noise 0.47.0 selects snow's ring resolver on native targets, which
 # pulls ring into the control plane. The vendored copy uses snow's pure-Rust
