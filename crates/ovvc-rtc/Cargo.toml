@@ -17,7 +17,7 @@ ovvc-media = { path = "../ovvc-media" }
 ovvc-nat = { path = "../ovvc-nat" }
 blake3.workspace = true
 str0m = { version = "0.25", default-features = false, features = ["rust-crypto"] }
-if-addrs = "0.15"
+if-addrs = "0.16"
 rcgen = { version = "0.14", default-features = false }
 p256 = { version = "0.14", features = ["ecdsa"] }
 rand.workspace = true
