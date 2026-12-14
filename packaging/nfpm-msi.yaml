@@ -16,7 +16,7 @@ description: |
   Peer-to-peer, end-to-end encrypted text, voice and video chat.
   No central account, hosted message store or telemetry.
 homepage: https://github.com/connythecreator/open-voice-video-chat
-license: MIT OR Apache-2.0
+license: GPL-3.0-only
 
 contents:
   - src: target/release/ovvc.exe

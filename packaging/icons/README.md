@@ -1,7 +1,8 @@
 # Icons
 
-Generated from the design SVGs by `scripts/gen-brand-icons.sh`; do not hand-edit
-the PNG, RGBA, ARGB or ICO files.
+Generated from the design SVGs by maintainer-local design tooling. The
+generator is not part of the public tree; do not hand-edit the PNG, RGBA, ARGB
+or ICO files.
 
 | File | Use |
 | --- | --- |

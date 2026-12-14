@@ -12,11 +12,11 @@ use ovvc_control::{ControlSnapshot, PresenceStatus, SessionId, VoiceMemberState,
 use ovvc_core::{
     Attachment, AttachmentId, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelView,
     DEFAULT_EVERYONE, Diagnostic, DirectConversation, ErrorClass, EventId, EventKind, EventPage,
-    GuildId, GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES, MAX_PROFILE_LINKS,
-    MAX_PROFILE_PRONOUNS_BYTES, MAX_ROLE_POSITION, MemberInfo, MemberProfile, NotificationSettings,
-    Permission, QuietHours, Rank, Role, RoleId, RoleOverride, SignedEvent, SyncCursor, ThreadView,
-    TimelineEntry, can_manage_definition, can_manage_role, effective_permissions, everyone_role_id,
-    highest_rank, parse_mentions, timeline,
+    FriendState, GuildId, GuildMeta, MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_LINK_BYTES,
+    MAX_PROFILE_LINKS, MAX_PROFILE_PRONOUNS_BYTES, MAX_ROLE_POSITION, MemberInfo, MemberProfile,
+    NotificationSettings, Permission, QuietHours, Rank, Role, RoleId, RoleOverride, SignedEvent,
+    SyncCursor, ThreadView, TimelineEntry, can_manage_definition, can_manage_role,
+    effective_permissions, everyone_role_id, highest_rank, parse_mentions, timeline,
 };
 use ovvc_frontend::ErrorCode;
 use ovvc_ipc::{
@@ -1344,6 +1344,55 @@ impl VoiceUi {
     }
 }
 
+/// The section of the Friends/DM rail that is selected.
+///
+/// The rail reads the one friend list the daemon already returns and keeps the
+/// filter local. No row is fabricated: a missing relationship stays out of
+/// every section, and a missing presence or last-seen field is shown as
+/// unavailable rather than guessed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FriendsSection {
+    /// Accepted friends, whatever their presence.
+    #[default]
+    All,
+    /// Accepted friends whose presence is online.
+    Online,
+    /// Incoming and outgoing requests that have not settled.
+    Pending,
+    /// Locally blocked people.
+    Blocked,
+}
+
+impl FriendsSection {
+    pub const ALL: [Self; 4] = [Self::All, Self::Online, Self::Pending, Self::Blocked];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Online => "online",
+            Self::Pending => "pending",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    /// The accessible name for the tab. The visible text is only `[ label ]`,
+    /// so a screen reader hears which rail section the button selects.
+    pub fn accessible(self) -> String {
+        format!("friends: {}", self.label())
+    }
+}
+
+/// Online first, then away, do-not-disturb and offline. This is a rail sort
+/// order, not a claim about a peer's real status.
+fn presence_rank(status: PresenceStatus) -> u8 {
+    match status {
+        PresenceStatus::Online => 0,
+        PresenceStatus::Away => 1,
+        PresenceStatus::DoNotDisturb => 2,
+        PresenceStatus::Offline => 3,
+    }
+}
+
 /// The direct-message window's own selection and transcript.
 ///
 /// The commune window keeps its own `selected_guild`, `selected_channel` and
@@ -1360,6 +1409,9 @@ pub struct DmWindowState {
     /// Ask the app for the selected conversation's channel tree.
     pub channel_requested: bool,
     pub conversations: Vec<DirectConversation>,
+    /// The Friends/DM rail's filter. It survives a conversation change so the
+    /// list does not jump back to `All` when someone opens a DM.
+    pub friends_section: FriendsSection,
     pub selected: Option<GuildId>,
     pub channel: Option<ChannelId>,
     pub messages: Vec<MessageView>,
@@ -3515,6 +3567,57 @@ impl AppState {
                     .map(|member| member.presence)
             })
             .unwrap_or(PresenceStatus::Offline)
+    }
+
+    /// The last frame time the control roster holds for `author`, if any.
+    ///
+    /// The friend list itself carries no presence or last-seen field, so this
+    /// is only populated for someone in the selected guild's control session.
+    /// A friend outside that roster has no value and the rail says so instead
+    /// of inventing one.
+    pub fn last_seen_for(&self, author: AuthorId) -> Option<u64> {
+        self.control.as_ref().and_then(|control| {
+            control
+                .roster
+                .iter()
+                .find(|member| member.author == author)
+                .map(|member| member.last_seen_ms)
+                .filter(|last_seen| *last_seen > 0)
+        })
+    }
+
+    /// The friend rows the Friends/DM rail shows for `section`.
+    ///
+    /// The daemon has one list; the filter is local. Accepted friends sort by
+    /// presence then display name so an online friend is never buried under an
+    /// offline row. Pending and blocked rows keep the daemon's author order.
+    pub fn friends_in_section(&self, section: FriendsSection) -> Vec<FriendEntry> {
+        let mut rows: Vec<FriendEntry> = self
+            .friends
+            .iter()
+            .filter(|entry| match section {
+                FriendsSection::All => entry.state == FriendState::Friends,
+                FriendsSection::Online => {
+                    entry.state == FriendState::Friends
+                        && self.presence_for(entry.author) == PresenceStatus::Online
+                }
+                FriendsSection::Pending => entry.state.is_pending(),
+                FriendsSection::Blocked => entry.state == FriendState::Blocked,
+            })
+            .cloned()
+            .collect();
+        if matches!(section, FriendsSection::All | FriendsSection::Online) {
+            rows.sort_by(|left, right| {
+                presence_rank(self.presence_for(left.author))
+                    .cmp(&presence_rank(self.presence_for(right.author)))
+                    .then_with(|| {
+                        self.display_name(left.author)
+                            .to_lowercase()
+                            .cmp(&self.display_name(right.author).to_lowercase())
+                    })
+            });
+        }
+        rows
     }
 
     pub fn typing_in(&self, channel: ChannelId, now_ms: u64) -> Vec<AuthorId> {
@@ -8236,6 +8339,108 @@ mod tests {
             friends: Vec::new(),
         });
         assert!(state.friends.is_empty());
+    }
+
+    #[test]
+    fn the_friends_rail_filters_all_online_pending_and_blocked() {
+        use ovvc_ipc::{FriendEntry, FriendState};
+
+        fn entry(author: &Identity, state: FriendState) -> FriendEntry {
+            FriendEntry {
+                author: author.author_id(),
+                state,
+                last_event: None,
+                last_lamport: 0,
+            }
+        }
+
+        let online = Identity::from_seed([9u8; 32]);
+        let away = Identity::from_seed([10u8; 32]);
+        let incoming = Identity::from_seed([11u8; 32]);
+        let outgoing = Identity::from_seed([12u8; 32]);
+        let blocked = Identity::from_seed([13u8; 32]);
+        let guild_id = GuildId([1; 32]);
+        let mut state = AppState::new();
+        state.identity = Some(identity().author_id());
+        state.selected_guild = Some(guild_id);
+        state.members = [&online, &away, &incoming, &outgoing, &blocked]
+            .into_iter()
+            .map(|author| MemberInfo {
+                guild_id,
+                author: author.author_id(),
+                display_name: author.author_id().short().to_string(),
+                joined_at: 1,
+            })
+            .collect();
+        state.friends = vec![
+            entry(&outgoing, FriendState::Outgoing),
+            entry(&online, FriendState::Friends),
+            entry(&blocked, FriendState::Blocked),
+            entry(&away, FriendState::Friends),
+            entry(&incoming, FriendState::Incoming),
+        ];
+        state
+            .presence
+            .insert(online.author_id(), PresenceStatus::Online);
+        state
+            .presence
+            .insert(away.author_id(), PresenceStatus::Away);
+
+        let all: Vec<_> = state
+            .friends_in_section(FriendsSection::All)
+            .into_iter()
+            .map(|entry| entry.author)
+            .collect();
+        assert_eq!(
+            all,
+            vec![online.author_id(), away.author_id()],
+            "All keeps accepted friends and sorts online first"
+        );
+
+        let online_rows = state.friends_in_section(FriendsSection::Online);
+        assert_eq!(online_rows.len(), 1);
+        assert_eq!(online_rows[0].author, online.author_id());
+
+        let pending: Vec<_> = state
+            .friends_in_section(FriendsSection::Pending)
+            .into_iter()
+            .map(|entry| entry.author)
+            .collect();
+        assert_eq!(
+            pending,
+            vec![outgoing.author_id(), incoming.author_id()],
+            "Pending holds both directions and no accepted or blocked row"
+        );
+
+        let blocked_rows = state.friends_in_section(FriendsSection::Blocked);
+        assert_eq!(blocked_rows.len(), 1);
+        assert_eq!(blocked_rows[0].author, blocked.author_id());
+
+        // Last-seen is only present when the control roster has the member.
+        assert_eq!(state.last_seen_for(online.author_id()), None);
+        let base = ovvc_control::ControlSession::new(
+            guild_id,
+            SessionId::for_guild(guild_id),
+            ovvc_control::ElectionConfig::default(),
+            [online.author_id()],
+        )
+        .snapshot(0);
+        state.control = Some(ovvc_control::ControlSnapshot {
+            roster: vec![ovvc_control::RosterMember {
+                author: online.author_id(),
+                display_name: "ada".to_string(),
+                capabilities: ovvc_control::Capabilities::default(),
+                joined_at_ms: 1_700_000_000_000,
+                last_seen_ms: 1_700_000_060_000,
+                presence: PresenceStatus::Online,
+            }],
+            voice: Vec::new(),
+            ..base
+        });
+        assert_eq!(
+            state.last_seen_for(online.author_id()),
+            Some(1_700_000_060_000)
+        );
     }
 
     #[test]

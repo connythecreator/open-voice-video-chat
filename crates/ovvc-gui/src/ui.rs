@@ -4496,6 +4496,28 @@ fn profile_panel(
             }
         } else {
             let context = state.profile_guild.or(state.selected_guild);
+            let friend_state = state
+                .friends
+                .iter()
+                .find(|entry| entry.author == author)
+                .map(|entry| entry.state)
+                .unwrap_or(FriendState::None);
+            if friend_state == FriendState::None
+                && let Some(guild_id) = state.profile_guild
+                && ui
+                    .add(egui::Button::new(
+                        RichText::new("[+] add friend")
+                            .size(m::TYPE_LABEL)
+                            .color(t.bright),
+                    ))
+                    .on_hover_text("send a friend request through this commune")
+                    .clicked()
+            {
+                actions.push(Action::SendFriendRequest {
+                    guild_id,
+                    peer: author,
+                });
+            }
             if let Some(context) = context {
                 let opening = state.dm_opening == Some(author);
                 let label = if opening {
@@ -9984,7 +10006,7 @@ fn elide(text: &str, max: usize) -> String {
     out
 }
 
-fn format_time(timestamp: u64) -> String {
+pub(crate) fn format_time(timestamp: u64) -> String {
     match time::OffsetDateTime::from_unix_timestamp(timestamp as i64) {
         Ok(time) => {
             let clock = time.time();

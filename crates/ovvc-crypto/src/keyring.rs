@@ -338,8 +338,7 @@ impl MediaKeyring {
         let mut hasher = blake3::Hasher::new_keyed(&direction);
         hasher.update(b"ovvc/rtp/stream/v2");
         hasher.update(label);
-        let mut key = [0u8; 32];
-        key.copy_from_slice(hasher.finalize().as_bytes());
+        let key: [u8; 32] = *hasher.finalize().as_bytes();
         direction.zeroize();
         send_key.zeroize();
         recv_key.zeroize();

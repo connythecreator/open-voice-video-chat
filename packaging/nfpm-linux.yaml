@@ -26,7 +26,7 @@ description: |
   No central account, hosted message store or telemetry.
 vendor: OVVC
 homepage: https://github.com/connythecreator/open-voice-video-chat
-license: MIT OR Apache-2.0
+license: GPL-3.0-only
 
 contents:
   - src: target/release/ovvc
@@ -77,10 +77,12 @@ contents:
   - src: packaging/icons/ovvc.svg
     dst: /usr/share/icons/hicolor/scalable/apps/ovvc.svg
 
-  - src: LICENSE-MIT
-    dst: /usr/share/doc/ovvc/LICENSE-MIT
-  - src: LICENSE-APACHE
-    dst: /usr/share/doc/ovvc/LICENSE-APACHE
+  - src: LICENSE
+    dst: /usr/share/doc/ovvc/LICENSE
+  - src: LICENSES/MIT.txt
+    dst: /usr/share/doc/ovvc/LICENSES/MIT.txt
+  - src: LICENSES/Apache-2.0.txt
+    dst: /usr/share/doc/ovvc/LICENSES/Apache-2.0.txt
 
 overrides:
   deb:

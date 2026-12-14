@@ -5781,6 +5781,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ovvc-bench"
+version = "0.5.0-alpha.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ovvc-core",
+ "ovvc-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+]
+
+[[package]]
 name = "ovvc-cli"
 version = "0.5.0-alpha.1"
 dependencies = [
