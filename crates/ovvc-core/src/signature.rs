@@ -45,8 +45,8 @@
 use ed25519_dalek::{Signature as DalekSignature, Signer as _, SigningKey, VerifyingKey};
 use ml_dsa::{
     EncodedSignature, EncodedVerifyingKey, Keypair as _, MlDsa65, Seed as MlDsaSeed,
-    Signature as MlDsaSignature, SignatureEncoding as _, Signer as _,
-    SigningKey as MlDsaSigningKey, Verifier as _, VerifyingKey as MlDsaVerifyingKey,
+    Signature as MlDsaSignature, SignatureEncoding as _, SigningKey as MlDsaSigningKey,
+    Verifier as _, VerifyingKey as MlDsaVerifyingKey,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
