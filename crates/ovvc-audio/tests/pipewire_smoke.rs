@@ -5,7 +5,7 @@
 //! development headers:
 //!
 //! ```text
-//! source scripts/audio-dev-env.sh
+//! # after sourcing the maintainer-local audio-dev-env.sh (outside this repo)
 //! cargo test -p ovvc-audio --features pipewire,probe --test pipewire_smoke -- --ignored --nocapture
 //! ```
 //!

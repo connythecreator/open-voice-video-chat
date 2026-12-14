@@ -1,15 +1,17 @@
 //! The daemon's opt-in desktop integrations against a private session bus.
 //!
-//! `scripts/e2e-dbus-tray.sh` starts `dbus-run-session`, a mock
-//! `org.kde.StatusNotifierWatcher`, and this test. It asserts the real
-//! StatusNotifierItem properties, the dbusmenu labels, the "Open ovvc" error
-//! path when no GUI binary exists, and the "Quit" item shutting the daemon
-//! down cleanly.
+//! These assert the real StatusNotifierItem properties, the dbusmenu labels,
+//! the "Open ovvc" error path when no GUI binary exists, and the "Quit" item
+//! shutting the daemon down cleanly.
 //!
-//! Run with:
+//! The mock `org.kde.StatusNotifierWatcher` is a maintainer-local helper that
+//! is not part of the public tree. Run inside
+//! `dbus-run-session` with both variables set:
 //!
 //! ```text
-//! scripts/e2e-dbus-tray.sh
+//! OVVC_RUN_DBUS_TESTS=1 \
+//! OVVC_STATUS_NOTIFIER_WATCHER=/absolute/path/to/status-notifier-watcher.py \
+//!   dbus-run-session -- cargo test -p ovvc-daemon --test dbus_services
 //! ```
 
 #![cfg(unix)]
@@ -40,7 +42,10 @@ impl Drop for Guard {
 
 fn enabled() -> bool {
     if std::env::var_os("OVVC_RUN_DBUS_TESTS").is_none() {
-        eprintln!("skipping DBus tests; run scripts/e2e-dbus-tray.sh");
+        eprintln!(
+            "skipping DBus tests; set OVVC_RUN_DBUS_TESTS=1 inside a private session bus \
+             (see the maintainer-local e2e tooling outside this repository)"
+        );
         return false;
     }
     assert!(
@@ -48,6 +53,38 @@ fn enabled() -> bool {
         "OVVC_RUN_DBUS_TESTS is set but there is no private session bus"
     );
     true
+}
+
+/// The mock StatusNotifierWatcher is a maintainer-local helper, not part of the
+/// public tree. Point at it with an absolute `OVVC_STATUS_NOTIFIER_WATCHER` path;
+/// otherwise the two tray tests skip instead of failing.
+fn watcher_script() -> Option<PathBuf> {
+    let Ok(value) = std::env::var("OVVC_STATUS_NOTIFIER_WATCHER") else {
+        eprintln!(
+            "skipping StatusNotifierWatcher tests: OVVC_STATUS_NOTIFIER_WATCHER is unset; \
+             point it at the maintainer-local status-notifier-watcher.py under \
+             ovvc-local/repo-scripts/scripts/"
+        );
+        return None;
+    };
+    let path = PathBuf::from(&value);
+    if !path.is_absolute() {
+        eprintln!(
+            "skipping StatusNotifierWatcher tests: OVVC_STATUS_NOTIFIER_WATCHER={value} is not an \
+             absolute path; point it at the maintainer-local status-notifier-watcher.py under \
+             ovvc-local/repo-scripts/scripts/"
+        );
+        return None;
+    }
+    if !path.is_file() {
+        eprintln!(
+            "skipping StatusNotifierWatcher tests: OVVC_STATUS_NOTIFIER_WATCHER={value} does not \
+             exist; point it at the maintainer-local status-notifier-watcher.py under \
+             ovvc-local/repo-scripts/scripts/"
+        );
+        return None;
+    }
+    Some(path)
 }
 
 fn wait_until<T>(what: &str, limit: Duration, mut probe: impl FnMut() -> Option<T>) -> T {
@@ -68,7 +105,7 @@ fn gdbus(args: &[&str]) -> Output {
     Command::new("gdbus")
         .args(args)
         .output()
-        .expect("gdbus is required by scripts/e2e-dbus-tray.sh")
+        .expect("gdbus is required by the DBus tray tests")
 }
 
 fn gdbus_ok(args: &[&str]) -> String {
@@ -151,13 +188,9 @@ fn tray_publishes_status_notifier_item_and_menu_actions_work() {
     let daemon_stderr = dir.path().join("daemon.err");
     let socket = dir.path().join("daemon.sock");
 
-    let watcher_script =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/status-notifier-watcher.py");
-    assert!(
-        watcher_script.is_file(),
-        "missing watcher script at {}",
-        watcher_script.display()
-    );
+    let Some(watcher_script) = watcher_script() else {
+        return;
+    };
     let watcher = Command::new("python3")
         .arg(&watcher_script)
         .env("OVVC_WATCHER_READY", &ready)
@@ -312,8 +345,9 @@ fn a_daemon_with_the_tray_disabled_does_not_register() {
     let daemon_stderr = dir.path().join("daemon.err");
     let socket = dir.path().join("daemon.sock");
 
-    let watcher_script =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/status-notifier-watcher.py");
+    let Some(watcher_script) = watcher_script() else {
+        return;
+    };
     let watcher = Command::new("python3")
         .arg(&watcher_script)
         .env("OVVC_WATCHER_READY", &ready)
