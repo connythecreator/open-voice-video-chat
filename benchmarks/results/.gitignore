@@ -1,0 +1,4 @@
+# Generated benchmark output; keep the directory contract documented.
+*
+!.gitignore
+!README.md
