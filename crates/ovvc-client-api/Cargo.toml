@@ -13,8 +13,8 @@ anyhow.workspace = true
 # `lib.rs` builds an AuthorId-to-PeerId helper with `ed25519::PublicKey`, and
 # the workspace only compiled when another crate unified the feature in. Name
 # it here so `cargo check -p ovvc-client-api` and a standalone CLI build work.
-libp2p-identity = { version = "0.2", features = ["ed25519"] }
-multiaddr = "0.18"
+libp2p-identity = { version = "0.3", features = ["ed25519"] }
+multiaddr = "0.19"
 ovvc-control = { path = "../ovvc-control" }
 ovvc-core = { path = "../ovvc-core" }
 ovvc-ipc = { path = "../ovvc-ipc" }
