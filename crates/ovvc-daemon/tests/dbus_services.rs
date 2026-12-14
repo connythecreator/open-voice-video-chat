@@ -11,7 +11,7 @@
 //! ```text
 //! OVVC_RUN_DBUS_TESTS=1 \
 //! OVVC_STATUS_NOTIFIER_WATCHER=/absolute/path/to/status-notifier-watcher.py \
-//!   dbus-run-session -- cargo test -p ovvc-daemon --test dbus_services
+//!   dbus-run-session -- cargo test -p ovvc-daemon --test dbus_services -- --test-threads=1
 //! ```
 
 #![cfg(unix)]

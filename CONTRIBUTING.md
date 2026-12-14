@@ -46,10 +46,11 @@ clearer with one test thread:
 cargo test -p ovvc-daemon -- --test-threads=1
 ```
 
-The focused media and infrastructure checks run as part of
-`cargo test --workspace`. A change that touches the media plane, the GUI, the
-TUI, the tray, notifications or the relay server should run those integration
-suites with the display, DBus and Vulkan packages they need.
+The focused media checks run as part of `cargo test --workspace`. Some desktop
+and audio suites are opt-in: the DBus tray tests need a private session bus and
+a `StatusNotifierWatcher` helper, and the PipeWire smoke test needs a live
+PipeWire session. `docs/MANUAL-TESTING.md` lists the explicit commands and
+environment variables for those suites.
 
 ## Style and checks
 
