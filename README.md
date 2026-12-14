@@ -105,8 +105,7 @@ the policy view is read-only.
   ```
 
 * **PipeWire development headers** only if you want the live audio backend.
-  `scripts/audio-dev-env.sh` stages them under `target/` without root, or
-  install `libpipewire-0.3-dev` and `libspa-0.2-dev` with your package
+  Install `libpipewire-0.3-dev` and `libspa-0.2-dev` with your package
   manager.
 
 ## Build
@@ -126,10 +125,9 @@ The binaries land in `target/release`:
 | `ovvc-server` | Optional libp2p relay |
 
 The default build uses the silent null audio backend. Build the daemon with
-the live PipeWire backend when the headers are staged:
+the live PipeWire backend when the headers are installed:
 
 ```sh
-source scripts/audio-dev-env.sh
 cargo build --release -p ovvc-daemon --features pipewire
 ```
 
@@ -194,21 +192,9 @@ slower than the library tests, and a few are clearer with one test thread:
 cargo test -p ovvc-daemon -- --test-threads=1
 ```
 
-Focused media verification:
-
-```sh
-scripts/star-media-verify.sh          # star key rule and three-daemon star media
-scripts/star-media-verify.sh --direct # two-person libp2p and WebRTC calls
-scripts/star-media-verify.sh --all    # the above plus takeover and jitter
-scripts/manual-udp-call.sh            # two isolated GUI clients on the custom UDP path
-```
-
-Infrastructure tests that need a display, DBus, a pseudo terminal or a Vulkan
-rasteriser:
-
-```sh
-scripts/test-all-infra.sh
-```
+Media, GUI, tray, notification and relay checks live in the workspace test
+suites. The integration tests that need a display, DBus, a pseudo terminal or
+a Vulkan rasteriser run when the host provides those services.
 
 Fuzzing uses `cargo-fuzz` and the nightly toolchain:
 

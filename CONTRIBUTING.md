@@ -46,11 +46,10 @@ clearer with one test thread:
 cargo test -p ovvc-daemon -- --test-threads=1
 ```
 
-The focused media and infrastructure checks are described in the README and in
-`scripts/`. A change that touches the media plane should run
-`scripts/star-media-verify.sh`, and a change that touches the GUI, the TUI, the
-tray, notifications or the relay server should run `scripts/test-all-infra.sh`
-when the host has the required display, DBus and Vulkan packages.
+The focused media and infrastructure checks run as part of
+`cargo test --workspace`. A change that touches the media plane, the GUI, the
+TUI, the tray, notifications or the relay server should run those integration
+suites with the display, DBus and Vulkan packages they need.
 
 ## Style and checks
 
