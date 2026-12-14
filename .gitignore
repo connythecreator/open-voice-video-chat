@@ -63,3 +63,6 @@ __pycache__/
 
 # Superpowers execution workspace (ledger and review scratch).
 /.superpowers/
+
+# Standalone test harness build output (removed with the script archive).
+scripts/physical/probe/target/
