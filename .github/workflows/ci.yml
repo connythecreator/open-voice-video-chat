@@ -51,11 +51,13 @@ jobs:
       # device-list test deterministic instead of asserting on an empty host.
       - name: Provide a null ALSA default for the audio tests
         run: |
-          sudo apt-get install -y --no-install-recommends libasound2
-          sudo tee /etc/asound.conf >/dev/null <<'EOF'
+          sudo apt-get install -y --no-install-recommends libasound2t64
+          cat > "$RUNNER_TEMP/asound.conf" <<'EOF'
+          </usr/share/alsa/alsa.conf>
           pcm.!default { type null }
           ctl.!default { type null }
           EOF
+          echo "ALSA_CONFIG_PATH=$RUNNER_TEMP/asound.conf" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
