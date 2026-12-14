@@ -39,3 +39,27 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  # The root audit only reads ./Cargo.lock. fuzz and the physical probe are
+  # separate workspaces with their own lockfiles, so audit each graph here.
+  # They stay advisory in this change because the fuzz graph still carries the
+  # accepted hickory advisories until the libp2p 0.57 upgrade lands; the
+  # dependency-upgrade PR makes that graph clean and removes the ignores.
+  audit-graphs:
+    name: Audit ${{ matrix.directory }}
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        directory:
+          - fuzz
+          - scripts/physical/probe
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit ${{ matrix.directory }}/Cargo.lock
+        if: hashFiles(format('{0}/Cargo.lock', matrix.directory)) != ''
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: ${{ matrix.directory }}
