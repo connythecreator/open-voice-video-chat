@@ -47,6 +47,16 @@ jobs:
             libvulkan-dev \
             mesa-vulkan-drivers
 
+      # The runner has no sound hardware. A null default PCM keeps the audio
+      # device-list test deterministic instead of asserting on an empty host.
+      - name: Provide a null ALSA default for the audio tests
+        run: |
+          sudo apt-get install -y --no-install-recommends libasound2
+          sudo tee /etc/asound.conf >/dev/null <<'EOF'
+          pcm.!default { type null }
+          ctl.!default { type null }
+          EOF
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:

@@ -81,7 +81,7 @@ action version. The open-PR limit keeps a weekly sweep reviewable.
 
 The RustSec audit runs when `Cargo.lock` changes, on the weekly schedule and on
 demand. A vulnerability that is accepted for the alpha line is listed in
-[`audit.toml`](../audit.toml) with the reason and the upgrade that removes it;
+[`.cargo/audit.toml`](../.cargo/audit.toml) with the reason and the upgrade that removes it;
 an unlisted advisory still fails the job. Re-review the file whenever libp2p,
 hickory or the egui stack moves, and delete the entries that no longer apply.
 

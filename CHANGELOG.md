@@ -16,7 +16,7 @@ version may change a wire format and refuse an older peer at the boundary.
   Scorecard, Dependabot and issue forms. `postcard` no longer enables its
   `heapless` backend, the IRC gateway loads TLS material through
   `rustls-pki-types`, and the upstream advisories accepted for this line are
-  recorded in `audit.toml`.
+  recorded in `.cargo/audit.toml`.
 
 ## [0.5.0-alpha.1] - 2026-12-12
 
