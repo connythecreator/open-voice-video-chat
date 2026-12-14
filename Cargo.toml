@@ -160,8 +160,8 @@ notify-rust = "4.19"
 # here and let ovvc-gui add x11/wayland on Linux and dx12 on Windows.
 # `clipboard` is required for the GUI copy actions, Ctrl+C on selected text and
 # paste into the invite, join and composer fields. Default features stay off.
-eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
-egui = "0.37"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
+egui = "0.38"
 # eframe 0.37 has no `dx12` feature of its own; its `wgpu` feature reaches
 # wgpu through egui-wgpu/default. Naming `dx12` on the wgpu dependency makes
 # the Windows backend explicit instead of relying on that default.
