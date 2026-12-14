@@ -42,8 +42,7 @@ cpal = { version = "0.18", default-features = false }
 [features]
 # The PipeWire device backend is optional so the workspace builds on machines
 # without the PipeWire development headers. Enable it with
-# `--features pipewire` after staging the headers with
-# `source scripts/audio-dev-env.sh`.
+# `--features pipewire` after installing the PipeWire development headers.
 pipewire = ["dep:pipewire"]
 # The diagnostic probe is not a shipped binary. Its bin and tests need this
 # feature so `cargo build --release` and the default test run do not emit or

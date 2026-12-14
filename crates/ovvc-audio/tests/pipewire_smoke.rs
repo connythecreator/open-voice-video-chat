@@ -5,7 +5,7 @@
 //! development headers:
 //!
 //! ```text
-//! source scripts/audio-dev-env.sh
+//! # after installing the PipeWire development headers
 //! cargo test -p ovvc-audio --features pipewire,probe --test pipewire_smoke -- --ignored --nocapture
 //! ```
 //!

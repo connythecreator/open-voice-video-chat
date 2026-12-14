@@ -6,8 +6,6 @@ on:
       - Cargo.lock
       - fuzz/Cargo.lock
       - fuzz/Cargo.toml
-      - scripts/physical/probe/Cargo.lock
-      - scripts/physical/probe/Cargo.toml
       - .cargo/audit.toml
       - .github/workflows/audit.yml
   pull_request:
@@ -15,8 +13,6 @@ on:
       - Cargo.lock
       - fuzz/Cargo.lock
       - fuzz/Cargo.toml
-      - scripts/physical/probe/Cargo.lock
-      - scripts/physical/probe/Cargo.toml
       - .cargo/audit.toml
       - .github/workflows/audit.yml
   schedule:
@@ -40,11 +36,11 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
-  # The root audit only reads ./Cargo.lock. fuzz and the physical probe are
-  # separate workspaces with their own lockfiles, so audit each graph here.
-  # They stay advisory in this change because the fuzz graph still carries the
-  # accepted hickory advisories until the libp2p 0.57 upgrade lands; the
-  # dependency-upgrade PR makes that graph clean and removes the ignores.
+  # The root audit only reads ./Cargo.lock. fuzz is a separate workspace with
+  # its own lockfile, so audit it here. It stays advisory in this change
+  # because the fuzz graph still carries the accepted hickory advisories until
+  # the libp2p 0.57 upgrade lands; the dependency-upgrade PR makes that graph
+  # clean and removes the ignores.
   audit-graphs:
     name: Audit ${{ matrix.directory }}
     runs-on: ubuntu-24.04
@@ -54,7 +50,6 @@ jobs:
       matrix:
         directory:
           - fuzz
-          - scripts/physical/probe
     steps:
       - uses: actions/checkout@v4
       - name: Audit ${{ matrix.directory }}/Cargo.lock

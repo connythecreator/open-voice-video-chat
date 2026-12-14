@@ -46,11 +46,11 @@ clearer with one test thread:
 cargo test -p ovvc-daemon -- --test-threads=1
 ```
 
-The focused media and infrastructure checks are described in the README and in
-`scripts/`. A change that touches the media plane should run
-`scripts/star-media-verify.sh`, and a change that touches the GUI, the TUI, the
-tray, notifications or the relay server should run `scripts/test-all-infra.sh`
-when the host has the required display, DBus and Vulkan packages.
+The focused media checks run as part of `cargo test --workspace`. Some desktop
+and audio suites are opt-in: the DBus tray tests need a private session bus and
+a `StatusNotifierWatcher` helper, and the PipeWire smoke test needs a live
+PipeWire session. `docs/MANUAL-TESTING.md` lists the explicit commands and
+environment variables for those suites.
 
 ## Style and checks
 

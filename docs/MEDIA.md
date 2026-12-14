@@ -246,8 +246,8 @@ device API directly.
   without a sound card, and it is what CI and the multi-daemon tests use.
 * **`PipeWireBackend`** is compiled only on Linux with the `pipewire` feature.
   It implements the same trait, and because it is not `Send` the service builds
-  and drives it inside a dedicated OS thread. `scripts/audio-dev-env.sh` stages
-  the development headers under `target/` without root.
+  and drives it inside a dedicated OS thread. Install the PipeWire and SPA
+  development headers to build it.
 
 The engine configuration fixes 48 kHz, mono, 10, 20 or 40 ms frames and a
 positive bitrate. The capture and playback audio graphs are declarative TOML

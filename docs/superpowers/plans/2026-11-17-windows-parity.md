@@ -485,7 +485,7 @@ cargo test -p ovvc-daemon --test feature_wiring -- --test-threads=1
 cargo test -p ovvc-daemon --test remote_facade -- --test-threads=1
 cargo test -p ovvc-daemon --test gui_e2e -- --test-threads=1   # needs a display or Xvfb
 ```
-Use `scripts/e2e-gui-xvfb.sh` for the GUI run if there is no display. Expected: all pass.
+Wrap the GUI run in `xvfb-run` if there is no display. Expected: all pass.
 
 - [ ] **Step 2: Re-run the Windows gate**
 

@@ -25,8 +25,8 @@ default = ["notify", "tray", "native-media"]
 # default Linux build needs no PipeWire development headers.
 native-media = ["v4l2"]
 # The live PipeWire audio device backend, opt-in on Linux. Build with
-# `--features pipewire` after `source scripts/audio-dev-env.sh` when the headers
-# are not installed. The default Linux daemon already carries the ALSA backend,
+# `--features pipewire` when the PipeWire development headers are installed.
+# The default Linux daemon already carries the ALSA backend,
 # which is loaded from `libasound` at run time and needs no build-time headers.
 pipewire = ["ovvc-audio/pipewire"]
 # Desktop notifications through the freedesktop notification service.

@@ -18,9 +18,10 @@ cargo build --release -p ovvc-daemon --features v4l2
 
 ## One machine, two windows
 
-```text
-scripts/manual-udp-call.sh
-```
+Start two GUI instances with separate data directories and
+`[media] transport = "udp"` in each config. The maintainer-local
+`manual-udp-call.sh` helper automates this setup; it is not part of the
+public tree.
 
 This creates two isolated data directories and starts a GUI for each, both
 configured with `[media] transport = "udp"`. Then:
