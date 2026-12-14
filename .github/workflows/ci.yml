@@ -45,7 +45,8 @@ jobs:
             libegl1-mesa-dev \
             libgl1-mesa-dev \
             libvulkan-dev \
-            mesa-vulkan-drivers
+            mesa-vulkan-drivers \
+            bubblewrap
 
       # The runner has no sound hardware. A null default PCM keeps the audio
       # device-list test deterministic instead of asserting on an empty host.
