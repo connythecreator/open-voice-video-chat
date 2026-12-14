@@ -6,25 +6,33 @@ release should feel like, not every internal counter.
 ## Build
 
 ```text
-cargo build --release -p ovvc-gui -p ovvc-cli -p ovvc-tui
+cargo build --release
 ```
 
-Camera and screen video need the daemon built with `v4l2`; the GUI spawns that
-binary from the same target directory:
+The default build includes the GUI, daemon, TUI and CLI, and the V4L2 camera
+source. A host without libclang can build the same product without the camera:
 
 ```text
-cargo build --release -p ovvc-daemon --features v4l2
+cargo build --release --no-default-features --features all
 ```
 
 ## One machine, two windows
 
-Start two GUI instances with separate data directories and
-`[media] transport = "udp"` in each config. The maintainer-local
-`manual-udp-call.sh` helper automates this setup; it is not part of the
-public tree.
+Create one configuration file per instance with the sealed UDP transport:
 
-This creates two isolated data directories and starts a GUI for each, both
-configured with `[media] transport = "udp"`. Then:
+```toml
+[media]
+transport = "udp"
+```
+
+Start two windows with separate data directories and configs:
+
+```text
+OVVC_DATA_DIR="$HOME/.local/share/ovvc-a" ./target/release/ovvc gui --config "$HOME/.config/ovvc/a.toml"
+OVVC_DATA_DIR="$HOME/.local/share/ovvc-b" ./target/release/ovvc gui --config "$HOME/.config/ovvc/b.toml"
+```
+
+Then:
 
 1. Window A: start a commune.
 2. Window A: open the invite action and copy the code.
@@ -32,8 +40,8 @@ configured with `[media] transport = "udp"`. Then:
 4. Both windows: join the same voice channel.
 5. Speak. Each side should hear the other. The VOICE panel link line should
    read `link: udp  sealed per packet  rtt=-  lost=-  relay=-`.
-6. Expert mode: the connection block should show `transport` and, when STUN is
-   configured, `nat <mapping> · <allocation> (N samples)`.
+6. The connection block should show `transport` and, when STUN is configured,
+   `nat <mapping> · <allocation> (N samples)`.
 
 Headphones are recommended, because both clients capture and play on the same
 machine.
@@ -62,7 +70,7 @@ or `"libp2p"` to compare.
 
 - Audio is intelligible in both directions, with no one-sided call.
 - Muting and deafening take effect on both sides.
-- The link line names `udp` and the expert block shows a plausible NAT profile.
+- The link line names `udp` and the connection block shows a plausible NAT profile.
 - Video (with `v4l2`): a camera on A appears on B within a couple of seconds,
   including after B joins late; the first frame should be a keyframe.
 - Leaving the call stops audio on both sides; the daemon log has no repeated
