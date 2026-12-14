@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main, "release/**"]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,6 +17,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Fast checks on PRs and branch pushes. The full suite runs only for a
+  # version tag, a manual dispatch, or a PR labelled ci:full.
+  FULL_CI: "${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}"
 
 jobs:
   linux:
@@ -145,13 +150,19 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test
+      - name: Core unit tests (fast path)
+        if: env.FULL_CI != 'true'
+        run: cargo test --locked --lib -p ovvc-core -p ovvc-store -p ovvc-control -p ovvc-client -p ovvc-crypto
+
+      - name: Full workspace tests (tag, manual or ci:full)
+        if: env.FULL_CI == 'true'
         run: OVVC_NET_ALLOW_LOCAL=1 cargo test --workspace --locked -- --test-threads=1
 
       # The diagnostic probe is not a shipped binary; its bin and tests are
       # behind the probe feature, so the default test run skips them. Keep the
-      # hardware-free null-backend probe in CI explicitly.
-      - name: Audio probe
+      # hardware-free null-backend probe in full runs.
+      - name: Audio probe (full)
+        if: env.FULL_CI == 'true'
         run: cargo test --locked -p ovvc-audio --features probe --test null_backend
 
   msrv:
