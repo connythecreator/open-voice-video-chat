@@ -150,9 +150,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Unit tests (fast path)
+      - name: Core unit tests (fast path)
         if: env.FULL_CI != 'true'
-        run: cargo test --workspace --lib --bins --locked
+        run: cargo test --locked --lib -p ovvc-core -p ovvc-store -p ovvc-control -p ovvc-client -p ovvc-crypto
 
       - name: Full workspace tests (tag, manual or ci:full)
         if: env.FULL_CI == 'true'
