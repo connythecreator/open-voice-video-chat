@@ -18,8 +18,26 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  verify:
+    name: Verify the version and changelog
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify the release
+        run: scripts/release-check.sh "${{ github.event.release.tag_name }}"
+
   linux:
     name: Linux release binary
+    needs: verify
     runs-on: ubuntu-22.04
     steps:
       - name: Check out the release tag
@@ -174,6 +192,7 @@ jobs:
 
   windows:
     name: Windows MSI
+    needs: verify
     runs-on: windows-latest
     steps:
       - name: Check out the release tag
@@ -230,6 +249,11 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Write SHA256SUMS
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+
       - name: Attach the artifacts
         uses: softprops/action-gh-release@v2
         with:
@@ -238,3 +262,4 @@ jobs:
           fail_on_unmatched_files: true
           overwrite_files: true
           prerelease: ${{ contains(github.event.release.tag_name, '-') }}
+          make_latest: ${{ !contains(github.event.release.tag_name, '-') }}

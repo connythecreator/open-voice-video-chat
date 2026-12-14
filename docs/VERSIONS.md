@@ -1,0 +1,107 @@
+# Protocol and format versions
+
+Every wire protocol, on-disk format and compatibility contract carries an
+explicit version. At **v1.0.0 these values are pinned**: the numbers below are
+the v1.0.0 contract. They are not reset at the release; they are frozen and
+incremented from here.
+
+`scripts/check-version-pins.sh` parses the machine-readable block at the bottom
+of this file and verifies each value against the constant in the source tree. A
+mismatch fails the check. The gate runs it before tagging.
+
+## Rules
+
+- **Pinned at v1.0.0, release-aligned (decided 2026-12-11).** The **public**
+  protocol strings are set by the release: at v1.0.0 the guild protocol becomes
+  `/ovvc/1.0.0` and the invite version is the release-aligned string `1.0.0`.
+  Numeric counters (IPC counter, shard format, event version) keep their own
+  sequence and are documented beside the release-aligned strings. This replaces
+  the earlier "never renumber to match the release" rule, which was an invention
+  of the first draft.
+- **Increment by change, not by release.** A release that changes no wire,
+  format or compatibility contract leaves every number alone, however large the
+  version bump.
+- **Breaking change** → bump the major component (or the numeric version by one
+  where the type is a plain `u8`/`u16` counter) and state the incompatibility in
+  `CHANGELOG.md` and the relevant protocol doc.
+- **Additive change** → bump the minor component where the type has one
+  (`IPC_PROTOCOL` is `major.minor`); otherwise bump the counter and keep the
+  decoder accepting the old shape.
+- **No silent change.** A PR that alters a shape but not its version is a bug,
+  and the check script cannot catch it: review must.
+- **Deprecation window.** An old shape is decoded for at least one minor release
+  after the replacement ships, unless it is a security fix, which may be removed
+  immediately and must be named in `CHANGELOG.md`.
+
+## The pinned set
+
+| Constant | Meaning | Consumer |
+| --- | --- | --- |
+| `PROTOCOL` | guild request-response protocol (`/ovvc/5`; `/ovvc/4` is refused at the handshake, `PROTOCOL_LEGACY`) | `ovvc-net` |
+| `KAD_PROTOCOL` | DHT protocol id | `ovvc-net` |
+| `IDENTIFY_PROTOCOL` | Identify protocol id | `ovvc-net` |
+| `ANNOUNCE_VERSION` | peer announcement format | `ovvc-net` |
+| `IPC_PROTOCOL` | daemon/client major.minor | `ovvc-ipc` |
+| `IPC_VERSION` | monotonic IPC op counter | `ovvc-ipc` |
+| `CONTROL_VERSION` | control frame version | `ovvc-control` |
+| `EVENT_VERSION` | signed event body version | `ovvc-core` |
+| `INVITE_VERSION` | invite code version (release-aligned string; legacy u8 1–3 still decode) | `ovvc-core` |
+| `POLICY_VERSION` | guild policy schema | `ovvc-core` |
+| `CONFIG_VERSION` | layered config schema | `ovvc-config` |
+| `SHARD_FORMAT_VERSION` | redb shard layout | `ovvc-store` |
+| `MEDIA_VERSION` | media packet version | `ovvc-media` |
+| `VIDEO_FRAGMENT_VERSION` | video fragment version | `ovvc-media` |
+| `COURIER_VERSION` | courier bundle version | `ovvc-media` |
+| `MEDIA_KEY_VERSION` | media key schedule version | `ovvc-crypto` |
+| `SIGNATURE_ENVELOPE_VERSION` | hybrid signature envelope | `ovvc-core` (re-exported by `ovvc-crypto`) |
+| `ABI_VERSION` | plugin manifest ABI | `ovvc-plugin` |
+| `SDK_VERSION` | client SDK crate version | `ovvc-sdk` |
+
+`SDK_VERSION` pins the Rust SDK crate. The wire contract it speaks is
+`IPC_PROTOCOL`; the crate version moves independently of the wire.
+
+The low-bandwidth profile added `WireResponse::Compressed` at guild protocol
+`/ovvc/5`, so `/ovvc/4` is refused at the handshake. It is a transport wrapper
+around a response frame, not a change to the signed event body, so
+`EVENT_VERSION` and `SIGNATURE_ENVELOPE_VERSION` stay put. `IPC_PROTOCOL` 11.7
+appends `Op::SetLowBandwidth`; the daemon-only `low-bandwidth` capability keeps
+an older daemon from ever receiving it.
+
+Custom emoji and stickers are additive event kinds (tags 46 and 47) behind the
+existing version-2 tag envelope, so `EVENT_VERSION` stays at 2. The daemon
+surface is `IPC_PROTOCOL` 11.11, which appends `Op::DeleteGuild` and
+`Op::EmojiList` behind the daemon-only `emoji` capability; no existing
+discriminant moves.
+
+Hybrid event signatures did **not** move `EVENT_VERSION` or
+`SIGNATURE_ENVELOPE_VERSION`. The signature is outside the signed body, so the
+body encoding and its version are unchanged; the new shape is carried inside
+the existing `Vec<u8>` signature field and adds the
+`ml-dsa-65-verifying-key` scheme id to the already-versioned envelope, which
+stays version `1`. A reader accepts both the 64-byte legacy shape and the
+hybrid envelope; requiring hybrid-only is a later switch and will be recorded
+in `CHANGELOG.md`.
+
+## Machine-readable pins
+
+```pins
+PROTOCOL=/ovvc/5
+KAD_PROTOCOL=/ovvc/kad/1
+IDENTIFY_PROTOCOL=/ovvc/identify/1
+ANNOUNCE_VERSION=1
+IPC_PROTOCOL=11.11
+IPC_VERSION=38
+CONTROL_VERSION=11
+EVENT_VERSION=2
+INVITE_VERSION=1.0.0
+POLICY_VERSION=2
+CONFIG_VERSION=2
+SHARD_FORMAT_VERSION=1
+MEDIA_VERSION=1
+VIDEO_FRAGMENT_VERSION=1
+COURIER_VERSION=1
+MEDIA_KEY_VERSION=2
+SIGNATURE_ENVELOPE_VERSION=1
+ABI_VERSION=1
+SDK_VERSION=0.5.0-alpha.1
+```
