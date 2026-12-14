@@ -29,7 +29,7 @@
 /research/
 LOCAL-NOTES.md
 
-# Agent and editor state, plus throwaway test output.
+# Editor and local tool state, plus throwaway test output.
 /.claude/
 /.agent/
 /.agents/
@@ -61,8 +61,9 @@ __pycache__/
 /screenshots/
 /*-screenshot.png
 
-# Superpowers execution workspace (ledger and review scratch).
-/.superpowers/
+# Internal planning records stay out of the public tree.
+docs/*/plans/
+docs/*/specs/
 
 # Standalone test harness build output (removed with the script archive).
 scripts/physical/probe/target/

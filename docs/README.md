@@ -33,6 +33,4 @@ The documents below describe the design and the current contracts.
 
 ## Historical records
 
-`superpowers/plans/` and `superpowers/specs/` are design and parity records
-from earlier work. They are kept for history and can lag the current tree; use
-the changelog, the source and the contracts above when they disagree.
+Design and parity records are maintained outside the public tree.

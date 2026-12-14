@@ -36,8 +36,8 @@
 //! on this crate. `ovvc-core` now signs new events with the hybrid envelope;
 //! invites and control frames still use Ed25519 only. An event is only as
 //! post-quantum-authentic as the binding of its ML-DSA-65 key to its
-//! [`AuthorId`](ovvc_core::AuthorId), which is discussed in
-//! `docs/superpowers/specs/2026-12-11-pq-signatures.md`.
+//! [`AuthorId`](ovvc_core::AuthorId), which is discussed in the
+//! maintainer-local design archive.
 //!
 //! # Limits
 //!
