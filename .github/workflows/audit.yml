@@ -28,7 +28,7 @@ jobs:
   audit:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Vulnerabilities that we have triaged and cannot fix upstream yet live
       # in .cargo/audit.toml, with the reason and the condition for removing
       # them.
@@ -51,7 +51,7 @@ jobs:
         directory:
           - fuzz
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Audit ${{ matrix.directory }}/Cargo.lock
         if: hashFiles(format('{0}/Cargo.lock', matrix.directory)) != ''
         uses: rustsec/audit-check@v2
