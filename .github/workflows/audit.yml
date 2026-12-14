@@ -4,11 +4,19 @@ on:
   push:
     paths:
       - Cargo.lock
+      - fuzz/Cargo.lock
+      - fuzz/Cargo.toml
+      - scripts/physical/probe/Cargo.lock
+      - scripts/physical/probe/Cargo.toml
       - .cargo/audit.toml
       - .github/workflows/audit.yml
   pull_request:
     paths:
       - Cargo.lock
+      - fuzz/Cargo.lock
+      - fuzz/Cargo.toml
+      - scripts/physical/probe/Cargo.lock
+      - scripts/physical/probe/Cargo.toml
       - .cargo/audit.toml
       - .github/workflows/audit.yml
   schedule:
