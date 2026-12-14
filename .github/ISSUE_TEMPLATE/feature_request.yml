@@ -1,0 +1,50 @@
+name: Feature request
+description: Propose a capability or a change in behaviour.
+title: "feat: "
+labels: ["type: feature"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the user or operator need, not only the implementation.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour
+      description: What should happen, and where?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: What else could solve the problem, and why is it worse?
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - GUI
+        - TUI
+        - CLI / daemon
+        - audio and voice
+        - video and screen share
+        - networking
+        - storage
+        - security
+        - packaging and release
+        - documentation
+    validations:
+      required: true
+  - type: textarea
+    id: limits
+    attributes:
+      label: Constraints or risks
+      description: Wire, data, platform, accessibility or compatibility concerns.
+    validations:
+      required: false

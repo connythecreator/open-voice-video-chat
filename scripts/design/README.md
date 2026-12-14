@@ -47,7 +47,7 @@ real-window screenshot must use the same ICD.
 ```sh
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
 WGPU_BACKEND=vulkan LIBGL_ALWAYS_SOFTWARE=1 \
-CARGO_TARGET_DIR=/home/conleth/.cache/ovvc-manual-target \
+CARGO_TARGET_DIR="$HOME/.cache/ovvc-manual-target" \
   cargo test -p ovvc-gui --locked --test render parity_screenshots_are_written
 ```
 

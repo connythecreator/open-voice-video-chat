@@ -1,0 +1,11 @@
+# Default owners for everything in the repository.
+* @connythecreator
+
+/.github/ @connythecreator
+/docs/ @connythecreator
+/crates/ovvc-gui/ @connythecreator
+/crates/ovvc-audio/ @connythecreator
+/crates/ovvc-video/ @connythecreator
+/crates/ovvc-net/ @connythecreator
+/crates/ovvc-store/ @connythecreator
+/crates/ovvc-daemon/ @connythecreator

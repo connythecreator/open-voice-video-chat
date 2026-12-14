@@ -9,13 +9,14 @@ the one-line index, and the GitHub Release carries the same notes.
 ## Repository and tooling flow
 
 Code is developed and tested in the `ovvc` checkout. When the gate is green,
-the tested code moves to the `open-voice-video-chat` release checkout; only
-that public checkout is tagged, packaged and released. Release automation is
-maintainer-local and deliberately untracked: `release-check.sh` and
-`release-bump.sh` live outside the repository (for example in the local
-archive), and the release workflow repeats their checks inline so the pipeline
-does not depend on a tracked script. Run the local tools from the release
-checkout, or set `OVVC_REPO` to its path.
+the tested code moves to the `open-voice-video-chat` release checkout through a
+`sync/<version>` branch and pull request; only that public checkout is tagged,
+packaged and released. See [BRANCHING.md](BRANCHING.md) for the branch and
+review model. Release automation is maintainer-local and deliberately
+untracked: `release-check.sh` and `release-bump.sh` live outside the repository
+(for example in the local archive), and the release workflow repeats their
+checks inline so the pipeline does not depend on a tracked script. Run the
+local tools from the release checkout, or set `OVVC_REPO` to its path.
 
 ## Version form
 
@@ -146,8 +147,9 @@ The freeze rules are concrete:
    dated version, starts a fresh `[Unreleased]`, and appends the release row.
 3. Review the new `CHANGELOG.md` section and the `docs/RELEASES.md` row; replace
    a `TODO` summary.
-4. Run the gate (`scripts/test-workspace.sh`) and
-   `release-check.sh --notes /tmp/ovvc-<version>.md v<version>`.
+4. Run the gate
+   (`OVVC_NET_ALLOW_LOCAL=1 cargo test --workspace --locked -- --test-threads=1`)
+   and `release-check.sh --notes /tmp/ovvc-<version>.md v<version>`.
 5. Commit the release. Create the annotated tag:
    `git tag -a v<version> -m "OVVC <version>"`.
 6. Create the GitHub Release as a draft, paste the notes file, mark it

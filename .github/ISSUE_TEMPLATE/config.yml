@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/connythecreator/open-voice-video-chat/security/advisories/new
+    about: Report a vulnerability privately; do not open a public issue.
+  - name: Questions and design discussion
+    url: https://github.com/connythecreator/open-voice-video-chat/discussions
+    about: Ask for help or discuss a design before opening an issue.
+  - name: Release and versioning policy
+    url: https://github.com/connythecreator/open-voice-video-chat/blob/main/docs/VERSIONING.md
+    about: How alpha, beta, RC and stable releases are versioned and cut.

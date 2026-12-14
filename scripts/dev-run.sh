@@ -23,7 +23,7 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-BASE="${OVVC_DEV_BUILD:-/home/conleth/.cache/ovvc-manual-target/release}"
+BASE="${OVVC_DEV_BUILD:-$HOME/.cache/ovvc-manual-target/release}"
 CLI="$BASE/ovvc"
 DAEMON="$BASE/ovvc-daemon"
 GUI="$BASE/ovvc-gui"
@@ -180,7 +180,7 @@ cmd_status() {
 
 case "${1:-}" in
     build)
-        CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/home/conleth/.cache/ovvc-manual-target}" \
+        CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/ovvc-manual-target}" \
             cargo build --release -p ovvc
         # The manual runner still uses the five historical names. They are
         # symlinks to the multi-call binary, which reads argv[0].

@@ -1,0 +1,49 @@
+"area: gui":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/ovvc-gui/**"
+          - "crates/ovvc-frontend/**"
+
+"area: media":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/ovvc-audio/**"
+          - "crates/ovvc-media/**"
+          - "crates/ovvc-video/**"
+          - "crates/ovvc-rtc/**"
+          - "crates/ovvc-crypto/**"
+
+"area: net":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/ovvc-net/**"
+          - "crates/ovvc-nat/**"
+          - "crates/ovvc-control/**"
+
+"area: store":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/ovvc-store/**"
+          - "crates/ovvc-core/**"
+          - "crates/ovvc-erasure/**"
+
+"area: client":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/ovvc-client/**"
+          - "crates/ovvc-client-api/**"
+          - "crates/ovvc-sdk/**"
+          - "crates/ovvc-ipc/**"
+          - "crates/ovvc-remote/**"
+
+"area: ci":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - "scripts/**"
+
+"area: docs":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "**/*.md"

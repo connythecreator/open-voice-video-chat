@@ -278,6 +278,10 @@ jobs:
     name: Attach artifacts to the release
     needs: [appimage, packages, windows]
     runs-on: ubuntu-22.04
+    # The environment carries the required reviewer and, later, signing
+    # secrets. Keeping it off the build jobs means a failed build never
+    # consumes an approval.
+    environment: release
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
