@@ -62,7 +62,7 @@ Every JSON result records:
 * the commit, branch and whether tracked files were dirty;
 * the build profile (`debug` or `release`) and `rustc --version`;
 * the CPU model (`/proc/cpuinfo` on Linux, `sysctl` on macOS), logical CPUs,
-  OS and architecture;
+  one-minute load average where available, OS and architecture;
 * the effective configuration and an exact `cargo run` command to reproduce it;
 * the measured metrics below.
 
@@ -147,6 +147,10 @@ traceable. In particular:
   filesystem you actually care about before reading the byte figures as a
   disk-layout result;
 * run on an otherwise idle host;
+* on a shared host, pin the process to a few cores (`taskset -c 0-3` on
+  Linux) so another build or agent cannot move the number by 4×. The JSON
+  records the one-minute load average anyway, but stable repeats on the same
+  host are the useful comparison;
 * use `--release` for a number that can be compared with another release run;
   debug figures are structurally useful but not comparable;
 * page cache is warm after setup, so append/read latencies are not cold-start
