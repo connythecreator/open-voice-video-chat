@@ -1857,7 +1857,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.10",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -5927,7 +5927,7 @@ dependencies = [
  "hex",
  "ml-dsa",
  "postcard",
- "rand 0.8.8",
+ "rand 0.10.5",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -6088,7 +6088,7 @@ name = "ovvc-nat"
 version = "0.5.0-alpha.1"
 dependencies = [
  "portmapper",
- "rand 0.8.8",
+ "rand 0.10.5",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -6150,7 +6150,7 @@ dependencies = [
  "ovvc-media",
  "ovvc-nat",
  "p256",
- "rand 0.8.8",
+ "rand 0.10.5",
  "rcgen 0.14.12",
  "serde",
  "serde_json",
@@ -6193,7 +6193,7 @@ version = "0.5.0-alpha.1"
 dependencies = [
  "ovvc-core",
  "postcard",
- "rand 0.8.8",
+ "rand 0.10.5",
  "redb",
  "serde",
  "tempfile",
