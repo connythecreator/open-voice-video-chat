@@ -20,7 +20,7 @@
 //! the only copy of the files its events name. A pre-sharding `index.redb` is
 //! therefore copied into the blob shards before it is moved aside, and the
 //! legacy file is kept until those attachments have been verified.
-//! See `docs/superpowers/specs/2026-12-11-store-sharding.md` for the design.
+//! See the maintainer-local design archive for the design.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

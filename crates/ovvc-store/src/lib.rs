@@ -15,8 +15,8 @@
 //! of a file whose hash an event names, so a blob shard is primary storage, not
 //! an index. A pre-sharding `index.redb` is copied into the blob shards before
 //! it is moved aside to `index.legacy.redb`, and that file is kept until the
-//! attachments have been verified. See
-//! `docs/superpowers/specs/2026-12-11-store-sharding.md` for the invariants.
+//! attachments have been verified. See the maintainer-local design archive
+//! for the invariants.
 //!
 //! ```
 //! use ovvc_core::Storage;
