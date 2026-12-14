@@ -153,7 +153,7 @@ x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"] }
 subtle = "2"
 zeroize = "1"
 libc = "0.2"
-windows-sys = "0.61"
+windows-sys = "0.101"
 ksni = "0.3.7"
 notify-rust = "4.19"
 # The windowing backend is target-specific. Keep the common renderer features
