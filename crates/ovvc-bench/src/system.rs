@@ -17,7 +17,11 @@ pub struct Environment {
     pub build_profile: String,
     pub rustc_version: String,
     pub cpu_model: String,
+    /// Logical CPUs available to this process, which respects a `taskset`
+    /// affinity mask. This is the number the harness actually ran on.
     pub logical_cpus: usize,
+    /// Logical CPUs the host exposes, independent of the affinity mask.
+    pub host_logical_cpus: usize,
     /// One-minute load average where the host exposes it. This is context for
     /// a wall-clock number on a shared machine, not part of the measurement.
     pub load_average_1m: Option<f64>,
@@ -53,6 +57,7 @@ pub fn capture() -> Environment {
         logical_cpus: std::thread::available_parallelism()
             .map(|count| count.get())
             .unwrap_or(1),
+        host_logical_cpus: host_logical_cpus(),
         load_average_1m: load_average_1m(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -80,6 +85,24 @@ fn command_stdout(command: &str, args: &[&str]) -> Option<String> {
     }
     let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
     if value.is_empty() { None } else { Some(value) }
+}
+
+fn host_logical_cpus() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
+            let count = cpuinfo
+                .lines()
+                .filter(|line| line.starts_with("processor"))
+                .count();
+            if count > 0 {
+                return count;
+            }
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
 }
 
 fn load_average_1m() -> Option<f64> {

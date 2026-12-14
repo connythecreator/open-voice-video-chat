@@ -151,7 +151,16 @@ impl BenchReport {
         );
         let _ = writeln!(out, "| rustc | {} |", self.environment.rustc_version);
         let _ = writeln!(out, "| CPU | {} |", self.environment.cpu_model);
-        let _ = writeln!(out, "| Logical CPUs | {} |", self.environment.logical_cpus);
+        let _ = writeln!(
+            out,
+            "| Logical CPUs available to process | {} |",
+            self.environment.logical_cpus
+        );
+        let _ = writeln!(
+            out,
+            "| Host logical CPUs | {} |",
+            self.environment.host_logical_cpus
+        );
         let _ = writeln!(
             out,
             "| Load average (1 min) | {} |",

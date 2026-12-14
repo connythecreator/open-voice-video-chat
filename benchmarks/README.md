@@ -61,7 +61,8 @@ Every JSON result records:
 
 * the commit, branch and whether tracked files were dirty;
 * the build profile (`debug` or `release`) and `rustc --version`;
-* the CPU model (`/proc/cpuinfo` on Linux, `sysctl` on macOS), logical CPUs,
+* the CPU model (`/proc/cpuinfo` on Linux, `sysctl` on macOS), logical CPUs
+  available to the process (including a `taskset` mask), host logical CPUs,
   one-minute load average where available, OS and architecture;
 * the effective configuration and an exact `cargo run` command to reproduce it;
 * the measured metrics below.
