@@ -5921,7 +5921,7 @@ dependencies = [
 name = "ovvc-core"
 version = "0.5.0-alpha.1"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -6058,7 +6058,7 @@ name = "ovvc-irc"
 version = "0.5.0-alpha.1"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "directories",
  "ovvc-core",
