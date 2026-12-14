@@ -6,6 +6,7 @@ members = [
     "crates/ovvc-config",
     "crates/ovvc-erasure",
     "crates/ovvc-store",
+    "crates/ovvc-bench",
     "crates/ovvc-net",
     "crates/ovvc-client-api",
     "crates/ovvc-client",
