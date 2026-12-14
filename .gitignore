@@ -61,8 +61,10 @@ __pycache__/
 /screenshots/
 /*-screenshot.png
 
-# Superpowers execution workspace (ledger and review scratch).
-/.superpowers/
+# Agent-generated plans and execution state. These stay out of the public tree.
+docs/superpowers/
+.superpowers/
+**/.superpowers/
 
 # Standalone test harness build output (removed with the script archive).
 scripts/physical/probe/target/
