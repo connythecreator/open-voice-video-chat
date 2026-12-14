@@ -61,14 +61,14 @@ jobs:
           echo "ALSA_CONFIG_PATH=$RUNNER_TEMP/asound.conf" >> "$GITHUB_ENV"
 
       # Ubuntu 24.04 restricts unprivileged user namespaces by default, which
-      # stops bubblewrap from creating the plugin sandbox. Lift the restriction
-      # and prove that the exact profile the plugin host uses can start.
+      # stops bubblewrap from creating the plugin sandbox. Lift the restriction;
+      # the workspace plugin tests exercise the real profile, include the plugin
+      # entrypoint, tmpfs root and allowlisted mounts, so they are the proof.
       - name: Enable the plugin sandbox
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          bwrap --unshare-all --ro-bind / / -- true
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
