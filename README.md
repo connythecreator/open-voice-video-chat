@@ -67,8 +67,9 @@ cargo build --release
 `cargo run` opens the same window. The first window walks through identity and
 profile setup and starts a private daemon. `ovvc` is one multi-call binary:
 `ovvc gui`, `ovvc daemon`, `ovvc tui`, `ovvc cli` and `ovvc irc` select a
-component, and the installed names (`ovvc-gui`, `ovvc-tui`, …) are symlinks to
-it.
+component. The Linux packages also install the short names (`ovvc-gui`,
+`ovvc-tui`, …) as symlinks to it; the Windows installer exposes only
+`ovvc.exe`, so use the subcommands there.
 
 Useful first commands:
 
