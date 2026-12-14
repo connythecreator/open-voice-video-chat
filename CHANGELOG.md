@@ -7,6 +7,17 @@ version may change a wire format and refuse an older peer at the boundary.
 
 ## [Unreleased]
 
+### Changed
+
+* **Dependency and repository hygiene.** The public repository now runs the
+  branch, review and security automation described in
+  [`docs/BRANCHING.md`](docs/BRANCHING.md), with protected `main`, semantic
+  pull-request titles, CodeQL, dependency review, a RustSec audit, OpenSSF
+  Scorecard, Dependabot and issue forms. `postcard` no longer enables its
+  `heapless` backend, the IRC gateway loads TLS material through
+  `rustls-pki-types`, and the upstream advisories accepted for this line are
+  recorded in `audit.toml`.
+
 ## [0.5.0-alpha.1] - 2026-12-12
 
 The first tester drop for the v0.1 feature line. This is an alpha:

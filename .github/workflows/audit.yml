@@ -9,6 +9,7 @@ on:
       - Cargo.lock
   schedule:
     - cron: "17 3 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,9 +18,11 @@ permissions:
 
 jobs:
   audit:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      # Vulnerabilities that we have triaged and cannot fix upstream yet live
+      # in audit.toml, with the reason and the condition for removing them.
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}

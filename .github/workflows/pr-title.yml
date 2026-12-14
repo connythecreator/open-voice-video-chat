@@ -18,12 +18,15 @@ jobs:
           types: |
             feat
             fix
+            build
             docs
             chore
             ci
+            perf
+            refactor
             release
             security
-            refactor
+            style
             test
           requireScope: false
           subjectPattern: ^(?![A-Z]).+$
