@@ -4156,6 +4156,9 @@ fn update_video_options(
     let mut options = state.video_options.clone().unwrap_or_default();
     update(&mut options);
     state.video_options = Some(options.clone());
+    // A changed mode or encoder restarts the capture, so the effective
+    // encoder row must be read again.
+    state.video_status_stale = true;
     actions.push(Action::SetVideoOptions(options));
 }
 
@@ -7186,11 +7189,12 @@ fn settings_groups(tab: SettingsTab) -> Vec<SettingsGroup> {
             group(3, accessibility_planned_group),
         ],
         SettingsTab::VoiceVideo => vec![
-            group(5, voice_audio_group),
-            group(3, voice_camera_group),
+            group(9, voice_audio_group),
+            group(7, voice_camera_group),
             group(7, voice_screen_group),
+            group(6, voice_encoding_group),
             #[cfg(feature = "unbacked-ui")]
-            group(8, voice_processing_group),
+            group(2, voice_processing_group),
         ],
         SettingsTab::Keybinds => vec![
             group(2, keybinds_live_group),
@@ -8231,11 +8235,33 @@ fn voice_audio_group(
             };
             actions.push(Action::SetVoiceInput(settings));
         }
+        let aec = state.voice.input.echo_cancellation;
+        if option_button(
+            ui,
+            if aec {
+                "[ echo cancel: on ]"
+            } else {
+                "[ echo cancel: off ]"
+            },
+            "echo cancellation",
+            aec,
+            t,
+        )
+        .clicked()
+        {
+            let settings = ovvc_ipc::VoiceInputSettings {
+                echo_cancellation: !aec,
+                ..state.voice.input.clone()
+            };
+            actions.push(Action::SetVoiceInput(settings));
+        }
     });
     ui.label(
-        RichText::new("gate mutes silence; auto gain lifts a soft mic")
-            .size(m::TYPE_MICRO)
-            .color(t.muted),
+        RichText::new(
+            "gate mutes silence; auto gain lifts a soft mic; echo cancel follows the speaker",
+        )
+        .size(m::TYPE_MICRO)
+        .color(t.muted),
     );
     row_divider(ui, t);
 
@@ -8316,11 +8342,66 @@ fn voice_camera_group(
             }
         });
         ui.label(
-            RichText::new(
-                "the camera reports its own resolution and frame rate; this picks the device",
-            )
-            .size(m::TYPE_MICRO)
-            .color(t.muted),
+            RichText::new("asks the camera for this mode; the driver may clamp it")
+                .size(m::TYPE_MICRO)
+                .color(t.muted),
+        );
+        row_divider(ui, t);
+
+        settings_label(ui, "camera resolution", Some("simple"), t);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (width, height, label) in [
+                (640u32, 480u32, "480p"),
+                (1280, 720, "720p"),
+                (1920, 1080, "1080p"),
+            ] {
+                let selected = options.camera_width == width && options.camera_height == height;
+                let response = option_button(
+                    ui,
+                    label,
+                    &format!("camera resolution: {label}"),
+                    selected,
+                    t,
+                );
+                if response.clicked() {
+                    update_video_options(state, actions, |options| {
+                        options.camera_width = width;
+                        options.camera_height = height;
+                    });
+                }
+            }
+        });
+        ui.label(
+            RichText::new("even sizes; the camera reports what it chose")
+                .size(m::TYPE_MICRO)
+                .color(t.muted),
+        );
+        row_divider(ui, t);
+
+        settings_label(ui, "camera frame rate", Some("simple"), t);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for fps in [15u32, 30, 60] {
+                let selected = options.camera_fps == fps;
+                let response = option_button(
+                    ui,
+                    &format!("{fps} fps"),
+                    &format!("camera frame rate: {fps} fps"),
+                    selected,
+                    t,
+                );
+                if response.clicked() {
+                    update_video_options(state, actions, |options| {
+                        options.camera_fps = fps;
+                    });
+                }
+            }
+        });
+        ui.label(
+            RichText::new("a live camera restarts when its mode changes")
+                .size(m::TYPE_MICRO)
+                .color(t.muted),
         );
         row_divider(ui, t);
 
@@ -8462,6 +8543,34 @@ fn voice_screen_group(
         );
         row_divider(ui, t);
 
+        if state.supports_capability(ovvc_ipc::CAP_SCREEN_AUDIO) {
+            settings_label(ui, "share audio", Some("simple"), t);
+            let audio_on = options.screen_audio;
+            if option_button(
+                ui,
+                if audio_on {
+                    "[ audio: on ]"
+                } else {
+                    "[ audio: off ]"
+                },
+                "share audio",
+                audio_on,
+                t,
+            )
+            .clicked()
+            {
+                update_video_options(state, actions, |options| {
+                    options.screen_audio = !audio_on;
+                });
+            }
+            ui.label(
+                RichText::new("mixes the desktop monitor into your microphone")
+                    .size(m::TYPE_MICRO)
+                    .color(t.muted),
+            );
+            row_divider(ui, t);
+        }
+
         if let Some(author) = state.identity
             && state.voice.local_state(author).screen_share
         {
@@ -8500,6 +8609,73 @@ fn voice_screen_group(
     );
 }
 
+fn voice_encoding_group(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    section_header(ui, "encoding", t);
+    settings_label(ui, "codec", Some("live"), t);
+    settings_value(ui, "vp9 · the wire codec", t);
+    ui.label(
+        RichText::new("the transport packetises VP9; a hardware encoder must emit VP9")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
+    );
+    row_divider(ui, t);
+
+    settings_label(ui, "hardware acceleration", Some("simple"), t);
+    let on = state
+        .video_options
+        .as_ref()
+        .map(|options| options.hardware_accel)
+        .unwrap_or(false);
+    if option_button(
+        ui,
+        if on {
+            "[ hardware: on ]"
+        } else {
+            "[ hardware: off ]"
+        },
+        "hardware acceleration",
+        on,
+        t,
+    )
+    .clicked()
+    {
+        update_video_options(state, actions, |options| {
+            options.hardware_accel = !on;
+        });
+    }
+    ui.label(
+        RichText::new("tries VAAPI or QSV vp9 first, then software libvpx-vp9")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
+    );
+    row_divider(ui, t);
+
+    settings_label(ui, "effective encoder", Some("live"), t);
+    let encoder = state
+        .video_status
+        .as_ref()
+        .map(|status| status.encoder.clone())
+        .unwrap_or_else(|| {
+            if state.voice.joined() {
+                "no capture running".to_string()
+            } else {
+                "join a call to start a capture".to_string()
+            }
+        });
+    settings_value(ui, &encoder, t);
+    ui.label(
+        RichText::new("the encoder that actually ran, including a software fallback")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
+    );
+    row_divider(ui, t);
+}
+
 #[cfg(feature = "unbacked-ui")]
 fn voice_processing_group(
     ui: &mut egui::Ui,
@@ -8507,41 +8683,7 @@ fn voice_processing_group(
     _actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    section_header(ui, "audio processing", t);
-    planned_row(
-        ui,
-        "echo cancellation",
-        "the capture path has no echo canceller yet",
-        t,
-    );
-
-    section_header(ui, "encoding", t);
-    planned_row(
-        ui,
-        "camera resolution",
-        "the camera reports its own size today",
-        t,
-    );
-    planned_row(
-        ui,
-        "camera frame rate",
-        "the camera reports its own rate today",
-        t,
-    );
-    planned_row(
-        ui,
-        "hardware acceleration",
-        "choosing the encoder is planned",
-        t,
-    );
-    planned_row(
-        ui,
-        "codec and bitrate",
-        "the encoder is fixed in this build",
-        t,
-    );
-
-    section_header(ui, "levels", t);
+    planned_row(ui, "bitrate ceiling", "a cap for weak links is planned", t);
     planned_row(
         ui,
         "priority speaker",

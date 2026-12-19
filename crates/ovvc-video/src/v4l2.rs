@@ -26,7 +26,7 @@ use v4l::video::Capture;
 use crate::Result;
 use crate::VideoError;
 use crate::frame::{PixelFormat, VideoFrame};
-use crate::source::{SourceInfo, SourceKind, VideoSource};
+use crate::source::{CameraSettings, SourceInfo, SourceKind, VideoSource};
 
 /// A camera opened through V4L2, fed by a capture thread.
 pub struct V4l2Camera {
@@ -38,22 +38,36 @@ pub struct V4l2Camera {
 
 impl V4l2Camera {
     pub fn open(index: usize) -> Result<Self> {
+        Self::open_with(index, CameraSettings::default())
+    }
+
+    /// Open the `index`-th camera and ask for `settings`.
+    ///
+    /// The driver may clamp the size and rate to its nearest mode; the
+    /// returned [`SourceInfo`] carries what it actually chose.
+    pub fn open_with(index: usize, settings: CameraSettings) -> Result<Self> {
+        settings.validate()?;
         let device = Device::new(index).map_err(|error| capture_at("open device", error))?;
-        Self::from_device(device)
+        Self::from_device(device, settings)
     }
 
     pub fn open_path(path: impl AsRef<Path>) -> Result<Self> {
-        let device =
-            Device::with_path(path).map_err(|error| capture_at("open device path", error))?;
-        Self::from_device(device)
+        Self::open_path_with(path, CameraSettings::default())
     }
 
-    fn from_device(device: Device) -> Result<Self> {
+    pub fn open_path_with(path: impl AsRef<Path>, settings: CameraSettings) -> Result<Self> {
+        settings.validate()?;
+        let device =
+            Device::with_path(path).map_err(|error| capture_at("open device path", error))?;
+        Self::from_device(device, settings)
+    }
+
+    fn from_device(device: Device, settings: CameraSettings) -> Result<Self> {
         let mut format = device
             .format()
             .map_err(|error| capture_at("read format", error))?;
-        format.width = 640;
-        format.height = 480;
+        format.width = settings.width;
+        format.height = settings.height;
         format.fourcc = FourCC::new(b"YUYV");
         let format = match device.set_format(&format) {
             Ok(format) => format,
@@ -64,6 +78,16 @@ impl V4l2Camera {
                     .map_err(|error| capture_at("set NV12 format", error))?
             }
         };
+        // The driver may keep its native interval when this fails, so a
+        // refusal is not fatal; `info` below reads the rate back.
+        let params = device
+            .params()
+            .ok()
+            .map(|mut params| {
+                params.interval = v4l::Fraction::new(1, settings.frame_rate);
+                params
+            })
+            .and_then(|params| device.set_params(&params).ok());
         let pixel = pixel_format(&format.fourcc.repr).ok_or_else(|| {
             VideoError::Capture(format!(
                 "the camera chose {}; this build decodes YUYV and NV12",
@@ -79,12 +103,17 @@ impl V4l2Camera {
         } else {
             format.stride
         };
+        let (frame_rate_num, frame_rate_den) = params
+            .as_ref()
+            .map(|params| (params.interval.numerator, params.interval.denominator))
+            .filter(|(num, den)| *num > 0 && *den > 0)
+            .unwrap_or((settings.frame_rate, 1));
         let info = SourceInfo {
             width: format.width,
             height: format.height,
             format: pixel,
-            frame_rate_num: 30,
-            frame_rate_den: 1,
+            frame_rate_num,
+            frame_rate_den,
             kind: SourceKind::Camera,
         };
         let (sender, frames) = sync_channel(2);

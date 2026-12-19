@@ -502,8 +502,14 @@ pub struct VideoConfig {
     pub codecs: Vec<String>,
     pub hardware_accel: bool,
     pub screen_share_codec: String,
-    /// V4L2 camera index used for camera capture.
+    /// V4L2 or Media Foundation camera index used for camera capture.
     pub camera_index: u32,
+    /// Requested camera width in pixels; even and non-zero.
+    pub camera_width: u32,
+    /// Requested camera height in pixels; even and non-zero.
+    pub camera_height: u32,
+    /// Requested camera frame rate; 1 to 120.
+    pub camera_fps: u32,
     /// Screen capture output width in pixels; must be even and non-zero.
     pub screen_width: u32,
     /// Screen capture output height in pixels; must be even and non-zero.
@@ -514,6 +520,10 @@ pub struct VideoConfig {
     pub screen_cursor: bool,
     /// Encoder constant quality (CRF), from 20 (best) to 45 (smallest).
     pub screen_quality: u8,
+    /// Mix the desktop monitor into the outgoing audio while screen sharing.
+    /// Only the Linux monitor path is implemented; the daemon advertises the
+    /// `screen-audio` capability where it can honour this.
+    pub screen_audio: bool,
 }
 
 impl Default for VideoConfig {
@@ -529,11 +539,15 @@ impl Default for VideoConfig {
             hardware_accel: true,
             screen_share_codec: "h264".to_string(),
             camera_index: 0,
+            camera_width: 640,
+            camera_height: 480,
+            camera_fps: 30,
             screen_width: 1920,
             screen_height: 1080,
             screen_fps: 15,
             screen_cursor: true,
             screen_quality: 35,
+            screen_audio: false,
         }
     }
 }
@@ -571,17 +585,28 @@ impl VideoConfig {
                 self.screen_share_codec
             )));
         }
-        for (field, value) in [("width", self.screen_width), ("height", self.screen_height)] {
+        for (field, value) in [
+            ("screen_width", self.screen_width),
+            ("screen_height", self.screen_height),
+            ("camera_width", self.camera_width),
+            ("camera_height", self.camera_height),
+        ] {
             if value == 0 {
                 return Err(ConfigError::Invalid(format!(
-                    "video.screen_{field}: must be non-zero"
+                    "video.{field}: must be non-zero"
                 )));
             }
             if !value.is_multiple_of(2) {
                 return Err(ConfigError::Invalid(format!(
-                    "video.screen_{field}: must be even, got {value}"
+                    "video.{field}: must be even, got {value}"
                 )));
             }
+        }
+        if self.camera_fps == 0 || self.camera_fps > 120 {
+            return Err(ConfigError::Invalid(format!(
+                "video.camera_fps: {} must be 1 to 120",
+                self.camera_fps
+            )));
         }
         if self.screen_fps == 0 {
             return Err(ConfigError::Invalid(

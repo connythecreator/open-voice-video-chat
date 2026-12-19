@@ -2986,6 +2986,11 @@ fn voice_grid_state(share: bool) -> AppState {
 
 fn voice_settings_state() -> AppState {
     let mut state = settings_state(SettingsTab::VoiceVideo, DetailLevel::Simple);
+    state.capabilities = vec![
+        ovvc_ipc::CAP_VIDEO_OPTIONS.to_string(),
+        ovvc_ipc::CAP_VOICE_INPUT.to_string(),
+        ovvc_ipc::CAP_SCREEN_AUDIO.to_string(),
+    ];
     state.video_options = Some(VideoOptions::default());
     state.voice.audio = Some(VoiceAudioStats {
         backend: "null".to_string(),
@@ -3888,8 +3893,6 @@ fn the_plugins_tab_and_unbacked_rows_are_absent_by_default() {
                 "experimental flags",
                 "developer mode",
                 "reset settings",
-                "echo cancellation",
-                "hardware acceleration",
             ] {
                 assert!(
                     !texts.iter().any(|text| text.contains(banned)),
@@ -5622,9 +5625,12 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
         "input sensitivity",
         "noise gate",
         "automatic gain",
+        "echo cancellation",
         "microphone level",
         "camera",
         "camera device",
+        "camera resolution",
+        "camera frame rate",
         "screen share",
         "screen resolution",
         "720p",
@@ -5633,10 +5639,15 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
         "screen frame rate",
         "15 fps",
         "share cursor",
+        "share audio",
         "video quality",
         "sharp",
         "balanced",
         "light",
+        "encoding",
+        "hardware acceleration",
+        "effective encoder",
+        "vp9",
     ] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
@@ -5681,6 +5692,77 @@ fn the_voice_settings_controls_emit_video_options() {
             .screen_fps,
         10,
         "10 fps did not set the frame rate"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_by_label("camera resolution: 720p")
+        .expect("the camera 720p control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    let changed = changed.expect("camera 720p must emit SetVideoOptions");
+    assert_eq!(
+        (changed.camera_width, changed.camera_height),
+        (1280, 720),
+        "camera 720p did not set 1280x720"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_by_label("camera frame rate: 60 fps")
+        .expect("the camera 60 fps control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        changed
+            .expect("camera 60 fps must emit SetVideoOptions")
+            .camera_fps,
+        60,
+        "camera 60 fps did not set the frame rate"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_all_by_label("hardware acceleration")
+        .last()
+        .expect("the hardware acceleration control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert!(
+        !changed
+            .expect("hardware acceleration must emit SetVideoOptions")
+            .hardware_accel,
+        "the hardware toggle did not flip"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_all_by_label("share audio")
+        .last()
+        .expect("the share-audio control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert!(
+        changed
+            .expect("share audio must emit SetVideoOptions")
+            .screen_audio,
+        "the share-audio toggle did not flip"
     );
 }
 

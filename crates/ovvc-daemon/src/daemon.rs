@@ -31,7 +31,7 @@ use ovvc_ipc::{
     AudioDeviceDto, ChannelTreeDto, ConnectionStateDto, DAEMON_CAPABILITIES, DaemonCapabilities,
     DaemonEvent, DaemonStatusDto, Endpoint, IpcError, NatProfileDto, NetworkOptionsDto,
     NotificationSettings, Op, PEER_BLOCKED, PeerSnapshot, PolicyView, Reply, VideoOptions,
-    VideoSourceKind, VoiceAudioStats,
+    VideoSourceKind, VideoStatus, VoiceAudioStats,
 };
 use ovvc_media::call::CallId;
 use ovvc_media::rtp::{FrameMeta, FrameSource};
@@ -500,6 +500,8 @@ pub struct Daemon {
     /// Camera and screen capture settings for the next capture. Seeded from
     /// the configuration and changed at runtime by [`Op::SetVideoOptions`].
     video_options: Mutex<VideoOptions>,
+    /// What each running capture actually opened, for `Op::GetVideoStatus`.
+    video_status: Mutex<HashMap<(GuildId, ChannelId), VideoStatus>>,
     /// Next video service generation, matching the audio rule.
     video_generation: AtomicU64,
     /// Serialises start and stop, so two concurrent IPC requests cannot each
@@ -591,11 +593,16 @@ pub struct Daemon {
 fn video_options_from_config(video: &ovvc_config::VideoConfig) -> VideoOptions {
     VideoOptions {
         camera_index: video.camera_index,
+        camera_width: video.camera_width,
+        camera_height: video.camera_height,
+        camera_fps: video.camera_fps,
+        hardware_accel: video.hardware_accel,
         screen_width: video.screen_width,
         screen_height: video.screen_height,
         screen_fps: video.screen_fps,
         screen_cursor: video.screen_cursor,
         screen_quality: video.screen_quality,
+        screen_audio: video.screen_audio,
     }
 }
 
@@ -705,6 +712,67 @@ fn build_social_graph(client: &Client, store: &ovvc_config::SocialStore) -> Soci
     graph
 }
 
+/// Whether this host can capture the desktop monitor.
+///
+/// The FFmpeg worker needs a monitor source name from `pactl` or `wpctl`, and
+/// it needs FFmpeg itself. Advertising the capability without both would offer
+/// a toggle that cannot work.
+fn screen_audio_supported() -> bool {
+    // The handshake runs once per connection; probing the tools each time
+    // would add two process spawns to every client attach.
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            let has_tool = |binary: &str, args: &[&str]| {
+                std::process::Command::new(binary)
+                    .args(args)
+                    .output()
+                    .map(|output| output.status.success())
+                    .unwrap_or(false)
+            };
+            has_tool("ffmpeg", &["-version"])
+                && (has_tool("pactl", &["--version"]) || has_tool("wpctl", &["--version"]))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    })
+}
+
+/// The first hardware VP9 encoder worth trying on this platform.
+///
+/// The wire carries VP9, so only a VP9-capable device encoder helps. NVENC has
+/// no VP9 encoder; VAAPI and QSV do. A missing render node or an FFmpeg build
+/// without the encoder falls back to software in [`AutoEncoder::select`].
+fn hardware_vp9_encoder() -> Option<(String, Vec<String>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let node = "/dev/dri/renderD128";
+        if std::path::Path::new(node).exists() {
+            return Some((
+                "vp9_vaapi".to_string(),
+                vec![
+                    "-vaapi_device".to_string(),
+                    node.to_string(),
+                    "-vf".to_string(),
+                    "format=nv12,hwupload".to_string(),
+                ],
+            ));
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        Some(("vp9_qsv".to_string(), Vec::new()))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
 /// Build the capture thread's settings from the live options.
 ///
 /// This is separate from [`Daemon::start_video`] so a unit test can prove the
@@ -735,12 +803,26 @@ fn video_service_config(
         channel_id,
         source,
         camera_index: options.camera_index as usize,
+        camera: ovvc_video::CameraSettings {
+            width: options.camera_width,
+            height: options.camera_height,
+            frame_rate: options.camera_fps,
+        },
         screen,
         keyframe_interval,
-        encoder: FfmpegSettings {
-            crf: u32::from(options.screen_quality),
-            keyframe_interval,
-            ..FfmpegSettings::default()
+        encoder: {
+            let mut encoder = FfmpegSettings {
+                crf: u32::from(options.screen_quality),
+                keyframe_interval,
+                ..FfmpegSettings::default()
+            };
+            if options.hardware_accel
+                && let Some((codec, extra_args)) = hardware_vp9_encoder()
+            {
+                encoder.codec = codec;
+                encoder.extra_args = extra_args;
+            }
+            encoder
         },
         generation,
     }
@@ -757,14 +839,21 @@ fn video_options_affect_source(
 ) -> bool {
     match source {
         VideoSourceKind::Camera => {
-            old.camera_index != new.camera_index || old.screen_quality != new.screen_quality
+            old.camera_index != new.camera_index
+                || old.camera_width != new.camera_width
+                || old.camera_height != new.camera_height
+                || old.camera_fps != new.camera_fps
+                || old.hardware_accel != new.hardware_accel
+                || old.screen_quality != new.screen_quality
         }
         VideoSourceKind::Screen => {
             old.screen_width != new.screen_width
                 || old.screen_height != new.screen_height
                 || old.screen_fps != new.screen_fps
                 || old.screen_cursor != new.screen_cursor
+                || old.hardware_accel != new.hardware_accel
                 || old.screen_quality != new.screen_quality
+                || old.screen_audio != new.screen_audio
         }
     }
 }
@@ -800,7 +889,10 @@ impl Daemon {
         let saved_network = Mutex::new(network_state::load(&data_dir));
         let audio_devices = Mutex::new(audio_devices::load(&data_dir));
         let voice_input = Mutex::new(crate::voice_input::load(&data_dir));
-        let video_options = Mutex::new(video_options_from_config(&config.video));
+        let video_options = Mutex::new(
+            crate::video_options::load(&data_dir)
+                .unwrap_or_else(|| video_options_from_config(&config.video)),
+        );
         let log = DaemonLog::new(&data_dir, env!("CARGO_PKG_VERSION"), std::process::id());
         let (plugins, plugin_messages) = PluginRuntime::load(&config.plugins);
         let social_store = ovvc_config::SocialStore::load_from(data_dir.join("social.json"));
@@ -839,6 +931,7 @@ impl Daemon {
             rtc_generation: AtomicU64::new(0),
             video: tokio::sync::Mutex::new(HashMap::new()),
             video_options,
+            video_status: Mutex::new(HashMap::new()),
             video_generation: AtomicU64::new(0),
             video_control: tokio::sync::Mutex::new(()),
             video_events,
@@ -1716,6 +1809,7 @@ impl Daemon {
             input_sensitivity: input.sensitivity_percent,
             noise_gate: input.noise_gate,
             agc: input.agc,
+            echo_cancellation: input.echo_cancellation,
             events: self.audio_events.clone(),
             generation,
         };
@@ -1750,6 +1844,17 @@ impl Daemon {
         // Release the map before waiting on the service's first report, which
         // is an await and must not hold the lock.
         drop(audio);
+        // A screen share can start before the voice service if the user joins
+        // in that order; attach the monitor now that there is a handle.
+        let screen_sharing = self
+            .video
+            .lock()
+            .await
+            .get(&(guild_id, channel_id))
+            .is_some_and(|call| call.source == VideoSourceKind::Screen);
+        if screen_sharing && self.video_options().screen_audio {
+            self.set_screen_audio(guild_id, channel_id, true).await;
+        }
 
         // The service publishes its first stats sample immediately after the
         // backend opens. A sample means the call has media; an error or a
@@ -1868,6 +1973,9 @@ impl Daemon {
                 source,
             },
         );
+        if source == VideoSourceKind::Screen && options.screen_audio {
+            self.set_screen_audio(guild_id, channel_id, true).await;
+        }
         // The roster flag is published when the source has actually opened
         // (`Started`), not when the thread is spawned. A camera that is busy or
         // a portal the user cancels must not leave the call claiming video.
@@ -1898,6 +2006,8 @@ impl Daemon {
             if *slot == options {
                 return Ok(options);
             }
+            crate::video_options::save(&self.data_dir, &options)
+                .map_err(|error| format!("save video options: {error}"))?;
             let previous = slot.clone();
             *slot = options.clone();
             previous
@@ -1941,12 +2051,18 @@ impl Daemon {
         if let Ok(mut counters) = self.video_counters.lock() {
             counters.remove(&(guild_id, channel_id));
         }
+        if let Ok(mut status) = self.video_status.lock() {
+            status.remove(&(guild_id, channel_id));
+        }
         let call = self.video.lock().await.remove(&(guild_id, channel_id));
         let Some(call) = call else {
             return;
         };
         call.handle.stop();
         let source = call.source;
+        if source == VideoSourceKind::Screen {
+            self.set_screen_audio(guild_id, channel_id, false).await;
+        }
         if let Some(thread) = call.thread {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
@@ -2031,15 +2147,28 @@ impl Daemon {
                 frame_rate_num,
                 frame_rate_den,
                 backend,
+                encoder,
             } => {
                 self.log_only(
                     ErrorClass::Operational,
                     Some(envelope.guild_id),
                     "video capture",
                     format!(
-                        "{source:?} started at {width}x{height} {frame_rate_num}/{frame_rate_den} using {backend}"
+                        "{source:?} started at {width}x{height} {frame_rate_num}/{frame_rate_den} using {encoder} on {backend}"
                     ),
                 );
+                if let Ok(mut status) = self.video_status.lock() {
+                    status.insert(
+                        (envelope.guild_id, envelope.channel_id),
+                        VideoStatus {
+                            encoder: encoder.clone(),
+                            width,
+                            height,
+                            frame_rate_num,
+                            frame_rate_den,
+                        },
+                    );
+                }
                 self.publish_video_flag(envelope.guild_id, envelope.channel_id, source, true)
                     .await;
             }
@@ -4682,6 +4811,14 @@ impl Daemon {
         }
     }
 
+    /// Start or stop the desktop-monitor mix for a running call.
+    async fn set_screen_audio(&self, guild_id: GuildId, channel_id: ChannelId, enabled: bool) {
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::SetScreenAudio(enabled));
+        }
+    }
+
     /// Turn the microphone loopback test on or off for a running call.
     async fn set_mic_test(&self, guild_id: GuildId, channel_id: ChannelId, enabled: bool) {
         let audio = self.audio.lock().await;
@@ -4715,6 +4852,7 @@ impl Daemon {
             sensitivity: settings.sensitivity_percent,
             noise_gate: settings.noise_gate,
             agc: settings.agc,
+            echo_cancellation: settings.echo_cancellation,
         };
         let audio = self.audio.lock().await;
         for call in audio.values() {
@@ -5997,6 +6135,16 @@ impl Daemon {
                 .await
                 .map(Reply::VideoOptions)
                 .map_err(IpcError::invalid),
+            Op::GetVideoStatus {
+                guild_id,
+                channel_id,
+            } => Ok(Reply::VideoStatus(
+                self.video_status
+                    .lock()
+                    .expect("video status mutex poisoned")
+                    .get(&(guild_id, channel_id))
+                    .cloned(),
+            )),
             Op::ListFriends => Ok(Reply::Friends(self.friend_entries())),
             Op::GetSocialSettings => Ok(Reply::SocialSettings(self.social_settings())),
             Op::SetSocialSettings { settings } => {
@@ -6800,6 +6948,7 @@ impl Daemon {
     pub fn capability_names(&self) -> Vec<String> {
         DAEMON_CAPABILITIES
             .iter()
+            .filter(|name| **name != ovvc_ipc::CAP_SCREEN_AUDIO || screen_audio_supported())
             .map(|name| (*name).to_string())
             .collect()
     }
@@ -8599,6 +8748,11 @@ mod tests {
 
         let expected = VideoOptions {
             camera_index: 2,
+            camera_width: 640,
+            camera_height: 480,
+            camera_fps: 30,
+            hardware_accel: true,
+            screen_audio: false,
             screen_width: 1280,
             screen_height: 720,
             screen_fps: 30,
@@ -8616,6 +8770,11 @@ mod tests {
 
         let changed = VideoOptions {
             camera_index: 1,
+            camera_width: 1280,
+            camera_height: 720,
+            camera_fps: 60,
+            hardware_accel: false,
+            screen_audio: true,
             screen_width: 960,
             screen_height: 540,
             screen_fps: 24,
@@ -8640,6 +8799,23 @@ mod tests {
             Reply::VideoOptions(options) => assert_eq!(options, changed),
             other => panic!("unexpected video options reply: {other:?}"),
         }
+        assert_eq!(
+            crate::video_options::load(dir.path()),
+            Some(changed),
+            "the runtime options were not persisted"
+        );
+
+        match daemon
+            .dispatch(Op::GetVideoStatus {
+                guild_id: GuildId([2u8; 32]),
+                channel_id: ChannelId([3u8; 16]),
+            })
+            .await
+            .expect("read the capture status")
+        {
+            Reply::VideoStatus(status) => assert_eq!(status, None),
+            other => panic!("unexpected video status reply: {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -8663,9 +8839,73 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_restart_is_scoped_to_its_own_source() {
+        let base = VideoOptions::default();
+
+        let mut camera = base.clone();
+        camera.camera_width = 1280;
+        camera.camera_height = 720;
+        camera.camera_fps = 60;
+        assert!(video_options_affect_source(
+            VideoSourceKind::Camera,
+            &base,
+            &camera
+        ));
+        assert!(!video_options_affect_source(
+            VideoSourceKind::Screen,
+            &base,
+            &camera
+        ));
+
+        let mut screen = base.clone();
+        screen.screen_fps = 30;
+        assert!(video_options_affect_source(
+            VideoSourceKind::Screen,
+            &base,
+            &screen
+        ));
+        assert!(!video_options_affect_source(
+            VideoSourceKind::Camera,
+            &base,
+            &screen
+        ));
+
+        let mut encoder = base.clone();
+        encoder.hardware_accel = !base.hardware_accel;
+        assert!(video_options_affect_source(
+            VideoSourceKind::Camera,
+            &base,
+            &encoder
+        ));
+        assert!(video_options_affect_source(
+            VideoSourceKind::Screen,
+            &base,
+            &encoder
+        ));
+
+        let mut audio = base.clone();
+        audio.screen_audio = true;
+        assert!(video_options_affect_source(
+            VideoSourceKind::Screen,
+            &base,
+            &audio
+        ));
+        assert!(!video_options_affect_source(
+            VideoSourceKind::Camera,
+            &base,
+            &audio
+        ));
+    }
+
+    #[test]
     fn video_service_config_maps_the_configured_options() {
         let options = VideoOptions {
             camera_index: 3,
+            camera_width: 1280,
+            camera_height: 720,
+            camera_fps: 24,
+            hardware_accel: false,
+            screen_audio: true,
             screen_width: 1600,
             screen_height: 900,
             screen_fps: 25,
@@ -8686,13 +8926,21 @@ mod tests {
         assert_eq!(screen.screen.frame_rate_den, 1);
         assert!(!screen.screen.cursor);
         assert_eq!(screen.camera_index, 3);
+        assert_eq!(screen.camera.width, 1280);
+        assert_eq!(screen.camera.height, 720);
+        assert_eq!(screen.camera.frame_rate, 24);
         assert_eq!(screen.encoder.crf, 31);
+        assert_eq!(screen.encoder.codec, "libvpx-vp9");
+        assert!(screen.encoder.extra_args.is_empty());
         assert_eq!(screen.keyframe_interval, 25);
         assert_eq!(screen.encoder.keyframe_interval, 25);
 
         let camera =
             video_service_config(guild_id, channel_id, VideoSourceKind::Camera, 8, &options);
         assert_eq!(camera.camera_index, 3);
+        assert_eq!(camera.camera.width, 1280);
+        assert_eq!(camera.camera.height, 720);
+        assert_eq!(camera.camera.frame_rate, 24);
         assert_eq!(camera.encoder.crf, 31);
         assert_eq!(camera.keyframe_interval, 60);
         assert_eq!(camera.encoder.keyframe_interval, 60);

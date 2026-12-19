@@ -56,6 +56,7 @@ mod tests {
             sensitivity_percent: 70,
             noise_gate: true,
             agc: true,
+            echo_cancellation: true,
         };
         save(dir.path(), &settings).unwrap();
         assert_eq!(load(dir.path()), settings);
