@@ -1,7 +1,7 @@
 //! The daemon's diagnostic log.
 //!
 //! One append-only file beside the identity and store, so a bug report can
-//! name it and `doctor` can find it without attaching to the daemon. Lines are
+//! name it without attaching to the daemon. Lines are
 //! bounded and rotated at [`LOG_LIMIT_BYTES`], keeping one predecessor.
 //!
 //! The writer serialises only the fields of a [`Diagnostic`]: class, guild,
@@ -56,7 +56,7 @@ impl DaemonLog {
         }
     }
 
-    /// The log path reported by status, doctor and a bug-class diagnostic.
+    /// The log path reported by status and a bug-class diagnostic.
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

@@ -337,8 +337,7 @@ reach it. Before that commit the swarm had a comment claiming DNS was enabled
 while it was not.
 
 A listening socket is not proof of reachability. A host firewall can drop the
-inbound TCP dial after the daemon binds, so `ovvc firewall check`, the
-`ovvc doctor` line and the daemon's one-time startup warning report the host
+inbound TCP dial after the daemon binds, so `ovvc firewall check` and the daemon's one-time startup warning report the host
 verdict and the exact allow command. The program never opens a firewall itself;
 see [FIREWALLS.md](FIREWALLS.md).
 

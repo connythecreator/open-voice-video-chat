@@ -22,16 +22,12 @@ use ovvc_frontend::{
     Presence, append_marker, human_size, media_label, member_markers, policy_axis_rows,
     role_markers, topology_label,
 };
-use ovvc_ipc::{
-    AudioDeviceDto, DaemonCapabilities, Endpoint, IPC_PROTOCOL, IpcError, VoiceAudioStats,
-    daemon_log_path, read_daemon_info,
-};
+use ovvc_ipc::{AudioDeviceDto, Endpoint, IpcError, VoiceAudioStats};
 use ovvc_remote::{
     AudioDeviceState, ClientError, ClientEvent, ConnectOptions, Multiaddr, NetworkOptions, PeerId,
     RemoteClient, peer_id_for_author,
 };
 use ovvc_theme::{Preset, Theme};
-use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -177,12 +173,6 @@ enum Command {
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
-    },
-    /// Run local health checks.
-    Doctor {
-        /// Print a stable JSON object instead of the check lines.
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect the host firewall for an inbound TCP port.
     Firewall {
@@ -622,7 +612,6 @@ where
 
     match cli.command {
         Command::Config { command } => config_command(&globals, command),
-        Command::Doctor { json } => doctor_command(&globals, json),
         Command::Firewall { command } => firewall_command(&globals, command),
         command => {
             // Load once, then reuse the configuration for the whole command,
@@ -644,12 +633,12 @@ where
 
 fn run_command(session: &Session, command: Command) -> Result<()> {
     match command {
-        // `run` handles configuration and doctor before it loads a
+        // `run` handles configuration and firewall before it loads a
         // configuration, because those commands must report a broken one
         // rather than fail while loading it.
-        Command::Config { .. } | Command::Doctor { .. } | Command::Firewall { .. } => {
+        Command::Config { .. } | Command::Firewall { .. } => {
             unreachable!(
-                "Config, Doctor and Firewall are handled before the configuration is loaded"
+                "Config and Firewall are handled before the configuration is loaded"
             )
         }
         Command::Init => init(session),
@@ -1497,7 +1486,7 @@ fn endpoint_override(raw: Option<&str>) -> Result<Option<Endpoint>> {
     .transpose()
 }
 
-/// The one control choice shared by `doctor` and every command.
+/// The one control choice shared by every command that attaches.
 ///
 /// An explicit endpoint wins, then a configured socket, because both are
 /// deliberate choices and a daemon spawned for this client listens there.
@@ -1740,51 +1729,6 @@ fn config_diff(globals: &Globals, reveal_secrets: bool) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Serialize)]
-struct DoctorCheck {
-    name: String,
-    level: &'static str,
-    detail: String,
-}
-
-#[derive(Debug, Serialize)]
-struct DoctorSource {
-    path: String,
-    layer: &'static str,
-    present: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct DoctorReport {
-    ok: bool,
-    checks: Vec<DoctorCheck>,
-    config_sources: Vec<DoctorSource>,
-    /// The daemon's runtime report, absent when no daemon was reachable or it
-    /// predates the capability op.
-    capabilities: Option<DaemonCapabilities>,
-    /// Where the daemon writes its diagnostic log, so a bug report can name
-    /// the file even when the daemon was not reachable.
-    log_path: Option<String>,
-}
-
-fn check(name: &str, level: &'static str, detail: impl Into<String>) -> DoctorCheck {
-    DoctorCheck {
-        name: name.to_string(),
-        level,
-        detail: detail.into(),
-    }
-}
-
-fn doctor_sources(sources: &[ovvc_config::ConfigSource]) -> Vec<DoctorSource> {
-    sources
-        .iter()
-        .map(|source| DoctorSource {
-            path: source.path.display().to_string(),
-            layer: layer_name(source.layer),
-            present: source.present,
-        })
-        .collect()
-}
 
 fn firewall_command(globals: &Globals, command: FirewallCommand) -> Result<()> {
     match command {
@@ -1832,501 +1776,6 @@ fn firewall_default_port(globals: &Globals) -> u16 {
                 .copied()
         })
         .unwrap_or(ovvc_net::firewall::DEFAULT_PORT)
-}
-
-fn doctor_command(globals: &Globals, json: bool) -> Result<()> {
-    let mut checks = Vec::new();
-    let mut sources = Vec::new();
-    let loaded = match globals.paths() {
-        Ok(paths) => match config_load(&paths, globals.overrides()) {
-            Ok(loaded) => {
-                checks.push(check(
-                    "configuration",
-                    "ok",
-                    format!("loaded and validated profile {:?}", loaded.config.profile),
-                ));
-                sources = doctor_sources(&loaded.sources);
-                Some(loaded)
-            }
-            Err(error) => {
-                checks.push(check("configuration", "fail", format!("{error}")));
-                let primary = match &globals.config {
-                    Some(path) => ovvc_config::ConfigSource {
-                        path: path.clone(),
-                        layer: ConfigLayer::Explicit,
-                        present: path.is_file(),
-                    },
-                    None => ovvc_config::ConfigSource {
-                        path: paths.user.clone(),
-                        layer: ConfigLayer::User,
-                        present: paths.user.is_file(),
-                    },
-                };
-                sources = doctor_sources(&[
-                    ovvc_config::ConfigSource {
-                        path: paths.system.clone(),
-                        layer: ConfigLayer::System,
-                        present: paths.system.is_file(),
-                    },
-                    primary,
-                ]);
-                None
-            }
-        },
-        Err(error) => {
-            checks.push(check("configuration", "fail", format!("{error:#}")));
-            None
-        }
-    };
-    let config = loaded.as_ref().map(|loaded| &loaded.config);
-
-    let data_dir = globals
-        .data_dir
-        .clone()
-        .or_else(|| config.and_then(|config| config.data_dir.clone()))
-        .or_else(ovvc_ipc::default_data_dir);
-    let data_dir = match data_dir {
-        Some(dir) => {
-            let existed = dir.exists();
-            match check_data_dir(&dir) {
-                Ok(()) if existed => checks.push(check(
-                    "data-dir",
-                    "ok",
-                    format!("{} exists and is writable", dir.display()),
-                )),
-                Ok(()) => checks.push(check(
-                    "data-dir",
-                    "ok",
-                    format!("{} can be created", dir.display()),
-                )),
-                Err(detail) => checks.push(check("data-dir", "fail", detail)),
-            }
-            Some(dir)
-        }
-        None => {
-            checks.push(check(
-                "data-dir",
-                "fail",
-                "could not determine a data directory; pass --data-dir",
-            ));
-            None
-        }
-    };
-
-    // Probe the same endpoint a command would attach to, so a configured
-    // socket cannot be reported healthy while commands reach a different
-    // daemon.
-    let endpoint = match endpoint_override(globals.endpoint.as_deref()) {
-        Ok(explicit) => resolve_endpoint(config, data_dir.as_deref(), explicit),
-        Err(error) => {
-            checks.push(check("endpoint", "fail", format!("{error:#}")));
-            None
-        }
-    };
-    match &endpoint {
-        Some(endpoint) => match ovvc_ipc::require_supported(endpoint) {
-            Err(error) => checks.push(check("socket", "fail", error.to_string())),
-            Ok(()) => match endpoint {
-                Endpoint::Unix(socket) => match socket.parent() {
-                    Some(parent) => match check_data_dir(parent) {
-                        Ok(()) if parent.exists() => checks.push(check(
-                            "socket",
-                            "ok",
-                            format!("{} is writable", parent.display()),
-                        )),
-                        Ok(()) => checks.push(check(
-                            "socket",
-                            "ok",
-                            format!("{} can be created", parent.display()),
-                        )),
-                        Err(detail) => checks.push(check("socket", "fail", detail)),
-                    },
-                    None => checks.push(check(
-                        "socket",
-                        "warn",
-                        "socket path has no parent directory",
-                    )),
-                },
-                Endpoint::NamedPipe(name) => {
-                    let bound =
-                        ovvc_ipc::endpoint_ready(endpoint, std::time::Duration::from_millis(250));
-                    checks.push(check(
-                        "socket",
-                        "ok",
-                        if bound {
-                            format!("named pipe {name} is bound")
-                        } else {
-                            format!(
-                                "named pipe {name} is available; the daemon will bind it when it starts"
-                            )
-                        },
-                    ));
-                }
-            },
-        },
-        None => checks.push(check(
-            "socket",
-            "warn",
-            "no socket or pipe endpoint could be determined",
-        )),
-    }
-
-    // The runtime report is only available from a reachable daemon. It is
-    // filled in below and used instead of probing PATH or /dev/snd.
-    let mut daemon_capabilities: Option<DaemonCapabilities> = None;
-    // Fall back to the path the daemon would use, so `doctor` can name the log
-    // even before the daemon has written one.
-    let mut daemon_log = data_dir.as_ref().map(|dir| daemon_log_path(dir));
-
-    // A daemon check never fails: a CLI-only install has no daemon, and a
-    // daemon that is merely stopped is a warning rather than a broken setup.
-    if let Some(dir) = &data_dir {
-        let identity = dir.join("identity.key").exists();
-        let info = read_daemon_info(dir);
-        if !identity {
-            checks.push(check("daemon", "warn", "no identity yet; run `ovvc init`"));
-        } else {
-            match &endpoint {
-                Some(endpoint) => {
-                    let options = ConnectOptions {
-                        spawn_daemon: false,
-                        online: false,
-                        endpoint: Some(endpoint.clone()),
-                        config: globals.config.clone(),
-                        profile: globals.profile.clone(),
-                        timeout: std::time::Duration::from_secs(2),
-                        ..ConnectOptions::default()
-                    };
-                    let probe = RemoteClient::attach(dir, options)
-                        .map_err(|error| error.to_string())
-                        .and_then(|client| {
-                            let status =
-                                client.daemon_status().map_err(|error| error.to_string())?;
-                            let capabilities = client
-                                .daemon_capabilities()
-                                .map_err(|error| error.to_string())?;
-                            Ok((status, capabilities))
-                        });
-                    match probe {
-                        Ok((status, capabilities)) => {
-                            daemon_capabilities = capabilities;
-                            if !status.log_path.is_empty() {
-                                daemon_log = Some(PathBuf::from(&status.log_path));
-                            }
-                            checks.push(check(
-                                "daemon",
-                                "ok",
-                                format!(
-                                    "reachable: version {} on {} (protocol {IPC_PROTOCOL}, log: {})",
-                                    status.version,
-                                    status.socket,
-                                    status.log_path
-                                ),
-                            ));
-                        }
-                        Err(error) => {
-                            let state = match &info {
-                                Ok(Some(info)) => format!("stale record from pid {}", info.pid),
-                                Ok(None) => "no discovery record".to_string(),
-                                Err(error) => format!("unreadable discovery record: {error}"),
-                            };
-                            checks.push(check(
-                                "daemon",
-                                "warn",
-                                format!("not reachable at {endpoint} ({state}): {error}"),
-                            ));
-                        }
-                    }
-                }
-                None => checks.push(check("daemon", "warn", "no socket or pipe to probe")),
-            }
-        }
-    } else {
-        checks.push(check("daemon", "warn", "no data directory to inspect"));
-    }
-
-    if let Some(path) = &daemon_log {
-        match std::fs::metadata(path) {
-            Ok(metadata) => checks.push(check(
-                "log",
-                "ok",
-                format!("{} ({} bytes)", path.display(), metadata.len()),
-            )),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => checks.push(check(
-                "log",
-                "ok",
-                format!(
-                    "{} (created when the daemon next reports a condition)",
-                    path.display()
-                ),
-            )),
-            Err(error) => checks.push(check(
-                "log",
-                "warn",
-                format!("{} is unreadable: {error}", path.display()),
-            )),
-        }
-    }
-
-    match ovvc_theme::theme_path() {
-        None => checks.push(check(
-            "theme",
-            "warn",
-            "no theme file path; the built-in phosphor palette is used",
-        )),
-        Some(path) => match ovvc_theme::load_from(&path) {
-            Ok(Some(_)) => checks.push(check("theme", "ok", format!("loaded {}", path.display()))),
-            Ok(None) => checks.push(check(
-                "theme",
-                "ok",
-                format!(
-                    "{} is absent; the built-in phosphor palette is used",
-                    path.display()
-                ),
-            )),
-            Err(error) => checks.push(check("theme", "warn", format!("{error:#}"))),
-        },
-    }
-
-    let audio_engine = config
-        .map(|config| config.audio.engine.as_str())
-        .unwrap_or("unknown");
-    let audio_backend = config
-        .map(|config| config.audio.backend.as_str())
-        .unwrap_or("unknown");
-    let media_transport = config
-        .map(|config| config.media.transport.as_str())
-        .unwrap_or("unknown");
-    capability_checks(
-        &mut checks,
-        daemon_capabilities.as_ref(),
-        audio_engine,
-        audio_backend,
-        media_transport,
-    );
-
-    // The firewall cannot be inferred from a reachable daemon: the daemon may
-    // run on a different host, and a blocked inbound port is exactly the
-    // condition doctor exists to surface. Read the local host.
-    let firewall_port = config
-        .and_then(|config| {
-            ovvc_net::firewall::concrete_tcp_ports(&config.daemon.network.listen)
-                .first()
-                .copied()
-        })
-        .unwrap_or(ovvc_net::firewall::DEFAULT_PORT);
-    let firewall = ovvc_net::firewall::check(firewall_port);
-    let (level, mut detail) = match &firewall.verdict {
-        ovvc_net::firewall::Verdict::Allowed => ("ok", firewall.summary_line()),
-        ovvc_net::firewall::Verdict::Blocked | ovvc_net::firewall::Verdict::Unknown(_) => {
-            ("warn", firewall.summary_line())
-        }
-    };
-    // The check name already prints "firewall:"; drop the duplicate prefix so
-    // the human line reads `warn: firewall: ufw active, port 41000 blocked`.
-    if let Some(stripped) = detail.strip_prefix("firewall: ").map(str::to_string) {
-        detail = stripped;
-    }
-    if !firewall.commands.is_empty() {
-        detail.push_str(&format!("; to allow: {}", firewall.commands.join(" ; ")));
-    }
-    checks.push(check("firewall", level, detail));
-
-    let failed = checks.iter().filter(|check| check.level == "fail").count();
-    let warned = checks.iter().filter(|check| check.level == "warn").count();
-
-    if json {
-        let report = DoctorReport {
-            ok: failed == 0,
-            checks,
-            config_sources: sources,
-            capabilities: daemon_capabilities,
-            log_path: daemon_log.map(|path| path.display().to_string()),
-        };
-        outln!(
-            "{}",
-            serde_json::to_string_pretty(&report).context("rendering doctor output as JSON")?
-        );
-    } else {
-        let profile = config
-            .map(|config| config.profile.as_str())
-            .unwrap_or("<unavailable>");
-        outln!("profile: {profile}");
-        outln!("ovvc-cli version: {}", env!("CARGO_PKG_VERSION"));
-        for check in &checks {
-            outln!("{}: {}: {}", check.level, check.name, check.detail);
-        }
-        if failed == 0 {
-            outln!("summary: ok ({warned} warning(s))");
-        } else {
-            outln!("summary: {failed} failed, {warned} warning(s)");
-        }
-    }
-    if failed > 0 {
-        std::process::exit(1);
-    }
-    Ok(())
-}
-
-/// Report the daemon's compiled and selected capabilities.
-///
-/// Audio is never inferred from PATH or `/dev/snd`: a daemon that can answer
-/// reports what it compiled, and one that cannot is named as unreported. Video
-/// is always described as a descriptor only, because this tree has no live
-/// capture, track or screen-share path.
-fn capability_checks(
-    checks: &mut Vec<DoctorCheck>,
-    capabilities: Option<&DaemonCapabilities>,
-    engine: &str,
-    configured_backend: &str,
-    configured_transport: &str,
-) {
-    match capabilities {
-        Some(caps) => {
-            // A resolved null backend is the honest answer on a default build,
-            // but it also means a call has no microphone or speaker, so it
-            // must not read as a healthy audio setup. An `auto` report means
-            // the daemon will try PipeWire and silently fall back to null when
-            // the server or device cannot open, so it is a warning with the
-            // fallback named rather than an unconditional ok.
-            let (level, note) = match caps.audio_backend_selected.as_str() {
-                "null" => ("warn", "; no live device, calls are silent"),
-                "auto" => (
-                    "warn",
-                    "; auto opens pipewire when the device is reachable and silently falls \
-                     back to null otherwise",
-                ),
-                _ => ("ok", ""),
-            };
-            checks.push(check(
-                "audio",
-                level,
-                format!(
-                    "compiled backends {}; selected {} (configured {}); engine {}; codecs {}{}",
-                    join_list(&caps.audio_backends_compiled),
-                    caps.audio_backend_selected,
-                    configured_backend,
-                    engine,
-                    join_list(&caps.audio_codecs),
-                    note,
-                ),
-            ));
-            checks.push(check(
-                "media",
-                "ok",
-                format!(
-                    "compiled transports {}; selected {} (configured {})",
-                    join_list(&caps.media_transports_compiled),
-                    caps.media_transport_selected,
-                    configured_transport,
-                ),
-            ));
-            checks.push(check(
-                "features",
-                "ok",
-                if caps.features.is_empty() {
-                    "none".to_string()
-                } else {
-                    join_list(&caps.features)
-                },
-            ));
-            if caps.video_descriptor_only {
-                checks.push(check(
-                    "video",
-                    "warn",
-                    "descriptor only: no live capture, track or screen share in this build",
-                ));
-            } else {
-                checks.push(check("video", "ok", "live video reported by the daemon"));
-            }
-        }
-        None => {
-            checks.push(check(
-                "audio",
-                "warn",
-                format!(
-                    "daemon did not report compiled backends; configured engine {engine}, backend {configured_backend}"
-                ),
-            ));
-            checks.push(check(
-                "media",
-                "warn",
-                format!(
-                    "daemon did not report compiled transports; configured transport {configured_transport}"
-                ),
-            ));
-            checks.push(check(
-                "video",
-                "warn",
-                "descriptor only: no live capture, track or screen share in this build",
-            ));
-        }
-    }
-}
-
-fn join_list(values: &[String]) -> String {
-    if values.is_empty() {
-        "none".to_string()
-    } else {
-        values.join(", ")
-    }
-}
-
-fn check_data_dir(dir: &Path) -> std::result::Result<(), String> {
-    // Resolve a relative path against this process's working directory once,
-    // so the ancestor walk below sees the same path `create_dir_all` would use.
-    let absolute = if dir.is_absolute() {
-        dir.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(dir))
-            .unwrap_or_else(|_| dir.to_path_buf())
-    };
-    if absolute.exists() {
-        if !absolute.is_dir() {
-            return Err(format!("{} exists but is not a directory", dir.display()));
-        }
-        return probe_writable(&absolute)
-            .map_err(|error| format!("{} is not writable: {error}", dir.display()));
-    }
-    // The daemon creates the whole chain with `create_dir_all`, so a nested
-    // path is fine as long as its nearest existing ancestor is writable.
-    let ancestor = absolute
-        .ancestors()
-        .skip(1)
-        .find(|candidate| candidate.exists())
-        .ok_or_else(|| format!("{} has no existing ancestor", dir.display()))?;
-    if !ancestor.is_dir() {
-        return Err(format!(
-            "{} is not a directory, so {} cannot be created",
-            ancestor.display(),
-            dir.display()
-        ));
-    }
-    probe_writable(ancestor).map_err(|error| {
-        format!(
-            "cannot create {}: {} is not writable: {error}",
-            dir.display(),
-            ancestor.display()
-        )
-    })
-}
-
-/// Write and remove a uniquely named probe file, which is the only portable
-/// way to answer "can this process create a file here?" without trusting
-/// permission bits alone.
-fn probe_writable(dir: &Path) -> std::io::Result<()> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.subsec_nanos())
-        .unwrap_or(0);
-    let probe = dir.join(format!(".ovvc-doctor-{}-{nonce}", std::process::id()));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)?;
-    let _ = std::fs::remove_file(&probe);
-    Ok(())
 }
 
 fn print_guild(client: &RemoteClient, guild: &GuildMeta) -> Result<()> {

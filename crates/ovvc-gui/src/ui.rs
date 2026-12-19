@@ -1074,7 +1074,7 @@ fn draw_member_panel(
 
             // Advanced adds one connection block at the bottom of the rail. It
             // names only the plain connection state; cryptographic and
-            // transport detail stays in the log and `ovvc doctor`.
+            // transport detail stays in the log.
             if visible(DetailItem::Connection, state.detail_level) {
                 connection_block(ui, state, t);
             }
@@ -1190,7 +1190,7 @@ fn current_user_card(
 
 /// The one connection block on a chat or DM screen. It says whether the
 /// window is connected and how many peers are present; trust, key and
-/// transport detail stay in the log and `ovvc doctor`.
+/// transport detail stay in the log.
 fn connection_block(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
     ui.add_space(6.0);
     section_header(ui, "connection", t);
@@ -1767,7 +1767,7 @@ fn draw_voice_panel(
 
     if joined_here {
         // One plain line about audio. Transport, key and topology detail stay
-        // in the log and `ovvc doctor`; it is not repeated here at any level.
+        // in the log; it is not repeated here at any level.
         if let Some(audio) = &audio {
             let (status, healthy) = audio_status(audio);
             ui.label(RichText::new(status).size(m::TYPE_MICRO).color(if healthy {
@@ -2135,7 +2135,7 @@ fn voice_topology(topology: &ovvc_control::CallTopology) -> &'static str {
 
 /// The one sentence a call gets about its audio. It names only whether audio
 /// arrives. Key state, epoch, transport and dropped-frame counts stay in the
-/// daemon log and `ovvc doctor`.
+/// daemon log.
 pub(crate) fn audio_status(audio: &VoiceAudioStats) -> (String, bool) {
     if audio.e2ee_errors > 0 {
         (

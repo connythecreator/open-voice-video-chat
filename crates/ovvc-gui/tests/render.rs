@@ -941,7 +941,7 @@ fn visible_texts(harness: &egui_kittest::Harness<'_, AppState>) -> Vec<String> {
 }
 
 /// The vocabulary the window must never show, even at Expert. The detailed
-/// facts belong to the daemon log and `ovvc doctor`.
+/// facts belong to the daemon log.
 const CLUTTER_STRINGS: [&str; 12] = [
     "e2ee",
     "epoch",

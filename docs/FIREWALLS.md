@@ -98,7 +98,7 @@ The command prints the stable summary line (`firewall: ufw active, port 41000
 blocked` or `firewall: none detected`), each backend's state, and the allow
 commands. Exit status is `0` for `Allowed` and `Unknown`, `1` for `Blocked`.
 
-`ovvc doctor` carries the same line as its `firewall` check. The daemon logs one
+`ovvc firewall check` prints the stable line above. The daemon logs one
 warning when it starts a node on a concrete listen port and the verdict is
 `Blocked` or `Unknown`, including the command. It does not block startup: the
 warning is information for the person who just tried to connect.

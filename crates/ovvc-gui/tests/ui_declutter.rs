@@ -1,5 +1,5 @@
 //! The window must not leak cryptographic or transport internals, even at
-//! Expert. Detailed facts belong to the daemon log and `ovvc doctor`.
+//! Expert. Detailed facts belong to the daemon log.
 //!
 //! This scans the non-test string literals in `src/`, so protocol field names
 //! such as `key_epoch` are not mistaken for UI copy. Comments are ignored

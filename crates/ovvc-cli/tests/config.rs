@@ -1,4 +1,4 @@
-//! Exercises the layered-configuration and doctor commands as separate
+//! Exercises the layered-configuration commands as separate
 //! processes, so each invocation reads only the environment this test gives it.
 
 use std::path::PathBuf;
@@ -198,27 +198,6 @@ fn config_diff_lists_an_overridden_key() {
     assert!(output.status.success(), "{}", describe(&output));
     let text = stdout(&output);
     assert!(text.contains("audio.frame_ms = 40"), "{text}");
-}
-
-#[test]
-fn doctor_json_reports_checks_and_is_ok_without_a_daemon() {
-    let fixture = Fixture::new();
-    let output = fixture.run(&["doctor", "--json"]);
-    assert!(output.status.success(), "{}", describe(&output));
-
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("valid JSON doctor report");
-    assert_eq!(value["ok"], true, "{}", describe(&output));
-    let checks = value["checks"]
-        .as_array()
-        .unwrap_or_else(|| panic!("checks is not an array: {}", describe(&output)));
-    let names: Vec<&str> = checks
-        .iter()
-        .filter_map(|check| check["name"].as_str())
-        .collect();
-    assert!(names.contains(&"configuration"), "{names:?}");
-    assert!(names.contains(&"data-dir"), "{names:?}");
-    assert!(value["config_sources"].is_array(), "{}", describe(&output));
 }
 
 /// A valid TURN configuration, so `media.turn_credential` is actually in

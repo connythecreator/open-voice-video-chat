@@ -2244,7 +2244,7 @@ impl App {
                 self.screen = Screen::NetworkMap;
                 self.overlay = None;
             }
-            "diagnostics" | "doctor" => {
+            "diagnostics" => {
                 self.screen = Screen::Diagnostics;
                 self.overlay = None;
             }

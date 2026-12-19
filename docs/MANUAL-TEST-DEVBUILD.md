@@ -75,8 +75,7 @@ Create a guild in A, mint an invite, join from B. Then, as A:
 ovvc --data-dir /tmp/ovvc-dev/pair/a/data guild adopt-roster demo
 ```
 
-A stranger who knows the guild id must now be refused. The capability line in
-`doctor` should say `membership-auth: roster-v3` rather than `legacy`.
+A stranger who knows the guild id must now be refused.
 
 ### 4. Roles
 Settings → Roles (only visible when roles exist or you may manage them).

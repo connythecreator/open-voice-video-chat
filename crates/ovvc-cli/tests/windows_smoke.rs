@@ -1,6 +1,6 @@
 #![cfg(windows)]
-//! The Windows CLI path: `init` starts the daemon on a named pipe, `id`
-//! attaches over it, and `doctor` probes the pipe instead of assuming it.
+//! The Windows CLI path: `init` starts the daemon on a named pipe and `id`
+//! attaches over it.
 //!
 //! Run it under Wine with the daemon built first:
 //!
@@ -50,7 +50,7 @@ fn cli(root: &Path, data_dir: &Path, endpoint: &Endpoint, args: &[&str]) -> Comm
 }
 
 #[test]
-fn init_attach_and_doctor_work_over_a_named_pipe() {
+fn init_and_attach_work_over_a_named_pipe() {
     let root = tempfile::tempdir().expect("temp dir");
     for dir in [
         "config",
@@ -87,29 +87,6 @@ fn init_attach_and_doctor_work_over_a_named_pipe() {
     assert!(
         first.chars().all(|c| c.is_ascii_hexdigit()),
         "identity output: {identity}"
-    );
-
-    let doctor = cli(root.path(), &data_dir, &endpoint, &["doctor", "--json"])
-        .output()
-        .expect("run ovvc doctor");
-    assert!(
-        doctor.status.success(),
-        "ovvc doctor failed: {}",
-        String::from_utf8_lossy(&doctor.stderr)
-    );
-    let report: serde_json::Value =
-        serde_json::from_slice(&doctor.stdout).expect("doctor JSON output");
-    let check = report["checks"]
-        .as_array()
-        .expect("doctor checks")
-        .iter()
-        .find(|check| check["name"] == "socket")
-        .expect("a socket check");
-    assert_eq!(check["level"], "ok", "{check}");
-    let detail = check["detail"].as_str().unwrap_or_default();
-    assert!(
-        detail.contains("bound"),
-        "the named-pipe check must probe the pipe, not assume it: {detail}"
     );
 
     // Stop the daemon this test started.

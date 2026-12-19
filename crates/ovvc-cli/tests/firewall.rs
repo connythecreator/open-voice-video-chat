@@ -1,11 +1,9 @@
 //! `ovvc firewall check` must report the host firewall without root and use
-//! the documented exit codes, and `ovvc doctor` must carry a firewall line.
+//! the documented exit codes.
 
-use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::Value;
-use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc-cli");
 
@@ -98,64 +96,3 @@ fn firewall_check_human_prints_the_stable_line() {
     assert_eq!(output.status.code(), Some(expected), "{text}");
 }
 
-#[test]
-fn doctor_reports_a_firewall_line() {
-    let dir = TempDir::new().expect("temp dir");
-    let data_dir = dir.path().join("data");
-    let socket = dir.path().join("daemon.sock");
-    std::fs::create_dir_all(&data_dir).expect("data dir");
-    let config: PathBuf = dir.path().join("daemon.toml");
-    std::fs::write(
-        &config,
-        format!(
-            "data_dir = {:?}\nsocket = {:?}\n",
-            data_dir.display().to_string(),
-            socket.display().to_string()
-        ),
-    )
-    .expect("write config");
-
-    let run = |json: bool| {
-        let mut command = Command::new(BIN);
-        command
-            .arg("--config")
-            .arg(&config)
-            .arg("--data-dir")
-            .arg(&data_dir)
-            .arg("doctor");
-        if json {
-            command.arg("--json");
-        }
-        command
-            .env("OVVC_CONFIG_DIR", dir.path().join("config"))
-            .env("OVVC_SYSTEM_CONFIG", dir.path().join("system.toml"))
-            .env("HOME", dir.path().join("home"))
-            .output()
-            .expect("run ovvc doctor")
-    };
-
-    let json = run(true);
-    let report: Value = serde_json::from_slice(&json.stdout).unwrap_or_else(|error| {
-        panic!(
-            "doctor --json was not JSON: {error}\n{}\n{}",
-            String::from_utf8_lossy(&json.stdout),
-            String::from_utf8_lossy(&json.stderr)
-        )
-    });
-    let firewall = report["checks"]
-        .as_array()
-        .expect("check list")
-        .iter()
-        .find(|check| check["name"] == "firewall")
-        .unwrap_or_else(|| panic!("doctor has no firewall check: {report}"));
-    assert!(
-        firewall["detail"]
-            .as_str()
-            .is_some_and(|detail| !detail.is_empty()),
-        "{firewall}"
-    );
-
-    let human = run(false);
-    let text = String::from_utf8_lossy(&human.stdout);
-    assert!(text.contains("firewall:"), "{text}");
-}

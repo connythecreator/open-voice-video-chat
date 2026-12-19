@@ -86,7 +86,6 @@ cmd_solo() {
     echo "CLI:"
     echo "  $CLI --data-dir $data --socket $sock history demo general"
     echo "  $CLI --data-dir $data --socket $sock send demo general 'another one'"
-    echo "  $CLI --data-dir $data --socket $sock doctor"
     echo
     if [[ "$gui" == 1 ]]; then
         need "$GUI"

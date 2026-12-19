@@ -6516,7 +6516,7 @@ impl Daemon {
         }
     }
 
-    /// The membership model this daemon actually enforces, for `doctor`.
+    /// The membership model this daemon actually enforces, for a frontend or a bug report.
     ///
     /// `roster-v3` means every local commune has a roster marker (an adopted
     /// roster or a proof-backed join), so imported content and requests are

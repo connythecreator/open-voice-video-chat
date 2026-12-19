@@ -80,14 +80,14 @@ and an optional IRCv3 gateway.
   [docs/LOW-BANDWIDTH.md](docs/LOW-BANDWIDTH.md).
 * **Firewall awareness.** `ovvc firewall check` inspects ufw, firewalld,
   nftables and iptables read-only and prints the exact allow command, and
-  `ovvc doctor` and the daemon startup warning carry the same verdict. The
+  the daemon startup warning carries the same verdict. The
   program never opens a firewall itself and never asks for root. See
   [docs/FIREWALLS.md](docs/FIREWALLS.md).
 * **A plain UI.** The GUI does not show E2EE, key epoch, trust, peer ids,
   sockets, transport acronyms or RTT/loss/relay counters at any detail level. It
   shows plain connection state and plain audio warnings ("audio is flowing" or
   "audio is not reaching you", with a dropped-media warning); the full detail
-  stays in the daemon log and `ovvc doctor`.
+  stays in the daemon log.
 * **Avatars.** A member picks an image for their profile, and the daemon stores
   it as a content-addressed attachment that other members fetch and cache. The
   setup wizard and the profile editor both offer the picker.
@@ -323,7 +323,7 @@ A join waits up to 30 s for the inviter's first answer (a cold daemon start
 plus the first dial), then up to 180 s for a large history to finish before it
 gives up.
 
-`ovvc doctor` prints local health checks, `ovvc config show` prints the
+`ovvc config show` prints the
 resolved configuration, and `ovvc --help` lists the rest. Data lives in the
 platform data directory, or wherever `OVVC_DATA_DIR` or the configuration
 points.
