@@ -4258,7 +4258,7 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     let texts = visible_texts(&harness);
     // The tile grid is the single home for the participant captions; the old
     // duplicate "participants" strip is gone.
-    for expected in ["Conleth [spk] [you]", "Ada", "Grace", "[v] camera: on"] {
+    for expected in ["Conleth [you]", "Ada", "Grace", "[v] camera: on"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the camera grid is missing {expected:?}: {texts:?}"
@@ -4279,12 +4279,7 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     let mut harness = parity_harness(voice_grid_state(true));
     harness.run();
     let texts = visible_texts(&harness);
-    for expected in [
-        "[sharing] Ada",
-        "Conleth [spk] [you]",
-        "Ada",
-        "[v] camera: on",
-    ] {
+    for expected in ["[sharing] Ada", "Conleth [you]", "Ada", "[v] camera: on"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the share stage is missing {expected:?}: {texts:?}"

@@ -22,6 +22,10 @@ version may change a wire format and refuse an older peer at the boundary.
 
 ### Changed
 
+* **Speaking indicator.** The call stage marks the active speaker with a
+  vertical spectrum drawn from the base of the participant card instead of the
+  `[spk]` text marker and a solid green tile fill. The bars scale with the
+  call's level and are clipped to the card.
 * **Dependency and repository hygiene.** The public repository now runs the
   branch, review and security automation described in
   [`docs/BRANCHING.md`](docs/BRANCHING.md), with protected `main`, semantic
