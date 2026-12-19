@@ -4203,7 +4203,6 @@ fn the_invite_code_field_has_an_accessible_name() {
 }
 
 #[test]
-#[ignore = "pre-existing: the network map omits the local device label; tracked in docs/KNOWN-ISSUES.md"]
 fn the_network_map_matches_the_design() {
     let mut state = network_map_state();
     state.detail_level = DetailLevel::Expert;
