@@ -169,7 +169,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -1790,7 +1789,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5698,7 +5697,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.45.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -6879,7 +6878,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.13.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -8100,9 +8099,9 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "str0m"
-version = "0.25.0"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "357c7e453c033c8bb59e912312f9f9ff07c2a9ce7268bcb94f0c828a5b47e58f"
+checksum = "83d8ae460e1e5b327b60abc80ac8ef9c97f0ed8148d92df4c6e1294d9b8a58e0"
 dependencies = [
  "arrayvec",
  "base64ct",
@@ -8318,7 +8317,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
