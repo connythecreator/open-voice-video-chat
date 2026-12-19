@@ -54,6 +54,7 @@ mismatch fails the check. The gate runs it before tagging.
 | `COURIER_VERSION` | courier bundle version | `ovvc-media` | `ovvc-utils` |
 | `MEDIA_KEY_VERSION` | media key schedule version | `ovvc-crypto` | `ovvc-utils` |
 | `SIGNATURE_ENVELOPE_VERSION` | hybrid signature envelope | `ovvc-core` (re-exported by `ovvc-crypto`) | `ovvc-utils` |
+| `BUNDLE_FORMAT` | server bundle manifest and founder-signed head | `ovvc-server` | `ovvc-server` |
 | `ABI_VERSION` | plugin manifest ABI | `ovvc-plugin` | `ovvc` |
 | `SDK_VERSION` | client SDK crate version | `ovvc-sdk` | `ovvc-sdk` |
 
@@ -89,6 +90,7 @@ PROTOCOL=/ovvc/5 ovvc-utils
 KAD_PROTOCOL=/ovvc/kad/1 ovvc-utils
 IDENTIFY_PROTOCOL=/ovvc/identify/1 ovvc-utils
 ANNOUNCE_VERSION=1 ovvc-utils
+BUNDLE_FORMAT=2 ovvc-server
 IPC_PROTOCOL=11.11 ovvc-utils
 IPC_VERSION=38 ovvc-utils
 CONTROL_VERSION=11 ovvc-utils
