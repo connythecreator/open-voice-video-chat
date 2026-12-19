@@ -23,12 +23,21 @@ pub struct EncodedUnit {
 }
 
 /// How an encoder is running, for a UI or a probe to report.
+///
+/// The latency figures are enqueue to packet emit for the frame that produced
+/// the unit, so they cover the whole encoder wait, not just one stage.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EncoderStats {
+    /// Frames offered to the encoder.
     pub submitted: u64,
+    /// Access units the encoder produced.
     pub encoded: u64,
+    /// Frames discarded before encoding, because the input queue was full.
     pub dropped: u64,
+    /// The most recent unit's enqueue-to-emit time.
     pub last_latency_ms: u64,
+    /// The median of the last few units, steadier than `last_latency_ms`.
+    pub p50_latency_ms: u64,
     pub max_latency_ms: u64,
 }
 
@@ -54,9 +63,11 @@ pub trait VideoEncoder {
     }
 
     /// Encode one frame. `keyframe` is a request: an encoder that only keys on
-    /// its own schedule, such as a rawvideo FFmpeg worker, treats it as a hint.
-    /// The units that come back carry the keyframe flag the encoder actually
-    /// produced, so callers should trust the unit rather than the request.
+    /// its own schedule, such as a rawvideo FFmpeg worker, treats it as a hint
+    /// and holds its GOP to one second so the request is honoured by the
+    /// schedule within about that long. The units that come back carry the
+    /// keyframe flag the encoder actually produced, so callers should trust the
+    /// unit rather than the request.
     fn encode(&mut self, frame: &VideoFrame, keyframe: bool) -> Result<Vec<EncodedUnit>>;
 
     /// Release the units the encoder still holds. A live encoder may return
@@ -156,7 +167,10 @@ impl<S: VideoSource, E: VideoEncoder> VideoPipeline<S, E> {
     /// Key the next frame the source produces, regardless of the interval.
     ///
     /// Used when a peer joins and needs a decodable start point immediately,
-    /// instead of waiting up to a whole interval.
+    /// instead of waiting up to a whole interval. An encoder that only keys on
+    /// its own schedule (the FFmpeg subprocess, whose GOP is clamped to one
+    /// second) may not honour it on that exact frame; the unit's `keyframe`
+    /// flag says what was actually produced.
     pub fn force_keyframe(&mut self) {
         self.force_next = true;
     }

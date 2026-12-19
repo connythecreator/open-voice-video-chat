@@ -1,0 +1,24 @@
+{
+  "name": "dm",
+  "requires": "peer",
+  "steps": [
+    {"action": "home"},
+    {"action": "click", "label": "[dms]", "skip_if": "no_peer"},
+    {"action": "wait", "seconds": 0.8},
+    {"action": "assert_visible", "label": "bob"},
+    {"action": "screenshot", "name": "dm-list"},
+    {"action": "click", "label": "bob"},
+    {"action": "wait", "seconds": 0.8},
+    {"action": "assert_visible", "label": "direct line from bob"},
+    {"action": "assert_visible", "label": "direct line from e2e-user"},
+    {"action": "assert_no_overflow", "region": "window", "allow_vertical_scroll": true},
+    {"action": "screenshot", "name": "dm-page"},
+    {"action": "click", "label": "[o] window"},
+    {"action": "wait", "seconds": 1.4},
+    {"action": "use_window", "title": "ovvc // dms"},
+    {"action": "assert_x_window", "title": "ovvc // dms", "min_width": 300, "min_height": 200},
+    {"action": "screenshot", "name": "dm-window"},
+    {"action": "use_main"},
+    {"action": "assert_visible", "label": "E2E Commune"}
+  ]
+}

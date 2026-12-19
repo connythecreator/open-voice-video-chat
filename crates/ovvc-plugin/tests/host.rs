@@ -4,6 +4,12 @@
 //! production. When it is unavailable the test prints a skip line and returns
 //! rather than failing. Every test that can spawn a process runs inside
 //! [`with_hard_timeout`] so a wedged child cannot hang the suite.
+//!
+//! Every test here drives a `/bin/sh` plugin under `bwrap`, so the file is
+//! Unix-only. The Windows gate still compiles the library and every portable
+//! integration test; it simply has no shell-script host tests to run.
+
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

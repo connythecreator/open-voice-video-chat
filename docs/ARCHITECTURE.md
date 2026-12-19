@@ -46,10 +46,11 @@ line becomes an ordinary event signed by the daemon's author.
 
 ```
 +---------+   +---------+   +---------+
-|  ovvc   |   | ovvc-tui|   | ovvc-gui|
+| ovvc cli|   | ovvc-tui|   | ovvc-gui|
 +----+----+   +----+----+   +----+----+
      |             |             |
      +-------------+-------------+
+   (all three are entry points of the one `ovvc` binary)
                    |  Unix socket, length-prefixed postcard
              +-----+------+
              | ovvc-daemon|
@@ -89,8 +90,9 @@ in the table below (`ovvc-core` through `ovvc-net`) live in the sibling
 | `ovvc-config` | Layered TOML configuration, profiles and validation |
 | `ovvc-theme` | Shared `theme.toml` palette for the frontends |
 | `ovvc-plugin` | Signed plugin manifests, the policy floor, the bubblewrap sandbox and the host runtime; the daemon loads configured plugins and exposes a slash-command and notification hook |
+| `ovvc` | Multi-call front door: one binary that runs the window, terminal client, daemon, CLI or IRC gateway by `argv[0]` or first word |
 | `ovvc-daemon` | The per-user process that owns state, networking, audio and the control session |
-| `ovvc-cli` | Headless CLI binary |
+| `ovvc-cli` | Headless CLI binary (also reached as `ovvc <command>`) |
 | `ovvc-tui` | Terminal frontend |
 | `ovvc-gui` | egui desktop frontend |
 | `ovvc-irc` | Optional IRCv3 gateway frontend over `ovvc-remote` |
@@ -371,7 +373,8 @@ The IRC gateway terminates TLS (`b9baa0f`) and refuses a non-loopback bind
 without a certificate, a key and a token file; only the validation path is
 exercised, not a real non-loopback bind. `+typing` is a NOTICE because
 `ovvc-remote` has no `set_typing`. Static musl is proven manually for
-the four headless binaries (`fd1d2db`); the GUI is a dynamic musl companion
+the headless multi-call binary and the relay (`fd1d2db`); the GUI is a dynamic
+musl companion
 because eframe `dlopen`s X11, Wayland and Vulkan, and there is no CI musl job.
 Packaging files exist, but no packaged or signed release has been built or
 published. A physical three-machine star, a distro first-run matrix and

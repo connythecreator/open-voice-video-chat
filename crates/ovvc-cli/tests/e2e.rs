@@ -32,7 +32,7 @@ use ovvc_client::{Client, direct_guild_id};
 use ovvc_ipc::{daemon_log_path, default_socket_path};
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc");
+const BIN: &str = env!("CARGO_BIN_EXE_ovvc-cli");
 
 const IP_A: &str = "127.0.0.2";
 const IP_B: &str = "127.0.0.3";
@@ -180,19 +180,17 @@ impl CliOutput {
 static DAEMON_BINARY: OnceLock<PathBuf> = OnceLock::new();
 
 /// The daemon binary next to the CLI binary. `cargo test -p ovvc-cli` does not
-/// build sibling packages, so build it once if the workspace build has not
-/// already produced it.
+/// build sibling packages, so build it once even when a sibling exists: a
+/// daemon left by an earlier build can be stale, and a stale daemon refuses a
+/// handshake for a capability the freshly built client now advertises.
 fn daemon_binary() -> PathBuf {
     DAEMON_BINARY
         .get_or_init(|| {
             if let Some(path) = std::env::var_os("OVVC_DAEMON") {
                 return PathBuf::from(path);
             }
-            let cli = PathBuf::from(env!("CARGO_BIN_EXE_ovvc"));
+            let cli = PathBuf::from(env!("CARGO_BIN_EXE_ovvc-cli"));
             let sibling = cli.with_file_name("ovvc-daemon");
-            if sibling.is_file() {
-                return sibling;
-            }
             let status = Command::new(env!("CARGO"))
                 .args(["build", "-p", "ovvc-daemon"])
                 .status()

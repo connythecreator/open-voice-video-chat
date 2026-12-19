@@ -19,10 +19,15 @@ path = "src/main.rs"
 # default through `daemon.tray`, and the `--tray` flag only forces it on. The
 # features decide whether the binaries are linked at all. Build with
 # `--no-default-features` for a lean daemon that never touches DBus.
-default = ["notify", "tray"]
-# The live audio device backend. Build with `--features pipewire` after
-# `source scripts/audio-dev-env.sh`. Without it the daemon uses the silent
-# null backend and a voice call has no live microphone or speaker.
+default = ["notify", "tray", "native-media"]
+# The platform's native capture backend. On Linux this builds V4L2; on Windows
+# the camera backend is selected by cfg. PipeWire audio stays opt-in so a
+# default Linux build needs no PipeWire development headers.
+native-media = ["v4l2"]
+# The live PipeWire audio device backend, opt-in on Linux. Build with
+# `--features pipewire` after `source scripts/audio-dev-env.sh` when the headers
+# are not installed. The default Linux daemon already carries the ALSA backend,
+# which is loaded from `libasound` at run time and needs no build-time headers.
 pipewire = ["ovvc-audio/pipewire"]
 # Desktop notifications through the freedesktop notification service.
 notify = ["dep:notify-rust"]
@@ -64,6 +69,7 @@ tokio = { workspace = true }
 # build; the tray moves into the GUI process there in the next slice.
 [target.'cfg(unix)'.dependencies]
 ksni = { workspace = true, optional = true }
+libc.workspace = true
 
 [dev-dependencies]
 egui.workspace = true

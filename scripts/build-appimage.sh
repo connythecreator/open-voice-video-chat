@@ -5,8 +5,9 @@
 #   scripts/build-appimage.sh
 #   OVVC_BIN_DIR=/path/to/release scripts/build-appimage.sh
 #
-# Produces dist/ovvc-<version>-x86_64.AppImage. The AppImage bundles the five
-# binaries, the brand icons and the desktop entry. It does not bundle the
+# Produces dist/ovvc-<version>-x86_64.AppImage. The AppImage bundles the one
+# multi-call binary, its four entry-point symlinks, the brand icons and the
+# desktop entry. It does not bundle the
 # desktop's graphics stack: the GUI still needs the host's Wayland/X11, Vulkan
 # or GL and xkbcommon, and the tray needs DBus. A modern desktop has those.
 #
@@ -28,9 +29,7 @@ TOOL="${OVVC_APPIMAGETOOL:-${XDG_CACHE_HOME:-$HOME/.cache}/ovvc-tools/appimageto
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 [[ -n "$VERSION" ]] || { echo "cannot read the workspace version" >&2; exit 1; }
 
-for b in ovvc ovvc-daemon ovvc-gui ovvc-tui ovvc-irc; do
-    [[ -x "$BIN_DIR/$b" ]] || { echo "missing $BIN_DIR/$b (build release first)" >&2; exit 1; }
-done
+[[ -x "$BIN_DIR/ovvc" ]] || { echo "missing $BIN_DIR/ovvc (build release first)" >&2; exit 1; }
 
 if ! command -v mksquashfs >/dev/null; then
     echo "mksquashfs is required (squashfs-tools)" >&2
@@ -49,9 +48,12 @@ APPDIR="$OUT_DIR/appimage/OVVC.AppDir"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
 
-for b in ovvc ovvc-daemon ovvc-gui ovvc-tui ovvc-irc; do
-    install -Dm755 "$BIN_DIR/$b" "$APPDIR/usr/bin/$b"
-    [ -x "$APPDIR/usr/bin/$b" ] && command -v strip >/dev/null && strip --strip-unneeded "$APPDIR/usr/bin/$b" 2>/dev/null || true
+install -Dm755 "$BIN_DIR/ovvc" "$APPDIR/usr/bin/ovvc"
+command -v strip >/dev/null && strip --strip-unneeded "$APPDIR/usr/bin/ovvc" 2>/dev/null || true
+# Busybox-style names: the binary reads argv[0], so the old entry points keep
+# working for the desktop file, scripts and anything that execs them by name.
+for b in ovvc-daemon ovvc-gui ovvc-tui ovvc-irc; do
+    ln -sf ovvc "$APPDIR/usr/bin/$b"
 done
 
 for size in 16 24 32 48 64 128 256 512; do
@@ -69,10 +71,10 @@ cat >"$APPDIR/AppRun" <<'APPRUN'
 HERE="$(dirname "$(readlink -f "$0")")"
 case "${1:-}" in
     cli)    shift; exec "$HERE/usr/bin/ovvc" "$@" ;;
-    daemon) shift; exec "$HERE/usr/bin/ovvc-daemon" "$@" ;;
-    tui)    shift; exec "$HERE/usr/bin/ovvc-tui" "$@" ;;
-    irc)    shift; exec "$HERE/usr/bin/ovvc-irc" "$@" ;;
-    *)      exec "$HERE/usr/bin/ovvc-gui" "$@" ;;
+    daemon) shift; exec "$HERE/usr/bin/ovvc" daemon "$@" ;;
+    tui)    shift; exec "$HERE/usr/bin/ovvc" tui "$@" ;;
+    irc)    shift; exec "$HERE/usr/bin/ovvc" irc "$@" ;;
+    *)      exec "$HERE/usr/bin/ovvc" "$@" ;;
 esac
 APPRUN
 chmod +x "$APPDIR/AppRun"

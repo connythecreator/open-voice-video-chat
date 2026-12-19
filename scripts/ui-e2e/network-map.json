@@ -1,0 +1,17 @@
+{
+  "name": "network-map",
+  "steps": [
+    {"action": "home"},
+    {"action": "open_settings"},
+    {"action": "click_tab", "label": "network"},
+    {"action": "wait", "seconds": 0.5},
+    {"action": "click", "label": "network map"},
+    {"action": "wait", "seconds": 0.8},
+    {"action": "assert_visible", "label": "network map: swarms and peers"},
+    {"action": "screenshot", "name": "network-map"},
+    {"action": "assert_no_overflow", "region": "window", "allow_vertical_scroll": true},
+    {"action": "key", "keys": "Escape"},
+    {"action": "wait", "seconds": 0.5},
+    {"action": "assert_visible", "label": "settings"}
+  ]
+}

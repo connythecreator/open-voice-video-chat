@@ -46,6 +46,46 @@ engineering, not new product surface:
 
 ## Next
 
+### Interface and input
+
+* A Vim-like keybind and macro system, not a flat list of single chords. The
+  editor uses a key-sequence language: a leader key, counted repeats
+  (`3j`), named actions, and multi-step macros bound to a sequence
+  (`g i` opens invite, `] m` jumps to the next mention). Sequences are matched
+  only outside text fields, so typing a message never runs a binding.
+* Bindings are scoped: global, per-commune, per-call, and per-DM. Conflicts are
+  detected and shown before saving; a call binding cannot silently steal the
+  push-to-talk key. A which-key-style hint shows the next valid keys after a
+  prefix.
+* Macros expand to the same typed `Action`s the menus emit, so a macro cannot
+  bypass a permission, confirmation or daemon check. Import, export and reset
+  are explicit, and the whole editor is keyboard-only and screen-reader
+  labelled.
+* The keybind editor lives in personal settings; commune-scoped bindings are
+  shown there as inherited/read-only unless the member can manage that commune.
+
+### Network reachability settings (personal, not commune)
+
+* These are **per-user/per-device** settings under personal settings, never
+  commune administration. Tickable UPnP, NAT-PMP, STUN servers and the relay,
+  with the measured NAT type and external address shown next to them.
+  UPnP/NAT-PMP ask the router for a mapping; turning them on is explicit,
+  never silent, and the UI says when the router refused or the mapping could
+  not be verified.
+* The settings apply to this device's connects and reconnects; a live call is
+  not silently interrupted. The commune's own policy cannot override them.
+* No discovery server, no central account and no telemetry: STUN is only
+  contacted when the user enables it, and relay settings are shown as the
+  user's own address.
+
+### Messaging
+
+* An inline video player widget for signed embeds: play an attachment-backed or
+  peer-fetched MP4 or WebM clip in the transcript with a small transport bar, no
+  autoplay by default, and a local setting to collapse or block embeds. Text
+  embeds stay signed structured data, so opening a message never fetches a
+  remote link, starts a third-party player or leaks the reader's address.
+
 ### Media
 
 * Codec 2, so a link too weak for narrowband Opus can use the 2 kbps

@@ -25,15 +25,17 @@ use egui::{Context, RawInput, Rect, pos2, vec2};
 use egui_kittest::kittest::Queryable;
 use ovvc_control::{CallTopology, PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
-    Attachment, AttachmentId, ChannelId, ChannelKind, ChannelMeta, DirectConversation, EventBody,
-    EventId, EventKind, GuildId, GuildMeta, Identity, MemberInfo, MemberProfile, SignedEvent,
+    Attachment, AttachmentId, ChannelId, ChannelKind, ChannelMeta, Diagnostic, DirectConversation,
+    EventBody, EventId, EventKind, GuildId, GuildMeta, Identity, MemberInfo, MemberProfile,
+    SignedEvent,
 };
 use ovvc_gui::state::{
-    Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsTab, WizardStep,
+    Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsScope, SettingsTab,
+    WizardStep,
 };
 use ovvc_ipc::{
     CAP_ROLE_WRITE, ConnectionStateDto, DaemonEvent, IpcError, PeerSnapshot, Reply, SearchHit,
-    VideoSourceKind, VoiceAudioStats,
+    VideoOptions, VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_media::{CallId, ProfileSet, VoiceMember, VoiceProfile};
 
@@ -581,12 +583,18 @@ fn dialogs_render() {
         Dialog::ChannelSettings,
         Dialog::Join,
         Dialog::Invite,
+        Dialog::Errors,
     ] {
         for size in SIZES {
             let mut state = populated_state();
             state.dialog = dialog;
             if dialog == Dialog::ChannelSettings {
                 state.begin_channel_settings(GENERAL);
+            }
+            if dialog == Dialog::Errors {
+                state.push_diagnostic(
+                    &Diagnostic::operational("peer 3f2a connection failed").with_context("network"),
+                );
             }
             render(&ctx, &mut state, size);
         }
@@ -599,7 +607,11 @@ fn every_settings_tab_renders() {
     for tab in SettingsTab::ALL {
         for level in DetailLevel::ALL {
             let mut state = populated_state();
-            state.screen = ScreenView::Settings;
+            state.screen = if tab.scope() == SettingsScope::Commune {
+                ScreenView::CommuneSettings
+            } else {
+                ScreenView::Settings
+            };
             state.settings_tab = tab;
             state.detail_level = level;
             render(&ctx, &mut state, [1180.0, 760.0]);
@@ -618,28 +630,28 @@ fn roles_tab_is_hidden_without_roles_or_a_manage_right() {
     let ctx = context();
     let mut plain = populated_state();
     plain.identity = Some(third().author_id());
-    plain.screen = ScreenView::Settings;
+    plain.screen = ScreenView::CommuneSettings;
     assert!(!SettingsTab::tabs(&plain).contains(&SettingsTab::Roles));
     render(&ctx, &mut plain, [1180.0, 760.0]);
     render(&ctx, &mut plain, [760.0, 480.0]);
     let mut harness = harness_with(plain, [1180.0, 760.0]);
     harness.run();
     assert!(
-        harness.query_by_label("[R] roles").is_none(),
+        harness.query_by_label("roles").is_none(),
         "the roles tab must be absent for a guild with no roles"
     );
 
     // The founder can always bootstrap the first role, so the tab exists even
     // with no role events: it is the create form, not a dead page.
     let mut founder = populated_state();
-    founder.screen = ScreenView::Settings;
+    founder.screen = ScreenView::CommuneSettings;
     assert!(SettingsTab::tabs(&founder).contains(&SettingsTab::Roles));
     render(&ctx, &mut founder, [1180.0, 760.0]);
     render(&ctx, &mut founder, [760.0, 480.0]);
     let mut harness = harness_with(founder, [1180.0, 760.0]);
     harness.run();
     assert!(
-        harness.query_by_label("[R] roles").is_some(),
+        harness.query_by_label("roles").is_some(),
         "the founder must be able to create the first role"
     );
 }
@@ -665,7 +677,7 @@ fn roles_tab_is_read_only_without_the_write_capability() {
         "the tab must say it is read-only: {texts:?}"
     );
     let create = harness
-        .query_by_label("[+] create role")
+        .query_by_label("create role")
         .expect("the create control stays visible");
     assert!(
         create.accesskit_node().is_disabled(),
@@ -682,7 +694,7 @@ fn roles_tab_is_read_only_without_the_write_capability() {
         toggle
             .accesskit_node()
             .description()
-            .is_some_and(|text| text.contains("role-write")),
+            .is_some_and(|text| text.contains("cannot save roles")),
         "the disabled row must name the missing capability"
     );
 }
@@ -761,7 +773,7 @@ fn lower_rank_actor_sees_reorder_and_delete_disabled() {
     state.roles.selected_role = Some(ovvc_core::RoleId([3; 16]));
     let mut harness = harness_with(state, [1180.0, 1600.0]);
     harness.run();
-    for label in ["[^] up", "[v] down", "[x] delete", "[ok] save name"] {
+    for label in ["up", "down", "delete", "save name"] {
         let node = harness
             .query_by_label(label)
             .unwrap_or_else(|| panic!("missing {label}"));
@@ -893,6 +905,19 @@ fn harness_collecting(
     (harness, actions)
 }
 
+/// Send one Escape press and step the harness once, the same key path a person
+/// uses to close a dialog.
+fn press_escape(harness: &mut egui_kittest::Harness<'_, AppState>) {
+    harness.input_mut().events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        pressed: true,
+        modifiers: egui::Modifiers::default(),
+        repeat: false,
+        physical_key: None,
+    });
+    harness.step();
+}
+
 /// Every AccessKit label and value in the frame, the same text an assistive
 /// technology reads and the fuzz harness asserts on.
 fn visible_texts(harness: &egui_kittest::Harness<'_, AppState>) -> Vec<String> {
@@ -1016,7 +1041,7 @@ fn motion_preferences_emit_persisted_actions() {
 
     let mut state = populated_state();
     state.screen = ScreenView::Settings;
-    state.settings_tab = SettingsTab::Preferences;
+    state.settings_tab = SettingsTab::Accessibility;
     let (mut harness, actions) = harness_collecting(state, [1180.0, 1400.0]);
     harness.run();
 
@@ -1024,8 +1049,10 @@ fn motion_preferences_emit_persisted_actions() {
         .query_by_label("toggle reduced motion")
         .expect("reduced motion off")
         .click();
-    harness.run();
-    harness.run();
+    // The reduced-motion preview animates only while it is off; use step so
+    // the preview's repaint request does not look like an unsettled frame.
+    harness.step();
+    harness.step();
     assert!(
         actions
             .borrow()
@@ -1033,13 +1060,17 @@ fn motion_preferences_emit_persisted_actions() {
             .any(|action| matches!(action, Action::SetReducedMotion(true)))
     );
 
-    actions.borrow_mut().clear();
+    let mut state = populated_state();
+    state.screen = ScreenView::Settings;
+    state.settings_tab = SettingsTab::Preferences;
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 1400.0]);
+    harness.run();
     harness
-        .query_by_label("[ ridiculous ]")
+        .query_by_label("animations: ridiculous")
         .expect("ridiculous animation level")
         .click();
-    harness.run();
-    harness.run();
+    harness.step();
+    harness.step();
     assert!(actions.borrow().iter().any(|action| matches!(
         action,
         Action::SetMotionLevel(level) if level.label() == "ridiculous"
@@ -1054,7 +1085,10 @@ fn the_current_user_card_owns_identity_and_the_members_toggle() {
     harness.run();
 
     // The card is at the top of the member rail, and `[M]` collapses it.
-    assert!(harness.query_by_label("[T]").is_some(), "no theme control");
+    assert!(
+        harness.query_by_label("settings").is_some(),
+        "no settings control"
+    );
     assert!(harness.query_by_label("[M]").is_some(), "no members toggle");
     harness.query_by_label("[M]").expect("[M]").click();
     harness.run();
@@ -1066,8 +1100,12 @@ fn the_current_user_card_owns_identity_and_the_members_toggle() {
     harness.run();
     assert!(harness.state().show_members);
 
-    // `[T]` replaces the old `[config]` and opens Preferences > theme.
-    harness.query_by_label("[T]").expect("[T]").click();
+    // The painted settings icon replaces the old `[T]` text and opens the
+    // personal settings window on Preferences > theme.
+    harness
+        .query_by_label("settings")
+        .expect("settings icon")
+        .click();
     harness.run();
     assert_eq!(harness.state().screen, ScreenView::Settings);
     assert_eq!(harness.state().settings_tab, SettingsTab::Preferences);
@@ -1144,8 +1182,11 @@ fn the_network_map_and_diagnostics_render_at_every_size() {
 
         let mut diagnostics = populated_state();
         diagnostics.screen = ScreenView::Diagnostics;
-        diagnostics.error = Some("attachment fetch failed".to_string());
-        diagnostics.error_log = Some("/tmp/ovvc/daemon.log".to_string());
+        diagnostics.apply_event(DaemonEvent::Diagnostic(
+            Diagnostic::operational("attachment fetch failed")
+                .with_context("storage")
+                .with_log_path("/tmp/ovvc/daemon.log"),
+        ));
         render(&ctx, &mut diagnostics, size);
 
         let mut confirming = populated_state();
@@ -1283,7 +1324,7 @@ fn network_settings_expose_the_listen_port_public_address_and_relay() {
     state.screen = ScreenView::Settings;
     state.settings_tab = SettingsTab::Network;
     state.detail_level = DetailLevel::Advanced;
-    let mut harness = harness_with(state, [1180.0, 760.0]);
+    let mut harness = harness_with(state, [1180.0, 1600.0]);
     harness.run();
 
     for label in [
@@ -1306,6 +1347,26 @@ fn network_settings_expose_the_listen_port_public_address_and_relay() {
         texts.iter().any(|text| text.contains("UPnP")),
         "the router limitation should be explained: {texts:?}"
     );
+    assert!(
+        harness.query_by_label("UPnP").is_some(),
+        "UPnP must be a tickable control"
+    );
+    assert!(
+        harness.query_by_label("NAT-PMP").is_some(),
+        "NAT-PMP must be a tickable control"
+    );
+    harness
+        .query_by_label("UPnP")
+        .expect("UPnP checkbox")
+        .click();
+    harness.run();
+    assert!(harness.state().network_upnp);
+    harness
+        .query_by_label("NAT-PMP")
+        .expect("NAT-PMP checkbox")
+        .click();
+    harness.run();
+    assert!(harness.state().network_natpmp);
     #[cfg(not(feature = "unbacked-ui"))]
     {
         for hidden in ["relay only", "hide my IP", "sandbox"] {
@@ -1705,6 +1766,33 @@ fn profile_dialogs_render_for_another_member_and_self_editing() {
 }
 
 #[test]
+fn settings_edit_profile_opens_the_editor() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut state = populated_state();
+    state.screen = ScreenView::Settings;
+    state.settings_tab = SettingsTab::User;
+    state.identity = Some(me().author_id());
+    state.selected_guild = Some(GUILD);
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("Edit your bio and links")
+        .expect("the bio row needs an edit control")
+        .click();
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::EditProfile { guild_id, author }
+                if *guild_id == GUILD && *author == me().author_id()
+        )),
+        "the edit control did not ask for the profile editor: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
 fn the_direct_message_state_and_window_render() {
     let ctx = context();
     let dm = GuildMeta {
@@ -2085,15 +2173,15 @@ fn the_invite_dialog_is_centred_and_has_a_close_control() {
 }
 
 #[test]
-fn setup_collects_pronouns_and_a_bio() {
+fn setup_collects_a_bio_without_a_pronouns_option() {
     use egui_kittest::kittest::Queryable;
 
     for size in [[1180.0, 760.0], [760.0, 480.0]] {
         let mut identity = harness_with(wizard_state(WizardStep::Identity), size);
         identity.run();
         assert!(
-            identity.query_all_by_label("pronouns").next().is_some(),
-            "step 01 is missing the pronouns row at {size:?}"
+            identity.query_all_by_label("pronouns").next().is_none(),
+            "step 01 still offers pronouns at {size:?}"
         );
 
         let mut profile = harness_with(wizard_state(WizardStep::Profile), size);
@@ -2497,13 +2585,10 @@ fn parity_states() -> Vec<(&'static str, AppState)> {
             "settings-user",
             settings_state(SettingsTab::User, DetailLevel::Simple),
         ),
-        (
-            "settings-voice-video",
-            settings_state(SettingsTab::VoiceVideo, DetailLevel::Simple),
-        ),
+        ("settings-voice-video", voice_settings_state()),
         (
             "settings-network",
-            settings_state(SettingsTab::Network, DetailLevel::Simple),
+            settings_state(SettingsTab::Overview, DetailLevel::Simple),
         ),
         (
             "settings-preferences",
@@ -2527,7 +2612,23 @@ fn parity_states() -> Vec<(&'static str, AppState)> {
         ),
         ("invite", invite_state()),
         ("search", search_state()),
+        ("errors", errors_state()),
     ]
+}
+
+/// The errors dialog with a mixed list. The messages carry a peer id and a
+/// path so the screenshot proves those never reach the dialog text.
+fn errors_state() -> AppState {
+    let mut state = populated_state();
+    state.apply_event(DaemonEvent::Diagnostic(
+        Diagnostic::operational("peer 3f2a connection failed at /tmp/ovvc/daemon.log")
+            .with_context("network")
+            .with_log_path("/tmp/ovvc/daemon.log"),
+    ));
+    state.push_diagnostic(&Diagnostic::user("a role name cannot be empty").with_context("roles"));
+    state.dialog = Dialog::Errors;
+    state.error_selected = Some("OVVC-E-0101".to_string());
+    state
 }
 
 fn expert_state() -> AppState {
@@ -2538,7 +2639,11 @@ fn expert_state() -> AppState {
 
 fn settings_state(tab: SettingsTab, level: DetailLevel) -> AppState {
     let mut state = populated_state();
-    state.screen = ScreenView::Settings;
+    state.screen = if tab.scope() == SettingsScope::Commune {
+        ScreenView::CommuneSettings
+    } else {
+        ScreenView::Settings
+    };
     state.settings_tab = tab;
     state.detail_level = level;
     state
@@ -2638,7 +2743,7 @@ fn roles_state() -> AppState {
         local: false,
     });
     state.identity = Some(other().author_id());
-    state.screen = ScreenView::Settings;
+    state.screen = ScreenView::CommuneSettings;
     state.settings_tab = SettingsTab::Roles;
     state.roles.override_channel = Some(GENERAL);
     state.roles.selected_role = Some(member_role);
@@ -2796,6 +2901,38 @@ fn voice_grid_state(share: bool) -> AppState {
     state
 }
 
+fn voice_settings_state() -> AppState {
+    let mut state = settings_state(SettingsTab::VoiceVideo, DetailLevel::Simple);
+    state.video_options = Some(VideoOptions::default());
+    state.voice.audio = Some(VoiceAudioStats {
+        backend: "null".to_string(),
+        captured: 0,
+        packets: 0,
+        played: 0,
+        concealed: 0,
+        lost: 0,
+        decode_errors: 0,
+        peers: 0,
+        xruns: 0,
+        latency_ms: 0,
+        peak: 14000,
+        rms: 2600.0,
+        transport: "webrtc".to_string(),
+        rtt_ms: 0,
+        packets_lost: 0,
+        relayed: false,
+        e2ee: true,
+        epoch: 1,
+        e2ee_errors: 0,
+        profile: VoiceProfile::Standard,
+        allowed_profiles: ProfileSet::STANDARD,
+        downlink_profile: None,
+        media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
+        key_confirmed: true,
+    });
+    state
+}
+
 fn network_map_state() -> AppState {
     let mut state = populated_state();
     state.screen = ScreenView::NetworkMap;
@@ -2805,8 +2942,11 @@ fn network_map_state() -> AppState {
 fn diagnostics_state() -> AppState {
     let mut state = populated_state();
     state.screen = ScreenView::Diagnostics;
-    state.error = Some("attachment fetch failed".to_string());
-    state.error_log = Some("/tmp/ovvc/daemon.log".to_string());
+    state.apply_event(DaemonEvent::Diagnostic(
+        Diagnostic::operational("attachment fetch failed")
+            .with_context("storage")
+            .with_log_path("/tmp/ovvc/daemon.log"),
+    ));
     state
 }
 
@@ -2999,19 +3139,91 @@ fn setup_shows_the_plugin_step_with_the_feature() {
 fn the_settings_tabs_match_the_design() {
     let user = parity_visible_texts(settings_state(SettingsTab::User, DetailLevel::Simple));
     for expected in [
-        "[U] user",
-        "[V] v2",
-        "[N] network",
-        "[P] preferences",
-        "identity and profile; the level rail decides which rows are visible",
+        "profile",
+        "identity and profile: who you are in this commune",
     ] {
         assert!(
             user.iter().any(|text| text.contains(expected)),
-            "the user tab is missing {expected:?}: {user:?}"
+            "the profile tab is missing {expected:?}: {user:?}"
         );
     }
 
-    let voice = parity_visible_texts(settings_state(SettingsTab::VoiceVideo, DetailLevel::Simple));
+    // Personal and commune settings are separate windows with separate
+    // section lists. The personal nav must not offer a commune section, and
+    // the commune nav must not offer a personal one.
+    let bar = settings_state(SettingsTab::User, DetailLevel::Simple);
+    let texts = parity_visible_texts(bar);
+    let position = |needle: &str| {
+        texts
+            .iter()
+            .position(|text| text == needle)
+            .unwrap_or_else(|| panic!("the settings nav is missing {needle:?}: {texts:?}"))
+    };
+    let you = position("you");
+    let profile = position("profile");
+    let privacy = position("privacy");
+    let notifications = position("notifications");
+    let appearance = position("appearance");
+    let accessibility = position("accessibility");
+    let voice = position("voice");
+    let keybinds = position("keybinds");
+    let advanced = position("advanced");
+    // `language` is a planned-only section, so a release build does not list
+    // it. Keep the order check for the tabs this build actually shows.
+    #[cfg(feature = "unbacked-ui")]
+    let language = position("language");
+    assert!(
+        you < profile
+            && profile < privacy
+            && privacy < notifications
+            && notifications < appearance
+            && appearance < accessibility
+            && accessibility < voice
+            && voice < keybinds
+            && {
+                #[cfg(feature = "unbacked-ui")]
+                {
+                    keybinds < language && language < advanced
+                }
+                #[cfg(not(feature = "unbacked-ui"))]
+                {
+                    keybinds < advanced
+                }
+            }
+            && advanced < position("network"),
+        "the personal nav is out of order: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text == "overview" || text == "roles"),
+        "the personal settings window still lists commune sections: {texts:?}"
+    );
+
+    let commune_texts =
+        parity_visible_texts(settings_state(SettingsTab::Overview, DetailLevel::Simple));
+    let commune_pos = |needle: &str| {
+        commune_texts
+            .iter()
+            .position(|text| text == needle)
+            .unwrap_or_else(|| panic!("the commune nav is missing {needle:?}: {commune_texts:?}"))
+    };
+    let commune = commune_pos("commune");
+    let overview = commune_pos("overview");
+    let roles = commune_pos("roles");
+    assert!(
+        commune < overview && overview < roles,
+        "the commune nav is out of order: {commune_texts:?}"
+    );
+    assert!(
+        !commune_texts
+            .iter()
+            .any(|text| text == "profile" || text == "privacy" || text == "appearance"),
+        "the commune settings window still lists personal sections: {commune_texts:?}"
+    );
+
+    let voice_texts =
+        parity_visible_texts(settings_state(SettingsTab::VoiceVideo, DetailLevel::Simple));
     for expected in [
         "voice and video; every value starts as a deliberate choice or an explicit off",
         "input device",
@@ -3019,14 +3231,14 @@ fn the_settings_tabs_match_the_design() {
         "push-to-talk",
     ] {
         assert!(
-            voice.iter().any(|text| text.contains(expected)),
-            "the v2 tab is missing {expected:?}: {voice:?}"
+            voice_texts.iter().any(|text| text.contains(expected)),
+            "the voice tab is missing {expected:?}: {voice_texts:?}"
         );
     }
 
     let network = parity_visible_texts(settings_state(SettingsTab::Network, DetailLevel::Simple));
     for expected in [
-        "listen and dial addresses, peers, mDNS and the online state",
+        "this device's addresses, peers and online state",
         "state",
         "peers",
     ] {
@@ -3036,32 +3248,540 @@ fn the_settings_tabs_match_the_design() {
         );
     }
 
-    let preferences = parity_visible_texts(settings_state(
+    let appearance = parity_visible_texts(settings_state(
         SettingsTab::Preferences,
         DetailLevel::Simple,
     ));
-    for expected in ["preferences", "theme", "notifications"] {
+    for expected in [
+        "appearance: how this window looks and moves",
+        "theme",
+        "animations",
+    ] {
         assert!(
-            preferences.iter().any(|text| text.contains(expected)),
-            "the preferences tab is missing {expected:?}: {preferences:?}"
+            appearance.iter().any(|text| text.contains(expected)),
+            "the appearance tab is missing {expected:?}: {appearance:?}"
         );
     }
+
+    let accessibility = parity_visible_texts(settings_state(
+        SettingsTab::Accessibility,
+        DetailLevel::Simple,
+    ));
+    for expected in [
+        "accessibility: make the window easier to read and operate",
+        "reduced motion",
+        "text scale",
+        "increased contrast",
+        "density",
+    ] {
+        assert!(
+            accessibility.iter().any(|text| text.contains(expected)),
+            "the accessibility tab is missing {expected:?}: {accessibility:?}"
+        );
+    }
+
+    let privacy = parity_visible_texts(settings_state(SettingsTab::Privacy, DetailLevel::Simple));
+    for expected in [
+        "who can reach you, and what a friend sees; saved locally",
+        "allow non-friend dms",
+        "friend requests",
+        "presence visibility",
+        "blocked users",
+    ] {
+        assert!(
+            privacy.iter().any(|text| text.contains(expected)),
+            "the privacy tab is missing {expected:?}: {privacy:?}"
+        );
+    }
+
+    let notifications = parity_visible_texts(settings_state(
+        SettingsTab::Notifications,
+        DetailLevel::Simple,
+    ));
+    for expected in ["desktop notifications", "do not disturb", "quiet hours"] {
+        assert!(
+            notifications.iter().any(|text| text.contains(expected)),
+            "the notifications tab is missing {expected:?}: {notifications:?}"
+        );
+    }
+
+    let keybinds = parity_visible_texts(settings_state(SettingsTab::Keybinds, DetailLevel::Simple));
+    #[allow(unused_mut)]
+    let mut keybind_rows = vec![
+        "keys for voice and calls; push-to-talk is fixed to F8 here",
+        "push-to-talk key",
+    ];
+    #[cfg(feature = "unbacked-ui")]
+    keybind_rows.push("configurable bindings");
+    for expected in keybind_rows {
+        assert!(
+            keybinds.iter().any(|text| text.contains(expected)),
+            "the keybinds tab is missing {expected:?}: {keybinds:?}"
+        );
+    }
+
+    #[cfg(feature = "unbacked-ui")]
+    {
+        let language =
+            parity_visible_texts(settings_state(SettingsTab::Language, DetailLevel::Simple));
+        for expected in [
+            "language, time and date formats; these are planned",
+            "timezone",
+            "24-hour clock",
+            "date format",
+        ] {
+            assert!(
+                language.iter().any(|text| text.contains(expected)),
+                "the language tab is missing {expected:?}: {language:?}"
+            );
+        }
+    }
+
+    let advanced = parity_visible_texts(settings_state(SettingsTab::Advanced, DetailLevel::Simple));
+    #[allow(unused_mut)]
+    let mut advanced_rows = vec!["diagnostics, the network map and developer tools"];
+    #[cfg(feature = "unbacked-ui")]
+    advanced_rows.extend(["proxy", "reset settings"]);
+    for expected in advanced_rows {
+        assert!(
+            advanced.iter().any(|text| text.contains(expected)),
+            "the advanced tab is missing {expected:?}: {advanced:?}"
+        );
+    }
+}
+
+/// The changer grows columns with the workspace: two at 1180, three at 1920.
+/// The labels used sit in different section groups, so their x positions prove
+/// whole groups moved rather than a row being split.
+#[test]
+fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut two = harness_with(
+        settings_state(SettingsTab::Privacy, DetailLevel::Expert),
+        [1180.0, 760.0],
+    );
+    two.run();
+    let left = |harness: &egui_kittest::Harness<'_, AppState>, label: &str| {
+        harness
+            .query_all_by_label(label)
+            .next()
+            .unwrap_or_else(|| panic!("missing {label:?}"))
+            .rect()
+    };
+    let first = left(&two, "allow non-friend dms");
+    let last = left(&two, "blocked users");
+    assert!(
+        last.left() > first.left() + 60.0,
+        "1180x760 must show two columns: first {first:?}, last {last:?}"
+    );
+    for rect in [first, last, left(&two, "friend requests")] {
+        assert!(
+            rect.right() <= 1180.0,
+            "a settings row overflowed the 1180 window: {rect:?}"
+        );
+    }
+
+    let mut three = harness_with(
+        settings_state(SettingsTab::Privacy, DetailLevel::Expert),
+        [1920.0, 1080.0],
+    );
+    three.run();
+    let first = left(&three, "allow non-friend dms");
+    let middle = left(&three, "friend requests");
+    let last = left(&three, "blocked users");
+    assert!(
+        first.left() < middle.left() && middle.left() < last.left(),
+        "1920x1080 must show three columns: {first:?}, {middle:?}, {last:?}"
+    );
+    for rect in [first, middle, last] {
+        assert!(
+            rect.right() <= 1920.0,
+            "a settings row overflowed the 1920 window: {rect:?}"
+        );
+    }
+}
+
+/// One datum, one home. A setting row must not be drawn on two tabs, and the
+/// old profile duplicates (theme, notifications, connection) must stay gone.
+#[test]
+fn every_settings_row_has_one_home() {
+    let tabs = SettingsTab::ALL;
+    #[allow(unused_mut)]
+    let mut unique = vec![
+        "theme",
+        "animations",
+        "connection",
+        "density",
+        "reduced motion",
+        "text scale",
+        "diagnostics",
+        "desktop notifications",
+        "quiet hours",
+        "allow non-friend dms",
+        "friend requests",
+        "presence visibility",
+        "input device",
+        "push-to-talk key",
+    ];
+    // Planned rows only exist in a design-review build.
+    #[cfg(feature = "unbacked-ui")]
+    unique.extend(["message display", "proxy"]);
+    for tab in tabs {
+        let texts = parity_visible_texts(settings_state(tab, DetailLevel::Expert));
+        for label in &unique {
+            let present = texts.iter().any(|text| text == label);
+            let expected = match *label {
+                "theme" | "animations" => tab == SettingsTab::Preferences,
+                #[cfg(feature = "unbacked-ui")]
+                "message display" => tab == SettingsTab::Preferences,
+                "density" | "reduced motion" | "text scale" => tab == SettingsTab::Accessibility,
+                "desktop notifications" | "quiet hours" => tab == SettingsTab::Notifications,
+                "allow non-friend dms" | "friend requests" | "presence visibility" => {
+                    tab == SettingsTab::Privacy
+                }
+                "diagnostics" => tab == SettingsTab::Advanced,
+                #[cfg(feature = "unbacked-ui")]
+                "proxy" => tab == SettingsTab::Advanced,
+                "input device" => tab == SettingsTab::VoiceVideo,
+                "push-to-talk key" => tab == SettingsTab::Keybinds,
+                "connection" => false,
+                _ => false,
+            };
+            assert_eq!(
+                present, expected,
+                "{label:?} on {tab:?}: expected {expected}, texts {texts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn commune_leave_and_delete_controls_confirm_and_emit_actions() {
+    use egui_kittest::kittest::Queryable;
+
+    // The controls exist at both supported sizes; the Network content scrolls,
+    // so the action path uses a tall viewport that reaches them without a
+    // synthetic scroll.
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut state = settings_state(SettingsTab::Overview, DetailLevel::Simple);
+        state
+            .capabilities
+            .push(ovvc_ipc::CAP_COMMUNE_DELETE.to_string());
+        let mut harness = harness_with(state, size);
+        harness.run();
+        assert!(
+            harness.query_by_label("Leave this commune").is_some(),
+            "leave control missing at {size:?}"
+        );
+        assert!(
+            harness
+                .query_by_label("Delete the local copy of this commune")
+                .is_some(),
+            "delete control missing at {size:?}"
+        );
+    }
+
+    // An older daemon does not advertise the delete op, so the control is
+    // absent rather than disabled.
+    let mut old = settings_state(SettingsTab::Overview, DetailLevel::Simple);
+    old.capabilities
+        .retain(|name| name != ovvc_ipc::CAP_COMMUNE_DELETE);
+    let mut old_harness = harness_with(old, [1180.0, 1600.0]);
+    old_harness.run();
+    assert!(
+        old_harness
+            .query_by_label("Delete the local copy of this commune")
+            .is_none(),
+        "delete must be hidden without the capability"
+    );
+
+    let size = [1180.0, 1600.0];
+    let mut state = settings_state(SettingsTab::Overview, DetailLevel::Simple);
+    state
+        .capabilities
+        .push(ovvc_ipc::CAP_COMMUNE_DELETE.to_string());
+    let guild = state.selected_guild.expect("a selected commune");
+    let (mut harness, actions) = harness_collecting(state, size);
+    harness.run();
+    harness
+        .query_by_label("Leave this commune")
+        .expect("leave control")
+        .click();
+    harness.run();
+    assert_eq!(harness.state().dialog, Dialog::LeaveGuild);
+    harness
+        .query_by_label("[ leave commune ]")
+        .expect("leave confirmation")
+        .click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::LeaveGuild { guild_id } if *guild_id == guild)),
+        "leave did not emit its action: {:?}",
+        actions.borrow()
+    );
+
+    let mut state = settings_state(SettingsTab::Overview, DetailLevel::Simple);
+    state
+        .capabilities
+        .push(ovvc_ipc::CAP_COMMUNE_DELETE.to_string());
+    let (mut harness, actions) = harness_collecting(state, size);
+    harness.run();
+    harness
+        .query_by_label("Delete the local copy of this commune")
+        .expect("delete control")
+        .click();
+    harness.run();
+    assert_eq!(harness.state().dialog, Dialog::DeleteGuild);
+    harness
+        .query_by_label("[ delete from this device ]")
+        .expect("delete confirmation")
+        .click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::DeleteGuild { guild_id } if *guild_id == guild)),
+        "delete did not emit its action: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
+fn commune_settings_live_above_channels_and_keep_personal_settings_separate() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut harness = harness_with(populated_state(), [1180.0, 760.0]);
+    harness.run();
+    let entry = harness
+        .query_by_label("commune settings")
+        .expect("a commune settings row above the channels");
+    let entry_y = entry.rect().top();
+    let channel_y = harness
+        .query_all_by_label("general")
+        .next()
+        .map(|node| node.rect().top())
+        .unwrap_or(f32::MAX);
+    assert!(
+        entry_y <= channel_y,
+        "commune settings must sit above the channel list"
+    );
+
+    entry.click();
+    harness.run();
+    assert_eq!(harness.state().screen, ScreenView::CommuneSettings);
+    assert_eq!(harness.state().settings_tab, SettingsTab::Overview);
+    assert!(
+        harness.query_by_label("appearance").is_none(),
+        "personal settings must not be listed in the commune window"
+    );
+    assert!(
+        harness.query_all_by_label("overview").next().is_some(),
+        "the commune window lists its overview"
+    );
+}
+
+/// The tab bar names every tab for AT-SPI, including when the bar is compact
+/// and only the painted icons are visible.
+#[test]
+fn the_settings_tabs_keep_their_accessible_names_in_compact_mode() {
+    use egui_kittest::kittest::Queryable;
+
+    #[allow(unused_mut)]
+    let mut user_tabs = vec![
+        "profile",
+        "privacy",
+        "notifications",
+        "appearance",
+        "accessibility",
+        "voice",
+        "keybinds",
+    ];
+    #[cfg(feature = "unbacked-ui")]
+    user_tabs.push("language");
+    user_tabs.extend(["advanced", "network"]);
+    for size in [[1180.0, 760.0], [760.0, 480.0], [320.0, 240.0]] {
+        for (tab, tabs) in [
+            (SettingsTab::User, user_tabs.clone()),
+            (SettingsTab::Overview, vec!["overview", "roles"]),
+        ] {
+            let state = settings_state(tab, DetailLevel::Simple);
+            let mut harness = harness_with(state, size);
+            harness.run();
+            for name in tabs {
+                assert!(
+                    harness.query_all_by_label(name).next().is_some(),
+                    "the {name:?} nav row has no accessible name at {size:?}"
+                );
+            }
+        }
+    }
+}
+
+fn looks_like_a_pseudo_icon(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && bytes[0] == b'['
+        && bytes[2] == b']'
+        && (bytes[1].is_ascii_alphanumeric()
+            || matches!(
+                bytes[1],
+                b'!' | b'~' | b'*' | b'+' | b'?' | b'>' | b'^' | b'-'
+            ))
+}
+
+/// No user-facing settings copy may imply a keyboard accelerator with a
+/// bracketed letter, and no setting may print a filesystem path.
+#[test]
+fn settings_copy_has_no_pseudo_icons_or_filesystem_paths() {
+    #[allow(unused_mut)]
+    let mut tabs = SettingsTab::ALL.to_vec();
+    tabs.push(SettingsTab::Roles);
+    #[cfg(feature = "unbacked-ui")]
+    tabs.push(SettingsTab::Plugins);
+    for tab in tabs {
+        let texts = parity_visible_texts(settings_state(tab, DetailLevel::Expert));
+        for text in &texts {
+            assert!(
+                !looks_like_a_pseudo_icon(text),
+                "{tab:?} shows the pseudo-accelerator {text:?}: {texts:?}"
+            );
+            for path in ["theme.toml", "/home/", "/.config/", "~/.local"] {
+                assert!(
+                    !text.contains(path),
+                    "{tab:?} shows the filesystem path {path:?} in {text:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The contextual rail follows the row under the pointer, and the description
+/// changes with the global detail level.
+#[test]
+fn the_contextual_panel_follows_hover_and_detail_level() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut harness = harness_with(
+        settings_state(SettingsTab::Accessibility, DetailLevel::Simple),
+        [1180.0, 1200.0],
+    );
+    harness.run();
+    let density = harness
+        .query_by_label("density")
+        .expect("the density row label")
+        .rect();
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(density.center()));
+    harness.step();
+    harness.step();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text == "now editing: density"),
+        "the contextual panel did not follow hover: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Comfortable spacing for everyday use."),
+        "Simple density copy is missing: {texts:?}"
+    );
+
+    let mut state = settings_state(SettingsTab::Accessibility, DetailLevel::Expert);
+    state.settings_focus = Some(ovvc_gui::state::SettingsFocus {
+        tab: SettingsTab::Accessibility,
+        key: "density",
+    });
+    let mut harness = harness_with(state, [1180.0, 1200.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "24/28/32px rows, 6/8/12px padding, 24px minimum."),
+        "Expert density copy is missing: {texts:?}"
+    );
+}
+
+/// The rail must not restate the level table, the keyboard block, or the
+/// `at <tab> / <level>` footer. Those facts live in the slider, the tab bar and
+/// the selected tab itself.
+#[test]
+fn the_settings_rail_does_not_repeat_the_level_table_or_keyboard_block() {
+    let texts = parity_visible_texts(settings_state(
+        SettingsTab::Preferences,
+        DetailLevel::Simple,
+    ));
+    for banned in [
+        "the level changes which detail is visible globally",
+        "simple and advanced keep the clean detail",
+        "at preferences tab",
+        "at appearance tab",
+        "tab / shift+tab: focus  left / right: tab  esc: close",
+        "left / right change tab",
+        "enter opens the focused tab",
+    ] {
+        assert!(
+            !texts.iter().any(|text| text.contains(banned)),
+            "the settings rail still repeats {banned:?}: {texts:?}"
+        );
+    }
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("detail level (global)")),
+        "the one global detail control is missing"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("+ pronouns") || text.contains("+ roles")),
+        "the generated level list survived: {texts:?}"
+    );
 }
 
 #[cfg(not(feature = "unbacked-ui"))]
 #[test]
 fn the_plugins_tab_and_unbacked_rows_are_absent_by_default() {
+    let state = settings_state(SettingsTab::User, DetailLevel::Simple);
+    assert!(
+        !SettingsTab::tabs(&state).contains(&SettingsTab::Language),
+        "a planned-only section must not appear in the release nav"
+    );
     for tab in SettingsTab::ALL {
+        if tab == SettingsTab::Language {
+            continue;
+        }
         for level in [DetailLevel::Advanced, DetailLevel::Expert] {
             let texts = parity_visible_texts(settings_state(tab, level));
             for banned in [
-                "[X] plugins",
-                "noise suppression",
+                "plugins",
                 "video quality",
                 "relay only",
                 "hide my IP",
                 "copy level",
                 "plugin permissions",
+                "planned",
+                "read receipts",
+                "message display",
+                "timestamps",
+                "configurable bindings",
+                "timezone",
+                "24-hour clock",
+                "screen-reader hints",
+                "experimental flags",
+                "developer mode",
+                "reset settings",
+                "input mode",
+                "input sensitivity",
+                "echo cancellation",
+                "noise suppression",
             ] {
                 assert!(
                     !texts.iter().any(|text| text.contains(banned)),
@@ -3078,7 +3798,7 @@ fn the_plugins_tab_is_present_with_the_feature() {
     let state = settings_state(SettingsTab::Plugins, DetailLevel::Simple);
     let texts = parity_visible_texts(state);
     for expected in [
-        "[X] plugins",
+        "plugins",
         "installed",
         "available",
         "permissions",
@@ -3253,7 +3973,7 @@ fn the_avatar_picker_emits_an_action() {
     );
     harness.run();
     harness
-        .query_by_label("[+] pick image")
+        .query_by_label("pick image")
         .expect("the avatar picker")
         .click();
     harness.run();
@@ -3313,12 +4033,161 @@ fn the_utility_screens_match_the_design() {
         SettingsTab::Preferences,
         DetailLevel::Simple,
     ));
-    for preset in ["[ Phosphor ]", "[ Amber ]", "[ Ice ]", "[ Paper ]"] {
+    for preset in [
+        "theme: phosphor",
+        "theme: amber",
+        "theme: ice",
+        "theme: paper",
+    ] {
         assert!(
             theme.iter().any(|text| text.contains(preset)),
             "the theme picker is missing {preset:?}: {theme:?}"
         );
     }
+}
+
+#[test]
+fn the_status_bar_shows_an_errors_control_only_when_needed() {
+    let mut harness = harness_with(populated_state(), [1180.0, 760.0]);
+    harness.run();
+    assert!(
+        harness.query_by_label("Errors, 1 open").is_none(),
+        "an empty error list must not have a footer control"
+    );
+
+    harness.state_mut().push_diagnostic(
+        &Diagnostic::operational("peer 3f2a connection failed").with_context("network"),
+    );
+    harness.run();
+    assert!(
+        harness.query_by_label("Errors, 1 open").is_some(),
+        "one error must show a count in the footer"
+    );
+}
+
+#[test]
+fn the_errors_dialog_shows_the_registry_sentence_and_hides_the_wire_message() {
+    let mut state = AppState::new();
+    state.push_diagnostic(
+        &Diagnostic::operational(
+            "peer 3f2a connection failed at /tmp/ovvc/daemon.log for @alice during epoch 7",
+        )
+        .with_context("network")
+        .with_log_path("/tmp/ovvc/daemon.log"),
+    );
+    state.dialog = Dialog::Errors;
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    // The brand separator in the top bar is the window's own "//", not part of
+    // the dialog. Everything else must be free of paths and identities.
+    let dialog_texts: Vec<&String> = texts.iter().filter(|text| text.as_str() != "//").collect();
+    let joined = dialog_texts
+        .iter()
+        .map(|text| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(joined.contains("OVVC-E-0101"), "missing code: {texts:?}");
+    assert!(
+        joined.contains("network interrupted"),
+        "missing registry title: {texts:?}"
+    );
+    assert!(joined.contains("operational"), "missing class: {texts:?}");
+    for forbidden in [
+        "/",
+        "@",
+        "epoch",
+        "theme.toml",
+        "3f2a",
+        "connection failed",
+        "daemon.log",
+    ] {
+        assert!(
+            !joined.contains(forbidden),
+            "the errors dialog leaks {forbidden:?}: {texts:?}"
+        );
+    }
+    assert!(
+        !joined
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|token| token.len() >= 16),
+        "a long identifier leaked into the errors dialog: {texts:?}"
+    );
+}
+
+#[test]
+fn the_errors_dialog_closes_and_clears_the_list() {
+    let mut state = AppState::new();
+    state.push_diagnostic(&Diagnostic::operational("one failure").with_context("network"));
+    state.dialog = Dialog::Errors;
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    assert_eq!(harness.state().dialog, Dialog::Errors);
+    press_escape(&mut harness);
+    harness.run();
+    assert_eq!(harness.state().dialog, Dialog::None);
+
+    let mut state = AppState::new();
+    state.push_diagnostic(&Diagnostic::operational("one failure").with_context("network"));
+    state.dialog = Dialog::Errors;
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("close")
+        .expect("the errors dialog close control")
+        .click();
+    harness.run();
+    assert_eq!(harness.state().dialog, Dialog::None);
+
+    let mut state = AppState::new();
+    state.push_diagnostic(&Diagnostic::operational("one failure").with_context("network"));
+    state.dialog = Dialog::Errors;
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    assert!(harness.query_by_label("Errors, 1 open").is_some());
+    harness
+        .query_by_label("clear")
+        .expect("the errors dialog clear control")
+        .click();
+    harness.run();
+    assert!(harness.state().error_entries.is_empty());
+    assert!(
+        harness.query_by_label("Errors, 1 open").is_none(),
+        "clearing the list must hide the footer control"
+    );
+}
+
+#[test]
+fn the_top_strip_shows_notices_but_never_errors() {
+    let mut errored = populated_state();
+    errored.error = Some("peer 3f2a failed at /tmp/ovvc/daemon.log".to_string());
+    errored.error_class = Some(ovvc_core::ErrorClass::Bug);
+    let mut harness = harness_with(errored, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        !texts.iter().any(|text| text.contains("peer 3f2a")),
+        "the top strip rendered an error: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("! bug")),
+        "the top strip rendered an error style: {texts:?}"
+    );
+
+    let mut noticed = populated_state();
+    noticed.notice = Some("saved the theme".to_string());
+    let mut harness = harness_with(noticed, [1180.0, 760.0]);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text == "saved the theme"),
+        "the notice is missing: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "notice"),
+        "the notice style is missing: {texts:?}"
+    );
 }
 
 #[test]
@@ -3368,12 +4237,20 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     let mut harness = parity_harness(voice_grid_state(false));
     harness.run();
     let texts = visible_texts(&harness);
-    for expected in ["participants", "[camera on]", "[camera off]"] {
+    // The tile grid is the single home for the participant captions; the old
+    // duplicate "participants" strip is gone.
+    for expected in ["Conleth [spk] [you]", "Ada", "Grace", "[v] camera: on"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the camera grid is missing {expected:?}: {texts:?}"
         );
     }
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.eq_ignore_ascii_case("participants")),
+        "the removed participants strip came back: {texts:?}"
+    );
     harness
         .render()
         .expect("render the camera grid")
@@ -3383,17 +4260,46 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     let mut harness = parity_harness(voice_grid_state(true));
     harness.run();
     let texts = visible_texts(&harness);
-    for expected in ["participants", "[sharing]"] {
+    for expected in [
+        "[sharing] Ada",
+        "Conleth [spk] [you]",
+        "Ada",
+        "[v] camera: on",
+    ] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the share stage is missing {expected:?}: {texts:?}"
         );
     }
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.eq_ignore_ascii_case("participants")),
+        "the removed participants strip came back: {texts:?}"
+    );
     harness
         .render()
         .expect("render the share stage")
         .save(dir.join("voice-share-stage.png"))
         .expect("write the share stage screenshot");
+
+    // The camera control still reads its state in the grid; turning the local
+    // camera off switches the same single control to the off label.
+    let mut no_camera = voice_grid_state(false);
+    for snapshot in no_camera.voice.snapshots.values_mut() {
+        for member in &mut snapshot.members {
+            if member.author == me().author_id() {
+                member.state.video = false;
+            }
+        }
+    }
+    let mut harness = parity_harness(no_camera);
+    harness.run();
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|text| text.contains("[v] camera: off")),
+        "the camera-off control is missing: {texts:?}"
+    );
 }
 
 #[test]
@@ -3743,15 +4649,21 @@ fn the_dm_page_offers_a_call_and_shows_the_bar_only_with_a_call() {
 fn a_refused_dm_call_is_visible_without_a_call_channel() {
     let mut state = dm_window_state();
     state.dm.call_channel = None;
-    state.dm.call_error = Some("the call would have no audio".to_string());
+    state.dm.call_code = Some("OVVC-E-0213");
     let mut harness = harness_with(state, [1180.0, 760.0]);
     harness.run();
     let texts = visible_texts(&harness);
     assert!(
         texts
             .iter()
+            .any(|text| text.contains("OVVC-E-0213") && text.contains("direct call not started")),
+        "a refused dm call did not reach the page as a registry code and title: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
             .any(|text| text.contains("the call would have no audio")),
-        "a refused dm call did not reach the page: {texts:?}"
+        "the dm call bar rendered a raw message: {texts:?}"
     );
 }
 
@@ -4191,4 +5103,94 @@ fn create_thread_emits_the_prompt_and_a_reply_opens_the_thread() {
 
 fn state_parent_id() -> EventId {
     parent_message().id().expect("parent id")
+}
+
+#[test]
+fn the_voice_settings_screen_groups_audio_camera_and_screen() {
+    let texts = parity_visible_texts(voice_settings_state());
+    for expected in [
+        "audio",
+        "input device",
+        "output device",
+        "push-to-talk",
+        "microphone level",
+        "camera",
+        "camera device",
+        "screen share",
+        "screen resolution",
+        "720p",
+        "1080p",
+        "1440p",
+        "screen frame rate",
+        "15 fps",
+        "share cursor",
+        "video quality",
+        "sharp",
+        "balanced",
+        "light",
+    ] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "the voice settings screen is missing {expected:?}: {texts:?}"
+        );
+    }
+}
+
+#[test]
+fn the_voice_settings_controls_emit_video_options() {
+    let (mut harness, actions) = harness_collecting(voice_settings_state(), [1920.0, 1080.0]);
+    harness.run();
+    harness
+        .query_by_label("screen resolution: 720p")
+        .expect("the 720p control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    let changed = changed.expect("720p must emit SetVideoOptions");
+    assert_eq!(
+        (changed.screen_width, changed.screen_height),
+        (1280, 720),
+        "720p did not set 1280x720"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_by_label("screen frame rate: 10 fps")
+        .expect("the 10 fps control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        changed
+            .expect("10 fps must emit SetVideoOptions")
+            .screen_fps,
+        10,
+        "10 fps did not set the frame rate"
+    );
+}
+
+#[test]
+fn the_call_panel_has_no_topology_or_role_copy() {
+    let texts = parity_visible_texts(voice_grid_state(false));
+    for forbidden in [
+        "1:1 direct",
+        "star hub",
+        "mesh above six",
+        "[hub]",
+        "[master]",
+        "[backup]",
+        "star",
+        "backup",
+    ] {
+        assert!(
+            !texts.iter().any(|text| text.contains(forbidden)),
+            "the call panel still shows {forbidden:?}: {texts:?}"
+        );
+    }
 }

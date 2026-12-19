@@ -362,14 +362,9 @@ impl PluginRuntime {
         let event = event.to_string();
         let channel = channel.to_string();
         let mentions = mentions.to_vec();
-        match tokio::task::spawn_blocking(move || {
-            runtime.notify_decision(&event, &channel, &mentions)
-        })
-        .await
-        {
-            Ok(decision) => decision,
-            Err(_) => None,
-        }
+        tokio::task::spawn_blocking(move || runtime.notify_decision(&event, &channel, &mentions))
+            .await
+            .unwrap_or_default()
     }
 
     /// Lock the host, recovering from a poisoned mutex so a panic in one
@@ -626,25 +621,26 @@ done
             capabilities: &[Capability],
             timeout_ms: u64,
         ) -> PluginsConfig {
-            let mut config = PluginsConfig::default();
-            config.policy = PluginPolicy::SignedAllowlist;
-            config.dirs = dirs;
-            config.trusted_authors = author
-                .map(|key| {
-                    key.verifying_key()
-                        .as_bytes()
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>()
-                })
-                .into_iter()
-                .collect();
-            config.allowed_capabilities = capabilities
-                .iter()
-                .map(|capability| capability.as_str().to_string())
-                .collect();
-            config.hook_timeout_ms = timeout_ms;
-            config
+            PluginsConfig {
+                policy: PluginPolicy::SignedAllowlist,
+                dirs,
+                trusted_authors: author
+                    .map(|key| {
+                        key.verifying_key()
+                            .as_bytes()
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                    })
+                    .into_iter()
+                    .collect(),
+                allowed_capabilities: capabilities
+                    .iter()
+                    .map(|capability| capability.as_str().to_string())
+                    .collect(),
+                hook_timeout_ms: timeout_ms,
+                ..PluginsConfig::default()
+            }
         }
 
         fn bwrap() -> Option<SandboxSupport> {

@@ -11,12 +11,20 @@ members = [
     "crates/ovvc-daemon",
     "crates/ovvc-tui",
     "crates/ovvc-cli",
+    "crates/ovvc",
     "crates/ovvc-irc",
     "crates/ovvc-gui",
 ]
+# `cargo run` at the workspace root launches the GUI. Because this is a virtual
+# manifest, `cargo run` needs exactly one package selected; the default member
+# is the multi-call `ovvc` front door, which opens the window without
+# arguments. Note the consequence: a bare `cargo build`/`cargo test` at the
+# root acts on that binary only. Use `--workspace` (or `-p <crate>`) for the
+# rest; the gate scripts already pass `--workspace`.
+default-members = ["crates/ovvc"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.5.0-alpha.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 # The locked egui 0.37 and eframe 0.37 stack requires rustc 1.95, so that is

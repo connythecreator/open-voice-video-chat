@@ -3107,6 +3107,10 @@ impl App {
                         // announcement in this guild also belongs in the list.
                         self.direct_dirty = true;
                     }
+                    // Friends have no TUI view yet. The events still fold in
+                    // the daemon's social graph, which is shared by every
+                    // frontend; this terminal only ignores their arrival.
+                    EventKind::FriendRequested { .. } | EventKind::FriendResponded { .. } => {}
                     // A kick or a ban changes the roster row the member list
                     // reads, so refresh it. Role state has no TUI view yet;
                     // the remaining moderation kinds do not change this

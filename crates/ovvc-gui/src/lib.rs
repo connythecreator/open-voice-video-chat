@@ -17,6 +17,8 @@ pub mod state;
 pub mod app;
 #[cfg(feature = "ui")]
 pub mod bridge;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 #[cfg(feature = "ui")]
 pub mod dm_window;
 /// Deterministic interaction fuzzer for the window, compiled only for tests.

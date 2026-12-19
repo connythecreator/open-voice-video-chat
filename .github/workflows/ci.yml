@@ -44,7 +44,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential \
             ca-certificates \
+            clang \
+            libclang-dev \
             pkg-config \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
             libx11-dev \
             libxcursor-dev \
             libxi-dev \
@@ -100,6 +104,11 @@ jobs:
       - name: Check
         run: cargo check --workspace --all-targets --locked
 
+      # PipeWire is opt-in; keep the feature building even though the default
+      # Linux daemon uses the runtime-loaded ALSA backend.
+      - name: Check the opt-in PipeWire backend
+        run: cargo check -p ovvc-audio --features pipewire --locked
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -107,7 +116,7 @@ jobs:
         run: cargo test --workspace --locked --exclude ovvc-daemon
 
       - name: Daemon unit tests
-        run: cargo test -p ovvc-daemon --bins --locked
+        run: cargo test -p ovvc-daemon --lib --locked
 
       # The daemon E2E suites start real daemons and share ports and the
       # camera. Run each file on one thread, as scripts/star-media-verify.sh
@@ -152,6 +161,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential \
             ca-certificates \
+            clang \
+            libclang-dev \
             pkg-config \
             libx11-dev \
             libxcursor-dev \

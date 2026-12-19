@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Build the headless ovvc binaries for a static musl target.
 #
-# Built: ovvc-daemon, ovvc (the CLI) and ovvc-tui. The GUI is
-# deliberately not part of this build: the eframe/winit/wgpu stack loads X11,
+# Built: one multi-call ovvc (CLI, daemon and TUI in one binary, with the
+# historical entry-point symlinks). The GUI is deliberately
+# not part of this build: the eframe/winit/wgpu stack loads X11,
 # Wayland, xkbcommon and Vulkan with dlopen, and a static musl binary has no
 # dynamic loader, so a static GUI fails at startup with "Dynamic loading not
 # supported". Use scripts/build-musl-gui.sh for a dynamic musl GUI on a musl
@@ -83,18 +84,23 @@ export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
 
 out_dir="${OVVC_MUSL_OUT_DIR:-$ROOT/dist/musl/$target}"
 build_dir="${CARGO_TARGET_DIR:-$ROOT/target}/$target/release"
-bins=(ovvc-daemon ovvc ovvc-tui)
+bins=(ovvc)
 
 echo "building ${bins[*]} for $target with $linker" >&2
 cargo build --locked --release --target "$target" \
-    -p ovvc-daemon -p ovvc-cli -p ovvc-tui "$@"
+    -p ovvc --no-default-features --features cli,daemon,tui,irc,notify,tray "$@"
 
 mkdir -p "$out_dir"
 for bin in "${bins[@]}"; do
     install -m 0755 "$build_dir/$bin" "$out_dir/$bin"
 done
+# The historical names are symlinks; the binary reads argv[0], so an existing
+# script or unit that execs ovvc-daemon or ovvc-tui keeps working.
+for name in ovvc-daemon ovvc-tui ovvc-irc ovvc-cli; do
+    ln -sf ovvc "$out_dir/$name"
+done
 
-echo "wrote ${bins[*]} to $out_dir" >&2
+echo "wrote ${bins[*]} to $out_dir (plus entry-point symlinks)" >&2
 if command -v file >/dev/null 2>&1; then
     file "$out_dir"/* >&2
 fi

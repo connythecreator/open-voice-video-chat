@@ -18,10 +18,11 @@ use ovvc_core::{
     TimelineEntry, can_manage_definition, can_manage_role, effective_permissions, everyone_role_id,
     highest_rank, parse_mentions, timeline,
 };
+use ovvc_frontend::ErrorCode;
 use ovvc_ipc::{
     AudioDeviceDto, CAP_ROLE_WRITE, CAP_THREADS, ConnectionState, ConnectionStateDto, DaemonEvent,
-    DaemonStatusDto, IpcError, NotificationReason, Op, PeerSnapshot, PolicyView, Reply, SearchHit,
-    VideoSourceKind, VoiceAudioStats,
+    DaemonStatusDto, FriendEntry, IpcError, NotificationReason, Op, PeerSnapshot, PolicyView,
+    Reply, SearchHit, SocialSettings, VideoOptions, VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_video::{DecoderPixelFormat, DecoderSettings, EncodedUnit, VideoDecoder};
 
@@ -46,6 +47,36 @@ const BLOB_NOT_VISIBLE: &str = "attachment is not visible in any channel";
 /// `invalid input: permission denied: view channel (...)`.
 pub fn is_visibility_refusal(message: &str) -> bool {
     message.contains(VIEW_CHANNEL_DENIED) || message.contains(BLOB_NOT_VISIBLE)
+}
+
+/// The registry context a refused request belongs to, when the request tag
+/// names one. It is only a hint: a class with no entry for the context falls
+/// back to the class sentence in `ovvc-frontend`.
+fn context_for_tag(tag: &RequestTag) -> Option<&'static str> {
+    match tag {
+        RequestTag::SetProfile | RequestTag::SetDisplayName => Some("profile"),
+        RequestTag::CreateInvite(_) => Some("invite"),
+        RequestTag::JoinGuild => Some("join"),
+        RequestTag::Connect(_) | RequestTag::Disconnect(_) | RequestTag::Connection(_) => {
+            Some("network")
+        }
+        RequestTag::AttachmentPreview { .. } => Some("attachment"),
+        RequestTag::RoleWrite(_) => Some("roles"),
+        RequestTag::VoiceJoin { .. }
+        | RequestTag::VoiceLeave { .. }
+        | RequestTag::SetVoiceState { .. }
+        | RequestTag::Video { .. } => Some("voice control"),
+        RequestTag::DmCall { .. }
+        | RequestTag::DmControl { .. }
+        | RequestTag::DmVoice { .. }
+        | RequestTag::DmVoiceAudio { .. }
+        | RequestTag::DmVoiceJoin { .. }
+        | RequestTag::DmVoiceLeave { .. }
+        | RequestTag::DmVoiceState { .. } => Some("dm call"),
+        RequestTag::AudioDevices => Some("audio devices"),
+        RequestTag::VideoOptions => Some("video"),
+        _ => None,
+    }
 }
 
 /// Why a downloaded attachment could not be fetched or written.
@@ -253,6 +284,27 @@ pub enum RequestTag {
     Policy(GuildId),
     /// The audio device list and the current capture and playback choice.
     AudioDevices,
+    /// The camera and screen capture tuning.
+    VideoOptions,
+    /// Leave a commune's roster.
+    LeaveGuild {
+        guild_id: GuildId,
+    },
+    /// Delete this device's local copy of a commune.
+    DeleteGuild {
+        guild_id: GuildId,
+    },
+    /// The local social settings, read.
+    SocialSettings,
+    /// Replace the local social settings.
+    SetSocialSettings,
+    /// The local relationship list.
+    Friends,
+    /// One friend request, answer or removal. The reply carries the event; the
+    /// refreshed list arrives as `FriendsChanged`.
+    FriendWrite,
+    /// One local block or unblock. The reply carries the refreshed list.
+    PeerBlock,
     Shutdown,
     Other,
 }
@@ -454,8 +506,43 @@ pub enum Action {
         capture_device: String,
         playback_device: String,
     },
+    /// Change camera/screen capture tuning.
+    SetVideoOptions(VideoOptions),
+    /// Replace the daemon's local social settings.
+    SetSocialSettings(SocialSettings),
+    /// Ask for the current social settings and relationship list again.
+    RefreshSocial,
+    /// Leave a commune's roster.
+    LeaveGuild {
+        guild_id: GuildId,
+    },
+    /// Delete this device's local copy of a commune.
+    DeleteGuild {
+        guild_id: GuildId,
+    },
+    /// Append one friend request to a shared commune.
+    SendFriendRequest {
+        guild_id: GuildId,
+        peer: AuthorId,
+    },
+    /// Accept, decline or remove a friendship from a shared commune.
+    RespondFriendRequest {
+        guild_id: GuildId,
+        peer: AuthorId,
+        accepted: bool,
+    },
+    /// Add or remove a local block.
+    SetPeerBlocked {
+        peer: AuthorId,
+        blocked: bool,
+    },
     /// Show one member's profile.
     OpenProfile {
+        guild_id: GuildId,
+        author: AuthorId,
+    },
+    /// Show one member's profile directly in edit mode.
+    EditProfile {
         guild_id: GuildId,
         author: AuthorId,
     },
@@ -695,6 +782,13 @@ pub enum Dialog {
     ChannelSettings,
     /// A member's profile, with an edit mode when it is your own.
     Profile,
+    /// Confirm leaving a commune; its history stays on this device.
+    LeaveGuild,
+    /// Confirm deleting this device's local copy of a commune.
+    DeleteGuild,
+    /// The in-memory error list. The only place an error is shown as an error;
+    /// the status bar carries a count and the top strip carries notices only.
+    Errors,
 }
 
 /// Which full-page view owns the window. The app chrome belongs to chat only;
@@ -703,7 +797,12 @@ pub enum Dialog {
 pub enum ScreenView {
     #[default]
     Chat,
+    /// Personal settings: profile, privacy, notifications, appearance,
+    /// accessibility, voice, keybinds, language and advanced.
     Settings,
+    /// Commune administration: overview, roles and plugins. A separate surface
+    /// from personal settings; never mixed into the same window.
+    CommuneSettings,
     NetworkMap,
     Diagnostics,
 }
@@ -712,67 +811,147 @@ pub enum ScreenView {
 /// the shared configuration directory and owned by `ovvc-frontend`.
 pub use ovvc_frontend::DetailLevel;
 
+/// Who owns a settings tab. Personal preferences follow the user; commune
+/// preferences are shared with this commune.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsScope {
+    #[default]
+    User,
+    Commune,
+}
+
+impl SettingsScope {
+    pub const fn label(self) -> &'static str {
+        match self {
+            SettingsScope::User => "you",
+            SettingsScope::Commune => "commune",
+        }
+    }
+}
+
 /// The tab open in the full-page settings view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
+    /// Identity and profile. Personal, follows the user.
     #[default]
     User,
+    /// Direct-message, request and presence privacy. Personal.
+    Privacy,
+    /// Desktop alerts, do not disturb and quiet hours. Personal.
+    Notifications,
+    /// Appearance: palette, motion and layout. Personal.
+    Preferences,
+    /// Reading and motion accessibility. Personal.
+    Accessibility,
+    /// Input and output devices. Personal.
     VoiceVideo,
+    /// Keys for voice and calls. Personal.
+    Keybinds,
+    /// Language, timezone and clock formats. Personal.
+    Language,
+    /// Diagnostics, the network map and developer tools. Personal.
+    Advanced,
+    /// Per-user network reachability and this device's transport addresses.
     Network,
+    /// Commune lifecycle and administration. The commune surface's home.
+    Overview,
     /// Role definitions, assignments and the audit view. Only offered when
     /// the commune has roles or this member can manage them.
     Roles,
-    Preferences,
     /// The design's plugin screens. There is no plugin host yet.
     #[cfg(feature = "unbacked-ui")]
     Plugins,
 }
 
 impl SettingsTab {
-    /// The backed tabs every commune has. The gated plugin tab and the
-    /// conditional roles tab are added by [`Self::tabs`].
-    pub const ALL: [SettingsTab; 4] = [
+    /// The backed tabs every commune has, `you` scope first then `commune`
+    /// scope. The gated plugin tab and the conditional roles tab are added by
+    /// [`Self::tabs`].
+    pub const ALL: [SettingsTab; 11] = [
         SettingsTab::User,
-        SettingsTab::VoiceVideo,
-        SettingsTab::Network,
+        SettingsTab::Privacy,
+        SettingsTab::Notifications,
         SettingsTab::Preferences,
+        SettingsTab::Accessibility,
+        SettingsTab::VoiceVideo,
+        SettingsTab::Keybinds,
+        SettingsTab::Language,
+        SettingsTab::Advanced,
+        SettingsTab::Network,
+        SettingsTab::Overview,
     ];
 
-    /// Every tab this build and this commune show.
+    /// Every tab this build and this commune show, in nav order: all `you`
+    /// tabs, then all `commune` tabs.
     pub fn tabs(state: &AppState) -> Vec<SettingsTab> {
         #[allow(unused_mut)]
         let mut tabs = Self::ALL.to_vec();
+        // The language tab is only a set of planned rows, so a release build
+        // hides the section rather than showing an empty page.
+        #[cfg(not(feature = "unbacked-ui"))]
+        tabs.retain(|tab| *tab != SettingsTab::Language);
         if state.roles_visible() {
-            tabs.insert(3, SettingsTab::Roles);
+            tabs.push(SettingsTab::Roles);
         }
         #[cfg(feature = "unbacked-ui")]
         tabs.push(SettingsTab::Plugins);
         tabs
     }
 
+    /// The tabs the given surface may show. Personal and commune settings are
+    /// separate windows: neither can list the other's sections.
+    pub fn tabs_for_scope(state: &AppState, scope: SettingsScope) -> Vec<SettingsTab> {
+        Self::tabs(state)
+            .into_iter()
+            .filter(|tab| tab.scope() == scope)
+            .collect()
+    }
+
+    pub const fn scope(self) -> SettingsScope {
+        match self {
+            SettingsTab::User
+            | SettingsTab::Privacy
+            | SettingsTab::Notifications
+            | SettingsTab::Preferences
+            | SettingsTab::Accessibility
+            | SettingsTab::VoiceVideo
+            | SettingsTab::Keybinds
+            | SettingsTab::Language
+            | SettingsTab::Advanced
+            | SettingsTab::Network => SettingsScope::User,
+            SettingsTab::Overview | SettingsTab::Roles => SettingsScope::Commune,
+            #[cfg(feature = "unbacked-ui")]
+            SettingsTab::Plugins => SettingsScope::Commune,
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
-            SettingsTab::User => "user",
-            SettingsTab::VoiceVideo => "v2",
+            SettingsTab::User => "profile",
+            SettingsTab::Privacy => "privacy",
+            SettingsTab::Notifications => "notifications",
+            SettingsTab::Preferences => "appearance",
+            SettingsTab::Accessibility => "accessibility",
+            SettingsTab::VoiceVideo => "voice",
+            SettingsTab::Keybinds => "keybinds",
+            SettingsTab::Language => "language",
+            SettingsTab::Advanced => "advanced",
             SettingsTab::Network => "network",
+            SettingsTab::Overview => "overview",
             SettingsTab::Roles => "roles",
-            SettingsTab::Preferences => "preferences",
             #[cfg(feature = "unbacked-ui")]
             SettingsTab::Plugins => "plugins",
         }
     }
+}
 
-    pub const fn icon(self) -> &'static str {
-        match self {
-            SettingsTab::User => "[U]",
-            SettingsTab::VoiceVideo => "[V]",
-            SettingsTab::Network => "[N]",
-            SettingsTab::Roles => "[R]",
-            SettingsTab::Preferences => "[P]",
-            #[cfg(feature = "unbacked-ui")]
-            SettingsTab::Plugins => "[X]",
-        }
-    }
+/// The settings row the contextual panel is describing. The tab is kept so a
+/// tab switch starts again at that tab's first row instead of carrying a key
+/// that is not on the new tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettingsFocus {
+    pub tab: SettingsTab,
+    pub key: &'static str,
 }
 
 /// One page of the full-page setup flow. Nothing is assumed: every field is
@@ -1205,7 +1384,10 @@ pub struct DmWindowState {
     pub call_voice: Option<VoiceSnapshot>,
     pub call_control: Option<ControlSnapshot>,
     pub call_audio: Option<VoiceAudioStats>,
-    pub call_error: Option<String>,
+    /// The registry id of the last refused direct call. The bar resolves it
+    /// back through `error_code_by_id` and shows the code and title, never the
+    /// raw daemon message.
+    pub call_code: Option<&'static str>,
     /// Ask the app for the call's control, voice and audio after a start.
     pub call_refresh: bool,
     /// The selected conversation's event window, so edits and reactions fold
@@ -1261,7 +1443,7 @@ impl DmWindowState {
         self.call_voice = None;
         self.call_control = None;
         self.call_audio = None;
-        self.call_error = None;
+        self.call_code = None;
         self.call_refresh = false;
     }
 }
@@ -1269,8 +1451,7 @@ impl DmWindowState {
 /// Why a role write cannot be offered when the daemon lacks
 /// `CAP_ROLE_WRITE`. Shared by the editor and the action dispatcher so the
 /// refusal and the disabled tooltip read the same.
-pub const ROLE_WRITE_MISSING: &str =
-    "this daemon does not advertise role-write; the view is read-only";
+pub const ROLE_WRITE_MISSING: &str = "this build cannot save roles; the view is read-only";
 
 /// One role or moderation event, kept for the read-only audit view.
 ///
@@ -1858,7 +2039,7 @@ pub struct PermissionRow {
 }
 
 /// Every defined bit, in bit order. Bit 18 is deliberately absent.
-pub const PERMISSION_ROWS: [PermissionRow; 18] = [
+pub const PERMISSION_ROWS: [PermissionRow; 19] = [
     PermissionRow {
         bit: Permission::VIEW_CHANNEL,
         name: "VIEW_CHANNEL",
@@ -1985,6 +2166,13 @@ pub const PERMISSION_ROWS: [PermissionRow; 18] = [
         group: PermissionGroup::Messages,
         reserved: true,
     },
+    PermissionRow {
+        bit: Permission::MANAGE_PEERS,
+        name: "MANAGE_PEERS",
+        label: "manage peers",
+        group: PermissionGroup::Administration,
+        reserved: false,
+    },
 ];
 
 /// A short human summary of a bit set for a role row.
@@ -2027,6 +2215,26 @@ pub struct ThreadContext {
     /// when the thread was opened.
     pub author: Option<AuthorId>,
     pub excerpt: Option<String>,
+}
+
+/// How many distinct errors the window keeps. A bounded list keeps a repeating
+/// operational condition from growing the process without limit; the count on
+/// each entry records how often it was seen.
+pub const MAX_ERROR_ENTRIES: usize = 50;
+
+/// One deduplicated entry in the in-memory error list.
+///
+/// Only the registry id is stored. The dialog resolves it back through
+/// `error_code_by_id`, so the raw daemon message (which can carry an author,
+/// a peer, a socket or a path) never enters the list or a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErrorEntry {
+    /// The stable `OVVC-E-NNNN` id, valid for the life of the process.
+    pub code: &'static str,
+    /// When the code was last seen, in Unix milliseconds.
+    pub at_ms: u64,
+    /// How many times the code has been seen since the list was cleared.
+    pub count: u32,
 }
 
 #[derive(Default)]
@@ -2130,6 +2338,12 @@ pub struct AppState {
     pub voice: VoiceUi,
     /// The audio devices the daemon can open, for the settings pickers.
     pub audio_devices: Vec<AudioDeviceDto>,
+    /// Camera and screen capture tuning from the daemon, when it advertises
+    /// the `video-options` capability. `None` on an older daemon.
+    pub video_options: Option<VideoOptions>,
+    /// A video-options write was refused, so the next frame re-reads the
+    /// daemon's values instead of keeping the optimistic copy.
+    pub video_options_stale: bool,
     /// The capture and playback devices currently selected. Empty until the
     /// daemon answers, and the UI treats an empty name as `default`.
     pub capture_device: String,
@@ -2161,6 +2375,13 @@ pub struct AppState {
     /// wildcard and LAN listeners, not the router's public address, so the
     /// person enters the forwarded address here and it is put into invites.
     pub network_public: String,
+    /// Ask the router for a mapping on the next connect. This is a per-user
+    /// transport choice, applied to every commune this device opens.
+    pub network_upnp: bool,
+    /// Ask the router through NAT-PMP on the next connect.
+    pub network_natpmp: bool,
+    /// Comma- or space-separated STUN endpoints for NAT classification.
+    pub network_stun: String,
 
     pub composer: String,
     pub reply_to: Option<(EventId, AuthorId, String)>,
@@ -2171,6 +2392,11 @@ pub struct AppState {
     pub error_class: Option<ErrorClass>,
     /// The daemon log a bug-class error names.
     pub error_log: Option<String>,
+    /// The bounded, deduplicated error list the `errors` dialog reads. The raw
+    /// daemon message never enters it; each entry is a registry id.
+    pub error_entries: Vec<ErrorEntry>,
+    /// The registry id selected in the errors dialog.
+    pub error_selected: Option<String>,
     pub notice: Option<String>,
 
     pub show_members: bool,
@@ -2187,6 +2413,8 @@ pub struct AppState {
     pub density: ovvc_frontend::Density,
     pub dialog: Dialog,
     pub dialog_input: String,
+    /// The commune a leave/delete confirmation is naming.
+    pub commune_action: Option<GuildId>,
     pub invite_code: String,
     pub display_name: String,
     pub join_code: String,
@@ -2203,6 +2431,9 @@ pub struct AppState {
     /// Edit mode and the fields it owns. They are only sent after trimming and
     /// validation, so a half-typed link never leaves the window.
     pub profile_editing: bool,
+    /// Set by an explicit edit request; the profile reply then enters edit
+    /// mode instead of showing the read-only card.
+    pub profile_edit_on_load: bool,
     pub profile_saving: bool,
     pub profile_about: String,
     pub profile_pronouns: String,
@@ -2267,6 +2498,21 @@ pub struct AppState {
     /// Zero means nothing has been sent since the session joined.
     pub presence_sent_at_ms: u64,
     pub settings_tab: SettingsTab,
+    /// The left nav's search filter. Typing filters sections by label; Escape
+    /// clears it before it closes the page.
+    pub settings_search: String,
+    /// The daemon's local social settings, replaced from every read and write
+    /// reply so this window never claims a value the daemon does not hold.
+    pub social: SocialSettings,
+    /// Every relationship the daemon's graph holds, including blocked rows.
+    pub friends: Vec<FriendEntry>,
+    /// A settings or friend write was refused, so the next frame reads again.
+    pub social_stale: bool,
+    pub friends_stale: bool,
+    /// The settings row the contextual rail is describing. It follows keyboard
+    /// focus and mouse hover and keeps its last value so the rail does not
+    /// flicker between rows.
+    pub settings_focus: Option<SettingsFocus>,
     /// Quiet-hours fields as `HH:MM` text so a half-typed value does not jump.
     pub quiet_start: String,
     pub quiet_end: String,
@@ -2283,8 +2529,6 @@ pub struct AppState {
     /// `Some` while the full-page setup flow is open.
     pub wizard_step: Option<WizardStep>,
     pub wizard_name: String,
-    /// Step 01's optional pronouns row.
-    pub wizard_pronouns: String,
     /// Step 02's editable bio, published once a commune exists.
     pub wizard_bio: String,
     /// Start a commune here or join the one a friend already invited us to.
@@ -2312,6 +2556,56 @@ impl AppState {
             network_listen: "/ip4/0.0.0.0/tcp/41000".to_string(),
             ..Self::default()
         }
+    }
+
+    /// Record a registry code in the error list and show it in the errors
+    /// dialog. The raw message is deliberately not a parameter: the caller
+    /// keeps any safe local copy in [`Self::error`] for compatibility, and the
+    /// dialog only ever reads the database text.
+    pub fn push_error(&mut self, code: &'static ErrorCode) {
+        let at_ms = ovvc_control::now_ms();
+        if let Some(index) = self
+            .error_entries
+            .iter()
+            .position(|entry| entry.code == code.id)
+        {
+            let mut entry = self.error_entries.remove(index);
+            entry.count = entry.count.saturating_add(1);
+            entry.at_ms = at_ms;
+            self.error_entries.insert(0, entry);
+        } else {
+            self.error_entries.insert(
+                0,
+                ErrorEntry {
+                    code: code.id,
+                    at_ms,
+                    count: 1,
+                },
+            );
+            self.error_entries.truncate(MAX_ERROR_ENTRIES);
+        }
+    }
+
+    /// Record the registry code for a classified diagnostic.
+    pub fn push_diagnostic(&mut self, diagnostic: &Diagnostic) {
+        let code = ovvc_frontend::error_code_for(diagnostic.class, diagnostic.context.as_deref());
+        self.push_error(code);
+    }
+
+    /// Record a local frontend failure. `context` is the daemon's stable label
+    /// when the site has one; otherwise the class fallback code is used.
+    pub fn report(&mut self, class: ErrorClass, context: Option<&str>, message: impl Into<String>) {
+        let message = message.into();
+        // A daemon refusal that carries a stable token names a more specific
+        // code than the request tag can. This is what makes `PEER_BLOCKED` and
+        // an older daemon's `DM_FRIENDS_ONLY` reachable in the dialog.
+        let context = ["PEER_BLOCKED", "DM_FRIENDS_ONLY"]
+            .into_iter()
+            .find(|token| message.starts_with(token))
+            .or(context);
+        self.push_error(ovvc_frontend::error_code_for(class, context));
+        self.error_class = Some(class);
+        self.error = Some(message);
     }
 
     /// Whether the daemon reports `guild_id` as networked.
@@ -2581,7 +2875,7 @@ impl AppState {
             return Some("creating threads needs CREATE_THREADS".to_string());
         }
         if !self.supports_capability(CAP_THREADS) {
-            return Some("this daemon does not advertise threads".to_string());
+            return Some("threads are not available in this build".to_string());
         }
         None
     }
@@ -2983,6 +3277,7 @@ impl AppState {
         self.profile_loading = false;
         self.profile_stale = true;
         self.profile_editing = false;
+        self.profile_edit_on_load = false;
         self.profile_saving = false;
         self.profile_about.clear();
         self.profile_pronouns.clear();
@@ -3004,6 +3299,7 @@ impl AppState {
         self.profile_loading = false;
         self.profile_stale = false;
         self.profile_editing = false;
+        self.profile_edit_on_load = false;
         self.profile_saving = false;
         self.dm_opening = None;
         self.profile_about.clear();
@@ -3260,7 +3556,7 @@ impl AppState {
                 }
                 self.capabilities = state.capabilities;
             }
-            Message::BridgeError(error) => self.error = Some(error),
+            Message::BridgeError(error) => self.report(ErrorClass::Operational, None, error),
             // The application answers a resync by clearing its request flags,
             // not by folding it into the view state.
             Message::Resync => {}
@@ -3282,22 +3578,59 @@ impl AppState {
                     ));
                 }
                 Err(error) => {
-                    self.error = Some(format!("could not attach {}: {error}", path.display()));
+                    self.report(
+                        ErrorClass::User,
+                        Some("attachment"),
+                        format!("could not attach {}: {error}", path.display()),
+                    );
                 }
             },
             Message::AttachmentSaved { name, result } => match result {
                 Ok(path) => {
                     self.notice = Some(format!("saved {name} to {}", path.display()));
                     if let Err(error) = open_path(&path) {
-                        self.error = Some(format!(
-                            "saved {}, but could not open it: {error}",
-                            path.display()
-                        ));
+                        self.report(
+                            ErrorClass::Operational,
+                            Some("files"),
+                            format!("saved {}, but could not open it: {error}", path.display()),
+                        );
                     }
                 }
-                Err(error) => self.error = Some(attachment_save_message(&name, &error)),
+                Err(error) => self.report(
+                    ErrorClass::User,
+                    Some("attachment"),
+                    attachment_save_message(&name, &error),
+                ),
             },
         }
+    }
+
+    /// Return to chat after leaving a commune. Its history stays local, so the
+    /// guild row is not removed; the selection and the call state are.
+    fn finish_leave(&mut self, guild_id: GuildId) {
+        if self.selected_guild == Some(guild_id) {
+            self.selected_guild = None;
+            self.channels.clear();
+            self.members.clear();
+            self.selected_channel = None;
+            self.connection = None;
+            self.voice.clear_all();
+        }
+        self.screen = ScreenView::Chat;
+        self.dialog = Dialog::None;
+        self.commune_action = None;
+    }
+
+    /// Return to chat after deleting the local copy. Unlike leaving, the
+    /// commune row and any direct row for it must disappear.
+    fn finish_delete(&mut self, guild_id: GuildId) {
+        self.guilds.retain(|guild| guild.id != guild_id);
+        self.direct_messages
+            .retain(|conversation| conversation.guild.id != guild_id);
+        if self.dm.selected == Some(guild_id) {
+            self.dm.close_window();
+        }
+        self.finish_leave(guild_id);
     }
 
     pub fn apply_reply(&mut self, tag: RequestTag, result: Result<Reply, IpcError>) {
@@ -3316,6 +3649,19 @@ impl AppState {
                 // does not hold. Ask for the real settings on the next frame.
                 if matches!(tag, RequestTag::SetNotificationSettings) {
                     self.settings_stale = true;
+                }
+                if matches!(tag, RequestTag::VideoOptions) {
+                    self.video_options_stale = true;
+                }
+                if matches!(tag, RequestTag::SetSocialSettings) {
+                    self.social_stale = true;
+                }
+                if matches!(
+                    tag,
+                    RequestTag::SocialSettings | RequestTag::Friends | RequestTag::PeerBlock
+                ) {
+                    self.social_stale = true;
+                    self.friends_stale = true;
                 }
                 // A failed profile read must stop the loading marker without
                 // clearing `profile_stale`, so it does not become a retry loop;
@@ -3342,7 +3688,8 @@ impl AppState {
                         | RequestTag::DmVoiceLeave { .. }
                         | RequestTag::DmVoiceState { .. }
                 ) {
-                    self.dm.call_error = Some(error.message.clone());
+                    let code = ovvc_frontend::error_code_for(error.class(), Some("dm call"));
+                    self.dm.call_code = Some(code.id);
                     self.dm.call_refresh = false;
                 }
                 // A refused capture (no camera backend, a cancelled portal, a
@@ -3394,11 +3741,20 @@ impl AppState {
                 }
                 // A visibility refusal on a blob reads as "not available to
                 // you", never as a missing file or a retry prompt.
-                self.error = Some(if is_visibility_refusal(&error.message) {
+                let class = error.class();
+                let message = if is_visibility_refusal(&error.message) {
                     format!("not available to you: {}", error.message)
                 } else {
                     error.message
-                });
+                };
+                // A stable refusal token names a more specific code than the
+                // request tag can. This is what makes `PEER_BLOCKED` (and an
+                // older daemon's `DM_FRIENDS_ONLY`) reachable in the dialog.
+                let context = ["PEER_BLOCKED", "DM_FRIENDS_ONLY"]
+                    .into_iter()
+                    .find(|token| message.starts_with(token))
+                    .or_else(|| context_for_tag(&tag));
+                self.report(class, context, message);
                 return;
             }
         };
@@ -3503,6 +3859,33 @@ impl AppState {
                 self.capture_device = capture_device;
                 self.playback_device = playback_device;
             }
+            (RequestTag::VideoOptions, Reply::VideoOptions(options)) => {
+                self.video_options = Some(options);
+                self.video_options_stale = false;
+            }
+            (RequestTag::LeaveGuild { guild_id }, Reply::Unit) => {
+                self.finish_leave(guild_id);
+            }
+            (RequestTag::DeleteGuild { guild_id }, Reply::Unit) => {
+                self.finish_delete(guild_id);
+            }
+            (RequestTag::SocialSettings, Reply::SocialSettings(settings)) => {
+                self.social = settings;
+                self.social_stale = false;
+            }
+            (RequestTag::Friends, Reply::Friends(friends)) => {
+                self.friends = friends;
+                self.friends_stale = false;
+            }
+            (RequestTag::PeerBlock, Reply::Friends(friends)) => {
+                self.friends = friends;
+                self.friends_stale = false;
+            }
+            (RequestTag::FriendWrite, Reply::Event(_)) => {
+                // The signed event is applied to the graph and comes back as
+                // `FriendsChanged`; do not claim a row before then.
+                self.friends_stale = true;
+            }
             (RequestTag::Members(guild_id), Reply::Members(members)) => {
                 if self.selected_guild == Some(guild_id) {
                     self.members = members;
@@ -3602,7 +3985,7 @@ impl AppState {
                 if self.dm.selected == Some(guild_id) {
                     self.dm.call_channel = Some(channel_id);
                     self.dm.call_voice = Some(snapshot);
-                    self.dm.call_error = None;
+                    self.dm.call_code = None;
                     self.dm.call_refresh = true;
                 }
             }
@@ -3637,7 +4020,7 @@ impl AppState {
                 if self.dm.selected == Some(guild_id) {
                     self.dm.call_channel = Some(channel_id);
                     self.dm.call_voice = snapshot;
-                    self.dm.call_error = None;
+                    self.dm.call_code = None;
                 }
             }
             (
@@ -3776,8 +4159,11 @@ impl AppState {
                 self.join_code.clear();
             }
             (RequestTag::JoinGuild, Reply::Guild(None)) => {
-                self.error =
-                    Some("the invite named a commune the daemon could not load".to_string());
+                self.report(
+                    ErrorClass::User,
+                    Some("join"),
+                    "the invite named a commune the daemon could not load",
+                );
             }
             (RequestTag::Connection(guild_id), Reply::Connection(connection)) => {
                 if self.selected_guild == Some(guild_id) {
@@ -3811,9 +4197,7 @@ impl AppState {
                 // online once a connection snapshot or a Listening event says
                 // so, so the strip says what is actually being waited on.
                 self.connect_requested = Some(guild_id);
-                self.notice = Some(
-                    "connecting: waiting for the daemon to report a listen address".to_string(),
-                );
+                self.notice = Some("connecting: waiting for a listen address".to_string());
             }
             (RequestTag::Disconnect(guild_id), Reply::Unit) => {
                 self.connect_requested = None;
@@ -3822,7 +4206,9 @@ impl AppState {
             }
             (RequestTag::CreateInvite(_), Reply::Invite(invite)) => match invite.encode() {
                 Ok(code) => self.invite_code = code,
-                Err(error) => self.error = Some(error.to_string()),
+                Err(error) => {
+                    self.report(ErrorClass::User, Some("invite"), error.to_string());
+                }
             },
             (RequestTag::MemberProfile { guild_id, author }, Reply::Member(profile)) => {
                 // A reply for a closed or replaced dialog is dropped: the tag
@@ -3836,6 +4222,9 @@ impl AppState {
                     self.profile = Some(profile);
                     self.profile_loading = false;
                     self.profile_stale = false;
+                    if std::mem::take(&mut self.profile_edit_on_load) {
+                        self.begin_profile_edit();
+                    }
                 }
             }
             (RequestTag::AvatarProfile { guild_id, author }, Reply::Member(profile)) => {
@@ -4269,17 +4658,19 @@ impl AppState {
 
     // --- live events ------------------------------------------------------
 
-    /// Record a classified diagnostic for the alert strip.
+    /// Record a classified diagnostic for the errors dialog and diagnostics.
     ///
     /// The daemon names media failures with several prefixes: the start-up
     /// path says WebRTC, while the manager reports `peer <id> connection
     /// failed` and rejects candidates and invalid RTP. Keep one for the VOICE
-    /// panel, because the generic alert strip is dismissed too easily to
-    /// explain a call that connected the control session but no audio.
+    /// panel, because the errors dialog is not where a call's media path is
+    /// explained. The registry code, not the message, is what the error
+    /// surface shows.
     fn apply_diagnostic(&mut self, diagnostic: Diagnostic) {
         if is_voice_media_error(&diagnostic.message) && self.voice.channel.is_some() {
             self.voice.error = Some(diagnostic.message.clone());
         }
+        self.push_diagnostic(&diagnostic);
         self.error_class = Some(diagnostic.class);
         self.error_log = diagnostic.log_path;
         self.error = Some(diagnostic.message);
@@ -4540,6 +4931,10 @@ impl AppState {
                     );
                 }
             }
+            DaemonEvent::FriendsChanged { friends } => {
+                self.friends = friends;
+                self.friends_stale = false;
+            }
             DaemonEvent::Synced { .. }
             | DaemonEvent::HolePunch { .. }
             | DaemonEvent::Control { .. } => {}
@@ -4571,13 +4966,15 @@ impl AppState {
                     ));
                 }
             }
-            DaemonEvent::Error { guild_id, message }
+            DaemonEvent::Error { guild_id, .. }
                 if guild_id.is_none() || guild_id == self.selected_guild =>
             {
-                // A legacy daemon has no class. Treat its error as an
-                // operational warning rather than a bug and let the alert
-                // strip label it accordingly.
-                self.apply_diagnostic(Diagnostic::operational(message).with_guild(guild_id));
+                // A legacy daemon has no class. Push the operational fallback
+                // and never keep the wire message: it can name a peer id or a
+                // socket, and only the registry sentence may be rendered.
+                let code = ovvc_frontend::error_code_for(ErrorClass::Operational, None);
+                self.push_error(code);
+                self.error_class = Some(ErrorClass::Operational);
             }
             DaemonEvent::Diagnostic(diagnostic)
                 if diagnostic.guild_id.is_none() || diagnostic.guild_id == self.selected_guild =>
@@ -6603,6 +7000,27 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_profile_request_starts_in_edit_mode_when_the_reply_lands() {
+        let mut state = AppState::new();
+        let me = identity();
+        state.identity = Some(me.author_id());
+        state.open_profile(guild().id, me.author_id());
+        state.profile_edit_on_load = true;
+        state.apply_reply(
+            RequestTag::MemberProfile {
+                guild_id: guild().id,
+                author: me.author_id(),
+            },
+            Ok(Reply::Member(profile_for(me.author_id(), "Conleth"))),
+        );
+        assert!(
+            state.profile_editing,
+            "the explicit edit request did not open the editor"
+        );
+        assert_eq!(state.profile_about, "about text");
+    }
+
+    #[test]
     fn own_profile_edits_are_trimmed_before_saving() {
         let mut state = AppState::new();
         let me = identity();
@@ -7080,15 +7498,17 @@ mod tests {
         assert_eq!(state.error.as_deref(), Some("an impossible state"));
         assert_eq!(state.error_class, Some(ErrorClass::Bug));
         assert_eq!(state.error_log.as_deref(), Some("/tmp/ovvc/daemon.log"));
+        assert_eq!(state.error_entries[0].code, "OVVC-E-0001");
 
-        // A peer going offline is operational: the strip still shows it, but
-        // with a warning class rather than the bug colour.
+        // A peer going offline is operational: the errors dialog shows a
+        // warning-class code, never the raw message.
         state.apply_event(DaemonEvent::Diagnostic(
             Diagnostic::operational("peer 3f2a went offline").with_guild(Some(guild_id)),
         ));
         assert_eq!(state.error_class, Some(ErrorClass::Operational));
         assert_eq!(state.error_log, None);
         assert_eq!(state.error.as_deref(), Some("peer 3f2a went offline"));
+        assert_eq!(state.error_entries[0].code, "OVVC-E-0100");
     }
 
     #[test]
@@ -7101,7 +7521,45 @@ mod tests {
             message: "peer 3f2a connection failed".to_string(),
         });
         assert_eq!(state.error_class, Some(ErrorClass::Operational));
-        assert_eq!(state.error.as_deref(), Some("peer 3f2a connection failed"));
+        assert_eq!(
+            state.error, None,
+            "the wire message must not be stored or rendered"
+        );
+        assert_eq!(state.error_entries[0].code, "OVVC-E-0100");
+    }
+
+    #[test]
+    fn push_error_dedupes_increments_and_caps_the_list() {
+        let mut state = AppState::new();
+        let network = ovvc_frontend::error_code_for(ErrorClass::Operational, Some("network"));
+        let profile = ovvc_frontend::error_code_for(ErrorClass::User, Some("profile"));
+
+        state.push_error(network);
+        state.push_error(profile);
+        state.push_error(network);
+
+        assert_eq!(state.error_entries.len(), 2, "codes must be deduplicated");
+        assert_eq!(state.error_entries[0].code, network.id);
+        assert_eq!(state.error_entries[0].count, 2, "the repeat increments");
+        assert_eq!(state.error_entries[1].code, profile.id);
+        assert_eq!(state.error_entries[1].count, 1);
+
+        // Fill the list to the cap with entries the new code does not match.
+        state.error_entries.clear();
+        for _ in 0..MAX_ERROR_ENTRIES {
+            state.error_entries.push(ErrorEntry {
+                code: "OVVC-E-9999",
+                at_ms: 0,
+                count: 1,
+            });
+        }
+        state.push_error(profile);
+        assert_eq!(
+            state.error_entries.len(),
+            MAX_ERROR_ENTRIES,
+            "the list must stay bounded"
+        );
+        assert_eq!(state.error_entries[0].code, profile.id);
     }
 
     #[test]
@@ -7111,41 +7569,37 @@ mod tests {
         let channel_id = ChannelId([3; 16]);
         state.selected_guild = Some(guild_id);
         state.selected_channel = Some(channel_id);
+        // The classified path is the one that carries the message for the
+        // voice panel. A legacy `Error` event is unclassified and only earns
+        // the operational code.
+        let media = |message: &str| {
+            DaemonEvent::Diagnostic(Diagnostic::operational(message).with_guild(Some(guild_id)))
+        };
 
-        // Not in a call: there is no panel to annotate, so only the generic
-        // alert strip carries the error.
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "could not connect WebRTC peer 3f2a: timed out".to_string(),
-        });
+        // Not in a call: there is no panel to annotate, so the error list is
+        // the only home for the failure.
+        state.apply_event(media("could not connect WebRTC peer 3f2a: timed out"));
         assert!(state.voice.error.is_none());
-        assert!(state.error.is_some());
+        assert!(!state.error_entries.is_empty());
 
         state.voice.guild = Some(guild_id);
         state.voice.channel = Some(channel_id);
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "could not connect WebRTC peer 3f2a: timed out".to_string(),
-        });
+        state.apply_event(media("could not connect WebRTC peer 3f2a: timed out"));
         assert_eq!(
             state.voice.error.as_deref(),
             Some("could not connect WebRTC peer 3f2a: timed out")
         );
 
         // Runtime manager failures do not carry the word WebRTC.
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "peer 3f2a connection failed".to_string(),
-        });
+        state.apply_event(media("peer 3f2a connection failed"));
         assert_eq!(
             state.voice.error.as_deref(),
             Some("peer 3f2a connection failed")
         );
 
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "candidate from 3f2a rejected: address is not permitted".to_string(),
-        });
+        state.apply_event(media(
+            "candidate from 3f2a rejected: address is not permitted",
+        ));
         assert_eq!(
             state.voice.error.as_deref(),
             Some("candidate from 3f2a rejected: address is not permitted")
@@ -7153,26 +7607,19 @@ mod tests {
 
         // A peer with no usable media key, and a frame that fails to decrypt,
         // both mean the call has no media even though the control session is up.
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "peer 3f2a has no usable media key at epoch 2; media not sent".to_string(),
-        });
+        state.apply_event(media(
+            "peer 3f2a has no usable media key at epoch 2; media not sent",
+        ));
         assert_eq!(
             state.voice.error.as_deref(),
             Some("peer 3f2a has no usable media key at epoch 2; media not sent")
         );
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "could not publish the media key: channel not found".to_string(),
-        });
+        state.apply_event(media("could not publish the media key: channel not found"));
         assert_eq!(
             state.voice.error.as_deref(),
             Some("could not publish the media key: channel not found")
         );
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "media frame from 3f2a failed to decrypt".to_string(),
-        });
+        state.apply_event(media("media frame from 3f2a failed to decrypt"));
         assert_eq!(
             state.voice.error.as_deref(),
             Some("media frame from 3f2a failed to decrypt")
@@ -7180,10 +7627,7 @@ mod tests {
 
         // An error from another subsystem is not a media-path failure.
         state.voice.error = None;
-        state.apply_event(DaemonEvent::Error {
-            guild_id: Some(guild_id),
-            message: "member not found".to_string(),
-        });
+        state.apply_event(media("member not found"));
         assert!(state.voice.error.is_none());
 
         state.voice.error = Some("could not start WebRTC media".to_string());
@@ -7357,7 +7801,31 @@ mod tests {
             state.dm.call_voice.as_ref().map(|voice| voice.channel_id),
             Some(channel)
         );
-        assert!(state.dm.call_error.is_none());
+        assert!(state.dm.call_code.is_none());
+    }
+
+    #[test]
+    fn a_refused_dm_call_records_the_registry_code_not_the_message() {
+        let dm_guild = GuildId([2; 32]);
+        let mut state = AppState::new();
+        state.dm.open_window();
+        state.dm.select(dm_guild);
+
+        state.apply_reply(
+            RequestTag::DmCall { guild_id: dm_guild },
+            Err(IpcError::not_found("peer 3f2a has no usable media key")),
+        );
+
+        let expected = ovvc_frontend::error_code_for(ErrorClass::User, Some("dm call"));
+        assert_eq!(state.dm.call_code, Some(expected.id));
+        assert_eq!(state.error_entries[0].code, expected.id);
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("3f2a")),
+            "the diagnostics copy still keeps the message"
+        );
     }
 
     #[test]
@@ -7735,5 +8203,96 @@ mod tests {
         assert_eq!(state.dm.messages[0].body, "hello from the dm window");
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].body, "commune");
+    }
+
+    #[test]
+    fn social_replies_and_friends_changed_replace_the_daemon_view() {
+        use ovvc_ipc::{FriendEntry, FriendState, PresencePolicy, RequestPolicy};
+
+        let mut state = AppState::new();
+        let settings = SocialSettings {
+            allow_non_friend_dms: false,
+            requests: RequestPolicy::Nobody,
+            presence: PresencePolicy::Everyone,
+        };
+        state.apply_reply(
+            RequestTag::SocialSettings,
+            Ok(Reply::SocialSettings(settings.clone())),
+        );
+        assert_eq!(state.social, settings);
+
+        let friend = FriendEntry {
+            author: AuthorId([7; 32]),
+            state: FriendState::Incoming,
+            last_event: None,
+            last_lamport: 0,
+        };
+        state.apply_reply(
+            RequestTag::Friends,
+            Ok(Reply::Friends(vec![friend.clone()])),
+        );
+        assert_eq!(state.friends, vec![friend]);
+        state.apply_event(DaemonEvent::FriendsChanged {
+            friends: Vec::new(),
+        });
+        assert!(state.friends.is_empty());
+    }
+
+    #[test]
+    fn a_refused_video_write_marks_the_options_stale() {
+        let mut state = AppState::new();
+        state.video_options_stale = false;
+        state.apply_reply(
+            RequestTag::VideoOptions,
+            Err(IpcError::invalid("the encoder refused the change")),
+        );
+        assert!(state.video_options_stale);
+    }
+
+    #[test]
+    fn leave_keeps_the_commune_and_delete_removes_it() {
+        let mut state = AppState::new();
+        let guild = ovvc_core::GuildId([42; 32]);
+        state.guilds.push(ovvc_core::GuildMeta {
+            id: guild,
+            name: "keep me".to_string(),
+            founder: AuthorId([1; 32]),
+            created_at: 1,
+        });
+        state.selected_guild = Some(guild);
+
+        state.apply_reply(RequestTag::LeaveGuild { guild_id: guild }, Ok(Reply::Unit));
+        assert_eq!(state.screen, ScreenView::Chat);
+        assert_eq!(state.selected_guild, None);
+        assert!(
+            state.guilds.iter().any(|item| item.id == guild),
+            "leaving keeps the local row"
+        );
+
+        state.selected_guild = Some(guild);
+        state.apply_reply(RequestTag::DeleteGuild { guild_id: guild }, Ok(Reply::Unit));
+        assert!(!state.guilds.iter().any(|item| item.id == guild));
+        assert_eq!(state.selected_guild, None);
+    }
+
+    #[test]
+    fn social_defaults_match_the_daemon_and_round_trip() {
+        use ovvc_ipc::{PresencePolicy, RequestPolicy};
+
+        let mut state = AppState::new();
+        assert!(state.social.allow_non_friend_dms);
+        assert_eq!(state.social.requests, RequestPolicy::Everyone);
+        assert_eq!(state.social.presence, PresencePolicy::Friends);
+        assert_eq!(state.social.requests.label(), "everyone");
+        assert_eq!(state.social.presence.label(), "friends");
+
+        state.social.allow_non_friend_dms = false;
+        state.social.requests = RequestPolicy::Nobody;
+        state.social.presence = PresencePolicy::Everyone;
+        assert!(!state.social.allow_non_friend_dms);
+        assert_eq!(state.social.requests, RequestPolicy::Nobody);
+        assert_eq!(state.social.presence, PresencePolicy::Everyone);
+        assert_eq!(state.social.requests.label(), "nobody");
+        assert_eq!(state.social.presence.label(), "everyone");
     }
 }

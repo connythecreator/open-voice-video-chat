@@ -19,7 +19,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{self, Sender};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use crate::candidates::local_host_addresses;
 use crate::config::RtcConfig;
@@ -29,6 +29,69 @@ use crate::signal::RtcSignal;
 
 /// Bound on candidates buffered before the remote description is applied.
 const MAX_PENDING_CANDIDATES: usize = 32;
+
+/// How long a video sample may wait for the driver before it is stale.
+///
+/// Video replaces itself: a frame that is already this old when the driver is
+/// finally free is worth more as a keyframe request than as a picture, because
+/// every frame sent after it would arrive late too.
+const MAX_VIDEO_AGE: Duration = Duration::from_millis(250);
+
+/// One encoded video sample handed to the driver.
+struct VideoJob {
+    payload: Vec<u8>,
+    timestamp_90k: u64,
+    enqueued: Instant,
+}
+
+/// Whether a queued video sample is too old to be worth writing.
+fn video_is_stale(job: &VideoJob) -> bool {
+    job.enqueued.elapsed() > MAX_VIDEO_AGE
+}
+
+/// A one-slot, newest-wins handoff for outbound video.
+///
+/// Video is not like audio: a FIFO that grows while the transport is busy only
+/// adds delay to pictures that are already stale. The producer therefore
+/// overwrites the pending sample instead of queueing behind it, so a slow
+/// network path can never build the multi-second backlog a bounded `mpsc` would
+/// (at 15 fps, a 32-deep queue is more than two seconds of latency).
+///
+/// Replacing an undelivered sample breaks VP9 inter-frame references, so the
+/// caller records a keyframe request that the daemon can answer.
+#[derive(Default)]
+struct VideoLane {
+    slot: Mutex<Option<VideoJob>>,
+    notify: Notify,
+}
+
+impl VideoLane {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Store `job` as the newest sample, replacing any unsent one.
+    ///
+    /// Returns `true` when a pending sample was dropped to make room.
+    fn push(&self, job: VideoJob) -> bool {
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dropped = slot.replace(job).is_some();
+        drop(slot);
+        self.notify.notify_one();
+        dropped
+    }
+
+    /// Take the newest sample, if any.
+    fn take(&self) -> Option<VideoJob> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
 
 /// What the driver reports about one peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,14 +132,7 @@ pub(crate) enum PeerCommand {
     ApplyOffer(SdpOffer),
     ApplyAnswer(SdpAnswer),
     AddCandidate(Candidate),
-    WriteMedia {
-        payload: Vec<u8>,
-        frame_ms: u16,
-    },
-    WriteVideo {
-        payload: Vec<u8>,
-        timestamp_90k: u64,
-    },
+    WriteMedia { payload: Vec<u8>, frame_ms: u16 },
     Stats(oneshot::Sender<RtcPeerStats>),
     Close(oneshot::Sender<()>),
 }
@@ -106,6 +162,11 @@ pub(crate) struct PeerShared {
     call_decrypt_errors: Arc<AtomicU64>,
     last_wire: Mutex<Option<WireFingerprint>>,
     stats: Mutex<PeerStatsCache>,
+    /// Set when a video sample was dropped and the capture must key the next
+    /// frame, or when the remote asked for a keyframe (RTCP PLI).
+    keyframe_requested: AtomicBool,
+    /// Outbound video samples dropped because the driver was behind.
+    video_dropped: AtomicU64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -126,6 +187,8 @@ impl PeerShared {
             call_decrypt_errors: decrypt_errors,
             last_wire: Mutex::new(None),
             stats: Mutex::new(PeerStatsCache::default()),
+            keyframe_requested: AtomicBool::new(false),
+            video_dropped: AtomicU64::new(0),
         }
     }
 
@@ -157,6 +220,25 @@ impl PeerShared {
     pub(crate) fn count_decrypt_error(&self) {
         self.decrypt_errors.fetch_add(1, Ordering::Relaxed);
         self.call_decrypt_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Ask the capture pipeline to key the next frame.
+    fn request_keyframe(&self) {
+        self.keyframe_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Read and clear the pending keyframe request.
+    pub(crate) fn take_keyframe_request(&self) -> bool {
+        self.keyframe_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// Count one outbound video sample the driver never wrote.
+    fn count_video_drop(&self) {
+        self.video_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn video_dropped(&self) -> u64 {
+        self.video_dropped.load(Ordering::Relaxed)
     }
 
     pub(crate) fn last_wire_fingerprint(&self) -> Option<WireFingerprint> {
@@ -191,6 +273,7 @@ impl PeerShared {
             e2ee: false,
             key_epoch: None,
             decrypt_errors: self.decrypt_errors.load(Ordering::Relaxed),
+            video_dropped: self.video_dropped(),
         }
     }
 }
@@ -200,6 +283,7 @@ impl PeerShared {
 pub(crate) struct PeerHandle {
     tx: mpsc::Sender<PeerCommand>,
     shared: Arc<PeerShared>,
+    video: Arc<VideoLane>,
 }
 
 impl PeerHandle {
@@ -217,6 +301,11 @@ impl PeerHandle {
 
     pub(crate) fn last_wire_fingerprint(&self) -> Option<WireFingerprint> {
         self.shared.last_wire_fingerprint()
+    }
+
+    /// Whether this peer asked for a keyframe, clearing the request.
+    pub(crate) fn take_keyframe_request(&self) -> bool {
+        self.shared.take_keyframe_request()
     }
 
     pub(crate) fn shared(&self) -> &Arc<PeerShared> {
@@ -244,12 +333,22 @@ impl PeerHandle {
             .await
     }
 
-    pub(crate) async fn write_video(&self, payload: Vec<u8>, timestamp_90k: u64) -> Result<()> {
-        self.send(PeerCommand::WriteVideo {
+    /// Hand one encoded video sample to the driver, replacing any unsent one.
+    ///
+    /// This never blocks on the transport: a slow peer drops stale pictures
+    /// instead of stalling the call's video pump for every other peer and the
+    /// local preview. A dropped sample also asks for a keyframe, because the
+    /// frames that follow it reference it.
+    pub(crate) fn write_video(&self, payload: Vec<u8>, timestamp_90k: u64) {
+        let dropped = self.video.push(VideoJob {
             payload,
             timestamp_90k,
-        })
-        .await
+            enqueued: Instant::now(),
+        });
+        if dropped {
+            self.shared.count_video_drop();
+            self.shared.request_keyframe();
+        }
     }
 
     pub(crate) async fn stats(&self) -> Result<RtcPeerStats> {
@@ -352,6 +451,7 @@ pub(crate) async fn spawn_peer(
     drop(input_tx);
 
     let shared = Arc::new(PeerShared::new(Arc::clone(&crypto.decrypt_errors)));
+    let video = VideoLane::new();
     let (tx, rx) = mpsc::channel(32);
     tokio::spawn(driver(
         rtc,
@@ -359,6 +459,7 @@ pub(crate) async fn spawn_peer(
         input_rx,
         readers,
         rx,
+        Arc::clone(&video),
         Arc::clone(&shared),
         event_tx,
         remote,
@@ -367,7 +468,7 @@ pub(crate) async fn spawn_peer(
         crypto,
     ));
 
-    Ok(PeerHandle { tx, shared })
+    Ok(PeerHandle { tx, shared, video })
 }
 
 struct Inbound {
@@ -383,6 +484,7 @@ async fn driver(
     input_rx: mpsc::Receiver<Inbound>,
     readers: Vec<tokio::task::JoinHandle<()>>,
     commands: mpsc::Receiver<PeerCommand>,
+    video: Arc<VideoLane>,
     shared: Arc<PeerShared>,
     event_tx: Sender<RtcEvent>,
     remote: AuthorId,
@@ -391,7 +493,7 @@ async fn driver(
     crypto: MediaCrypto,
 ) {
     driver_loop(
-        rtc, sockets, input_rx, commands, shared, event_tx, remote, local, call_id, crypto,
+        rtc, sockets, input_rx, commands, video, shared, event_tx, remote, local, call_id, crypto,
     )
     .await;
     for reader in readers {
@@ -405,6 +507,7 @@ async fn driver_loop(
     sockets: Vec<(SocketAddr, Arc<UdpSocket>)>,
     mut input_rx: mpsc::Receiver<Inbound>,
     mut commands: mpsc::Receiver<PeerCommand>,
+    video: Arc<VideoLane>,
     shared: Arc<PeerShared>,
     event_tx: Sender<RtcEvent>,
     remote: AuthorId,
@@ -582,41 +685,6 @@ async fn driver_loop(
                             return;
                         }
                     }
-                    PeerCommand::WriteVideo {
-                        payload,
-                        timestamp_90k,
-                    } => {
-                        let Some(mid) = video_mid else {
-                            let _ = event_tx.try_send(RtcEvent::Error(format!(
-                                "peer {} has no negotiated video media yet",
-                                remote.short()
-                            )));
-                            continue;
-                        };
-                        let Some(writer) = rtc.writer(mid) else {
-                            let _ = event_tx.try_send(RtcEvent::Error(format!(
-                                "peer {} has no writer for the video media",
-                                remote.short()
-                            )));
-                            continue;
-                        };
-                        let Some(pt) = writer
-                            .payload_params()
-                            .find(|params| params.spec().codec == Codec::Vp9)
-                            .map(|params| params.pt())
-                        else {
-                            let _ = event_tx.try_send(RtcEvent::Error(format!(
-                                "peer {} has no negotiated VP9 payload type",
-                                remote.short()
-                            )));
-                            continue;
-                        };
-                        let media_time = MediaTime::new(timestamp_90k, Frequency::NINETY_KHZ);
-                        if let Err(err) = writer.write(pt, Instant::now(), media_time, payload) {
-                            fail(&shared, &event_tx, remote, format!("video write: {err}"));
-                            return;
-                        }
-                    }
                     PeerCommand::Stats(reply) => {
                         let _ = reply.send(shared.stats(remote));
                     }
@@ -626,6 +694,43 @@ async fn driver_loop(
                         let _ = reply.send(());
                         return;
                     }
+                }
+            }
+            _ = video.notify.notified() => {
+                // The producer replaces any unsent sample, so the driver always
+                // wakes to the newest picture and never drains a backlog.
+                let Some(job) = video.take() else {
+                    continue;
+                };
+                // A frame that waited this long is not worth sending: the
+                // frames after it are already newer and would arrive late too.
+                if video_is_stale(&job) {
+                    shared.count_video_drop();
+                    shared.request_keyframe();
+                    continue;
+                }
+                let Some(mid) = video_mid else {
+                    // Video is not negotiated yet. Later samples replace this
+                    // one, so there is nothing useful to keep.
+                    shared.count_video_drop();
+                    continue;
+                };
+                let Some(writer) = rtc.writer(mid) else {
+                    shared.count_video_drop();
+                    continue;
+                };
+                let Some(pt) = writer
+                    .payload_params()
+                    .find(|params| params.spec().codec == Codec::Vp9)
+                    .map(|params| params.pt())
+                else {
+                    shared.count_video_drop();
+                    continue;
+                };
+                let media_time = MediaTime::new(job.timestamp_90k, Frequency::NINETY_KHZ);
+                if let Err(err) = writer.write(pt, Instant::now(), media_time, job.payload) {
+                    fail(&shared, &event_tx, remote, format!("video write: {err}"));
+                    return;
                 }
             }
             inbound = input_rx.recv() => {
@@ -718,6 +823,10 @@ async fn drain_output(
                         cache.rtt_ms = rtt.map(|duration| duration.as_millis() as u32).unwrap_or(0);
                     }
                 }
+                // The remote lost a picture and asks us to key the stream. The
+                // capture pipeline owns the encoder, so record the request for
+                // the daemon to answer with a forced keyframe.
+                Event::KeyframeRequest(_) => shared.request_keyframe(),
                 Event::MediaIngressStats(stats) => {
                     if let Ok(mut cache) = shared.stats.lock() {
                         cache.bytes_received = stats.bytes;
@@ -912,5 +1021,187 @@ mod tests {
             "a malformed datagram must not fail the peer"
         );
         peer.close().await;
+    }
+
+    /// A stalled consumer must never grow a video backlog.
+    ///
+    /// This is the regression for the delayed screen share: with the old
+    /// command channel the producer blocked once 32 frames queued, and every
+    /// one of those frames was already stale (at 15 fps that is over two
+    /// seconds). The newest-wins lane keeps exactly one frame and drops the
+    /// rest, so memory and latency stay bounded no matter how slow the peer is.
+    #[test]
+    fn write_video_never_accumulates_behind_a_stalled_consumer() {
+        // The receiver is never polled, so it can never make room.
+        let (tx, _rx) = mpsc::channel(1);
+        let shared = Arc::new(PeerShared::new(Arc::new(AtomicU64::new(0))));
+        let video = VideoLane::new();
+        let handle = PeerHandle {
+            tx,
+            shared: Arc::clone(&shared),
+            video: Arc::clone(&video),
+        };
+
+        for i in 0..1_000u64 {
+            handle.write_video(vec![i as u8], i * 6_000);
+        }
+
+        let slot = video
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending = slot.as_ref().expect("the newest frame is kept");
+        assert_eq!(pending.timestamp_90k, 999 * 6_000, "the oldest is dropped");
+        drop(slot);
+
+        assert_eq!(
+            shared.video_dropped(),
+            999,
+            "one frame is retained, the rest drop"
+        );
+        assert!(
+            shared.take_keyframe_request(),
+            "a drop must ask the capture for a keyframe"
+        );
+        assert!(
+            !shared.take_keyframe_request(),
+            "reading the request clears it"
+        );
+    }
+
+    /// A sample that waited too long is dropped even if nothing replaced it.
+    #[test]
+    fn a_video_sample_older_than_the_limit_is_stale() {
+        let fresh = VideoJob {
+            payload: vec![0],
+            timestamp_90k: 0,
+            enqueued: Instant::now(),
+        };
+        assert!(!video_is_stale(&fresh));
+
+        let enqueued = Instant::now()
+            .checked_sub(MAX_VIDEO_AGE + Duration::from_millis(10))
+            .expect("a monotonic clock past the limit");
+        let stale = VideoJob {
+            payload: vec![0],
+            timestamp_90k: 0,
+            enqueued,
+        };
+        assert!(video_is_stale(&stale));
+    }
+
+    // --- Latency measurement -------------------------------------------------
+    //
+    // These run real frames through the two queue policies to show what the
+    // 15 fps producer and a transport that can only drain 5 fps actually add.
+    // They sleep, so they are ignored by default. Run with:
+    //   cargo test -p ovvc-rtc --lib video_queue_latency -- --ignored --nocapture
+
+    const PRODUCE_HZ: f64 = 15.0;
+    const CONSUME_HZ: f64 = 5.0;
+    const RUN_SECS: f64 = 6.0;
+
+    fn age_summary(mut ages: Vec<Duration>) -> (f64, f64, f64) {
+        if ages.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        ages.sort();
+        let at = |q: f64| {
+            let index = ((ages.len() - 1) as f64 * q).round() as usize;
+            ages[index].as_secs_f64() * 1_000.0
+        };
+        (
+            at(0.50),
+            at(0.95),
+            ages[ages.len() - 1].as_secs_f64() * 1_000.0,
+        )
+    }
+
+    fn job(index: u64) -> VideoJob {
+        VideoJob {
+            payload: vec![0u8; 16],
+            timestamp_90k: index * 6_000,
+            enqueued: Instant::now(),
+        }
+    }
+
+    /// The pre-fix shape: a 32-deep blocking FIFO for encoded video.
+    fn measure_fifo() -> (f64, f64, f64) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<VideoJob>(32);
+        let done = Arc::new(AtomicBool::new(false));
+        let producer_done = Arc::clone(&done);
+        let producer = std::thread::spawn(move || {
+            let start = Instant::now();
+            let interval = Duration::from_secs_f64(1.0 / PRODUCE_HZ);
+            let mut index = 0u64;
+            while start.elapsed().as_secs_f64() < RUN_SECS {
+                // Blocks once the 32 slots are full, exactly like
+                // `Sender::send().await` on the old command channel.
+                if tx.send(job(index)).is_err() {
+                    break;
+                }
+                index += 1;
+                std::thread::sleep(interval);
+            }
+            producer_done.store(true, Ordering::SeqCst);
+        });
+        let mut ages = Vec::new();
+        let interval = Duration::from_secs_f64(1.0 / CONSUME_HZ);
+        while !done.load(Ordering::SeqCst) {
+            std::thread::sleep(interval);
+            if let Ok(job) = rx.try_recv() {
+                ages.push(job.enqueued.elapsed());
+            }
+        }
+        while let Ok(job) = rx.try_recv() {
+            ages.push(job.enqueued.elapsed());
+        }
+        producer.join().expect("producer");
+        age_summary(ages)
+    }
+
+    /// The fixed shape: the newest sample only, older ones dropped.
+    fn measure_lane() -> (f64, f64, f64) {
+        let lane = VideoLane::new();
+        let producer_lane = Arc::clone(&lane);
+        let done = Arc::new(AtomicBool::new(false));
+        let producer_done = Arc::clone(&done);
+        let producer = std::thread::spawn(move || {
+            let start = Instant::now();
+            let interval = Duration::from_secs_f64(1.0 / PRODUCE_HZ);
+            let mut index = 0u64;
+            while start.elapsed().as_secs_f64() < RUN_SECS {
+                producer_lane.push(job(index));
+                index += 1;
+                std::thread::sleep(interval);
+            }
+            producer_done.store(true, Ordering::SeqCst);
+        });
+        let mut ages = Vec::new();
+        let interval = Duration::from_secs_f64(1.0 / CONSUME_HZ);
+        while !done.load(Ordering::SeqCst) {
+            std::thread::sleep(interval);
+            if let Some(job) = lane.take() {
+                ages.push(job.enqueued.elapsed());
+            }
+        }
+        if let Some(job) = lane.take() {
+            ages.push(job.enqueued.elapsed());
+        }
+        producer.join().expect("producer");
+        age_summary(ages)
+    }
+
+    #[test]
+    #[ignore = "measurement harness; runs real-time frames"]
+    fn video_queue_latency_old_fifo_vs_newest_wins() {
+        for run in 1..=3 {
+            let (fifo_p50, fifo_p95, fifo_max) = measure_fifo();
+            let (lane_p50, lane_p95, lane_max) = measure_lane();
+            println!(
+                "run {run}: fifo32 p50={fifo_p50:.0}ms p95={fifo_p95:.0}ms max={fifo_max:.0}ms | \
+                 newest-wins p50={lane_p50:.0}ms p95={lane_p95:.0}ms max={lane_max:.0}ms"
+            );
+        }
     }
 }

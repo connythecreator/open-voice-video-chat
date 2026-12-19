@@ -50,6 +50,7 @@ tokio = { workspace = true }
 # needs DX12 explicitly or wgpu panics at startup with no implemented backend.
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { workspace = true, optional = true, features = ["x11", "wayland"] }
+libc.workspace = true
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"], optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

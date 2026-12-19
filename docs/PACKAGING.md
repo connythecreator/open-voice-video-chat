@@ -5,19 +5,16 @@ Linux. It is distribution-agnostic: the artifacts are plain binaries, a
 systemd user unit and a freedesktop desktop entry. No distribution package
 format is produced in this tree.
 
-The workspace version is `0.1.0`. Do not bump it to `1.0.0` until the release
-gate passes; see `ovvc-local/notes/V1.0-RELEASE-GATE.local.md`.
+The workspace version is `0.5.0-alpha.1`. Do not bump it to `1.0.0` until the
+release gate passes; see `ovvc-local/notes/V1.0-RELEASE-GATE.local.md`.
 
 ## Binaries
 
-A normal release build produces four binaries in `target/release`:
+A normal release build produces one multi-call binary in `target/release`:
 
 | Binary | Crate | Purpose |
 | --- | --- | --- |
-| `ovvc` | `ovvc-cli` | Headless CLI |
-| `ovvc-daemon` | `ovvc-daemon` | Local store, IPC server and network node |
-| `ovvc-tui` | `ovvc-tui` | Terminal client |
-| `ovvc-gui` | `ovvc-gui` | egui desktop client |
+| `ovvc` | `ovvc` | The window, terminal client, daemon, CLI and IRC gateway in one file |
 
 The optional `ovvc-server` relay and the `ovvc-sdk` client library live in
 their own sibling repositories and are not built from this tree.
@@ -25,6 +22,29 @@ their own sibling repositories and are not built from this tree.
 ```sh
 cargo build --release --locked
 ```
+
+The installed names `ovvc-gui`, `ovvc-daemon`, `ovvc-tui`, `ovvc-irc` and
+`ovvc-cli` are symlinks to `ovvc`. The binary reads `argv[0]`, so a script,
+systemd unit or desktop entry that execs one of them behaves exactly as before.
+The first word works too: `ovvc daemon --online`, `ovvc tui`, `ovvc irc`,
+`ovvc cli <command>`, and a plain `ovvc <command>` for the CLI.
+
+The window is compiled in by default. A headless build drops the graphics
+stack:
+
+```sh
+cargo build --release --locked -p ovvc --no-default-features \
+    --features cli,daemon,tui,irc
+```
+
+The default build compiles the V4L2 camera (`v4l2`), which needs `clang`,
+`libclang` and the kernel headers. Drop it with
+`--no-default-features --features all` on a build host that has no libclang.
+Screen capture does not need it. The default Linux daemon carries the
+runtime-loaded ALSA backend; the Windows daemon carries WASAPI. Native PipeWire
+audio is a separate opt-in (`--features pipewire`): it links `libpipewire` at
+build and run time, while the ALSA backend is compiled on Linux by default and
+loaded from `libasound` at run time.
 
 `CARGO_TARGET_DIR` is respected by the build scripts and by Cargo itself.
 
@@ -46,8 +66,9 @@ scripts/build-musl.sh
 The script checks the Rust target and the musl C compiler before building. If
 either is missing it stops and prints the install command; it does not assume
 the target is present. It builds with `--locked`, honours `CARGO_TARGET_DIR`,
-and copies the four binaries to `dist/musl/<target>` by default
-(`OVVC_MUSL_OUT_DIR` overrides it).
+and copies the multi-call binary and the relay to `dist/musl/<target>`, with
+symlinks for the historical names, by default (`OVVC_MUSL_OUT_DIR` overrides
+it).
 
 The GUI is not part of the static build. A static musl binary has no dynamic
 loader, and the GUI window stack loads X11, Wayland, xkbcommon and Vulkan with
@@ -74,7 +95,10 @@ The examples install into the current user's home. Replace `~/.local` with
 target user.
 
 ```sh
-install -Dm755 ovvc ovvc-daemon ovvc-tui ovvc-gui ~/.local/bin/
+install -Dm755 ovvc ~/.local/bin/
+for name in ovvc-gui ovvc-daemon ovvc-tui ovvc-irc ovvc-cli; do
+    ln -sf ovvc ~/.local/bin/$name
+done
 install -Dm644 packaging/ovvc.desktop ~/.local/share/applications/ovvc.desktop
 install -Dm644 packaging/icons/ovvc.svg \
     ~/.local/share/icons/hicolor/scalable/apps/ovvc.svg
@@ -108,7 +132,8 @@ systemctl --user status ovvc-daemon.service
 journalctl --user -u ovvc-daemon.service -f
 ```
 
-The unit starts `ovvc-daemon --online` and restarts it on failure. Edit
+The unit starts `ovvc-daemon --online` (the symlink; `ovvc daemon --online`
+is equivalent) and restarts it on failure. Edit
 `ExecStart` if the binary is not in `~/.local/bin`. The unit is a user unit and
 runs inside the user manager; it needs a login session or lingering
 (`loginctl enable-linger "$USER"`) to stay up after logout.

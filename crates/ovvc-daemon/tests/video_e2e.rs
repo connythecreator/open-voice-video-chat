@@ -4,7 +4,8 @@
 //! daemon process, a null audio backend, a camera source opened by the daemon,
 //! the encoded frame delivered on the IPC event stream, and a decoder proving
 //! the payload is a valid VP9 access unit. It needs `/dev/video0` and a daemon
-//! built with `--features v4l2`; otherwise it skips.
+//! built with `--features v4l2`; without the feature the file compiles to no
+//! tests.
 //!
 //! Run with:
 //!
@@ -12,7 +13,7 @@
 //! cargo test -p ovvc-daemon --test video_e2e --features v4l2 -- --test-threads=1
 //! ```
 
-#![cfg(unix)]
+#![cfg(all(unix, feature = "v4l2"))]
 #![allow(clippy::await_holding_lock)]
 
 use std::time::{Duration, Instant};
@@ -75,6 +76,32 @@ fn expect<T>(result: Result<Reply, ovvc_ipc::IpcError>, want: impl Fn(&Reply) ->
     match result {
         Ok(reply) => want(&reply).unwrap_or_else(|| panic!("unexpected reply: {reply:?}")),
         Err(error) => panic!("daemon returned an error: {error:?}"),
+    }
+}
+
+/// Start the camera, or return `false` when this daemon build has no camera
+/// backend. A workspace build can enable `v4l2` through feature unification
+/// while the spawned daemon is a lean binary; the test skips rather than
+/// failing for a missing optional backend.
+async fn start_camera(client: &DaemonClient, guild_id: GuildId, channel_id: ChannelId) -> bool {
+    match client
+        .call(Op::StartVideo {
+            guild_id,
+            channel_id,
+            source: VideoSourceKind::Camera,
+        })
+        .await
+    {
+        Ok(Reply::Unit) => true,
+        Err(error)
+            if error.kind == ovvc_ipc::ErrorKind::Unsupported
+                && error.message.contains("no camera backend") =>
+        {
+            eprintln!("skipping: the daemon has no camera backend");
+            false
+        }
+        Ok(reply) => panic!("unexpected reply: {reply:?}"),
+        Err(error) => panic!("start camera: {error:?}"),
     }
 }
 
@@ -277,6 +304,10 @@ async fn a_camera_frame_reaches_ipc_and_decodes() {
         eprintln!("skipping: no /dev/video0");
         return;
     }
+    if std::env::var_os("OVVC_TEST_CAMERA").is_none() {
+        eprintln!("skipping: set OVVC_TEST_CAMERA=1 to open a real camera");
+        return;
+    }
     let _serial = serial();
     let mut daemon = DaemonProcess::start_video();
     let client = connect_client(&mut daemon).await;
@@ -295,16 +326,9 @@ async fn a_camera_frame_reaches_ipc_and_decodes() {
             .await,
         |reply| matches!(reply, Reply::Voice(_)).then_some(()),
     );
-    expect(
-        client
-            .call(Op::StartVideo {
-                guild_id: guild,
-                channel_id: channel,
-                source: VideoSourceKind::Camera,
-            })
-            .await,
-        |reply| matches!(reply, Reply::Unit).then_some(()),
-    );
+    if !start_camera(&client, guild, channel).await {
+        return;
+    }
 
     let deadline = Instant::now() + FRAME_BUDGET;
     let (width, height, payload) = loop {
@@ -386,6 +410,10 @@ async fn camera_frame_crosses_two_daemons(start: fn() -> DaemonProcess) {
         eprintln!("skipping: no /dev/video0");
         return;
     }
+    if std::env::var_os("OVVC_TEST_CAMERA").is_none() {
+        eprintln!("skipping: set OVVC_TEST_CAMERA=1 to open a real camera");
+        return;
+    }
     let _serial = serial();
     let mut daemon_a = start();
     let mut daemon_b = start();
@@ -443,16 +471,9 @@ async fn camera_frame_crosses_two_daemons(start: fn() -> DaemonProcess) {
     })
     .await;
     let author_a = author_id(&client_a).await;
-    expect(
-        client_a
-            .call(Op::StartVideo {
-                guild_id: guild,
-                channel_id: channel,
-                source: VideoSourceKind::Camera,
-            })
-            .await,
-        |reply| matches!(reply, Reply::Unit).then_some(()),
-    );
+    if !start_camera(&client_a, guild, channel).await {
+        return;
+    }
 
     let deadline = Instant::now() + FRAME_BUDGET;
     let (width, height, payload) = loop {

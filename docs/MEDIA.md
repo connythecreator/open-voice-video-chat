@@ -115,8 +115,10 @@ travel over the same encrypted media transports as voice. The GUI exposes
 camera and screen controls in a call, a late joiner asks the capture service
 for a fresh keyframe, and the star hub forwards the origin author's frame to
 the other leaves. The TUI has no video controls yet. Video is single-layer
-VP9, and capture on Linux needs the `v4l2` daemon feature for the camera or
-the desktop portal or FFmpeg for the screen.
+VP9, and capture on Linux needs the `v4l2` daemon feature for the camera, with
+the desktop portal or FFmpeg for the screen. On Windows the camera is Media
+Foundation and the screen is native GDI `BitBlt`; FFmpeg stays selectable for
+the screen.
 
 ## Jitter buffer and speaking detection
 
@@ -287,7 +289,8 @@ playback side without tearing down audio state.
 * Video is single-layer VP9. An encoder that emits several spatial layers in
   one access unit is not supported. Camera capture on Linux needs the daemon
   built with the `v4l2` feature, and screen capture uses the desktop portal or
-  FFmpeg.
+  FFmpeg. On Windows the camera is Media Foundation and the screen is native GDI
+  (`OVVC_SCREEN_CAPTURE=ffmpeg` opts back into FFmpeg).
 * No live Codec 2 path. `voice-low` ships as narrowband Opus, but the Codec 2
   `voice-minimal` tier has no backend and the configuration rejects it.
 * No per-message ratchet. Key confirmation is explicit: media stays refused in

@@ -13,6 +13,12 @@ use crate::metrics as m;
 use crate::state::{Action, AppState};
 use crate::theme;
 
+/// The registry entry for the last refused direct call. The bar shows the
+/// stable code and title; the raw daemon message stays out of the frame.
+fn dm_call_code(state: &AppState) -> Option<&'static ovvc_frontend::ErrorCode> {
+    state.dm.call_code.and_then(ovvc_frontend::error_code_by_id)
+}
+
 /// Draw the whole direct-message window into the viewport's root UI.
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
     state.ensure_avatars(ui.ctx());
@@ -134,17 +140,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                         .size(m::TYPE_MICRO)
                         .color(t.muted),
                 );
-                if let Some(error) = &state.error {
-                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
-                    ui.label(egui::RichText::new(error).size(m::TYPE_MICRO).color(t.red));
-                }
-                // A refused call start has no call channel yet, so its error
-                // belongs on the status row rather than inside the bar.
+                // The global error list is the only error home; this row is a
+                // status row, not a place for a daemon message. A refused call
+                // start shows its registry code instead.
                 if state.dm.call_channel.is_none()
-                    && let Some(error) = &state.dm.call_error
+                    && let Some(code) = dm_call_code(state)
                 {
                     ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
-                    ui.label(egui::RichText::new(error).size(m::TYPE_MICRO).color(t.red));
+                    ui.label(
+                        egui::RichText::new(format!("{} {}", code.id, code.title))
+                            .size(m::TYPE_MICRO)
+                            .color(t.red),
+                    )
+                    .on_hover_text("Diagnostics has the log");
                 }
                 if let Some(conversation) = &selected {
                     ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
@@ -333,8 +341,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                                 .color(t.muted),
                         );
                     }
-                    if let Some(error) = &state.dm.call_error {
-                        ui.label(egui::RichText::new(error).size(m::TYPE_MICRO).color(t.red));
+                    if let Some(code) = dm_call_code(state) {
+                        ui.label(
+                            egui::RichText::new(format!("{} {}", code.id, code.title))
+                                .size(m::TYPE_MICRO)
+                                .color(t.red),
+                        )
+                        .on_hover_text("Diagnostics has the log");
                     }
                 });
             });
@@ -524,7 +537,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             );
         }
         let call_snapshot = state.dm.call_voice.clone();
-        crate::ui::draw_call_stage(ui, state, call_snapshot.as_ref(), &t);
+        let stage_h = ui.available_height().clamp(120.0, 220.0);
+        crate::ui::draw_call_stage(ui, state, call_snapshot.as_ref(), &t, stage_h);
     });
 }
 

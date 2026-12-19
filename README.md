@@ -11,13 +11,16 @@ other members over libp2p. Voice calls are end-to-end encrypted, use a direct
 pair for two people, a full mesh for small calls, and a flat star with an
 elected hub and per-listener mixing for larger calls.
 
-This tree is the v0.1 development line. Nothing is tagged or published yet.
+This tree is the v0.5 alpha development line. Nothing is tagged or published
+yet. A default build compiles out the unbacked design-review controls and the
+planned-only settings sections, so a tester sees only rows the daemon backs.
 
 ## Repositories
 
-The daemon, client, CLI, TUI and GUI live in this repository. The foundation
-crates, the optional server and the SDK live in sibling repositories, consumed
-by path over a fixed checkout layout:
+The daemon, client, CLI, TUI and GUI live in this repository, with the
+multi-call `ovvc` binary as the front door. The foundation crates, the optional
+server and the SDK live in sibling repositories, consumed by path over a fixed
+checkout layout:
 
 ```
 OVVC/
@@ -30,9 +33,9 @@ OVVC/
 A different layout will not resolve. The server and SDK are linked from their
 own repositories rather than built here.
 
-## What v0.1 implements
+## What this alpha implements
 
-The v0.1 surface is text communes and direct messages, presence, attachments,
+The alpha surface is text communes and direct messages, presence, attachments,
 search, reactions, replies, threads, roles and moderation, edit and delete,
 themes, settings, the setup flow, the network map, star voice, video, avatars
 and an optional IRCv3 gateway.
@@ -99,9 +102,10 @@ and an optional IRCv3 gateway.
   encoder, and the access units travel over the same encrypted media
   transports as voice. The GUI exposes `[camera]` and `[screen]` controls in a
   call, a late joiner asks the capture service for a fresh keyframe, and the
-  star hub forwards the origin author's frame to the other leaves. Camera
-  capture on Linux needs the daemon built with the `v4l2` feature, and screen
-  capture uses the desktop portal or FFmpeg.
+  star hub forwards the origin author's frame to the other leaves. A Linux
+  build carries the V4L2 camera backend by default; screen capture uses the
+  desktop portal or FFmpeg on Linux, and native GDI `BitBlt` on Windows (with
+  `OVVC_SCREEN_CAPTURE=ffmpeg` selecting the FFmpeg path).
 * **Three media transports.** WebRTC through `str0m` (audio and video), a
   custom sealed UDP path that carries audio and video over one socket per peer
   with per-packet encryption, signed NAT candidate exchange, punching and a
@@ -125,7 +129,7 @@ and an optional IRCv3 gateway.
 * **A null audio backend.** The whole audio path runs without a sound card,
   which is what the CI and the multi-daemon tests use.
 
-## What v0.1 does not implement
+## What this alpha does not implement
 
 The TUI does not expose video, camera or screen-share controls yet, and both
 frontends hide relay-only, hide-my-IP, plugin, sandbox and channel-deletion
@@ -167,10 +171,11 @@ controls. The policy view is read-only.
 * **Windows and WSL parity.** The daemon and the CLI, TUI and GUI cross-check
   for `x86_64-pc-windows-msvc` and attach over a per-user named pipe, with a
   DACL and SID check that is compile-checked and a named-pipe end-to-end test
-  that is `#![cfg(windows)]`. The Windows runtime is unproven in this release
-  line: WASAPI audio, WGC capture, a Windows tray, packaging and a two-machine
-  Windows test are still open, so Linux remains the supported platform for
-  v0.1.
+  that is `#![cfg(windows)]`. WASAPI audio and a Media Foundation camera source
+  are in the tree and compile for the Windows target. The Windows runtime is
+  still unproven in this release line: WGC screen capture, a Windows tray,
+  packaging, a two-machine Windows test and real-hardware capture are still
+  open, so Linux remains the supported platform for this alpha.
 * **Mobile and web frontends.**
 
 ## Prerequisites
@@ -180,7 +185,7 @@ controls. The policy view is read-only.
   [rustup](https://rustup.rs/).
 * **No C compiler or CMake is needed for the default build.** The Opus, Noise,
   WebRTC and DTLS certificate paths are pure Rust. pkg-config is required by the
-  GUI build and the live audio backend.
+  GUI build, and libclang by the default V4L2 camera bindings on Linux.
 * **Linux GUI development libraries** for the desktop client. On Debian or
   Ubuntu:
 
@@ -196,7 +201,9 @@ controls. The policy view is read-only.
   sudo apt-get install mesa-vulkan-drivers
   ```
 
-* **PipeWire development headers** only if you want the live audio backend.
+* **PipeWire development headers** only when you opt into the PipeWire audio
+  backend (`cargo build -p ovvc-daemon --features pipewire`). The default Linux
+  build uses the runtime-loaded ALSA backend and needs no PipeWire headers.
   `scripts/audio-dev-env.sh` stages them under `target/` without root, or
   install `libpipewire-0.3-dev` and `libspa-0.2-dev` with your package
   manager.
@@ -207,23 +214,47 @@ controls. The policy view is read-only.
 cargo build --release
 ```
 
-The binaries land in `target/release`:
+`cargo run` at the workspace root launches the GUI. The workspace builds one
+multi-call `ovvc` binary that carries the window, the terminal client, the
+daemon, the command line and the IRC gateway, and picks one from the name it is
+run as or the first word. `ovvc` with no arguments is the window; a bare
+`cargo build` or `cargo test` at the root acts on that binary, so use
+`--workspace` (or `-p <crate>`) for anything else. The gate scripts already
+pass `--workspace`.
+
+The release directory contains one executable plus symlinks for the historical
+entry points:
 
 | Binary | Purpose |
 | --- | --- |
-| `ovvc` | Headless CLI |
-| `ovvc-tui` | Terminal client |
-| `ovvc-gui` | egui desktop client |
-| `ovvc-daemon` | Local store, IPC server and network node |
-| `ovvc-irc` | Opt-in IRCv3 gateway over `ovvc-remote` |
+| `ovvc` | The window by default; `ovvc daemon`, `tui`, `irc` and `cli` select a component |
+| `ovvc-gui`, `ovvc-daemon`, `ovvc-tui`, `ovvc-irc`, `ovvc-cli` | Symlinks to `ovvc`, kept so existing scripts, units and desktop entries work |
 
 The optional server and the SDK ship from the sibling repositories
 [`ovvc-server`](../ovvc-server) and [`ovvc-sdk`](../ovvc-sdk).
 
+The separate crates still build standalone binaries for development
+(`cargo build -p ovvc-daemon`), and a headless build can drop the graphics
+stack entirely:
+
+```sh
+cargo build --release -p ovvc --no-default-features \
+    --features cli,daemon,tui,irc
+```
+
+The default product build also compiles the V4L2 camera, so the camera control
+works without a second build. That needs `libclang` and the kernel headers;
+`--no-default-features --features all` is the same binary without the camera.
+The default daemon carries the runtime-loaded ALSA backend on Linux and the
+WASAPI backend on Windows; neither needs a second build or a feature flag.
+Native PipeWire audio stays opt-in with `--features pipewire` (it links
+`libpipewire` at build and run time). The ALSA backend is loaded from
+`libasound` at run time and needs no build-time headers.
+
 For the musl build scripts, installation, the systemd user unit, the desktop
 entry and the signed-release skeleton, see
 [docs/PACKAGING.md](docs/PACKAGING.md). Static musl is proven manually for the
-four headless binaries (`fd1d2db`), but the GUI is a dynamic musl companion,
+headless multi-call binary and the relay (`fd1d2db`), but the GUI is a dynamic musl companion,
 there is no CI musl job, and no packaged or signed release has been built or
 published.
 
@@ -238,8 +269,10 @@ python3 -m venv /tmp/opencode/svgvenv
 OVVC_SVG_PYTHON=/tmp/opencode/svgvenv/bin/python scripts/gen-brand-icons.sh
 ```
 
-The default build uses the silent null audio backend. Build the daemon with
-the live PipeWire backend when the headers are staged:
+A default Linux daemon uses the ALSA backend through the system sound server,
+and a default Windows daemon uses WASAPI; the null backend remains the fallback
+when no device is available. Build the daemon with the opt-in PipeWire backend
+when the headers are staged:
 
 ```sh
 source scripts/audio-dev-env.sh
@@ -251,37 +284,39 @@ cargo build --release -p ovvc-daemon --features pipewire
 The desktop client starts its own daemon, so this is the shortest path:
 
 ```sh
-cargo run -p ovvc-gui
+cargo run                 # the window
+cargo run -- gui          # the same thing, named
 ```
 
 The terminal client attaches to the same daemon:
 
 ```sh
-cargo run -p ovvc-tui
+cargo run -- tui
 ```
 
-A headless first run looks like this:
+A headless first run looks like this. Plain commands are the CLI, so `ovvc
+send …` is the same as `ovvc cli send …`:
 
 ```sh
-cargo run -p ovvc-cli -- init
-cargo run -p ovvc-cli -- guild create "my commune"
-cargo run -p ovvc-cli -- channel create "my commune" general
-cargo run -p ovvc-cli -- send "my commune" general "hello"
-cargo run -p ovvc-cli -- chat "my commune" general
+cargo run -- init
+cargo run -- guild create "my commune"
+cargo run -- channel create "my commune" general
+cargo run -- send "my commune" general "hello"
+cargo run -- chat "my commune" general
 ```
 
 To invite a second machine, give the commune a dialable address and mint a
 signed invite:
 
 ```sh
-cargo run -p ovvc-cli -- guild invite "my commune" \
+cargo run -- guild invite "my commune" \
   --peer /ip4/203.0.113.10/tcp/41000
 ```
 
 The other machine joins with the printed code:
 
 ```sh
-cargo run -p ovvc-cli -- guild join '<invite code>'
+cargo run -- guild join '<invite code>'
 ```
 
 A join waits up to 30 s for the inviter's first answer (a cold daemon start

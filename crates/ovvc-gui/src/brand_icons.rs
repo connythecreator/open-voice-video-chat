@@ -30,7 +30,13 @@ mod tests {
     fn every_window_icon_has_rgba_pixels() {
         for icon in WINDOW_ICONS {
             assert_eq!(icon.rgba.len(), (icon.size * icon.size * 4) as usize);
-            assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] > 0));
+            assert!(
+                icon.rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[3] > 0)
+            );
         }
     }
 }
