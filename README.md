@@ -13,6 +13,23 @@ elected hub and per-listener mixing for larger calls.
 
 This tree is the v0.1 development line. Nothing is tagged or published yet.
 
+## Repositories
+
+The daemon, client, CLI, TUI and GUI live in this repository. The foundation
+crates, the optional server and the SDK live in sibling repositories, consumed
+by path over a fixed checkout layout:
+
+```
+OVVC/
+  ovvc/          this repository
+  ovvc-utils/    shared foundation crates
+  ovvc-server/   optional relay and guild host
+  ovvc-sdk/      client SDK over the daemon IPC
+```
+
+A different layout will not resolve. The server and SDK are linked from their
+own repositories rather than built here.
+
 ## What v0.1 implements
 
 The v0.1 surface is text communes and direct messages, presence, attachments,
@@ -102,9 +119,9 @@ and an optional IRCv3 gateway.
 * **Themes and settings.** Built-in defaults, a system file, system drop-ins, a
   user file, a named profile, environment variables and flags, in that order.
   Themes load from `theme.toml` or a named preset.
-* **A supporting relay server.** `ovvc-server` provides a libp2p relay for
-  peers that cannot connect directly. It is never required by a commune, and
-  there is no relay-only mode.
+* **A supporting relay server.** The separate [`ovvc-server`](../ovvc-server)
+  repository provides a libp2p relay for peers that cannot connect directly. It
+  is never required by a commune, and it can run as a relay only.
 * **A null audio backend.** The whole audio path runs without a sound card,
   which is what the CI and the multi-daemon tests use.
 
@@ -199,7 +216,9 @@ The binaries land in `target/release`:
 | `ovvc-gui` | egui desktop client |
 | `ovvc-daemon` | Local store, IPC server and network node |
 | `ovvc-irc` | Opt-in IRCv3 gateway over `ovvc-remote` |
-| `ovvc-server` | Optional libp2p relay |
+
+The optional server and the SDK ship from the sibling repositories
+[`ovvc-server`](../ovvc-server) and [`ovvc-sdk`](../ovvc-sdk).
 
 For the musl build scripts, installation, the systemd user unit, the desktop
 entry and the signed-release skeleton, see

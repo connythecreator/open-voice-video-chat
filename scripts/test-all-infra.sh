@@ -3,7 +3,6 @@
 # Run every opt-in test that needs more than plain `cargo test`:
 #
 #   * GPU rasterization of the GUI widgets (egui_kittest + wgpu)
-#   * the relay server's real listen/stop loop
 #   * the TUI in a pseudo terminal
 #   * desktop notifications over a private DBus
 #   * the StatusNotifierItem tray over a private DBus
@@ -28,9 +27,6 @@ cd "$ROOT"
 
 echo "== GUI widget rasterization (wgpu) =="
 cargo test -p ovvc-gui --test render raster::
-
-echo "== relay server lifecycle =="
-cargo test -p ovvc-server --test run
 
 echo "== TUI pseudo terminal e2e =="
 "$ROOT/scripts/e2e-tui-pty.sh"

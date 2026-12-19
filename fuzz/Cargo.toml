@@ -12,13 +12,13 @@ base64 = "0.22"
 egui = "0.37"
 libfuzzer-sys = "0.4"
 ovvc-audio = { path = "../crates/ovvc-audio" }
-ovvc-core = { path = "../crates/ovvc-core" }
+ovvc-core = { path = "../../ovvc-utils/crates/ovvc-core" }
 ovvc-gui = { path = "../crates/ovvc-gui", default-features = false, features = ["ui"] }
-ovvc-ipc = { path = "../crates/ovvc-ipc" }
+ovvc-ipc = { path = "../../ovvc-utils/crates/ovvc-ipc" }
 ovvc-irc = { path = "../crates/ovvc-irc" }
-ovvc-media = { path = "../crates/ovvc-media", features = ["fuzz"] }
-ovvc-net = { path = "../crates/ovvc-net" }
-ovvc-store = { path = "../crates/ovvc-store" }
+ovvc-media = { path = "../../ovvc-utils/crates/ovvc-media", features = ["fuzz"] }
+ovvc-net = { path = "../../ovvc-utils/crates/ovvc-net" }
+ovvc-store = { path = "../../ovvc-utils/crates/ovvc-store" }
 tempfile = "3"
 
 [[bin]]
@@ -99,3 +99,7 @@ doc = false
 bench = false
 
 [workspace]
+
+[patch.crates-io]
+libp2p-noise = { path = "../../ovvc-utils/vendor/libp2p-noise" }
+str0m-rust-crypto = { path = "../../ovvc-utils/vendor/str0m-rust-crypto" }

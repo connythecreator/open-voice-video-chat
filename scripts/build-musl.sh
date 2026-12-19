@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the headless ovvc binaries for a static musl target.
 #
-# Built: ovvc-daemon, ovvc (the CLI), ovvc-tui and ovvc-server. The GUI is
+# Built: ovvc-daemon, ovvc (the CLI) and ovvc-tui. The GUI is
 # deliberately not part of this build: the eframe/winit/wgpu stack loads X11,
 # Wayland, xkbcommon and Vulkan with dlopen, and a static musl binary has no
 # dynamic loader, so a static GUI fails at startup with "Dynamic loading not
@@ -83,11 +83,11 @@ export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
 
 out_dir="${OVVC_MUSL_OUT_DIR:-$ROOT/dist/musl/$target}"
 build_dir="${CARGO_TARGET_DIR:-$ROOT/target}/$target/release"
-bins=(ovvc-daemon ovvc ovvc-tui ovvc-server)
+bins=(ovvc-daemon ovvc ovvc-tui)
 
 echo "building ${bins[*]} for $target with $linker" >&2
 cargo build --locked --release --target "$target" \
-    -p ovvc-daemon -p ovvc-cli -p ovvc-tui -p ovvc-server "$@"
+    -p ovvc-daemon -p ovvc-cli -p ovvc-tui "$@"
 
 mkdir -p "$out_dir"
 for bin in "${bins[@]}"; do

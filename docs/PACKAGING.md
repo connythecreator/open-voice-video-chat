@@ -10,7 +10,7 @@ gate passes; see `ovvc-local/notes/V1.0-RELEASE-GATE.local.md`.
 
 ## Binaries
 
-A normal release build produces five binaries in `target/release`:
+A normal release build produces four binaries in `target/release`:
 
 | Binary | Crate | Purpose |
 | --- | --- | --- |
@@ -18,7 +18,9 @@ A normal release build produces five binaries in `target/release`:
 | `ovvc-daemon` | `ovvc-daemon` | Local store, IPC server and network node |
 | `ovvc-tui` | `ovvc-tui` | Terminal client |
 | `ovvc-gui` | `ovvc-gui` | egui desktop client |
-| `ovvc-server` | `ovvc-server` | Optional libp2p relay |
+
+The optional `ovvc-server` relay and the `ovvc-sdk` client library live in
+their own sibling repositories and are not built from this tree.
 
 ```sh
 cargo build --release --locked
@@ -28,7 +30,7 @@ cargo build --release --locked
 
 ### Static musl (headless)
 
-The daemon, CLI, TUI and relay server can be linked statically for
+The daemon, CLI and TUI can be linked statically for
 `x86_64-unknown-linux-musl`, so they run on any Linux userland without a glibc
 dependency.
 
@@ -72,7 +74,7 @@ The examples install into the current user's home. Replace `~/.local` with
 target user.
 
 ```sh
-install -Dm755 ovvc ovvc-daemon ovvc-tui ovvc-gui ovvc-server ~/.local/bin/
+install -Dm755 ovvc ovvc-daemon ovvc-tui ovvc-gui ~/.local/bin/
 install -Dm644 packaging/ovvc.desktop ~/.local/share/applications/ovvc.desktop
 install -Dm644 packaging/icons/ovvc.svg \
     ~/.local/share/icons/hicolor/scalable/apps/ovvc.svg
