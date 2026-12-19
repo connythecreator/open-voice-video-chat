@@ -10,4 +10,24 @@
 # the condition for removing it.
 
 [advisories]
-ignore = []
+# Informational advisories accepted for the alpha line. None is a reachable
+# vulnerability in the shipped binaries; each entry names the upstream pin and
+# the condition for removing it.
+ignore = [
+    # chrono 0.4.45 through portmapper/netwatch (UPnP, PCP and NAT-PMP);
+    # unmaintained upstream, no replacement in that tree yet.
+    "RUSTSEC-2026-0543",
+    # paste 1.0.15 through rav1e and netlink (proc-macro only); archived upstream.
+    "RUSTSEC-2024-0436",
+    # instant 0.1.13 through reed-solomon-erasure -> parking_lot 0.11;
+    # ovvc-erasure is a leaf that no shipped binary links.
+    "RUSTSEC-2024-0384",
+    # zbus_names, zvariant and zvariant_derive through accesskit/eframe;
+    # the crates were merged into zbus 6 upstream.
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0372",
+    # lru 0.7.8 through reed-solomon-erasure; the unsoundness needs a panicking
+    # key Drop with pop(), which the unshipped leaf never calls.
+    "RUSTSEC-2026-0253",
+]
