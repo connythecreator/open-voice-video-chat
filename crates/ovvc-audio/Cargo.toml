@@ -11,8 +11,8 @@ categories.workspace = true
 publish.workspace = true
 
 [dependencies]
-ovvc-core = { path = "../ovvc-core" }
-ovvc-media = { path = "../ovvc-media" }
+ovvc-core.workspace = true
+ovvc-media.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 time.workspace = true

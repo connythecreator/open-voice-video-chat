@@ -12,11 +12,11 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-ovvc-config = { path = "../ovvc-config" }
-ovvc-control = { path = "../ovvc-control" }
-ovvc-core = { path = "../ovvc-core" }
-ovvc-ipc = { path = "../ovvc-ipc" }
-ovvc-media = { path = "../ovvc-media" }
+ovvc-config.workspace = true
+ovvc-control.workspace = true
+ovvc-core.workspace = true
+ovvc-ipc.workspace = true
+ovvc-media.workspace = true
 time.workspace = true
 
 [dev-dependencies]

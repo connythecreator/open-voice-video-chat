@@ -17,12 +17,12 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-ovvc-config = { path = "../ovvc-config" }
-ovvc-control = { path = "../ovvc-control" }
-ovvc-core = { path = "../ovvc-core" }
+ovvc-config.workspace = true
+ovvc-control.workspace = true
+ovvc-core.workspace = true
 ovvc-frontend = { path = "../ovvc-frontend" }
-ovvc-ipc = { path = "../ovvc-ipc" }
-ovvc-remote = { path = "../ovvc-remote" }
+ovvc-ipc.workspace = true
+ovvc-remote.workspace = true
 ovvc-theme = { path = "../ovvc-theme" }
 ratatui = "0.30"
 time = { workspace = true, features = ["macros"] }
@@ -30,5 +30,5 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 
 [dev-dependencies]
 ovvc-client = { path = "../ovvc-client" }
-ovvc-media = { path = "../ovvc-media" }
+ovvc-media.workspace = true
 tempfile.workspace = true

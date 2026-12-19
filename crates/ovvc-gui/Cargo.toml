@@ -36,11 +36,11 @@ directories.workspace = true
 eframe = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
-ovvc-control = { path = "../ovvc-control" }
-ovvc-config = { path = "../ovvc-config" }
-ovvc-core = { path = "../ovvc-core" }
+ovvc-control.workspace = true
+ovvc-config.workspace = true
+ovvc-core.workspace = true
 ovvc-frontend = { path = "../ovvc-frontend" }
-ovvc-ipc = { path = "../ovvc-ipc" }
+ovvc-ipc.workspace = true
 ovvc-theme = { path = "../ovvc-theme" }
 ovvc-video = { path = "../ovvc-video" }
 time.workspace = true
@@ -64,5 +64,5 @@ wgpu = { workspace = true, optional = true }
 # renderer that egui_kittest would otherwise create once per test.
 egui-wgpu = "0.37.0"
 egui_kittest = { version = "0.37.0", features = ["wgpu"] }
-ovvc-media = { path = "../ovvc-media" }
+ovvc-media.workspace = true
 tempfile.workspace = true
