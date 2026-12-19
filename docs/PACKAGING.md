@@ -131,8 +131,8 @@ daemon itself, so no service is required for a single-user desktop install.
 
 ## Signed release
 
-The release directory contains the binaries, `LICENSE-MIT`, `LICENSE-APACHE`,
-`README.md` and any release notes. Build it, then sign it:
+The release directory contains the binaries, `LICENSE`, `README.md` and any
+release notes. Build it, then sign it:
 
 ```sh
 mkdir -p dist/release/0.1.0

@@ -149,6 +149,6 @@ frame. When you change a wire shape:
 ## License
 
 Unless you explicitly state otherwise, any contribution you intentionally
-submit for inclusion in this project is dual licensed under the MIT and
-Apache-2.0 licenses, as described in the [README](README.md). You keep the
-copyright in your contribution.
+submit for inclusion in this project is licensed under the GNU General Public
+License, version 3 or later, as described in the [README](README.md). You keep
+the copyright in your contribution.

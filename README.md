@@ -322,7 +322,7 @@ Focused media verification:
 scripts/star-media-verify.sh          # star key rule and three-daemon star media
 scripts/star-media-verify.sh --direct # two-person libp2p and WebRTC calls
 scripts/star-media-verify.sh --all    # the above plus takeover and jitter
-scripts/manual-udp-call.sh            # two isolated GUI clients on the custom UDP path
+scripts/manual-udp-call.sh # removed - internal testing script
 ```
 
 These start multiple processes and daemons on one host. A physical
@@ -377,14 +377,9 @@ between them.
 
 ## License
 
-Licensed under either of
-
-* Apache License, Version 2.0, see [LICENSE-APACHE](LICENSE-APACHE)
-* MIT license, see [LICENSE-MIT](LICENSE-MIT)
-
-at your option.
+GPL-3.0-or-later. See [LICENSE](LICENSE).
 
 Unless you explicitly state otherwise, any contribution intentionally
-submitted for inclusion in this project by you, as defined in the Apache-2.0
-license, shall be dual licensed as above, without any additional terms or
-conditions.
+submitted for inclusion in this project by you is licensed under the GNU
+General Public License, version 3 or later, without any additional terms or
+conditions. You keep the copyright in your contribution.
