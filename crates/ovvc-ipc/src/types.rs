@@ -384,6 +384,13 @@ pub const CAP_SOCIAL: &str = "social";
 /// deliberately absent from [`CLIENT_CAPABILITIES`], so a new window still
 /// handshakes with an older daemon.
 pub const CAP_COMMUNE_DELETE: &str = "commune-delete";
+/// The daemon stores the local voice-input mode, sensitivity and processing
+/// toggles and applies them to a running call.
+///
+/// Advertised by the daemon only. A frontend checks it before sending
+/// [`Op::GetVoiceInput`] or [`Op::SetVoiceInput`], so an older daemon is never
+/// asked for an op it cannot decode.
+pub const CAP_VOICE_INPUT: &str = "voice-input";
 /// The stable refusal token a daemon uses when direct messages are restricted
 /// to friends. A frontend may match it without parsing a human sentence.
 pub const DM_FRIENDS_ONLY: &str = "DM_FRIENDS_ONLY";
@@ -418,6 +425,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_VIDEO_OPTIONS,
     CAP_SOCIAL,
     CAP_COMMUNE_DELETE,
+    CAP_VOICE_INPUT,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -765,6 +773,88 @@ impl VideoOptions {
             return Err(format!(
                 "screen_quality must be between {VIDEO_QUALITY_MIN} and {VIDEO_QUALITY_MAX}, got {}",
                 self.screen_quality
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// How the microphone decides whether a captured frame is sent.
+///
+/// This is local device state, never published to the call roster. The older
+/// `push_to_talk` roster flag is still sent for the two modes that had one, so
+/// a 0.4 peer keeps its existing marker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceInputMode {
+    /// Send every frame while unmuted.
+    #[default]
+    OpenMicrophone,
+    /// Send only while the push-to-talk key is held.
+    PushToTalk,
+    /// Send only while the speaking detector hears voice.
+    VoiceActivity,
+}
+
+impl VoiceInputMode {
+    /// Every mode in settings order.
+    pub const ALL: [VoiceInputMode; 3] = [
+        VoiceInputMode::OpenMicrophone,
+        VoiceInputMode::PushToTalk,
+        VoiceInputMode::VoiceActivity,
+    ];
+
+    /// The stable lowercase name stored in `voice-input.json`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            VoiceInputMode::OpenMicrophone => "open",
+            VoiceInputMode::PushToTalk => "push-to-talk",
+            VoiceInputMode::VoiceActivity => "voice-activity",
+        }
+    }
+
+    /// Map the stable name back to a mode.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "open" | "open-mic" | "open-microphone" => Some(VoiceInputMode::OpenMicrophone),
+            "push-to-talk" | "ptt" => Some(VoiceInputMode::PushToTalk),
+            "voice-activity" | "vad" => Some(VoiceInputMode::VoiceActivity),
+            _ => None,
+        }
+    }
+}
+
+/// The local voice-input settings the daemon persists and applies to a call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceInputSettings {
+    /// How the microphone decides whether a frame is sent.
+    pub mode: VoiceInputMode,
+    /// Voice-activity sensitivity, `0..=100`; higher opens on quieter voice.
+    pub sensitivity_percent: u8,
+    /// Zero frames quieter than the voice-activity threshold.
+    pub noise_gate: bool,
+    /// Bring quiet frames up toward the automatic gain target.
+    pub agc: bool,
+}
+
+impl Default for VoiceInputSettings {
+    fn default() -> Self {
+        Self {
+            mode: VoiceInputMode::OpenMicrophone,
+            sensitivity_percent: 50,
+            noise_gate: false,
+            agc: false,
+        }
+    }
+}
+
+impl VoiceInputSettings {
+    /// Reject a sensitivity the daemon cannot store.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.sensitivity_percent > 100 {
+            return Err(format!(
+                "voice input sensitivity must be 0-100%, got {}",
+                self.sensitivity_percent
             ));
         }
         Ok(())
@@ -1354,6 +1444,17 @@ pub enum Op {
         channel_id: ChannelId,
         enabled: bool,
     },
+    /// Read the persisted voice-input settings. Answers
+    /// [`Reply::VoiceInput`]. Appended after [`Op::SetMicTest`] and gated by
+    /// [`CAP_VOICE_INPUT`].
+    GetVoiceInput,
+    /// Replace the persisted voice-input settings and apply them to the
+    /// running call, if any. Answers [`Reply::VoiceInput`] with the values now
+    /// in force. Appended after [`Op::GetVoiceInput`] and gated by
+    /// [`CAP_VOICE_INPUT`].
+    SetVoiceInput {
+        settings: VoiceInputSettings,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1451,6 +1552,9 @@ pub enum Reply {
     /// The local privacy settings, from [`Op::GetSocialSettings`] and
     /// [`Op::SetSocialSettings`]. Appended after [`Reply::Friends`].
     SocialSettings(SocialSettings),
+    /// The local voice-input settings in force, from [`Op::GetVoiceInput`] and
+    /// [`Op::SetVoiceInput`]. Appended after [`Reply::SocialSettings`].
+    VoiceInput(VoiceInputSettings),
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -2259,6 +2363,45 @@ mod tests {
     fn the_audio_profile_fields_are_in_the_current_protocol() {
         assert_eq!(IPC_PROTOCOL, "0.5");
         assert_eq!(IPC_VERSION, 5);
+    }
+
+    #[test]
+    fn the_voice_input_ops_roundtrip() {
+        let settings = VoiceInputSettings {
+            mode: VoiceInputMode::VoiceActivity,
+            sensitivity_percent: 70,
+            noise_gate: true,
+            agc: true,
+        };
+        let get = Op::GetVoiceInput;
+        assert_eq!(roundtrip(&get), get);
+        let set = Op::SetVoiceInput {
+            settings: settings.clone(),
+        };
+        assert_eq!(roundtrip(&set), set);
+        let reply = Reply::VoiceInput(settings.clone());
+        assert_eq!(roundtrip(&reply), reply);
+        assert_eq!(settings.validate(), Ok(()));
+    }
+
+    #[test]
+    fn voice_input_mode_names_round_trip() {
+        for mode in VoiceInputMode::ALL {
+            assert_eq!(VoiceInputMode::parse(mode.name()), Some(mode));
+        }
+        assert_eq!(
+            VoiceInputMode::parse("VAD"),
+            Some(VoiceInputMode::VoiceActivity)
+        );
+        assert!(VoiceInputMode::parse("whistle").is_none());
+        assert_eq!(
+            VoiceInputSettings {
+                sensitivity_percent: 101,
+                ..VoiceInputSettings::default()
+            }
+            .validate(),
+            Err("voice input sensitivity must be 0-100%, got 101".to_string())
+        );
     }
 
     #[test]

@@ -199,9 +199,10 @@ another user on the same host cannot attach.
   frames changed. A postcard-incompatible shape change bumps the major
   number; the 0.5 line fences every 11.x peer.
 * **Capabilities.** The registry is closed and both ends only advertise known
-  names. The daemon advertises `voice`, `voice-audio`, `control`, `presence`,
-  `typing`, `dm`, `attachments`, `notifications`, `policy` and `capabilities`.
-  A frontend also advertises `theme`. An unknown client capability is rejected
+  names. The daemon advertises `voice`, `voice-audio`, `voice-input`,
+  `control`, `presence`, `typing`, `dm`, `attachments`, `notifications`,
+  `policy`, `video-options`, `social` and `capabilities`. A frontend also
+  advertises `theme`. An unknown client capability is rejected
   so a new client cannot assume an old daemon understands it.
 * **Runtime report.** `Op::Capabilities` returns what this build actually
   compiled and selected: audio backends, the selected backend, implemented

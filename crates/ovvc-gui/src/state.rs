@@ -75,6 +75,7 @@ fn context_for_tag(tag: &RequestTag) -> Option<&'static str> {
         | RequestTag::DmVoiceState { .. } => Some("dm call"),
         RequestTag::AudioDevices => Some("audio devices"),
         RequestTag::VideoOptions => Some("video"),
+        RequestTag::VoiceInput => Some("voice input"),
         _ => None,
     }
 }
@@ -286,6 +287,8 @@ pub enum RequestTag {
     AudioDevices,
     /// The camera and screen capture tuning.
     VideoOptions,
+    /// The local voice-input mode, sensitivity and processing toggles.
+    VoiceInput,
     /// Leave a commune's roster.
     LeaveGuild {
         guild_id: GuildId,
@@ -517,6 +520,8 @@ pub enum Action {
     },
     /// Change camera/screen capture tuning.
     SetVideoOptions(VideoOptions),
+    /// Replace the local voice-input mode, sensitivity and processing.
+    SetVoiceInput(ovvc_ipc::VoiceInputSettings),
     /// Replace the daemon's local social settings.
     SetSocialSettings(SocialSettings),
     /// Ask for the current social settings and relationship list again.
@@ -667,6 +672,7 @@ pub enum Action {
     CancelSetup,
     /// Change the global detail level and persist it for both frontends.
     SetDetailLevel(DetailLevel),
+    SetStreamerMode(bool),
     SetReducedMotion(bool),
     SetMotionLevel(ovvc_frontend::MotionLevel),
     SetTextScale(ovvc_frontend::TextScale),
@@ -1215,6 +1221,11 @@ pub struct VoiceUi {
     pub push_to_talk: bool,
     /// The master output volume sent to the daemon, `0..=200` percent.
     pub output_volume_percent: u16,
+    /// The local voice-input mode, sensitivity and capture processing, as the
+    /// daemon stores them. A join reads this before it opens the microphone.
+    pub input: ovvc_ipc::VoiceInputSettings,
+    /// A voice-input read is outstanding, or the daemon has not answered yet.
+    pub input_stale: bool,
     /// Per-author playback volume for the current call, `0..=200` percent.
     /// A missing author plays at 100. It is sent to the daemon and applied to
     /// that member's frames in the mix.
@@ -1239,6 +1250,8 @@ impl Default for VoiceUi {
             deafened: false,
             push_to_talk: false,
             output_volume_percent: 100,
+            input: ovvc_ipc::VoiceInputSettings::default(),
+            input_stale: true,
             user_volumes: HashMap::new(),
             mic_test: false,
             source_picker_open: false,
@@ -2490,6 +2503,9 @@ pub struct AppState {
     pub notice: Option<String>,
 
     pub show_members: bool,
+    /// Hide personal detail while the window is being shared: invite
+    /// addresses, invite codes and the local author id.
+    pub streamer_mode: bool,
     /// Stop the loader and remove non-essential transitions. Loaded from
     /// `reduced-motion` or `OVVC_REDUCED_MOTION`; the Preferences row changes it.
     pub reduced_motion: bool,
@@ -2635,6 +2651,7 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             show_members: true,
+            streamer_mode: false,
             reduced_motion: false,
             motion_level: ovvc_frontend::MotionLevel::default(),
             text_scale: ovvc_frontend::TextScale::default(),
@@ -4003,6 +4020,10 @@ impl AppState {
             (RequestTag::VideoOptions, Reply::VideoOptions(options)) => {
                 self.video_options = Some(options);
                 self.video_options_stale = false;
+            }
+            (RequestTag::VoiceInput, Reply::VoiceInput(settings)) => {
+                self.voice.input = settings;
+                self.voice.input_stale = false;
             }
             (RequestTag::LeaveGuild { guild_id }, Reply::Unit) => {
                 self.finish_leave(guild_id);

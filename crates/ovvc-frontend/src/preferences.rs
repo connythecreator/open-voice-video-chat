@@ -11,6 +11,28 @@ use std::path::{Path, PathBuf};
 const TEXT_SCALE_FILE: &str = "text-scale";
 const CONTRAST_FILE: &str = "increased-contrast";
 const DENSITY_FILE: &str = "density";
+const STREAMER_FILE: &str = "streamer-mode";
+
+/// Whether streamer mode is on, from the file beside the other preferences.
+///
+/// Streamer mode hides personal detail (invite addresses, invite codes and the
+/// local author id) so a window can be shared on a stream without leaking them.
+pub fn load_streamer_mode() -> bool {
+    ovvc_config::config_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join(STREAMER_FILE)).ok())
+        .map(|text| matches!(text.trim(), "on" | "true" | "yes" | "1"))
+        .unwrap_or(false)
+}
+
+/// Write the streamer-mode preference. A missing config directory is a no-op,
+/// as for the other preferences.
+pub fn save_streamer_mode(on: bool) -> io::Result<()> {
+    let Some(dir) = ovvc_config::config_dir() else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(STREAMER_FILE), if on { "on\n" } else { "off\n" })
+}
 
 /// The global text scale, as a percentage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

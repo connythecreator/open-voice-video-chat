@@ -1442,6 +1442,49 @@ fn the_invite_dialog_names_the_address_and_the_join_path() {
 }
 
 #[test]
+fn streamer_mode_hides_the_invite_address_and_code() {
+    let mut addresses = populated_state();
+    addresses.dialog = Dialog::Invite;
+    addresses.invite_code.clear();
+    addresses.streamer_mode = true;
+    let texts = parity_visible_texts(addresses);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("addresses hidden while streaming")),
+        "streamer mode should say the addresses are hidden: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("203.0.113.7")),
+        "streamer mode leaked the invite address: {texts:?}"
+    );
+
+    let mut code = populated_state();
+    code.dialog = Dialog::Invite;
+    code.invite_code = "ovvc://invite/example".to_string();
+    code.streamer_mode = true;
+    let texts = parity_visible_texts(code);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("invite code hidden while streaming")),
+        "streamer mode should hide the code: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("ovvc://invite/example")),
+        "streamer mode leaked the invite code: {texts:?}"
+    );
+
+    let privacy = parity_visible_texts(settings_state(SettingsTab::Privacy, DetailLevel::Simple));
+    assert!(
+        privacy.iter().any(|text| text.contains("streamer mode")),
+        "the privacy tab is missing the streamer toggle: {privacy:?}"
+    );
+}
+
+#[test]
 fn categories_and_kinds_render_in_the_sidebar() {
     let ctx = context();
     let mut state = with_guilds();
@@ -3248,7 +3291,11 @@ fn the_settings_tabs_match_the_design() {
         "voice and video; every value starts as a deliberate choice or an explicit off",
         "input device",
         "output device",
-        "push-to-talk",
+        "input mode",
+        "input sensitivity",
+        "audio processing",
+        "noise gate",
+        "auto gain",
     ] {
         assert!(
             voice_texts.iter().any(|text| text.contains(expected)),
@@ -3798,10 +3845,8 @@ fn the_plugins_tab_and_unbacked_rows_are_absent_by_default() {
                 "experimental flags",
                 "developer mode",
                 "reset settings",
-                "input mode",
-                "input sensitivity",
                 "echo cancellation",
-                "noise suppression",
+                "hardware acceleration",
             ] {
                 assert!(
                     !texts.iter().any(|text| text.contains(banned)),
@@ -5530,7 +5575,10 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
         "audio",
         "input device",
         "output device",
-        "push-to-talk",
+        "input mode",
+        "input sensitivity",
+        "noise gate",
+        "automatic gain",
         "microphone level",
         "camera",
         "camera device",

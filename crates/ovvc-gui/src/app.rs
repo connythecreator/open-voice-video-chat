@@ -83,6 +83,8 @@ pub struct App {
     /// Whether this connection has asked for the audio device picker list.
     requested_audio_devices: bool,
     requested_video_options: bool,
+    /// Whether this connection has asked for the voice-input settings.
+    requested_voice_input: bool,
     /// Whether this connection has asked for the social settings and list.
     requested_social: bool,
     /// Whether this connection has asked for the relationship list.
@@ -273,6 +275,7 @@ impl App {
         state.text_scale = ovvc_frontend::TextScale::load();
         state.increased_contrast = ovvc_frontend::IncreasedContrast::load().enabled();
         state.density = ovvc_frontend::Density::load();
+        state.streamer_mode = ovvc_frontend::load_streamer_mode();
         crate::preferences::install(
             &context.egui_ctx,
             state.text_scale,
@@ -312,6 +315,7 @@ impl App {
             requested_settings: false,
             requested_audio_devices: false,
             requested_video_options: false,
+            requested_voice_input: false,
             requested_social: false,
             requested_friends: false,
             requested_direct_messages: false,
@@ -366,6 +370,7 @@ impl App {
             requested_settings: false,
             requested_audio_devices: false,
             requested_video_options: false,
+            requested_voice_input: false,
             requested_social: false,
             requested_friends: false,
             requested_direct_messages: false,
@@ -820,6 +825,7 @@ impl App {
         self.requested_settings = false;
         self.requested_audio_devices = false;
         self.requested_video_options = false;
+        self.requested_voice_input = false;
         self.requested_social = false;
         self.requested_friends = false;
         self.requested_social = false;
@@ -925,6 +931,18 @@ impl App {
             self.state.video_options_stale = false;
             self.bridge
                 .send(Op::GetVideoOptions, RequestTag::VideoOptions);
+        }
+        // The voice-input mode and processing toggles are local, persisted by
+        // the daemon. The tab reads them once; a refused write marks them
+        // stale so the next frame asks again.
+        if (!self.requested_voice_input || self.state.voice.input_stale)
+            && self.state.screen == ScreenView::Settings
+            && self.state.settings_tab == SettingsTab::VoiceVideo
+            && self.state.supports_capability(ovvc_ipc::CAP_VOICE_INPUT)
+        {
+            self.requested_voice_input = true;
+            self.state.voice.input_stale = false;
+            self.bridge.send(Op::GetVoiceInput, RequestTag::VoiceInput);
         }
         // The social graph is small and drives the privacy tab and every
         // friend row, so it is read once per connection and after any refused
@@ -1933,6 +1951,12 @@ impl App {
                     eprintln!("ovvc-gui: could not save the detail level: {error}");
                 }
             }
+            Action::SetStreamerMode(on) => {
+                self.state.streamer_mode = on;
+                if let Err(error) = ovvc_frontend::save_streamer_mode(on) {
+                    eprintln!("ovvc-gui: could not save streamer mode: {error}");
+                }
+            }
             Action::SetReducedMotion(on) => {
                 self.state.reduced_motion = on;
                 if let Err(error) = ovvc_frontend::ReducedMotion::from_bool(on).save() {
@@ -2277,6 +2301,20 @@ impl App {
                         },
                         RequestTag::Other,
                     );
+                }
+            }
+            Action::SetVoiceInput(settings) => {
+                self.state.voice.input = settings.clone();
+                // The roster keeps the older two-state flag in step with the
+                // mode, so a 0.4 peer still knows when this member is on PTT.
+                self.state.voice.push_to_talk =
+                    settings.mode == ovvc_ipc::VoiceInputMode::PushToTalk;
+                self.bridge
+                    .send(Op::SetVoiceInput { settings }, RequestTag::VoiceInput);
+                if let (Some(guild_id), Some(channel_id)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.publish_voice_state(guild_id, channel_id);
                 }
             }
             Action::SetMicTest(enabled) => {

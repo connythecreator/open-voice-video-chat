@@ -51,7 +51,7 @@ pub use backend::{
     wasapi_compiled,
 };
 pub use codec::{OpusCodec, OpusDecoder, OpusEncoder};
-pub use engine::{AudioEngine, EngineStats};
+pub use engine::{AudioEngine, EngineStats, InputMode, sensitivity_db};
 pub use error::{AudioError, Result};
 pub use hub_mixer::{
     HubMixFrame, HubMixer, HubMixerStats, ListenerFrame, ListenerOutcome, ListenerStats,
