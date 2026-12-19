@@ -7906,6 +7906,22 @@ fn voice_audio_group(
     );
     row_divider(ui, t);
 
+    settings_label(ui, "output volume", Some("simple"), t);
+    ui.horizontal(|ui| {
+        let mut volume = state.voice.output_volume_percent.min(200);
+        let response = ui.add(egui::Slider::new(&mut volume, 0..=200).suffix("%"));
+        if response.changed() {
+            state.voice.output_volume_percent = volume;
+            actions.push(Action::SetOutputVolume(volume));
+        }
+    });
+    ui.label(
+        RichText::new("speaker volume for the whole call")
+            .size(m::TYPE_MICRO)
+            .color(t.faint),
+    );
+    row_divider(ui, t);
+
     settings_label(ui, "push-to-talk", Some("simple"), t);
     ui.horizontal(|ui| {
         let on = state.voice.push_to_talk;
@@ -8188,8 +8204,6 @@ fn voice_processing_group(
     );
     planned_row(ui, "noise suppression", "no suppressor is exposed yet", t);
     planned_row(ui, "automatic gain", "no automatic gain is exposed yet", t);
-    planned_row(ui, "output volume", "per-app output volume is planned", t);
-    planned_row(ui, "per-user volume", "per-member volume is planned", t);
 
     section_header(ui, "video processing", t);
     planned_row(

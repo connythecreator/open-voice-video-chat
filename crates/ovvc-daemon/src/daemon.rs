@@ -1692,6 +1692,7 @@ impl Daemon {
             muted,
             deafened,
             push_to_talk,
+            output_volume: f32::from(self.config.audio.output_volume_percent) / 100.0,
             events: self.audio_events.clone(),
             generation,
         };
@@ -4631,6 +4632,16 @@ impl Daemon {
         }
     }
 
+    /// Set the master output volume (0-200%) on a running call.
+    async fn set_output_volume(&self, guild_id: GuildId, channel_id: ChannelId, percent: u16) {
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call
+                .handle
+                .send(AudioCommand::SetOutputVolume(f32::from(percent) / 100.0));
+        }
+    }
+
     /// Whether the stored service for this call is the one that emitted an
     /// event. A stale event from a stopped thread must be ignored, or a late
     /// `Stopped` could retire the replacement service started by a rejoin.
@@ -6371,6 +6382,21 @@ impl Daemon {
                     return Err(IpcError::invalid("not a voice channel"));
                 }
                 self.set_push_to_talk_held(guild_id, channel_id, held).await;
+                Ok(Reply::Unit)
+            }
+            Op::SetOutputVolume {
+                guild_id,
+                channel_id,
+                volume_percent,
+            } => {
+                if volume_percent > 200 {
+                    return Err(IpcError::invalid("output volume must be 0-200%"));
+                }
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                self.set_output_volume(guild_id, channel_id, volume_percent)
+                    .await;
                 Ok(Reply::Unit)
             }
             Op::VoiceSnapshot {

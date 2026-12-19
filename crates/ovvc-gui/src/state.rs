@@ -481,6 +481,8 @@ pub enum Action {
     /// Set push-to-talk, whether or not this window is in a call. The
     /// application owns the write and publishes it when there is a call.
     SetPushToTalk(bool),
+    /// Set the master output volume for the local call, `0..=200` percent.
+    SetOutputVolume(u16),
     /// Publish the local member's three call flags. When this window is not in
     /// that call, the flags are only remembered for the next join.
     SetVoiceState {
@@ -1183,7 +1185,7 @@ impl VideoPreview {
 /// The daemon owns the call. This only mirrors what the control snapshot and
 /// the `Voice`/`VoiceAudio` events last reported, so a stale window can always
 /// be corrected by the next event.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct VoiceUi {
     /// The guild and channel of the call the local member joined, if any.
     pub guild: Option<GuildId>,
@@ -1204,9 +1206,29 @@ pub struct VoiceUi {
     pub muted: bool,
     pub deafened: bool,
     pub push_to_talk: bool,
+    /// The master output volume sent to the daemon, `0..=200` percent.
+    pub output_volume_percent: u16,
     /// The design-review source picker is open. Gated behind `unbacked-ui` in
     /// the UI because the daemon cannot enumerate displays or windows.
     pub source_picker_open: bool,
+}
+
+impl Default for VoiceUi {
+    fn default() -> Self {
+        Self {
+            guild: None,
+            channel: None,
+            snapshots: HashMap::new(),
+            audio: None,
+            videos: HashMap::new(),
+            error: None,
+            muted: false,
+            deafened: false,
+            push_to_talk: false,
+            output_volume_percent: 100,
+            source_picker_open: false,
+        }
+    }
 }
 
 impl VoiceUi {

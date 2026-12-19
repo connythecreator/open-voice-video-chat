@@ -111,6 +111,10 @@ pub struct AudioEngine {
     local_mix_frames: u64,
     muted: bool,
     deafened: bool,
+    /// Master output gain in `0.0..=2.0`, on top of the playback pipeline
+    /// gain. It scales every mixed frame, local or remote, so one slider is
+    /// the speaker volume for the whole call.
+    output_volume: f32,
     push_to_talk: bool,
     push_to_talk_held: bool,
     speaking: bool,
@@ -169,6 +173,7 @@ impl AudioEngine {
             config,
             muted: false,
             deafened: false,
+            output_volume: 1.0,
             push_to_talk: false,
             push_to_talk_held: false,
             speaking: false,
@@ -368,6 +373,20 @@ impl AudioEngine {
         self.push_to_talk_held = held;
     }
 
+    /// Set the master output gain for this call, clamped to `0.0..=2.0`.
+    ///
+    /// It multiplies the playback pipeline gain on every mixed frame, local
+    /// and remote. `0.0` silences playback without deafening, and `2.0` is the
+    /// loudest the mixer allows before the `i16` clamp.
+    pub fn set_output_volume(&mut self, volume: f32) {
+        self.output_volume = volume.clamp(0.0, 2.0);
+    }
+
+    /// The current master output gain.
+    pub fn output_volume(&self) -> f32 {
+        self.output_volume
+    }
+
     /// Whether the detector currently considers the microphone active.
     pub fn speaking(&self) -> bool {
         self.speaking
@@ -476,7 +495,7 @@ impl AudioEngine {
             return Ok(None);
         }
 
-        let gain = pipeline_gain(&self.config.playback_pipeline);
+        let gain = pipeline_gain(&self.config.playback_pipeline) * self.output_volume;
         let mixed: Vec<i16> = mix
             .into_iter()
             .map(|value| {
@@ -503,7 +522,7 @@ impl AudioEngine {
         if self.deafened || samples.is_empty() {
             return Ok(());
         }
-        let gain = pipeline_gain(&self.config.playback_pipeline);
+        let gain = pipeline_gain(&self.config.playback_pipeline) * self.output_volume;
         let output: Vec<i16> = if (gain - 1.0).abs() < f32::EPSILON {
             samples.to_vec()
         } else {
@@ -776,6 +795,43 @@ mod tests {
 
     fn engine(backend: NullBackend) -> AudioEngine {
         AudioEngine::new(CALL, AUTHOR, config(), Box::new(backend)).expect("engine")
+    }
+
+    /// Capture one frame, feed it straight back as if it arrived from a peer,
+    /// and return the mixed playback frame at the given master output volume.
+    fn play_one_frame(volume: f32) -> Vec<i16> {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        engine.set_output_volume(volume);
+        let packet = engine.pump_capture().expect("capture").expect("a packet");
+        engine.receive(&packet).expect("receive");
+        engine.pump_playback().expect("playback").expect("a frame")
+    }
+
+    #[test]
+    fn output_volume_is_clamped_to_the_mixer_range() {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        engine.set_output_volume(5.0);
+        assert_eq!(engine.output_volume(), 2.0);
+        engine.set_output_volume(-1.0);
+        assert_eq!(engine.output_volume(), 0.0);
+    }
+
+    #[test]
+    fn zero_output_volume_silences_without_deafening() {
+        let silent = play_one_frame(0.0);
+        assert!(!silent.is_empty(), "silence is still a played frame");
+        assert!(silent.iter().all(|&sample| sample == 0));
+    }
+
+    #[test]
+    fn output_volume_scales_the_mixed_frame() {
+        let unity = play_one_frame(1.0);
+        let doubled = play_one_frame(2.0);
+        assert_eq!(unity.len(), doubled.len());
+        for (base, loud) in unity.iter().zip(doubled.iter()) {
+            let expected = (i32::from(*base) * 2).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+            assert_eq!(i32::from(*loud), expected);
+        }
     }
 
     #[test]
