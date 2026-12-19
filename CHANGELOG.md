@@ -12,9 +12,10 @@ version may change a wire format and refuse an older peer at the boundary.
 * **Master and per-user volume.** A call now honours a persisted
   `audio.output_volume_percent` (0–200%, default 100) on every mixed frame, and
   right-clicking a member in the roster sets that member's own gain (0–200%)
-  in the mix. The IPC surface moves to 11.13 (`IPC_VERSION` 40), appending
-  `Op::SetOutputVolume` and `Op::SetUserVolume` behind the existing
-  `voice-audio` capability so no earlier discriminant moves.
+  in the mix. The wire version now tracks the build: `IPC_PROTOCOL` is `0.5`
+  and `IPC_VERSION` is `5`, appending `Op::SetOutputVolume` and
+  `Op::SetUserVolume` behind the existing `voice-audio` capability, and
+  fencing every 11.x peer at the handshake.
 
 ### Changed
 

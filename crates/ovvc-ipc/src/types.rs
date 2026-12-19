@@ -94,18 +94,16 @@ use crate::transport::Endpoint;
 /// old client that does not advertise the capability never receives them and
 /// an older daemon is never asked for one.
 ///
-/// Version 11.10 appends the friends and direct-message privacy ops
-/// (`ListFriends`, `GetSocialSettings`, `SetSocialSettings`,
-/// `SendFriendRequest`, `RespondFriendRequest`, `BlockPeer`, `UnblockPeer`),
-/// the `Reply::Friends`/`Reply::SocialSettings` payloads and the
-/// `DaemonEvent::FriendsChanged` refresh event, behind the daemon-only
-/// `social` capability. Every variant is appended, so no discriminant moves.
+/// The wire protocol line.
 ///
-/// Version 11.11 appends `Op::DeleteGuild` for deleting this device's local
-/// copy after leaving, behind the daemon-only `commune-delete` capability.
-pub const IPC_PROTOCOL: &str = "11.13";
-/// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
-/// is 30.
+/// From the 0.5 release it is the build's `major.minor`, taken from
+/// `CARGO_PKG_VERSION_MAJOR` and `CARGO_PKG_VERSION_MINOR`, so a release never
+/// ships a protocol string that disagrees with its version. This build speaks
+/// `0.5`; every 11.x peer is fenced at the handshake. The additive versions
+/// through 11.13 are recorded on [`IPC_VERSION`] below.
+pub const IPC_PROTOCOL: &str = "0.5";
+/// Numeric form of [`IPC_PROTOCOL`]: `major * 10 + minor`. The 0.5 line is `5`
+/// and moves with the build exactly as [`IPC_PROTOCOL`] does.
 ///
 /// A daemon and a client that disagree on the major refuse the handshake
 /// instead of misreading a request.
@@ -243,7 +241,11 @@ pub const IPC_PROTOCOL: &str = "11.13";
 ///    `voice-audio` capability, so no existing discriminant moves.
 /// 40: protocol 11.13. `Op::SetUserVolume` was appended behind the
 ///    `voice-audio` capability, so no existing discriminant moves.
-pub const IPC_VERSION: u16 = 40;
+///
+/// The 0.5 line resets both numbers to track the build: `IPC_PROTOCOL` is
+/// `0.5` and `IPC_VERSION` is `5`. The 11.x entries above are the superseded
+/// counter; every 11.x peer is fenced at the handshake.
+pub const IPC_VERSION: u16 = 5;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -1823,15 +1825,14 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "11.13");
-        assert_eq!(IPC_VERSION, 40);
-        assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
-        // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
-        // both the audio event and the welcome are unsafe to decode from an
-        // older peer. Every older major stays fenced for the same reason.
+        assert_eq!(IPC_PROTOCOL, "0.5");
+        assert_eq!(IPC_VERSION, 5);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(0));
+        // The 0.5 line is a fresh baseline: every 11.x peer is fenced at the
+        // handshake, and so is every older major.
         for older in [
-            "10.5", "10.0", "9.5", "9.4", "9.3", "9.0", "8.0", "7.0", "6.0", "5.0", "4.0", "3.1",
-            "2.0", "1.0",
+            "11.13", "11.12", "11.11", "11.9", "11.0", "10.5", "10.0", "9.5", "9.4", "9.3", "9.0",
+            "8.0", "7.0", "6.0", "5.0", "4.0", "3.1", "2.0", "1.0",
         ] {
             assert_ne!(
                 protocol_major(older),
@@ -1839,9 +1840,23 @@ mod tests {
                 "{older} must be fenced"
             );
         }
-        // An 11.0 client and an 11.y daemon share a major and keep talking.
-        assert_eq!(protocol_major("11.0"), protocol_major(IPC_PROTOCOL));
-        assert_eq!(protocol_major("11.9"), protocol_major(IPC_PROTOCOL));
+        // A 0.5 client and a 0.6 daemon share a major and keep talking.
+        assert_eq!(protocol_major("0.6"), protocol_major(IPC_PROTOCOL));
+    }
+
+    #[test]
+    fn the_wire_version_tracks_the_build_version() {
+        assert_eq!(
+            IPC_PROTOCOL,
+            concat!(
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                ".",
+                env!("CARGO_PKG_VERSION_MINOR")
+            )
+        );
+        let major: u16 = env!("CARGO_PKG_VERSION_MAJOR").parse().expect("major");
+        let minor: u16 = env!("CARGO_PKG_VERSION_MINOR").parse().expect("minor");
+        assert_eq!(IPC_VERSION, major * 10 + minor);
     }
 
     #[test]
@@ -2232,9 +2247,9 @@ mod tests {
     }
 
     #[test]
-    fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.13");
-        assert_eq!(IPC_VERSION, 40);
+    fn the_audio_profile_fields_are_in_the_current_protocol() {
+        assert_eq!(IPC_PROTOCOL, "0.5");
+        assert_eq!(IPC_VERSION, 5);
     }
 
     #[test]

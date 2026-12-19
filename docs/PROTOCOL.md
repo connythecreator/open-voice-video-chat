@@ -192,10 +192,12 @@ another user on the same host cannot attach.
   After the handshake the limit is `MAX_ATTACHMENT_BYTES` plus 1 MiB, because
   `PutBlob` carries a whole attachment in one frame, so neither end needs a
   chunked upload protocol.
-* **Compatibility.** `IPC_PROTOCOL` is 6.0 and the flat `IPC_VERSION` counter
-  is 17. Compatibility is decided on the major number alone, so a 6.x client
-  and a 6.y daemon keep talking when only additive frames changed. A
-  postcard-incompatible shape change bumps the major number.
+* **Compatibility.** From 0.5, `IPC_PROTOCOL` is the build's `major.minor`
+  (0.5 for this release) and `IPC_VERSION` is its numeric form
+  (`major * 10 + minor`, so 5). Compatibility is decided on the major number
+  alone, so a 0.5 client and a 0.6 daemon keep talking when only additive
+  frames changed. A postcard-incompatible shape change bumps the major
+  number; the 0.5 line fences every 11.x peer.
 * **Capabilities.** The registry is closed and both ends only advertise known
   names. The daemon advertises `voice`, `voice-audio`, `control`, `presence`,
   `typing`, `dm`, `attachments`, `notifications`, `policy` and `capabilities`.
