@@ -718,22 +718,27 @@ fn build_social_graph(client: &Client, store: &ovvc_config::SocialStore) -> Soci
 /// it needs FFmpeg itself. Advertising the capability without both would offer
 /// a toggle that cannot work.
 fn screen_audio_supported() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let has_tool = |binary: &str, args: &[&str]| {
-            std::process::Command::new(binary)
-                .args(args)
-                .output()
-                .map(|output| output.status.success())
-                .unwrap_or(false)
-        };
-        has_tool("ffmpeg", &["-version"])
-            && (has_tool("pactl", &["--version"]) || has_tool("wpctl", &["--version"]))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    // The handshake runs once per connection; probing the tools each time
+    // would add two process spawns to every client attach.
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            let has_tool = |binary: &str, args: &[&str]| {
+                std::process::Command::new(binary)
+                    .args(args)
+                    .output()
+                    .map(|output| output.status.success())
+                    .unwrap_or(false)
+            };
+            has_tool("ffmpeg", &["-version"])
+                && (has_tool("pactl", &["--version"]) || has_tool("wpctl", &["--version"]))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    })
 }
 
 /// The first hardware VP9 encoder worth trying on this platform.
@@ -8831,6 +8836,65 @@ mod tests {
             before,
             "a refused write changed the live options"
         );
+    }
+
+    #[test]
+    fn a_capture_restart_is_scoped_to_its_own_source() {
+        let base = VideoOptions::default();
+
+        let mut camera = base.clone();
+        camera.camera_width = 1280;
+        camera.camera_height = 720;
+        camera.camera_fps = 60;
+        assert!(video_options_affect_source(
+            VideoSourceKind::Camera,
+            &base,
+            &camera
+        ));
+        assert!(!video_options_affect_source(
+            VideoSourceKind::Screen,
+            &base,
+            &camera
+        ));
+
+        let mut screen = base.clone();
+        screen.screen_fps = 30;
+        assert!(video_options_affect_source(
+            VideoSourceKind::Screen,
+            &base,
+            &screen
+        ));
+        assert!(!video_options_affect_source(
+            VideoSourceKind::Camera,
+            &base,
+            &screen
+        ));
+
+        let mut encoder = base.clone();
+        encoder.hardware_accel = !base.hardware_accel;
+        assert!(video_options_affect_source(
+            VideoSourceKind::Camera,
+            &base,
+            &encoder
+        ));
+        assert!(video_options_affect_source(
+            VideoSourceKind::Screen,
+            &base,
+            &encoder
+        ));
+
+        let mut audio = base.clone();
+        audio.screen_audio = true;
+        assert!(video_options_affect_source(
+            VideoSourceKind::Screen,
+            &base,
+            &audio
+        ));
+        assert!(!video_options_affect_source(
+            VideoSourceKind::Camera,
+            &base,
+            &audio
+        ));
     }
 
     #[test]
