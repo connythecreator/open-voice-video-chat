@@ -651,11 +651,6 @@ impl AudioEngine {
         self.set_echo_cancellation(echo_cancellation);
     }
 
-    /// Apply the priority-speaker ducking preference.
-    pub fn set_ducking(&mut self, priority_speaker: bool) {
-        self.set_priority_speaker(priority_speaker);
-    }
-
     /// The gate the current mode and older push-to-talk flag describe.
     const fn effective_input_mode(&self) -> InputMode {
         if self.push_to_talk {
