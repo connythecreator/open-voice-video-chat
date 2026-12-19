@@ -936,8 +936,6 @@ impl App {
         // the daemon. The tab reads them once; a refused write marks them
         // stale so the next frame asks again.
         if (!self.requested_voice_input || self.state.voice.input_stale)
-            && self.state.screen == ScreenView::Settings
-            && self.state.settings_tab == SettingsTab::VoiceVideo
             && self.state.supports_capability(ovvc_ipc::CAP_VOICE_INPUT)
         {
             self.requested_voice_input = true;

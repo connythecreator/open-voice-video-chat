@@ -4022,6 +4022,9 @@ impl AppState {
                 self.video_options_stale = false;
             }
             (RequestTag::VoiceInput, Reply::VoiceInput(settings)) => {
+                // The roster's older two-state flag follows the stored mode, so
+                // a restart in push-to-talk still marks the member as PTT.
+                self.voice.push_to_talk = settings.mode == ovvc_ipc::VoiceInputMode::PushToTalk;
                 self.voice.input = settings;
                 self.voice.input_stale = false;
             }
@@ -8122,6 +8125,29 @@ mod tests {
         assert_eq!(state.dm.loaded_channel, Some(dm_channel));
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].body, "commune");
+    }
+
+    #[test]
+    fn a_voice_input_reply_tracks_the_roster_ptt_flag() {
+        let mut state = AppState::new();
+        state.apply_reply(
+            RequestTag::VoiceInput,
+            Ok(Reply::VoiceInput(ovvc_ipc::VoiceInputSettings {
+                mode: ovvc_ipc::VoiceInputMode::PushToTalk,
+                ..ovvc_ipc::VoiceInputSettings::default()
+            })),
+        );
+        assert!(state.voice.push_to_talk);
+        assert!(!state.voice.input_stale);
+
+        state.apply_reply(
+            RequestTag::VoiceInput,
+            Ok(Reply::VoiceInput(ovvc_ipc::VoiceInputSettings {
+                mode: ovvc_ipc::VoiceInputMode::VoiceActivity,
+                ..ovvc_ipc::VoiceInputSettings::default()
+            })),
+        );
+        assert!(!state.voice.push_to_talk);
     }
 
     #[test]
