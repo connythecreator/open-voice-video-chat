@@ -119,6 +119,10 @@ pub struct AudioEngine {
     /// gain. It scales every mixed frame, local or remote, so one slider is
     /// the speaker volume for the whole call.
     output_volume: f32,
+    /// Play the microphone straight back to the speaker instead of sending
+    /// it. The network path is silent and remote playback is suppressed while
+    /// it is on, so the user hears only their own mic.
+    mic_test: bool,
     push_to_talk: bool,
     push_to_talk_held: bool,
     speaking: bool,
@@ -179,6 +183,7 @@ impl AudioEngine {
             muted: false,
             deafened: false,
             output_volume: 1.0,
+            mic_test: false,
             push_to_talk: false,
             push_to_talk_held: false,
             speaking: false,
@@ -411,6 +416,23 @@ impl AudioEngine {
         self.user_volumes.get(&author).copied().unwrap_or(1.0)
     }
 
+    /// Turn the microphone loopback test on or off.
+    ///
+    /// While on, [`pump_capture`] reads the microphone and writes it to the
+    /// speaker instead of encoding it, and [`pump_playback`] returns nothing so
+    /// remote audio does not mix into the test. The network path stays silent.
+    ///
+    /// [`pump_capture`]: AudioEngine::pump_capture
+    /// [`pump_playback`]: AudioEngine::pump_playback
+    pub fn set_mic_test(&mut self, enabled: bool) {
+        self.mic_test = enabled;
+    }
+
+    /// Whether the microphone loopback test is on.
+    pub fn mic_test(&self) -> bool {
+        self.mic_test
+    }
+
     /// Whether the detector currently considers the microphone active.
     pub fn speaking(&self) -> bool {
         self.speaking
@@ -428,6 +450,23 @@ impl AudioEngine {
         let Some(frame) = self.backend.read_capture()? else {
             return Ok(None);
         };
+
+        if self.mic_test {
+            // Loop the microphone back through the speaker without encoding or
+            // sending it. The capture gain (and the master volume) is applied so
+            // the test reflects the level the call would carry.
+            self.speaking = self.detector.push(&frame);
+            let gain = pipeline_gain(&self.config.capture_pipeline) * self.output_volume;
+            let scaled;
+            let pcm: &[i16] = if (gain - 1.0).abs() > f32::EPSILON {
+                scaled = apply_gain(&frame, gain);
+                &scaled
+            } else {
+                &frame
+            };
+            self.backend.write_playback(pcm)?;
+            return Ok(None);
+        }
 
         if self.muted {
             // Drain the source but never queue muted audio for encoding.
@@ -478,7 +517,7 @@ impl AudioEngine {
     /// [`EngineStats::decode_errors`], so one malformed packet cannot tear
     /// down the rest of the call.
     pub fn pump_playback(&mut self) -> Result<Option<Vec<i16>>> {
-        if self.deafened {
+        if self.deafened || self.mic_test {
             return Ok(None);
         }
 
@@ -911,6 +950,30 @@ mod tests {
         assert_eq!(engine.user_volume(AUTHOR), 1.0);
         engine.set_user_volume(AUTHOR, -3.0);
         assert_eq!(engine.user_volume(AUTHOR), 0.0);
+    }
+
+    #[test]
+    fn mic_test_loops_the_microphone_and_sends_nothing() {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        engine.set_mic_test(true);
+        let stats = engine.run_for(10).expect("run");
+        assert_eq!(stats.packets, 0, "mic test must not send audio");
+        assert_eq!(stats.captured, 10);
+        assert_eq!(
+            stats.played, 0,
+            "remote playback is suppressed during a mic test"
+        );
+    }
+
+    #[test]
+    fn ending_the_mic_test_resumes_sending() {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        engine.set_mic_test(true);
+        engine.run_for(5).expect("mic test");
+        engine.set_mic_test(false);
+        assert!(!engine.mic_test());
+        let stats = engine.run_for(5).expect("call");
+        assert_eq!(stats.packets, 5);
     }
 
     #[test]

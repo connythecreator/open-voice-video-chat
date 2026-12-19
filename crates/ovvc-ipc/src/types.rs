@@ -1345,6 +1345,15 @@ pub enum Op {
         author: AuthorId,
         volume_percent: u16,
     },
+    /// Turn the local microphone loopback test on or off for a call. Appended
+    /// after [`Op::SetUserVolume`] and gated by [`CAP_VOICE_AUDIO`]. While on,
+    /// the daemon plays the microphone back through the speaker, keeps the
+    /// network path silent and suppresses remote playback.
+    SetMicTest {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2268,6 +2277,13 @@ mod tests {
             volume_percent: 50,
         };
         assert_eq!(roundtrip(&per_user), per_user);
+
+        let mic_test = Op::SetMicTest {
+            guild_id: GuildId([3u8; 32]),
+            channel_id: ChannelId([4u8; 16]),
+            enabled: true,
+        };
+        assert_eq!(roundtrip(&mic_test), mic_test);
     }
 
     #[test]

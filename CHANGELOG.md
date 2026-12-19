@@ -16,6 +16,9 @@ version may change a wire format and refuse an older peer at the boundary.
   and `IPC_VERSION` is `5`, appending `Op::SetOutputVolume` and
   `Op::SetUserVolume` behind the existing `voice-audio` capability, and
   fencing every 11.x peer at the handshake.
+* **Mic test.** While in a call, the voice settings loop the microphone back
+  through the speaker; the network path stays silent and remote playback is
+  suppressed for the duration, so the user hears only their own mic.
 
 ### Changed
 

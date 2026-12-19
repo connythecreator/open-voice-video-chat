@@ -8029,6 +8029,42 @@ fn voice_audio_group(
         );
     }
     row_divider(ui, t);
+
+    settings_label(ui, "mic test", Some("simple"), t);
+    if state.voice.joined() {
+        let on = state.voice.mic_test;
+        if option_button(
+            ui,
+            if on {
+                "[ mic test: on ]"
+            } else {
+                "[ mic test: off ]"
+            },
+            "microphone loopback test",
+            on,
+            t,
+        )
+        .clicked()
+        {
+            actions.push(Action::SetMicTest(!on));
+        }
+        ui.label(
+            RichText::new(if on {
+                "playing your microphone back; nothing is sent while it runs"
+            } else {
+                "hear your microphone through the output device"
+            })
+            .size(m::TYPE_MICRO)
+            .color(t.faint),
+        );
+    } else {
+        ui.label(
+            RichText::new("join a call to run a microphone test")
+                .size(m::TYPE_SMALL)
+                .color(t.muted),
+        );
+    }
+    row_divider(ui, t);
 }
 
 fn voice_camera_group(
