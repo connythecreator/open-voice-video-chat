@@ -4642,6 +4642,23 @@ impl Daemon {
         }
     }
 
+    /// Set one remote author's playback volume (0-200%) on a running call.
+    async fn set_user_volume(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        author: AuthorId,
+        percent: u16,
+    ) {
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::SetUserVolume {
+                author,
+                volume: f32::from(percent) / 100.0,
+            });
+        }
+    }
+
     /// Whether the stored service for this call is the one that emitted an
     /// event. A stale event from a stopped thread must be ignored, or a late
     /// `Stopped` could retire the replacement service started by a rejoin.
@@ -6396,6 +6413,22 @@ impl Daemon {
                     return Err(IpcError::invalid("not a voice channel"));
                 }
                 self.set_output_volume(guild_id, channel_id, volume_percent)
+                    .await;
+                Ok(Reply::Unit)
+            }
+            Op::SetUserVolume {
+                guild_id,
+                channel_id,
+                author,
+                volume_percent,
+            } => {
+                if volume_percent > 200 {
+                    return Err(IpcError::invalid("user volume must be 0-200%"));
+                }
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                self.set_user_volume(guild_id, channel_id, author, volume_percent)
                     .await;
                 Ok(Reply::Unit)
             }

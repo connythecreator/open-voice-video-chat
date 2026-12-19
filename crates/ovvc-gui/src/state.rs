@@ -483,6 +483,11 @@ pub enum Action {
     SetPushToTalk(bool),
     /// Set the master output volume for the local call, `0..=200` percent.
     SetOutputVolume(u16),
+    /// Set one member's playback volume for the local call, `0..=200` percent.
+    SetUserVolume {
+        author: AuthorId,
+        volume_percent: u16,
+    },
     /// Publish the local member's three call flags. When this window is not in
     /// that call, the flags are only remembered for the next join.
     SetVoiceState {
@@ -1208,6 +1213,10 @@ pub struct VoiceUi {
     pub push_to_talk: bool,
     /// The master output volume sent to the daemon, `0..=200` percent.
     pub output_volume_percent: u16,
+    /// Per-author playback volume for the current call, `0..=200` percent.
+    /// A missing author plays at 100. It is sent to the daemon and applied to
+    /// that member's frames in the mix.
+    pub user_volumes: HashMap<AuthorId, u16>,
     /// The design-review source picker is open. Gated behind `unbacked-ui` in
     /// the UI because the daemon cannot enumerate displays or windows.
     pub source_picker_open: bool,
@@ -1226,6 +1235,7 @@ impl Default for VoiceUi {
             deafened: false,
             push_to_talk: false,
             output_volume_percent: 100,
+            user_volumes: HashMap::new(),
             source_picker_open: false,
         }
     }
