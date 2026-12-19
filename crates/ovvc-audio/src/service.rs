@@ -173,6 +173,9 @@ pub enum AudioCommand {
     /// This is the speaker volume for the whole call, on top of the playback
     /// pipeline gain.
     SetOutputVolume(f32),
+    /// Set one remote author's playback gain, clamped to `0.0..=2.0`. It scales
+    /// only that author's frames before the mix.
+    SetUserVolume { author: AuthorId, volume: f32 },
     /// Close the device and end the service thread.
     Stop,
 }
@@ -260,6 +263,10 @@ enum ServiceCommand {
     Playback(Vec<i16>),
     SetPlaybackDelay(u64),
     SetOutputVolume(f32),
+    SetUserVolume {
+        author: AuthorId,
+        volume: f32,
+    },
     Stop,
 }
 
@@ -331,6 +338,9 @@ impl AudioHandle {
             AudioCommand::Playback(samples) => ServiceCommand::Playback(samples),
             AudioCommand::SetPlaybackDelay { millis } => ServiceCommand::SetPlaybackDelay(millis),
             AudioCommand::SetOutputVolume(volume) => ServiceCommand::SetOutputVolume(volume),
+            AudioCommand::SetUserVolume { author, volume } => {
+                ServiceCommand::SetUserVolume { author, volume }
+            }
             AudioCommand::Stop => ServiceCommand::Stop,
         };
         self.control.send(command).map_err(|_| stopped())?;
@@ -605,6 +615,9 @@ fn drive(
                 Ok(ServiceCommand::SetOutputVolume(volume)) => {
                     output_volume = volume.clamp(0.0, 2.0);
                     engine.set_output_volume(output_volume);
+                }
+                Ok(ServiceCommand::SetUserVolume { author, volume }) => {
+                    engine.set_user_volume(author, volume);
                 }
                 Ok(ServiceCommand::Playback(samples)) => {
                     // An empty mix is a valid tick with nothing ready; it must

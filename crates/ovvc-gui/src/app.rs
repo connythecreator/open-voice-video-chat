@@ -2259,6 +2259,26 @@ impl App {
                     );
                 }
             }
+            Action::SetUserVolume {
+                author,
+                volume_percent,
+            } => {
+                let volume_percent = volume_percent.min(200);
+                self.state.voice.user_volumes.insert(author, volume_percent);
+                if let (Some(guild_id), Some(channel_id)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.bridge.send(
+                        Op::SetUserVolume {
+                            guild_id,
+                            channel_id,
+                            author,
+                            volume_percent,
+                        },
+                        RequestTag::Other,
+                    );
+                }
+            }
             Action::SetAudioDevices {
                 capture_device,
                 playback_device,

@@ -9,12 +9,12 @@ version may change a wire format and refuse an older peer at the boundary.
 
 ### Added
 
-* **Master output volume.** A call now honours a persisted
-  `audio.output_volume_percent` (0–200%, default 100) that scales every mixed
-  frame on top of the playback pipeline gain, and the voice settings expose a
-  live slider backed by a new `Op::SetOutputVolume`. The IPC surface moves to
-  11.12 (`IPC_VERSION` 39), appending the op behind the existing `voice-audio`
-  capability so no earlier discriminant moves.
+* **Master and per-user volume.** A call now honours a persisted
+  `audio.output_volume_percent` (0–200%, default 100) on every mixed frame, and
+  right-clicking a member in the roster sets that member's own gain (0–200%)
+  in the mix. The IPC surface moves to 11.13 (`IPC_VERSION` 40), appending
+  `Op::SetOutputVolume` and `Op::SetUserVolume` behind the existing
+  `voice-audio` capability so no earlier discriminant moves.
 
 ### Changed
 

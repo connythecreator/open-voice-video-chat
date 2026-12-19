@@ -99,6 +99,10 @@ pub struct AudioEngine {
     config: EngineConfig,
     encoder: OpusCodec,
     peers: BTreeMap<AuthorId, PeerStream>,
+    /// Playback gain per remote author, `0.0..=2.0`. A missing author plays at
+    /// unity. It is applied to that peer's frames before they are summed, so
+    /// turning one member down leaves everyone else untouched.
+    user_volumes: BTreeMap<AuthorId, f32>,
     backend: Box<dyn AudioBackend>,
     call_id: CallId,
     author: AuthorId,
@@ -163,6 +167,7 @@ impl AudioEngine {
         Ok(Self {
             encoder,
             peers: BTreeMap::new(),
+            user_volumes: BTreeMap::new(),
             backend,
             call_id,
             author,
@@ -387,6 +392,25 @@ impl AudioEngine {
         self.output_volume
     }
 
+    /// Set one remote author's playback gain, clamped to `0.0..=2.0`.
+    ///
+    /// The gain is applied to that author's decoded frames before the mix, so
+    /// a change affects one member and leaves the rest of the call alone.
+    /// Unity is dropped from the map so an untouched author costs nothing.
+    pub fn set_user_volume(&mut self, author: AuthorId, volume: f32) {
+        let volume = volume.clamp(0.0, 2.0);
+        if (volume - 1.0).abs() < f32::EPSILON {
+            self.user_volumes.remove(&author);
+        } else {
+            self.user_volumes.insert(author, volume);
+        }
+    }
+
+    /// One author's playback gain, unity when it was never set.
+    pub fn user_volume(&self, author: AuthorId) -> f32 {
+        self.user_volumes.get(&author).copied().unwrap_or(1.0)
+    }
+
     /// Whether the detector currently considers the microphone active.
     pub fn speaking(&self) -> bool {
         self.speaking
@@ -462,11 +486,12 @@ impl AudioEngine {
         let mut mix = vec![0i32; frame_samples];
         let mut produced = false;
 
-        for peer in self.peers.values_mut() {
+        for (author, peer) in self.peers.iter_mut() {
             let Some(frame) = peer.jitter.pop() else {
                 continue;
             };
             produced = true;
+            let volume = self.user_volumes.get(author).copied().unwrap_or(1.0);
             match peer.decoder.decode(&frame.payload) {
                 Ok(samples) => {
                     if let Some(toc) = frame.payload.first() {
@@ -480,7 +505,8 @@ impl AudioEngine {
                         continue;
                     }
                     for (target, &sample) in mix.iter_mut().zip(samples.iter()) {
-                        *target = target.saturating_add(i32::from(sample));
+                        let scaled = (f32::from(sample) * volume).round() as i32;
+                        *target = target.saturating_add(scaled);
                     }
                 }
                 Err(AudioError::Codec(_)) => {
@@ -832,6 +858,59 @@ mod tests {
             let expected = (i32::from(*base) * 2).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
             assert_eq!(i32::from(*loud), expected);
         }
+    }
+
+    /// Capture one frame, feed it back, and play it with a master gain and an
+    /// optional gain on the captured author.
+    fn play_frame(master: f32, user: Option<f32>) -> Vec<i16> {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        engine.set_output_volume(master);
+        if let Some(volume) = user {
+            engine.set_user_volume(AUTHOR, volume);
+        }
+        let packet = engine.pump_capture().expect("capture").expect("a packet");
+        engine.receive(&packet).expect("receive");
+        engine.pump_playback().expect("playback").expect("a frame")
+    }
+
+    #[test]
+    fn per_user_volume_silences_only_that_author() {
+        let other = AuthorId([0x99; 32]);
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        // A volume for a different author must not touch the playing peer.
+        engine.set_user_volume(other, 0.0);
+        let packet = engine.pump_capture().expect("capture").expect("a packet");
+        engine.receive(&packet).expect("receive");
+        let frame = engine.pump_playback().expect("playback").expect("a frame");
+        assert!(
+            frame.iter().any(|&sample| sample != 0),
+            "another author's volume must not silence this peer"
+        );
+        assert_eq!(engine.user_volume(other), 0.0);
+        assert_eq!(engine.user_volume(AUTHOR), 1.0);
+    }
+
+    #[test]
+    fn per_user_volume_scales_one_author() {
+        let unity = play_frame(1.0, Some(1.0));
+        let doubled = play_frame(1.0, Some(2.0));
+        let silent = play_frame(1.0, Some(0.0));
+        assert!(silent.iter().all(|&sample| sample == 0));
+        for (base, loud) in unity.iter().zip(doubled.iter()) {
+            let expected = (i32::from(*base) * 2).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+            assert_eq!(i32::from(*loud), expected);
+        }
+    }
+
+    #[test]
+    fn per_user_volume_is_clamped_and_unity_is_dropped() {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        engine.set_user_volume(AUTHOR, 5.0);
+        assert_eq!(engine.user_volume(AUTHOR), 2.0);
+        engine.set_user_volume(AUTHOR, 1.0);
+        assert_eq!(engine.user_volume(AUTHOR), 1.0);
+        engine.set_user_volume(AUTHOR, -3.0);
+        assert_eq!(engine.user_volume(AUTHOR), 0.0);
     }
 
     #[test]

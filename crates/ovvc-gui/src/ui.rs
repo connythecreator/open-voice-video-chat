@@ -1069,6 +1069,69 @@ fn draw_member_panel(
                                 author: member.author,
                             });
                         }
+                        // While this member is in the local call, a right-click
+                        // sets only their playback volume in the mix.
+                        let in_call = state
+                            .voice
+                            .channel
+                            .and_then(|channel| state.voice.snapshots.get(&channel))
+                            .map(|snapshot| {
+                                snapshot
+                                    .members
+                                    .iter()
+                                    .any(|peer| peer.author == member.author)
+                            })
+                            .unwrap_or(false);
+                        if in_call && !state.is_self(member.author) {
+                            response.context_menu(|ui| {
+                                let current =
+                                    *state.voice.user_volumes.get(&member.author).unwrap_or(&100);
+                                ui.label(
+                                    RichText::new(format!("{} volume", member.display_name))
+                                        .size(m::TYPE_SMALL)
+                                        .color(t.muted),
+                                );
+                                ui.horizontal(|ui| {
+                                    if option_button(
+                                        ui,
+                                        "[ - ]",
+                                        "decrease this member's volume",
+                                        false,
+                                        t,
+                                    )
+                                    .clicked()
+                                        && current > 0
+                                    {
+                                        actions.push(Action::SetUserVolume {
+                                            author: member.author,
+                                            volume_percent: current.saturating_sub(10),
+                                        });
+                                        ui.close();
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("{current}%"))
+                                            .size(m::TYPE_SMALL)
+                                            .color(t.text),
+                                    );
+                                    if option_button(
+                                        ui,
+                                        "[ + ]",
+                                        "increase this member's volume",
+                                        false,
+                                        t,
+                                    )
+                                    .clicked()
+                                        && current < 200
+                                    {
+                                        actions.push(Action::SetUserVolume {
+                                            author: member.author,
+                                            volume_percent: (current + 10).min(200),
+                                        });
+                                        ui.close();
+                                    }
+                                });
+                            });
+                        }
                     }
                 });
 
