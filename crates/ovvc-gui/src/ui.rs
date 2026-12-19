@@ -7906,6 +7906,33 @@ fn voice_audio_group(
     );
     row_divider(ui, t);
 
+    settings_label(ui, "output volume", Some("simple"), t);
+    ui.horizontal(|ui| {
+        let current = state.voice.output_volume_percent.min(200);
+        if option_button(ui, "[ - ]", "decrease output volume", false, t).clicked() && current > 0 {
+            let next = current.saturating_sub(10);
+            state.voice.output_volume_percent = next;
+            actions.push(Action::SetOutputVolume(next));
+        }
+        ui.label(
+            RichText::new(format!("{current}%"))
+                .size(m::TYPE_SMALL)
+                .color(t.text),
+        );
+        if option_button(ui, "[ + ]", "increase output volume", false, t).clicked() && current < 200
+        {
+            let next = (current + 10).min(200);
+            state.voice.output_volume_percent = next;
+            actions.push(Action::SetOutputVolume(next));
+        }
+    });
+    ui.label(
+        RichText::new("speaker volume for the whole call")
+            .size(m::TYPE_MICRO)
+            .color(t.faint),
+    );
+    row_divider(ui, t);
+
     settings_label(ui, "push-to-talk", Some("simple"), t);
     ui.horizontal(|ui| {
         let on = state.voice.push_to_talk;
@@ -8188,8 +8215,6 @@ fn voice_processing_group(
     );
     planned_row(ui, "noise suppression", "no suppressor is exposed yet", t);
     planned_row(ui, "automatic gain", "no automatic gain is exposed yet", t);
-    planned_row(ui, "output volume", "per-app output volume is planned", t);
-    planned_row(ui, "per-user volume", "per-member volume is planned", t);
 
     section_header(ui, "video processing", t);
     planned_row(

@@ -2243,6 +2243,22 @@ impl App {
                     self.publish_voice_state(guild_id, channel_id);
                 }
             }
+            Action::SetOutputVolume(volume) => {
+                let volume = volume.min(200);
+                self.state.voice.output_volume_percent = volume;
+                if let (Some(guild_id), Some(channel_id)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.bridge.send(
+                        Op::SetOutputVolume {
+                            guild_id,
+                            channel_id,
+                            volume_percent: volume,
+                        },
+                        RequestTag::Other,
+                    );
+                }
+            }
             Action::SetAudioDevices {
                 capture_device,
                 playback_device,

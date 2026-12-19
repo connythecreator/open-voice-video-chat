@@ -69,9 +69,9 @@ an older daemon from ever receiving it.
 
 Custom emoji and stickers are additive event kinds (tags 46 and 47) behind the
 existing version-2 tag envelope, so `EVENT_VERSION` stays at 2. The daemon
-surface is `IPC_PROTOCOL` 11.11, which appends `Op::DeleteGuild` and
-`Op::EmojiList` behind the daemon-only `emoji` capability; no existing
-discriminant moves.
+surface is `IPC_PROTOCOL` 11.12, which appends `Op::DeleteGuild`,
+`Op::EmojiList` and `Op::SetOutputVolume` (the latter behind the existing
+`voice-audio` capability); no existing discriminant moves.
 
 Hybrid event signatures did **not** move `EVENT_VERSION` or
 `SIGNATURE_ENVELOPE_VERSION`. The signature is outside the signed body, so the
@@ -89,8 +89,8 @@ PROTOCOL=/ovvc/5
 KAD_PROTOCOL=/ovvc/kad/1
 IDENTIFY_PROTOCOL=/ovvc/identify/1
 ANNOUNCE_VERSION=1
-IPC_PROTOCOL=11.11
-IPC_VERSION=38
+IPC_PROTOCOL=11.12
+IPC_VERSION=39
 CONTROL_VERSION=11
 EVENT_VERSION=2
 INVITE_VERSION=1.0.0

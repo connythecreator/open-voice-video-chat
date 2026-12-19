@@ -103,7 +103,7 @@ use crate::transport::Endpoint;
 ///
 /// Version 11.11 appends `Op::DeleteGuild` for deleting this device's local
 /// copy after leaving, behind the daemon-only `commune-delete` capability.
-pub const IPC_PROTOCOL: &str = "11.11";
+pub const IPC_PROTOCOL: &str = "11.12";
 /// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
 /// is 30.
 ///
@@ -239,7 +239,9 @@ pub const IPC_PROTOCOL: &str = "11.11";
 ///    `social` capability, so no existing discriminant moves.
 /// 38: protocol 11.11. `Op::DeleteGuild` was appended behind the daemon-only
 ///    `commune-delete` capability.
-pub const IPC_VERSION: u16 = 38;
+/// 39: protocol 11.12. `Op::SetOutputVolume` was appended behind the
+///    `voice-audio` capability, so no existing discriminant moves.
+pub const IPC_VERSION: u16 = 39;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -1320,6 +1322,15 @@ pub enum Op {
     DeleteGuild {
         guild_id: GuildId,
     },
+    /// Set the master output gain for the local member's call, as a
+    /// percentage of unity (`0..=200`). Appended after [`Op::DeleteGuild`] and
+    /// gated by [`CAP_VOICE_AUDIO`]. The caller's own mix is adjusted; the
+    /// value is not published to the roster.
+    SetOutputVolume {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        volume_percent: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1800,8 +1811,8 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "11.11");
-        assert_eq!(IPC_VERSION, 38);
+        assert_eq!(IPC_PROTOCOL, "11.12");
+        assert_eq!(IPC_VERSION, 39);
         assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
         // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
         // both the audio event and the welcome are unsafe to decode from an
@@ -2210,8 +2221,18 @@ mod tests {
 
     #[test]
     fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.11");
-        assert_eq!(IPC_VERSION, 38);
+        assert_eq!(IPC_PROTOCOL, "11.12");
+        assert_eq!(IPC_VERSION, 39);
+    }
+
+    #[test]
+    fn the_set_output_volume_op_roundtrips() {
+        let request = Op::SetOutputVolume {
+            guild_id: GuildId([3u8; 32]),
+            channel_id: ChannelId([4u8; 16]),
+            volume_percent: 150,
+        };
+        assert_eq!(roundtrip(&request), request);
     }
 
     #[test]

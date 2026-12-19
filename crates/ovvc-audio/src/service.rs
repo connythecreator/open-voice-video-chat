@@ -71,6 +71,9 @@ pub struct AudioCallConfig {
     pub deafened: bool,
     /// Initial push-to-talk gate. The key starts unheld.
     pub push_to_talk: bool,
+    /// Initial master output gain, applied before the first playback frame.
+    /// It is `0.0..=2.0`; the engine clamps anything else.
+    pub output_volume: f32,
     /// Where the service publishes media, speaking, stats and lifecycle
     /// events.
     pub events: broadcast::Sender<AudioEventEnvelope>,
@@ -92,6 +95,7 @@ impl std::fmt::Debug for AudioCallConfig {
             .field("muted", &self.muted)
             .field("deafened", &self.deafened)
             .field("push_to_talk", &self.push_to_talk)
+            .field("output_volume", &self.output_volume)
             .field("generation", &self.generation)
             .finish_non_exhaustive()
     }
@@ -164,6 +168,11 @@ pub enum AudioCommand {
     /// Hold playback back by `millis` so audio trails the video encoder's
     /// latency instead of running ahead of the picture.
     SetPlaybackDelay { millis: u64 },
+    /// Set the master output gain, clamped by the engine to `0.0..=2.0`.
+    ///
+    /// This is the speaker volume for the whole call, on top of the playback
+    /// pipeline gain.
+    SetOutputVolume(f32),
     /// Close the device and end the service thread.
     Stop,
 }
@@ -250,6 +259,7 @@ enum ServiceCommand {
     },
     Playback(Vec<i16>),
     SetPlaybackDelay(u64),
+    SetOutputVolume(f32),
     Stop,
 }
 
@@ -320,6 +330,7 @@ impl AudioHandle {
             },
             AudioCommand::Playback(samples) => ServiceCommand::Playback(samples),
             AudioCommand::SetPlaybackDelay { millis } => ServiceCommand::SetPlaybackDelay(millis),
+            AudioCommand::SetOutputVolume(volume) => ServiceCommand::SetOutputVolume(volume),
             AudioCommand::Stop => ServiceCommand::Stop,
         };
         self.control.send(command).map_err(|_| stopped())?;
@@ -449,6 +460,7 @@ fn service_loop(
     engine.set_muted(config.muted)?;
     engine.set_deafened(config.deafened)?;
     engine.set_push_to_talk(config.push_to_talk);
+    engine.set_output_volume(config.output_volume);
 
     let events = config.events.clone();
     let guild_id = config.guild_id;
@@ -513,6 +525,7 @@ fn drive(
     let mut deafened = config.deafened;
     let mut push_to_talk = config.push_to_talk;
     let mut push_to_talk_held = false;
+    let mut output_volume = config.output_volume;
     let mut playback_delay_ms = 0u64;
 
     loop {
@@ -569,6 +582,7 @@ fn drive(
                         deafened,
                         push_to_talk,
                         push_to_talk_held,
+                        output_volume,
                     ) {
                         // A bad picker choice must not kill a live call. The
                         // old engine is still running; tell the frontend why
@@ -587,6 +601,10 @@ fn drive(
                 Ok(ServiceCommand::SetPlaybackDelay(millis)) => {
                     playback_delay_ms = millis;
                     engine.set_playback_delay(millis);
+                }
+                Ok(ServiceCommand::SetOutputVolume(volume)) => {
+                    output_volume = volume.clamp(0.0, 2.0);
+                    engine.set_output_volume(output_volume);
                 }
                 Ok(ServiceCommand::Playback(samples)) => {
                     // An empty mix is a valid tick with nothing ready; it must
@@ -668,6 +686,7 @@ fn switch_devices(
     deafened: bool,
     push_to_talk: bool,
     push_to_talk_held: bool,
+    output_volume: f32,
 ) -> std::result::Result<(), String> {
     let previous = (
         config.engine.capture_device.clone(),
@@ -705,6 +724,7 @@ fn switch_devices(
     }
     next.set_push_to_talk(push_to_talk);
     next.set_push_to_talk_held(push_to_talk_held);
+    next.set_output_volume(output_volume);
     // The new device is open, so the old one can be closed and replaced.
     let _ = engine.shutdown();
     *engine = next;
@@ -796,6 +816,7 @@ mod tests {
             muted: false,
             deafened: false,
             push_to_talk: false,
+            output_volume: 1.0,
             events,
             generation: 0,
         }
