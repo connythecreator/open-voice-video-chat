@@ -74,6 +74,14 @@ pub struct AudioCallConfig {
     /// Initial master output gain, applied before the first playback frame.
     /// It is `0.0..=2.0`; the engine clamps anything else.
     pub output_volume: f32,
+    /// How the microphone decides whether a captured frame is sent.
+    pub input_mode: crate::InputMode,
+    /// Voice-activity sensitivity, `0..=100`.
+    pub input_sensitivity: u8,
+    /// Zero frames quieter than the voice-activity threshold.
+    pub noise_gate: bool,
+    /// Bring quiet frames up toward the automatic gain target.
+    pub agc: bool,
     /// Where the service publishes media, speaking, stats and lifecycle
     /// events.
     pub events: broadcast::Sender<AudioEventEnvelope>,
@@ -96,6 +104,10 @@ impl std::fmt::Debug for AudioCallConfig {
             .field("deafened", &self.deafened)
             .field("push_to_talk", &self.push_to_talk)
             .field("output_volume", &self.output_volume)
+            .field("input_mode", &self.input_mode)
+            .field("input_sensitivity", &self.input_sensitivity)
+            .field("noise_gate", &self.noise_gate)
+            .field("agc", &self.agc)
             .field("generation", &self.generation)
             .finish_non_exhaustive()
     }
@@ -179,6 +191,17 @@ pub enum AudioCommand {
     /// Turn the microphone loopback test on or off. The network path stays
     /// silent and remote playback is suppressed while it is on.
     SetMicTest(bool),
+    /// Replace the input mode and capture processing in one write.
+    ///
+    /// Sensitivity is `0..=100`; the engine clamps it. The noise gate and the
+    /// automatic gain controller change the captured signal, and the input
+    /// mode decides whether that signal is sent at all.
+    SetInput {
+        mode: crate::InputMode,
+        sensitivity: u8,
+        noise_gate: bool,
+        agc: bool,
+    },
     /// Close the device and end the service thread.
     Stop,
 }
@@ -271,6 +294,12 @@ enum ServiceCommand {
         volume: f32,
     },
     SetMicTest(bool),
+    SetInput {
+        mode: crate::InputMode,
+        sensitivity: u8,
+        noise_gate: bool,
+        agc: bool,
+    },
     Stop,
 }
 
@@ -346,6 +375,17 @@ impl AudioHandle {
                 ServiceCommand::SetUserVolume { author, volume }
             }
             AudioCommand::SetMicTest(enabled) => ServiceCommand::SetMicTest(enabled),
+            AudioCommand::SetInput {
+                mode,
+                sensitivity,
+                noise_gate,
+                agc,
+            } => ServiceCommand::SetInput {
+                mode,
+                sensitivity,
+                noise_gate,
+                agc,
+            },
             AudioCommand::Stop => ServiceCommand::Stop,
         };
         self.control.send(command).map_err(|_| stopped())?;
@@ -476,6 +516,12 @@ fn service_loop(
     engine.set_deafened(config.deafened)?;
     engine.set_push_to_talk(config.push_to_talk);
     engine.set_output_volume(config.output_volume);
+    engine.set_input(
+        config.input_mode,
+        config.input_sensitivity,
+        config.noise_gate,
+        config.agc,
+    );
 
     let events = config.events.clone();
     let guild_id = config.guild_id;
@@ -541,6 +587,10 @@ fn drive(
     let mut push_to_talk = config.push_to_talk;
     let mut push_to_talk_held = false;
     let mut output_volume = config.output_volume;
+    let mut input_mode = config.input_mode;
+    let mut input_sensitivity = config.input_sensitivity;
+    let mut noise_gate = config.noise_gate;
+    let mut agc = config.agc;
     let mut playback_delay_ms = 0u64;
 
     loop {
@@ -598,6 +648,10 @@ fn drive(
                         push_to_talk,
                         push_to_talk_held,
                         output_volume,
+                        input_mode,
+                        input_sensitivity,
+                        noise_gate,
+                        agc,
                     ) {
                         // A bad picker choice must not kill a live call. The
                         // old engine is still running; tell the frontend why
@@ -626,6 +680,18 @@ fn drive(
                 }
                 Ok(ServiceCommand::SetMicTest(enabled)) => {
                     engine.set_mic_test(enabled);
+                }
+                Ok(ServiceCommand::SetInput {
+                    mode,
+                    sensitivity,
+                    noise_gate: next_noise_gate,
+                    agc: next_agc,
+                }) => {
+                    input_mode = mode;
+                    input_sensitivity = sensitivity.min(100);
+                    noise_gate = next_noise_gate;
+                    agc = next_agc;
+                    engine.set_input(input_mode, input_sensitivity, noise_gate, agc);
                 }
                 Ok(ServiceCommand::Playback(samples)) => {
                     // An empty mix is a valid tick with nothing ready; it must
@@ -708,6 +774,10 @@ fn switch_devices(
     push_to_talk: bool,
     push_to_talk_held: bool,
     output_volume: f32,
+    input_mode: crate::InputMode,
+    input_sensitivity: u8,
+    noise_gate: bool,
+    agc: bool,
 ) -> std::result::Result<(), String> {
     let previous = (
         config.engine.capture_device.clone(),
@@ -746,6 +816,7 @@ fn switch_devices(
     next.set_push_to_talk(push_to_talk);
     next.set_push_to_talk_held(push_to_talk_held);
     next.set_output_volume(output_volume);
+    next.set_input(input_mode, input_sensitivity, noise_gate, agc);
     // The new device is open, so the old one can be closed and replaced.
     let _ = engine.shutdown();
     *engine = next;
@@ -838,6 +909,10 @@ mod tests {
             deafened: false,
             push_to_talk: false,
             output_volume: 1.0,
+            input_mode: crate::InputMode::OpenMic,
+            input_sensitivity: 50,
+            noise_gate: false,
+            agc: false,
             events,
             generation: 0,
         }

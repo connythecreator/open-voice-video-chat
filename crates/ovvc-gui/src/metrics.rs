@@ -60,13 +60,13 @@ pub const SETTINGS_NAV_MIN: f32 = 96.0;
 pub const SETTINGS_NAV_MAX: f32 = 240.0;
 /// The gutter between setting columns. Whole section groups move between
 /// columns; a label never separates from its control.
-pub const SETTINGS_COLUMN_GAP: f32 = 22.0;
+pub const SETTINGS_COLUMN_GAP: f32 = 24.0;
 /// A second column appears at this workspace width, a third at the higher one.
 pub const SETTINGS_COLUMNS_2: f32 = 1050.0;
 pub const SETTINGS_COLUMNS_3: f32 = 1500.0;
-/// The 12px row gap is split 6 before the hairline and 6 after it.
-pub const SETTINGS_ROW_GAP_HALF: f32 = 6.0;
-pub const SETTINGS_NAME_DESC_GAP: f32 = 4.0;
+/// The 16px row gap is split 8 before the hairline and 8 after it.
+pub const SETTINGS_ROW_GAP_HALF: f32 = 8.0;
+pub const SETTINGS_NAME_DESC_GAP: f32 = 8.0;
 pub const SETTINGS_HEADING_GAP: f32 = 8.0;
 /// The vertical rule between the list and the contextual rail. It is derived
 /// from `border` at this factor so it separates without becoming a focal
@@ -78,10 +78,13 @@ pub const SETTINGS_OPTION_MIN_W: f32 = 28.0;
 // The closed type scale (gate 3.1), one token per step. Every literal size in
 // the GUI reads one of these or a role below, so the acceptance grep stays
 // empty and the scale cannot drift.
-pub const TYPE_MICRO: f32 = 10.0;
-pub const TYPE_SMALL: f32 = 11.0;
+// The 2026-12-19 scale: body text never drops below 12px and a setting or
+// dialog label never below 14px. The earlier 10/11/13 steps were retired
+// because they were the readability floor, not a hierarchy.
+pub const TYPE_MICRO: f32 = 12.0;
+pub const TYPE_SMALL: f32 = 12.0;
 pub const TYPE_LABEL: f32 = 12.0;
-pub const TYPE_READ: f32 = 13.0;
+pub const TYPE_READ: f32 = 14.0;
 pub const TYPE_BODY_READ: f32 = 14.0;
 pub const TYPE_HEADING: f32 = 16.0;
 pub const TYPE_DISPLAY: f32 = 22.0;
@@ -90,18 +93,18 @@ pub const TYPE_DISPLAY_LARGE: f32 = 26.0;
 // Settings type scale.
 pub const SETTINGS_PAGE_HEADING: f32 = 22.0;
 pub const SETTINGS_SECTION_HEADING: f32 = 16.0;
-pub const SETTINGS_NAME: f32 = 14.5;
+pub const SETTINGS_NAME: f32 = 14.0;
 pub const SETTINGS_DESC: f32 = 12.0;
-pub const SETTINGS_RAIL_HEADING: f32 = 14.5;
-pub const SETTINGS_RAIL_LABEL: f32 = 11.0;
-pub const SETTINGS_KEYBOARD: f32 = 11.0;
-pub const SETTINGS_METADATA: f32 = 10.0;
+pub const SETTINGS_RAIL_HEADING: f32 = 14.0;
+pub const SETTINGS_RAIL_LABEL: f32 = 12.0;
+pub const SETTINGS_KEYBOARD: f32 = 12.0;
+pub const SETTINGS_METADATA: f32 = 12.0;
 
 // The detail slider.
 pub const SLIDER_TRACK: f32 = 2.0;
 pub const SLIDER_ACTIVE: f32 = 8.0;
 pub const SLIDER_FOCUS: f32 = 2.0;
-pub const SLIDER_LABEL: f32 = 11.0;
+pub const SLIDER_LABEL: f32 = 12.0;
 
 #[cfg(test)]
 mod tests {
@@ -126,7 +129,7 @@ mod tests {
         assert!(INTERACT_W >= 24.0);
         assert_eq!(SETTINGS_PAGE_HEADING, 22.0);
         assert_eq!(SETTINGS_SECTION_HEADING, 16.0);
-        assert_eq!(SETTINGS_NAME, 14.5);
+        assert_eq!(SETTINGS_NAME, 14.0);
         assert_eq!(SETTINGS_DESC, 12.0);
         assert!(
             SETTINGS_RAIL_MIN >= 240.0 && SETTINGS_RAIL_MAX <= 300.0,
@@ -164,10 +167,16 @@ mod tests {
             TYPE_DISPLAY,
             TYPE_DISPLAY_LARGE,
         ];
-        assert_eq!(scale, [10.0, 11.0, 12.0, 13.0, 14.0, 16.0, 22.0, 26.0]);
+        assert_eq!(scale, [12.0, 12.0, 12.0, 14.0, 14.0, 16.0, 22.0, 26.0]);
         assert!(!scale.contains(&9.0), "9px is banned by gate 3.1");
+        assert!(!scale.contains(&10.0), "10px is below the body floor");
+        assert!(!scale.contains(&11.0), "11px is below the body floor");
         assert!(!scale.contains(&15.0), "15px is off the gate scale");
         assert!(!scale.contains(&18.0), "18px is off the gate scale");
+        assert!(
+            scale.iter().all(|size| *size >= 12.0),
+            "body text is never below 12px"
+        );
         assert!(!scale.contains(&24.0), "24px is off the gate scale");
     }
 }

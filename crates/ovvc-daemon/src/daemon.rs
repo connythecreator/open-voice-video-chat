@@ -487,6 +487,9 @@ pub struct Daemon {
     /// beside the store. This overrides the configuration file's device
     /// fields; the file itself is never rewritten.
     audio_devices: Mutex<AudioDevices>,
+    /// The local input mode, sensitivity and capture-processing toggles,
+    /// persisted beside the store and applied to every running call.
+    voice_input: Mutex<ovvc_ipc::VoiceInputSettings>,
     /// WebRTC transports keyed by the call they carry. Empty unless
     /// `media.transport` is `"webrtc"`.
     rtc: tokio::sync::Mutex<HashMap<(GuildId, ChannelId), RtcCall>>,
@@ -593,6 +596,15 @@ fn video_options_from_config(video: &ovvc_config::VideoConfig) -> VideoOptions {
         screen_fps: video.screen_fps,
         screen_cursor: video.screen_cursor,
         screen_quality: video.screen_quality,
+    }
+}
+
+/// Map the stored input mode to the engine's copy of it.
+fn audio_input_mode(mode: ovvc_ipc::VoiceInputMode) -> ovvc_audio::InputMode {
+    match mode {
+        ovvc_ipc::VoiceInputMode::OpenMicrophone => ovvc_audio::InputMode::OpenMic,
+        ovvc_ipc::VoiceInputMode::PushToTalk => ovvc_audio::InputMode::PushToTalk,
+        ovvc_ipc::VoiceInputMode::VoiceActivity => ovvc_audio::InputMode::VoiceActivity,
     }
 }
 
@@ -787,6 +799,7 @@ impl Daemon {
         let settings = Arc::new(Mutex::new(settings::load(&data_dir)));
         let saved_network = Mutex::new(network_state::load(&data_dir));
         let audio_devices = Mutex::new(audio_devices::load(&data_dir));
+        let voice_input = Mutex::new(crate::voice_input::load(&data_dir));
         let video_options = Mutex::new(video_options_from_config(&config.video));
         let log = DaemonLog::new(&data_dir, env!("CARGO_PKG_VERSION"), std::process::id());
         let (plugins, plugin_messages) = PluginRuntime::load(&config.plugins);
@@ -821,6 +834,7 @@ impl Daemon {
             audio: tokio::sync::Mutex::new(HashMap::new()),
             audio_generation: AtomicU64::new(0),
             audio_devices,
+            voice_input,
             rtc: tokio::sync::Mutex::new(HashMap::new()),
             rtc_generation: AtomicU64::new(0),
             video: tokio::sync::Mutex::new(HashMap::new()),
@@ -1679,6 +1693,11 @@ impl Daemon {
             return Err(message);
         }
         let generation = self.audio_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let input = self
+            .voice_input
+            .lock()
+            .expect("voice input mutex poisoned")
+            .clone();
         let config = AudioCallConfig {
             guild_id,
             channel_id,
@@ -1693,6 +1712,10 @@ impl Daemon {
             deafened,
             push_to_talk,
             output_volume: f32::from(self.config.audio.output_volume_percent) / 100.0,
+            input_mode: audio_input_mode(input.mode),
+            input_sensitivity: input.sensitivity_percent,
+            noise_gate: input.noise_gate,
+            agc: input.agc,
             events: self.audio_events.clone(),
             generation,
         };
@@ -4667,6 +4690,39 @@ impl Daemon {
         }
     }
 
+    /// The persisted voice-input settings.
+    fn voice_input_settings(&self) -> ovvc_ipc::VoiceInputSettings {
+        self.voice_input
+            .lock()
+            .expect("voice input mutex poisoned")
+            .clone()
+    }
+
+    /// Store the voice-input settings and apply them to every running call.
+    ///
+    /// The setting is process-wide local state, so a write reaches each local
+    /// call rather than one channel. The file is written before the live
+    /// command so a restart keeps what the user just chose.
+    async fn set_voice_input(
+        &self,
+        settings: &ovvc_ipc::VoiceInputSettings,
+    ) -> Result<(), IpcError> {
+        crate::voice_input::save(&self.data_dir, settings)
+            .map_err(|error| IpcError::internal(format!("save voice input: {error}")))?;
+        *self.voice_input.lock().expect("voice input mutex poisoned") = settings.clone();
+        let command = AudioCommand::SetInput {
+            mode: audio_input_mode(settings.mode),
+            sensitivity: settings.sensitivity_percent,
+            noise_gate: settings.noise_gate,
+            agc: settings.agc,
+        };
+        let audio = self.audio.lock().await;
+        for call in audio.values() {
+            let _ = call.handle.send(command.clone());
+        }
+        Ok(())
+    }
+
     /// Whether the stored service for this call is the one that emitted an
     /// event. A stale event from a stopped thread must be ignored, or a late
     /// `Stopped` could retire the replacement service started by a rejoin.
@@ -6450,6 +6506,12 @@ impl Daemon {
                 }
                 self.set_mic_test(guild_id, channel_id, enabled).await;
                 Ok(Reply::Unit)
+            }
+            Op::GetVoiceInput => Ok(Reply::VoiceInput(self.voice_input_settings())),
+            Op::SetVoiceInput { settings } => {
+                settings.validate().map_err(IpcError::invalid)?;
+                self.set_voice_input(&settings).await?;
+                Ok(Reply::VoiceInput(settings))
             }
             Op::VoiceSnapshot {
                 guild_id,

@@ -47,10 +47,22 @@ pub fn frame_rms_db(samples: &[i16]) -> f32 {
 /// [`SPEAKING_OFF_DB`] only ends it after [`SPEAKING_HOLD_FRAMES`] consecutive
 /// frames. Levels in between leave the current state alone, which keeps a
 /// quiet word from flickering the indicator on every frame.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+///
+/// [`SpeakingDetector::with_thresholds`] builds a detector for a caller that
+/// owns its own thresholds, such as the voice-activity gate whose sensitivity
+/// the user can change.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpeakingDetector {
     speaking: bool,
     frames_below: u16,
+    on_db: f32,
+    off_db: f32,
+}
+
+impl Default for SpeakingDetector {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SpeakingDetector {
@@ -58,7 +70,31 @@ impl SpeakingDetector {
         Self {
             speaking: false,
             frames_below: 0,
+            on_db: SPEAKING_ON_DB,
+            off_db: SPEAKING_OFF_DB,
         }
+    }
+
+    /// Build a detector that opens at `on_db` and closes below `off_db`.
+    ///
+    /// `off_db` is clamped to at most `on_db` so a caller cannot invert the
+    /// hysteresis. A non-finite threshold falls back to the defaults, because
+    /// a NaN comparison would leave the detector permanently silent.
+    pub fn with_thresholds(on_db: f32, off_db: f32) -> Self {
+        if !on_db.is_finite() || !off_db.is_finite() {
+            return Self::new();
+        }
+        Self {
+            speaking: false,
+            frames_below: 0,
+            on_db,
+            off_db: off_db.min(on_db),
+        }
+    }
+
+    /// The `(on, off)` thresholds this detector compares against.
+    pub const fn thresholds(&self) -> (f32, f32) {
+        (self.on_db, self.off_db)
     }
 
     pub fn push(&mut self, samples: &[i16]) -> bool {
@@ -66,10 +102,10 @@ impl SpeakingDetector {
     }
 
     pub fn push_db(&mut self, db: f32) -> bool {
-        if db >= SPEAKING_ON_DB {
+        if db >= self.on_db {
             self.speaking = true;
             self.frames_below = 0;
-        } else if db < SPEAKING_OFF_DB {
+        } else if db < self.off_db {
             if self.speaking {
                 self.frames_below = self.frames_below.saturating_add(1);
                 if self.frames_below >= SPEAKING_HOLD_FRAMES {
@@ -150,6 +186,31 @@ mod tests {
             assert!(detector.push_db(-80.0));
         }
         assert!(!detector.push_db(-80.0));
+    }
+
+    #[test]
+    fn configured_thresholds_replace_the_defaults() {
+        let mut detector = SpeakingDetector::with_thresholds(-20.0, -30.0);
+        assert_eq!(detector.thresholds(), (-20.0, -30.0));
+        // -25 dB is below the default on-threshold but above this one? No:
+        // -25 is between -30 and -20, so it holds the silent state.
+        assert!(!detector.push_db(-25.0));
+        assert!(detector.push_db(-20.0));
+        assert!(detector.push_db(-25.0));
+        for _ in 0..SPEAKING_HOLD_FRAMES - 1 {
+            assert!(detector.push_db(-31.0));
+        }
+        assert!(!detector.push_db(-31.0));
+    }
+
+    #[test]
+    fn an_inverted_or_non_finite_threshold_falls_back_safely() {
+        let detector = SpeakingDetector::with_thresholds(-30.0, -20.0);
+        assert_eq!(detector.thresholds(), (-30.0, -30.0));
+
+        let detector = SpeakingDetector::with_thresholds(f32::NAN, -40.0);
+        assert_eq!(detector.thresholds(), (SPEAKING_ON_DB, SPEAKING_OFF_DB));
+        assert_eq!(SpeakingDetector::default(), SpeakingDetector::new());
     }
 
     #[test]

@@ -1442,6 +1442,49 @@ fn the_invite_dialog_names_the_address_and_the_join_path() {
 }
 
 #[test]
+fn streamer_mode_hides_the_invite_address_and_code() {
+    let mut addresses = populated_state();
+    addresses.dialog = Dialog::Invite;
+    addresses.invite_code.clear();
+    addresses.streamer_mode = true;
+    let texts = parity_visible_texts(addresses);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("addresses hidden while streaming")),
+        "streamer mode should say the addresses are hidden: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("203.0.113.7")),
+        "streamer mode leaked the invite address: {texts:?}"
+    );
+
+    let mut code = populated_state();
+    code.dialog = Dialog::Invite;
+    code.invite_code = "ovvc://invite/example".to_string();
+    code.streamer_mode = true;
+    let texts = parity_visible_texts(code);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("invite code hidden while streaming")),
+        "streamer mode should hide the code: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("ovvc://invite/example")),
+        "streamer mode leaked the invite code: {texts:?}"
+    );
+
+    let privacy = parity_visible_texts(settings_state(SettingsTab::Privacy, DetailLevel::Simple));
+    assert!(
+        privacy.iter().any(|text| text.contains("streamer mode")),
+        "the privacy tab is missing the streamer toggle: {privacy:?}"
+    );
+}
+
+#[test]
 fn categories_and_kinds_render_in_the_sidebar() {
     let ctx = context();
     let mut state = with_guilds();
@@ -2607,6 +2650,26 @@ fn parity_states() -> Vec<(&'static str, AppState)> {
         ),
         ("settings-voice-video", voice_settings_state()),
         (
+            "settings-privacy",
+            settings_state(SettingsTab::Privacy, DetailLevel::Simple),
+        ),
+        (
+            "settings-notifications",
+            settings_state(SettingsTab::Notifications, DetailLevel::Simple),
+        ),
+        (
+            "settings-accessibility",
+            settings_state(SettingsTab::Accessibility, DetailLevel::Simple),
+        ),
+        (
+            "settings-keybinds",
+            settings_state(SettingsTab::Keybinds, DetailLevel::Simple),
+        ),
+        (
+            "settings-advanced",
+            settings_state(SettingsTab::Advanced, DetailLevel::Simple),
+        ),
+        (
             "settings-network",
             settings_state(SettingsTab::Overview, DetailLevel::Simple),
         ),
@@ -3248,7 +3311,11 @@ fn the_settings_tabs_match_the_design() {
         "voice and video; every value starts as a deliberate choice or an explicit off",
         "input device",
         "output device",
-        "push-to-talk",
+        "input mode",
+        "input sensitivity",
+        "audio processing",
+        "noise gate",
+        "auto gain",
     ] {
         assert!(
             voice_texts.iter().any(|text| text.contains(expected)),
@@ -3390,7 +3457,7 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
             .rect()
     };
     let first = left(&two, "allow non-friend dms");
-    let last = left(&two, "blocked users");
+    let last = left(&two, "add from this commune");
     assert!(
         last.left() > first.left() + 60.0,
         "1180x760 must show two columns: first {first:?}, last {last:?}"
@@ -3408,8 +3475,8 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
     );
     three.run();
     let first = left(&three, "allow non-friend dms");
-    let middle = left(&three, "friend requests");
-    let last = left(&three, "blocked users");
+    let middle = left(&three, "streamer mode");
+    let last = left(&three, "add from this commune");
     assert!(
         first.left() < middle.left() && middle.left() < last.left(),
         "1920x1080 must show three columns: {first:?}, {middle:?}, {last:?}"
@@ -3420,6 +3487,29 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
             "a settings row overflowed the 1920 window: {rect:?}"
         );
     }
+}
+
+/// The narrow layout puts the level rail below the list inside the scroll
+/// area. It must not be placed beside the list, where it clips off the right
+/// edge of a 760-wide window.
+#[test]
+fn the_settings_rail_stays_inside_a_760_window() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut harness = harness_with(
+        settings_state(SettingsTab::Privacy, DetailLevel::Simple),
+        [760.0, 480.0],
+    );
+    harness.run();
+    let rect = harness
+        .query_all_by_label("detail level (global)")
+        .next()
+        .expect("the level rail is missing")
+        .rect();
+    assert!(
+        rect.right() <= 760.0,
+        "the level rail clipped the 760 window: {rect:?}"
+    );
 }
 
 /// One datum, one home. A setting row must not be drawn on two tabs, and the
@@ -3798,10 +3888,8 @@ fn the_plugins_tab_and_unbacked_rows_are_absent_by_default() {
                 "experimental flags",
                 "developer mode",
                 "reset settings",
-                "input mode",
-                "input sensitivity",
                 "echo cancellation",
-                "noise suppression",
+                "hardware acceleration",
             ] {
                 assert!(
                     !texts.iter().any(|text| text.contains(banned)),
@@ -5530,7 +5618,10 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
         "audio",
         "input device",
         "output device",
-        "push-to-talk",
+        "input mode",
+        "input sensitivity",
+        "noise gate",
+        "automatic gain",
         "microphone level",
         "camera",
         "camera device",

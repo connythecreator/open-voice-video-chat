@@ -24,7 +24,7 @@ use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::MediaError;
 use ovvc_media::call::CallId;
 use ovvc_media::jitter::{JitterBuffer, JitterStats};
-use ovvc_media::level::SpeakingDetector;
+use ovvc_media::level::{SpeakingDetector, frame_rms_db};
 use ovvc_media::packet::{MediaKind, MediaPacket};
 use ovvc_media::pipeline::MAX_SOURCES;
 use ovvc_media::quality::{PeerQuality, ProfileController, ProfilePolicy, ReceiveQualitySet};
@@ -40,6 +40,73 @@ const SIMULATED_PEER: AuthorId = AuthorId([0x77; 32]);
 /// The longest playback delay a caller may request, in frames at 20 ms.
 /// The video encoder's measured latency is far below a second.
 const MAX_PLAYBACK_DELAY_FRAMES: usize = 50;
+
+/// The quietest voice-activity threshold, in dBFS, at sensitivity 0.
+const SENSITIVITY_MIN_DB: f32 = -60.0;
+/// The loudest voice-activity threshold, in dBFS, at sensitivity 100.
+const SENSITIVITY_MAX_DB: f32 = -20.0;
+/// The hysteresis between opening and closing the voice-activity gate.
+const SENSITIVITY_HYSTERESIS_DB: f32 = 10.0;
+/// The automatic gain controller's target level, in dBFS.
+const AGC_TARGET_DB: f32 = -20.0;
+/// The gain the automatic gain controller applies before its target settles.
+const AGC_MIN_GAIN: f32 = 0.25;
+/// The most the automatic gain controller will amplify a quiet frame.
+const AGC_MAX_GAIN: f32 = 4.0;
+
+/// How the microphone decides whether a captured frame is sent.
+///
+/// This is local device state: it is never published to the call roster, and
+/// the roster keeps its existing `push_to_talk` flag for the two modes that
+/// have one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InputMode {
+    /// Send every frame while unmuted.
+    #[default]
+    OpenMic,
+    /// Send only while the push-to-talk key is held.
+    PushToTalk,
+    /// Send only while the speaking detector says the frame is voice.
+    VoiceActivity,
+}
+
+impl InputMode {
+    /// Every mode in settings order.
+    pub const ALL: [InputMode; 3] = [
+        InputMode::OpenMic,
+        InputMode::PushToTalk,
+        InputMode::VoiceActivity,
+    ];
+
+    /// The stable lowercase name used by the settings store and the UI.
+    pub const fn name(self) -> &'static str {
+        match self {
+            InputMode::OpenMic => "open",
+            InputMode::PushToTalk => "push-to-talk",
+            InputMode::VoiceActivity => "voice-activity",
+        }
+    }
+
+    /// Map the stable name back to a mode.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "open" | "open-mic" | "open-microphone" => Some(InputMode::OpenMic),
+            "push-to-talk" | "ptt" => Some(InputMode::PushToTalk),
+            "voice-activity" | "vad" => Some(InputMode::VoiceActivity),
+            _ => None,
+        }
+    }
+}
+
+/// The voice-activity threshold for a `0..=100` sensitivity.
+///
+/// Higher sensitivity means a quieter frame opens the gate, so 100 is the
+/// quietest threshold (-60 dBFS) and 0 is the loudest (-20 dBFS). A percent
+/// above 100 is clamped, because the UI cannot ask for more.
+pub fn sensitivity_db(percent: u8) -> f32 {
+    let percent = percent.min(100);
+    SENSITIVITY_MAX_DB - (SENSITIVITY_MAX_DB - SENSITIVITY_MIN_DB) * f32::from(percent) / 100.0
+}
 
 /// Counters for one [`AudioEngine::run_for`] pass.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -125,6 +192,19 @@ pub struct AudioEngine {
     mic_test: bool,
     push_to_talk: bool,
     push_to_talk_held: bool,
+    /// How the microphone decides whether a frame is sent.
+    input_mode: InputMode,
+    /// Voice-activity sensitivity, `0..=100`, applied to the detector.
+    input_sensitivity: u8,
+    /// Zero frames quieter than the voice-activity threshold.
+    noise_gate: bool,
+    /// Bring quiet frames up toward [`AGC_TARGET_DB`].
+    agc: bool,
+    /// The smoothed gain the automatic gain controller last applied.
+    agc_gain: f32,
+    /// Reused capture-processing buffer, so a toggle allocates once, not per
+    /// frame.
+    processed_frame: Vec<i16>,
     speaking: bool,
     detector: SpeakingDetector,
     timestamps: u64,
@@ -186,6 +266,12 @@ impl AudioEngine {
             mic_test: false,
             push_to_talk: false,
             push_to_talk_held: false,
+            input_mode: InputMode::OpenMic,
+            input_sensitivity: 50,
+            noise_gate: false,
+            agc: false,
+            agc_gain: 1.0,
+            processed_frame: Vec::new(),
             speaking: false,
             detector: SpeakingDetector::new(),
             timestamps: 0,
@@ -383,6 +469,75 @@ impl AudioEngine {
         self.push_to_talk_held = held;
     }
 
+    /// How the microphone decides whether a captured frame is sent.
+    ///
+    /// The published `push_to_talk` flag still wins while it is set, so a
+    /// frontend that only knows the older two-state control keeps working.
+    pub fn set_input_mode(&mut self, mode: InputMode) {
+        self.input_mode = mode;
+    }
+
+    /// The selected input mode, ignoring the older push-to-talk flag.
+    pub const fn input_mode(&self) -> InputMode {
+        self.input_mode
+    }
+
+    /// Set the voice-activity sensitivity, `0..=100`.
+    ///
+    /// The detector's opening threshold moves with it and its closing
+    /// threshold stays [`SENSITIVITY_HYSTERESIS_DB`] below, so the bars do not
+    /// flicker at the edge of the gate.
+    pub fn set_input_sensitivity(&mut self, percent: u8) {
+        self.input_sensitivity = percent.min(100);
+        let on = sensitivity_db(self.input_sensitivity);
+        self.detector = SpeakingDetector::with_thresholds(on, on - SENSITIVITY_HYSTERESIS_DB);
+    }
+
+    /// The voice-activity sensitivity, `0..=100`.
+    pub const fn input_sensitivity(&self) -> u8 {
+        self.input_sensitivity
+    }
+
+    /// Zero captured frames that fall below the voice-activity threshold.
+    pub fn set_noise_gate(&mut self, enabled: bool) {
+        self.noise_gate = enabled;
+    }
+
+    /// Whether the noise gate zeroes quiet capture frames.
+    pub const fn noise_gate(&self) -> bool {
+        self.noise_gate
+    }
+
+    /// Bring quiet captured frames up toward [`AGC_TARGET_DB`].
+    pub fn set_agc(&mut self, enabled: bool) {
+        self.agc = enabled;
+        if !enabled {
+            self.agc_gain = 1.0;
+        }
+    }
+
+    /// Whether the automatic gain controller is on.
+    pub const fn agc(&self) -> bool {
+        self.agc
+    }
+
+    /// Apply every input setting at once, as one settings-pane write does.
+    pub fn set_input(&mut self, mode: InputMode, sensitivity: u8, noise_gate: bool, agc: bool) {
+        self.set_input_mode(mode);
+        self.set_input_sensitivity(sensitivity);
+        self.set_noise_gate(noise_gate);
+        self.set_agc(agc);
+    }
+
+    /// The gate the current mode and older push-to-talk flag describe.
+    const fn effective_input_mode(&self) -> InputMode {
+        if self.push_to_talk {
+            InputMode::PushToTalk
+        } else {
+            self.input_mode
+        }
+    }
+
     /// Set the master output gain for this call, clamped to `0.0..=2.0`.
     ///
     /// It multiplies the playback pipeline gain on every mixed frame, local
@@ -438,10 +593,53 @@ impl AudioEngine {
         self.speaking
     }
 
+    /// Apply the noise gate, automatic gain and capture pipeline gain.
+    ///
+    /// The gate zeroes a frame quieter than the voice-activity threshold, the
+    /// controller smooths one gain toward [`AGC_TARGET_DB`], and the
+    /// pipeline's `Gain` node is applied last. `out` is cleared and reused, so
+    /// the steady state allocates nothing.
+    fn process_capture(&mut self, frame: &[i16], gain: f32, out: &mut Vec<i16>) {
+        out.clear();
+        out.extend_from_slice(frame);
+
+        if self.noise_gate && frame_rms_db(frame) < sensitivity_db(self.input_sensitivity) {
+            out.fill(0);
+            return;
+        }
+
+        if self.agc {
+            let rms = frame_rms_db(frame);
+            if rms > -90.0 {
+                let desired = 10f32
+                    .powf((AGC_TARGET_DB - rms) / 20.0)
+                    .clamp(AGC_MIN_GAIN, AGC_MAX_GAIN);
+                // A short attack keeps a sudden word from clipping while the
+                // gain is still low; the release is slow enough to avoid
+                // pumping between syllables.
+                let rate = if desired < self.agc_gain { 0.5 } else { 0.1 };
+                self.agc_gain += (desired - self.agc_gain) * rate;
+                self.agc_gain = self.agc_gain.clamp(AGC_MIN_GAIN, AGC_MAX_GAIN);
+                for sample in out.iter_mut() {
+                    let scaled = (f32::from(*sample) * self.agc_gain).round();
+                    *sample = scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+                }
+            }
+        }
+
+        if (gain - 1.0).abs() > f32::EPSILON {
+            for sample in out.iter_mut() {
+                let scaled = (f32::from(*sample) * gain).round();
+                *sample = scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            }
+        }
+    }
+
     /// Read one capture frame and turn it into an encoded packet.
     ///
     /// Returns `None` when the source has no more frames, when muted, or when
-    /// push-to-talk is on and the key is not held. The frame is read even when
+    /// the input gate is closed: push-to-talk without a held key or
+    /// voice-activity while the detector is silent. The frame is read even when
     /// it will not be sent, so a live capture ring cannot accumulate audio
     /// that would be handed to the encoder after unmuting. The capture
     /// pipeline's `Gain` node is applied before encoding, and the timestamp
@@ -474,22 +672,26 @@ impl AudioEngine {
         }
         self.speaking = self.detector.push(&frame);
 
-        if self.push_to_talk && !self.push_to_talk_held {
-            // The detector still ran for the UI; the held key, not the
-            // detector, decides whether audio leaves the machine.
+        // The detector still ran for the UI; the mode, not the detector alone,
+        // decides whether audio leaves the machine.
+        let gate_open = match self.effective_input_mode() {
+            InputMode::OpenMic => true,
+            InputMode::PushToTalk => self.push_to_talk_held,
+            InputMode::VoiceActivity => self.speaking,
+        };
+        if !gate_open {
             return Ok(None);
         }
 
         let gain = pipeline_gain(&self.config.capture_pipeline);
-        let scaled;
-        let pcm: &[i16] = if (gain - 1.0).abs() > f32::EPSILON {
-            scaled = apply_gain(&frame, gain);
-            &scaled
-        } else {
-            &frame
-        };
-
-        let payload = self.encoder.encode(pcm)?;
+        let mut processed = std::mem::take(&mut self.processed_frame);
+        self.process_capture(&frame, gain, &mut processed);
+        let encoded = self.encoder.encode(&processed);
+        // Put the buffer back even when the encoder rejects a frame, so a
+        // transient codec failure does not force an allocation on the next
+        // capture step.
+        self.processed_frame = processed;
+        let payload = encoded?;
         let packet = MediaPacket::new(
             MediaKind::Audio,
             self.call_id,
@@ -1193,6 +1395,89 @@ mod tests {
             "a held key must send the quiet first syllable the detector has not recognised"
         );
         assert!(!engine.speaking());
+    }
+
+    #[test]
+    fn voice_activity_sends_only_when_the_detector_hears_voice() {
+        let mut loud = engine(NullBackend::with_tone(config(), 1_000.0));
+        loud.set_input_mode(InputMode::VoiceActivity);
+        let packet = loud.pump_capture().expect("capture");
+        assert!(
+            packet.is_some(),
+            "a loud frame must open the voice-activity gate"
+        );
+
+        let mut quiet = engine(NullBackend::silent(config()));
+        quiet.set_input_mode(InputMode::VoiceActivity);
+        let packet = quiet.pump_capture().expect("capture");
+        assert!(
+            packet.is_none(),
+            "silence must not open the voice-activity gate"
+        );
+        assert!(!quiet.speaking());
+    }
+
+    #[test]
+    fn the_old_push_to_talk_flag_still_wins_over_the_mode() {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        engine.set_input_mode(InputMode::VoiceActivity);
+        engine.set_push_to_talk(true);
+        let packet = engine.pump_capture().expect("capture");
+        assert!(
+            packet.is_none(),
+            "the published push-to-talk flag must close the gate without a held key"
+        );
+
+        engine.set_push_to_talk(false);
+        let packet = engine.pump_capture().expect("capture");
+        assert!(
+            packet.is_some(),
+            "turning the flag off returns the mode gate"
+        );
+    }
+
+    #[test]
+    fn the_noise_gate_zeroes_a_quiet_frame() {
+        let mut engine = engine(NullBackend::silent(config()));
+        engine.set_noise_gate(true);
+        engine.set_input_sensitivity(0);
+        let mut out = Vec::new();
+        engine.process_capture(&[100i16; 960], 1.0, &mut out);
+        assert!(out.iter().all(|&sample| sample == 0));
+
+        engine.set_noise_gate(false);
+        engine.process_capture(&[100i16; 960], 1.0, &mut out);
+        assert!(out.iter().any(|&sample| sample != 0));
+    }
+
+    #[test]
+    fn the_automatic_gain_raises_a_quiet_frame() {
+        let mut engine = engine(NullBackend::silent(config()));
+        engine.set_agc(true);
+        let mut out = Vec::new();
+        engine.process_capture(&[300i16; 960], 1.0, &mut out);
+        assert!(
+            out.iter().all(|&sample| sample > 300),
+            "the controller must amplify a frame below its target"
+        );
+    }
+
+    #[test]
+    fn input_modes_round_trip_through_their_stable_names() {
+        for mode in InputMode::ALL {
+            assert_eq!(InputMode::parse(mode.name()), Some(mode));
+        }
+        assert_eq!(InputMode::parse("ptt"), Some(InputMode::PushToTalk));
+        assert_eq!(InputMode::parse("vad"), Some(InputMode::VoiceActivity));
+        assert_eq!(InputMode::parse("shout"), None);
+    }
+
+    #[test]
+    fn sensitivity_maps_its_ends_to_the_thresholds() {
+        assert_eq!(sensitivity_db(100), SENSITIVITY_MIN_DB);
+        assert_eq!(sensitivity_db(0), SENSITIVITY_MAX_DB);
+        assert_eq!(sensitivity_db(50), -40.0);
+        assert_eq!(sensitivity_db(200), SENSITIVITY_MIN_DB);
     }
 
     #[test]

@@ -19,6 +19,19 @@ version may change a wire format and refuse an older peer at the boundary.
 * **Mic test.** While in a call, the voice settings loop the microphone back
   through the speaker; the network path stays silent and remote playback is
   suppressed for the duration, so the user hears only their own mic.
+* **Voice input modes and sensitivity.** The microphone can send every frame
+  (`open`), only while F8 is held (`ptt`), or only while the speaking detector
+  hears voice (`voice`). Sensitivity moves the voice-activity threshold, and
+  the settings are stored in `voice-input.json` so a restart keeps them.
+  `Op::GetVoiceInput` and `Op::SetVoiceInput` are appended behind the new
+  `voice-input` capability.
+* **Capture processing.** The engine can zero frames below the voice-activity
+  threshold (noise gate) and smooth a gain toward a target level (automatic
+  gain). Both are real per-frame processing with no steady-state allocation,
+  and both are switches in the voice settings.
+* **Streamer mode.** A privacy switch hides invite addresses, invite codes and
+  the local author id while the window is shared, persists the choice beside
+  the other presentation preferences, and marks the top bar while it is on.
 
 ### Changed
 
@@ -26,6 +39,11 @@ version may change a wire format and refuse an older peer at the boundary.
   vertical spectrum drawn from the base of the participant card instead of the
   `[spk]` text marker and a solid green tile fill. The bars scale with the
   call's level and are clipped to the card.
+* **Type scale, contrast and spacing.** Body and description text now never
+  falls below 12 px, setting labels are 14 px, section headers are 12 px bold
+  accent, descriptions use the muted colour instead of the faint one, and the
+  settings gutter and label-to-description gaps sit on the 8 px grid. The
+  OpenPencil source, `ovvc-design/UI-RULES.md` and the GUI read the same rules.
 * **Dependency and repository hygiene.** The public repository now runs the
   branch, review and security automation described in
   [`docs/BRANCHING.md`](docs/BRANCHING.md), with protected `main`, semantic
