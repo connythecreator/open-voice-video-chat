@@ -35,27 +35,27 @@ mismatch fails the check. The gate runs it before tagging.
 
 ## The pinned set
 
-| Constant | Meaning | Consumer |
-| --- | --- | --- |
-| `PROTOCOL` | guild request-response protocol (`/ovvc/5`; `/ovvc/4` is refused at the handshake, `PROTOCOL_LEGACY`) | `ovvc-net` |
-| `KAD_PROTOCOL` | DHT protocol id | `ovvc-net` |
-| `IDENTIFY_PROTOCOL` | Identify protocol id | `ovvc-net` |
-| `ANNOUNCE_VERSION` | peer announcement format | `ovvc-net` |
-| `IPC_PROTOCOL` | daemon/client major.minor | `ovvc-ipc` |
-| `IPC_VERSION` | monotonic IPC op counter | `ovvc-ipc` |
-| `CONTROL_VERSION` | control frame version | `ovvc-control` |
-| `EVENT_VERSION` | signed event body version | `ovvc-core` |
-| `INVITE_VERSION` | invite code version (release-aligned string; legacy u8 1–3 still decode) | `ovvc-core` |
-| `POLICY_VERSION` | guild policy schema | `ovvc-core` |
-| `CONFIG_VERSION` | layered config schema | `ovvc-config` |
-| `SHARD_FORMAT_VERSION` | redb shard layout | `ovvc-store` |
-| `MEDIA_VERSION` | media packet version | `ovvc-media` |
-| `VIDEO_FRAGMENT_VERSION` | video fragment version | `ovvc-media` |
-| `COURIER_VERSION` | courier bundle version | `ovvc-media` |
-| `MEDIA_KEY_VERSION` | media key schedule version | `ovvc-crypto` |
-| `SIGNATURE_ENVELOPE_VERSION` | hybrid signature envelope | `ovvc-core` (re-exported by `ovvc-crypto`) |
-| `ABI_VERSION` | plugin manifest ABI | `ovvc-plugin` |
-| `SDK_VERSION` | client SDK crate version | `ovvc-sdk` |
+| Constant | Meaning | Consumer | Repo |
+| --- | --- | --- | --- |
+| `PROTOCOL` | guild request-response protocol (`/ovvc/5`; `/ovvc/4` is refused at the handshake, `PROTOCOL_LEGACY`) | `ovvc-net` | `ovvc-utils` |
+| `KAD_PROTOCOL` | DHT protocol id | `ovvc-net` | `ovvc-utils` |
+| `IDENTIFY_PROTOCOL` | Identify protocol id | `ovvc-net` | `ovvc-utils` |
+| `ANNOUNCE_VERSION` | peer announcement format | `ovvc-net` | `ovvc-utils` |
+| `IPC_PROTOCOL` | daemon/client major.minor | `ovvc-ipc` | `ovvc-utils` |
+| `IPC_VERSION` | monotonic IPC op counter | `ovvc-ipc` | `ovvc-utils` |
+| `CONTROL_VERSION` | control frame version | `ovvc-control` | `ovvc-utils` |
+| `EVENT_VERSION` | signed event body version | `ovvc-core` | `ovvc-utils` |
+| `INVITE_VERSION` | invite code version (release-aligned string; legacy u8 1–3 still decode) | `ovvc-core` | `ovvc-utils` |
+| `POLICY_VERSION` | guild policy schema | `ovvc-core` | `ovvc-utils` |
+| `CONFIG_VERSION` | layered config schema | `ovvc-config` | `ovvc-utils` |
+| `SHARD_FORMAT_VERSION` | redb shard layout | `ovvc-store` | `ovvc-utils` |
+| `MEDIA_VERSION` | media packet version | `ovvc-media` | `ovvc-utils` |
+| `VIDEO_FRAGMENT_VERSION` | video fragment version | `ovvc-media` | `ovvc-utils` |
+| `COURIER_VERSION` | courier bundle version | `ovvc-media` | `ovvc-utils` |
+| `MEDIA_KEY_VERSION` | media key schedule version | `ovvc-crypto` | `ovvc-utils` |
+| `SIGNATURE_ENVELOPE_VERSION` | hybrid signature envelope | `ovvc-core` (re-exported by `ovvc-crypto`) | `ovvc-utils` |
+| `ABI_VERSION` | plugin manifest ABI | `ovvc-plugin` | `ovvc` |
+| `SDK_VERSION` | client SDK crate version | `ovvc-sdk` | `ovvc-sdk` |
 
 `SDK_VERSION` pins the Rust SDK crate. The wire contract it speaks is
 `IPC_PROTOCOL`; the crate version moves independently of the wire.
@@ -85,23 +85,23 @@ in `CHANGELOG.md`.
 ## Machine-readable pins
 
 ```pins
-PROTOCOL=/ovvc/5
-KAD_PROTOCOL=/ovvc/kad/1
-IDENTIFY_PROTOCOL=/ovvc/identify/1
-ANNOUNCE_VERSION=1
-IPC_PROTOCOL=11.8
-IPC_VERSION=35
-CONTROL_VERSION=11
-EVENT_VERSION=2
-INVITE_VERSION=1.0.0
-POLICY_VERSION=2
-CONFIG_VERSION=2
-SHARD_FORMAT_VERSION=1
-MEDIA_VERSION=1
-VIDEO_FRAGMENT_VERSION=1
-COURIER_VERSION=1
-MEDIA_KEY_VERSION=2
-SIGNATURE_ENVELOPE_VERSION=1
-ABI_VERSION=1
-SDK_VERSION=0.1.0
+PROTOCOL=/ovvc/5 ovvc-utils
+KAD_PROTOCOL=/ovvc/kad/1 ovvc-utils
+IDENTIFY_PROTOCOL=/ovvc/identify/1 ovvc-utils
+ANNOUNCE_VERSION=1 ovvc-utils
+IPC_PROTOCOL=11.8 ovvc-utils
+IPC_VERSION=35 ovvc-utils
+CONTROL_VERSION=11 ovvc-utils
+EVENT_VERSION=2 ovvc-utils
+INVITE_VERSION=1.0.0 ovvc-utils
+POLICY_VERSION=2 ovvc-utils
+CONFIG_VERSION=2 ovvc-utils
+SHARD_FORMAT_VERSION=1 ovvc-utils
+MEDIA_VERSION=1 ovvc-utils
+VIDEO_FRAGMENT_VERSION=1 ovvc-utils
+COURIER_VERSION=1 ovvc-utils
+MEDIA_KEY_VERSION=2 ovvc-utils
+SIGNATURE_ENVELOPE_VERSION=1 ovvc-utils
+ABI_VERSION=1 ovvc
+SDK_VERSION=0.1.0 ovvc-sdk
 ```

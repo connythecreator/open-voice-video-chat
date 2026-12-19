@@ -1,22 +1,75 @@
 #!/usr/bin/env bash
 #
 # Verify that every pinned protocol/format version in docs/VERSIONS.md still
-# matches the constant in the source tree.
+# matches the constant in the owning repository.
 #
-# The `pins` block in docs/VERSIONS.md is the single source of truth.
+# The `pins` block in docs/VERSIONS.md is the single source of truth. Each line
+# is `NAME=VALUE REPO`, where REPO names the checkout root passed with --root.
 # Run before tagging a release; exits non-zero on any mismatch or missing
-# constant. Tests are excluded in the current window, so this is the mechanical
-# guard against a silent wire change.
+# constant.
+#
+# Usage:
+#   scripts/check-version-pins.sh [--doc <path>] [--root <repo>=<dir>]... [--only <repo>]
+#
+#   --only checks one repository's pins and requires only that repository's
+#   root. Without it, every repository named in the pins block needs a root.
+#
+# Examples:
+#   scripts/check-version-pins.sh \
+#     --doc docs/VERSIONS.md \
+#     --root ovvc=. --root ovvc-utils=../ovvc-utils \
+#     --root ovvc-sdk=../ovvc-sdk --root ovvc-server=../ovvc-server
+#
+#   ../ovvc/scripts/check-version-pins.sh \
+#     --doc ../ovvc/docs/VERSIONS.md --root ovvc-utils=. --only ovvc-utils
 
 set -euo pipefail
 
-ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
+SCRIPT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+DOC="$SCRIPT_ROOT/docs/VERSIONS.md"
+ONLY=""
+declare -A ROOTS=()
 
-DOC="docs/VERSIONS.md"
+usage() {
+    sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --doc)
+            [[ $# -ge 2 ]] || { echo "--doc needs a path" >&2; exit 2; }
+            DOC="$2"
+            shift 2
+            ;;
+        --root)
+            [[ $# -ge 2 ]] || { echo "--root needs <repo>=<dir>" >&2; exit 2; }
+            spec="$2"
+            if [[ "$spec" != *=* ]]; then
+                echo "invalid --root '$spec': expected <repo>=<dir>" >&2
+                exit 2
+            fi
+            ROOTS["${spec%%=*}"]="${spec#*=}"
+            shift 2
+            ;;
+        --only)
+            [[ $# -ge 2 ]] || { echo "--only needs a repo name" >&2; exit 2; }
+            ONLY="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
 [[ -f "$DOC" ]] || { echo "missing $DOC" >&2; exit 1; }
 
-# Extract NAME=VALUE lines from the ```pins fenced block.
+# Extract NAME=VALUE REPO lines from the ```pins fenced block.
 mapfile -t pins < <(awk '
     /^```pins$/ { inblock = 1; next }
     /^```$/ && inblock { inblock = 0; next }
@@ -30,28 +83,51 @@ checked=0
 
 for pin in "${pins[@]}"; do
     name="${pin%%=*}"
-    want="${pin#*=}"
+    rest="${pin#*=}"
 
-    # Find `const NAME: ... = VALUE;` anywhere in the crates tree.
-    hits="$(grep -rn --include=*.rs -E "const[[:space:]]+${name}[[:space:]]*:" crates/ || true)"
+    if [[ "$rest" != *" "* ]]; then
+        printf 'MALFORMED %-28s expected "NAME=VALUE REPO", got %s\n' \
+            "$name" "$pin" >&2
+        fail=1
+        continue
+    fi
+
+    want="${rest%% *}"
+    repo="${rest#* }"
+
+    if [[ -n "$ONLY" && "$repo" != "$ONLY" ]]; then
+        continue
+    fi
+
+    root="${ROOTS[$repo]:-}"
+    if [[ -z "$root" ]]; then
+        printf 'MISSING ROOT %-24s no --root %s=<dir> given\n' "$repo" "$repo" >&2
+        fail=1
+        continue
+    fi
+    if [[ ! -d "$root" ]]; then
+        printf 'MISSING ROOT %-24s %s is not a directory\n' "$repo" "$root" >&2
+        fail=1
+        continue
+    fi
+
+    hits="$(grep -rn --include=*.rs -E "const[[:space:]]+${name}[[:space:]]*:" "$root" || true)"
     if [[ -z "$hits" ]]; then
-        printf 'MISSING  %-28s no const in crates/\n' "$name" >&2
+        printf 'MISSING  %-28s no const in %s (%s)\n' "$name" "$repo" "$root" >&2
         fail=1
         continue
     fi
 
     while IFS= read -r line; do
         file="${line%%:*}"
-        rest="${line#*:}"
-        # Value is everything after the last '=' before the closing ';', with
-        # surrounding whitespace and one layer of quotes removed.
-        got="$(printf '%s' "$rest" \
+        restline="${line#*:}"
+        got="$(printf '%s' "$restline" \
             | sed -E 's/^[^=]*=[[:space:]]*//; s/;[[:space:]]*$//; s/^"//; s/"$//' \
             | xargs)"
         checked=$((checked + 1))
         if [[ "$got" != "$want" ]]; then
             printf 'MISMATCH %-28s %s:%s wants %s, found %s\n' \
-                "$name" "$file" "${rest%%:*}" "$want" "$got" >&2
+                "$name" "$file" "${restline%%:*}" "$want" "$got" >&2
             fail=1
         fi
     done <<< "$hits"
