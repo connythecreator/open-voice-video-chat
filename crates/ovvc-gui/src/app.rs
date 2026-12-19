@@ -2911,8 +2911,9 @@ fn single_address_problem(text: &str, label: &str) -> Option<String> {
 fn save_png(image: &egui::ColorImage, path: &std::path::Path) -> Result<(), String> {
     let width = u32::try_from(image.width()).map_err(|_| "image is too wide".to_string())?;
     let height = u32::try_from(image.height()).map_err(|_| "image is too tall".to_string())?;
-    let mut bytes = Vec::with_capacity(image.pixels.len() * 4);
-    for pixel in &image.pixels {
+    let pixels = image.pixels();
+    let mut bytes = Vec::with_capacity(pixels.len() * 4);
+    for pixel in pixels {
         bytes.extend_from_slice(&pixel.to_array());
     }
     image::save_buffer(path, &bytes, width, height, image::ColorType::Rgba8)

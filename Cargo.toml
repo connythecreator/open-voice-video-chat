@@ -42,7 +42,7 @@ default-members = ["crates/ovvc"]
 version = "0.5.0-alpha.1"
 edition = "2024"
 license = "GPL-3.0-only"
-# The locked egui 0.37 and eframe 0.37 stack requires rustc 1.95, so that is
+# The locked egui 0.38 and eframe 0.38 stack requires rustc 1.95, so that is
 # the real floor for the workspace, not the 1.85 floor of edition 2024.
 rust-version = "1.95"
 readme = "README.md"
@@ -162,10 +162,13 @@ notify-rust = "4.19"
 # paste into the invite, join and composer fields. Default features stay off.
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
 egui = "0.38"
-# eframe 0.37 has no `dx12` feature of its own; its `wgpu` feature reaches
-# wgpu through egui-wgpu/default. Naming `dx12` on the wgpu dependency makes
-# the Windows backend explicit instead of relying on that default.
-wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "dx12"] }
+# eframe has no `dx12` feature of its own; its `wgpu` feature reaches wgpu
+# through egui-wgpu/default. Naming `dx12` on the wgpu dependency makes the
+# Windows backend explicit instead of relying on that default. The version
+# must match egui-wgpu's wgpu (30 for the egui 0.38 stack) or the `dx12`
+# feature lands on a second, unused wgpu instance and eframe starts with no
+# implemented backend on Windows.
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12"] }
 
 # libp2p-noise 0.47.0 selects snow's ring resolver on native targets, which
 # pulls ring into the control plane. The vendored copy uses snow's pure-Rust
