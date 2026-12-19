@@ -4659,6 +4659,14 @@ impl Daemon {
         }
     }
 
+    /// Turn the microphone loopback test on or off for a running call.
+    async fn set_mic_test(&self, guild_id: GuildId, channel_id: ChannelId, enabled: bool) {
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::SetMicTest(enabled));
+        }
+    }
+
     /// Whether the stored service for this call is the one that emitted an
     /// event. A stale event from a stopped thread must be ignored, or a late
     /// `Stopped` could retire the replacement service started by a rejoin.
@@ -6430,6 +6438,17 @@ impl Daemon {
                 }
                 self.set_user_volume(guild_id, channel_id, author, volume_percent)
                     .await;
+                Ok(Reply::Unit)
+            }
+            Op::SetMicTest {
+                guild_id,
+                channel_id,
+                enabled,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                self.set_mic_test(guild_id, channel_id, enabled).await;
                 Ok(Reply::Unit)
             }
             Op::VoiceSnapshot {

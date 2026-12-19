@@ -176,6 +176,9 @@ pub enum AudioCommand {
     /// Set one remote author's playback gain, clamped to `0.0..=2.0`. It scales
     /// only that author's frames before the mix.
     SetUserVolume { author: AuthorId, volume: f32 },
+    /// Turn the microphone loopback test on or off. The network path stays
+    /// silent and remote playback is suppressed while it is on.
+    SetMicTest(bool),
     /// Close the device and end the service thread.
     Stop,
 }
@@ -267,6 +270,7 @@ enum ServiceCommand {
         author: AuthorId,
         volume: f32,
     },
+    SetMicTest(bool),
     Stop,
 }
 
@@ -341,6 +345,7 @@ impl AudioHandle {
             AudioCommand::SetUserVolume { author, volume } => {
                 ServiceCommand::SetUserVolume { author, volume }
             }
+            AudioCommand::SetMicTest(enabled) => ServiceCommand::SetMicTest(enabled),
             AudioCommand::Stop => ServiceCommand::Stop,
         };
         self.control.send(command).map_err(|_| stopped())?;
@@ -618,6 +623,9 @@ fn drive(
                 }
                 Ok(ServiceCommand::SetUserVolume { author, volume }) => {
                     engine.set_user_volume(author, volume);
+                }
+                Ok(ServiceCommand::SetMicTest(enabled)) => {
+                    engine.set_mic_test(enabled);
                 }
                 Ok(ServiceCommand::Playback(samples)) => {
                     // An empty mix is a valid tick with nothing ready; it must

@@ -488,6 +488,8 @@ pub enum Action {
         author: AuthorId,
         volume_percent: u16,
     },
+    /// Start or stop the microphone loopback test in the local call.
+    SetMicTest(bool),
     /// Publish the local member's three call flags. When this window is not in
     /// that call, the flags are only remembered for the next join.
     SetVoiceState {
@@ -1217,6 +1219,8 @@ pub struct VoiceUi {
     /// A missing author plays at 100. It is sent to the daemon and applied to
     /// that member's frames in the mix.
     pub user_volumes: HashMap<AuthorId, u16>,
+    /// The microphone loopback test is running in the current call.
+    pub mic_test: bool,
     /// The design-review source picker is open. Gated behind `unbacked-ui` in
     /// the UI because the daemon cannot enumerate displays or windows.
     pub source_picker_open: bool,
@@ -1236,6 +1240,7 @@ impl Default for VoiceUi {
             push_to_talk: false,
             output_volume_percent: 100,
             user_volumes: HashMap::new(),
+            mic_test: false,
             source_picker_open: false,
         }
     }
@@ -1254,6 +1259,7 @@ impl VoiceUi {
         self.audio = None;
         self.videos.clear();
         self.error = None;
+        self.mic_test = false;
         self.source_picker_open = false;
     }
 

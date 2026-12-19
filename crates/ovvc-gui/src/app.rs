@@ -2279,6 +2279,21 @@ impl App {
                     );
                 }
             }
+            Action::SetMicTest(enabled) => {
+                self.state.voice.mic_test = enabled;
+                if let (Some(guild_id), Some(channel_id)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.bridge.send(
+                        Op::SetMicTest {
+                            guild_id,
+                            channel_id,
+                            enabled,
+                        },
+                        RequestTag::Other,
+                    );
+                }
+            }
             Action::SetAudioDevices {
                 capture_device,
                 playback_device,
