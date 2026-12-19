@@ -128,6 +128,8 @@ pub struct App {
     /// Whether the local push-to-talk key is held, so a transition can be
     /// sent once instead of every frame.
     ptt_held: bool,
+    /// Whether the local push-to-mute key is held.
+    ptm_held: bool,
     /// The startup gate that owns the small load surface before the main
     /// window is allowed to draw.
     startup: Startup,
@@ -337,6 +339,7 @@ impl App {
             first_run_connect_sent: false,
             first_run_invite_sent: false,
             ptt_held: false,
+            ptm_held: false,
             startup,
             startup_transitioned,
             startup_size: [380.0, 244.0],
@@ -393,6 +396,7 @@ impl App {
             first_run_connect_sent: false,
             first_run_invite_sent: false,
             ptt_held: false,
+            ptm_held: false,
             startup: Startup::disabled(),
             startup_transitioned: true,
             startup_size: [380.0, 244.0],
@@ -712,14 +716,19 @@ impl App {
     /// changes. The key is local device input, so it never becomes a roster
     /// flag.
     fn sync_push_to_talk(&mut self, ctx: &egui::Context) {
-        let key_down = ctx.input(|input| input.key_down(egui::Key::F8));
-        let wanted = key_down && self.state.voice.push_to_talk && self.state.voice.joined();
-        if wanted == self.ptt_held {
+        let (talk_key, mute_key) =
+            ctx.input(|input| (input.key_down(egui::Key::F8), input.key_down(egui::Key::F9)));
+        let joined = self.state.voice.joined();
+        let wanted = talk_key && self.state.voice.push_to_talk && joined;
+        let mute_wanted = mute_key
+            && self.state.voice.input.push_to_mute
+            && joined
+            && self.state.supports_capability(ovvc_ipc::CAP_VOICE_INPUT);
+        let (Some(guild_id), Some(channel_id)) = (self.state.voice.guild, self.state.voice.channel)
+        else {
             return;
-        }
-        if let (Some(guild_id), Some(channel_id)) =
-            (self.state.voice.guild, self.state.voice.channel)
-        {
+        };
+        if wanted != self.ptt_held {
             self.bridge.send(
                 Op::SetPushToTalkHeld {
                     guild_id,
@@ -728,8 +737,19 @@ impl App {
                 },
                 RequestTag::Other,
             );
+            self.ptt_held = wanted;
         }
-        self.ptt_held = wanted;
+        if mute_wanted != self.ptm_held {
+            self.bridge.send(
+                Op::SetPushToMuteHeld {
+                    guild_id,
+                    channel_id,
+                    held: mute_wanted,
+                },
+                RequestTag::Other,
+            );
+            self.ptm_held = mute_wanted;
+        }
     }
 
     /// Save the load surface once it has painted a settled frame. The short

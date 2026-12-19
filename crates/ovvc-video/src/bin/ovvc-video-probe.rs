@@ -284,6 +284,7 @@ fn ffmpeg_settings(args: &Args) -> ovvc_video::FfmpegSettings {
         codec: args.ffmpeg_codec.clone(),
         preset: args.ffmpeg_preset.clone(),
         crf: args.crf,
+        bitrate_kbps: 0,
         keyframe_interval: args.keyframe_interval,
         queue_depth: args.queue_depth,
         extra_args: args.ffmpeg_extra.clone(),

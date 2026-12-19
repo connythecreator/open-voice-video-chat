@@ -738,6 +738,8 @@ pub struct VideoOptions {
     /// Try a hardware VP9 encoder before the software one. The daemon reports
     /// the encoder that actually ran through [`Op::GetVideoStatus`].
     pub hardware_accel: bool,
+    /// Optional video bitrate ceiling in kbps; `0` keeps constant quality.
+    pub bitrate_kbps: u32,
     /// Maximum screen capture box width; the frame preserves the source
     /// aspect and is fitted inside this box. Even and non-zero.
     pub screen_width: u32,
@@ -769,6 +771,7 @@ impl Default for VideoOptions {
             camera_height: 480,
             camera_fps: 30,
             hardware_accel: true,
+            bitrate_kbps: 0,
             screen_width: 1920,
             screen_height: 1080,
             screen_fps: 15,
@@ -802,6 +805,12 @@ impl VideoOptions {
             return Err(format!(
                 "camera_fps must be 1 to 120, got {}",
                 self.camera_fps
+            ));
+        }
+        if self.bitrate_kbps > 50_000 {
+            return Err(format!(
+                "bitrate_kbps must be at most 50000, got {}",
+                self.bitrate_kbps
             ));
         }
         if self.screen_fps == 0 {
@@ -875,6 +884,10 @@ pub struct VoiceInputSettings {
     pub agc: bool,
     /// Subtract the speaker echo from the microphone before encoding.
     pub echo_cancellation: bool,
+    /// Hold F9 to silence the microphone without changing the roster flag.
+    pub push_to_mute: bool,
+    /// Lower every remote member while the local detector hears voice.
+    pub priority_speaker: bool,
 }
 
 impl Default for VoiceInputSettings {
@@ -885,6 +898,8 @@ impl Default for VoiceInputSettings {
             noise_gate: false,
             agc: false,
             echo_cancellation: false,
+            push_to_mute: true,
+            priority_speaker: false,
         }
     }
 }
@@ -1517,6 +1532,16 @@ pub enum Op {
     GetVideoStatus {
         guild_id: GuildId,
         channel_id: ChannelId,
+    },
+    /// Tell the local audio service whether the push-to-mute key is held.
+    ///
+    /// This is device input, not roster state: it never changes the published
+    /// mute flag. Appended after [`Op::GetVideoStatus`] and gated by
+    /// [`CAP_VOICE_INPUT`].
+    SetPushToMuteHeld {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        held: bool,
     },
 }
 
@@ -2439,6 +2464,8 @@ mod tests {
             noise_gate: true,
             agc: true,
             echo_cancellation: true,
+            push_to_mute: false,
+            priority_speaker: true,
         };
         let get = Op::GetVoiceInput;
         assert_eq!(roundtrip(&get), get);
@@ -2746,6 +2773,7 @@ mod tests {
             camera_height: 720,
             camera_fps: 30,
             hardware_accel: true,
+            bitrate_kbps: 2000,
             screen_width: 1280,
             screen_height: 720,
             screen_fps: 30,
@@ -2775,6 +2803,13 @@ mod tests {
         assert_eq!(roundtrip(&get), get);
         let reply = Reply::VideoStatus(Some(status));
         assert_eq!(roundtrip(&reply), reply);
+
+        let push_to_mute = Op::SetPushToMuteHeld {
+            guild_id: GuildId([3u8; 32]),
+            channel_id: ChannelId([4u8; 16]),
+            held: true,
+        };
+        assert_eq!(roundtrip(&push_to_mute), push_to_mute);
     }
 
     #[test]

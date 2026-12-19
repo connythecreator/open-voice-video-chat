@@ -241,6 +241,100 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
     draw_central(ui, state, actions, &t);
     let ctx = ui.ctx().clone();
     draw_dialogs(&ctx, state, actions, &t);
+    draw_share_fullscreen(&ctx, state, actions, &t);
+}
+
+/// Show the local or first shared screen over the whole window.
+///
+/// This is an in-window surface rather than a second viewport: it keeps the
+/// call's audio and controls in the same context, and Escape returns to the
+/// call. It draws last so no panel paints over it.
+fn draw_share_fullscreen(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    _actions: &mut [Action],
+    t: &theme::Palette,
+) {
+    if !state.voice.screen_fullscreen {
+        return;
+    }
+    let author = state
+        .identity
+        .filter(|author| state.voice.local_state(*author).screen_share)
+        .or_else(|| {
+            let channel = state.voice.channel?;
+            let snapshot = state.voice.snapshots.get(&channel)?;
+            snapshot
+                .members
+                .iter()
+                .find(|member| member.state.screen_share)
+                .map(|member| member.author)
+        });
+    let Some(author) = author else {
+        // The share ended while the viewer was open.
+        state.voice.screen_fullscreen = false;
+        return;
+    };
+
+    let mut exit = false;
+    egui::Area::new(egui::Id::unique("share-fullscreen"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(0.0, 0.0))
+        .show(ctx, |ui| {
+            let screen = ctx.content_rect();
+            ui.set_min_size(screen.size());
+            ui.painter()
+                .rect_filled(screen, egui::CornerRadius::ZERO, t.bg);
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(screen.shrink(10.0))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("screen share")
+                                .size(m::TYPE_HEADING)
+                                .strong()
+                                .color(t.bright),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if option_button(ui, "[x] exit", "exit fullscreen share", false, t)
+                                .clicked()
+                            {
+                                exit = true;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    if let Some(texture) =
+                        preview_texture(ui, state, author, ovvc_ipc::VideoSourceKind::Screen)
+                    {
+                        let [width, height] = texture.resolution();
+                        let aspect = width as f32 / height.max(1) as f32;
+                        let size = fit_within_size(ui.available_size(), aspect);
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                        ui.painter().image(
+                            texture.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new("waiting for the first screen frame")
+                                    .size(m::TYPE_BODY_READ)
+                                    .color(t.muted),
+                            );
+                        });
+                    }
+                },
+            );
+        });
+
+    if exit || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        state.voice.screen_fullscreen = false;
+    }
 }
 
 /// Drop any overlay dialog before a full-page view draws. The overlay is not
@@ -7193,8 +7287,6 @@ fn settings_groups(tab: SettingsTab) -> Vec<SettingsGroup> {
             group(7, voice_camera_group),
             group(7, voice_screen_group),
             group(6, voice_encoding_group),
-            #[cfg(feature = "unbacked-ui")]
-            group(2, voice_processing_group),
         ],
         SettingsTab::Keybinds => vec![
             group(2, keybinds_live_group),
@@ -8255,13 +8347,51 @@ fn voice_audio_group(
             };
             actions.push(Action::SetVoiceInput(settings));
         }
+        let push_to_mute = state.voice.input.push_to_mute;
+        if option_button(
+            ui,
+            if push_to_mute {
+                "[ push-to-mute: on ]"
+            } else {
+                "[ push-to-mute: off ]"
+            },
+            "push-to-mute",
+            push_to_mute,
+            t,
+        )
+        .clicked()
+        {
+            let settings = ovvc_ipc::VoiceInputSettings {
+                push_to_mute: !push_to_mute,
+                ..state.voice.input.clone()
+            };
+            actions.push(Action::SetVoiceInput(settings));
+        }
+        let priority = state.voice.input.priority_speaker;
+        if option_button(
+            ui,
+            if priority {
+                "[ priority: on ]"
+            } else {
+                "[ priority: off ]"
+            },
+            "priority speaker",
+            priority,
+            t,
+        )
+        .clicked()
+        {
+            let settings = ovvc_ipc::VoiceInputSettings {
+                priority_speaker: !priority,
+                ..state.voice.input.clone()
+            };
+            actions.push(Action::SetVoiceInput(settings));
+        }
     });
     ui.label(
-        RichText::new(
-            "gate mutes silence; auto gain lifts a soft mic; echo cancel follows the speaker",
-        )
-        .size(m::TYPE_MICRO)
-        .color(t.muted),
+        RichText::new("hold F9 to mute; priority lowers others while you speak")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
     );
     row_divider(ui, t);
 
@@ -8578,6 +8708,17 @@ fn voice_screen_group(
                 preview_texture(ui, state, author, ovvc_ipc::VideoSourceKind::Screen)
             {
                 video_preview(ui, &texture, t);
+                if option_button(
+                    ui,
+                    "[ fullscreen ]",
+                    "show the shared screen fullscreen",
+                    false,
+                    t,
+                )
+                .clicked()
+                {
+                    state.voice.screen_fullscreen = true;
+                }
             }
         } else {
             ui.label(
@@ -8655,6 +8796,37 @@ fn voice_encoding_group(
     );
     row_divider(ui, t);
 
+    settings_label(ui, "bitrate ceiling", Some("simple"), t);
+    let bitrate = state
+        .video_options
+        .as_ref()
+        .map(|options| options.bitrate_kbps)
+        .unwrap_or(0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (kbps, label) in [
+            (0u32, "auto"),
+            (1000, "1 Mbps"),
+            (2000, "2 Mbps"),
+            (4000, "4 Mbps"),
+        ] {
+            let selected = bitrate == kbps;
+            let response =
+                option_button(ui, label, &format!("bitrate ceiling: {label}"), selected, t);
+            if response.clicked() && !selected {
+                update_video_options(state, actions, |options| {
+                    options.bitrate_kbps = kbps;
+                });
+            }
+        }
+    });
+    ui.label(
+        RichText::new("auto keeps constant quality; a cap helps a weak link")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
+    );
+    row_divider(ui, t);
+
     settings_label(ui, "effective encoder", Some("live"), t);
     let encoder = state
         .video_status
@@ -8674,22 +8846,6 @@ fn voice_encoding_group(
             .color(t.muted),
     );
     row_divider(ui, t);
-}
-
-#[cfg(feature = "unbacked-ui")]
-fn voice_processing_group(
-    ui: &mut egui::Ui,
-    _state: &mut AppState,
-    _actions: &mut Vec<Action>,
-    t: &theme::Palette,
-) {
-    planned_row(ui, "bitrate ceiling", "a cap for weak links is planned", t);
-    planned_row(
-        ui,
-        "priority speaker",
-        "lowering everyone else while you speak is planned",
-        t,
-    );
 }
 
 // --- keybinds --------------------------------------------------------------
@@ -8713,6 +8869,15 @@ fn keybinds_live_group(
             .color(t.muted),
     );
     row_divider(ui, t);
+
+    settings_label(ui, "push-to-mute key", Some("live"), t);
+    settings_value(ui, "F9", t);
+    ui.label(
+        RichText::new("hold it to silence the microphone without changing the mute flag")
+            .size(m::TYPE_SMALL)
+            .color(t.muted),
+    );
+    row_divider(ui, t);
 }
 
 #[cfg(feature = "unbacked-ui")]
@@ -8723,7 +8888,6 @@ fn keybinds_planned_group(
     t: &theme::Palette,
 ) {
     for (label, reason) in [
-        ("push-to-mute", "a separate mute key is planned"),
         ("mute", "a rebindable mute key is planned"),
         ("deafen", "a rebindable deafen key is planned"),
         ("camera", "a camera key is planned"),

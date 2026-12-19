@@ -57,6 +57,8 @@ mod tests {
             noise_gate: true,
             agc: true,
             echo_cancellation: true,
+            push_to_mute: true,
+            priority_speaker: true,
         };
         save(dir.path(), &settings).unwrap();
         assert_eq!(load(dir.path()), settings);

@@ -3320,7 +3320,7 @@ fn the_settings_tabs_match_the_design() {
         "input sensitivity",
         "audio processing",
         "noise gate",
-        "auto gain",
+        "automatic gain",
     ] {
         assert!(
             voice_texts.iter().any(|text| text.contains(expected)),
@@ -3402,6 +3402,7 @@ fn the_settings_tabs_match_the_design() {
     let mut keybind_rows = vec![
         "keys for voice and calls; push-to-talk is fixed to F8 here",
         "push-to-talk key",
+        "push-to-mute key",
     ];
     #[cfg(feature = "unbacked-ui")]
     keybind_rows.push("configurable bindings");
@@ -3538,6 +3539,10 @@ fn every_settings_row_has_one_home() {
         "presence visibility",
         "input device",
         "push-to-talk key",
+        "push-to-mute key",
+        "echo cancellation",
+        "priority speaker",
+        "bitrate ceiling",
     ];
     // Planned rows only exist in a design-review build.
     #[cfg(feature = "unbacked-ui")]
@@ -3558,8 +3563,10 @@ fn every_settings_row_has_one_home() {
                 "diagnostics" => tab == SettingsTab::Advanced,
                 #[cfg(feature = "unbacked-ui")]
                 "proxy" => tab == SettingsTab::Advanced,
-                "input device" => tab == SettingsTab::VoiceVideo,
-                "push-to-talk key" => tab == SettingsTab::Keybinds,
+                "input device" | "echo cancellation" | "priority speaker" | "bitrate ceiling" => {
+                    tab == SettingsTab::VoiceVideo
+                }
+                "push-to-talk key" | "push-to-mute key" => tab == SettingsTab::Keybinds,
                 "connection" => false,
                 _ => false,
             };
@@ -5626,6 +5633,8 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
         "noise gate",
         "automatic gain",
         "echo cancellation",
+        "push-to-mute",
+        "priority speaker",
         "microphone level",
         "camera",
         "camera device",
@@ -5646,6 +5655,7 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
         "light",
         "encoding",
         "hardware acceleration",
+        "bitrate ceiling",
         "effective encoder",
         "vp9",
     ] {
@@ -5658,7 +5668,9 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
 
 #[test]
 fn the_voice_settings_controls_emit_video_options() {
-    let (mut harness, actions) = harness_collecting(voice_settings_state(), [1920.0, 1080.0]);
+    // Tall enough that every group is on-screen and clickable; the real
+    // window scrolls instead.
+    let (mut harness, actions) = harness_collecting(voice_settings_state(), [1920.0, 2200.0]);
     harness.run();
     harness
         .query_by_label("screen resolution: 720p")
@@ -5763,6 +5775,81 @@ fn the_voice_settings_controls_emit_video_options() {
             .expect("share audio must emit SetVideoOptions")
             .screen_audio,
         "the share-audio toggle did not flip"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_by_label("bitrate ceiling: 2 Mbps")
+        .expect("the 2 Mbps control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        changed
+            .expect("2 Mbps must emit SetVideoOptions")
+            .bitrate_kbps,
+        2000,
+        "the bitrate ceiling did not apply"
+    );
+}
+
+#[test]
+fn the_voice_input_toggles_emit_settings() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, actions) = harness_collecting(voice_settings_state(), [1920.0, 1080.0]);
+    harness.run();
+
+    for (label, check) in [
+        (
+            "push-to-mute",
+            (|settings: &ovvc_ipc::VoiceInputSettings| !settings.push_to_mute)
+                as fn(&ovvc_ipc::VoiceInputSettings) -> bool,
+        ),
+        (
+            "priority speaker",
+            |settings: &ovvc_ipc::VoiceInputSettings| settings.priority_speaker,
+        ),
+        (
+            "echo cancellation",
+            |settings: &ovvc_ipc::VoiceInputSettings| settings.echo_cancellation,
+        ),
+    ] {
+        actions.borrow_mut().clear();
+        harness
+            .query_all_by_label(label)
+            .last()
+            .unwrap_or_else(|| panic!("missing {label:?}"))
+            .click();
+        harness.run();
+        let changed = actions.borrow().iter().find_map(|action| match action {
+            Action::SetVoiceInput(settings) => Some(settings.clone()),
+            _ => None,
+        });
+        let changed = changed.unwrap_or_else(|| panic!("{label:?} did not emit SetVoiceInput"));
+        assert!(check(&changed), "{label:?} did not flip its setting");
+    }
+}
+
+#[test]
+fn the_fullscreen_share_draws_over_the_call() {
+    let mut state = voice_grid_state(true);
+    state.voice.screen_fullscreen = true;
+    let texts = parity_visible_texts(state);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("waiting for the first screen frame")),
+        "the fullscreen share did not draw: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("exit fullscreen share") || text.contains("[x] exit")),
+        "the fullscreen share has no exit control: {texts:?}"
     );
 }
 

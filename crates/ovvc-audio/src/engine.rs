@@ -192,6 +192,9 @@ pub struct AudioEngine {
     mic_test: bool,
     push_to_talk: bool,
     push_to_talk_held: bool,
+    /// A local key that silences the microphone while it is held. It never
+    /// changes the published mute flag.
+    push_to_mute_held: bool,
     /// How the microphone decides whether a frame is sent.
     input_mode: InputMode,
     /// Voice-activity sensitivity, `0..=100`, applied to the detector.
@@ -208,6 +211,10 @@ pub struct AudioEngine {
     aec: crate::aec::EchoCanceller,
     /// Desktop audio mixed into the outgoing stream while screen sharing.
     screen_audio: Option<crate::screen_audio::ScreenAudio>,
+    /// Lower every remote member while the local detector hears voice.
+    priority_speaker: bool,
+    /// The smoothed ducking gain that implements it.
+    duck_gain: f32,
     /// Reused capture-processing buffer, so a toggle allocates once, not per
     /// frame.
     processed_frame: Vec<i16>,
@@ -272,6 +279,7 @@ impl AudioEngine {
             mic_test: false,
             push_to_talk: false,
             push_to_talk_held: false,
+            push_to_mute_held: false,
             input_mode: InputMode::OpenMic,
             input_sensitivity: 50,
             noise_gate: false,
@@ -280,6 +288,8 @@ impl AudioEngine {
             echo_cancellation: false,
             aec: crate::aec::EchoCanceller::new(),
             screen_audio: None,
+            priority_speaker: false,
+            duck_gain: 1.0,
             processed_frame: Vec::new(),
             speaking: false,
             detector: SpeakingDetector::new(),
@@ -486,6 +496,19 @@ impl AudioEngine {
         self.push_to_talk_held = held;
     }
 
+    /// Silence the microphone while a local key is held.
+    ///
+    /// This is a device gate, not the published mute flag: the roster never
+    /// sees it, and releasing the key restores whatever input mode was active.
+    pub fn set_push_to_mute_held(&mut self, held: bool) {
+        self.push_to_mute_held = held;
+    }
+
+    /// Whether the push-to-mute key is currently held.
+    pub const fn push_to_mute_held(&self) -> bool {
+        self.push_to_mute_held
+    }
+
     /// How the microphone decides whether a captured frame is sent.
     ///
     /// The published `push_to_talk` flag still wins while it is set, so a
@@ -580,6 +603,36 @@ impl AudioEngine {
     /// Whether a desktop-audio capture is attached.
     pub const fn screen_audio(&self) -> bool {
         self.screen_audio.is_some()
+    }
+
+    /// Lower every remote member while the local detector hears voice.
+    pub fn set_priority_speaker(&mut self, enabled: bool) {
+        self.priority_speaker = enabled;
+        if !enabled {
+            self.duck_gain = 1.0;
+        }
+    }
+
+    /// Whether priority speaker is on.
+    pub const fn priority_speaker(&self) -> bool {
+        self.priority_speaker
+    }
+
+    /// Duck the remote mix while the local talker is speaking.
+    fn duck_remote(&mut self, samples: &mut [i16]) {
+        let target = if self.priority_speaker && self.speaking {
+            0.35
+        } else {
+            1.0
+        };
+        // A short release keeps the room from pumping between words.
+        self.duck_gain += (target - self.duck_gain) * 0.2;
+        if (self.duck_gain - 1.0).abs() > f32::EPSILON {
+            for sample in samples.iter_mut() {
+                let scaled = (f32::from(*sample) * self.duck_gain).round();
+                *sample = scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            }
+        }
     }
 
     /// Apply every input setting at once, as one settings-pane write does.
@@ -762,11 +815,11 @@ impl AudioEngine {
             self.speaking = self.detector.push(&frame);
             // The detector still ran for the UI; the mode, not the detector
             // alone, decides whether the microphone leaves the machine.
-            match self.effective_input_mode() {
+            (match self.effective_input_mode() {
                 InputMode::OpenMic => true,
                 InputMode::PushToTalk => self.push_to_talk_held,
                 InputMode::VoiceActivity => self.speaking,
-            }
+            }) && !self.push_to_mute_held
         };
         if !gate_open && screen.is_none() {
             return Ok(None);
@@ -866,13 +919,14 @@ impl AudioEngine {
         }
 
         let gain = pipeline_gain(&self.config.playback_pipeline) * self.output_volume;
-        let mixed: Vec<i16> = mix
+        let mut mixed: Vec<i16> = mix
             .into_iter()
             .map(|value| {
                 let scaled = (value as f32 * gain).round();
                 scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
             })
             .collect();
+        self.duck_remote(&mut mixed);
 
         self.write_delayed(&mixed)?;
         self.mixed_frames = self.mixed_frames.saturating_add(1);
@@ -893,7 +947,7 @@ impl AudioEngine {
             return Ok(());
         }
         let gain = pipeline_gain(&self.config.playback_pipeline) * self.output_volume;
-        let output: Vec<i16> = if (gain - 1.0).abs() < f32::EPSILON {
+        let mut output: Vec<i16> = if (gain - 1.0).abs() < f32::EPSILON {
             samples.to_vec()
         } else {
             samples
@@ -904,6 +958,7 @@ impl AudioEngine {
                 })
                 .collect()
         };
+        self.duck_remote(&mut output);
         self.write_delayed(&output)?;
         self.local_mix_frames = self.local_mix_frames.saturating_add(1);
         self.mixed_frames = self.mixed_frames.saturating_add(1);
@@ -1566,6 +1621,43 @@ mod tests {
     }
 
     #[test]
+    fn priority_speaker_ducks_remote_playback_while_the_local_talker_speaks() {
+        fn last_played(priority: bool) -> Vec<i16> {
+            let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+            engine.set_priority_speaker(priority);
+            let mut last = Vec::new();
+            for _ in 0..12 {
+                // The tone makes the local detector speak, and feeding the
+                // packet straight back gives playback one remote frame.
+                let packet = engine.pump_capture().expect("capture").expect("packet");
+                assert!(engine.speaking());
+                engine.receive(&packet).expect("receive");
+                if let Some(frame) = engine.pump_playback().expect("playback") {
+                    last = frame;
+                }
+            }
+            last
+        }
+
+        let normal = last_played(false);
+        let ducked = last_played(true);
+        assert!(!normal.is_empty() && !ducked.is_empty());
+        let peak = |samples: &[i16]| {
+            samples
+                .iter()
+                .map(|sample| i32::from(*sample).abs())
+                .max()
+                .unwrap_or(0)
+        };
+        let normal_peak = peak(&normal);
+        let ducked_peak = peak(&ducked);
+        assert!(
+            ducked_peak * 2 < normal_peak,
+            "priority speaker did not duck: {ducked_peak} vs {normal_peak}"
+        );
+    }
+
+    #[test]
     fn screen_audio_sends_while_the_microphone_is_muted() {
         let mut engine = engine(NullBackend::silent(config()));
         engine.screen_audio = Some(crate::screen_audio::ScreenAudio::test_with_samples(
@@ -1616,6 +1708,30 @@ mod tests {
         assert_eq!(sensitivity_db(0), SENSITIVITY_MAX_DB);
         assert_eq!(sensitivity_db(50), -40.0);
         assert_eq!(sensitivity_db(200), SENSITIVITY_MIN_DB);
+    }
+
+    #[test]
+    fn push_to_mute_silences_without_touching_the_roster_flag() {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        engine.set_push_to_mute_held(true);
+        assert!(
+            engine.pump_capture().expect("capture").is_none(),
+            "a held push-to-mute key must close the microphone gate"
+        );
+        assert!(
+            engine.speaking(),
+            "the detector still runs while push-to-mute is held"
+        );
+        assert!(
+            !engine.muted,
+            "push-to-mute changed the published mute flag"
+        );
+
+        engine.set_push_to_mute_held(false);
+        assert!(
+            engine.pump_capture().expect("capture").is_some(),
+            "releasing push-to-mute must restore the input mode"
+        );
     }
 
     #[test]

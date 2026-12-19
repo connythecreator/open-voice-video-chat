@@ -84,6 +84,8 @@ pub struct AudioCallConfig {
     pub agc: bool,
     /// Subtract the speaker echo from the microphone before encoding.
     pub echo_cancellation: bool,
+    /// Lower remote playback while the local detector hears voice.
+    pub priority_speaker: bool,
     /// Where the service publishes media, speaking, stats and lifecycle
     /// events.
     pub events: broadcast::Sender<AudioEventEnvelope>,
@@ -111,6 +113,7 @@ impl std::fmt::Debug for AudioCallConfig {
             .field("noise_gate", &self.noise_gate)
             .field("agc", &self.agc)
             .field("echo_cancellation", &self.echo_cancellation)
+            .field("priority_speaker", &self.priority_speaker)
             .field("generation", &self.generation)
             .finish_non_exhaustive()
     }
@@ -166,6 +169,9 @@ pub enum AudioCommand {
     ///
     /// This is local device state and is never published as a roster flag.
     PushToTalkHeld(bool),
+    /// Hold the microphone silent while a local key is down. This is device
+    /// state, not the published mute flag.
+    PushToMuteHeld(bool),
     /// Reopen the capture and playback streams on different devices without
     /// ending the service. The new engine is built before the old one is shut
     /// down, and a failed open leaves the current devices running.
@@ -205,6 +211,7 @@ pub enum AudioCommand {
         noise_gate: bool,
         agc: bool,
         echo_cancellation: bool,
+        priority_speaker: bool,
     },
     /// Mix the desktop monitor into the outgoing stream while screen sharing.
     SetScreenAudio(bool),
@@ -279,6 +286,7 @@ enum ServiceCommand {
         push_to_talk: bool,
     },
     PushToTalkHeld(bool),
+    PushToMuteHeld(bool),
     Quality {
         reports: Vec<PeerQuality>,
         now_ms: u64,
@@ -306,6 +314,7 @@ enum ServiceCommand {
         noise_gate: bool,
         agc: bool,
         echo_cancellation: bool,
+        priority_speaker: bool,
     },
     SetScreenAudio(bool),
     Stop,
@@ -357,6 +366,7 @@ impl AudioHandle {
                 push_to_talk,
             },
             AudioCommand::PushToTalkHeld(held) => ServiceCommand::PushToTalkHeld(held),
+            AudioCommand::PushToMuteHeld(held) => ServiceCommand::PushToMuteHeld(held),
             AudioCommand::Quality { reports, now_ms } => {
                 ServiceCommand::Quality { reports, now_ms }
             }
@@ -389,12 +399,14 @@ impl AudioHandle {
                 noise_gate,
                 agc,
                 echo_cancellation,
+                priority_speaker,
             } => ServiceCommand::SetInput {
                 mode,
                 sensitivity,
                 noise_gate,
                 agc,
                 echo_cancellation,
+                priority_speaker,
             },
             AudioCommand::SetScreenAudio(enabled) => ServiceCommand::SetScreenAudio(enabled),
             AudioCommand::Stop => ServiceCommand::Stop,
@@ -527,6 +539,7 @@ fn service_loop(
     engine.set_deafened(config.deafened)?;
     engine.set_push_to_talk(config.push_to_talk);
     engine.set_output_volume(config.output_volume);
+    engine.set_priority_speaker(config.priority_speaker);
     engine.set_input(
         config.input_mode,
         config.input_sensitivity,
@@ -598,12 +611,14 @@ fn drive(
     let mut deafened = config.deafened;
     let mut push_to_talk = config.push_to_talk;
     let mut push_to_talk_held = false;
+    let mut push_to_mute_held = false;
     let mut output_volume = config.output_volume;
     let mut input_mode = config.input_mode;
     let mut input_sensitivity = config.input_sensitivity;
     let mut noise_gate = config.noise_gate;
     let mut agc = config.agc;
     let mut echo_cancellation = config.echo_cancellation;
+    let mut priority_speaker = config.priority_speaker;
     let mut screen_audio_on = false;
     let mut playback_delay_ms = 0u64;
 
@@ -626,6 +641,10 @@ fn drive(
                 Ok(ServiceCommand::PushToTalkHeld(held)) => {
                     push_to_talk_held = held;
                     engine.set_push_to_talk_held(held);
+                }
+                Ok(ServiceCommand::PushToMuteHeld(held)) => {
+                    push_to_mute_held = held;
+                    engine.set_push_to_mute_held(held);
                 }
                 Ok(ServiceCommand::Quality { reports, now_ms }) => {
                     // The controller only picks Opus tiers, so a failure here
@@ -661,12 +680,14 @@ fn drive(
                         deafened,
                         push_to_talk,
                         push_to_talk_held,
+                        push_to_mute_held,
                         output_volume,
                         input_mode,
                         input_sensitivity,
                         noise_gate,
                         agc,
                         echo_cancellation,
+                        priority_speaker,
                         screen_audio_on,
                     ) {
                         // A bad picker choice must not kill a live call. The
@@ -703,12 +724,15 @@ fn drive(
                     noise_gate: next_noise_gate,
                     agc: next_agc,
                     echo_cancellation: next_echo_cancellation,
+                    priority_speaker: next_priority_speaker,
                 }) => {
                     input_mode = mode;
                     input_sensitivity = sensitivity.min(100);
                     noise_gate = next_noise_gate;
                     agc = next_agc;
                     echo_cancellation = next_echo_cancellation;
+                    priority_speaker = next_priority_speaker;
+                    engine.set_priority_speaker(priority_speaker);
                     engine.set_input(
                         input_mode,
                         input_sensitivity,
@@ -805,12 +829,14 @@ fn switch_devices(
     deafened: bool,
     push_to_talk: bool,
     push_to_talk_held: bool,
+    push_to_mute_held: bool,
     output_volume: f32,
     input_mode: crate::InputMode,
     input_sensitivity: u8,
     noise_gate: bool,
     agc: bool,
     echo_cancellation: bool,
+    priority_speaker: bool,
     screen_audio_on: bool,
 ) -> std::result::Result<(), String> {
     let previous = (
@@ -849,6 +875,7 @@ fn switch_devices(
     }
     next.set_push_to_talk(push_to_talk);
     next.set_push_to_talk_held(push_to_talk_held);
+    next.set_push_to_mute_held(push_to_mute_held);
     next.set_output_volume(output_volume);
     next.set_input(
         input_mode,
@@ -857,6 +884,7 @@ fn switch_devices(
         agc,
         echo_cancellation,
     );
+    next.set_priority_speaker(priority_speaker);
     if screen_audio_on && let Err(error) = next.set_screen_audio(true) {
         // A monitor that cannot reopen must not fail the device switch; the
         // microphone still works and the next share can try again.
@@ -959,6 +987,7 @@ mod tests {
             noise_gate: false,
             agc: false,
             echo_cancellation: false,
+            priority_speaker: false,
             events,
             generation: 0,
         }

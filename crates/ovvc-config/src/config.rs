@@ -510,6 +510,8 @@ pub struct VideoConfig {
     pub camera_height: u32,
     /// Requested camera frame rate; 1 to 120.
     pub camera_fps: u32,
+    /// Optional video bitrate ceiling in kbps; `0` keeps constant quality.
+    pub bitrate_kbps: u32,
     /// Screen capture output width in pixels; must be even and non-zero.
     pub screen_width: u32,
     /// Screen capture output height in pixels; must be even and non-zero.
@@ -542,6 +544,7 @@ impl Default for VideoConfig {
             camera_width: 640,
             camera_height: 480,
             camera_fps: 30,
+            bitrate_kbps: 0,
             screen_width: 1920,
             screen_height: 1080,
             screen_fps: 15,
@@ -606,6 +609,12 @@ impl VideoConfig {
             return Err(ConfigError::Invalid(format!(
                 "video.camera_fps: {} must be 1 to 120",
                 self.camera_fps
+            )));
+        }
+        if self.bitrate_kbps > 50_000 {
+            return Err(ConfigError::Invalid(format!(
+                "video.bitrate_kbps: {} must be at most 50000",
+                self.bitrate_kbps
             )));
         }
         if self.screen_fps == 0 {
