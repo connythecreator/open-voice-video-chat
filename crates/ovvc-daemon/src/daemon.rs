@@ -712,6 +712,30 @@ fn build_social_graph(client: &Client, store: &ovvc_config::SocialStore) -> Soci
     graph
 }
 
+/// Whether this host can capture the desktop monitor.
+///
+/// The FFmpeg worker needs a monitor source name from `pactl` or `wpctl`, and
+/// it needs FFmpeg itself. Advertising the capability without both would offer
+/// a toggle that cannot work.
+fn screen_audio_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let has_tool = |binary: &str, args: &[&str]| {
+            std::process::Command::new(binary)
+                .args(args)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        };
+        has_tool("ffmpeg", &["-version"])
+            && (has_tool("pactl", &["--version"]) || has_tool("wpctl", &["--version"]))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// The first hardware VP9 encoder worth trying on this platform.
 ///
 /// The wire carries VP9, so only a VP9-capable device encoder helps. NVENC has
@@ -6919,7 +6943,7 @@ impl Daemon {
     pub fn capability_names(&self) -> Vec<String> {
         DAEMON_CAPABILITIES
             .iter()
-            .filter(|name| **name != ovvc_ipc::CAP_SCREEN_AUDIO || cfg!(target_os = "linux"))
+            .filter(|name| **name != ovvc_ipc::CAP_SCREEN_AUDIO || screen_audio_supported())
             .map(|name| (*name).to_string())
             .collect()
     }
