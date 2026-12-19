@@ -2166,10 +2166,26 @@ pub(crate) fn draw_call_stage(
         if state.identity == Some(member.author) {
             caption.push_str(" [you]");
         }
+        // The speaking indicator is a vertical spectrum rising from the base of
+        // the tile; the caption sits at the top so the bars have the base clear.
+        if member.state.speaking {
+            let time = ui.input(|input| input.time);
+            let energy = if state.identity == Some(member.author) {
+                state
+                    .voice
+                    .audio
+                    .as_ref()
+                    .map(|audio| (audio.rms / 4000.0).clamp(0.0, 1.0))
+                    .unwrap_or(0.5)
+            } else {
+                0.5
+            };
+            draw_speaking_spectrum(&painter, rect, energy, time, t);
+        }
         let caption = elide(&caption, (((tile_w - 12.0) / 7.0) as usize).max(8));
         painter.text(
-            rect.left_bottom() + egui::vec2(6.0, -5.0),
-            Align2::LEFT_BOTTOM,
+            rect.left_top() + egui::vec2(6.0, 5.0),
+            Align2::LEFT_TOP,
             &caption,
             FontId::monospace(m::TYPE_SMALL),
             if member.state.speaking {
@@ -2185,6 +2201,47 @@ pub(crate) fn draw_call_stage(
         );
         let label = caption.clone();
         response.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Label, false, &label));
+    }
+}
+
+/// Draw the speaking indicator: a vertical spectrum of bars rising from the
+/// base of a participant tile.
+///
+/// `energy` is the call's current level in `0.0..=1.0`; it scales the bars so a
+/// louder speaker reads taller. A slow ripple and an envelope give the row the
+/// shape of an FFT rather than a flat meter. The bars are clipped to the tile,
+/// so they never spill over the caption or the neighbouring tile.
+fn draw_speaking_spectrum(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    energy: f32,
+    time: f64,
+    t: &theme::Palette,
+) {
+    const BARS: usize = 26;
+    const GAP: f32 = 3.0;
+    const INSET: f32 = 8.0;
+
+    let span = (rect.width() - INSET * 2.0).max(0.0);
+    let bar_w = ((span - GAP * (BARS as f32 - 1.0)) / BARS as f32).max(1.0);
+    let base = rect.bottom() - 2.0;
+    let max_h = (rect.height() * 0.46).max(8.0);
+    let level = energy.clamp(0.0, 1.0);
+    // Even a quiet speaker keeps a visible baseline so the card reads as
+    // "this person is talking", not as a dead meter.
+    let gain = 0.40 + 0.60 * level;
+    let clipped = painter.with_clip_rect(rect.shrink(1.0));
+    for index in 0..BARS {
+        let x = rect.left() + INSET + index as f32 * (bar_w + GAP);
+        let u = index as f32 / (BARS - 1) as f32;
+        // A soft peak left of centre, falling toward the edges.
+        let envelope = 0.30 + 0.70 * (1.0 - ((u - 0.32).abs() * 1.7)).clamp(0.0, 1.0);
+        let phase = time as f32 * 6.0 + index as f32 * 0.9;
+        let ripple = (0.30 + 0.45 * phase.sin().abs() + 0.25 * (phase * 1.7).sin().abs()).min(1.0);
+        let height = (max_h * gain * envelope * ripple).max(2.0);
+        let bar =
+            egui::Rect::from_min_max(egui::pos2(x, base - height), egui::pos2(x + bar_w, base));
+        clipped.rect_filled(bar, egui::CornerRadius::ZERO, t.green);
     }
 }
 
@@ -2221,9 +2278,6 @@ pub(crate) fn audio_status(audio: &VoiceAudioStats) -> (String, bool) {
 
 fn voice_markers(state: VoiceMemberState) -> String {
     let mut markers = String::new();
-    if state.speaking {
-        markers.push_str("[spk]");
-    }
     if state.muted {
         push_voice_marker(&mut markers, "[mute]");
     }
