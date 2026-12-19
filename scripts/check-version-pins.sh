@@ -80,6 +80,7 @@ mapfile -t pins < <(awk '
 
 fail=0
 checked=0
+selected=0
 
 for pin in "${pins[@]}"; do
     name="${pin%%=*}"
@@ -98,6 +99,7 @@ for pin in "${pins[@]}"; do
     if [[ -n "$ONLY" && "$repo" != "$ONLY" ]]; then
         continue
     fi
+    selected=$((selected + 1))
 
     root="${ROOTS[$repo]:-}"
     if [[ -z "$root" ]]; then
@@ -132,6 +134,11 @@ for pin in "${pins[@]}"; do
         fi
     done <<< "$hits"
 done
+
+if [[ -n "$ONLY" && $selected -eq 0 ]]; then
+    echo "no pins for repo $ONLY in $DOC" >&2
+    exit 1
+fi
 
 if [[ $fail -ne 0 ]]; then
     echo "version pin check FAILED" >&2

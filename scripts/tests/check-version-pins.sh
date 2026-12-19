@@ -34,4 +34,10 @@ sed -i 's/A=3/A=1/' "$root/docs/VERSIONS.md"
 "$script" --doc "$root/docs/VERSIONS.md" \
     --root "one=$root/one" --only one
 
+if "$script" --doc "$root/docs/VERSIONS.md" \
+    --root "one=$root/one" --only nope; then
+    echo "--only with no matching repo was accepted" >&2
+    exit 1
+fi
+
 echo "fixture checks passed"

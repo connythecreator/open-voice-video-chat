@@ -182,3 +182,44 @@ jobs:
 
       - name: Check on the minimum version
         run: cargo check --workspace --locked
+
+  pins:
+    name: Cross-repository version pins
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ovvc
+    steps:
+      - name: Check out ovvc
+        uses: actions/checkout@v4
+        with:
+          path: ovvc
+          persist-credentials: false
+
+      - name: Check out ovvc-utils
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-utils
+          path: ovvc-utils
+          persist-credentials: false
+
+      - name: Check out ovvc-server
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-server
+          path: ovvc-server
+          persist-credentials: false
+
+      - name: Check out ovvc-sdk
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-sdk
+          path: ovvc-sdk
+          persist-credentials: false
+
+      - name: Check the pins
+        run: |
+          scripts/check-version-pins.sh \
+            --doc docs/VERSIONS.md \
+            --root ovvc=. --root ovvc-utils=../ovvc-utils \
+            --root ovvc-server=../ovvc-server --root ovvc-sdk=../ovvc-sdk

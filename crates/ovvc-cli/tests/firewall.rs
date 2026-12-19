@@ -95,4 +95,3 @@ fn firewall_check_human_prints_the_stable_line() {
     };
     assert_eq!(output.status.code(), Some(expected), "{text}");
 }
-

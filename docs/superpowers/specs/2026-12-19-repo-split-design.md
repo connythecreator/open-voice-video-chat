@@ -345,7 +345,6 @@ relay_listen = ["/ip4/0.0.0.0/tcp/7000"]
 
 [[guilds]]
 id = "<hex>"
-name = "example"
 mode = "hosted"          # hosted | relay-only
 listen = ["/ip4/0.0.0.0/tcp/0"]   # optional, default is an ephemeral port
 ```

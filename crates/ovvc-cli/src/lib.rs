@@ -637,9 +637,7 @@ fn run_command(session: &Session, command: Command) -> Result<()> {
         // configuration, because those commands must report a broken one
         // rather than fail while loading it.
         Command::Config { .. } | Command::Firewall { .. } => {
-            unreachable!(
-                "Config and Firewall are handled before the configuration is loaded"
-            )
+            unreachable!("Config and Firewall are handled before the configuration is loaded")
         }
         Command::Init => init(session),
         Command::Id => {
@@ -1728,7 +1726,6 @@ fn config_diff(globals: &Globals, reveal_secrets: bool) -> Result<()> {
     }
     Ok(())
 }
-
 
 fn firewall_command(globals: &Globals, command: FirewallCommand) -> Result<()> {
     match command {
